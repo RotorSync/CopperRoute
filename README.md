@@ -6,14 +6,16 @@
 
 A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiCad 9 and KiCad 10**. Available as both a **KiCad Plugin** with full GUI and a **Command-Line Interface** for scripting and automation.
 
-📊 **[Project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/)** — installs, downloads and traffic, updated daily.
+> **Upstream Attribution:** This repository (`RotorSync/KiCadRoutingTools`) is a fork of **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**. We are deeply grateful to Dr. Andy Haas and all upstream contributors for designing, building, and open-sourcing the foundation that makes this work possible. See **[Acknowledgments](#acknowledgments)**, **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**, and **[LICENSE](LICENSE)** (MIT License, Copyright © 2026 drandyhaas).
+
+📊 **[Upstream project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/)** — installs, downloads and traffic for upstream `drandyhaas/KiCadRoutingTools`, updated daily.
 
 <p align="center">
-  <a href="https://ko-fi.com/drandyhaas"><img src="docs/donate_button.svg" alt="Donate" width="300"></a>
+  <a href="https://ko-fi.com/drandyhaas"><img src="docs/donate_button.svg" alt="Donate to Dr. Andy Haas" width="300"></a>
   <br>
-  Free and MIT-licensed. Donations cover the ~$500/month of cloud compute and AI development behind it.
+  Free and MIT-licensed. Support <strong>Dr. Andy Haas's upstream project</strong> — donations cover the ~$500/month of cloud compute and AI development behind KiCadRoutingTools.
   <br>
-  Also via <a href="https://github.com/sponsors/drandyhaas">GitHub Sponsors</a> or <a href="https://www.paypal.me/DrAndyHaas">PayPal</a> — see <a href="#support">Support</a>.
+  Also via <a href="https://github.com/sponsors/drandyhaas">GitHub Sponsors</a> or <a href="https://www.paypal.me/DrAndyHaas">PayPal</a> — see <a href="#support-upstream">Support Upstream</a>.
 </p>
 
 <p align="center">
@@ -23,7 +25,7 @@ A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiC
 
 ## Contents
 
-- [Support](#support) — donate via Ko-fi, GitHub Sponsors or PayPal
+- [Support Upstream](#support-upstream) — support Dr. Andy Haas via Ko-fi, GitHub Sponsors or PayPal
 - [Features](#features)
 - [Quick Start](#quick-start)
 - [KiCad Plugin](#kicad-plugin) — GUI, the AI **AI tab**, installation
@@ -32,12 +34,12 @@ A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiC
 - [Project Structure](#project-structure) & [Module Overview](#module-overview)
 - [Performance](#performance)
 - [Command Reference](#command-reference) — options per tool (full list: `--help` / [configuration.md](docs/configuration.md))
-- [Project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/) — installs, downloads and traffic
-- [Requirements](#requirements) · [Limitations](#limitations) · [Contributing](#contributing) · [License](#license)
+- [Upstream project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/) — installs, downloads and traffic for `drandyhaas/KiCadRoutingTools`
+- [Requirements](#requirements) · [Limitations](#limitations) · [Contributing](#contributing) · [Acknowledgments](#acknowledgments) · [License](#license)
 
-## Support
+## Support Upstream
 
-KiCadRoutingTools is free and MIT-licensed, and it stays that way — there is no
+Upstream **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)** by **Dr. Andy Haas** is free and MIT-licensed, and it stays that way — there is no
 paid tier, no feature held back, and nothing in this repository is paywalled.
 
 Donations go to what it costs to build and maintain it: about **$500/month** of
@@ -107,18 +109,21 @@ Fast, grid-based A\* routing with a native Rust core (~10× faster than pure Pyt
 ### 1. Get the Code
 
 ```bash
-# Clone with git
-git clone https://github.com/drandyhaas/KiCadRoutingTools.git
+# Clone this fork
+git clone --branch krt-best-of https://github.com/RotorSync/KiCadRoutingTools.git
 cd KiCadRoutingTools
 ```
 
-Or [download the ZIP](https://github.com/drandyhaas/KiCadRoutingTools/archive/refs/heads/main.zip) and extract it.
+For the official upstream repository and KiCad Plugin & Content Manager (PCM) releases, see **[drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)** (or [download the upstream ZIP](https://github.com/drandyhaas/KiCadRoutingTools/archive/refs/heads/main.zip)).
 
 ### 2. Install the Rust Router
 
 ```bash
-python build_router.py
+# Build this fork's Rust router from source (requires Rust and Cargo)
+python build_router.py --from-source
 ```
+
+For unmodified upstream releases, `python build_router.py` (without `--from-source`) downloads a prebuilt binary from upstream releases.
 
 By default this downloads a prebuilt binary for your OS from the project's
 [GitHub Releases](https://github.com/drandyhaas/KiCadRoutingTools/releases) —
@@ -940,7 +945,55 @@ anything that breaks — ideally with a pointer to the board file. Fixes and
 pull requests for open issues are just as welcome. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide.
 
+## Acknowledgments
+
+This fork builds directly upon **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**.
+
+Sincere thanks to **Dr. Andy Haas** for conceiving, architecting, and relentlessly advancing KiCadRoutingTools — from its Rust-accelerated A\* core, differential-pair and plane routers, fanout and placement tools, and KiCad plugin GUI to its extensive real-world board test corpus — and for sharing it freely under the MIT License.
+
+Special thanks as well to core contributor **Rob Boerman ([@edgehero](https://github.com/edgehero))** and every upstream contributor who helped build, test, and refine KiCadRoutingTools:
+
+- **Creator & Lead Author:** Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))
+- **Core Contributor:** Rob Boerman ([@edgehero](https://github.com/edgehero))
+- **Upstream Contributors:**
+  Reid Crowe ([@Reid-n0rc](https://github.com/Reid-n0rc)),
+  Mattias Fagerlund ([@mfagerlund](https://github.com/mfagerlund)),
+  Morten Berg ([@bergmorten](https://github.com/bergmorten)),
+  Aarav Gupta ([@Amronos](https://github.com/Amronos)),
+  Dan Willis ([@theironchef](https://github.com/theironchef)),
+  Cas ([@casbrbr-beep](https://github.com/casbrbr-beep)),
+  [@pentolope](https://github.com/pentolope),
+  Rodney Osodo ([@rodneyosodo](https://github.com/rodneyosodo)),
+  Mariana Ücker ([@mariucker](https://github.com/mariucker)),
+  Steve Munene ([@nyagamunene](https://github.com/nyagamunene)),
+  [@Dr1zz3l](https://github.com/Dr1zz3l),
+  vin ([@Draculabo](https://github.com/Draculabo)),
+  Christopher Koch ([@KochC](https://github.com/KochC)),
+  [@Fanlr1](https://github.com/Fanlr1),
+  Hideaki Tai ([@hideakitai](https://github.com/hideakitai)),
+  Otavio Salvador ([@otavio](https://github.com/otavio)),
+  Eldar,
+  Hugh Frater ([@HughF](https://github.com/HughF)),
+  [@trapperl](https://github.com/trapperl),
+  Daniel Gleason ([@ughstudios](https://github.com/ughstudios)),
+  [@Infinionist](https://github.com/Infinionist),
+  [@Alurain](https://github.com/Alurain),
+  [@andredubovski](https://github.com/andredubovski),
+  [@arsalankhan786777](https://github.com/arsalankhan786777),
+  Carlos Valdes ([@cvaldess](https://github.com/cvaldess)),
+  [@Debiddo0506](https://github.com/Debiddo0506),
+  Eric Molitor ([@emolitor](https://github.com/emolitor)),
+  Hannes Furmans ([@umgefahren](https://github.com/umgefahren)),
+  [@Huyvux12](https://github.com/Huyvux12),
+  Marc-Antoine Courteau ([@macourteau](https://github.com/macourteau)),
+  [@Pugnator](https://github.com/Pugnator),
+  r,
+  theluckystrike,
+  and [@TotallyNotAHackerTrustMeIAmADolphin](https://github.com/TotallyNotAHackerTrustMeIAmADolphin).
+
+*(The list above covers all human contributors recorded in upstream git history through `92fc26591`, excluding automated/AI commit accounts.)* See **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)** for full upstream attribution details and the live [upstream contributors graph](https://github.com/drandyhaas/KiCadRoutingTools/graphs/contributors).
+
 ## License
 
-MIT License
+MIT License — `Copyright (c) 2026 drandyhaas`. The upstream MIT license and copyright notice are preserved intact in **[LICENSE](LICENSE)**.
 
