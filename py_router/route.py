@@ -3949,8 +3949,28 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     continue  # original payload not recoverable (re-rip chain)
                 if _r_pe is not None and _pe_connected(_rid):
                     continue  # reroute genuinely landed
-                if _pe_collides(_orig_pe[0], pcb_data, [_rid],
-                                config.clearance, config=config):
+                # Exclude the victim's own partial reroute (scheduled for removal
+                # before restoring _orig_pe[0]) from collision preflight so its own
+                # partial vias never trigger a false same-net drill veto.
+                _own_par_s = {id(s) for s in ((_r_pe or {}).get('new_segments') or [])}
+                _own_par_v = {id(v) for v in ((_r_pe or {}).get('new_vias') or [])}
+                _pre_segs = pcb_data.segments
+                _pre_vias = pcb_data.vias
+                try:
+                    if _own_par_s or _own_par_v:
+                        pcb_data.segments = [s for s in _pre_segs if id(s) not in _own_par_s]
+                        pcb_data.vias = [v for v in _pre_vias if id(v) not in _own_par_v]
+                    _orig_collides = _pe_collides(_orig_pe[0], pcb_data, [_rid],
+                                                  config.clearance, config=config)
+                    _coll_items = (
+                        _pe_colliders(_orig_pe[0], pcb_data, [_rid],
+                                      config.clearance, config=config)
+                        if _orig_collides else []
+                    )
+                finally:
+                    pcb_data.segments = _pre_segs
+                    pcb_data.vias = _pre_vias
+                if _orig_collides:
                     # Atomic pre-existing rip rollback (R3-5): never leave a
                     # previously-connected pre-existing victim broken_by_run
                     # when EVERY collider in its original corridor belongs to a
@@ -3959,8 +3979,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     # large still-open multipoint nets (e.g. +3V3), strip only
                     # the exact colliding copper pieces if they are unlocked
                     # this-run copper. Connected nets are NEVER disturbed.
-                    _coll_items = _pe_colliders(_orig_pe[0], pcb_data, [_rid],
-                                                config.clearance, config=config)
                     _coll_by_net = {}
                     for _ck, _co in _coll_items:
                         _cn = getattr(_co, 'net_id', None)
@@ -3972,21 +3990,89 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     from kicad_parser import is_immutable_copper as _pe_imm
                     from obstacle_cache import refresh_net_obstacles as _pe_refresh
                     from pcb_modification import bump_copper_epoch as _pe_bump
+                    from net_rescue import _net_component_info as _pe_comp_info
                     _can_clear_all = True
-                    for _b, _citems in _coll_by_net.items():
+                    _planned_actions = []  # ('rip', _b) or ('strip', _b, _cs_ids, _cv_ids)
+                    _trial_rm_s = set(_own_par_s)
+                    _trial_rm_v = set(_own_par_v)
+                    for _b in sorted(_blk):
+                        _citems = _coll_by_net[_b]
                         _br = routed_results.get(_b)
-                        if _b not in _pe_ripped_reg and (_br is None or _br.get('is_existing_route')):
+                        if _br is None:
+                            _can_clear_all = False
+                            break
+                        if _b not in _pe_ripped_reg and _br.get('is_existing_route'):
                             _can_clear_all = False
                             break
                         if any(_pe_imm(_co) for _ck, _co in _citems):
                             _can_clear_all = False
                             break
+                        _b_pads = pcb_data.pads_by_net.get(_b, [])
+                        if _b in _pe_ripped_reg or len(_b_pads) <= 4:
+                            # If _b is part of a diff pair, rip_up_net rips BOTH halves --
+                            # verify the partner is also NOT connected before committing.
+                            _dp_entry = (state.diff_pair_by_net_id or {}).get(_b)
+                            if _dp_entry is not None:
+                                _dp_obj = _dp_entry[1]
+                                _partner = (_dp_obj.n_net_id if _b == _dp_obj.p_net_id
+                                            else _dp_obj.p_net_id)
+                                if _partner != _b and _pe_connected(_partner):
+                                    _can_clear_all = False
+                                    break
+                            _trial_rm_s.update(id(s) for s in (_br.get('new_segments') or []))
+                            _trial_rm_v.update(id(v) for v in (_br.get('new_vias') or []))
+                            _planned_actions.append(('rip', _b, None, None))
+                        else:
+                            # Surgical colliding-piece strip on a large open multipoint net:
+                            # validate BEFORE mutating any blocker and preserve EVERY
+                            # previously connected pad group (not just disconnected count).
+                            _cs_ids = {id(_co) for _ck, _co in _citems if _ck == 'segment'}
+                            _cv_ids = {id(_co) for _ck, _co in _citems if _ck == 'via'}
+                            _, _, _cp_before = _pe_comp_info(pcb_data, _b)
+                            _groups_before = [
+                                frozenset((p.component_ref, p.pad_number,
+                                           round(p.global_x, 4), round(p.global_y, 4))
+                                          for p in pl)
+                                for pl in (_cp_before or {}).values() if pl
+                            ]
+                            _s_sv, _v_sv = pcb_data.segments, pcb_data.vias
+                            try:
+                                pcb_data.segments = [s for s in _s_sv if id(s) not in _cs_ids]
+                                pcb_data.vias = [v for v in _v_sv if id(v) not in _cv_ids]
+                                _, _, _cp_after = _pe_comp_info(pcb_data, _b)
+                            finally:
+                                pcb_data.segments, pcb_data.vias = _s_sv, _v_sv
+                            _groups_after = [
+                                frozenset((p.component_ref, p.pad_number,
+                                           round(p.global_x, 4), round(p.global_y, 4))
+                                          for p in pl)
+                                for pl in (_cp_after or {}).values() if pl
+                            ]
+                            if not all(any(g <= ag for ag in _groups_after) for g in _groups_before):
+                                _can_clear_all = False
+                                break
+                            _trial_rm_s.update(_cs_ids)
+                            _trial_rm_v.update(_cv_ids)
+                            _planned_actions.append(('strip', _b, _cs_ids, _cv_ids))
                     if not _can_clear_all:
                         continue
-                    for _b in sorted(_blk):
-                        _b_pads = pcb_data.pads_by_net.get(_b, [])
+                    # Dry-run combined removal on a temporary list view so we never rip
+                    # ANY blocker if something else still collides with _orig_pe[0].
+                    _orig_segs_ref = pcb_data.segments
+                    _orig_vias_ref = pcb_data.vias
+                    try:
+                        pcb_data.segments = [s for s in _orig_segs_ref if id(s) not in _trial_rm_s]
+                        pcb_data.vias = [v for v in _orig_vias_ref if id(v) not in _trial_rm_v]
+                        _still_blocked = _pe_collides(_orig_pe[0], pcb_data, [_rid],
+                                                      config.clearance, config=config)
+                    finally:
+                        pcb_data.segments = _orig_segs_ref
+                        pcb_data.vias = _orig_vias_ref
+                    if _still_blocked:
+                        continue
+                    for _act, _b, _cs_ids, _cv_ids in _planned_actions:
                         _b_name = pcb_data.nets[_b].name if _b in pcb_data.nets else str(_b)
-                        if _b in _pe_ripped_reg or len(_b_pads) <= 4:
+                        if _act == 'rip':
                             _, _, _wir_b = _pe_rip(
                                 _b, pcb_data, routed_net_ids, routed_net_paths,
                                 routed_results, state.diff_pair_by_net_id,
@@ -4001,26 +4087,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                   f"'{_pe_ripped_reg[_rid]}': rolled back open "
                                   f"blocker '{_b_name}' to restore original intact")
                         else:
-                            # Surgical colliding-piece strip on a large open multipoint net:
-                            # strictly transactional -- ONLY keep if stripping those exact pieces
-                            # disconnects ZERO additional pads of `_b`!
-                            _cs_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'segment'}
-                            _cv_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'via'}
-                            _b_before = _pe_cnc(
-                                _b,
-                                [s for s in pcb_data.segments if s.net_id == _b],
-                                [v for v in pcb_data.vias if v.net_id == _b],
-                                _b_pads,
-                                [z for z in pcb_data.zones if z.net_id == _b])
-                            _b_disc0 = len(_b_before.get('disconnected_pads') or [])
-                            _b_after = _pe_cnc(
-                                _b,
-                                [s for s in pcb_data.segments if s.net_id == _b and id(s) not in _cs_ids],
-                                [v for v in pcb_data.vias if v.net_id == _b and id(v) not in _cv_ids],
-                                _b_pads,
-                                [z for z in pcb_data.zones if z.net_id == _b])
-                            if len(_b_after.get('disconnected_pads') or []) > _b_disc0:
-                                continue  # load-bearing copper of open multipoint net -- do not break it
                             pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _cs_ids]
                             pcb_data.vias = [v for v in pcb_data.vias if id(v) not in _cv_ids]
                             _br = routed_results.get(_b)
@@ -4035,8 +4101,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             print(f"  Pre-existing victim "
                                   f"'{_pe_ripped_reg[_rid]}': stripped {len(_cs_ids)}s/{len(_cv_ids)}v "
                                   f"non-load-bearing colliding copper from open '{_b_name}' to restore original intact")
-                    if _pe_collides(_orig_pe[0], pcb_data, [_rid],
-                                    config.clearance, config=config):
+                    _post_s, _post_v = pcb_data.segments, pcb_data.vias
+                    try:
+                        if _own_par_s or _own_par_v:
+                            pcb_data.segments = [s for s in _post_s if id(s) not in _own_par_s]
+                            pcb_data.vias = [v for v in _post_v if id(v) not in _own_par_v]
+                        _post_blocked = _pe_collides(_orig_pe[0], pcb_data, [_rid],
+                                                     config.clearance, config=config)
+                    finally:
+                        pcb_data.segments, pcb_data.vias = _post_s, _post_v
+                    if _post_blocked:
                         continue  # something else holds it after all
                 if _r_pe is not None:
                     _, _, _wir_par = _pe_rip(
@@ -4128,10 +4202,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # write-list itself (net_rescue._fold_into_result); it lives while that
     # registration is still the net's result.
     _authoritative = {id(r) for r in routed_results.values()}
+    _results_ids = {id(r) for r in results}
 
     def _kept87(r):
-        return id(r) in _authoritative or (r.get('extends') is not None
-                                           and id(r['extends']) in _authoritative)
+        if id(r) in _authoritative:
+            return True
+        ext = r.get('extends')
+        # Keep an `extends` carrier ONLY while its parent is authoritative AND
+        # the parent itself is NOT on the write-list (once a pre-existing parent
+        # is promoted onto `results`, its own lists carry the authoritative copper
+        # and any leftover `extends` entry would re-emit removed/duplicate copper).
+        return ext is not None and id(ext) in _authoritative and id(ext) not in _results_ids
     _stale = [r for r in results if not _kept87(r)]
     if _stale:
         results[:] = [r for r in results if _kept87(r)]

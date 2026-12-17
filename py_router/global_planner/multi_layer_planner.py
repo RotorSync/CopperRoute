@@ -61,6 +61,9 @@ class NetPlan:
     path_pts: List[Tuple[str, float, float]]
     length_mm: float = 0.0
     via_count: int = 0
+    # Optional per-leg sub-paths for multi-pin MST plans so occupancy replays
+    # never charge a fictitious via at the seam between two independent legs.
+    sub_paths: Optional[List[List[Tuple[str, int]]]] = None
 
 
 @dataclass
@@ -347,47 +350,58 @@ def _choose_start_layer(pads_a_layers, pads_b_layers,
 def _choose_pad_layer(pad_layers, mg: MultiLayerGraph,
                          occupancy: Dict[str, Dict[int, int]],
                          x, y, congestion_threshold: int = 1):
-    """Choose the layer with most free capacity at this pad's region.
+    """Choose the pad's own copper layer with the most free capacity.
 
-    Defaults to the pad's OWN copper layer while it still has room (>= the
-    congestion_threshold free capacity units at the pad node) -- so most nets
-    stay on F.Cu where their pads live. Only when the own layer is congested
-    at the pad does the plan consider routing out onto another copper layer
-    through a via at the pad. This is what lets load spread off a congested
-    F.Cu onto inner layers (the Phase A funnel fix) without over-spreading.
+    Always returns a layer the pad actually owns copper on (never teleporting
+    an SMD pad onto another layer for free). Leaving a congested pad layer for
+    an inner/opposite layer must happen through a real via edge in Dijkstra so
+    both via cost and via capacity on both layers are properly accounted for.
     """
-    own = set(pad_layers)
-    # First try the pad's own copper layers.
+    own = set()
+    for lyr in pad_layers:
+        if lyr in ('*.Cu', 'All'):
+            own.update(mg.graphs.keys())
+        elif lyr in mg.graphs:
+            own.add(lyr)
     best_own = None
-    best_own_free = -1
+    best_own_free = None
     for layer in sorted(own):
-        if layer not in mg.graphs:
-            continue
         g = mg.graphs[layer]
         s = _nearest_node(g, x, y, mg.node_idx.get(layer))
         occ = occupancy[layer].get(s, 0)
         cap = g.node_capacity[s]
         free = cap - occ
-        if free > best_own_free:
+        if best_own_free is None or free > best_own_free:
             best_own_free = free
             best_own = layer
-    if best_own is not None and best_own_free >= congestion_threshold:
-        return best_own
-    # Own layer congested -> consider all copper layers (via at pad reaches any).
-    best_layer = None
-    best_score = -1.0
-    for layer in mg.graphs.keys():
-        g = mg.graphs[layer]
-        s = _nearest_node(g, x, y, mg.node_idx.get(layer))
-        occ = occupancy[layer].get(s, 0)
-        cap = g.node_capacity[s]
-        score = cap - occ
-        if layer in own:
-            score += 0.5
-        if score > best_score:
-            best_score = score
-            best_layer = layer
-    return best_layer
+    return best_own
+
+
+def _record_plan_occupancy(occupancy: Dict[str, Dict[int, int]],
+                           plan: NetPlan,
+                           via_units: int) -> None:
+    """Record a NetPlan's demand into occupancy leg-by-leg so multi-pin MST
+    seams never charge a fictitious via transition."""
+    legs = plan.sub_paths if plan.sub_paths else [plan.path]
+    for leg in legs:
+        _record_path_occupancy(occupancy, leg, via_units)
+
+
+def _record_path_occupancy(occupancy: Dict[str, Dict[int, int]],
+                           path: List[Tuple[str, int]],
+                           via_units: int) -> None:
+    """Record path demand into occupancy using consistent via-capacity accounting.
+
+    Each traversed node consumes 1 unit, plus (via_units - 1) extra at each via
+    transition endpoint on both layers spanned by the via.
+    """
+    for i, (layer, node) in enumerate(path):
+        extra = 0
+        if i > 0 and path[i - 1][0] != layer:
+            extra += via_units - 1
+        if i < len(path) - 1 and path[i + 1][0] != layer:
+            extra += via_units - 1
+        occupancy[layer][node] = occupancy[layer].get(node, 0) + 1 + extra
 
 
 def _route_two_pin(mg: MultiLayerGraph,
@@ -424,19 +438,8 @@ def _route_two_pin(mg: MultiLayerGraph,
                         via_units=via_units)
     if path is None:
         return None
-    # record occupancy along path nodes (each node on its own layer).
-    # A via transition consumes size-based capacity at BOTH endpoint nodes:
-    # a node that is a via endpoint gets via_units total (1 base + extra),
-    # matching "via cost = size-based capacity consumption at the via site on
-    # both layers it spans + a fixed cost".
-    for i, state in enumerate(path):
-        layer, node = state
-        extra = 0
-        if i > 0 and path[i - 1][0] != layer:
-            extra += via_units - 1
-        if i < len(path) - 1 and path[i + 1][0] != layer:
-            extra += via_units - 1
-        occupancy[layer][node] = occupancy[layer].get(node, 0) + 1 + extra
+    # Record occupancy along path nodes (including via capacity on both sides).
+    _record_path_occupancy(occupancy, path, via_units)
     # count vias and compute length + points
     pts: List[Tuple[str, float, float]] = []
     length = 0.0
@@ -509,10 +512,10 @@ def plan_board_multi(pcb,
 
     plans: List[NetPlan] = []
 
-    def _route_one(net_id, net_name, pads):
+    def _route_one(net_id, net_name, pads, occ, eff_alpha):
         if len(pads) == 2:
-            plan = _route_two_pin(mg, pads[0], pads[1], occupancy,
-                                  alpha=alpha * (overfull_penalty / 50.0),
+            plan = _route_two_pin(mg, pads[0], pads[1], occ,
+                                  alpha=eff_alpha,
                                   via_units=via_units,
                                   congestion_threshold=congestion_threshold)
             if plan is not None:
@@ -528,8 +531,8 @@ def plan_board_multi(pcb,
                  for b in range(a + 1, len(pads))),
                 key=lambda ab: math.hypot(ab[0].global_x - ab[1].global_x,
                                           ab[0].global_y - ab[1].global_y))
-            plan = _route_two_pin(mg, pa_f, pb_f, occupancy,
-                                  alpha=alpha * (overfull_penalty / 50.0),
+            plan = _route_two_pin(mg, pa_f, pb_f, occ,
+                                  alpha=eff_alpha,
                                   via_units=via_units,
                                   congestion_threshold=congestion_threshold)
             if plan is not None:
@@ -544,8 +547,8 @@ def plan_board_multi(pcb,
         pts_all: List[Tuple[str, float, float]] = []
         for (a_idx, b_idx) in mst_edges:
             pa_, pb_ = pads[a_idx], pads[b_idx]
-            subplan = _route_two_pin(mg, pa_, pb_, occupancy,
-                                     alpha=alpha * (overfull_penalty / 50.0),
+            subplan = _route_two_pin(mg, pa_, pb_, occ,
+                                     alpha=eff_alpha,
                                      via_units=via_units,
                                      congestion_threshold=congestion_threshold)
             if subplan is None:
@@ -564,11 +567,13 @@ def plan_board_multi(pcb,
                        path=merged_path,
                        path_pts=pts_all,
                        length_mm=total_len,
-                       via_count=total_vias)
+                       via_count=total_vias,
+                       sub_paths=sub_paths)
 
+    base_eff_alpha = alpha * (overfull_penalty / 50.0)
     # Greedy pass in fixed net order.
     for net_id, net_name, pads in nets:
-        plan = _route_one(net_id, net_name, pads)
+        plan = _route_one(net_id, net_name, pads, occupancy, base_eff_alpha)
         if plan is not None:
             plans.append(plan)
 
@@ -582,52 +587,38 @@ def plan_board_multi(pcb,
             break
         overfull_set = {layer: set(overfull_nodes[layer]) for layer in graphs}
         affected_ids_set = set()
-        affected_paths_by_id: Dict[int, List[List[Tuple[str, int]]]] = {}
         for p in plans:
-            hits = [n for (layer_, n) in p.path if n in overfull_set.get(layer_, set())]
-            if hits:
+            if any(n in overfull_set.get(layer_, set()) for (layer_, n) in p.path):
                 affected_ids_set.add(p.net_id)
-                affected_paths_by_id[p.net_id] = p.path
 
-        remaining_ids_set = set(id(p) for p in plans)
-        remaining_ids_set -= affected_ids_set
-
-        # remove affected from occupancy and plans (rebuild occupancy from scratch is simpler)
-        # Rebuild occupancy from remaining plans.
+        # Rebuild occupancy from surviving plans using the SAME via-unit accounting.
         new_occ: Dict[str, Dict[int, int]] = {layer: {} for layer in graphs}
         remaining_plans: List[NetPlan] = []
         for p in plans:
             if p.net_id in affected_ids_set:
                 continue
             remaining_plans.append(p)
-            for (layer_, node) in p.path:
-                new_occ[layer_][node] = new_occ[layer_].get(node, 0) + 1
+            _record_plan_occupancy(new_occ, p, via_units)
 
-        # re-route affected with higher penalty.
-        new_alpha = alpha * 2.0 * (overfull_penalty / 50.0)
+        # Re-route affected nets against surviving occupancy with escalated penalty.
+        new_alpha = alpha * (2.0 ** (_round + 1)) * (overfull_penalty / 50.0)
         re_routed: List[NetPlan] = []
         for net_id in sorted(affected_ids_set):
             entry = next((e for e in nets if e[0] == net_id), None)
             if entry is None:
                 continue
             _, net_name_, pads_ = entry
-            plan2 = _route_one(net_id, net_name_, pads_)
+            plan2 = _route_one(net_id, net_name_, pads_, new_occ, new_alpha)
             if plan2 is not None:
                 re_routed.append(plan2)
 
         plans = remaining_plans + re_routed
+        occupancy = new_occ
 
-        # rebuild occupancy from all plans after re-route round.
-        occ_final: Dict[str, Dict[int, int]] = {layer: {} for layer in graphs}
-        for p in plans:
-            for (layer_, node) in p.path:
-                occ_final[layer_][node] = occ_final[layer_].get(node, 0) + 1
-
-    # Final occupancy from plans.
+    # Final occupancy rebuilt consistently from plans (preserving via capacity).
     occ_final2: Dict[str, Dict[int, int]] = {layer: {} for layer in graphs}
     for p in plans:
-        for (layer_, node) in p.path:
-            occ_final2[layer_][node] = occ_final2[layer_].get(node, 0) + 1
+        _record_plan_occupancy(occ_final2, p, via_units)
 
     overfull_final: Dict[str, List[int]] = {}
     capacity_map: Dict[str, Dict[int, int]] = {}
