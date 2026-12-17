@@ -923,6 +923,176 @@ def _rasterize_polygon_box(poly_points, coord: GridCoord, margin: float, clip_bo
     return result
 
 
+def _polygon_convex_corners(poly) -> "np.ndarray":
+    """(K, 2) float64: the vertices where a closed polygon's outline turns
+    OUTWARD -- its convex corners (upstream 2b0a678d7)."""
+    P = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+    if len(P) == 0:
+        return P
+    P = P[np.any(P != np.roll(P, 1, axis=0), axis=1)]
+    if len(P) < 3:
+        return P
+    x, y = P[:, 0], P[:, 1]
+    area2 = float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+    if area2 == 0.0:
+        return P
+    e_in = P - np.roll(P, 1, axis=0)
+    e_out = np.roll(P, -1, axis=0) - P
+    turn = e_in[:, 0] * e_out[:, 1] - e_in[:, 1] * e_out[:, 0]
+    return P[turn * area2 > 0.0]
+
+
+def _steps_to_polygon_distance(ax, ay, bx, by, poly) -> "np.ndarray":
+    """(K,) least distance from each segment (ax, ay)-(bx, by) to the closed
+    polygon's outline: 0 where a segment crosses it (upstream 2b0a678d7).
+
+    Chunked over both steps and polygon edges so large custom pads never
+    allocate huge temporary broadcast buffers.
+    """
+    P = np.asarray(poly, dtype=np.float64).reshape(-1, 2)
+    n_steps = len(ax)
+    n_edges = len(P)
+    if n_steps == 0 or n_edges == 0:
+        return np.full(n_steps, np.inf, dtype=np.float64)
+    Q = np.roll(P, -1, axis=0)
+    out = np.full(n_steps, np.inf, dtype=np.float64)
+
+    def _pt_seg(x, y, x1, y1, x2, y2):
+        dx, dy = x2 - x1, y2 - y1
+        ll = dx * dx + dy * dy
+        t = ((x - x1) * dx + (y - y1) * dy) / np.where(ll > 0.0, ll, 1.0)
+        t = np.clip(np.where(ll > 0.0, t, 0.0), 0.0, 1.0)
+        return np.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
+
+    def _orient(x1, y1, x2, y2, x3, y3):
+        return (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+
+    _PAIR_BUDGET = 262144  # <= ~2 MiB per float64 temporary
+    e_chunk = min(n_edges, 512)
+    s_chunk = max(1, _PAIR_BUDGET // max(1, e_chunk))
+    for s0 in range(0, n_steps, s_chunk):
+        s1 = min(n_steps, s0 + s_chunk)
+        a_x = ax[s0:s1, None]
+        a_y = ay[s0:s1, None]
+        b_x = bx[s0:s1, None]
+        b_y = by[s0:s1, None]
+        best = np.full(s1 - s0, np.inf, dtype=np.float64)
+        for e0 in range(0, n_edges, e_chunk):
+            e1 = min(n_edges, e0 + e_chunk)
+            px = P[e0:e1, 0][None, :]
+            py = P[e0:e1, 1][None, :]
+            qx = Q[e0:e1, 0][None, :]
+            qy = Q[e0:e1, 1][None, :]
+            d = np.minimum(
+                np.minimum(_pt_seg(a_x, a_y, px, py, qx, qy),
+                           _pt_seg(b_x, b_y, px, py, qx, qy)),
+                np.minimum(_pt_seg(px, py, a_x, a_y, b_x, b_y),
+                           _pt_seg(qx, qy, a_x, a_y, b_x, b_y)),
+            )
+            crosses = (
+                (_orient(a_x, a_y, b_x, b_y, px, py) * _orient(a_x, a_y, b_x, b_y, qx, qy) < 0.0)
+                & (_orient(px, py, qx, qy, a_x, a_y) * _orient(px, py, qx, qy, b_x, b_y) < 0.0)
+            )
+            best = np.minimum(best, np.where(crosses, 0.0, d).min(axis=1))
+        out[s0:s1] = best
+    return out
+
+
+_GRID_STEPS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+_POLY_TRACK_MORE: "OrderedDict[tuple, np.ndarray]" = OrderedDict()
+_POLY_TRACK_MORE_CAP = 16384
+_POLY_TRACK_MORE_BYTES = 0
+_POLY_TRACK_MORE_BYTE_CAP = 32 * 1024 * 1024  # 32 MiB ceiling on keys + index arrays
+
+
+def _polygon_track_more(poly, g, margin, extra, band, gx_lo, gy_lo, nx, ny, mask, edist) -> "np.ndarray":
+    """Raster indices closed past the exact keep-out ``mask`` around convex
+    corners and intruding 8-connected grid steps (upstream 2b0a678d7)."""
+    more = np.zeros(mask.size, dtype=bool)
+    if extra > 0.0:
+        ring = np.flatnonzero(~mask & (edist < margin + extra - GRID_TIE_EPS))
+        corners = _polygon_convex_corners(poly) if ring.size else ()
+        if len(corners):
+            gy_off, gx_off = np.divmod(ring, nx)
+            cx = (gx_off + gx_lo).astype(np.float64) * g
+            cy = (gy_off + gy_lo).astype(np.float64) * g
+            r2 = (margin + extra - GRID_TIE_EPS) ** 2
+            near = np.zeros(ring.size, dtype=bool)
+            for k in range(0, len(corners), 256):
+                V = corners[k:k + 256]
+                d2 = (cx[:, None] - V[None, :, 0]) ** 2 + (cy[:, None] - V[None, :, 1]) ** 2
+                near |= (d2 < r2).any(axis=1)
+            more[ring[near]] = True
+    shut = mask | more
+    cand = np.flatnonzero(~shut & (edist < band))
+    if cand.size:
+        cy_off, cx_off = np.divmod(cand, nx)
+        for dx, dy in _GRID_STEPS:
+            jx, jy = cx_off + dx, cy_off + dy
+            ok = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny)
+            i, j = cand[ok], jy[ok] * nx + jx[ok]
+            ok = ~shut[j]
+            i, j = i[ok], j[ok]
+            if not i.size:
+                continue
+            iy, ix = np.divmod(i, nx)
+            ax = (ix + gx_lo).astype(np.float64) * g
+            ay = (iy + gy_lo).astype(np.float64) * g
+            d = _steps_to_polygon_distance(ax, ay, ax + dx * g, ay + dy * g, poly)
+            bad = d < margin - GRID_TIE_EPS
+            more[i[bad & (edist[i] <= edist[j])]] = True
+            more[j[bad & (edist[j] <= edist[i])]] = True
+    idx = np.flatnonzero(more)
+    idx.setflags(write=False)
+    return idx
+
+
+def polygon_pad_stamp_params(config: GridRouteConfig, via_clr: float,
+                             extra_clearance: float) -> Tuple[float, float]:
+    """Shared (poly_corner_buffer, via_margin) for custom-polygon pads across
+    obstacle_map._add_pad_obstacle and obstacle_cache._collect_pad_obstacles."""
+    poly_corner_buffer = config.grid_step * (0.75 if extra_clearance > 0 else 0.5)
+    via_margin = config.via_size / 2 + via_clr + extra_clearance
+    return poly_corner_buffer, via_margin
+
+
+def polygon_pad_track_mask(poly, coord: GridCoord, margin: float, corner_buffer: float):
+    """A custom pad polygon's TRACK keep-out on the grid: ``(gx_lo, gy_lo,
+    nx, mask)`` in `_rasterize_polygon_box`'s layout, or None for an empty
+    raster (upstream 2b0a678d7)."""
+    g = coord.grid_step
+    if corner_buffer <= 0.0:
+        gx_lo, gy_lo, nx, _ny, inside, edist = _rasterize_polygon_box(poly, coord, margin)
+        if inside is None:
+            return None
+        return gx_lo, gy_lo, nx, inside | (edist <= margin - GRID_TIE_EPS)
+    extra = max(corner_buffer - 0.5 * g, 0.0)
+    band = margin + extra + 0.75 * g
+    reach = band + 1.5 * g
+    gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, reach)
+    if inside is None:
+        return None
+    mask = inside | (edist <= margin - GRID_TIE_EPS)
+    global _POLY_TRACK_MORE_BYTES
+    key = (np.asarray(poly, dtype=np.float64).tobytes(), g, margin, corner_buffer)
+    more = _POLY_TRACK_MORE.get(key)
+    if more is None:
+        more = _polygon_track_more(poly, g, margin, extra, band, gx_lo, gy_lo, nx, ny, mask, edist)
+        entry_bytes = len(key[0]) + int(more.nbytes)
+        if entry_bytes <= _POLY_TRACK_MORE_BYTE_CAP:
+            _POLY_TRACK_MORE[key] = more
+            _POLY_TRACK_MORE_BYTES += entry_bytes
+            while (len(_POLY_TRACK_MORE) > _POLY_TRACK_MORE_CAP
+                   or _POLY_TRACK_MORE_BYTES > _POLY_TRACK_MORE_BYTE_CAP):
+                old_k, old_v = _POLY_TRACK_MORE.popitem(last=False)
+                _POLY_TRACK_MORE_BYTES -= len(old_k[0]) + int(old_v.nbytes)
+    else:
+        _POLY_TRACK_MORE.move_to_end(key)
+    if more.size:
+        mask[more] = True
+    return gx_lo, gy_lo, nx, mask
+
+
 def _rasterize_polygon(poly_points, coord: GridCoord, margin: float, clip_bounds=None):
     """Compat wrapper: :func:`_rasterize_polygon_box` with the gx/gy meshgrid
     materialized, as ``(gx_flat, gy_flat, inside, edge_dist)`` (or four ``None``
@@ -4439,13 +4609,20 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
         expanded_layers = expand_pad_layers(pad.layers, config.layers)
         clr_groups = _clr_groups(expanded_layers)
         on_copper = any(l.endswith('.Cu') for l in expanded_layers)
-        via_margin = config.via_size / 2 + _via_clr(expanded_layers) + extra_clearance
+        poly_corner_buffer, via_margin = polygon_pad_stamp_params(
+            config, _via_clr(expanded_layers), extra_clearance)
 
         def _emit(poly, m, via_pass, layer_idxs=None):
-            gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, m)
-            if inside is None:
-                return
-            mask = inside | (edist <= m - GRID_TIE_EPS)
+            if via_pass:
+                gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, m)
+                if inside is None:
+                    return
+                mask = inside | (edist <= m - GRID_TIE_EPS)
+            else:
+                _raster = polygon_pad_track_mask(poly, coord, m, poly_corner_buffer)
+                if _raster is None:
+                    return
+                gx_lo, gy_lo, nx, mask = _raster
             if not mask.any():
                 return
             gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)

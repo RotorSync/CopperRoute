@@ -5598,25 +5598,240 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                                           clearance: float = 0.1,
                                           net_clearances=None,
                                           board_edge_clearance: float = 0.0,
-                                          config=None):
+                                          config=None,
+                                          kicad_epsilon: bool = False):
     """Build an exact segment-clearance predicate matching smooth_octolinear_chains
     and check_drc: pairwise netclass, .kicad_dru layer & track rules (#498/#735),
     NPTH / per-hole floor (#1038/#760), board outline + NPTH slots (#448), and
-    native / net-filtered / user keepouts."""
+    native / net-filtered / user keepouts.
+
+    When ``kicad_epsilon=True`` (upstream bbee78f10), clearance shortfalls on
+    foreign copper, foreign holes, and board edges are graded with KiCad's
+    whole-nanometre 500 nm epsilon (``net_queries.kicad_grades_shortfall``)
+    instead of the private 1e-4 mm tolerance. Off-board containment and
+    keepout vetoes remain unconditional.
+    """
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist, _seg_foreign_hole_dist,
                                       _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
+    from kicad_parser import Pad as _PadCls
     from check_drc import (board_edge_geometry, _point_on_board,
                            _segment_to_rings_distance,
-                           npth_slot_capsules, segment_to_npth_slots_distance)
+                           npth_slot_capsules, segment_to_npth_slots_distance,
+                           _expand_cu, segment_pad_gap, SpatialIndex,
+                           graphic_own_pad_nets)
+    from geometry_utils import (segment_to_segment_distance as _seg_seg_dist_c,
+                                point_to_segment_distance as _pt_seg_dist_c,
+                                via_on_layer as _via_on_layer_c)
     from obstacle_map import (resolve_hole_clearance,
                               point_in_polygon,
                               point_to_polygon_edge_distance)
     from net_keepouts import binds as _nk_binds
+    from net_queries import kicad_grades_shortfall
+
+    if net_clearances is None and config is not None:
+        net_clearances = getattr(config, 'net_clearances', None)
+
+    def _dist_ok(measured: float, required: float) -> bool:
+        if kicad_epsilon:
+            return not kicad_grades_shortfall(required - measured)
+        return measured >= required - 1e-4
 
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE,
                    resolve_hole_clearance(pcb_data, config))
+    _cfg_max_seg_hw = max(
+        (getattr(config, 'track_width', 0.0) or 0.0) if config is not None else 0.0,
+        max((getattr(config, 'power_net_widths', None) or {}).values(), default=0.0)
+        if config is not None else 0.0,
+        max((getattr(config, 'net_track_widths', None) or {}).values(), default=0.0)
+        if config is not None else 0.0,
+        max((getattr(config, 'netclass_width_floors', None) or {}).values(), default=0.0)
+        if config is not None else 0.0,
+        max((getattr(config, 'layer_widths', None) or {}).values(), default=0.0)
+        if config is not None else 0.0,
+        max((getattr(config, 'coplanar_layer_widths', None) or {}).values(), default=0.0)
+        if config is not None else 0.0,
+        max((w for d in (getattr(config, 'net_layer_widths', None) or {}).values()
+             for w in (d or {}).values()), default=0.0)
+        if config is not None else 0.0,
+    ) / 2.0
+    _init_seg_hw = max(
+        _cfg_max_seg_hw,
+        max(((getattr(s, 'width', 0.0) or 0.0)
+             for s in (getattr(pcb_data, 'segments', None) or ())),
+            default=0.0) / 2.0,
+    )
+    _live_radii_box = [None]
+
+    def _current_seg_tok():
+        _segs_now = getattr(pcb_data, 'segments', None) or ()
+        _vias_now = getattr(pcb_data, 'vias', None) or ()
+        _shead = _segs_now[0] if _segs_now else None
+        _stail = _segs_now[-1] if _segs_now else None
+        _vtail = _vias_now[-1] if _vias_now else None
+        return (
+            getattr(pcb_data, '_copper_epoch', 0),
+            id(_segs_now),
+            len(_segs_now),
+            id(_shead) if _shead is not None else 0,
+            id(_stail) if _stail is not None else 0,
+            (_stail.start_x, _stail.start_y, _stail.end_x, _stail.end_y,
+             _stail.layer, _stail.width, _stail.net_id) if _stail is not None else None,
+            id(_vias_now),
+            len(_vias_now),
+            id(_vtail) if _vtail is not None else 0,
+            (_vtail.x, _vtail.y, _vtail.size, _vtail.net_id) if _vtail is not None else None,
+            id(getattr(pcb_data, '_foreign_seg_arr_cache', None)),
+        )
+
+    def _live_cu_radii():
+        _tok = _current_seg_tok()
+        if _live_radii_box[0] is not None and _live_radii_box[0][0] == _tok:
+            return _live_radii_box[0][1], _live_radii_box[0][2]
+        _segs_now = getattr(pcb_data, 'segments', None) or ()
+        _vias_now = getattr(pcb_data, 'vias', None) or ()
+        _seg_hw = max(
+            _cfg_max_seg_hw,
+            max(((getattr(s, 'width', 0.0) or 0.0) for s in _segs_now), default=0.0) / 2.0,
+        )
+        _via_r = max(((getattr(v, 'size', 0.0) or 0.0) for v in _vias_now), default=0.0) / 2.0
+        _live_radii_box[0] = (_tok, _seg_hw, _via_r)
+        return _seg_hw, _via_r
+    # Pads whose local/footprint clearance override is raised by board_min
+    # (rules.min_clearance): _seg_foreign_pad_dist only reads raw local_clearance,
+    # so index them in a spatial grid for O(1) per-segment lookup without scanning
+    # distant pads. Also track _max_any_pad_ovc across all pads (raw + floored).
+    _floored_idx = None
+    _floored_ovc = {}
+    _cu_all = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+                   or (getattr(config, 'layers', ()) if config is not None else ()) or ())
+    _max_fl_ovc = 0.0
+    _max_any_pad_ovc = 0.0
+    if config is not None and hasattr(config, 'pad_override_clearance'):
+        _fl_items = []
+        for _pnid, _plist in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
+            for _p in _plist:
+                if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                _ovc = config.pad_override_clearance(0.0, _p)
+                if _ovc > _max_any_pad_ovc:
+                    _max_any_pad_ovc = _ovc
+                _raw_lc = getattr(_p, 'local_clearance', 0.0) or 0.0
+                if _ovc > _raw_lc + 1e-9:
+                    _plys = _expand_cu(_p.layers or [], _cu_all)
+                    if _plys:
+                        _fl_items.append((_p, _pnid, _plys, _ovc))
+                        if _ovc > _max_fl_ovc:
+                            _max_fl_ovc = _ovc
+        if _fl_items:
+            _floored_idx = SpatialIndex(cell_size=max(2.0, _max_fl_ovc + _init_seg_hw + 0.25))
+            for _p, _pnid, _plys, _ovc in _fl_items:
+                _floored_idx.add_pad(_p, _pnid, _plys)
+                _floored_ovc[id(_p)] = _ovc
+    else:
+        for _plist in (getattr(pcb_data, 'pads_by_net', None) or {}).values():
+            for _p in _plist:
+                _raw_lc = getattr(_p, 'local_clearance', 0.0) or 0.0
+                if _raw_lc > _max_any_pad_ovc:
+                    _max_any_pad_ovc = _raw_lc
+
+    def _idx_nearby_objs(idx, x1, y1, x2, y2, layer, kind_cls=None,
+                         all_layers=False, reach_mm=None):
+        """O(1) spatial query across every cell the segment crosses +-k cells."""
+        _q = Segment(x1, y1, x2, y2, 0.0, layer, 0)
+        base_cells = idx._get_segment_cells(_q)
+        store = idx.all_layer_cells if all_layers else idx.cells_by_layer[layer]
+        k = (int(math.floor(reach_mm * idx.inv_cell_size)) + 1
+             if reach_mm is not None and reach_mm > 0.0 else 1)
+        seen_ids = set()
+        visited = set()
+        out = []
+        for cx, cy in base_cells:
+            for dx in range(-k, k + 1):
+                for dy in range(-k, k + 1):
+                    cell = (cx + dx, cy + dy)
+                    if cell in visited:
+                        continue
+                    visited.add(cell)
+                    for obj, onid in store.get(cell, ()):
+                        if kind_cls is not None and not isinstance(obj, kind_cls):
+                            continue
+                        oid = id(obj)
+                        if oid not in seen_ids:
+                            seen_ids.add(oid)
+                            out.append((obj, onid))
+        return out
+
+    # Coupled-pair rules (.kicad_dru AB.isCoupledDiffPair()): resolve both
+    # tightening (> eff) AND relaxing (< eff) partner rules for pads, tracks,
+    # and vias using spatial indexes so distant partner pads never incur scans.
+    _rules = getattr(config, 'rules', None) if config is not None else None
+    _coupled_partner = {}
+    _coupled_pads_idx = None
+    _relax_idx_box = [None]
+    _own_pad_nets_box = [None]
+    if _rules is not None and hasattr(_rules, 'has_coupled_rules') and _rules.has_coupled_rules():
+        from design_rules import match_dp_suffix
+        _by_name = {n.name: nid for nid, n in (getattr(pcb_data, 'nets', None) or {}).items()
+                    if getattr(n, 'name', None)}
+        for _nm, _nid in _by_name.items():
+            _m_dp = match_dp_suffix(_nm)
+            if _m_dp[0] and _m_dp[1] in _by_name:
+                _coupled_partner[_nid] = _by_name[_m_dp[1]]
+        _cp_pad_items = []
+        for _pnid in set(_coupled_partner.values()):
+            for _p in (getattr(pcb_data, 'pads_by_net', None) or {}).get(_pnid, ()):
+                if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                _plys = _expand_cu(_p.layers or [], _cu_all)
+                if _plys:
+                    _cp_pad_items.append((_p, _pnid, _plys))
+        if _cp_pad_items:
+            _coupled_pads_idx = SpatialIndex(
+                cell_size=max(2.0, _max_any_pad_ovc + _init_seg_hw + 0.25))
+            for _p, _pnid, _plys in _cp_pad_items:
+                _coupled_pads_idx.add_pad(_p, _pnid, _plys)
+
+    def _get_own_pad_nets():
+        if _own_pad_nets_box[0] is None:
+            _own_pad_nets_box[0] = graphic_own_pad_nets(pcb_data)
+        return _own_pad_nets_box[0]
+
+    _cp_max_rule = max(
+        (c['min'] for r in (getattr(_rules, 'rules', None) or ())
+         for c in (getattr(r, 'constraints', {}).get('clearance'),)
+         if isinstance(c, dict) and c.get('min') is not None),
+        default=0.0,
+    )
+
+    def _get_relax_idx():
+        _seg_tok = _current_seg_tok()
+        if _relax_idx_box[0] is not None and _relax_idx_box[0][0] == _seg_tok:
+            return _relax_idx_box[0][1]
+        _segs_now = getattr(pcb_data, 'segments', None) or ()
+        _vias_now = getattr(pcb_data, 'vias', None) or ()
+        _cur_seg_hw, _cur_via_r = _live_cu_radii()
+        _max_c = max(
+            clearance,
+            _max_any_pad_ovc,
+            _cp_max_rule,
+            max((net_clearances or {}).values(), default=0.0),
+            max((getattr(config, 'layer_clearances', None) or {}).values(), default=0.0)
+            if config is not None else 0.0,
+            max((_trk_clr or {}).values(), default=0.0),
+        )
+        idx = SpatialIndex(cell_size=max(2.0, _max_c + 2.0 * max(_cur_seg_hw, _cur_via_r) + 0.25))
+        for _pnid, _plist in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
+            for _p in _plist:
+                if getattr(_p, 'pad_type', '') != 'np_thru_hole':
+                    idx.add_pad(_p, _pnid, _expand_cu(_p.layers or [], _cu_all))
+        for _s in _segs_now:
+            idx.add_segment(_s, _s.net_id)
+        for _v in _vias_now:
+            idx.add_via(_v, _v.net_id)
+        _relax_idx_box[0] = (_seg_tok, idx)
+        return idx
 
     def eff_clr(nid):
         if not net_clearances:
@@ -5641,17 +5856,19 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
     _slot_caps = npth_slot_capsules(pcb_data)
 
     def edge_clears(x1, y1, x2, y2, w):
-        required = _edge_clr + w / 2.0 - 1e-4
-        if _slot_caps and segment_to_npth_slots_distance(_slot_caps, x1, y1, x2, y2) < required:
+        required = _edge_clr + w / 2.0
+        if _slot_caps and not _dist_ok(
+            segment_to_npth_slots_distance(_slot_caps, x1, y1, x2, y2), required
+        ):
             return False
         if edge_rings:
             if not _point_on_board(x1, y1, edge_outer, edge_cutouts) or \
                not _point_on_board(x2, y2, edge_outer, edge_cutouts):
                 return False
-            return _segment_to_rings_distance(x1, y1, x2, y2, edge_rings) >= required
+            return _dist_ok(_segment_to_rings_distance(x1, y1, x2, y2, edge_rings), required)
         if board_bounds:
             min_x, min_y, max_x, max_y = board_bounds
-            return all(min(x - min_x, max_x - x, y - min_y, max_y - y) >= required
+            return all(_dist_ok(min(x - min_x, max_x - x, y - min_y, max_y - y), required)
                        for x, y in ((x1, y1), (x2, y2)))
         return True
 
@@ -5723,24 +5940,158 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
 
     def clears(x1, y1, x2, y2, layer, net_id, w):
         eff = pair_base(net_id, layer)
-        win = _scan_window(pcb_data, eff + w / 2.0, net_clearances, _trk_clr)
-        pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                                   base_clearance=eff, net_clearances=net_clearances,
-                                   window=win)
-        if pd < eff + w / 2.0 - 1e-4:
-            return False
-        sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                                   net_clearances=net_clearances, base_clearance=eff,
-                                   track_clearances=_trk_clr)
-        if sd < eff + w / 2.0 - 1e-4:
-            return False
-        vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                                   net_clearances=net_clearances, base_clearance=eff)
-        if vd < eff + w / 2.0 - 1e-4:
-            return False
+        req_cu = eff + w / 2.0
+        # #498: an explicit per-layer clearance rule replaces net-class rules on
+        # that layer, so do not re-apply foreign net_clearances excess on top.
+        eff_nc = (None if (config is not None
+                           and layer in (getattr(config, 'layer_clearances', None) or ()))
+                  else net_clearances)
+        win = _scan_window(pcb_data, req_cu, eff_nc, _trk_clr)
+        _partner = _coupled_partner.get(net_id)
+        _cp_pt_v = _cp_tt_v = _cp_vt_v = None
+        if _partner is not None:
+            _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('pad', 'track'))
+            if _c is None:
+                _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'pad'))
+            _cp_pt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+            _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'track'))
+            _cp_tt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+            _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('via', 'track'))
+            if _c is None:
+                _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'via'))
+            _cp_vt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+
+        _cur_seg_hw, _cur_via_r = _live_cu_radii()
+        _pair_eff = (max(eff, eff_nc.get(_partner, eff))
+                     if (_partner is not None and eff_nc) else eff)
+        _pair_tt_eff = (max(_pair_eff, _trk_clr.get(_partner, 0.0))
+                        if (_partner is not None and _trk_clr) else _pair_eff)
+
+        # Pad clearance: if a coupled pad-track rule RELAXES _pair_eff for _partner,
+        # grade non-partner pads via _get_relax_idx() and partner pads at _cp_pt_v.
+        if _partner is not None and _cp_pt_v is not None and _cp_pt_v < _pair_eff - 1e-9:
+            _ridx = _get_relax_idx()
+            _pad_reach = max(eff, _max_any_pad_ovc, max((eff_nc or {}).values(), default=0.0)) + w / 2.0
+            for _p, _pnid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, _PadCls,
+                                              reach_mm=_pad_reach):
+                if _pnid == net_id or _pnid == _partner:
+                    continue
+                _pbase = max(eff, eff_nc.get(_pnid, eff)) if eff_nc else eff
+                _pclr = (config.pad_override_clearance(_pbase, _p)
+                         if (config is not None and hasattr(config, 'pad_override_clearance'))
+                         else max(_pbase, getattr(_p, 'local_clearance', 0.0) or 0.0))
+                if not _dist_ok(segment_pad_gap(x1, y1, x2, y2, _p), _pclr + w / 2.0):
+                    return False
+        else:
+            pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                                       base_clearance=eff, net_clearances=eff_nc,
+                                       window=win)
+            if not _dist_ok(pd, req_cu):
+                return False
+            if _floored_idx is not None:
+                _fl_reach = _max_fl_ovc + w / 2.0
+                for _p, _pnid in _idx_nearby_objs(_floored_idx, x1, y1, x2, y2, layer, _PadCls,
+                                                  reach_mm=_fl_reach):
+                    if _pnid == net_id:
+                        continue
+                    _ovc = _floored_ovc.get(id(_p))
+                    if _ovc is not None:
+                        if not _dist_ok(segment_pad_gap(x1, y1, x2, y2, _p), _ovc + w / 2.0):
+                            return False
+        if _partner is not None and _cp_pt_v is not None and _coupled_pads_idx is not None:
+            _cp_reach = max(_cp_pt_v, _max_any_pad_ovc) + w / 2.0
+            for _p, _pnid in _idx_nearby_objs(_coupled_pads_idx, x1, y1, x2, y2, layer, _PadCls,
+                                              reach_mm=_cp_reach):
+                if _pnid != _partner:
+                    continue
+                _req_p = config.pad_override_clearance(_cp_pt_v, _p) + w / 2.0
+                if not _dist_ok(segment_pad_gap(x1, y1, x2, y2, _p), _req_p):
+                    return False
+
+        # Track clearance: _seg_foreign_seg_dist also includes vias in its array,
+        # so take the indexed segment-only path whenever EITHER track-track OR
+        # via-track relaxes the pair's ordinary clearance for _partner!
+        _tt_relaxed = (_partner is not None and _cp_tt_v is not None and _cp_tt_v < _pair_tt_eff - 1e-9)
+        _vt_relaxed = (_partner is not None and _cp_vt_v is not None and _cp_vt_v < _pair_tt_eff - 1e-9)
+        if _tt_relaxed or _vt_relaxed:
+            _ridx = _get_relax_idx()
+            _own_gn = _get_own_pad_nets()
+            _trk_reach = (max(eff, max((eff_nc or {}).values(), default=0.0),
+                              max((_trk_clr or {}).values(), default=0.0))
+                          + w / 2.0 + _cur_seg_hw)
+            for _os, _onid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, Segment,
+                                               reach_mm=_trk_reach):
+                if _onid == net_id or (_tt_relaxed and _onid == _partner):
+                    continue
+                if getattr(_os, 'graphic', False) and net_id in _own_gn.get(id(_os), ()):
+                    continue
+                _tclr = max(eff, eff_nc.get(_onid, eff)) if eff_nc else eff
+                if _trk_clr:
+                    _tclr = max(_tclr, _trk_clr.get(_onid, 0.0))
+                _req_s = _tclr + w / 2.0 + (_os.width or 0.0) / 2.0
+                _ds = _seg_seg_dist_c(x1, y1, x2, y2, _os.start_x, _os.start_y,
+                                      _os.end_x, _os.end_y)
+                if not _dist_ok(_ds, _req_s):
+                    return False
+        else:
+            sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                                       net_clearances=eff_nc, base_clearance=eff,
+                                       track_clearances=_trk_clr,
+                                       window=win + max(_cur_seg_hw, _cur_via_r),
+                                       exact=(True if kicad_epsilon else None))
+            if not _dist_ok(sd, req_cu):
+                return False
+        if _partner is not None and _cp_tt_v is not None:
+            _ridx = _get_relax_idx()
+            _own_gn = _get_own_pad_nets()
+            _cp_tt_reach = _cp_tt_v + w / 2.0 + _cur_seg_hw
+            for _os, _onid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, Segment,
+                                               reach_mm=_cp_tt_reach):
+                if _onid != _partner:
+                    continue
+                if getattr(_os, 'graphic', False) and net_id in _own_gn.get(id(_os), ()):
+                    continue
+                _req_s = _cp_tt_v + w / 2.0 + (_os.width or 0.0) / 2.0
+                _ds = _seg_seg_dist_c(x1, y1, x2, y2, _os.start_x, _os.start_y,
+                                      _os.end_x, _os.end_y)
+                if not _dist_ok(_ds, _req_s):
+                    return False
+
+        # Via clearance: handle relaxing coupled via-track rule cleanly too.
+        if _vt_relaxed:
+            _ridx = _get_relax_idx()
+            _via_reach = max(eff, max((eff_nc or {}).values(), default=0.0)) + w / 2.0 + _cur_via_r
+            for _ov, _onid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, Via,
+                                               all_layers=True, reach_mm=_via_reach):
+                if _onid == net_id or _onid == _partner or not _via_on_layer_c(_ov, layer):
+                    continue
+                _vclr = max(eff, eff_nc.get(_onid, eff)) if eff_nc else eff
+                _req_v = _vclr + w / 2.0 + (_ov.size or 0.0) / 2.0
+                _dv = _pt_seg_dist_c(_ov.x, _ov.y, x1, y1, x2, y2)
+                if not _dist_ok(_dv, _req_v):
+                    return False
+        else:
+            vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                                       net_clearances=eff_nc, base_clearance=eff,
+                                       window=win + _cur_via_r)
+            if not _dist_ok(vd, req_cu):
+                return False
+        if _partner is not None and _cp_vt_v is not None:
+            _ridx = _get_relax_idx()
+            _cp_vt_reach = _cp_vt_v + w / 2.0 + _cur_via_r
+            for _ov, _onid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, Via,
+                                               all_layers=True, reach_mm=_cp_vt_reach):
+                if _onid != _partner or not _via_on_layer_c(_ov, layer):
+                    continue
+                _req_v = _cp_vt_v + w / 2.0 + (_ov.size or 0.0) / 2.0
+                _dv = _pt_seg_dist_c(_ov.x, _ov.y, x1, y1, x2, y2)
+                if not _dist_ok(_dv, _req_v):
+                    return False
+        hole_req = npth_clr + w / 2.0
+        hole_win = _scan_window(pcb_data, hole_req, None, None) + _cur_via_r
         hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                    base_clearance=npth_clr)
-        if hd < npth_clr + w / 2.0 - 1e-4:
+                                    window=hole_win, base_clearance=npth_clr)
+        if not _dist_ok(hd, hole_req):
             return False
         if not edge_clears(x1, y1, x2, y2, w):
             return False
@@ -7199,6 +7550,10 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
     clears = _make_exact_segment_clearance_checker(
         pcb_data, clearance=clearance, net_clearances=net_clearances,
         board_edge_clearance=board_edge_clearance, config=config)
+    clears_stationary = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clearance, net_clearances=net_clearances,
+        board_edge_clearance=board_edge_clearance, config=config,
+        kicad_epsilon=True)
     with _trust_foreign_seg_cache(pcb_data):
 
         routed_seg_ids = set()
@@ -7259,6 +7614,12 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
 
         def _clears_w(x1, y1, x2, y2, layer, net_id, w):
             return clears(x1, y1, x2, y2, layer, net_id, w + _SAFETY_MARGIN)
+
+        def _clears_w_stationary(x1, y1, x2, y2, layer, net_id, w):
+            # Stationary width restoration graded at KiCad's 500 nm DRC epsilon
+            # on the actual written width (upstream bbee78f10); centerline
+            # micro-shifts and bevels keep _clears_w's extra safety margin.
+            return clears_stationary(x1, y1, x2, y2, layer, net_id, w)
 
         _SHIFT_OFFSETS = (0.03, -0.03, 0.06, -0.06, 0.09, -0.09, 0.12, -0.12, 0.15, -0.15)
 
@@ -7456,8 +7817,8 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                     continue
 
                 # Fast path 1: whole segment clears at full target width!
-                if _clears_w(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
-                             seg.layer, net_id, target_w):
+                if _clears_w_stationary(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                                        seg.layer, net_id, target_w):
                     if id(seg) in routed_seg_ids or results is None:
                         seg.width = target_w
                     else:
@@ -7501,8 +7862,8 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                     # Short segment: try intermediate stepped widths whole
                     best_w = cur_w
                     for w_try in ladder[1:]:
-                        if _clears_w(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
-                                     seg.layer, net_id, w_try):
+                        if _clears_w_stationary(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                                                seg.layer, net_id, w_try):
                             best_w = w_try
                             break
                     if best_w > cur_w + 0.01:
@@ -7528,7 +7889,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                     x1, y1 = pts[k + 1]
                     chosen_w = cur_w
                     for w_try in ladder:
-                        if _clears_w(x0, y0, x1, y1, seg.layer, net_id, w_try):
+                        if _clears_w_stationary(x0, y0, x1, y1, seg.layer, net_id, w_try):
                             chosen_w = w_try
                             break
                     pc_widths.append(chosen_w)
@@ -9144,12 +9505,12 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
         _foreign_pad_arrays(pcb_data, s.layer)
     # CUSTOM (polygon) pads are kept out of the rounded-rect arrays and get the
     # exact check_drc outline distance instead (the bbox model both manufactured
-    # phantom grazes and mis-sized real ones). The away direction uses the
-    # closest point on the pad's bbox as a proxy; the shifted result is
-    # re-validated with the exact kernels, so an imperfect direction can only
-    # make the shift fail, never ship a graze.
+    # phantom grazes and mis-sized real ones). The away direction is from the
+    # nearest point of the polygons' copper (upstream b1ba6647a): for a pad
+    # drawn off its anchor, the anchor-centered bbox held the grazing track
+    # itself and produced a zero-length direction.
     if _custom:
-        from check_drc import point_to_pad_distance as _p2pd
+        from check_drc import point_to_pad_distance as _p2pd, _nearest_point_on_polys
         for _cnid, _cpad in _custom:
             if _cnid == net_id:
                 continue
@@ -9164,8 +9525,8 @@ def _seg_worst_offender(pcb_data, net_id, s, clearance, net_clearances=None,
             for _i in range(len(sx)):
                 _d = _p2pd(float(sx[_i]), float(sy[_i]), _cpad) - _exc
                 if best is None or (required - _d) > best[0]:
-                    _qx = min(max(float(sx[_i]), _cpad.global_x - _ex), _cpad.global_x + _ex)
-                    _qy = min(max(float(sy[_i]), _cpad.global_y - _ey), _cpad.global_y + _ey)
+                    _qx, _qy = _nearest_point_on_polys(float(sx[_i]), float(sy[_i]),
+                                                       _cpad.polygons)
                     consider(_d, _i, _qx, _qy)
     if cx.size:
         # Per-pad local/footprint clearance overrides (#326): widen the window

@@ -979,8 +979,11 @@ def _calculate_parallel_extension(p_stub, n_stub, p_route, n_route, stub_dir, p_
 
 def _routing_copper_layers(pcb_data, config) -> List[str]:
     """Copper layer names for check_drc's pad/via layer-wildcard expansion: the
-    board's copper segment layers unioned with the configured routing layers."""
-    layers = {s.layer for s in pcb_data.segments if s.layer.endswith('.Cu')}
+    board's copper stack and segment layers unioned with the configured routing layers."""
+    layers = {s.layer for s in (getattr(pcb_data, 'segments', None) or ()) if s.layer.endswith('.Cu')}
+    bi = getattr(pcb_data, 'board_info', None)
+    if bi is not None:
+        layers.update(l for l in (getattr(bi, 'copper_layers', None) or ()) if l.endswith('.Cu'))
     layers.update(config.layers)
     return list(layers)
 
@@ -2513,7 +2516,7 @@ def _try_route_direction(src, tgt, pcb_data, config, obstacles, base_obstacles,
     # Route using pose-based A* with Dubins heuristic
     # Use 8x iterations for diff pairs due to larger pose-based search space
     # Pass via spacing in grid units so router can check P/N via positions
-    via_spacing_grid = max(1, int(via_spacing / config.grid_step + 0.5))
+    via_spacing_grid = _via_probe_cells(via_spacing, config)
     max_iters = max_iterations_override if max_iterations_override is not None else config.max_iterations * 8
 
     # Try angle combinations - only during probe phase (max_iterations_override set)
@@ -2912,6 +2915,468 @@ def _connector_grazes_foreign_copper(new_segments, pcb_data, p_net_id, n_net_id,
             if d < need:
                 return ('track', o, seg, need - d)
     return None
+
+
+# #2077 (upstream dd557647c): grade P/N transition vias at their exact physical
+# landing coordinates to KiCad's 500 nm epsilon. The pose router clears via
+# sites in whole grid cells off the centreline, whereas _process_via_positions
+# places vias at the exact _pair_via_offset, off-grid.
+_VIA_LANDING_TOL = 0.0005
+_VIA_SITE_ROUNDS = 4
+
+
+def _via_pad_clearance(pad, net_id: int, o_net: int, pad_cu, config, pcb_data=None) -> float:
+    """Resolve KiCad via-to-pad clearance using effective post-swap net ``o_net``.
+
+    Mirrors ``check_drc._pad_pair_cl(..., other_type='via')``: start from base +
+    net classes on ``(o_net, net_id)``, resolve per-layer rules across the shared
+    copper layers ``pad_cu``, apply an explicit ``('pad', 'via')`` coupled-pair
+    rule only when ``design_rules`` defines one on every shared layer (never the
+    via-via ``coupled_pair_clearances['stack']`` entry), then apply the pad's
+    local override.
+    """
+    eff = config.clearance
+    nc = getattr(config, 'net_clearances', None)
+    if nc:
+        a = nc.get(o_net)
+        if a is not None and a > eff:
+            eff = a
+        b = nc.get(net_id)
+        if b is not None and b > eff:
+            eff = b
+    dr = getattr(config, 'rules', None)
+    if dr is None and pcb_data is not None:
+        dr = getattr(pcb_data, 'design_rules', None)
+    has_lcl = bool(getattr(config, 'layer_clearances', None))
+    has_coupled = bool(dr is not None and o_net != net_id and dr.has_coupled_rules())
+    if pad_cu and (has_lcl or has_coupled):
+        layer_vals = []
+        for l in pad_cu:
+            lv = config.layer_clearance(l, eff) if has_lcl else eff
+            if has_coupled:
+                c = dr.coupled_pair_clearance(o_net, net_id, l, ('pad', 'via'))
+                if c is not None:
+                    lv = c.kicad_min
+            layer_vals.append(lv)
+        eff = max(layer_vals)
+    return config.pad_override_clearance(eff, pad)
+
+
+def _via_item_shortfall(x, y, via, kind, obj, config, routing_layers, own=(),
+                        hc_override: float = 0.0, obj_net_id: Optional[int] = None,
+                        pcb_data=None):
+    """mm by which ``via`` (its size, drill, net and layer span), laid at
+    (x, y), falls short of check_drc / KiCad clearance against one board item
+    (``kind`` in {'via', 'pad', 'track', 'filled_graphic'}), or 0.0 (upstream dd557647c).
+    """
+    from check_drc import point_to_pad_distance, _expand_cu
+    from geometry_utils import via_on_layer, point_to_segment_distance
+
+    h2h = max(getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0, 0.0)
+    hc = max(hc_override or 0.0,
+             getattr(config, 'via_hole_clearance', 0.0) or 0.0,
+             getattr(config, 'hole_clearance', 0.0) or 0.0)
+    net_id = via.net_id
+    o_net = obj.net_id if obj_net_id is None else obj_net_id
+    r, dr = via.size / 2.0, (via.drill or 0.0) / 2.0
+    short = 0.0
+
+    if kind == 'via':
+        if obj is via:
+            return short
+        shared_layers = [l for l in routing_layers
+                         if via_on_layer(obj, l) and via_on_layer(via, l)]
+        if not shared_layers:
+            return short
+        d = math.hypot(x - obj.x, y - obj.y)
+        odr = (getattr(obj, 'drill', 0.0) or 0.0) / 2.0
+        osz = (getattr(obj, 'size', 0.0) or 0.0) / 2.0
+        if o_net != net_id:
+            _rules = getattr(config, 'rules', None)
+            if _rules is None and pcb_data is not None:
+                _rules = getattr(pcb_data, 'design_rules', None)
+            if _rules is not None and _rules.has_coupled_rules():
+                nc = getattr(config, 'net_clearances', None)
+                base_c = config.clearance
+                if nc:
+                    _a = nc.get(net_id)
+                    if _a is not None and _a > base_c:
+                        base_c = _a
+                    _b = nc.get(o_net)
+                    if _b is not None and _b > base_c:
+                        base_c = _b
+                vals = []
+                for l in shared_layers:
+                    c = _rules.coupled_pair_clearance(net_id, o_net, l, ('via', 'via'))
+                    if c is None:
+                        c = _rules.coupled_pair_clearance(o_net, net_id, l, ('via', 'via'))
+                    vals.append(c.kicad_min if c is not None
+                                else config.layer_clearance(l, base_c))
+                clr = max(vals)
+            else:
+                clr = max(config.pair_clearance(net_id, o_net, layer=l)
+                          for l in shared_layers)
+            short = max(short, r + osz + clr - d)
+            if hc > 0:
+                short = max(short, dr + hc + osz - d, odr + hc + r - d)
+        # Diff-pair emission always appends a new physical Via (never reuses
+        # an existing barrel), so grade drill spacing unconditionally.
+        if odr > 0:
+            short = max(short, dr + odr + h2h - d)
+        return short
+
+    if kind == 'pad':
+        pad = obj
+        pad_cu_all = [l for l in _expand_cu(pad.layers or [], routing_layers)
+                      if l.endswith('.Cu')]
+        pad_has_cu = (pad.pad_type != 'np_thru_hole') and bool(pad_cu_all)
+        if pad.drill and pad.drill > 0:
+            from kicad_parser import pad_drill_capsule
+            (ax, ay), (bx, by), prad = pad_drill_capsule(pad)
+            dh = point_to_segment_distance(x, y, ax, ay, bx, by)
+            # Evaluate drill capsule BEFORE copper-layer filtering so copperless
+            # holes (e.g. layers=['F.Mask']) are still graded, and never waive
+            # same-net drill spacing for newly emitted diff-pair vias.
+            short = max(short, dr + prad + h2h - dh)
+            # An NPTH milled slot is board edge; KiCad grades copper_edge_clearance
+            # net-independently (same-net included).
+            if pad.pad_type == 'np_thru_hole' and math.hypot(bx - ax, by - ay) > 1e-9:
+                edge_c = getattr(config, 'board_edge_clearance', 0.0) or 0.0
+                if edge_c <= 0.0:
+                    edge_c = getattr(config, 'clearance', 0.0) or 0.0
+                if edge_c > 0.0:
+                    short = max(short, r + prad + edge_c - dh)
+            if o_net != net_id:
+                local_c = getattr(pad, 'local_clearance', 0.0) or 0.0
+                if not pad_has_cu:
+                    # Copperless hole (NPTH or drilled pad declaring no copper layers):
+                    # grade via copper against the hole wall just like check_drc.
+                    clr = config.pair_clearance(net_id, o_net, kind='stack')
+                    hole_c = max(local_c, clr, hc) if local_c > 0 else max(clr, hc)
+                    short = max(short, r + prad + hole_c - dh)
+                elif min(pad.size_x, pad.size_y) < pad.drill - 1e-9:
+                    # Exposed plated hole (copper narrower than drill): grade
+                    # via copper against the drill capsule like check_drc.
+                    clr = config.pair_clearance(net_id, o_net, kind='stack')
+                    exp_c = max(local_c, clr, hc) if local_c > 0 else max(clr, hc)
+                    short = max(short, r + prad + exp_c - dh)
+                elif local_c > 0:
+                    short = max(short, r + prad + local_c - dh)
+        if not pad_has_cu or o_net == net_id:
+            return short
+        pad_cu = [l for l in pad_cu_all if via_on_layer(via, l)]
+        if not pad_cu:
+            return short
+        pc = _via_pad_clearance(pad, net_id, o_net, pad_cu, config, pcb_data=pcb_data)
+        dp = point_to_pad_distance(x, y, pad)
+        short = max(short, r + pc - dp)
+        if hc > 0:
+            short = max(short, dr + hc - dp)
+        return short
+
+    if kind == 'filled_graphic':
+        sh = obj
+        if (sh.layer not in routing_layers or not via_on_layer(via, sh.layer)
+                or (o_net and o_net == net_id)):
+            return short
+        clr = config.pair_clearance(net_id, o_net, sh.layer)
+        if sh.circle is not None:
+            cx, cy, cr = sh.circle
+            hw_c = max(
+                ((getattr(m, 'drawn_width', None)
+                  if getattr(m, 'drawn_width', None) is not None
+                  else (getattr(m, 'width', 0.0) or 0.0))
+                 for m in (sh.members or ())),
+                default=0.0,
+            ) / 2.0
+            return max(short, clr + r + (cr + hw_c - math.hypot(x - cx, y - cy)))
+        if not sh.contains(x, y):
+            return short
+        bd = sh.boundary_distance(x, y)
+        return max(short, clr + bd + r)
+
+    # Track (or graphic stroke) on a layer the via spans
+    if (o_net == net_id or not obj.layer.endswith('.Cu')
+            or not via_on_layer(via, obj.layer)):
+        return short
+    ow = getattr(obj, 'width', 0.0) or 0.0
+    d = point_to_segment_distance(x, y, obj.start_x, obj.start_y,
+                                  obj.end_x, obj.end_y) - ow / 2.0
+    clr = config.pair_clearance(net_id, o_net, obj.layer)
+    _rules = getattr(config, 'rules', None)
+    if _rules is None and pcb_data is not None:
+        _rules = getattr(pcb_data, 'design_rules', None)
+    if _rules is not None and o_net != net_id and _rules.has_coupled_rules():
+        c = _rules.coupled_pair_clearance(net_id, o_net, obj.layer, ('via', 'track'))
+        if c is not None:
+            clr = c.kicad_min
+    short = max(short, r + clr - d)
+    if hc > 0:
+        short = max(short, dr + hc - d)
+    return short
+
+
+def _effective_net_after_swap(net_id: int, x: float, y: float,
+                              p_net_id: int, n_net_id: int,
+                              p_swap_positions, n_swap_positions) -> int:
+    """Effective net ID after pending polarity swap relabeling, without mutating pcb_data."""
+    if not p_swap_positions and not n_swap_positions:
+        return net_id
+    pos = (round(x, 3), round(y, 3))
+    if net_id == p_net_id and p_swap_positions and pos in p_swap_positions:
+        return n_net_id
+    if net_id == n_net_id and n_swap_positions and pos in n_swap_positions:
+        return p_net_id
+    return net_id
+
+
+def _pending_swap_pad_overrides(pcb_data, swap_info) -> Dict[int, int]:
+    """Exact pad id -> post-swap net_id mapping mirroring ``apply_polarity_swap``."""
+    if not swap_info or pcb_data is None:
+        return {}
+    from net_queries import find_pad_nearest_to_position
+    p_net_id = swap_info['p_net_id']
+    n_net_id = swap_info['n_net_id']
+    p_pos = swap_info['p_pos']
+    n_pos = swap_info['n_pos']
+    pad_p = find_pad_nearest_to_position(pcb_data, p_net_id, p_pos[0], p_pos[1])
+    pad_n = find_pad_nearest_to_position(pcb_data, n_net_id, n_pos[0], n_pos[1])
+    if pad_p is not None and pad_n is not None:
+        return {id(pad_p): n_net_id, id(pad_n): p_net_id}
+    return {}
+
+
+def _pair_via_landing_conflicts(new_vias, pcb_data, p_net_id, n_net_id, config,
+                                p_swap_positions=None, n_swap_positions=None,
+                                pad_net_overrides=None, extra_segments=None):
+    """Every P/N via in ``new_vias`` that lands inside the clearance of a board
+    item or another newly emitted item, as [(via, kind, item, shortfall_mm,
+    effective_item_net_id)], worst item per via (upstream dd557647c).
+    """
+    own = (p_net_id, n_net_id)
+    pvias = [v for v in new_vias if v.net_id in own]
+    if not pvias or pcb_data is None:
+        return []
+    from obstacle_map import resolve_hole_clearance
+    from net_queries import kicad_grades_shortfall
+    from kicad_parser import pad_drill_capsule
+    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
+                           graphic_own_pad_nets)
+    routing_layers = _routing_copper_layers(pcb_data, config)
+    hc_resolved = resolve_hole_clearance(pcb_data, config) or 0.0
+    edge_clr = getattr(config, 'board_edge_clearance', 0.0) or 0.0
+    dr = getattr(config, 'rules', None)
+    if dr is None:
+        dr = getattr(pcb_data, 'design_rules', None)
+    coupled_max = 0.0
+    if dr is not None and dr.has_coupled_rules():
+        for _a, _b in ((p_net_id, n_net_id), (n_net_id, p_net_id)):
+            for _types in (('pad', 'via'), ('via', 'track'), ('track', 'via'), ('via', 'via')):
+                for _l in routing_layers:
+                    _c = dr.coupled_pair_clearance(_a, _b, _l, _types)
+                    if _c is not None and _c.kicad_min > coupled_max:
+                        coupled_max = _c.kicad_min
+    reach = max(config.max_pair_clearance(), coupled_max) + max(
+        getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0,
+        getattr(config, 'via_hole_clearance', 0.0) or 0.0,
+        getattr(config, 'hole_clearance', 0.0) or 0.0,
+        hc_resolved, edge_clr, 0.0)
+    pads = [p for ps in (getattr(pcb_data, 'pads_by_net', None) or {}).values()
+            for p in ps]
+    pad_overrides = pad_net_overrides or {}
+    board_segs = getattr(pcb_data, 'segments', None) or ()
+    has_graphics = any(getattr(s, 'graphic', False) for s in board_segs)
+    filled_shapes = filled_graphic_shapes(pcb_data) if has_graphics else []
+    own_pad_nets = (graphic_own_pad_nets(pcb_data, pad_net_overrides=pad_overrides)
+                    if has_graphics else {})
+    filled_lifts = {}
+    stroke_lifts = {}
+    if filled_shapes:
+        fps = getattr(pcb_data, 'footprints', None) or {}
+        for sh in filled_shapes:
+            lift = filled_graphic_lift_nets(sh, own_pad_nets, fps,
+                                            pad_net_overrides=pad_overrides)
+            filled_lifts[id(sh)] = lift
+            if lift:
+                for m in sh.members:
+                    stroke_lifts[id(m)] = stroke_lifts.get(id(m), frozenset()) | lift
+    out = []
+    for v in pvias:
+        worst = None
+        vr = v.size / 2.0 + reach
+
+        def _try(kind, item, x0, y0, x1, y1, ext, o_nid):
+            nonlocal worst
+            m = vr + ext
+            if (max(x0, x1) < v.x - m or min(x0, x1) > v.x + m
+                    or max(y0, y1) < v.y - m or min(y0, y1) > v.y + m):
+                return
+            s = _via_item_shortfall(v.x, v.y, v, kind, item, config,
+                                    routing_layers, own,
+                                    hc_override=hc_resolved, obj_net_id=o_nid,
+                                    pcb_data=pcb_data)
+            if kicad_grades_shortfall(s) and (worst is None or s > worst[3]):
+                worst = (v, kind, item, s, o_nid)
+
+        for o in (getattr(pcb_data, 'vias', None) or ()):
+            if o is v:
+                continue
+            o_nid = _effective_net_after_swap(
+                o.net_id, o.x, o.y, p_net_id, n_net_id,
+                p_swap_positions, n_swap_positions)
+            _try('via', o, o.x, o.y, o.x, o.y,
+                 (getattr(o, 'size', 0.0) or 0.0) / 2.0, o_nid)
+        for o in new_vias:
+            if o is v:
+                continue
+            _try('via', o, o.x, o.y, o.x, o.y,
+                 (getattr(o, 'size', 0.0) or 0.0) / 2.0, o.net_id)
+        for p in pads:
+            o_nid = pad_overrides.get(id(p), p.net_id)
+            px0 = px1 = p.global_x
+            py0 = py1 = p.global_y
+            prad = 0.0
+            if p.drill and p.drill > 0:
+                (ax, ay), (bx, by), prad = pad_drill_capsule(p)
+                px0 = min(px0, ax, bx)
+                px1 = max(px1, ax, bx)
+                py0 = min(py0, ay, by)
+                py1 = max(py1, ay, by)
+            for poly in (getattr(p, 'polygons', None) or ()):
+                for vx, vy in poly:
+                    if vx < px0:
+                        px0 = vx
+                    if vx > px1:
+                        px1 = vx
+                    if vy < py0:
+                        py0 = vy
+                    if vy > py1:
+                        py1 = vy
+            _try('pad', p, px0, py0, px1, py1,
+                 max(p.size_x, p.size_y, prad * 2.0, p.drill or 0.0)
+                 + config.pad_override_clearance(0.0, p), o_nid)
+        for s in board_segs:
+            if getattr(s, 'graphic', False):
+                sid = id(s)
+                if (v.net_id in own_pad_nets.get(sid, ())
+                        or v.net_id in stroke_lifts.get(sid, ())):
+                    continue
+            o_nid = _effective_net_after_swap(
+                s.net_id, s.start_x, s.start_y, p_net_id, n_net_id,
+                p_swap_positions, n_swap_positions)
+            if o_nid == s.net_id and (p_swap_positions or n_swap_positions):
+                o_nid = _effective_net_after_swap(
+                    s.net_id, s.end_x, s.end_y, p_net_id, n_net_id,
+                    p_swap_positions, n_swap_positions)
+            if o_nid != v.net_id:
+                _try('track', s, s.start_x, s.start_y, s.end_x, s.end_y,
+                     (s.width or 0.0) / 2.0, o_nid)
+        for s in (extra_segments or ()):
+            if s.net_id != v.net_id:
+                _try('track', s, s.start_x, s.start_y, s.end_x, s.end_y,
+                     (s.width or 0.0) / 2.0, s.net_id)
+        for sh in filled_shapes:
+            if (sh.net_id and sh.net_id == v.net_id) or v.net_id in filled_lifts.get(id(sh), ()):
+                continue
+            x0, y0, x1, y1 = sh._bbox
+            sh_ext = 0.0
+            if sh.circle is not None:
+                sh_ext = max(
+                    ((getattr(m, 'drawn_width', None)
+                      if getattr(m, 'drawn_width', None) is not None
+                      else (getattr(m, 'width', 0.0) or 0.0))
+                     for m in (sh.members or ())),
+                    default=0.0,
+                ) / 2.0
+            _try('filled_graphic', sh, x0, y0, x1, y1, sh_ext, sh.net_id)
+        if worst is not None:
+            out.append(worst)
+    return out
+
+
+def _via_probe_cells(via_spacing, config):
+    """Whole cells off centreline at which PoseRouter tests each P/N via site."""
+    return max(1, int(via_spacing / config.grid_step + 0.5))
+
+
+def _via_site_block_cells(conflicts, simplified_path, coord, config, own,
+                          routing_layers, probe_cells, hc_override: float = 0.0,
+                          pcb_data=None):
+    """Centreline cells to forbid a layer change at for via landing conflicts (#2077)."""
+    from net_queries import kicad_grades_shortfall
+    sites = [simplified_path[i][:2] for i in range(len(simplified_path) - 1)
+             if simplified_path[i][2] != simplified_path[i + 1][2]]
+    if not sites:
+        return []
+    cells = []
+    seen = set()
+    for conflict in conflicts:
+        via, kind, item, _s = conflict[:4]
+        o_nid = conflict[4] if len(conflict) > 4 else None
+        origin = getattr(via, '_origin_site', None)
+        if origin is not None:
+            gx, gy = origin
+        else:
+            gx, gy = min(sites, key=lambda c: math.hypot(
+                coord.to_float(*c)[0] - via.x, coord.to_float(*c)[1] - via.y))
+        cx, cy = coord.to_float(gx, gy)
+        ux, uy = via.x - cx, via.y - cy
+        if (gx, gy) not in seen:
+            seen.add((gx, gy))
+            cells.append((gx, gy))
+        if math.hypot(ux, uy) < 1e-9:
+            continue
+        if kind == 'via':
+            ext = getattr(item, 'size', 0.0) or 0.0
+        elif kind == 'pad':
+            from check_drc import SpatialIndex as _SI
+            hx, hy = _SI._pad_half_extents(item)
+            ext = max(hx, hy) * 2.0
+            if item.drill and item.drill > 0:
+                from kicad_parser import pad_drill_capsule
+                (ax, ay), (bx, by), prad = pad_drill_capsule(item)
+                ext = max(ext, prad * 2.0 + math.hypot(bx - ax, by - ay))
+        elif kind == 'filled_graphic':
+            x0, y0, x1, y1 = item._bbox
+            ext = max(x1 - x0, y1 - y0)
+        else:
+            ext = item.width or 0.0
+        m = max(abs(ux), abs(uy))
+        px = round(ux / m) * probe_cells * config.grid_step
+        py = round(uy / m) * probe_cells * config.grid_step
+        clr_span = max(config.max_pair_clearance(),
+                       getattr(config, 'board_edge_clearance', 0.0) or 0.0)
+        if kind == 'pad':
+            clr_span = max(clr_span, config.pad_override_clearance(0.0, item))
+        _dr = getattr(config, 'rules', None) or (
+            getattr(pcb_data, 'design_rules', None) if pcb_data is not None else None)
+        if _dr is not None and _dr.has_coupled_rules() and len(own) == 2:
+            for _a, _b in ((own[0], own[1]), (own[1], own[0])):
+                for _types in (('pad', 'via'), ('via', 'track'), ('track', 'via'), ('via', 'via')):
+                    for _l in routing_layers:
+                        _c = _dr.coupled_pair_clearance(_a, _b, _l, _types)
+                        if _c is not None and _c.kicad_min > clr_span:
+                            clr_span = _c.kicad_min
+        span = via.size + 2 * clr_span + ext
+        w = min(80, int(math.ceil(span / config.grid_step)) + 1)
+
+        def _hit(x, y):
+            return kicad_grades_shortfall(
+                _via_item_shortfall(x, y, via, kind, item, config,
+                                    routing_layers, own,
+                                    hc_override=hc_override,
+                                    obj_net_id=o_nid,
+                                    pcb_data=pcb_data))
+        for dx in range(-w, w + 1):
+            for dy in range(-w, w + 1):
+                c = (gx + dx, gy + dy)
+                if c in seen:
+                    continue
+                fx, fy = coord.to_float(*c)
+                if _hit(fx + ux, fy + uy) and not _hit(fx + px, fy + py):
+                    seen.add(c)
+                    cells.append(c)
+    return cells
 
 
 def _pad_obstacle_segments(pad, layer_names):
@@ -3399,6 +3864,12 @@ def _route_direct_coupled_middle(pcb_data, diff_pair, config, obstacles, layer_n
             _gz = _connector_grazes_foreign_copper(mid_segs, pcb_data, p_net_id, n_net_id, config)
             if _gz:
                 return None, "coupled middle " + _graze_reason(_gz)
+            # #2077: grade the coupled middle's transition vias at physical landing coords
+            _vz = _pair_via_landing_conflicts(p_vias + n_vias, pcb_data, p_net_id,
+                                              n_net_id, config, extra_segments=mid_segs)
+            if _vz:
+                _v, _k, _o, _sh, _onid = _vz[0]
+                return None, "coupled middle via " + _graze_reason((_k, _o, _v, _sh))
 
             # Attach each terminal to its middle near-end with point-to-point single-ended
             # legs. The partner net's copper (its middle + already-committed legs + fanout
@@ -3538,6 +4009,11 @@ def _route_direct_coupled_middle(pcb_data, diff_pair, config, obstacles, layer_n
             _gz2 = _connector_grazes_foreign_copper(all_segs, pcb_data, p_net_id, n_net_id, config)
             if _gz2:
                 return None, "assembled route " + _graze_reason(_gz2)
+            _vz2 = _pair_via_landing_conflicts(all_vias, pcb_data, p_net_id,
+                                               n_net_id, config, extra_segments=all_segs)
+            if _vz2:
+                _v, _k, _o, _sh, _onid = _vz2[0]
+                return None, "assembled route via " + _graze_reason((_k, _o, _v, _sh))
             # Connectivity gate: the hybrid validates crossings/grazes but never that
             # the assembled route actually JOINS terminal-to-terminal -- a leg can fail
             # to bridge to the middle (e.g. a layer-mismatch at a coincident cell) and
@@ -3630,6 +4106,9 @@ def _route_direct_coupled_middle(pcb_data, diff_pair, config, obstacles, layer_n
                         continue
                     if _connector_grazes_foreign_copper(_cur_s, pcb_data,
                                                         p_net_id, n_net_id, config):
+                        continue
+                    if _pair_via_landing_conflicts(_cur_v, pcb_data, p_net_id,
+                                                   n_net_id, config, extra_segments=_cur_s):
                         continue
                     if not _hybrid_route_connects(pcb_data, p_net_id, n_net_id,
                                                   _cur_s, _cur_v,
@@ -4403,6 +4882,61 @@ def route_diff_pair_with_obstacles(pcb_data: PCBData, diff_pair: DiffPairNet,
                                     *args, **kwargs) -> Optional[dict]:
     """Route a differential pair; see `_route_diff_pair_with_obstacles_impl`.
 
+    A route whose P/N transition via lands inside foreign copper's clearance
+    is rejected with ``via_site_cells`` (#2077). Those centreline cells are
+    forbidden to vias in ``obstacles`` and the pair is re-routed up to
+    ``_VIA_SITE_ROUNDS`` times, then released cleanly in ``finally``.
+    """
+    blocked = []
+    spent = 0
+    result = None
+    last_ext_graze_net_id = None
+    own_pair = (diff_pair.p_net_id, diff_pair.n_net_id)
+
+    def _restore_ext_graze(res):
+        if (isinstance(res, dict)
+                and (res.get('failed') or res.get('probe_blocked'))
+                and last_ext_graze_net_id is not None
+                and (res.get('graze_net_id') is None
+                     or res.get('graze_net_id') <= 0
+                     or res.get('graze_net_id') in own_pair)):
+            res['connector_graze'] = True
+            res['graze_net_id'] = last_ext_graze_net_id
+        return res
+
+    try:
+        for _round in range(_VIA_SITE_ROUNDS + 1):
+            result = _route_diff_pair_keepouts(pcb_data, diff_pair, config, obstacles,
+                                               *args, **kwargs)
+            cells = result.pop('via_site_cells', None) if isinstance(result, dict) else None
+            if isinstance(result, dict):
+                spent += result.get('iterations', 0) or 0
+                result['iterations'] = spent
+                g_nid = result.get('graze_net_id')
+                if cells and g_nid is not None and g_nid > 0 and g_nid not in own_pair:
+                    last_ext_graze_net_id = g_nid
+            if not cells or _round == _VIA_SITE_ROUNDS:
+                return _restore_ext_graze(result)
+            have = set(blocked)
+            new = [c for c in cells if c not in have]
+            if not new:
+                return _restore_ext_graze(result)
+            print(f"  Re-routing the pair with {len(new)} via site(s) forbidden "
+                  f"(issue #2077)")
+            obstacles.add_blocked_vias_batch(np.array(new, dtype=np.int32))
+            blocked.extend(new)
+        return _restore_ext_graze(result)
+    finally:
+        if blocked:
+            obstacles.remove_blocked_vias_batch(np.array(blocked, dtype=np.int32))
+
+
+def _route_diff_pair_keepouts(pcb_data: PCBData, diff_pair: DiffPairNet,
+                              config: GridRouteConfig,
+                              obstacles: GridObstacleMap,
+                              *args, **kwargs) -> Optional[dict]:
+    """One route of the pair (`_route_diff_pair_with_obstacles_impl`).
+
     Net-filtered keep-outs binding EITHER member are stamped for the
     duration of the route (the pair is laid as one centreline, so a region
     forbidden to one member is forbidden to the pair) and removed afterwards
@@ -4867,11 +5401,12 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
                     forced_source_dir=forced_source_dir,
                     forced_target_dir=forced_target_dir,
                     swap_allowed_ends=swap_allowed_ends, force_no_swap=True)
+                if no_swap:
+                    spent_iterations += no_swap.get('iterations', 0) or 0
                 if (no_swap and not no_swap.get('failed')
                         and not no_swap.get('probe_blocked')
                         and not _pn_tracks_cross_full(no_swap.get('new_segments', []),
                                                       pcb_data, p_net_id, n_net_id)):
-                    spent_iterations += no_swap.get('iterations', 0)
                     candidates.append(('no swap', no_swap))
 
             if swap_allowed:
@@ -4882,8 +5417,9 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
                     forced_source_dir=forced_source_dir,
                     forced_target_dir=forced_target_dir,
                     swap_allowed_ends=swap_allowed_ends, force_swap=True)
+                if swap_result:
+                    spent_iterations += swap_result.get('iterations', 0) or 0
                 if swap_result and not swap_result.get('failed') and not swap_result.get('probe_blocked'):
-                    spent_iterations += swap_result.get('iterations', 0)
                     candidates.append(('pad swap', swap_result))
 
             for flip_kwargs, end_name, synth_key in (
@@ -5014,12 +5550,18 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
         tgt_stub_dir_tuple, p_sign
     )
 
+    _via_sites = [simplified_path[i][:2] for i in range(len(simplified_path) - 1)
+                  if simplified_path[i][2] != simplified_path[i + 1][2]]
+
     # Convert P path
     p_segs, p_vias, p_conn_lines = _float_path_to_geometry(
         p_float_path, p_net_id, p_start, p_end, p_sign,
         src_stub_dir_tuple, tgt_stub_dir_tuple, src_p_ext, tgt_p_ext,
         config, layer_names, pcb_data=pcb_data
     )
+    if len(p_vias) == len(_via_sites):
+        for _vv, _site in zip(p_vias, _via_sites):
+            _vv._origin_site = _site
     new_segments.extend(p_segs)
     new_vias.extend(p_vias)
     debug_connector_lines.extend(p_conn_lines)
@@ -5030,6 +5572,9 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
         src_stub_dir_tuple, tgt_stub_dir_tuple, src_n_ext, tgt_n_ext,
         config, layer_names, pcb_data=pcb_data
     )
+    if len(n_vias) == len(_via_sites):
+        for _vv, _site in zip(n_vias, _via_sites):
+            _vv._origin_site = _site
     new_segments.extend(n_segs)
     new_vias.extend(n_vias)
     debug_connector_lines.extend(n_conn_lines)
@@ -5242,7 +5787,9 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
               "swap, a layer change, or opposite-side joins)")
         out = {
             'failed': True,
-            'iterations': result.get('iterations', 0),
+            'iterations': ((result.get('iterations', 0) or 0)
+                           + ((swap_result.get('iterations', 0) or 0)
+                              if swap_result else 0)),
             'pn_crossing': True,
             # The untangling swap retry never ran because the per-pair policy
             # forbids swaps for this pair (#279) - report it as wanted-but-denied.
@@ -5292,6 +5839,44 @@ def _route_diff_pair_with_obstacles_impl(pcb_data: PCBData, diff_pair: DiffPairN
             # later (#246): there are no blocked cells to analyse here -- the route
             # SUCCEEDED but was rejected post-hoc -- so name the blocker explicitly.
             'graze_net_id': getattr(obj, 'net_id', None),
+        }
+
+    # #2077: grade P/N transition vias at their exact physical landing coords
+    # (with virtual post-swap net ownership applied, without mutating pcb_data).
+    res_pad_overrides = _pending_swap_pad_overrides(
+        pcb_data, result.get('swap_target_pads'))
+    via_hits = _pair_via_landing_conflicts(
+        result.get('new_vias', []), pcb_data, p_net_id, n_net_id, config,
+        p_swap_positions=res_pp, n_swap_positions=res_nn,
+        pad_net_overrides=res_pad_overrides,
+        extra_segments=result.get('new_segments', []))
+    if via_hits:
+        from obstacle_map import resolve_hole_clearance
+        via, kind, obj, short, o_nid = via_hits[0]
+        if kind == 'pad':
+            what = f"pad {obj.component_ref}.{obj.pad_number} (net {o_nid})"
+        elif kind == 'filled_graphic':
+            what = f"filled graphic on {obj.layer} (net {o_nid})"
+        else:
+            net = pcb_data.nets.get(o_nid)
+            what = (f"{kind} (net {net.name if net else o_nid}) at "
+                    f"({getattr(obj, 'x', getattr(obj, 'start_x', 0.0)):.3f},"
+                    f"{getattr(obj, 'y', getattr(obj, 'start_y', 0.0)):.3f})")
+        print(f"  Layer-change via at ({via.x:.3f},{via.y:.3f}) lands {short:.3f}mm "
+              f"inside the clearance of {what}"
+              + (f" (+{len(via_hits) - 1} more)" if len(via_hits) > 1 else "")
+              + " - rejecting the via site (issue #2077)")
+        return {
+            'failed': True,
+            'iterations': result.get('iterations', 0),
+            'connector_graze': True,
+            'graze_net_id': o_nid,
+            'via_site_cells': _via_site_block_cells(
+                via_hits, simplified_path, coord, config, (p_net_id, n_net_id),
+                _routing_copper_layers(pcb_data, config),
+                _via_probe_cells(via_spacing, config),
+                hc_override=resolve_hole_clearance(pcb_data, config) or 0.0,
+                pcb_data=pcb_data),
         }
 
     return result

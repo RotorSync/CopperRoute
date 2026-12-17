@@ -1229,19 +1229,20 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
     # here as well as in _add_pad_obstacle.
     pad_polys = getattr(pad, 'polygons', None)
     if pad_polys:
-        from obstacle_map import _rasterize_polygon_box, _box_masked_cells
+        from obstacle_map import (_rasterize_polygon_box, _box_masked_cells,
+                                  polygon_pad_track_mask, polygon_pad_stamp_params)
         expanded_layers = expand_pad_layers(pad.layers, config.layers)
         clr_groups = _clr_groups(expanded_layers)
         on_copper = any(l.endswith('.Cu') for l in expanded_layers)
-        via_margin = config.via_size / 2 + _via_clr(expanded_layers) + config.grid_step / 2
+        poly_corner_buffer, via_margin = polygon_pad_stamp_params(
+            config, _via_clr(expanded_layers), extra_clearance)
         for poly in pad_polys:
             if not vias_only:
                 for g_clr, g_idxs in clr_groups.items():
                     margin = config.track_width / 2 + g_clr + extra_clearance
-                    gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(
-                        poly, coord, margin)
-                    if inside is not None:
-                        m = inside | (edist <= margin - GRID_TIE_EPS)
+                    _raster = polygon_pad_track_mask(poly, coord, margin, poly_corner_buffer)
+                    if _raster is not None:
+                        gx_lo, gy_lo, nx, m = _raster
                         if m.any():
                             gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, m)
                             cells = np.column_stack([gxs, gys])
