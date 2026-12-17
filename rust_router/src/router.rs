@@ -2,10 +2,81 @@
 
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use crate::obstacle_map::GridObstacleMap;
+use crate::obstacle_map::{DilatedObstacleView, GridObstacleMap};
 use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
+
+/// 4-ary max-heap specialized for `OpenEntry` (whose `Ord` is reversed so
+/// pop() returns the minimum `(f_score, counter)`). Halves tree depth and
+/// improves cache locality over std::collections::BinaryHeap while popping in
+/// the exact same deterministic order.
+pub(crate) struct QuaternaryHeap {
+    data: Vec<OpenEntry>,
+}
+
+impl QuaternaryHeap {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, item: OpenEntry) {
+        let mut idx = self.data.len();
+        self.data.push(item);
+        while idx > 0 {
+            let parent = (idx - 1) >> 2;
+            if self.data[parent] < item {
+                self.data[idx] = self.data[parent];
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+        self.data[idx] = item;
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<OpenEntry> {
+        let n = self.data.len();
+        if n == 0 {
+            return None;
+        }
+        let top = self.data[0];
+        let last = self.data.pop().unwrap();
+        let rem = n - 1;
+        if rem > 0 {
+            let mut idx = 0usize;
+            loop {
+                let c0 = (idx << 2) + 1;
+                if c0 >= rem {
+                    break;
+                }
+                let mut best = c0;
+                let end = (c0 + 4).min(rem);
+                for c in (c0 + 1)..end {
+                    if self.data[c] > self.data[best] {
+                        best = c;
+                    }
+                }
+                if self.data[best] > last {
+                    self.data[idx] = self.data[best];
+                    idx = best;
+                } else {
+                    break;
+                }
+            }
+            self.data[idx] = last;
+        }
+        Some(top)
+    }
+}
 
 /// Direction octant 0-7 for a unit step (soft-knobs N5: angle-proportional
 /// turn cost -- octant delta * 45 degrees is the turn angle).
@@ -52,11 +123,16 @@ struct NodeSlot {
 
 const EMPTY_SLOT: NodeSlot = NodeSlot { g: i32::MAX, parent: NO_PARENT32, steps: 0 };
 
+const NO_LAST_VIA: (i32, i32) = (i32::MIN, i32::MIN);
+
 struct Tile {
     base_x: i32, // cell coords of slot (0, 0)
     base_y: i32,
     layer: u8,
     slots: Box<[NodeSlot]>, // TILE_CELLS
+    /// Optional per-node last non-free via coordinates; allocated ONLY when
+    /// `via_min_span_cells > 0 && via_short_dip_penalty > 0` (0 bytes otherwise).
+    last_via: Box<[(i32, i32)]>,
 }
 
 /// Per-search node store. Semantics identical to the previous NodeMap:
@@ -67,11 +143,17 @@ pub(crate) struct NodeStore {
     tiles: Vec<Tile>,
     index: FxHashMap<u64, u32>, // tile key -> index into tiles
     closed_count: u32,
+    track_last_via: bool,
 }
 
 impl NodeStore {
-    fn new() -> Self {
-        Self { tiles: Vec::new(), index: FxHashMap::default(), closed_count: 0 }
+    fn new(track_last_via: bool) -> Self {
+        Self {
+            tiles: Vec::new(),
+            index: FxHashMap::default(),
+            closed_count: 0,
+            track_last_via,
+        }
     }
 
     /// Tile hash key: the tile coordinates reuse GridState's 20/20/8 packing
@@ -97,17 +179,30 @@ impl NodeStore {
             Some(&t) => t,
             None => {
                 let t = self.tiles.len() as u32;
+                let last_via = if self.track_last_via {
+                    vec![NO_LAST_VIA; TILE_CELLS as usize].into_boxed_slice()
+                } else {
+                    Vec::new().into_boxed_slice()
+                };
                 self.tiles.push(Tile {
                     base_x: (gx >> TILE_BITS) << TILE_BITS,
                     base_y: (gy >> TILE_BITS) << TILE_BITS,
                     layer,
                     slots: vec![EMPTY_SLOT; TILE_CELLS as usize].into_boxed_slice(),
+                    last_via,
                 });
                 self.index.insert(key, t);
                 t
             }
         };
-        tile_idx * TILE_CELLS + Self::slot_of(gx, gy)
+        (tile_idx << 12) | Self::slot_of(gx, gy)
+    }
+
+    /// Fast in-tile `(g, closed)` read when `(gx, gy)` is known to reside in `tile_idx`.
+    #[inline]
+    fn g_closed_in_tile(&self, tile_idx: usize, gx: i32, gy: i32) -> (i32, bool) {
+        let s = &self.tiles[tile_idx].slots[Self::slot_of(gx, gy) as usize];
+        (s.g, s.parent & CLOSED_BIT32 != 0)
     }
 
     /// (g, closed) at a position; (i32::MAX, false) when unvisited. The one
@@ -125,19 +220,34 @@ impl NodeStore {
 
     #[inline]
     fn slot(&self, idx: u32) -> &NodeSlot {
-        &self.tiles[(idx / TILE_CELLS) as usize].slots[(idx % TILE_CELLS) as usize]
+        &self.tiles[(idx >> 12) as usize].slots[(idx & 4095) as usize]
     }
 
     #[inline]
     fn slot_mut(&mut self, idx: u32) -> &mut NodeSlot {
-        &mut self.tiles[(idx / TILE_CELLS) as usize].slots[(idx % TILE_CELLS) as usize]
+        &mut self.tiles[(idx >> 12) as usize].slots[(idx & 4095) as usize]
+    }
+
+    #[inline]
+    fn last_via_of(&self, idx: u32) -> (i32, i32) {
+        if !self.track_last_via {
+            return NO_LAST_VIA;
+        }
+        self.tiles[(idx >> 12) as usize].last_via[(idx & 4095) as usize]
+    }
+
+    #[inline]
+    fn set_last_via(&mut self, idx: u32, pos: (i32, i32)) {
+        if self.track_last_via {
+            self.tiles[(idx >> 12) as usize].last_via[(idx & 4095) as usize] = pos;
+        }
     }
 
     /// Cell coordinates of a node index (path reconstruction / parent walks).
     #[inline]
     fn coords(&self, idx: u32) -> (i32, i32, u8) {
-        let tile = &self.tiles[(idx / TILE_CELLS) as usize];
-        let s = (idx % TILE_CELLS) as i32;
+        let tile = &self.tiles[(idx >> 12) as usize];
+        let s = (idx & 4095) as i32;
         (tile.base_x + (s & TILE_MASK), tile.base_y + (s >> TILE_BITS), tile.layer)
     }
 
@@ -170,19 +280,30 @@ impl NodeStore {
         self.closed_count
     }
 
-    /// Source cell: g set, steps=0, no parent.
+    /// Source cell: g set, steps=0, no parent. Returns allocated node_idx.
     #[inline]
-    fn set_source(&mut self, gx: i32, gy: i32, layer: u8, g: i32) {
+    fn set_source(&mut self, gx: i32, gy: i32, layer: u8, g: i32) -> u32 {
         let idx = self.ensure_index(gx, gy, layer);
         *self.slot_mut(idx) = NodeSlot { g, parent: NO_PARENT32, steps: 0 };
+        self.set_last_via(idx, NO_LAST_VIA);
+        idx
+    }
+
+    /// Fast in-tile relax when `(gx, gy)` is known to reside in `tile_idx`.
+    #[inline]
+    fn relax_in_tile(&mut self, tile_idx: usize, gx: i32, gy: i32, g: i32, parent_idx: u32, steps: i32) -> u32 {
+        let slot = Self::slot_of(gx, gy);
+        self.tiles[tile_idx].slots[slot as usize] = NodeSlot { g, parent: parent_idx, steps };
+        ((tile_idx as u32) << 12) | slot
     }
 
     /// Relax a node: g + parent + steps written together. Never called on a
-    /// closed node (call sites check the closed flag first).
+    /// closed node (call sites check the closed flag first). Returns node_idx.
     #[inline]
-    fn relax(&mut self, gx: i32, gy: i32, layer: u8, g: i32, parent_idx: u32, steps: i32) {
+    fn relax(&mut self, gx: i32, gy: i32, layer: u8, g: i32, parent_idx: u32, steps: i32) -> u32 {
         let idx = self.ensure_index(gx, gy, layer);
         *self.slot_mut(idx) = NodeSlot { g, parent: parent_idx, steps };
+        idx
     }
 
     /// Reconstruct the path by following parent indices back to the source
@@ -254,6 +375,19 @@ pub(crate) struct SearchOptions {
     norm_end_dir: Option<(f64, f64)>,
     direction_steps: i32,
     track_margin: TrackMarginArg,
+    /// Pro-PCB primitive 1: soft short-dip via penalty when placing a 2nd via
+    /// within `< via_min_span_cells` Euclidean grid cells of the prior via.
+    via_min_span_cells: i32,
+    via_short_dip_penalty: i32,
+    /// Pro-PCB primitive 2: two-zone endpoint-only necking. When `neck_margin >= 0.0`
+    /// and `neck_radius_cells > 0`, moves within `neck_radius_cells` of endpoint
+    /// anchors use `min(track_margin, neck_margin)` while trunk interiors keep
+    /// full `track_margin`.
+    neck_margin: f64,
+    neck_radius_cells: i32,
+    /// Pro-PCB primitive 3: when > 0, `start_direction` and `end_direction`
+    /// apply soft cost penalties instead of hard-blocking tight pad escapes.
+    direction_soft_penalty: i32,
 }
 
 impl SearchOptions {
@@ -265,13 +399,17 @@ impl SearchOptions {
         direction_steps: i32,
         track_margin: TrackMarginArg,
     ) -> Self {
-        // Normalize start direction if provided
-        let norm_start_dir = start_direction.map(|(dx, dy)| (dx.signum(), dy.signum()));
+        // Normalize start direction if provided (ignore zero-length vector)
+        let norm_start_dir = start_direction.and_then(|(dx, dy)| {
+            let sx = dx.signum();
+            let sy = dy.signum();
+            if sx == 0 && sy == 0 { None } else { Some((sx, sy)) }
+        });
         // Normalize end direction if provided (direction we want to arrive FROM);
-        // this is a continuous (f64, f64) unit vector
-        let norm_end_dir = end_direction.map(|(dx, dy)| {
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 0.0 { (dx / len, dy / len) } else { (0.0, 0.0) }
+        // ignore zero-length / non-finite vectors so soft-direction mode never penalizes them.
+        let norm_end_dir = end_direction.and_then(|(dx, dy)| {
+            let len = dx.hypot(dy);
+            if len > 0.0 && len.is_finite() { Some((dx / len, dy / len)) } else { None }
         });
         Self {
             collinear_vias,
@@ -281,7 +419,117 @@ impl SearchOptions {
             norm_end_dir,
             direction_steps,
             track_margin,
+            via_min_span_cells: 0,
+            via_short_dip_penalty: 0,
+            neck_margin: -1.0,
+            neck_radius_cells: 0,
+            direction_soft_penalty: 0,
         }
+    }
+}
+
+/// Endpoint neck-zone membership helper for two-zone wide-track routing.
+struct NeckZone {
+    active: bool,
+    radius_sq: i64,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    anchors: Vec<(i32, i32)>,
+}
+
+impl NeckZone {
+    fn build(
+        sources: &[(i32, i32, u8)],
+        targets: &[(i32, i32, u8)],
+        neck_margin: f64,
+        neck_radius_cells: i32,
+        explicit_anchors: Option<Vec<(i32, i32)>>,
+    ) -> Self {
+        if neck_margin < 0.0 || neck_radius_cells <= 0 {
+            return Self {
+                active: false,
+                radius_sq: 0,
+                min_x: 0, max_x: -1, min_y: 0, max_y: -1,
+                anchors: Vec::new(),
+            };
+        }
+        let anchors: Vec<(i32, i32)> = if let Some(v) = explicit_anchors {
+            let mut uniq: FxHashSet<(i32, i32)> = FxHashSet::default();
+            v.into_iter().filter(|p| uniq.insert(*p)).collect()
+        } else {
+            let mut s_set: FxHashSet<(i32, i32)> = FxHashSet::default();
+            let mut src_xy: Vec<(i32, i32)> = Vec::new();
+            for &(x, y, _) in sources {
+                if s_set.insert((x, y)) { src_xy.push((x, y)); }
+            }
+            let mut t_set: FxHashSet<(i32, i32)> = FxHashSet::default();
+            let mut tgt_xy: Vec<(i32, i32)> = Vec::new();
+            for &(x, y, _) in targets {
+                if t_set.insert((x, y)) { tgt_xy.push((x, y)); }
+            }
+            // On multipoint tap edges (hundreds of trunk cells on one side, 1 pad
+            // on the other), neck ONLY around the pad side so the trunk stays full width.
+            if src_xy.len() > 64 && tgt_xy.len() <= 32 {
+                tgt_xy
+            } else if tgt_xy.len() > 64 && src_xy.len() <= 32 {
+                src_xy
+            } else {
+                for p in tgt_xy {
+                    if s_set.insert(p) { src_xy.push(p); }
+                }
+                src_xy
+            }
+        };
+        if anchors.is_empty() {
+            return Self {
+                active: false,
+                radius_sq: 0,
+                min_x: 0, max_x: -1, min_y: 0, max_y: -1,
+                anchors,
+            };
+        }
+        let r = neck_radius_cells;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for &(ax, ay) in &anchors {
+            min_x = min_x.min(ax.saturating_sub(r));
+            max_x = max_x.max(ax.saturating_add(r));
+            min_y = min_y.min(ay.saturating_sub(r));
+            max_y = max_y.max(ay.saturating_add(r));
+        }
+        Self {
+            active: true,
+            radius_sq: (r as i64) * (r as i64),
+            min_x, max_x, min_y, max_y,
+            anchors,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, gx: i32, gy: i32) -> bool {
+        if !self.active || gx < self.min_x || gx > self.max_x || gy < self.min_y || gy > self.max_y {
+            return false;
+        }
+        for &(ax, ay) in &self.anchors {
+            let dx = gx as i64 - ax as i64;
+            let dy = gy as i64 - ay as i64;
+            if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= self.radius_sq {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn contains_either(&self, gx1: i32, gy1: i32, gx2: i32, gy2: i32) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.contains(gx1, gy1) || self.contains(gx2, gy2)
     }
 }
 
@@ -336,43 +584,177 @@ fn check_via_exclusion(nx: i32, ny: i32, current_gx: i32, current_gy: i32,
 /// summed bbox heuristic is admissible (never overestimates true cost) --
 /// unlike the S3-a Python target cap it keeps the FULL goal set intact, so it
 /// can never make a routable net unreachable.
-#[derive(Clone)]
-pub(crate) struct TargetHint {
-    min_gx: i32,
-    max_gx: i32,
-    min_gy: i32,
-    max_gy: i32,
-    layer_mask: u32,
-    count: usize,
+/// Tight axis-aligned target cluster box on a single layer.
+#[derive(Clone, Copy)]
+struct TargetBox {
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    layer: u8,
 }
 
-/// Above this many targets, use the O(1) bbox heuristic; at or below, the
-/// exact O(targets) min is cheap enough and tighter.
+/// Consistent, strictly admissible multi-box spatial KD-split target heuristic
+/// for `targets.len() > BBOX_HEURISTIC_MIN_TARGETS`.
+///
+/// Replaces the single-bbox heuristic (which collapsed to `h = 0` everywhere
+/// inside a board-spanning multipoint net's bbox) AND avoids supercell-boundary
+/// inconsistency: each `TargetBox` yields an octile norm distance to a convex
+/// box (1-Lipschitz), and the pointwise minimum over all boxes is guaranteed
+/// BOTH strictly admissible (`<= exact min_t`) AND strictly consistent
+/// (`|h(p) - h(q)| <= cost(p, q)`), preserving A* optimality with a closed set.
+#[derive(Clone)]
+struct MultiBoxTargetHint {
+    boxes: Vec<TargetBox>,
+}
+
+impl MultiBoxTargetHint {
+    fn build(targets: &[GridState]) -> Self {
+        const MAX_TOTAL_BOXES: usize = 32;
+        // Group deduplicated (gx, gy) points per layer
+        let mut by_layer: FxHashMap<u8, Vec<(i32, i32)>> = FxHashMap::default();
+        for t in targets {
+            by_layer.entry(t.layer).or_default().push((t.gx, t.gy));
+        }
+        let mut layers: Vec<u8> = by_layer.keys().copied().collect();
+        layers.sort_unstable();
+
+        // Each partition is (layer, points_slice, min_x, max_x, min_y, max_y)
+        let mut parts: Vec<(u8, Vec<(i32, i32)>, i32, i32, i32, i32)> = Vec::new();
+        for l in layers {
+            let mut pts = by_layer.remove(&l).unwrap();
+            pts.sort_unstable();
+            pts.dedup();
+            if pts.is_empty() {
+                continue;
+            }
+            let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            for &(x, y) in &pts {
+                x0 = x0.min(x); x1 = x1.max(x);
+                y0 = y0.min(y); y1 = y1.max(y);
+            }
+            parts.push((l, pts, x0, x1, y0, y1));
+        }
+
+        // Iteratively split the partition with the largest spatial span until
+        // we reach MAX_TOTAL_BOXES or every partition is a single point.
+        while parts.len() < MAX_TOTAL_BOXES {
+            let mut best_i: Option<usize> = None;
+            let mut best_span: i64 = 0;
+            for (i, (_, pts, x0, x1, y0, y1)) in parts.iter().enumerate() {
+                if pts.len() <= 1 {
+                    continue;
+                }
+                let span = (*x1 as i64 - *x0 as i64).max(*y1 as i64 - *y0 as i64);
+                if span > best_span {
+                    best_span = span;
+                    best_i = Some(i);
+                }
+            }
+            let Some(idx) = best_i else { break };
+            let (l, mut pts, x0, x1, y0, y1) = parts.swap_remove(idx);
+            let split_x = (x1 as i64 - x0 as i64) >= (y1 as i64 - y0 as i64);
+            let mid = pts.len() / 2;
+            if split_x {
+                pts.select_nth_unstable_by_key(mid, |&(x, y)| (x, y));
+            } else {
+                pts.select_nth_unstable_by_key(mid, |&(x, y)| (y, x));
+            }
+            let right = pts.split_off(mid);
+            for sub in [pts, right] {
+                if sub.is_empty() {
+                    continue;
+                }
+                let (mut sx0, mut sx1, mut sy0, mut sy1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+                for &(x, y) in &sub {
+                    sx0 = sx0.min(x); sx1 = sx1.max(x);
+                    sy0 = sy0.min(y); sy1 = sy1.max(y);
+                }
+                parts.push((l, sub, sx0, sx1, sy0, sy1));
+            }
+        }
+
+        let mut boxes: Vec<TargetBox> = parts
+            .into_iter()
+            .map(|(layer, _, min_x, max_x, min_y, max_y)| TargetBox {
+                min_x, max_x, min_y, max_y, layer,
+            })
+            .collect();
+        // Deterministic ordering across runs
+        boxes.sort_unstable_by_key(|b| (b.layer, b.min_x, b.min_y, b.max_x, b.max_y));
+        Self { boxes }
+    }
+
+    #[inline]
+    fn heuristic(
+        &self,
+        state: &GridState,
+        min_layer_cost: i32,
+        via_cost: i32,
+        proximity_heuristic_cost: i32,
+    ) -> i32 {
+        let mut min_h = i64::MAX;
+        let gx = state.gx as i64;
+        let gy = state.gy as i64;
+        let vc = via_cost.max(0) as i64;
+        for b in &self.boxes {
+            let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
+            let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
+            let dx = (gx - cx).abs();
+            let dy = (gy - cy).abs();
+            let diag = dx.min(dy);
+            let orth = (dx - dy).abs();
+            let base_dist = diag.saturating_mul(DIAG_COST as i64)
+                .saturating_add(orth.saturating_mul(ORTHO_COST as i64));
+            let mut h = base_dist.saturating_mul(min_layer_cost as i64) / 1000;
+            if state.layer != b.layer {
+                h = h.saturating_add(vc);
+            }
+            if proximity_heuristic_cost > 0 {
+                h = h.saturating_add(
+                    (diag.saturating_add(orth)).saturating_mul(proximity_heuristic_cost as i64)
+                );
+            }
+            if h < min_h {
+                min_h = h;
+            }
+        }
+        if min_h == i64::MAX {
+            0
+        } else {
+            min_h.clamp(0, i32::MAX as i64) as i32
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TargetHint {
+    count: usize,
+    multi_box: Option<MultiBoxTargetHint>,
+}
+
+/// Above this many targets, use the O(1)-bounded multi-box spatial KD-split
+/// heuristic; at or below, the exact O(targets) min is cheap and tight.
 const BBOX_HEURISTIC_MIN_TARGETS: usize = 16;
 
 impl TargetHint {
     fn from_states(targets: &[GridState]) -> Self {
-        let mut min_gx = i32::MAX;
-        let mut max_gx = i32::MIN;
-        let mut min_gy = i32::MAX;
-        let mut max_gy = i32::MIN;
-        let mut layer_mask: u32 = 0;
-        for t in targets {
-            min_gx = min_gx.min(t.gx);
-            max_gx = max_gx.max(t.gx);
-            min_gy = min_gy.min(t.gy);
-            max_gy = max_gy.max(t.gy);
-            if (t.layer as usize) < 32 {
-                layer_mask |= 1u32 << t.layer;
-            }
+        let count = targets.len();
+        if count <= BBOX_HEURISTIC_MIN_TARGETS {
+            return TargetHint { count, multi_box: None };
         }
-        TargetHint { min_gx, max_gx, min_gy, max_gy, layer_mask, count: targets.len() }
+        TargetHint {
+            count,
+            multi_box: Some(MultiBoxTargetHint::build(targets)),
+        }
     }
 }
 
 pub(crate) struct GridSearch {
-    pub(crate) open_set: BinaryHeap<OpenEntry>,
+    pub(crate) open_set: QuaternaryHeap,
     pub(crate) store: NodeStore,
+    obs_view: Option<DilatedObstacleView>,
+    neck_zone: NeckZone,
     path_vias: FxHashMap<u64, Vec<(i32, i32)>>,
     counter: u32,
     pub(crate) iterations: u32,
@@ -414,27 +796,6 @@ pub(crate) struct GridSearch {
     grace_used: u32,
     /// Extension tranches granted (RouteStats.iteration_tranches).
     pub(crate) tranches_granted: u32,
-    /// Adaptive fruitless rule (lane A): RATE-OF-IMPROVEMENT check on top
-    /// of the #529 per-tranche quantum. A wall-contouring search can keep
-    /// passing the tiny per-tranche quantum (max(2 cells, 2%)) forever while
-    /// creeping around an obstacle -- best_h drops by exactly one quantum each
-    /// tranche and never approaches the target, so it rides to the ceiling.
-    /// The C2 fixed-fraction cap (`fruitless_pct`) tried to catch this but was
-    /// too blunt: it cut genuine long detours whose best_h legitimately stays
-    /// high for many tranches (kitdev CEILING=600000 A/B burned +5.1M iters
-    /// from premature rip-up-ladder fallback).
-    ///
-    /// This rule measures the RATE of improvement over a window of granted
-    /// tranches: once `rate_window` tranches have been granted, extension is
-    /// denied unless best_h has dropped by at least
-    /// max(`rate_cells` * cell_h_unit, `rate_pct`% of initial_h) over that
-    /// window -- i.e. sustained meaningful progress, not minimal creep.
-    /// A search still approaching keeps earning; one whose improvement has
-    /// decayed to creep stops and falls back to the caller's rip-up ladder
-    /// sooner. Pure iteration-count accounting on deterministic values:
-    /// identical across threads and runs.
-    ///
-    /// `rate_window` = 0 disables (the default).
     rate_window: u32,
     /// C2 fixed-fraction fruitless cap (retained for A/B; default 0.0 = off).
     fruitless_pct: f32,
@@ -454,12 +815,22 @@ pub(crate) struct GridSearch {
 impl GridSearch {
     pub(crate) fn new<S: SearchSink>(
         router: &GridRouter,
+        _obstacles: &GridObstacleMap,
         sources: Vec<(i32, i32, u8)>,
         targets: Vec<(i32, i32, u8)>,
         max_iterations: u32,
         opts: SearchOptions,
+        neck_anchors: Option<Vec<(i32, i32)>>,
         sink: &mut S,
     ) -> Self {
+        let neck_zone = NeckZone::build(
+            &sources,
+            &targets,
+            opts.neck_margin,
+            opts.neck_radius_cells,
+            neck_anchors,
+        );
+        let obs_view: Option<DilatedObstacleView> = None;
         let target_set: FxHashSet<u64> = targets
             .iter()
             .map(|(gx, gy, layer)| GridState::new(*gx, *gy, *layer).as_key())
@@ -470,8 +841,9 @@ impl GridSearch {
             .collect();
         let target_hint = TargetHint::from_states(&target_states);
 
-        let mut open_set = BinaryHeap::new();
-        let mut store = NodeStore::new();
+        let mut open_set = QuaternaryHeap::new();
+        let track_last_via = opts.via_min_span_cells > 0 && opts.via_short_dip_penalty > 0;
+        let mut store = NodeStore::new(track_last_via);
         // Track via positions for each node's path (only if via_exclusion_radius > 0):
         // node key -> list of (gx, gy) via positions on the path to that node
         let mut path_vias: FxHashMap<u64, Vec<(i32, i32)>> = FxHashMap::default();
@@ -490,15 +862,15 @@ impl GridSearch {
             let initial_g = layer_cost - min_layer_cost;
             let h = router.heuristic_to_targets(&state, &target_states, &target_hint);
             initial_h = initial_h.min(h);
+            let node_idx = store.set_source(gx, gy, layer, initial_g);
             open_set.push(OpenEntry {
                 f_score: initial_g.saturating_add(h),
                 g_score: initial_g,
-                state,
+                node_idx,
                 counter,
             });
             counter += 1;
             sink.on_push();
-            store.set_source(gx, gy, layer, initial_g);
             // Source nodes start with no vias on their path
             if opts.via_exclusion_radius > 0 {
                 path_vias.insert(key, Vec::new());
@@ -514,6 +886,8 @@ impl GridSearch {
         Self {
             open_set,
             store,
+            obs_view,
+            neck_zone,
             path_vias,
             counter,
             iterations: 0,
@@ -529,7 +903,7 @@ impl GridSearch {
             tranche_ref_h: i32::MAX,
             snapshot_at: max_iterations / 2,
             cell_h_unit,
-            quantum_h: 2 * cell_h_unit,
+            quantum_h: cell_h_unit.saturating_mul(2),
             quantum_frac: 0.02,
             grace_tranches: 0,
             grace_used: 0,
@@ -539,7 +913,12 @@ impl GridSearch {
             rate_pct: 0.0,
             rate_history: Vec::new(),
             fruitless_pct: 0.0,
-            trace: std::env::var("GRID_ROUTER_TRACE").map(|v| v == "1").unwrap_or(false),
+            trace: {
+                static TRACE_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *TRACE_FLAG.get_or_init(|| {
+                    std::env::var("GRID_ROUTER_TRACE").map(|v| v == "1").unwrap_or(false)
+                })
+            },
         }
     }
 
@@ -690,26 +1069,28 @@ impl GridSearch {
             Some(e) => e,
             None => return SearchStep::Exhausted,
         };
+        let current_idx = current_entry.node_idx;
+        // Skip stale duplicate pops BEFORE spending iteration budget so the
+        // iteration counter measures real expansions and a stale-only heap
+        // drains cleanly to Exhausted instead of falsely reporting IterationCap.
+        if self.store.is_closed(current_idx) {
+            sink.on_duplicate_skip();
+            return SearchStep::Skipped;
+        }
         if self.iterations >= self.max_iterations && !self.extend_budget() {
             return SearchStep::IterationCap;
         }
         self.iterations += 1;
-        // #529 first-tranche reference snapshot (>= not ==: the boundary pop
-        // may be a duplicate skip below, but iterations counts it either way).
+        // #529 first-tranche reference snapshot
         if self.iterations >= self.snapshot_at {
             self.tranche_ref_h = self.best_h;
             self.snapshot_at = u32::MAX;
         }
 
-        let current = current_entry.state;
+        let (cgx, cgy, clayer) = self.store.coords(current_idx);
+        let current = GridState::new(cgx, cgy, clayer);
         let current_key = current.as_key();
-        let current_idx = self.store.ensure_index(current.gx, current.gy, current.layer);
         let g = current_entry.g_score;
-
-        if self.store.is_closed(current_idx) {
-            sink.on_duplicate_skip();
-            return SearchStep::Skipped;
-        }
         sink.on_expand();
 
         // #529 closest approach: h = f - g of the expanded node is its
@@ -723,13 +1104,16 @@ impl GridSearch {
 
         // Check if reached target
         if self.target_set.contains(&current_key) {
-            // If end_direction is specified, verify we arrived from a compatible direction
-            let arrival_ok = if let Some((end_dx, end_dy)) = self.opts.norm_end_dir {
+            // In soft-direction mode (direction_soft_penalty > 0), arrival is
+            // always legal (direction mismatch was already priced on the edge).
+            let arrival_ok = if self.opts.direction_soft_penalty > 0 {
+                true
+            } else if let Some((end_dx, end_dy)) = self.opts.norm_end_dir {
                 if let Some(parent_idx) = self.store.parent(current_idx) {
                     let (px, py, _) = self.store.coords(parent_idx);
-                    let arrive_dx = (current.gx - px) as f64;
-                    let arrive_dy = (current.gy - py) as f64;
-                    let arrive_len = (arrive_dx * arrive_dx + arrive_dy * arrive_dy).sqrt();
+                    let arrive_dx = (current.gx as i64 - px as i64) as f64;
+                    let arrive_dy = (current.gy as i64 - py as i64) as f64;
+                    let arrive_len = arrive_dx.hypot(arrive_dy);
                     if arrive_len > 0.0 {
                         // Arrival direction must be within ±120° of the required end
                         // direction: cos(120°) = -0.5, so the dot must be >= -0.5
@@ -773,6 +1157,10 @@ impl GridSearch {
 
         // Steps from source for the start-direction constraint
         let current_steps = self.store.steps_of(current_idx);
+        let cur_last_via = self.store.last_via_of(current_idx);
+        let cur_tile_idx = (current_idx >> 12) as usize;
+        let cur_tx = current.gx >> TILE_BITS;
+        let cur_ty = current.gy >> TILE_BITS;
 
         // Previous direction (parent -> current) for turn cost calculation
         let prev_direction: Option<(i32, i32)> = self.store.parent(current_idx).map(|parent_idx| {
@@ -785,9 +1173,19 @@ impl GridSearch {
 
         // Expand neighbors - 8 directions.
         // S6: the layer_forbidden(current.layer) test is hoisted out of the
-        // direction loop (G2: no track on a forbidden source layer; it was an
-        // unconditional first-iteration `break` inside the loop).
+        // direction loop (G2: no track on a forbidden source layer).
         if !router.layer_forbidden(current.layer as usize) {
+            let raw_layer_margin = self.opts.track_margin.at(current.layer as usize);
+            let layer_margin = if raw_layer_margin > 0.0 { raw_layer_margin } else { 0.0 };
+            let layer_multiplier = router.layer_cost_or_default(current.layer as usize);
+            let preferred_dir = if router.direction_preference_cost > 0 {
+                router.layer_direction_preferences
+                    .get(current.layer as usize).copied().unwrap_or(255)
+            } else {
+                255
+            };
+            let soft_dir_pen = self.opts.direction_soft_penalty as i64;
+
             for (dx, dy) in DIRECTIONS {
                 // Just came through a via: only the exact pre-via direction is allowed
                 if let Some((req_dx, req_dy)) = required_direction {
@@ -802,20 +1200,87 @@ impl GridSearch {
                     }
                 }
 
-                // Start direction constraint for the first N steps
+                // Start direction constraint / soft guidance for the first N steps
+                let mut start_end_dir_penalty = 0i64;
                 if let Some((start_dx, start_dy)) = self.opts.norm_start_dir {
                     if current_steps < self.opts.direction_steps
                         && !GridRouter::is_within_45_degrees(dx, dy, start_dx, start_dy) {
-                        continue;
+                        if soft_dir_pen > 0 {
+                            let dot_i = dx * start_dx + dy * start_dy;
+                            start_end_dir_penalty += if dot_i >= 0 {
+                                soft_dir_pen / 2
+                            } else {
+                                soft_dir_pen
+                            };
+                        } else {
+                            continue;
+                        }
                     }
                 }
 
                 let ngx = current.gx + dx;
                 let ngy = current.gy + dy;
 
-                if obstacles.segment_blocked(current.gx, current.gy, ngx, ngy,
-                                             current.layer as usize,
-                                             self.opts.track_margin.at(current.layer as usize)) {
+                // Check closed set BEFORE obstacle sweep (Codex #3.2): an already-
+                // closed neighbor can never be relaxed, saving redundant clearance checks.
+                let same_tile = (ngx >> TILE_BITS) == cur_tx && (ngy >> TILE_BITS) == cur_ty;
+                let (existing_g, neighbor_closed) = if same_tile {
+                    self.store.g_closed_in_tile(cur_tile_idx, ngx, ngy)
+                } else {
+                    self.store.g_closed_at(ngx, ngy, current.layer)
+                };
+                if neighbor_closed {
+                    continue;
+                }
+
+                let neighbor = GridState::new(ngx, ngy, current.layer);
+                let neighbor_key = neighbor.as_key();
+
+                // Fix Codex #4.1 directional-goal poisoning: validate arrival
+                // direction BEFORE relaxing a target slot so a cheap illegal
+                // approach never writes `g` into the target and blocks legal paths!
+                if let Some((end_dx, end_dy)) = self.opts.norm_end_dir {
+                    if self.target_set.contains(&neighbor_key) {
+                        let arrive_len = (dx as f64).hypot(dy as f64);
+                        let dot = (dx as f64 / arrive_len) * end_dx + (dy as f64 / arrive_len) * end_dy;
+                        if soft_dir_pen > 0 {
+                            if dot < -0.5 {
+                                start_end_dir_penalty += soft_dir_pen;
+                            } else if dot < 0.707 {
+                                start_end_dir_penalty += soft_dir_pen / 2;
+                            }
+                        } else if dot < -0.5 {
+                            continue;
+                        }
+                    }
+                }
+
+                // Two-zone endpoint-only necking: use neck_margin near anchors,
+                // full track_margin along the trunk interior.
+                let eff_margin = if self.neck_zone.contains_either(current.gx, current.gy, ngx, ngy) {
+                    layer_margin.min(self.opts.neck_margin)
+                } else {
+                    layer_margin
+                };
+
+                // Bypass DilatedObstacleView completely when eff_margin <= 0.0:
+                // direct bitmap test is O(1) with zero tile construction overhead.
+                let seg_blocked = if !(eff_margin > 0.0) {
+                    obstacles.is_blocked(ngx, ngy, current.layer as usize)
+                } else {
+                    self.obs_view
+                        .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                        .segment_blocked(
+                            obstacles,
+                            current.gx,
+                            current.gy,
+                            ngx,
+                            ngy,
+                            current.layer as usize,
+                            eff_margin,
+                        )
+                };
+                if seg_blocked {
                     sink.on_blocked(ngx, ngy, current.layer);
                     continue;
                 }
@@ -826,23 +1291,10 @@ impl GridSearch {
                     continue;
                 }
 
-                let neighbor = GridState::new(ngx, ngy, current.layer);
-                let neighbor_key = neighbor.as_key();
-
-                let (existing_g, neighbor_closed) = self.store.g_closed_at(ngx, ngy, current.layer);
-                if neighbor_closed {
-                    continue;
-                }
-
                 let base_move_cost = if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST };
                 // Apply layer cost multiplier (1000 = 1.0x, 1500 = 1.5x, etc.)
-                let layer_multiplier = router.layer_cost_or_default(current.layer as usize);
-                let move_cost = (base_move_cost as i64 * layer_multiplier as i64 / 1000) as i32;
-                // Turn cost proportional to the turn ANGLE (soft-knobs N5):
-                // the knob is the 90-degree anchor; a 45-degree kink costs
-                // half, a 135-degree hairpin 1.5x, a reversal 2x. The old
-                // flat charge priced a gentle jog like a hairpin -- part of
-                // why grid paths zigzag where human routes flow.
+                let move_cost = (base_move_cost as i64 * layer_multiplier as i64) / 1000;
+                // Turn cost proportional to the turn ANGLE (soft-knobs N5)
                 let turn_cost = match prev_direction {
                     Some((pdx, pdy)) if pdx != 0 || pdy != 0 => {
                         if dx != pdx || dy != pdy {
@@ -850,72 +1302,57 @@ impl GridSearch {
                             let pi = octant_index(pdx, pdy);
                             let delta = (di - pi).rem_euclid(8);
                             let angle_units = delta.min(8 - delta); // 1=45deg .. 4=180deg
-                            (router.turn_cost as i64 * angle_units as i64 / 2) as i32
+                            (router.turn_cost as i64 * angle_units as i64) / 2
                         } else {
-                            0
+                            0i64
                         }
                     }
-                    _ => 0, // No previous direction (source node or via)
+                    _ => 0i64, // No previous direction (source node or via)
                 };
                 // Stub and layer proximity costs
-                let proximity_cost = obstacles.get_stub_proximity_cost(ngx, ngy)
-                    + obstacles.get_layer_proximity_cost(ngx, ngy, current.layer as usize);
+                let proximity_cost = obstacles.get_stub_proximity_cost(ngx, ngy) as i64
+                    + obstacles.get_layer_proximity_cost(ngx, ngy, current.layer as usize) as i64;
                 // Attraction bonus for positions aligned with tracks on other layers
                 let attraction_bonus = obstacles.get_cross_layer_attraction(
                     ngx, ngy, current.layer as usize,
-                    router.vertical_attraction_radius, router.vertical_attraction_bonus);
+                    router.vertical_attraction_radius, router.vertical_attraction_bonus) as i64;
                 // Layer direction preference penalty (0=horizontal pref, 1=vertical pref)
-                let direction_penalty = if router.direction_preference_cost > 0 {
-                    let preferred = router.layer_direction_preferences
-                        .get(current.layer as usize).copied().unwrap_or(255);
-                    // Charge progress along the NON-PREFERRED axis, diagonals
-                    // included (#452). Charging only PURE axis moves
-                    // (`dy != 0 && dx == 0`) left a free staircase: a 45 move
-                    // satisfies neither test, so on an H-preferred layer the
-                    // cheapest way to travel vertically was a chain of
-                    // zero-penalty diagonals, and the preference was bypassed
-                    // rather than merely weak (raising the knob could not fix
-                    // it). A diagonal advances one cell of wrong-axis progress
-                    // exactly like a pure axis move, so it pays the same.
-                    // Weight stays gentle by design: 50 vs DIAG_COST 1414 is a
-                    // ~3.5% nudge that tips ties toward the preferred axis
-                    // without discouraging useful 45 routing.
-                    match preferred {
-                        0 => if dy != 0 { router.direction_preference_cost } else { 0 },
-                        1 => if dx != 0 { router.direction_preference_cost } else { 0 },
-                        _ => 0, // No preference (255 or other)
-                    }
-                } else { 0 };
-                // Path attraction for bus routing: a multiplicative DISCOUNT
-                // percent (0-90) on the whole step, direction-based, no
-                // spiraling. Multiplicative + capped means a step can never
-                // go free or negative (A* first-arrival stays valid) and the
-                // proximity/alignment/layer gradations survive any bonus
-                // setting instead of saturating a subtractive floor. The
-                // vertical (cross-layer copper) attraction stays subtractive
-                // but is capped so it too cannot zero the step.
+                let direction_penalty = match preferred_dir {
+                    0 => if dy != 0 { router.direction_preference_cost as i64 } else { 0 },
+                    1 => if dx != 0 { router.direction_preference_cost as i64 } else { 0 },
+                    _ => 0, // No preference (255 or other)
+                };
                 let path_discount_pct =
                     router.get_path_attraction_bonus(ngx, ngy, current.layer, dx, dy);
-                let base_step = move_cost + turn_cost + proximity_cost + direction_penalty;
-                let after_vert = (base_step - attraction_bonus).max(move_cost / 10);
-                let step_cost = (after_vert * (100 - path_discount_pct) / 100)
-                    .max(move_cost / 10);
-                // #656 potential shaping: charge cost - (phi(next)-phi(cur)),
-                // floored positive. Approaching the lane earns once, leaving
-                // refunds, constant-phi travel pays full price -- cycles
-                // always cost > 0, so looping can never profit.
-                let step_cost = if router.attraction_potential > 0 {
-                    let d_phi = router.path_attraction_potential(ngx, ngy, current.layer)
-                        - router.path_attraction_potential(current.gx, current.gy, current.layer);
-                    (step_cost - d_phi).max(move_cost / 10)
-                } else { step_cost };
-                let new_g = g + step_cost;
+                let base_step = move_cost
+                    .saturating_add(turn_cost)
+                    .saturating_add(proximity_cost)
+                    .saturating_add(direction_penalty)
+                    .saturating_add(start_end_dir_penalty);
+                let floor_step = move_cost / 10;
+                let after_vert = base_step.saturating_sub(attraction_bonus).max(floor_step);
+                let step_cost_i64 = (after_vert.saturating_mul((100 - path_discount_pct) as i64) / 100)
+                    .max(floor_step);
+                let step_cost_i64 = if router.attraction_potential > 0 {
+                    let d_phi = router.path_attraction_potential(ngx, ngy, current.layer) as i64
+                        - router.path_attraction_potential(current.gx, current.gy, current.layer) as i64;
+                    step_cost_i64.saturating_sub(d_phi).max(floor_step)
+                } else { step_cost_i64 };
+                let step_cost = step_cost_i64.clamp(0, i32::MAX as i64) as i32;
+                let new_g = g.saturating_add(step_cost);
 
                 if new_g < existing_g {
                     if existing_g != i32::MAX {
                         sink.on_revisit();
                     }
-                    self.store.relax(ngx, ngy, current.layer, new_g, current_idx, current_steps + 1);
+                    let neighbor_idx = if same_tile {
+                        self.store.relax_in_tile(cur_tile_idx, ngx, ngy, new_g, current_idx, current_steps + 1)
+                    } else {
+                        self.store.relax(ngx, ngy, current.layer, new_g, current_idx, current_steps + 1)
+                    };
+                    if self.store.track_last_via {
+                        self.store.set_last_via(neighbor_idx, cur_last_via);
+                    }
                     // Propagate via list to neighbor (same vias since no layer change)
                     if self.opts.via_exclusion_radius > 0 {
                         self.path_vias.insert(neighbor_key, current_vias.clone());
@@ -924,7 +1361,7 @@ impl GridSearch {
                     self.open_set.push(OpenEntry {
                         f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
                         g_score: new_g,
-                        state: neighbor,
+                        node_idx: neighbor_idx,
                         counter: self.counter,
                     });
                     self.counter += 1;
@@ -934,10 +1371,6 @@ impl GridSearch {
         }
 
         // Try via to other layers.
-        // For collinear_vias mode, enforce the symmetric constraint around the via:
-        // ±45° -> direction D -> VIA -> direction D -> ±45°. Requires at least 2
-        // steps before the via (great-grandparent must exist), and the approach
-        // direction must be within ±45° of the previous direction.
         let can_place_via = if self.opts.collinear_vias {
             if let Some(parent_idx) = self.store.parent(current_idx) {
                 if let Some(grandparent_idx) = self.store.parent(parent_idx) {
@@ -946,8 +1379,6 @@ impl GridSearch {
                     } else {
                         let (parent_x, parent_y, _) = self.store.coords(parent_idx);
                         let (gp_x, gp_y, _) = self.store.coords(grandparent_idx);
-                        // Previous direction (grandparent -> parent) vs approach
-                        // direction (parent -> current)
                         let prev_dx = parent_x - gp_x;
                         let prev_dy = parent_y - gp_y;
                         let approach_dx = current.gx - parent_x;
@@ -980,16 +1411,33 @@ impl GridSearch {
             false
         };
 
-        // A free via is an existing same-net hole (via-in-pad / through-hole pad);
-        // changing layers through it is always legal and adds no new drill, so it
-        // overrides both the via-blocked veto and the path's via-too-close test.
-        // Without this, the same cell can be flagged free_via AND via_blocked at
-        // once (its own clearance ring blocks the center), and the via branch is
-        // skipped before is_free_via is ever read -- forcing a redundant via to be
-        // dropped a couple cells away beside a perfectly good via-in-pad.
         let free_here = obstacles.is_free_via(current.gx, current.gy);
         if can_place_via && (!via_too_close || free_here)
             && (!obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung) || free_here) {
+            let in_neck_here = self.neck_zone.contains(current.gx, current.gy);
+            // Soft short-dip via penalty: tax a 2nd non-free via placed within
+            // `via_min_span_cells` Euclidean distance of the previous via on this path.
+            let short_dip_pen = if !free_here
+                && self.opts.via_min_span_cells > 0
+                && self.opts.via_short_dip_penalty > 0
+                && cur_last_via != NO_LAST_VIA
+            {
+                let dvx = current.gx as i64 - cur_last_via.0 as i64;
+                let dvy = current.gy as i64 - cur_last_via.1 as i64;
+                let span = self.opts.via_min_span_cells as i64;
+                if dvx.saturating_mul(dvx).saturating_add(dvy.saturating_mul(dvy)) < span.saturating_mul(span) {
+                    self.opts.via_short_dip_penalty
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let stub_prox_here = obstacles.get_stub_proximity_cost(current.gx, current.gy);
+            let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
+            let via_cost = if free_here { 0 } else { router.via_cost };
+
             for layer in 0..obstacles.num_layers as u8 {
                 if layer == current.layer {
                     continue;
@@ -998,10 +1446,37 @@ impl GridSearch {
                     continue; // FORBIDDEN LAYER: never end a via here
                 }
 
+                // Check closed set BEFORE destination-layer obstacle check (Codex #3.2)
+                let (existing_g, neighbor_closed) = self.store.g_closed_at(current.gx, current.gy, layer);
+                if neighbor_closed {
+                    continue;
+                }
+
+                let raw_base_m = self.opts.track_margin.at(layer as usize);
+                let base_m = if raw_base_m > 0.0 { raw_base_m } else { 0.0 };
+                let eff_m = if in_neck_here {
+                    base_m.min(self.opts.neck_margin)
+                } else {
+                    base_m
+                };
+
                 // Check if destination layer is blocked at this position
-                if obstacles.segment_blocked(current.gx, current.gy, current.gx, current.gy,
-                                             layer as usize,
-                                             self.opts.track_margin.at(layer as usize)) {
+                let via_dest_blocked = if !(eff_m > 0.0) {
+                    obstacles.is_blocked(current.gx, current.gy, layer as usize)
+                } else {
+                    self.obs_view
+                        .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                        .segment_blocked(
+                            obstacles,
+                            current.gx,
+                            current.gy,
+                            current.gx,
+                            current.gy,
+                            layer as usize,
+                            eff_m,
+                        )
+                };
+                if via_dest_blocked {
                     sink.on_blocked(current.gx, current.gy, layer);
                     continue;
                 }
@@ -1009,42 +1484,32 @@ impl GridSearch {
                 let neighbor = GridState::new(current.gx, current.gy, layer);
                 let neighbor_key = neighbor.as_key();
 
-                let (existing_g, neighbor_closed) = self.store.g_closed_at(current.gx, current.gy, layer);
-                if neighbor_closed {
-                    continue;
-                }
-
-                // Zero cost for free via positions (through-hole pads on same net).
-                // S6: is_free_via was recomputed for every destination layer;
-                // free_here is loop-invariant, reuse it.
-                let via_cost = if free_here { 0 } else { router.via_cost };
-                let proximity_cost = (obstacles.get_stub_proximity_cost(current.gx, current.gy)
-                    + obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize))
-                    * router.via_proximity_cost;
-                // Layer transition cost: penalize switching TO expensive layers,
-                // discount switching to cheaper ones
-                let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
-                let dest_layer_cost = router.layer_cost_or_default(layer as usize);
-                let layer_transition_cost = dest_layer_cost - current_layer_cost;
-                // Combined via cost can be as low as 0 when switching to a much cheaper layer
-                let combined_via_cost = (via_cost + layer_transition_cost).max(0);
-                // #656 potential shaping on the VIA edge: a via that lands
-                // on the lane's layer collects the same-layer/cross-layer
-                // potential difference once -- the edge attraction has
-                // always lacked (a planned dive can now outbid via_cost).
-                // Floored at 0 like the free-via case; the reverse via
-                // refunds the jump, so a down-up flip nets >= 2*via_cost.
+                let prox_sum = (stub_prox_here as i64)
+                    .saturating_add(obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize) as i64);
+                let proximity_cost = prox_sum.saturating_mul(router.via_proximity_cost as i64);
+                let dest_layer_cost = router.layer_cost_or_default(layer as usize) as i64;
+                let layer_transition_cost = dest_layer_cost - (current_layer_cost as i64);
+                let combined_via_cost = ((via_cost as i64) + layer_transition_cost).max(0);
                 let via_shaping = if router.attraction_potential > 0 {
-                    router.path_attraction_potential(current.gx, current.gy, layer)
-                        - router.path_attraction_potential(current.gx, current.gy, current.layer)
-                } else { 0 };
-                let new_g = g + (combined_via_cost + proximity_cost - via_shaping).max(0);
+                    router.path_attraction_potential(current.gx, current.gy, layer) as i64
+                        - router.path_attraction_potential(current.gx, current.gy, current.layer) as i64
+                } else { 0i64 };
+                let via_edge = combined_via_cost
+                    .saturating_add(short_dip_pen as i64)
+                    .saturating_add(proximity_cost)
+                    .saturating_sub(via_shaping)
+                    .clamp(0, i32::MAX as i64) as i32;
+                let new_g = g.saturating_add(via_edge);
 
                 if new_g < existing_g {
                     if existing_g != i32::MAX {
                         sink.on_revisit();
                     }
-                    self.store.relax(current.gx, current.gy, layer, new_g, current_idx, current_steps);
+                    let neighbor_idx = self.store.relax(current.gx, current.gy, layer, new_g, current_idx, current_steps);
+                    if self.store.track_last_via {
+                        let next_last_via = if free_here { cur_last_via } else { (current.gx, current.gy) };
+                        self.store.set_last_via(neighbor_idx, next_last_via);
+                    }
                     // Track via positions (only real vias, not free vias at through-holes)
                     if self.opts.via_exclusion_radius > 0 {
                         if free_here {
@@ -1059,7 +1524,7 @@ impl GridSearch {
                     self.open_set.push(OpenEntry {
                         f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
                         g_score: new_g,
-                        state: neighbor,
+                        node_idx: neighbor_idx,
                         counter: self.counter,
                     });
                     self.counter += 1;
@@ -1113,6 +1578,15 @@ pub struct GridRouter {
     // can genuinely compete with via_cost -- the capability no bounded
     // per-step discount has.
     attraction_potential: i32,
+    /// Whether the most recent search terminated via open-set exhaustion (true)
+    /// rather than Found or IterationCap (false). Exposed via `last_search_exhausted()`.
+    last_exhausted: AtomicBool,
+    /// Pro-PCB defaults (overridable per call via kwargs or via setter methods).
+    via_min_span_cells: i32,
+    via_short_dip_penalty: i32,
+    neck_margin: f64,
+    neck_radius_cells: i32,
+    direction_soft_penalty: i32,
 }
 
 #[pymethods]
@@ -1142,7 +1616,42 @@ impl GridRouter {
             attraction_cross_layer_pct,
             attraction_path_buckets: FxHashMap::default(),
             attraction_potential,
+            last_exhausted: AtomicBool::new(false),
+            via_min_span_cells: 0,
+            via_short_dip_penalty: 0,
+            neck_margin: -1.0,
+            neck_radius_cells: 0,
+            direction_soft_penalty: 0,
         }
+    }
+
+    /// True iff the most recent `route_multi` or `route_with_frontier` call
+    /// terminated because the open set ran dry (`Exhausted` -- provably
+    /// unreachable in that direction), false on `Found` or `IterationCap`.
+    pub fn last_search_exhausted(&self) -> bool {
+        self.last_exhausted.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Configure default soft short-dip via penalty (0/0 disables).
+    pub fn set_via_dip_penalty(&mut self, min_span_cells: i32, penalty: i32) {
+        self.via_min_span_cells = min_span_cells;
+        self.via_short_dip_penalty = penalty;
+    }
+
+    /// Alias of `set_via_dip_penalty` (matches Track 3 `single_ended_routing.py` hook).
+    pub fn set_via_short_dip_penalty(&mut self, min_span_cells: i32, penalty: i32) {
+        self.set_via_dip_penalty(min_span_cells, penalty);
+    }
+
+    /// Configure default two-zone endpoint-only necking (`neck_margin < 0` or `radius <= 0` disables).
+    pub fn set_neck_zone(&mut self, neck_margin: f64, neck_radius_cells: i32) {
+        self.neck_margin = neck_margin;
+        self.neck_radius_cells = neck_radius_cells;
+    }
+
+    /// Configure default soft pad-exit/entry direction penalty (0 = hard constraint mode).
+    pub fn set_direction_soft_penalty(&mut self, penalty: i32) {
+        self.direction_soft_penalty = penalty;
     }
 
     /// Set the proximity heuristic cost for subsequent routes.
@@ -1232,7 +1741,7 @@ impl GridRouter {
     /// ceiling. 0 (the default) disables: existing callers are unchanged.
     ///
     /// C1: thin wrapper over the shared GridSearch core with a StatsSink.
-    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0))]
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0, via_min_span_cells=None, via_short_dip_penalty=None, neck_margin=None, neck_radius_cells=None, direction_soft_penalty=None, neck_anchors=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn route_multi(
         &self,
@@ -1255,19 +1764,33 @@ impl GridRouter {
         rate_cells: f64,
         rate_pct: f64,
         via_rung: usize,
+        via_min_span_cells: Option<i32>,
+        via_short_dip_penalty: Option<i32>,
+        neck_margin: Option<f64>,
+        neck_radius_cells: Option<i32>,
+        direction_soft_penalty: Option<i32>,
+        neck_anchors: Option<Vec<(i32, i32)>>,
     ) -> (Option<Vec<(i32, i32, u8)>>, u32, std::collections::HashMap<String, f64>) {
         let mut opts = SearchOptions::new(collinear_vias, via_exclusion_radius,
                                       start_direction, end_direction,
                                       direction_steps, track_margin);
         opts.via_rung = via_rung;
+        opts.via_min_span_cells = via_min_span_cells.unwrap_or(self.via_min_span_cells);
+        opts.via_short_dip_penalty = via_short_dip_penalty.unwrap_or(self.via_short_dip_penalty);
+        opts.neck_margin = neck_margin.unwrap_or(self.neck_margin);
+        opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
+        opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
+
         let mut sink = StatsSink::default();
-        let mut search = GridSearch::new(self, sources, targets, max_iterations, opts, &mut sink);
+        let mut search = GridSearch::new(self, obstacles, sources, targets, max_iterations, opts, neck_anchors, &mut sink);
         search.set_iteration_ceiling(max_iterations_ceiling, quantum_cells, quantum_pct, grace_tranches, fruitless_pct, rate_window, rate_cells, rate_pct);
         sink.stats.initial_h = search.initial_h;
 
+        let mut exhausted = false;
         loop {
             match search.step(self, obstacles, &mut sink) {
                 SearchStep::Found(goal_idx, g) => {
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
                     let path = search.store.reconstruct_path(goal_idx);
                     let stats = &mut sink.stats;
                     stats.path_length = path.len() as u32;
@@ -1286,10 +1809,15 @@ impl GridRouter {
                     let stats_dict = self.stats_to_dict(&sink.stats);
                     return (Some(path), search.iterations, stats_dict);
                 }
-                SearchStep::IterationCap | SearchStep::Exhausted => break,
+                SearchStep::Exhausted => {
+                    exhausted = true;
+                    break;
+                }
+                SearchStep::IterationCap => break,
                 SearchStep::Progress | SearchStep::Skipped => {}
             }
         }
+        self.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
 
         // No path found - fill in final stats
         sink.stats.best_h = search.best_h;
@@ -1302,19 +1830,8 @@ impl GridRouter {
 
     /// Route with frontier analysis - returns blocked cells on failure.
     ///
-    /// Same as route_multi but on failure returns the set of blocked cells
-    /// that were encountered during the search. This helps diagnose which
-    /// obstacles are preventing the route.
-    ///
-    /// Returns (path, iterations, blocked_cells) where:
-    /// - On success: path is Some, blocked_cells is empty
-    /// - On failure: path is None, blocked_cells contains cells that blocked expansion
-    ///
-    /// max_iterations_ceiling: #529 dynamic iterations (see route_multi);
-    /// 0 (the default) disables.
-    ///
     /// C1: thin wrapper over the shared GridSearch core with a FrontierSink.
-    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0))]
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0, via_min_span_cells=None, via_short_dip_penalty=None, neck_margin=None, neck_radius_cells=None, direction_soft_penalty=None, neck_anchors=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn route_with_frontier(
         &self,
@@ -1337,25 +1854,44 @@ impl GridRouter {
         rate_cells: f64,
         rate_pct: f64,
         via_rung: usize,
+        via_min_span_cells: Option<i32>,
+        via_short_dip_penalty: Option<i32>,
+        neck_margin: Option<f64>,
+        neck_radius_cells: Option<i32>,
+        direction_soft_penalty: Option<i32>,
+        neck_anchors: Option<Vec<(i32, i32)>>,
     ) -> (Option<Vec<(i32, i32, u8)>>, u32, Vec<(i32, i32, u8)>) {
         let mut opts = SearchOptions::new(collinear_vias, via_exclusion_radius,
                                       start_direction, end_direction,
                                       direction_steps, track_margin);
         opts.via_rung = via_rung;
+        opts.via_min_span_cells = via_min_span_cells.unwrap_or(self.via_min_span_cells);
+        opts.via_short_dip_penalty = via_short_dip_penalty.unwrap_or(self.via_short_dip_penalty);
+        opts.neck_margin = neck_margin.unwrap_or(self.neck_margin);
+        opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
+        opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
+
         let mut sink = FrontierSink::new();
-        let mut search = GridSearch::new(self, sources, targets, max_iterations, opts, &mut sink);
+        let mut search = GridSearch::new(self, obstacles, sources, targets, max_iterations, opts, neck_anchors, &mut sink);
         search.set_iteration_ceiling(max_iterations_ceiling, quantum_cells, quantum_pct, grace_tranches, fruitless_pct, rate_window, rate_cells, rate_pct);
 
+        let mut exhausted = false;
         loop {
             match search.step(self, obstacles, &mut sink) {
                 SearchStep::Found(goal_idx, _g) => {
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
                     let path = search.store.reconstruct_path(goal_idx);
                     return (Some(path), search.iterations, Vec::new());
                 }
-                SearchStep::IterationCap | SearchStep::Exhausted => break,
+                SearchStep::Exhausted => {
+                    exhausted = true;
+                    break;
+                }
+                SearchStep::IterationCap => break,
                 SearchStep::Progress | SearchStep::Skipped => {}
             }
         }
+        self.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
 
         (None, search.iterations, sink.tracker.get_blocked())
     }
@@ -1412,24 +1948,15 @@ impl GridRouter {
         // (may expand a few more nodes) but never overestimates, so it can
         // never make a routable net unreachable (unlike the S3-a target cap).
         if hint.count > BBOX_HEURISTIC_MIN_TARGETS {
-            let cx = state.gx.clamp(hint.min_gx, hint.max_gx);
-            let cy = state.gy.clamp(hint.min_gy, hint.max_gy);
-            let dx = (state.gx - cx).abs();
-            let dy = (state.gy - cy).abs();
-            let diag = dx.min(dy);
-            let orth = (dx - dy).abs();
-            let base_dist = diag * DIAG_COST + orth * ORTHO_COST;
-            let mut h = (base_dist as i64 * min_layer_cost as i64 / 1000) as i32;
-            // via term: 0 if any target is already on this layer, else via_cost
-            let on_layer = (state.layer as usize) < 32
-                && (hint.layer_mask & (1u32 << state.layer)) != 0;
-            if !on_layer {
-                h += self.via_cost;
+            if let Some(ref mb) = hint.multi_box {
+                let h = mb.heuristic(
+                    state,
+                    min_layer_cost,
+                    self.via_cost,
+                    self.proximity_heuristic_cost,
+                );
+                return (h as f32 * self.h_weight) as i32;
             }
-            if self.proximity_heuristic_cost > 0 {
-                h += (diag + orth) * self.proximity_heuristic_cost;
-            }
-            return (h as f32 * self.h_weight) as i32;
         }
 
         let mut min_h = i32::MAX;
@@ -1881,12 +2408,14 @@ mod tests {
             &obs, src.clone(), tgt.clone(), 300,
             false, 0, None, None, 2,
             TrackMarginArg::Scalar(0.0), 10_000_000, 2.0, 2.0, 0,
-            0.0, 0, 0.0, 0.0, 0);
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
         let (_, iters_rate, _) = router.route_with_frontier(
             &obs, src.clone(), tgt.clone(), 300,
             false, 0, None, None, 2,
             TrackMarginArg::Scalar(0.0), 10_000_000, 2.0, 2.0, 0,
-            0.0, 3, 4.0, 10.0, 0);
+            0.0, 3, 4.0, 10.0, 0,
+            None, None, None, None, None, None);
         assert_eq!(iters_rate, iters_no_rate,
                    "rate rule cut a genuine detour: {} vs {}", iters_rate, iters_no_rate);
     }
@@ -1900,12 +2429,14 @@ mod tests {
             &obs, src.clone(), tgt.clone(), 3000,
             false, 0, None, None, 2,
             TrackMarginArg::Scalar(0.0), 10_000_000, 2.0, 2.0, 0,
-            0.0, 0, 0.0, 0.0, 0);
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
         let (_, iters_rate, _) = router.route_with_frontier(
             &obs, src.clone(), tgt.clone(), 3000,
             false, 0, None, None, 2,
             TrackMarginArg::Scalar(0.0), 10_000_000, 2.0, 2.0, 0,
-            0.0, 3, 4.0, 10.0, 0);
+            0.0, 3, 4.0, 10.0, 0,
+            None, None, None, None, None, None);
         assert!(iters_rate < iters_no_rate,
                 "rate rule did not cut fruitless creep: {} vs {}", iters_rate, iters_no_rate);
     }
@@ -1921,11 +2452,270 @@ mod tests {
                 &obs, sources.clone(), targets.clone(), 200000,
                 false, 0, None, None, 2,
                 TrackMarginArg::Scalar(0.0), 10_000_000, 2.0, 2.0, 0,
-                0.0, window, 4.0, 10.0, 0).1
+                0.0, window, 4.0, 10.0, 0,
+                None, None, None, None, None, None).1
         };
 
         // Same params -> identical iteration counts (determinism).
         assert_eq!(run(3), run(3));
         assert_eq!(run(0), run(0));
+    }
+
+    /// Regression for Codex #4.1: in an open 5x5 interior, routing (-1,0) -> (0,0)
+    /// with required westward arrival (-1.0, 0.0) previously failed after 27 pops
+    /// because the cheap illegal eastward arrival wrote g=1000 into (0,0) and
+    /// blocked legal longer approaches (e.g., around to (0,1) entering southward).
+    #[test]
+    fn directional_goal_rejection_does_not_poison_legal_approach() {
+        let router = GridRouter::new(
+            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let mut obs = GridObstacleMap::new(1);
+        for c in -3..=3 {
+            obs.add_blocked_cell(c, -3, 0);
+            obs.add_blocked_cell(c, 3, 0);
+            obs.add_blocked_cell(-3, c, 0);
+            obs.add_blocked_cell(3, c, 0);
+        }
+        let (path, _iters, _) = router.route_with_frontier(
+            &obs, vec![(-1, 0, 0)], vec![(0, 0, 0)], 1000,
+            false, 0, None, Some((-1.0, 0.0)), 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        let path = path.expect("legal approach to directional goal must succeed");
+        assert_eq!(*path.first().unwrap(), (-1, 0, 0));
+        assert_eq!(*path.last().unwrap(), (0, 0, 0));
+        assert!(path.len() >= 3);
+        let prev = path[path.len() - 2];
+        let dx = (0 - prev.0) as f64;
+        let dy = (0 - prev.1) as f64;
+        let len = (dx * dx + dy * dy).sqrt();
+        let dot = (dx / len) * (-1.0);
+        assert!(dot >= -0.5, "arrival direction violated threshold: prev={:?} dot={}", prev, dot);
+    }
+
+    /// Verify MultiBoxTargetHint is 100% strictly admissible AND consistent
+    /// across 50,000 random multi-layer states, matches Dijkstra optimality on
+    /// Codex's (9,5) test, and does NOT collapse to h=0 for >16 targets!
+    #[test]
+    fn multi_box_heuristic_admissible_consistent_and_non_collapsing() {
+        let router = GridRouter::new(
+            7500, 1.0, None, None, 0, 0, Some(vec![1000, 1500, 1000, 2000]), Some(150),
+            None, 0, 0, 0, 0, 0);
+        // 1) Codex diagonal-target collapse reproducer: 17 targets along diagonal (0,0)..(160,160)
+        let diag_targets: Vec<(i32, i32, u8)> = (0..17).map(|i| (i * 10, i * 10, 0)).collect();
+        let obs = GridObstacleMap::new(1);
+        let (path, iters, _) = router.route_with_frontier(
+            &obs, vec![(0, 160, 0)], diag_targets.clone(), 50_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(path.is_some());
+        assert!(iters < 2500, "MultiBox heuristic expanded too many nodes ({} >= 2500)", iters);
+
+        // 2) Codex consistency/optimality reproducer: (9,5) -> [(0,0)]*16 + [(15,15)]
+        let r_dijk = GridRouter::new(1000, 0.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let r_astar = GridRouter::new(1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let mut t17 = vec![(0, 0, 0); 16];
+        t17.push((15, 15, 0));
+        let (_, _, st_dijk) = r_dijk.route_multi(
+            &obs, vec![(9, 5, 0)], t17.clone(), 10_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None);
+        let (_, _, st_astar) = r_astar.route_multi(
+            &obs, vec![(9, 5, 0)], t17, 10_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None);
+        assert_eq!(st_dijk["path_cost"], st_astar["path_cost"],
+                   "A* with MultiBox heuristic must match Dijkstra optimal cost");
+
+        // 3) Admissibility + consistency fuzz across 50,000 random multi-layer queries
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut targets = Vec::new();
+        for _ in 0..80 {
+            let gx = -200 + (next() % 401) as i32;
+            let gy = -200 + (next() % 401) as i32;
+            let layer = (next() % 4) as u8;
+            targets.push(GridState::new(gx, gy, layer));
+        }
+        let hint = TargetHint::from_states(&targets);
+        assert!(hint.multi_box.is_some());
+        let min_layer_cost = router.min_valid_layer_cost();
+        for _ in 0..50_000 {
+            let gx = -300 + (next() % 601) as i32;
+            let gy = -300 + (next() % 601) as i32;
+            let layer = (next() % 4) as u8;
+            let st = GridState::new(gx, gy, layer);
+            let h_mb = router.heuristic_to_targets(&st, &targets, &hint);
+            // Admissibility: h_mb <= exact min over all targets
+            let mut exact = i32::MAX;
+            for t in &targets {
+                let dx = (st.gx - t.gx).abs();
+                let dy = (st.gy - t.gy).abs();
+                let diag = dx.min(dy);
+                let orth = (dx - dy).abs();
+                let base = diag * DIAG_COST + orth * ORTHO_COST;
+                let mut h = (base as i64 * min_layer_cost as i64 / 1000) as i32;
+                if st.layer != t.layer {
+                    h += router.via_cost;
+                }
+                if router.proximity_heuristic_cost > 0 {
+                    h += (diag + orth) * router.proximity_heuristic_cost;
+                }
+                exact = exact.min(h);
+            }
+            assert!(h_mb <= exact,
+                "MultiBox overestimated! state=({},{},L{}) h_mb={} > exact={}", gx, gy, layer, h_mb, exact);
+
+            // Consistency: 1-step neighbor drop <= step_cost
+            let (dx, dy) = DIRECTIONS[(next() % 8) as usize];
+            let nb = GridState::new(gx + dx, gy + dy, layer);
+            let h_nb = router.heuristic_to_targets(&nb, &targets, &hint);
+            let step_c = (if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST })
+                + router.proximity_heuristic_cost;
+            assert!(h_mb - h_nb <= step_c,
+                "MultiBox inconsistent! h({})={} -> h({})={} drop={} > {}",
+                gx, h_mb, gx + dx, h_nb, h_mb - h_nb, step_c);
+        }
+    }
+
+    /// Verify last_search_exhausted() distinguishes true open-set exhaustion from
+    /// IterationCap and Found.
+    #[test]
+    fn exhaustion_reporting_accurate() {
+        let router = GridRouter::new(
+            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let mut obs = GridObstacleMap::new(1);
+        for x in 3..=7 {
+            obs.add_blocked_cell(x, 3, 0);
+            obs.add_blocked_cell(x, 7, 0);
+        }
+        for y in 3..=7 {
+            obs.add_blocked_cell(3, y, 0);
+            obs.add_blocked_cell(7, y, 0);
+        }
+        let (path, _iters, _) = router.route_with_frontier(
+            &obs, vec![(5, 5, 0)], vec![(20, 20, 0)], 1000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(path.is_none());
+        assert!(router.last_search_exhausted(), "sealed pocket must report exhausted=true");
+
+        let obs_open = GridObstacleMap::new(1);
+        let (path2, _, _) = router.route_with_frontier(
+            &obs_open, vec![(0, 0, 0)], vec![(100, 100, 0)], 5,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(path2.is_none());
+        assert!(!router.last_search_exhausted(), "iteration cap must report exhausted=false");
+    }
+
+    /// Verify Pro-PCB primitives + Codex adversarial edge cases (NaN margin,
+    /// i32::MAX tile wraparound, explicit Some(0) override, zero-length dir).
+    #[test]
+    fn pro_pcb_primitives_and_codex_edge_cases() {
+        let router = GridRouter::new(
+            1500, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let mut obs = GridObstacleMap::new(2);
+        for y in -3..=3 {
+            obs.add_blocked_cell(5, y, 0);
+        }
+        let (p_no_pen, _, _) = router.route_with_frontier(
+            &obs, vec![(0, 0, 0)], vec![(10, 0, 0)], 10_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        let vias_no_pen = p_no_pen.unwrap().windows(2).filter(|w| w[0].2 != w[1].2).count();
+        assert_eq!(vias_no_pen, 2, "baseline should dip via layer 1");
+
+        let (p_pen, _, _) = router.route_with_frontier(
+            &obs, vec![(0, 0, 0)], vec![(10, 0, 0)], 10_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            Some(20), Some(20_000), None, None, None, None);
+        let vias_pen = p_pen.unwrap().windows(2).filter(|w| w[0].2 != w[1].2).count();
+        assert_eq!(vias_pen, 0, "short-dip penalty should keep route planar on layer 0");
+
+        // 2) Two-zone endpoint necking
+        let mut obs2 = GridObstacleMap::new(1);
+        obs2.add_blocked_cell(30, 2, 0);
+        obs2.add_blocked_cell(30, -2, 0);
+        obs2.add_blocked_cell(15, 2, 0);
+        let (p_wide_fail, _, _) = router.route_with_frontier(
+            &obs2, vec![(0, 0, 0)], vec![(30, 0, 0)], 20_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(3.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(p_wide_fail.is_none());
+
+        let (p_neck, _, _) = router.route_with_frontier(
+            &obs2, vec![(0, 0, 0)], vec![(30, 0, 0)], 20_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(3.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, Some(0.0), Some(5), None, None);
+        let p_neck = p_neck.expect("two-zone necking must enter pad gate");
+        for &(x, y, _) in &p_neck {
+            if x == 15 {
+                assert!((y - 2) * (y - 2) > 9, "trunk interior violated full margin=3.0");
+            }
+        }
+
+        // 3) Soft pad-exit direction + explicit Some(0) overriding router setter
+        let mut r_soft = GridRouter::new(
+            1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        r_soft.set_direction_soft_penalty(2000);
+        let mut obs3 = GridObstacleMap::new(1);
+        for y in -1..=1 {
+            obs3.add_blocked_cell(1, y, 0);
+        }
+        let (p_soft, _, _) = r_soft.route_with_frontier(
+            &obs3, vec![(0, 0, 0)], vec![(5, 0, 0)], 2000,
+            false, 0, Some((1, 0)), None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(p_soft.is_some(), "router-level soft start_direction must escape");
+
+        let (p_hard_override, _, _) = r_soft.route_with_frontier(
+            &obs3, vec![(0, 0, 0)], vec![(5, 0, 0)], 2000,
+            false, 0, Some((1, 0)), None, 2,
+            TrackMarginArg::Scalar(0.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, Some(0), None);
+        assert!(p_hard_override.is_none(), "explicit Some(0) must override soft setter back to hard mode");
+
+        // 4) Codex edge cases: NaN margin, i32::MAX + distant i32::MIN BGA, zero end_direction, huge penalty
+        let mut obs_edge = GridObstacleMap::new(1);
+        obs_edge.set_bga_zone(i32::MIN, 0, i32::MIN, 0);
+        let (p_edge, _, _) = router.route_with_frontier(
+            &obs_edge, vec![(i32::MAX - 4, 0, 0)], vec![(i32::MAX - 2, 0, 0)], 50,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(2.0), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None);
+        assert!(p_edge.is_some(), "i32::MAX halo tile must not wrap into i32::MIN BGA");
+
+        let (p_nan, _, _) = router.route_with_frontier(
+            &GridObstacleMap::new(1), vec![(0, 0, 0)], vec![(2, 0, 0)], 50,
+            false, 0, Some((-1, 0)), Some((0.0, 0.0)), 1,
+            TrackMarginArg::Scalar(f64::NAN), 0, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, Some(0.0), Some(1), Some(25_000_000), Some(vec![(i32::MIN, 0), (10, 0)]));
+        assert!(p_nan.is_some(), "NaN margin + huge penalty + i32::MIN neck anchor must not panic");
     }
 }
