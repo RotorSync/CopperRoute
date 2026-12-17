@@ -1,7 +1,7 @@
 //! Shared types and constants for the grid router.
 
 use std::cmp::Ordering;
-use rustc_hash::FxHashSet;
+use rustc_hash::FxHashMap;
 
 /// 8 directions for octilinear routing
 pub const DIRECTIONS: [(i32, i32); 8] = [
@@ -57,12 +57,12 @@ impl GridState {
     }
 }
 
-/// A* open set entry with reverse ordering for min-heap
+/// A* open set entry with reverse ordering for min-heap (16 bytes: 4 per cache line)
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OpenEntry {
     pub f_score: i32,
     pub g_score: i32,
-    pub state: GridState,
+    pub node_idx: u32,
     pub counter: u32, // Tie-breaker for deterministic ordering
 }
 
@@ -150,24 +150,71 @@ impl PartialOrd for PoseOpenEntry {
     }
 }
 
+/// 64x64 cell bitmask tile for fast blocked-frontier tracking (512 bytes/tile).
+struct BlockedTile {
+    base_x: i32,
+    base_y: i32,
+    layer: u8,
+    bits: [u64; 64],
+}
+
 /// Tracks blocked cells encountered during A* search.
 /// Used by both GridRouter and PoseRouter to report frontier on failure.
+/// Uses 64x64 bitmask tiles with a 1-entry hot tile cache so `track()` is
+/// ~1 cycle on hit (zero FxHashSet per-cell hashing/rehashing) while
+/// `get_blocked()` produces the exact same sorted/sampled output on failure.
 pub struct BlockedCellTracker {
-    blocked: FxHashSet<u64>,
+    tiles: Vec<BlockedTile>,
+    index: FxHashMap<u64, u32>,
+    last_key: u64,
+    last_tile: u32,
 }
 
 impl BlockedCellTracker {
     pub fn new() -> Self {
         Self {
-            blocked: FxHashSet::default(),
+            tiles: Vec::new(),
+            index: FxHashMap::default(),
+            last_key: u64::MAX,
+            last_tile: u32::MAX,
         }
     }
 
-    /// Track a blocked cell (using GridState key format: 20 bits x, 20 bits y, 8 bits layer)
+    #[inline]
+    fn tile_key(gx: i32, gy: i32, layer: u8) -> u64 {
+        let tx = ((gx >> 6) as u64) & 0x0FFF_FFFF;
+        let ty = ((gy >> 6) as u64) & 0x0FFF_FFFF;
+        (tx << 36) | (ty << 8) | (layer as u64)
+    }
+
+    /// Track a blocked cell (sets 1 bit in its 64x64 tile).
     #[inline]
     pub fn track(&mut self, gx: i32, gy: i32, layer: u8) {
-        let key = GridState::new(gx, gy, layer).as_key();
-        self.blocked.insert(key);
+        let key = Self::tile_key(gx, gy, layer);
+        let tile_idx = if key == self.last_key && self.last_tile != u32::MAX {
+            self.last_tile as usize
+        } else {
+            let idx = match self.index.get(&key) {
+                Some(&t) => t,
+                None => {
+                    let t = self.tiles.len() as u32;
+                    self.tiles.push(BlockedTile {
+                        base_x: (gx >> 6) << 6,
+                        base_y: (gy >> 6) << 6,
+                        layer,
+                        bits: [0u64; 64],
+                    });
+                    self.index.insert(key, t);
+                    t
+                }
+            };
+            self.last_key = key;
+            self.last_tile = idx;
+            idx as usize
+        };
+        let lx = (gx & 63) as u32;
+        let ly = (gy & 63) as usize;
+        self.tiles[tile_idx].bits[ly] |= 1u64 << lx;
     }
 
     /// Get blocked cells as (gx, gy, layer) tuples.
@@ -175,19 +222,32 @@ impl BlockedCellTracker {
     pub fn get_blocked(&self) -> Vec<(i32, i32, u8)> {
         const MAX_BLOCKED_CELLS: usize = 10000;
 
-        let total = self.blocked.len();
+        let mut keys: Vec<u64> = Vec::new();
+        for tile in &self.tiles {
+            for ly in 0..64 {
+                let mut w = tile.bits[ly];
+                if w == 0 {
+                    continue;
+                }
+                let gy = tile.base_y + ly as i32;
+                while w != 0 {
+                    let lx = w.trailing_zeros() as i32;
+                    w &= w - 1;
+                    let gx = tile.base_x + lx;
+                    keys.push(GridState::new(gx, gy, tile.layer).as_key());
+                }
+            }
+        }
+
+        keys.sort_unstable();
+        keys.dedup();
+        let total = keys.len();
         if total <= MAX_BLOCKED_CELLS {
             // Return all cells, sorted for determinism
-            let mut keys: Vec<u64> = self.blocked.iter().copied().collect();
-            keys.sort_unstable();
             keys.iter()
                 .map(|&key| Self::unpack_key(key))
                 .collect()
         } else {
-            // Evenly sample MAX_BLOCKED_CELLS from sorted keys
-            let mut keys: Vec<u64> = self.blocked.iter().copied().collect();
-            keys.sort_unstable();
-
             // Sample every Nth element to get exactly MAX_BLOCKED_CELLS
             let step = total as f64 / MAX_BLOCKED_CELLS as f64;
             (0..MAX_BLOCKED_CELLS)
