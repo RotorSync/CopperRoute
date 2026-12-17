@@ -78,6 +78,10 @@ REGISTRY = {
         CONSUMER_LIFTS, 'the shared working map, lifted per net by '
                         'prepare_obstacles_inplace and put back by '
                         'restore_obstacles_inplace'),
+    ('py_router/net_rescue.py', 'polish_high_via_nets'): (
+        CONSUMER_LIFTS, 'clones working_obstacles via clone_fresh() for each '
+                        'branch/whole-net polish trial and hands the clone '
+                        'directly to prepare_obstacles_inplace for lifting'),
 
     # --- no copper is laid from this map ----------------------------------
     ('py_router/obstacle_map.py', 'build_base_obstacle_map'): (
