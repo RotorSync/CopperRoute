@@ -1229,6 +1229,358 @@ def _merge_terminal_to_exact(path, term_idx, neighbor_idx, original, pts,
     return True
 
 
+def compute_pad_exit_direction(pad, pcb_data=None) -> Optional[Tuple[int, int]]:
+    """Preferred 8-connected outward exit direction (dx, dy) for a rectangular SMD pad.
+
+    Uses the KiCad parser's board-frame dimensions (``size_x``, ``size_y`` already
+    rotated for 90/270-deg pads) plus residual ``rect_rotation`` (diagonal tilt) so
+    orthogonal rotated pads are never double-rotated.
+    """
+    if pad is None or getattr(pad, 'shape', '') == 'circle':
+        return None
+    sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
+    sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
+    if min(sx, sy) <= 0.0 or max(sx, sy) / min(sx, sy) < 1.2:
+        return None
+    # Parser already folded 90/270-deg rotations into size_x/size_y; rect_rotation
+    # holds only the remaining non-orthogonal tilt (if any).
+    tilt = float(getattr(pad, 'rect_rotation', 0.0) or 0.0)
+    if sy >= sx:
+        long_rad = math.radians((tilt + 90.0) % 180.0)
+    else:
+        long_rad = math.radians(tilt % 180.0)
+    lx, ly = math.cos(long_rad), math.sin(long_rad)
+    fx, fy = -ly, lx  # face normal
+
+    # Determine outward vector from footprint centroid if available
+    ox, oy = 0.0, 0.0
+    ref = getattr(pad, 'component_ref', None)
+    if pcb_data is not None and ref:
+        fp = (getattr(pcb_data, 'footprints', None) or {}).get(ref)
+        fp_pads = getattr(fp, 'pads', None) if fp is not None else None
+        if fp_pads and len(fp_pads) >= 2:
+            cx = sum(getattr(p, 'global_x', 0.0) for p in fp_pads) / len(fp_pads)
+            cy = sum(getattr(p, 'global_y', 0.0) for p in fp_pads) / len(fp_pads)
+            ox = getattr(pad, 'global_x', 0.0) - cx
+            oy = getattr(pad, 'global_y', 0.0) - cy
+
+    olen = math.hypot(ox, oy)
+    if olen > 1e-4:
+        ox /= olen
+        oy /= olen
+        dot_long = ox * lx + oy * ly
+        dot_face = ox * fx + oy * fy
+        if abs(dot_long) >= abs(dot_face):
+            vx, vy = (lx, ly) if dot_long >= 0.0 else (-lx, -ly)
+        else:
+            vx, vy = (fx, fy) if dot_face >= 0.0 else (-fx, -fy)
+    else:
+        vx, vy = lx, ly
+
+    # Quantize unit vector to nearest 8-connected direction
+    ang = math.atan2(vy, vx)
+    octant = int(round(ang / (math.pi / 4.0))) % 8
+    _OCT_DIRS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
+    return _OCT_DIRS[octant]
+
+
+def _configure_pro_router_features(router, config: GridRouteConfig,
+                                   pcb_data=None, net_id: int = -1,
+                                   track_margin=0.0) -> None:
+    """Feature-detected wiring for Track 1 Rust Pro-PCB primitives.
+
+    No-op on binaries without these optional methods; activates automatically
+    when Track 1's GridRouter extensions are compiled in.
+    """
+    from routing_config import REFERENCE_GRID_STEP
+    gs = float(getattr(config, 'grid_step', 0.1) or 0.1)
+    # 1. Soft short-dip via penalty (3.5 mm minimum span, half-via soft penalty)
+    if hasattr(router, 'set_via_short_dip_penalty'):
+        min_span_cells = max(1, int(round(3.5 / gs)))
+        dip_pen = max(0, int(config.via_cost_units() // 2))
+        try:
+            router.set_via_short_dip_penalty(min_span_cells, dip_pen)
+        except TypeError:
+            pass
+    # 2. Two-zone endpoint-only necking for wide power nets
+    if hasattr(router, 'set_neck_zone') and net_id > 0 and config.layers:
+        net_w = config.get_net_track_width(net_id, config.layers[0])
+        layer_w = config.get_track_width(config.layers[0])
+        if net_w > layer_w + 1e-9 and getattr(config, 'power_tap_neckdown', True):
+            neck_r = max(1, int(round(float(getattr(config, 'neckdown_length', 2.0) or 2.0) / gs)))
+            try:
+                router.set_neck_zone(0.0, neck_r)
+            except TypeError:
+                pass
+    # 3. Soft pad-exit direction penalty (strictly soft; never hard goal veto)
+    if hasattr(router, 'set_direction_soft_penalty'):
+        soft_pen = int(400 * (REFERENCE_GRID_STEP / gs))
+        try:
+            router.set_direction_soft_penalty(soft_pen)
+        except TypeError:
+            pass
+
+
+def _exact_seg_clear_pro(pcb_data, net_id: int, x1: float, y1: float,
+                         x2: float, y2: float, layer: str, w: float,
+                         config: GridRouteConfig) -> bool:
+    """Strict exact clearance check for a candidate terminal entry segment.
+
+    Enforces foreign pads/tracks/vias (incl. .kicad_dru track_clearances &
+    per-layer rules), NPTH & per-hole local overrides, board outline / cutouts /
+    NPTH slots, track keepout zones, and protected same-net sense copper.
+    """
+    from routing_defaults import NPTH_TO_TRACK_CLEARANCE
+    from obstacle_map import resolve_hole_clearance
+    from check_drc import (board_edge_geometry, _point_on_board,
+                           _segment_to_rings_distance, npth_slot_capsules,
+                           segment_to_npth_slots_distance)
+    base_clr, ncl = _pair_floor(config, net_id, layer)
+    tcl = getattr(config, 'track_clearances', None) or None
+    req = base_clr + w / 2.0 + 1e-4
+    win = _scan_window(pcb_data, req + 0.05, net_clearances=ncl, track_clearances=tcl)
+    if _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                             base_clearance=base_clr,
+                             net_clearances=ncl, window=win) < req:
+        return False
+    if _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                             base_clearance=base_clr,
+                             net_clearances=ncl, track_clearances=tcl,
+                             window=win) < req:
+        return False
+    if _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
+                             base_clearance=base_clr,
+                             net_clearances=ncl, window=win) < req:
+        return False
+    npth_clr = max(base_clr, NPTH_TO_TRACK_CLEARANCE,
+                   resolve_hole_clearance(pcb_data, config))
+    npth_req = npth_clr + w / 2.0 + 1e-4
+    if _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
+                              base_clearance=npth_clr,
+                              window=_scan_window(pcb_data, npth_req + 0.05)) < npth_req:
+        return False
+
+    # Protected same-net sense copper (#1279)
+    if getattr(pcb_data, 'sense_branches', None):
+        from sense_branch import terminal_sense_dist
+        if terminal_sense_dist(pcb_data, net_id, x1, y1, x2, y2, layer, w / 2.0) < req:
+            return False
+
+    # Board outline, cutouts, and NPTH slots
+    edge_clr = max(base_clr, float(getattr(config, 'board_edge_clearance', 0.0) or 0.0))
+    edge_req = edge_clr + w / 2.0 + 1e-4
+    edge_rings, outer, cutouts = board_edge_geometry(getattr(pcb_data, "board_info", None))
+    if edge_rings:
+        if outer and not (_point_on_board(x1, y1, outer, cutouts)
+                          and _point_on_board(x2, y2, outer, cutouts)):
+            return False
+        if _segment_to_rings_distance(x1, y1, x2, y2, edge_rings) < edge_req:
+            return False
+    slots = npth_slot_capsules(pcb_data)
+    if slots and segment_to_npth_slots_distance(x1, y1, x2, y2, slots) < edge_req:
+        return False
+
+    # Track keepout zones (rule areas) on this layer
+    kz_list = getattr(pcb_data, 'keepout_zones', None) or ()
+    if kz_list:
+        from geometry_utils import point_in_polygon, point_to_segment_distance, segments_intersect
+        ko_req = w / 2.0 + 1e-4
+        for kz in kz_list:
+            if not getattr(kz, 'no_tracks', True):
+                continue
+            kz_layers = getattr(kz, 'layers', None) or ()
+            if kz_layers and layer not in kz_layers and '*.Cu' not in kz_layers:
+                continue
+            poly = getattr(kz, 'polygon', None) or getattr(kz, 'points', None)
+            if not poly or len(poly) < 3:
+                continue
+            if (point_in_polygon(x1, y1, poly) or point_in_polygon(x2, y2, poly)
+                    or point_in_polygon((x1 + x2) * 0.5, (y1 + y2) * 0.5, poly)):
+                return False
+            n_p = len(poly)
+            for idx_p in range(n_p):
+                px1, py1 = poly[idx_p]
+                px2, py2 = poly[(idx_p + 1) % n_p]
+                if segments_intersect((x1, y1), (x2, y2), (px1, py1), (px2, py2)):
+                    return False
+                if (point_to_segment_distance(px1, py1, x1, y1, x2, y2) < ko_req
+                        or point_to_segment_distance(x1, y1, px1, py1, px2, py2) < ko_req
+                        or point_to_segment_distance(x2, y2, px1, py1, px2, py2) < ko_req):
+                    return False
+    return True
+
+
+def _snap_terminal_octolinear_entry(
+    path, term_idx: int, neighbor_idx: int, original, pts,
+    pcb_data, net_id: int, config: GridRouteConfig, layer_names: List[str]
+) -> Tuple[bool, Optional[Tuple[float, float]]]:
+    """Eliminate off-grid quantization micro-stubs at pad birth.
+
+    Returns ``(handled, knee_pt)``:
+      * ``(True, None)``  -- ``pts`` was updated in place (zero-bend axis shift
+                             or exact merge); caller emits NO extra stub.
+      * ``(True, (kx,ky))`` -- caller emits strictly octolinear ``orig -> knee``
+                             and updates ``pts[term_idx] = knee`` so the leg
+                             starts at ``knee`` with a clean 45-deg landing.
+      * ``(False, None)`` -- neither cleared; caller falls back to standard stub.
+    """
+    if original is None or pcb_data is None or len(path) < 2:
+        return False, None
+    if path[term_idx][2] != path[neighbor_idx][2]:
+        return False, None  # via at very endpoint
+    ox, oy, ol = original
+    layer_name = layer_names[path[term_idx][2]]
+    if layer_name != ol:
+        return False, None
+    fx, fy = pts[term_idx]
+    off_d = math.hypot(ox - fx, oy - fy)
+    if off_d <= 0.001:
+        return False, None  # already exact on grid
+    if off_d > 0.85 * config.grid_step:
+        return False, None  # not a sub-grid quantization offset
+
+    # 1. Existing grazing-terminal exact merge (preserves #4 fix), gated on full
+    #    edge/keepout/track/hole/sense clearance before mutating pts.
+    _saved_pt = pts[term_idx]
+    if _merge_terminal_to_exact(path, term_idx, neighbor_idx, original, pts,
+                                pcb_data, net_id, config, layer_names):
+        _w_m = config.get_net_track_width(net_id, layer_name)
+        if _exact_seg_clear_pro(pcb_data, net_id, pts[term_idx][0], pts[term_idx][1],
+                                pts[neighbor_idx][0], pts[neighbor_idx][1],
+                                layer_name, _w_m, config):
+            return True, None
+        pts[term_idx] = _saved_pt
+
+    if _bridge_inside_own_through_via(pcb_data, net_id, config, layer_name,
+                                      (ox, oy), (fx, fy)):
+        return False, None
+
+    nx, ny = pts[neighbor_idx]
+    ldx = nx - fx
+    ldy = ny - fy
+    leg_len = math.hypot(ldx, ldy)
+    if leg_len < 1e-4:
+        return False, None
+    w = config.get_net_track_width(net_id, layer_name)
+
+    # 2. Zero-bend orthogonal axis shift when first leg is H or V and neighbor
+    #    continues on the same layer (no via at neighbor_idx) at 90 or 45 deg.
+    is_h = abs(ldy) < 1e-6 and abs(ldx) > 1e-4
+    is_v = abs(ldx) < 1e-6 and abs(ldy) > 1e-4
+    # Skip snapping if exact endpoint already touches an existing same-net segment
+    # (e.g. a multipoint tap starting mid-trunk -- shifting/kneeing it creates micro-loops).
+    from geometry_utils import point_to_segment_distance as _pt_seg_d_pro
+    for _es in pcb_data.segments:
+        if _es.net_id == net_id and _es.layer == layer_name:
+            if _pt_seg_d_pro(ox, oy, _es.start_x, _es.start_y, _es.end_x, _es.end_y) <= 0.025:
+                return False, None
+
+    next2_idx = neighbor_idx + (1 if neighbor_idx > term_idx else -1)
+    # Require len(path) >= 4 for axis-shift so start-side and end-side snaps can
+    # never both mutate the same middle vertex pts[1].
+    if (is_h or is_v) and len(path) >= 4 and 0 <= next2_idx < len(path):
+        if path[next2_idx][2] == path[neighbor_idx][2]:
+            n2x, n2y = pts[next2_idx]
+            d2x, d2y = n2x - nx, n2y - ny
+            d2len = math.hypot(d2x, d2y)
+            if d2len > 1e-4:
+                new_n = None
+                if is_h and abs(oy - fy) <= 0.6 * config.grid_step:
+                    # Shifted horizontal line is y = oy; intersect with neighbor->next2
+                    if abs(d2y) > 1e-4:
+                        t2 = (oy - ny) / d2y
+                        cand_nx = nx + t2 * d2x
+                        cand_ny = oy
+                        # Check octolinear preservation & non-inversion
+                        if (abs(cand_nx - ox) > 0.01
+                                and (cand_nx - ox) * ldx > 0
+                                and t2 < 0.95 and t2 > -0.5):
+                            # Only accept if leg2 is vertical (d2x==0) or 45-deg (|d2x|==|d2y|)
+                            if abs(d2x) < 1e-6 or abs(abs(d2x) - abs(d2y)) < 1e-4:
+                                new_n = (cand_nx, cand_ny)
+                elif is_v and abs(ox - fx) <= 0.6 * config.grid_step:
+                    # Shifted vertical line is x = ox; intersect with neighbor->next2
+                    if abs(d2x) > 1e-4:
+                        t2 = (ox - nx) / d2x
+                        cand_nx = ox
+                        cand_ny = ny + t2 * d2y
+                        if (abs(cand_ny - oy) > 0.01
+                                and (cand_ny - oy) * ldy > 0
+                                and t2 < 0.95 and t2 > -0.5):
+                            if abs(d2y) < 1e-6 or abs(abs(d2x) - abs(d2y)) < 1e-4:
+                                new_n = (cand_nx, cand_ny)
+                if new_n is not None:
+                    if (_exact_seg_clear_pro(pcb_data, net_id, ox, oy, new_n[0], new_n[1], layer_name, w, config)
+                            and _exact_seg_clear_pro(pcb_data, net_id, new_n[0], new_n[1], n2x, n2y, layer_name, w, config)):
+                        pts[term_idx] = (ox, oy)
+                        pts[neighbor_idx] = new_n
+                        return True, None
+
+    # 3. Exact 45-degree landing knee onto first leg (when H/V and leg is long enough)
+    if is_h:
+        dy_off = abs(oy - fy)
+        if dy_off < 1e-6:
+            # Already collinear on y = fy!
+            if ((nx - ox) * ldx > 0
+                    and _exact_seg_clear_pro(pcb_data, net_id, ox, oy, nx, ny, layer_name, w, config)):
+                pts[term_idx] = (ox, oy)
+                return True, None
+        elif dy_off <= 0.6 * config.grid_step:
+            sx = 1.0 if ldx > 0 else -1.0
+            kx = ox + sx * dy_off
+            ky = fy
+            if ((nx - kx) * sx > 0.01 and abs(kx - ox) > 1e-4
+                    and _exact_seg_clear_pro(pcb_data, net_id, ox, oy, kx, ky, layer_name, w, config)
+                    and _exact_seg_clear_pro(pcb_data, net_id, kx, ky, nx, ny, layer_name, w, config)):
+                pts[term_idx] = (kx, ky)
+                return True, (kx, ky)
+    elif is_v:
+        dx_off = abs(ox - fx)
+        if dx_off < 1e-6:
+            if ((ny - oy) * ldy > 0
+                    and _exact_seg_clear_pro(pcb_data, net_id, ox, oy, nx, ny, layer_name, w, config)):
+                pts[term_idx] = (ox, oy)
+                return True, None
+        elif dx_off <= 0.6 * config.grid_step:
+            sy = 1.0 if ldy > 0 else -1.0
+            kx = fx
+            ky = oy + sy * dx_off
+            if ((ny - ky) * sy > 0.01 and abs(ky - oy) > 1e-4
+                    and _exact_seg_clear_pro(pcb_data, net_id, ox, oy, kx, ky, layer_name, w, config)
+                    and _exact_seg_clear_pro(pcb_data, net_id, kx, ky, nx, ny, layer_name, w, config)):
+                pts[term_idx] = (kx, ky)
+                return True, (kx, ky)
+    elif abs(abs(ldx) - abs(ldy)) < 1e-4 and abs(ldx) > 1e-4:
+        # 4. Exact H or V landing knee onto a 45-degree diagonal first leg
+        sx = 1.0 if ldx > 0 else -1.0
+        sy = 1.0 if ldy > 0 else -1.0
+        # Parameter t along diagonal: (fx + sx*t, fy + sy*t), 0 <= t < abs(ldx)
+        # Candidate H lead (y = oy): sy*t = oy - fy -> t_h = (oy - fy) * sy
+        # Candidate V lead (x = ox): sx*t = ox - fx -> t_v = (ox - fx) * sx
+        t_max = abs(ldx)
+        cand_knees = []
+        for t_cand in ((oy - fy) * sy, (ox - fx) * sx):
+            if 0.0 <= t_cand <= t_max - 0.01:
+                kx = fx + sx * t_cand
+                ky = fy + sy * t_cand
+                kdist = math.hypot(kx - ox, ky - oy)
+                if kdist <= 1e-6:
+                    # Exact collinear on the diagonal!
+                    if _exact_seg_clear_pro(pcb_data, net_id, ox, oy, nx, ny, layer_name, w, config):
+                        pts[term_idx] = (ox, oy)
+                        return True, None
+                elif kdist <= 0.85 * config.grid_step:
+                    cand_knees.append((kdist, kx, ky))
+        cand_knees.sort(key=lambda c: c[0])
+        for _kd, kx, ky in cand_knees:
+            if (_exact_seg_clear_pro(pcb_data, net_id, ox, oy, kx, ky, layer_name, w, config)
+                    and _exact_seg_clear_pro(pcb_data, net_id, kx, ky, nx, ny, layer_name, w, config)):
+                pts[term_idx] = (kx, ky)
+                return True, (kx, ky)
+
+    return False, None
+
+
 def print_route_stats(stats: dict, print_prefix: str = "  "):
     """Print A* routing statistics in a readable format.
 
@@ -1772,14 +2124,81 @@ def _probe_route_with_frontier_once(
     first_total_iters = 0
     second_total_iters = 0
 
+    # Pro-PCB single-layer planar-first probe: when all sources & targets share
+    # ONE non-forbidden copper layer and the board has >= 2 routing layers, try
+    # a fast bounded 0-via planar search before opening vias. Accepts only a
+    # clean detour (<= 1.55x Manhattan + 6.0 mm) so we never wrap around the
+    # board or harm completion, while eliminating unnecessary 2-via layer dips
+    # on single-layer SMD nets.
+    _planar_iters_spent = 0
+    if (not getattr(config, 'plan_probe', False)
+            and not single_direction
+            and not getattr(config, 'guide_corridor_enabled', False)
+            and not getattr(router, '_has_attraction_path', False)
+            and len(config.layers) >= 2
+            and forward_sources and forward_targets
+            and not (set(forward_sources) & set(forward_targets))
+            and os.environ.get('KICAD_PLANAR_FIRST', '1') != '0'):
+        _lc_all = config.get_layer_costs()
+        _routable_cnt = sum(1 for _c in _lc_all if _c >= 0)
+        if (_routable_cnt >= 2
+                and len(forward_sources) <= 16
+                and len(forward_targets) <= 16):
+            _src_layers = {s[2] for s in forward_sources if s[2] < len(_lc_all) and _lc_all[s[2]] >= 0}
+            _tgt_layers = {t[2] for t in forward_targets if t[2] < len(_lc_all) and _lc_all[t[2]] >= 0}
+            _common = sorted(_src_layers & _tgt_layers, key=lambda _i: (_lc_all[_i], _i))
+            _planar_eligible = bool(_common) and (
+                _routable_cnt == 2
+                or (len(_src_layers) == 1 and _src_layers == _tgt_layers)
+            )
+            if _planar_eligible:
+                _pl_idx = _common[0]
+                _pl_src = [s for s in forward_sources if s[2] == _pl_idx]
+                _pl_tgt = [t for t in forward_targets if t[2] == _pl_idx]
+                if _pl_src and _pl_tgt:
+                    # Best cross-all-layer endpoint Manhattan lower bound so a
+                    # nearby alternative layer cannot be beaten by a long planar detour.
+                    _best_any_manh = min(
+                        (abs(t[0] - s[0]) + abs(t[1] - s[1])) * config.grid_step
+                        for s in forward_sources for t in forward_targets
+                    )
+                    _pl_costs = [(_lc_all[_i] if _i == _pl_idx else -1)
+                                 for _i in range(len(_lc_all))]
+                    _pl_router = GridRouter(
+                        via_cost=config.via_cost_units(),
+                        h_weight=config.heuristic_weight,
+                        turn_cost=config.turn_cost_units(),
+                        via_proximity_cost=config.via_proximity_cost_int(),
+                        layer_costs=_pl_costs,
+                        direction_preference_cost=0,
+                    )
+                    _caller_cap = int(getattr(config, 'max_iterations', 200000) or 200000)
+                    _pl_budget = min(12000, max(1, min(probe_iterations * 2, _caller_cap // 4)))
+                    _pl_path, _pl_iters, _ = _pl_router.route_with_frontier(
+                        obstacles, _pl_src, _pl_tgt, _pl_budget,
+                        track_margin=track_margin, via_exclusion_radius=0,
+                        via_rung=_vrung, collinear_vias=False)
+                    _planar_iters_spent = int(_pl_iters)
+                    if _pl_path is not None and len(_pl_path) >= 2:
+                        _pl_len = _path_length_mm(_pl_path, config.grid_step)
+                        _len_ok = ((_pl_len <= _best_any_manh * 1.65 + 8.0)
+                                   if _routable_cnt == 2
+                                   else (_pl_len <= _best_any_manh * 1.50 + 5.0))
+                        if _len_ok:
+                            first_total_iters = _planar_iters_spent
+                            total_iterations = _planar_iters_spent
+                            fwd_i, bwd_i = ((_planar_iters_spent, 0) if first_label == "forward"
+                                            else (0, _planar_iters_spent))
+                            return _pl_path, total_iterations, [], [], False, fwd_i, bwd_i
+
     # Probe forward direction
     path, iterations, blocked_cells = router.route_with_frontier(
         obstacles, forward_sources, forward_targets, probe_iterations, track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
         collinear_vias=env_knobs.COLLINEAR_VIAS)
     first_probe_iters = iterations
-    first_total_iters = first_probe_iters
+    first_total_iters = _planar_iters_spent + first_probe_iters
     first_blocked = blocked_cells
-    total_iterations = first_probe_iters
+    total_iterations = _planar_iters_spent + first_probe_iters
     reversed_path = False
 
     # Track blocked cells for both directions
@@ -1887,13 +2306,52 @@ def _probe_route_with_frontier_once(
         fwd_iters, bwd_iters = get_fwd_bwd_iters()
         return path, total_iterations, forward_blocked, backward_blocked, False, fwd_iters, bwd_iters
 
+    # Forward failed. If the search graph is symmetric (undirected, no
+    # forbidden-layer asymmetry, no collinear/via-exclusion state asymmetry)
+    # and forward EXHAUSTED its open set (returned before hitting _dyn_base or
+    # router.last_search_exhausted() is True), backward is provably unreachable
+    # too -- skip the wasted 6M-10M iteration backward search.
+    forward_blocked = full_blocked
+    # Certify endpoint transition symmetry (#1): source seeding bypasses
+    # segment_blocked while via destinations check it, so a target cell whose
+    # layer is blocked at track_margin can launch via a via in reverse even when
+    # forward exhausted. Only skip backward when every endpoint cell is clear.
+    _endpoints_symmetric = True
+    if obstacles is not None and hasattr(obstacles, 'segment_blocked'):
+        for _ep in list(forward_targets) + list(forward_sources):
+            _em = _margin_at(track_margin, _ep[2])
+            if obstacles.segment_blocked(_ep[0], _ep[1], _ep[0], _ep[1], _ep[2], _em):
+                _endpoints_symmetric = False
+                break
+    _symmetric_search = (
+        not single_direction
+        and not env_knobs.COLLINEAR_VIAS
+        and _ver == 0
+        and _endpoints_symmetric
+        and all(c >= 0 for c in config.get_layer_costs())
+    )
+    _fwd_exhausted = (
+        (hasattr(router, 'last_search_exhausted') and bool(router.last_search_exhausted()))
+        or (full_iters < _dyn_base)
+    )
+    if _symmetric_search and _fwd_exhausted:
+        _diag(f"{print_prefix}Forward search exhausted open set ({full_iters} < {_dyn_base}); skipping symmetric {second_label} search")
+        fwd_iters, bwd_iters = get_fwd_bwd_iters()
+        return None, total_iterations, forward_blocked, backward_blocked, False, fwd_iters, bwd_iters
+
+    # Share dynamic iteration ceiling across directions so one failed leg never
+    # double-spends a multi-million #529 dynamic extension.
+    _bwd_dyn_kw = dict(_dyn_kw)
+    if _bwd_dyn_kw.get('max_iterations_ceiling', 0) > 0 and full_iters > _dyn_base:
+        _rem_ceil = max(_dyn_base, int(_bwd_dyn_kw['max_iterations_ceiling']) - int(full_iters))
+        _bwd_dyn_kw['max_iterations_ceiling'] = _rem_ceil
+
     # Forward failed, try backward
     _diag(f"{print_prefix}No route found after {full_iters} iterations ({first_label}), trying {second_label}...")
-    forward_blocked = full_blocked
 
     path, backward_full_iters, backward_full_blocked = router.route_with_frontier(
         obstacles, forward_targets, forward_sources, _dyn_base, track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-        collinear_vias=env_knobs.COLLINEAR_VIAS, **_dyn_kw)
+        collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dyn_kw)
     _note_dynamic_extension(backward_full_iters, _dyn_base, print_prefix)
     second_total_iters += backward_full_iters
     total_iterations += backward_full_iters
@@ -2314,21 +2772,26 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
             bus_xlayer_pct = 35
 
     router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
-                        turn_cost=config.turn_cost, via_proximity_cost=config.via_proximity_cost_int(),
+                        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
                         vertical_attraction_radius=attraction_radius_grid,
                         vertical_attraction_bonus=attraction_bonus,
                         layer_costs=config.get_layer_costs(),
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.direction_preference_cost,
+                        direction_preference_cost=config.effective_direction_preference_cost(),
                         attraction_radius=bus_attraction_radius_grid,
                         attraction_bonus=bus_attraction_bonus,
                         attraction_cross_layer_pct=bus_xlayer_pct,
                         attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+    _configure_pro_router_features(router, config, pcb_data=pcb_data, net_id=net_id)
 
     # Set attraction path for bus routing (if provided)
     if attraction_path:
         router.set_attraction_path(attraction_path)
+        try:
+            router._has_attraction_path = True
+        except AttributeError:
+            pass
         if config.verbose:
             layers_in_path = set(p[2] for p in attraction_path)
             print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
@@ -2424,29 +2887,48 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
 
     # Simplify path by removing collinear intermediate points
     path = simplify_path(path)
+    path_start = path[0]
+    path_end = path[-1]
 
     new_segments = []
     new_vias = []
 
+    pts = [coord.to_float(p[0], p[1]) for p in path]
+    snap_start, start_knee = False, None
+    snap_end, end_knee = False, None
+    if not getattr(config, 'plan_probe', False):
+        snap_start, start_knee = _snap_terminal_octolinear_entry(
+            path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
+        snap_end, end_knee = _snap_terminal_octolinear_entry(
+            path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
+
     if start_original:
-        first_grid_x, first_grid_y = coord.to_float(path_start[0], path_start[1])
         orig_x, orig_y, orig_layer = start_original
-        if abs(orig_x - first_grid_x) > 0.001 or abs(orig_y - first_grid_y) > 0.001:
-            seg = Segment(
+        if snap_start and start_knee is not None:
+            new_segments.append(Segment(
                 start_x=orig_x, start_y=orig_y,
-                end_x=first_grid_x, end_y=first_grid_y,
+                end_x=start_knee[0], end_y=start_knee[1],
                 width=config.get_net_track_width(net_id, orig_layer),
                 layer=orig_layer,
                 net_id=net_id
-            )
-            new_segments.append(seg)
+            ))
+        elif not snap_start:
+            first_grid_x, first_grid_y = pts[0]
+            if abs(orig_x - first_grid_x) > 0.001 or abs(orig_y - first_grid_y) > 0.001:
+                new_segments.append(Segment(
+                    start_x=orig_x, start_y=orig_y,
+                    end_x=first_grid_x, end_y=first_grid_y,
+                    width=config.get_net_track_width(net_id, orig_layer),
+                    layer=orig_layer,
+                    net_id=net_id
+                ))
 
     for i in range(len(path) - 1):
         gx1, gy1, layer1 = path[i]
         gx2, gy2, layer2 = path[i + 1]
 
-        x1, y1 = coord.to_float(gx1, gy1)
-        x2, y2 = coord.to_float(gx2, gy2)
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
 
         if layer1 != layer2:
             # Check if layer change is at an existing through-hole pad
@@ -2454,10 +2936,11 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
             if ((gx1, gy1) not in through_hole_positions
                     and not {layer_names[layer1], layer_names[layer2]}
                     <= partial_spans.get((gx1, gy1), frozenset())):
+                vx, vy = coord.to_float(gx1, gy1)
                 _vsz, _vdr = _emit_via_size(pcb_data, gx1, gy1, config,
-                                            net_id=net_id, x=x1, y=y1)
+                                            net_id=net_id, x=vx, y=vy)
                 via = Via(
-                    x=x1, y=y1,
+                    x=vx, y=vy,
                     size=_vsz,
                     drill=_vdr,
                     layers=["F.Cu", "B.Cu"],  # Always through-hole
@@ -2477,17 +2960,25 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
                 new_segments.append(seg)
 
     if end_original:
-        last_grid_x, last_grid_y = coord.to_float(path_end[0], path_end[1])
         orig_x, orig_y, orig_layer = end_original
-        if abs(orig_x - last_grid_x) > 0.001 or abs(orig_y - last_grid_y) > 0.001:
-            seg = Segment(
-                start_x=last_grid_x, start_y=last_grid_y,
+        if snap_end and end_knee is not None:
+            new_segments.append(Segment(
+                start_x=end_knee[0], start_y=end_knee[1],
                 end_x=orig_x, end_y=orig_y,
                 width=config.get_net_track_width(net_id, orig_layer),
                 layer=orig_layer,
                 net_id=net_id
-            )
-            new_segments.append(seg)
+            ))
+        elif not snap_end:
+            last_grid_x, last_grid_y = pts[-1]
+            if abs(orig_x - last_grid_x) > 0.001 or abs(orig_y - last_grid_y) > 0.001:
+                new_segments.append(Segment(
+                    start_x=last_grid_x, start_y=last_grid_y,
+                    end_x=orig_x, end_y=orig_y,
+                    width=config.get_net_track_width(net_id, orig_layer),
+                    layer=orig_layer,
+                    net_id=net_id
+                ))
 
     # Both endpoints are pads: a neck-down necks the start side too.
     new_segments = _assign_wide_route_widths(
@@ -2502,11 +2993,15 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
     # fab floor is a shipped short no neck can fix -- fail the route instead,
     # so callers (rescue rungs, reroutes, rip ladders) fall to their next
     # option. Clearance-only grazes stay in the neck regime.
-    term_pts = [coord.to_float(path[0][0], path[0][1]), coord.to_float(path[-1][0], path[-1][1])]
+    term_pts = [pts[0], pts[-1], coord.to_float(path[0][0], path[0][1]), coord.to_float(path[-1][0], path[-1][1])]
     if start_original:
         term_pts.append((start_original[0], start_original[1]))
     if end_original:
         term_pts.append((end_original[0], end_original[1]))
+    if start_knee is not None:
+        term_pts.append(start_knee)
+    if end_knee is not None:
+        term_pts.append(end_knee)
     _necked157, _hard157 = _neck_terminal_grazes(new_segments, term_pts,
                                                  pcb_data, net_id, config)
     # #589: a plan probe's result is a hint, never shipped copper -- its
@@ -2808,13 +3303,19 @@ def _margin_at(track_margin, layer_idx):
 
 
 def _power_width_ladder(net_width, layer_width):
-    """Widths BELOW the full power width to try, descending: net/2, net/4, ... down
-    to the fab floor (layer_width). The full width is tried first by the caller."""
+    """Widths BELOW the full power width to try, descending: 0.75*net (when gap
+    is meaningful), net/2, net/4, ... down to the fab floor (layer_width).
+    The full width is tried first by the caller."""
     floor = layer_width
     out = []
+    if net_width - floor >= 0.20:
+        w75 = round(net_width * 0.75, 4)
+        if w75 > floor + 0.05 and w75 < net_width - 0.05:
+            out.append(w75)
     w = net_width / 2
     while w > floor + 1e-9:
-        out.append(w)
+        if not out or abs(w - out[-1]) > 0.02:
+            out.append(w)
         w /= 2
     if net_width > floor + 1e-9:
         out.append(floor)
@@ -3672,7 +4173,34 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
         # 2026-08-05 -- see the note above _rung_search_pair.)
         return (result[0], total_iters) + result[2:] + (False, None)
 
-    # Long trunk: keep the existing single wide->narrow retry + neck-down.
+    # Long trunk: for wide POWER nets, step down through intermediate widths
+    # (_power_width_ladder) BEFORE collapsing to the narrow signal floor, so a
+    # 0.7-1.0 mm rail claims a wide 0.5-0.75 mm corridor at birth instead of
+    # threading a 0.2 mm hairline between signal tracks. _assign_wide_route_widths
+    # still restores FULL net_w on every wide-clear piece and necks only to `w`.
+    total_iters = result[1]
+    if power_wide:
+        _mid_widths = [w for w in _power_width_ladder(net_w, neck_floor)
+                       if w > neck_floor + 0.04]
+        _layer_floors = [config.get_track_width(_L) for _L in config.layers]
+        for w in _mid_widths:
+            # Never search below any layer's own neck floor (#8)
+            _eff_tm = [
+                config.track_margins_for_width(max(w, _lf))[_li]
+                if isinstance(config.track_margins_for_width(max(w, _lf)), (list, tuple))
+                else config.track_margins_for_width(max(w, _lf))
+                for _li, _lf in enumerate(_layer_floors)
+            ]
+            r = _route_connection_at_margin(
+                router, obstacles, config, sources, targets, _eff_tm,
+                pcb_data, net_id, print_prefix, direction_labels, single_direction, waypoints)
+            total_iters += r[1]
+            if r[0] is not None:
+                print(f"{print_prefix}{YELLOW}Wide power route blocked - routed trunk at stepped "
+                      f"{w:.4f}mm (down from {net_w:.4f}, full width restored where clear){RESET}")
+                return (r[0], total_iters) + r[2:] + (False, w)
+
+    # Fallback: single wide->narrow retry + endpoint neck-down.
     # Power necks to the LAYER width (base_track_margins: the impedance extra
     # on impedance runs, 0 on plain runs); an impedance net necks to the
     # NOMINAL width (its margins vs the stamps' reserve, usually all-zero).
@@ -3682,14 +4210,13 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
     retry = _route_connection_at_margin(
         router, obstacles, config, sources, targets, retry_margins,
         pcb_data, net_id, print_prefix, direction_labels, single_direction, waypoints)
+    total_iters += retry[1]
     if retry[0] is None:
         # Keep the WIDE attempt's frontier for rip-up analysis: blockers found
         # by the narrow frontier only help a narrow route, but ripped nets
         # re-route at their own wide width and can fail entirely.
-        # (The mid-retry _via_rung_retry that used to fire here was removed
-        # 2026-08-05 -- see the note above _rung_search_pair.)
-        return (result[0], result[1] + retry[1]) + result[2:] + (False, None)
-    return (retry[0], result[1] + retry[1]) + retry[2:] + (True, None)
+        return (result[0], total_iters) + result[2:] + (False, None)
+    return (retry[0], total_iters) + retry[2:] + (True, None)
 
 
 def _route_connection_at_margin(router, obstacles, config, sources, targets, track_margin,
@@ -4686,20 +5213,25 @@ def _route_multipoint_main_impl(
 
     # Route farthest pair with probe routing (same as single-ended)
     router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
-                        turn_cost=config.turn_cost, via_proximity_cost=config.via_proximity_cost_int(),
+                        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
                         vertical_attraction_radius=attraction_radius_grid,
                         vertical_attraction_bonus=attraction_bonus,
                         layer_costs=config.get_layer_costs(),
                         proximity_heuristic_cost=prox_h_cost,
                         layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.direction_preference_cost,
+                        direction_preference_cost=config.effective_direction_preference_cost(),
                         attraction_radius=bus_attraction_radius_grid,
                         attraction_bonus=bus_attraction_bonus,
                         attraction_cross_layer_pct=bus_xlayer_pct,
                         attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+    _configure_pro_router_features(router, config, pcb_data=pcb_data, net_id=net_id)
 
     if attraction_path:
         router.set_attraction_path(attraction_path)
+        try:
+            router._has_attraction_path = True
+        except AttributeError:
+            pass
         if config.verbose:
             layers_in_path = set(p[2] for p in attraction_path)
             print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
@@ -5491,13 +6023,14 @@ def _route_multipoint_taps_impl(
     attraction_bonus = config.cell_cost(config.vertical_attraction_cost) if config.vertical_attraction_cost > 0 else 0
 
     router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
-                        turn_cost=config.turn_cost, via_proximity_cost=config.via_proximity_cost_int(),
+                        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
                         vertical_attraction_radius=attraction_radius_grid,
                         vertical_attraction_bonus=attraction_bonus,
                         layer_costs=config.get_layer_costs(),
                         proximity_heuristic_cost=0,  # Set per-route below
                         layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.direction_preference_cost)
+                        direction_preference_cost=config.effective_direction_preference_cost())
+    _configure_pro_router_features(router, config, pcb_data=pcb_data, net_id=net_id)
 
     # Per-layer fractional track margins (#156): exact extra half-width over
     # the stamps' reserve, no ceil, no +1 (see track_margins_for_net).
@@ -5936,16 +6469,17 @@ def _route_multipoint_taps_impl(
             vias, all_vias + [_bv for _bv in pcb_data.vias
                               if _bv.net_id == net_id], config)
         if _h2h_bad:
+            _uncommit_unblock_copper(pcb_data, unblock_vias, unblock_segments)
             edge_key = (min(src_idx, tgt_idx), max(src_idx, tgt_idx))
             _n_dec = _h2h_declines.get(edge_key, 0) + 1
             _h2h_declines[edge_key] = _n_dec
             for _bv, _bo, _bd, _bneed in _h2h_bad:
                 _bgx, _bgy = coord.to_grid(_bv.x, _bv.y)
-                obstacles.add_blocked_via(_bgx, _bgy)
-                if _small_rung_on:
-                    obstacles.add_blocked_via_small(_bgx, _bgy)
                 if _ring_cells is not None:
                     _ring_cells.append((_bgx, _bgy))
+                obstacles.add_blocked_via(_bgx, _bgy)
+                for _r in _ring_rungs:
+                    obstacles.add_blocked_via_rung(_r, _bgx, _bgy)
             _bv, _bo, _bd, _bneed = _h2h_bad[0]
             _act = ('retrying the edge with the cell blocked'
                     if _n_dec <= 2 else 'declining the edge')
@@ -6294,15 +6828,26 @@ def _path_to_segments_vias(
     # foreign pad but the exact endpoint clears it (#4 off-grid connection graze).
     pts = [coord.to_float(p[0], p[1]) for p in path]
     merge_start = merge_end = False
-    if pcb_data is not None:
-        merge_start = _merge_terminal_to_exact(path, 0, 1, start_original, pts,
-                                               pcb_data, net_id, config, layer_names)
-        merge_end = _merge_terminal_to_exact(path, len(path) - 1, len(path) - 2, end_original, pts,
-                                             pcb_data, net_id, config, layer_names)
+    start_knee = end_knee = None
+    if pcb_data is not None and not getattr(config, 'plan_probe', False):
+        merge_start, start_knee = _snap_terminal_octolinear_entry(
+            path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
+        merge_end, end_knee = _snap_terminal_octolinear_entry(
+            path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
 
     # Add connecting segment from original start to first path point if needed
-    # (skipped when merged: the first path segment now ends at the exact point)
-    if start_original and not merge_start:
+    # (skipped when merged; if a 45-deg knee was solved, emit orig -> knee)
+    if start_original and merge_start and start_knee is not None:
+        orig_x, orig_y, _ = start_original
+        path_start_layer = layer_names[path_start[2]]
+        segments.append(Segment(
+            start_x=orig_x, start_y=orig_y,
+            end_x=start_knee[0], end_y=start_knee[1],
+            width=config.get_net_track_width(net_id, path_start_layer),
+            layer=path_start_layer,
+            net_id=net_id
+        ))
+    elif start_original and not merge_start:
         first_grid_x, first_grid_y = pts[0]
         orig_x, orig_y, orig_layer = start_original
         # Use the actual path layer, not the original pad layer
@@ -6384,8 +6929,18 @@ def _path_to_segments_vias(
                 segments.append(seg)
 
     # Add connecting segment from last path point to original end if needed
-    # (skipped when merged: the last path segment now ends at the exact point)
-    if end_original and not merge_end:
+    # (skipped when merged; if a 45-deg knee was solved, emit knee -> orig)
+    if end_original and merge_end and end_knee is not None:
+        orig_x, orig_y, _ = end_original
+        path_end_layer = layer_names[path_end[2]]
+        segments.append(Segment(
+            start_x=end_knee[0], start_y=end_knee[1],
+            end_x=orig_x, end_y=orig_y,
+            width=config.get_net_track_width(net_id, path_end_layer),
+            layer=path_end_layer,
+            net_id=net_id
+        ))
+    elif end_original and not merge_end:
         last_grid_x, last_grid_y = pts[-1]
         orig_x, orig_y, orig_layer = end_original
         # Use the actual path layer, not the original pad layer
@@ -6675,8 +7230,8 @@ def _apply_neckdown_widths(segments, config: GridRouteConfig, net_id: int,
     layer_map = {name: i for i, name in enumerate(layer_names)}
 
     def _nw(layer):
-        return (neck_w if neck_w is not None
-                else _neck_width_for_net(config, net_id, layer))
+        _floor = _neck_width_for_net(config, net_id, layer)
+        return max(neck_w, _floor) if neck_w is not None else _floor
 
     out = _neck_pass(segments, config, obstacles, coord, layer_map, track_margin,
                      net_id, neck_w=neck_w)

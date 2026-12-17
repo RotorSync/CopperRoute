@@ -52,7 +52,7 @@ UNBLOCK_REFIT_MARGIN_MM = 0.05  # mm (absolute; NOT a fraction like check_drc's 
 # Cost parameters
 VIA_COST = 75  # 50 -> 75: #586 corpus (via75: -8 verdict, DRC -13, and composes with hw 2.3)
 VIA_PROXIMITY_COST = 10
-TURN_COST = 1000
+TURN_COST = 1800  # 1000 -> 1800: curbs sub-mm 45-deg staircase jitter
 STUB_PROXIMITY_COST = 0.2
 TRACK_PROXIMITY_COST = 0.0
 
