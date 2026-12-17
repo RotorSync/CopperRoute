@@ -702,18 +702,61 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             return (min(a, b), max(a, b), s.layer, round(s.width, 6), s.net_id)
 
         def _writable_seg_ids():
-            w_ids = {id(s) for r in _writable_results() for s in (r.get('new_segments') or ())}
+            wr_segs = [s for r in _writable_results() for s in (r.get('new_segments') or ())]
+            w_ids = {id(s) for s in wr_segs}
+            ex_segs = [s for r in (results or ())
+                       if r.get('is_existing_route')
+                       for s in (r.get('new_segments') or ())]
+            existing_ids = {id(s) for s in ex_segs}
+            existing_uuids = {getattr(s, 'uuid', None) for s in ex_segs if getattr(s, 'uuid', None)}
             orig_ids = set(original_segment_ids) if original_segment_ids is not None else set()
             if orig_ids:
-                return {id(s) for s in pcb_data.segments if id(s) not in orig_ids} | w_ids
-            w_sigs = _BCounter(_sig_exact(s) for r in _writable_results() for s in (r.get('new_segments') or ()))
-            out_ids = set(w_ids)
-            for s in pcb_data.segments:
-                if id(s) in out_ids:
+                return ({id(s) for s in pcb_data.segments
+                         if id(s) not in orig_ids and id(s) not in existing_ids
+                         and not (getattr(s, 'uuid', None) and getattr(s, 'uuid', None) in existing_uuids)}
+                        | (w_ids - orig_ids - existing_ids))
+            out_ids = set(w_ids - existing_ids)
+            # Track which writable entries are still unclaimed after identity & UUID matching (Codex A).
+            claimed_wl_ids = set()
+            board_by_id = {id(s): s for s in pcb_data.segments}
+            for ws in wr_segs:
+                if id(ws) in board_by_id and id(ws) not in existing_ids:
+                    claimed_wl_ids.add(id(ws))
+            # Pass 2: exact non-empty UUID provenance match
+            wl_by_uuid = {}
+            for ws in wr_segs:
+                if id(ws) in claimed_wl_ids:
                     continue
+                wu = getattr(ws, 'uuid', None)
+                if wu:
+                    wl_by_uuid.setdefault(wu, []).append(ws)
+            for s in pcb_data.segments:
+                if id(s) in out_ids or id(s) in existing_ids:
+                    continue
+                su = getattr(s, 'uuid', None)
+                if su:
+                    if su in existing_uuids:
+                        continue
+                    cands_u = wl_by_uuid.get(su)
+                    if cands_u:
+                        claimed_wl_ids.add(id(cands_u.pop()))
+                        out_ids.add(id(s))
+            # Pass 3: geometric signature fallback ONLY for UUID-less board & writable entries
+            # (never let a segment with a contradictory non-empty UUID match by geometry -- Codex A),
+            # and leave ambiguous signature groups read-only under keep_input_copper (Codex #8).
+            w_sigs = _BCounter(
+                _sig_exact(ws) for ws in wr_segs
+                if id(ws) not in claimed_wl_ids and not getattr(ws, 'uuid', None)
+            )
+            unmatched_nouuid = [
+                s for s in pcb_data.segments
+                if id(s) not in out_ids and id(s) not in existing_ids
+                and not getattr(s, 'uuid', None)
+            ]
+            rem_board_sigs = _BCounter(_sig_exact(s) for s in unmatched_nouuid)
+            for s in unmatched_nouuid:
                 sg = _sig_exact(s)
-                if w_sigs[sg] > 0:
-                    w_sigs[sg] -= 1
+                if w_sigs[sg] > 0 and rem_board_sigs[sg] <= w_sigs[sg]:
                     out_ids.add(id(s))
             return out_ids
 
@@ -775,9 +818,32 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                     else:
                         kept_r.append(s)
                 r['new_segments'] = kept_r
-            unmatched_by_sig = _BCounter(
-                _sig_exact(s) for s in step_rem if id(s) not in matched_rem_ids
+            # Pass 2: match remaining removals by exact non-empty UUID
+            unmatched_by_uuid = _BCounter(
+                getattr(s, 'uuid', None) for s in step_rem
+                if id(s) not in matched_rem_ids and getattr(s, 'uuid', None)
             )
+            uuid_matched_rem = set()
+            if unmatched_by_uuid:
+                for r in wr_list:
+                    segs = r.get('new_segments')
+                    if not segs:
+                        continue
+                    kept_r = []
+                    for s in segs:
+                        su = getattr(s, 'uuid', None)
+                        if su and unmatched_by_uuid[su] > 0:
+                            unmatched_by_uuid[su] -= 1
+                            uuid_matched_rem.add(su)
+                        else:
+                            kept_r.append(s)
+                    r['new_segments'] = kept_r
+            # Pass 3: geometric signature match ONLY for UUID-less removals and UUID-less write entries
+            unmatched_nouuid_rem = [
+                s for s in step_rem
+                if id(s) not in matched_rem_ids and not getattr(s, 'uuid', None)
+            ]
+            unmatched_by_sig = _BCounter(_sig_exact(s) for s in unmatched_nouuid_rem)
             if unmatched_by_sig:
                 for r in wr_list:
                     segs = r.get('new_segments')
@@ -785,6 +851,9 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                         continue
                     kept_r = []
                     for s in segs:
+                        if getattr(s, 'uuid', None):
+                            kept_r.append(s)
+                            continue
                         sg = _sig_exact(s)
                         if unmatched_by_sig[sg] > 0:
                             unmatched_by_sig[sg] -= 1
@@ -792,8 +861,20 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                             kept_r.append(s)
                     r['new_segments'] = kept_r
             # Any removal NOT consumed from writable results is original input copper -> strip
+            rem_uuid_left = _BCounter(
+                getattr(s, 'uuid', None) for s in step_rem
+                if id(s) not in matched_rem_ids and getattr(s, 'uuid', None)
+            )
+            for u_k, cnt_u in list(unmatched_by_uuid.items()):
+                rem_uuid_left[u_k] = cnt_u
             for s in step_rem:
                 if id(s) in matched_rem_ids:
+                    continue
+                su = getattr(s, 'uuid', None)
+                if su:
+                    if rem_uuid_left[su] > 0:
+                        rem_uuid_left[su] -= 1
+                        strip.append(s)
                     continue
                 sg = _sig_exact(s)
                 if unmatched_by_sig[sg] > 0:
@@ -946,6 +1027,32 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   + (f" and {_fc_stats['vias']} via(s) they freed"
                      if _fc_stats.get('vias') else "")
                   + " left by smoothing / joint bridging")
+
+    # Post-collapse pad/via center micro-pass: centers off-center pad/via
+    # landings exposed by nudge_grazing_vias or final strict collapse, placing
+    # every elbow strictly outside all same-layer pads/vias and gating every
+    # delta against StrictRemovalModel, _soft_joint_pairs, and via_support_parts
+    # (Codex #6, #20).
+    if _beautify_on:
+        from beautify_stub_repair import beautify_stub_repair as _bsr_post
+        _close_ids_post = {id(s) for r in results
+                           if r.get('cleanup') in CLOSE_SOFT_JOINT_KINDS
+                           for s in (r.get('new_segments') or [])}
+        _ro_post = _current_readonly_ids()
+        if _ro_post is not None:
+            _ro_post = _ro_post | _close_ids_post
+        else:
+            _ro_post = _close_ids_post or None
+        _prev_b_rem, _prev_b_add = _total_b_removed, _total_b_added
+        _rp, _ap = _bsr_post(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_ro_post,
+            phase1_only=True, strict_check=True)
+        _apply_beautify_step(_rp, _ap)
+        if _total_b_removed != _prev_b_rem or _total_b_added != _prev_b_add:
+            counts['beautify_removed'] = _total_b_removed
+            counts['beautify_added'] = _total_b_added
+            _trace('beautify_post_collapse')
 
     # #811 FINAL pass. Geometry-preserving by construction (see the pass
     # docstring), which is what lets it run after close_soft_joints and what
