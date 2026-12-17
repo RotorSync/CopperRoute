@@ -3258,7 +3258,11 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
                                                    + (py - y1) * dy) / L2))
         return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
+    from geometry_utils import segments_intersect as _segs_intersect
+
     def _seg_seg(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+        if _segs_intersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+            return 0.0
         return min(_seg_pt(ax1, ay1, ax2, ay2, bx1, by1),
                    _seg_pt(ax1, ay1, ax2, ay2, bx2, by2),
                    _seg_pt(bx1, by1, bx2, by2, ax1, ay1),

@@ -89,7 +89,7 @@ def _seg_foreign_pad_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
             sy = y1s[i] + (y2s[i] - y1s[i]) * _t
             best_custom[i] = _custom_pad_min_dist(
                 custom, int(nids_arr[i]), list(zip(sx.tolist(), sy.tolist())),
-                base_clearance, window=window)
+                base_clearance, net_clearances=net_clearances, window=window)
     if cx.size == 0:
         return best_custom
     R = window
@@ -100,12 +100,24 @@ def _seg_foreign_pad_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
             (cy[None, :] + ey_[None, :] >= miny[:, None] - R) &
             (cy[None, :] - ey_[None, :] <= maxy[:, None] + R) &
             (nids_pad[None, :] != nids_arr[:, None]))
-    ddx1 = x1s[:, None] - cx[None, :]; ddy1 = y1s[:, None] - cy[None, :]
-    ddx2 = x2s[:, None] - cx[None, :]; ddy2 = y2s[:, None] - cy[None, :]
-    frc = rc_[None, :]; frs = rs_[None, :]
+    any_col = near.any(axis=0)
+    if not any_col.any():
+        return best_custom
+    any_row = near.any(axis=1)
+    near_c = near[any_row][:, any_col]
+    rx1s = x1s[any_row]; ry1s = y1s[any_row]
+    rx2s = x2s[any_row]; ry2s = y2s[any_row]
+    nids_pad_c = nids_pad[any_col]
+    cx_c = cx[any_col]; cy_c = cy[any_col]
+    hx_c = hx[any_col]; hy_c = hy[any_col]
+    crr_c = crr_[any_col]; rc_c = rc_[any_col]; rs_c = rs_[any_col]
+    plc_c = plc_[any_col]
+    ddx1 = rx1s[:, None] - cx_c[None, :]; ddy1 = ry1s[:, None] - cy_c[None, :]
+    ddx2 = rx2s[:, None] - cx_c[None, :]; ddy2 = ry2s[:, None] - cy_c[None, :]
+    frc = rc_c[None, :]; frs = rs_c[None, :]
     lx1 = ddx1 * frc + ddy1 * frs; ly1 = -ddx1 * frs + ddy1 * frc
     lx2 = ddx2 * frc + ddy2 * frs; ly2 = -ddx2 * frs + ddy2 * frc
-    ihx = hx[None, :] - crr_[None, :]; ihy = hy[None, :] - crr_[None, :]
+    ihx = hx_c[None, :] - crr_c[None, :]; ihy = hy_c[None, :] - crr_c[None, :]
 
     def _pt_seg(px_, py_):
         _dx = lx2 - lx1; _dy = ly2 - ly1
@@ -158,17 +170,18 @@ def _seg_foreign_pad_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
     in1 = (lx1 >= -ihx) & (lx1 <= ihx) & (ly1 >= -ihy) & (ly1 <= ihy)
     in2 = (lx2 >= -ihx) & (lx2 <= ihx) & (ly2 >= -ihy) & (ly2 <= ihy)
     d_inner = np.where(in1 | in2, 0.0, d_inner)
-    d = d_inner - crr_[None, :]
+    d = d_inner - crr_c[None, :]
     if base_clearance is not None:
-        excess = np.maximum(plc_[None, :] - base_clearance, 0.0)
+        excess = np.maximum(plc_c[None, :] - base_clearance, 0.0)
         if net_clearances:
             fcls = np.array([max(0.0,
                                  net_clearances.get(int(f), base_clearance) - base_clearance)
-                             for f in nids_pad], dtype=float)
+                             for f in nids_pad_c], dtype=float)
             excess = np.maximum(excess, fcls[None, :])
         d = d - excess
-    d = np.where(near, d, np.inf)
-    res = np.min(d, axis=1)
+    d = np.where(near_c, d, np.inf)
+    res = np.full(N, np.inf)
+    res[any_row] = np.min(d, axis=1)
     return np.minimum(res, best_custom)
 
 
@@ -200,10 +213,15 @@ def _seg_foreign_seg_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
             (fmaxy[None, :] >= miny[:, None] - R) &
             (fminy[None, :] <= maxy[:, None] + R) &
             (nid_fs_[None, :] != nids_arr[:, None]))
-    d = _capsule_batch_dist(x1s, y1s, x2s, y2s,
-                            fax_, fay_, fbx_, fby_) - fhw_[None, :]
+    any_col = near.any(axis=0)
+    if not any_col.any():
+        return np.full(N, 1e9)
+    any_row = near.any(axis=1)
+    near_c = near[any_row][:, any_col]
+    d = _capsule_batch_dist(x1s[any_row], y1s[any_row], x2s[any_row], y2s[any_row],
+                            fax_[any_col], fay_[any_col], fbx_[any_col], fby_[any_col]) - fhw_[any_col][None, :]
     if net_clearances or track_clearances:
-        fnid_fs_ = nid_fs_
+        fnid_fs_ = nid_fs_[any_col]
         _nc = net_clearances or {}
         _tc = track_clearances or {}
         excess_fs_ = np.array([max(0.0,
@@ -211,9 +229,11 @@ def _seg_foreign_seg_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
                                        _tc.get(int(f), 0.0)) - base_clearance)
                                for f in fnid_fs_], dtype=float)
         d = d - excess_fs_[None, :]
-    d = np.where(near, d, np.inf)
+    d = np.where(near_c, d, np.inf)
+    out = np.full(N, 1e9)
     res = np.min(d, axis=1)
-    return np.where(np.isinf(res), 1e9, res)
+    out[any_row] = np.where(np.isinf(res), 1e9, res)
+    return out
 
 
 def _seg_foreign_via_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
@@ -238,31 +258,42 @@ def _seg_foreign_via_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
     near = ((np.abs(cx_[None, :] - mx[:, None]) <= R + np.abs(x2s - x1s)[:, None] / 2.0 + rad_[None, :]) &
             (np.abs(cy_[None, :] - my[:, None]) <= R + np.abs(y2s - y1s)[:, None] / 2.0 + rad_[None, :]) &
             (nids_via_[None, :] != nids_arr[:, None]))
-    dxv = x2s - x1s; dyv = y2s - y1s
+    any_col = near.any(axis=0)
+    if not any_col.any():
+        return np.full(N, 1e9)
+    any_row = near.any(axis=1)
+    near_c = near[any_row][:, any_col]
+    rx1s = x1s[any_row]; ry1s = y1s[any_row]
+    rx2s = x2s[any_row]; ry2s = y2s[any_row]
+    cx_c = cx_[any_col]; cy_c = cy_[any_col]; rad_c = rad_[any_col]
+    dxv = rx2s - rx1s; dyv = ry2s - ry1s
     l2v = dxv * dxv + dyv * dyv
     l2safe = np.where(l2v > 0, l2v, 1.0)[:, None]
-    tt = np.clip(((cx_[None, :] - x1s[:, None]) * dxv[:, None] +
-                  (cy_[None, :] - y1s[:, None]) * dyv[:, None]) / l2safe,
+    tt = np.clip(((cx_c[None, :] - rx1s[:, None]) * dxv[:, None] +
+                  (cy_c[None, :] - ry1s[:, None]) * dyv[:, None]) / l2safe,
                  0.0, 1.0)
-    d = np.hypot(cx_[None, :] - (x1s[:, None] + tt * dxv[:, None]),
-                 cy_[None, :] - (y1s[:, None] + tt * dyv[:, None])) - rad_[None, :]
+    d = np.hypot(cx_c[None, :] - (rx1s[:, None] + tt * dxv[:, None]),
+                 cy_c[None, :] - (ry1s[:, None] + tt * dyv[:, None])) - rad_c[None, :]
     zero = (l2v <= 0)[:, None]
     d = np.where(zero,
-                 np.hypot(cx_[None, :] - x1s[:, None], cy_[None, :] - y1s[:, None]) - rad_[None, :],
+                 np.hypot(cx_c[None, :] - rx1s[:, None], cy_c[None, :] - ry1s[:, None]) - rad_c[None, :],
                  d)
     if net_clearances:
-        fnid_via_ = nids_via_
+        fnid_via_ = nids_via_[any_col]
         excess_via_ = np.array([max(0.0,
                                     net_clearances.get(int(f), base_clearance) - base_clearance)
                                 for f in fnid_via_], dtype=float)
         d = d - excess_via_[None, :]
-    d = np.where(near, d, np.inf)
+    d = np.where(near_c, d, np.inf)
+    out = np.full(N, 1e9)
     res = np.min(d, axis=1)
-    return np.where(np.isinf(res), 1e9, res)
+    out[any_row] = np.where(np.isinf(res), 1e9, res)
+    return out
 
 
 def _seg_foreign_hole_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s,
-                                 window=_FOREIGN_PAD_WINDOW, arrays=None):
+                                 window=_FOREIGN_PAD_WINDOW, arrays=None,
+                                 base_clearance=None):
     """Batched _seg_foreign_hole_dist: per-segment min foreign NPTH-hole distance.
 
     arrays optionally supplies a PRE-WINDOWED (nid_h_, hax_, hay_, hbx_,
@@ -272,9 +303,11 @@ def _seg_foreign_hole_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s,
     nids_arr = np.asarray(net_ids)
     N = len(x1s)
     if arrays is None:
-        nid_h_, hax_, hay_, hbx_, hby_, hr_ = _foreign_hole_capsules(pcb_data)
+        _hraw = _foreign_hole_capsules(pcb_data)
     else:
-        (nid_h_, hax_, hay_, hbx_, hby_, hr_) = arrays
+        _hraw = arrays
+    nid_h_, hax_, hay_, hbx_, hby_, hr_ = _hraw[:6]
+    hlc_ = _hraw[6] if len(_hraw) > 6 else None
     if nid_h_.size == 0:
         return np.full(N, 1e9)
     R = window
@@ -287,8 +320,18 @@ def _seg_foreign_hole_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s,
             (hmaxy[None, :] >= miny[:, None] - R) &
             (hminy[None, :] <= maxy[:, None] + R) &
             (nid_h_[None, :] != nids_arr[:, None]))
-    d = _capsule_batch_dist(x1s, y1s, x2s, y2s,
-                            hax_, hay_, hbx_, hby_) - hr_[None, :]
-    d = np.where(near, d, np.inf)
+    any_col = near.any(axis=0)
+    if not any_col.any():
+        return np.full(N, 1e9)
+    any_row = near.any(axis=1)
+    near_c = near[any_row][:, any_col]
+    d = _capsule_batch_dist(x1s[any_row], y1s[any_row], x2s[any_row], y2s[any_row],
+                            hax_[any_col], hay_[any_col], hbx_[any_col], hby_[any_col]) - hr_[any_col][None, :]
+    if base_clearance is not None and hlc_ is not None:
+        h_exc = np.maximum(hlc_[any_col] - base_clearance, 0.0)
+        d = d - h_exc[None, :]
+    d = np.where(near_c, d, np.inf)
+    out = np.full(N, 1e9)
     res = np.min(d, axis=1)
-    return np.where(np.isinf(res), 1e9, res)
+    out[any_row] = np.where(np.isinf(res), 1e9, res)
+    return out

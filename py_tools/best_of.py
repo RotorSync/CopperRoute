@@ -171,47 +171,166 @@ def _parse_variant(text):
     return [flag] + val.split(",")
 
 
-def _read_rule_floors(board):
-    """Read declared design-rule floors (clearance, track_width) from the
-    board's sibling .kicad_pro, returning a dict of positive floats."""
-    pro = os.path.splitext(board)[0] + ".kicad_pro"
-    if not os.path.isfile(pro):
-        return {}
+_BOARD_RULE_FLOOR_KEYS = (
+    "min_clearance",
+    "min_track_width",
+    "min_via_diameter",
+    "min_via_drill",
+    "min_via_annular_width",
+    "min_microvia_diameter",
+    "min_microvia_drill",
+    "min_through_hole_diameter",
+    "min_hole_clearance",
+    "min_hole_to_hole",
+    "min_copper_edge_clearance",
+    "min_connection",
+)
+
+_SIGNED_FLOOR_KEYS = frozenset({"min_copper_edge_clearance", "min_clearance"})
+
+_NETCLASS_FLOOR_KEYS = (
+    "clearance",
+    "track_width",
+    "via_diameter",
+    "via_drill",
+    "microvia_diameter",
+    "microvia_drill",
+)
+
+_DRU_SEVERITY_RANK = {"ignore": 0, "warning": 1, "error": 2}
+
+
+def _is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _read_dru_floors(board):
+    """Parse declared .kicad_dru rules via design_rules.parse_dru (proper S-expr
+    tokenizer handling mm/mil/in, comments, multi-line constraints, severity, and
+    layer/condition scope). Returns (floors_dict, parse_ok)."""
+    dru = os.path.splitext(board)[0] + ".kicad_dru"
+    if not os.path.isfile(dru):
+        return {}, True
     try:
-        with open(pro, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        with open(dru, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        py_router_dir = os.path.join(ROOT, "py_router")
+        if py_router_dir not in sys.path:
+            sys.path.insert(0, py_router_dir)
+        from design_rules import parse_dru
+        rules, _notes = parse_dru(text)
     except Exception:
-        return {}
+        return {}, False
     out = {}
-    con = (data.get("board") or {}).get("design_settings", {}).get("rules", {}) or {}
-    for k in ("min_clearance", "min_track_width"):
-        v = con.get(k)
-        if isinstance(v, (int, float)) and v > 0:
-            out[k] = float(v)
-    ns = data.get("net_settings") or {}
-    for cls in (ns.get("classes") or []):
-        if cls.get("name") == "Default":
-            c = cls.get("clearance")
-            tw = cls.get("track_width")
-            if isinstance(c, (int, float)) and c > 0:
-                out["default_clearance"] = float(c)
-            if isinstance(tw, (int, float)) and tw > 0:
-                out["default_track_width"] = float(tw)
-            break
+    for idx, rule in enumerate(rules):
+        sev_rank = _DRU_SEVERITY_RANK.get(str(getattr(rule, "severity", "error") or "error").lower(), 2)
+        if sev_rank == 0:
+            continue
+        rname = getattr(rule, "name", f"rule_{idx}")
+        layer_clause = str(getattr(rule, "layer_clause", None) or "*")
+        cond_src = str(getattr(rule, "condition_src", None) or "").strip()
+        for kind, spec in (getattr(rule, "constraints", None) or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            min_v = spec.get("min")
+            if _is_finite_num(min_v) and min_v >= 0.0:
+                key = f"dru:{rname}:{kind}"
+                entry = (float(min_v), sev_rank, layer_clause, cond_src)
+                if key not in out or entry[0] > out[key][0]:
+                    out[key] = entry
+    return out, True
+
+
+def _read_rule_floors(board):
+    """Read declared design-rule floors (board rules, all named net classes,
+    netclass pattern bindings, and .kicad_dru constraints) from the board's
+    sibling files. Returns a dict mapping keys to floor values/tuples."""
+    out = {}
+    pro = os.path.splitext(board)[0] + ".kicad_pro"
+    if os.path.isfile(pro):
+        try:
+            with open(pro, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return {"__parse_error__": True}
+        if not isinstance(data, dict):
+            return {"__parse_error__": True}
+        board_obj = data.get("board")
+        ds_obj = board_obj.get("design_settings") if isinstance(board_obj, dict) else None
+        con = ds_obj.get("rules") if isinstance(ds_obj, dict) else None
+        if isinstance(con, dict):
+            for k in _BOARD_RULE_FLOOR_KEYS:
+                v = con.get(k)
+                if _is_finite_num(v) and (v > 0.0 or (k in _SIGNED_FLOOR_KEYS and v >= 0.0)):
+                    out[k] = float(v)
+        ns = data.get("net_settings")
+        if isinstance(ns, dict):
+            classes = ns.get("classes")
+            if isinstance(classes, list):
+                for cls in classes:
+                    if not isinstance(cls, dict):
+                        continue
+                    cname = cls.get("name")
+                    if not cname:
+                        continue
+                    for fk in _NETCLASS_FLOOR_KEYS:
+                        v = cls.get(fk)
+                        if _is_finite_num(v) and v > 0.0:
+                            out[f"class:{cname}:{fk}"] = float(v)
+                            if cname == "Default" and fk in ("clearance", "track_width"):
+                                out[f"default_{fk}"] = float(v)
+            patterns = ns.get("netclass_patterns")
+            if isinstance(patterns, list):
+                for pat in patterns:
+                    if not isinstance(pat, dict):
+                        continue
+                    p_str = pat.get("pattern")
+                    p_cls = pat.get("netclass")
+                    if p_str and p_cls:
+                        out[f"netclass_pattern:{p_str}"] = str(p_cls)
+    dru_floors, dru_ok = _read_dru_floors(board)
+    if not dru_ok:
+        out["__parse_error__"] = True
+    else:
+        out.update(dru_floors)
     return out
 
 
 def _rule_floor_relaxed(input_floors, out_board):
-    """Return 1 if the arm lowered any declared input clearance or track floor
-    by more than 1e-4 mm (e.g. a 0.15mm arm rewriting a 0.20mm board's
-    .kicad_pro), else 0."""
+    """Return 1 if the arm lowered, zeroed, weakened severity/scope, or dropped
+    ANY declared input floor by more than 1e-4 mm (fails closed on missing,
+    malformed, or zeroed output floors), else 0."""
     if not input_floors:
         return 0
     out_floors = _read_rule_floors(out_board)
+    if out_floors.get("__parse_error__"):
+        return 1
     for k, in_v in input_floors.items():
+        if k == "__parse_error__":
+            continue
         out_v = out_floors.get(k)
-        if out_v is not None and out_v < in_v - 1e-4:
+        if out_v is None:
             return 1
+        if k.startswith("dru:"):
+            # (min_val, sev_rank, layer_clause, cond_src)
+            if not isinstance(out_v, tuple) or len(out_v) < 4:
+                return 1
+            if out_v[0] < in_v[0] - 1e-4:
+                return 1
+            if out_v[1] < in_v[1]:
+                return 1
+            if out_v[2] != in_v[2] or out_v[3] != in_v[3]:
+                return 1
+        elif k.startswith("netclass_pattern:"):
+            if out_v != in_v:
+                return 1
+        else:
+            if not _is_finite_num(out_v):
+                return 1
+            if in_v > 0.0 and out_v <= 0.0:
+                return 1
+            if out_v < in_v - 1e-4:
+                return 1
     return 0
 
 
@@ -538,8 +657,8 @@ def main(argv=None):
                     help="key=value arms (default: built-in portfolio)")
     ap.add_argument("--timeout", type=int, default=7200,
                     help="per-variant route timeout, seconds")
-    ap.add_argument("--jobs", "-j", type=int, default=1,
-                    help="number of variants to route in parallel (default: 1)")
+    ap.add_argument("--jobs", "-j", type=int, default=None,
+                    help="number of variants to route in parallel (default: auto up to cpu_count-2)")
     ap.add_argument("--route-args", action="append", default=[],
                     help="extra route.py flags forwarded to every arm (quoted string; repeatable)")
     ap.add_argument("--keep", metavar="DIR",
@@ -548,6 +667,9 @@ def main(argv=None):
 
     if not os.path.isfile(args.board):
         raise SystemExit(f"no such board: {args.board}")
+    if args.jobs is None:
+        _cores = max(1, (os.cpu_count() or 2) - 2)
+        args.jobs = max(1, min(len(args.variants), _cores))
     if args.jobs < 1:
         raise SystemExit("--jobs must be >= 1")
 
