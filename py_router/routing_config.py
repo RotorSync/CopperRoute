@@ -134,7 +134,7 @@ class GridRouteConfig:
     # terminals legitimately overlap future nets' copper. Set only on the
     # global plan's replace() clone; never on a config that emits copper.
     plan_probe: bool = False
-    turn_cost: int = 1000  # Penalty for direction changes (encourages straighter paths)
+    turn_cost: int = 1800  # Penalty for direction changes (encourages straighter paths)
     # BGA exclusion zones (auto-detected from PCB) - vias blocked inside these areas
     bga_exclusion_zones: List[Tuple[float, float, float, float]] = field(default_factory=list)
     stub_proximity_radius: float = 2.0  # mm - radius around stubs to penalize
@@ -959,6 +959,34 @@ class GridRouteConfig:
         costs the same mm-equivalent detour at any --grid-step.
         """
         return int(self.via_cost * 1000 * (REFERENCE_GRID_STEP / self.grid_step))
+
+    def turn_cost_units(self) -> int:
+        """Per-turn (90-degree) penalty in cost units, scaled with 1/grid_step.
+
+        Matches via_cost_units() scaling so fine rescue grids (0.05/0.025 mm)
+        keep the same mm-equivalent bend penalty instead of collapsing into
+        25 um micro-staircases.
+        """
+        if self.turn_cost <= 0:
+            return 0
+        return int(self.turn_cost * (REFERENCE_GRID_STEP / self.grid_step))
+
+    def effective_direction_preference_cost(self) -> int:
+        """Layer H/V direction penalty passed to Rust A*.
+
+        On 4L+ boards keeps the full direction_preference_cost (default 250).
+        On 2-layer boards (where B.Cu already carries a 3.0x layer cost),
+        caps the off-axis tax at 75 so vertical F.Cu traces do not punch
+        unnecessary 2-via dips onto B.Cu solely to avoid an H/V surcharge.
+        """
+        dpc = int(self.direction_preference_cost or 0)
+        if dpc <= 0:
+            return 0
+        costs = self.get_layer_costs()
+        routable = sum(1 for x in costs if x >= 0)
+        if routable <= 2:
+            return min(dpc, 75)
+        return dpc
 
     def via_proximity_cost_int(self) -> int:
         """Rust-facing integer via-proximity multiplier.

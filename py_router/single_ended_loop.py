@@ -12,6 +12,94 @@ import time
 from typing import List, Tuple, Optional, Any, Dict, Set
 
 
+
+def stamp_unrouted_pad_escape_shadows(obstacles, pcb_data, config,
+                                      current_net_id: int,
+                                      unrouted_net_ids,
+                                      layer_map: Dict[str, int]) -> int:
+    """Stamp a light soft-cost escape halo around still-unrouted fine-pitch SMD pads.
+
+    Prevents early nets from unnecessarily cutting straight across the immediate
+    exit lane of an unrouted fine-pitch pin on the same copper layer. Precomputes
+    per-net cell arrays once per board so per-net cost is negligible; composes
+    via max() inside Rust set_layer_proximity_batch without clobbering SI costs.
+    """
+    import math
+    import os
+    import numpy as np
+    if os.environ.get("KICAD_PAD_SHADOW", "1") == "0":
+        return 0
+    if not unrouted_net_ids or obstacles is None:
+        return 0
+    gs = float(getattr(config, "grid_step", 0.1) or 0.1)
+    cache_key = (round(gs, 4), tuple(config.layers))
+    cache = getattr(pcb_data, "_pro_pad_shadow_cache", None)
+    if cache is None or cache[0] != cache_key:
+        from kicad_parser import pad_is_plated_through
+        fps = getattr(pcb_data, "footprints", None) or {}
+        cost_val = int(config.cell_cost(0.20))
+        per_net = {}
+        if cost_val > 0:
+            for nid, pads in (pcb_data.pads_by_net or {}).items():
+                if nid <= 0 or not pads:
+                    continue
+                rows = []
+                for pad in pads:
+                    if pad_is_plated_through(pad):
+                        continue
+                    fp = fps.get(getattr(pad, "component_ref", None))
+                    n_fp = len(getattr(fp, "pads", None) or ()) if fp is not None else 0
+                    sx = float(getattr(pad, "size_x", 0.0) or 0.0)
+                    sy = float(getattr(pad, "size_y", 0.0) or 0.0)
+                    # Fine-pitch / multi-pin SMD pads most prone to sealing
+                    if n_fp < 6 and min(sx, sy) > 0.85:
+                        continue
+                    p_layers = [L for L in (getattr(pad, "layers", None) or ())
+                                if L in layer_map]
+                    if not p_layers:
+                        continue
+                    gx = int(round(pad.global_x / gs))
+                    gy = int(round(pad.global_y / gs))
+                    # Exterior halo band around the pad's actual board-frame boundary
+                    # (sx/2, sy/2) + 0.35mm so fine grids (0.025mm) still shade the
+                    # exterior escape lane instead of landing inside pad copper (#16).
+                    hx_mm = sx / 2.0
+                    hy_mm = sy / 2.0
+                    band_mm = 0.35
+                    outer_x = min(24, max(2, int(math.ceil((hx_mm + band_mm) / gs))))
+                    outer_y = min(24, max(2, int(math.ceil((hy_mm + band_mm) / gs))))
+                    inner_x = int(math.floor(hx_mm / gs))
+                    inner_y = int(math.floor(hy_mm / gs))
+                    for L in p_layers:
+                        lidx = layer_map[L]
+                        for ex in range(-outer_x, outer_x + 1):
+                            aex = abs(ex)
+                            for ey in range(-outer_y, outer_y + 1):
+                                aey = abs(ey)
+                                if aex <= inner_x and aey <= inner_y:
+                                    continue  # interior pad copper already blocked
+                                # Rounded-rectangle exterior distance check
+                                dx_o = max(0.0, aex * gs - hx_mm)
+                                dy_o = max(0.0, aey * gs - hy_mm)
+                                if dx_o * dx_o + dy_o * dy_o <= band_mm * band_mm + 1e-9:
+                                    rows.append((lidx, gx + ex, gy + ey, cost_val))
+                if rows:
+                    per_net[nid] = np.asarray(rows, dtype=np.int32)
+        cache = (cache_key, per_net)
+        try:
+            pcb_data._pro_pad_shadow_cache = cache
+        except Exception:
+            pass
+    per_net = cache[1]
+    parts = [per_net[nid] for nid in unrouted_net_ids
+             if nid != current_net_id and nid in per_net]
+    if not parts:
+        return 0
+    arr = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+    obstacles.set_layer_proximity_batch(arr)
+    return len(arr)
+
+
 def _sample_path(path: List[Tuple[int, int, int]], step: int = 1) -> List[Tuple[int, int, int]]:
     """
     Sample along a simplified path to create a denser path for bus attraction.
@@ -757,6 +845,12 @@ def route_single_ended_nets(
                 ripped_route_layer_costs=state.ripped_route_layer_costs,
                 ripped_route_via_positions=state.ripped_route_via_positions
             )
+
+        # Soft escape-corridor shadows around genuinely still-unrouted fine-pitch SMD pads (#12)
+        _live_unrouted = (set(all_unrouted_net_ids) - set(routed_net_ids)) | set(
+            getattr(state, "pending_multipoint_nets", None) or ())
+        stamp_unrouted_pad_escape_shadows(
+            obstacles, pcb_data, config, net_id, _live_unrouted, layer_map)
 
         # Calculate stub length BEFORE routing (stubs are existing segments for this net)
         stub_length = calculate_stub_length(pcb_data, net_id)

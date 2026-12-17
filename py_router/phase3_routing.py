@@ -752,6 +752,13 @@ def run_phase3_tap_routing(
                     ripped_route_layer_costs=state.ripped_route_layer_costs,
                     ripped_route_via_positions=state.ripped_route_via_positions
                 )
+            from single_ended_loop import stamp_unrouted_pad_escape_shadows
+            _p3_pending = (
+                (set(all_unrouted_net_ids) - set(routed_net_ids))
+                | (set(state.pending_multipoint_nets.keys()) - state.multipoint_taps_done)
+            )
+            stamp_unrouted_pad_escape_shadows(
+                obstacles, pcb_data, config, net_id, _p3_pending, layer_map)
             return obstacles
 
         obstacles = _build_obstacles()

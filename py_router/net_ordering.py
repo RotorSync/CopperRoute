@@ -120,6 +120,24 @@ def order_nets_mps(
     id_to_name = {nid: name for name, nid in net_ids}
     ordered_net_ids = [(id_to_name[nid], nid) for nid in ordered_ids if nid in id_to_name]
 
+    # Pro-PCB power trunk discipline: on non-BGA boards with explicit wide power
+    # nets (--power-nets), route wide trunks ahead of thin signals (preserving
+    # MPS order within each tier) so power rails claim full-width corridors
+    # before GPIOs fragment the surface layer. Controlled by KICAD_POWER_FIRST=0.
+    import os as _os
+    if (config is not None
+            and not bga_exclusion_zones
+            and _os.environ.get("KICAD_POWER_FIRST", "0") == "1"):
+        _pw = getattr(config, "power_net_widths", None) or {}
+        _base_w = float(getattr(config, "track_width", 0.25) or 0.25)
+        if _pw:
+            _wide = [item for item in ordered_net_ids
+                     if float(_pw.get(item[1], 0.0) or 0.0) > _base_w * 1.4]
+            if _wide and len(_wide) < len(ordered_net_ids):
+                _wide_ids = {nid for _, nid in _wide}
+                _rest = [item for item in ordered_net_ids if item[1] not in _wide_ids]
+                ordered_net_ids = _wide + _rest
+
     return ordered_net_ids, total_layer_swaps
 
 
