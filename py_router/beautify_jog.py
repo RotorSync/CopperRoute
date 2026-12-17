@@ -513,7 +513,14 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     # Fix 4: foreign index is built once per layer and cached (same-net
     # filtering happens at query time), not once per net.
     from pcb_modification import _make_exact_segment_clearance_checker
-    from beautify import _sense_net_ids, _same_net_segments_clean
+    from beautify import _sense_net_ids, _same_net_segments_clean, _seg_pad_edge_dist_exact
+    from geometry_utils import via_copper_layers, point_to_segment_distance as _bj_pt_seg_d
+    from kicad_parser import pad_is_plated_through as _bj_pad_th
+    from net_queries import expand_pad_layers as _bj_expand_layers
+    _bj_cu_layers = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or ['F.Cu', 'B.Cu']
+    )
     _nc_cfg = getattr(pcb_data, '_beautify_nc', None)
     _exact_clears = _make_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=_nc_cfg,
@@ -622,6 +629,90 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     if cur_bends <= min_bends:
                         continue
                     span_poly = poly[i:j+1]
+                    span_segs = [chain_segs[e] for e in range(i, j)]
+                    span_rem_ids = {id(s) for s in span_segs}
+                    _ep_i = poly[i]
+                    _ep_j = poly[j]
+                    kept_same_layer = ([s for s in net_segs_all
+                                        if s.layer == layer and id(s) not in net_removed_ids
+                                        and id(s) not in span_rem_ids]
+                                       + [s for s in net_added if s.layer == layer])
+
+                    # Span-level guards (Codex #13, #14, #17): verify removed legs carry NO
+                    # interior same-net via, pad, or kept-track T-branch before testing elbows.
+                    from check_drc import point_to_pad_distance as _bj_pt_pad_d
+                    from geometry_utils import segment_to_segment_closest_points as _bj_seg_closest
+                    _span_blocked = False
+                    _layer_vias = []
+                    for _v in vias:
+                        if layer not in via_copper_layers(_v, _bj_cu_layers):
+                            continue
+                        _vr = (getattr(_v, 'size', 0.6) or 0.6) / 2.0
+                        # Strict physical cap/barrel contact only (no +0.01 slack -- Codex K)
+                        _at_i = math.hypot(_v.x - _ep_i[0], _v.y - _ep_i[1]) <= _vr + (span_segs[0].width or w) / 2.0 - 1e-4
+                        _at_j = math.hypot(_v.x - _ep_j[0], _v.y - _ep_j[1]) <= _vr + (span_segs[-1].width or w) / 2.0 - 1e-4
+                        _layer_vias.append((_v, _vr, _at_i, _at_j))
+                        # Non-incident removed legs must never touch _v
+                        for _idx_r, _rs in enumerate(span_segs):
+                            if (_at_i and _idx_r == 0) or (_at_j and _idx_r == len(span_segs) - 1):
+                                continue
+                            if _bj_pt_seg_d(_v.x, _v.y, _rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y) <= _vr + (_rs.width or w) / 2.0 + 0.025:
+                                _span_blocked = True
+                                break
+                        if _span_blocked:
+                            break
+                    if _span_blocked:
+                        continue
+
+                    _layer_pads = []
+                    for _p in pads:
+                        if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                            continue
+                        if not _bj_pad_th(_p):
+                            if layer not in _bj_expand_layers(getattr(_p, 'layers', None) or (), _bj_cu_layers):
+                                continue
+                        # Strict physical endpoint-cap contact with rotated pad outline (no +0.01 slack -- Codex #13, K)
+                        _at_i = _bj_pt_pad_d(_ep_i[0], _ep_i[1], _p) <= (span_segs[0].width or w) / 2.0 - 1e-4
+                        _at_j = _bj_pt_pad_d(_ep_j[0], _ep_j[1], _p) <= (span_segs[-1].width or w) / 2.0 - 1e-4
+                        _layer_pads.append((_p, _at_i, _at_j))
+                        for _idx_r, _rs in enumerate(span_segs):
+                            if (_at_i and _idx_r == 0) or (_at_j and _idx_r == len(span_segs) - 1):
+                                continue
+                            if _seg_pad_edge_dist_exact(_rs, _p) <= (_rs.width or w) / 2.0 + 0.025:
+                                _span_blocked = True
+                                break
+                        if _span_blocked:
+                            break
+                    if _span_blocked:
+                        continue
+
+                    # Kept-track T-branch guard (Codex #14, K): require strict physical
+                    # terminal contact at _ep_i/_ep_j AND record contacted tracks to verify
+                    # replacement preserves physical contact.
+                    _terminal_kept_tracks = []
+                    for _ks in kept_same_layer:
+                        _kw = (_ks.width or w) / 2.0
+                        _touched_span = False
+                        for _idx_r, _rs in enumerate(span_segs):
+                            _d_kr, _pk, _pr = _bj_seg_closest(_ks, _rs)
+                            if _d_kr <= _kw + (_rs.width or w) / 2.0 + 0.01:
+                                _touched_span = True
+                                _ok_i = (_idx_r == 0
+                                         and _bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                         <= _kw + (span_segs[0].width or w) / 2.0 - 1e-4)
+                                _ok_j = (_idx_r == len(span_segs) - 1
+                                         and _bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                         <= _kw + (span_segs[-1].width or w) / 2.0 - 1e-4)
+                                if not (_ok_i or _ok_j):
+                                    _span_blocked = True
+                                    break
+                        if _span_blocked:
+                            break
+                        if _touched_span:
+                            _terminal_kept_tracks.append(_ks)
+                    if _span_blocked:
+                        continue
+
                     chosen_path = None
                     chosen_new = None
                     for inter in _octolinear_intermediates(poly[i], poly[j]):
@@ -662,6 +753,78 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 ok = False; break
                         if not ok:
                             continue
+                        # Swept-body guard inside candidate enumeration (Codex #13, #17):
+                        # reject only this elbow if it sweeps an unrelated via/pad; try other elbows/shorter spans.
+                        for _v, _vr, _at_i, _at_j in _layer_vias:
+                            for _idx_n, ns in enumerate(new_segs):
+                                if (_at_i and _idx_n == 0) or (_at_j and _idx_n == len(new_segs) - 1):
+                                    continue
+                                if _bj_pt_seg_d(_v.x, _v.y, ns.start_x, ns.start_y, ns.end_x, ns.end_y) <= _vr + (ns.width or w) / 2.0 + 0.025:
+                                    ok = False; break
+                            if not ok:
+                                break
+                        if not ok:
+                            continue
+                        for _p, _at_i, _at_j in _layer_pads:
+                            for _idx_n, ns in enumerate(new_segs):
+                                if (_at_i and _idx_n == 0) or (_at_j and _idx_n == len(new_segs) - 1):
+                                    continue
+                                if _seg_pad_edge_dist_exact(ns, _p) <= (ns.width or w) / 2.0 + 0.025:
+                                    ok = False; break
+                            if not ok:
+                                break
+                        if not ok:
+                            continue
+                        # Verify replacement preserves physical contact with every terminal kept track
+                        # AND never introduces a NEW physical copper overlap with ANY kept track (Codex K).
+                        from pcb_modification import _seg_seg_min_dist as _bj_ss_d
+                        _tk_ids = {id(s) for s in _terminal_kept_tracks}
+                        for _tks in _terminal_kept_tracks:
+                            _tkw = (_tks.width or w) / 2.0
+                            if not any(_bj_ss_d(_tks.start_x, _tks.start_y, _tks.end_x, _tks.end_y,
+                                                ns.start_x, ns.start_y, ns.end_x, ns.end_y)
+                                       <= _tkw + (ns.width or w) / 2.0 - 1e-4 for ns in new_segs):
+                                ok = False; break
+                        if not ok:
+                            continue
+                        for _ks in kept_same_layer:
+                            _kw = (_ks.width or w) / 2.0
+                            _ks_at_i = (_bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                        <= _kw + (span_segs[0].width or w) / 2.0 - 1e-4)
+                            _ks_at_j = (_bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                        <= _kw + (span_segs[-1].width or w) / 2.0 - 1e-4)
+                            for _idx_n, ns in enumerate(new_segs):
+                                _nw = (ns.width or w) / 2.0
+                                _r_ov = _kw + _nw
+                                if _bj_ss_d(_ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y,
+                                            ns.start_x, ns.start_y, ns.end_x, ns.end_y) >= _r_ov - 1e-5:
+                                    continue
+                                # Physical copper overlap exists between _ks and ns:
+                                # ONLY legal if _ks already touched that incident terminal AND
+                                # the portion of ns beyond the terminal collar does not overlap _ks.
+                                if not ((_ks_at_i and _idx_n == 0) or (_ks_at_j and _idx_n == len(new_segs) - 1)):
+                                    ok = False; break
+                                # Trim ns away from the authorized terminal(s) by collar = r_ov + 0.02
+                                _dx_n = ns.end_x - ns.start_x
+                                _dy_n = ns.end_y - ns.start_y
+                                _ln = math.hypot(_dx_n, _dy_n)
+                                if _ln > 1e-6:
+                                    _t_lo = min(1.0, (_r_ov + 0.02) / _ln) if (_ks_at_i and _idx_n == 0) else 0.0
+                                    _t_hi = max(0.0, 1.0 - (_r_ov + 0.02) / _ln) if (_ks_at_j and _idx_n == len(new_segs) - 1) else 1.0
+                                    if _t_lo < _t_hi:
+                                        _tx0 = ns.start_x + _t_lo * _dx_n
+                                        _ty0 = ns.start_y + _t_lo * _dy_n
+                                        _tx1 = ns.start_x + _t_hi * _dx_n
+                                        _ty1 = ns.start_y + _t_hi * _dy_n
+                                        if _bj_ss_d(_ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y,
+                                                    _tx0, _ty0, _tx1, _ty1) < _r_ov - 1e-5:
+                                            ok = False; break
+                            if not ok:
+                                break
+                        if not ok:
+                            continue
+                        if not _same_net_segments_clean(new_segs, kept_same_layer, (_ep_i, _ep_j)):
+                            continue
                         chosen_path = pts
                         chosen_new = new_segs
                         break
@@ -671,23 +834,6 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         best_new = chosen_new
                         break
                 if best_j is not None and best_new is not None:
-                    # Fix 4: bundle guard on the final chosen path.
-                    if _bundle_blocked(fgrid, fcell, pcb_data, nid, layer,
-                                       best_path,
-                                       bg):
-                        i += max(1, best_j - i)
-                        continue
-                    # Fix 1: reject if any new segment duplicates a kept same-net
-                    # segment (stacked-copper). Kept = same-net same-layer segs not
-                    # being removed.
-                    span_rem_ids = {id(chain_segs[e]) for e in range(i, best_j)}
-                    kept_same_layer = ([s for s in net_segs_all
-                                        if s.layer == layer and id(s) not in net_removed_ids
-                                        and id(s) not in span_rem_ids]
-                                       + [s for s in net_added if s.layer == layer])
-                    if not _same_net_segments_clean(best_new, kept_same_layer, (poly[i], poly[best_j])):
-                        i += max(1, best_j - i)
-                        continue
                     for e in range(i, best_j):
                         net_removed_ids.add(id(chain_segs[e]))
                     net_added.extend(best_new)

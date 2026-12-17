@@ -3078,6 +3078,8 @@ def collapse_strict_redundant(results, pcb_data: PCBData, scope_net_ids=None,
     seg_owner = set()
     via_owner = set()
     for r in results:
+        if r.get('is_existing_route'):
+            continue
         for s in r.get('new_segments') or []:
             seg_owner.add(id(s))
         for v in r.get('new_vias') or []:
@@ -3151,6 +3153,8 @@ def collapse_strict_redundant(results, pcb_data: PCBData, scope_net_ids=None,
     if not removed_ids:
         return 0, []
     for r in results:
+        if r.get('is_existing_route'):
+            continue
         segs = r.get('new_segments')
         if segs:
             r['new_segments'] = [s for s in segs if id(s) not in removed_ids]
@@ -4357,9 +4361,11 @@ def _pt_seg(px, py, x1, y1, x2, y2):
 
 
 def _seg_seg_min_dist(ax, ay, bx, by, cx, cy, dx, dy) -> float:
-    """Minimum Euclidean distance between segments AB and CD (endpoint sampling,
-    exact for the non-crossing case a clearance test cares about; crossing -> ~0
-    which still flags)."""
+    """Minimum Euclidean distance between segments AB and CD (returns 0.0 on
+    proper or collinear intersection)."""
+    from geometry_utils import segments_intersect
+    if segments_intersect(ax, ay, bx, by, cx, cy, dx, dy):
+        return 0.0
     return min(_pt_seg(ax, ay, cx, cy, dx, dy), _pt_seg(bx, by, cx, cy, dx, dy),
                _pt_seg(cx, cy, ax, ay, bx, by), _pt_seg(dx, dy, ax, ay, bx, by))
 
@@ -6127,13 +6133,127 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         board_edge_clearance=board_edge_clearance, config=config)
     with _trust_foreign_seg_cache(pcb_data):
 
-        routed_seg_ids = set()
-        routed_via_ids = set()
+        # 1-to-1 mapping from board objects to writable result entries (Codex C):
+        # supports both shared object identity AND copied writable entries without
+        # touching is_existing_route rows or misclassifying ambiguous input copper.
+        from collections import Counter as _HCounter
+        _ex_seg_ids = set()
+        _ex_via_ids = set()
+        _ex_seg_uuids = set()
+        _ex_via_uuids = set()
+        _wl_segs = []
+        _wl_vias = []
         for r in (results or ()):
-            for s in r.get('new_segments') or []:
-                routed_seg_ids.add(id(s))
-            for v in r.get('new_vias') or []:
-                routed_via_ids.add(id(v))
+            if r.get('is_existing_route'):
+                for s in r.get('new_segments') or []:
+                    _ex_seg_ids.add(id(s))
+                    if getattr(s, 'uuid', None):
+                        _ex_seg_uuids.add(s.uuid)
+                for v in r.get('new_vias') or []:
+                    _ex_via_ids.add(id(v))
+                    if getattr(v, 'uuid', None):
+                        _ex_via_uuids.add(v.uuid)
+            else:
+                for s in r.get('new_segments') or []:
+                    _wl_segs.append(s)
+                for v in r.get('new_vias') or []:
+                    _wl_vias.append(v)
+
+        def _h_seg_sig(s):
+            a = (round(s.start_x, 6), round(s.start_y, 6))
+            b = (round(s.end_x, 6), round(s.end_y, 6))
+            return (min(a, b), max(a, b), s.layer, round(s.width or 0.0, 6), s.net_id)
+
+        def _h_via_sig(v):
+            return (v.net_id, round(v.x, 6), round(v.y, 6),
+                    round(getattr(v, 'size', 0.0) or 0.0, 6),
+                    round(getattr(v, 'drill', 0.0) or 0.0, 6),
+                    tuple(sorted(getattr(v, 'layers', None) or ())))
+
+        board_seg_to_wl = {}
+        _claimed_wl_seg = set()
+        _b_seg_by_id = {id(s): s for s in pcb_data.segments}
+        for ws in _wl_segs:
+            if id(ws) in _b_seg_by_id and id(ws) not in _ex_seg_ids:
+                board_seg_to_wl[id(ws)] = id(ws)
+                _claimed_wl_seg.add(id(ws))
+        _wl_seg_uuid = defaultdict(list)
+        for ws in _wl_segs:
+            if id(ws) not in _claimed_wl_seg and getattr(ws, 'uuid', None):
+                _wl_seg_uuid[ws.uuid].append(ws)
+        for bs in pcb_data.segments:
+            if id(bs) in board_seg_to_wl or id(bs) in _ex_seg_ids:
+                continue
+            bu = getattr(bs, 'uuid', None)
+            if bu and bu not in _ex_seg_uuids and _wl_seg_uuid.get(bu):
+                ws = _wl_seg_uuid[bu].pop()
+                board_seg_to_wl[id(bs)] = id(ws)
+                _claimed_wl_seg.add(id(ws))
+        _wl_seg_sig_map = defaultdict(list)
+        for ws in _wl_segs:
+            if id(ws) not in _claimed_wl_seg and (not keep_input_copper or not getattr(ws, 'uuid', None)):
+                _wl_seg_sig_map[_h_seg_sig(ws)].append(ws)
+        _unm_b_segs = [bs for bs in pcb_data.segments
+                       if id(bs) not in board_seg_to_wl and id(bs) not in _ex_seg_ids
+                       and (not keep_input_copper or not getattr(bs, 'uuid', None))
+                       and not _locked(bs)]
+        _unm_b_seg_cnt = _HCounter(_h_seg_sig(bs) for bs in _unm_b_segs)
+        for bs in _unm_b_segs:
+            sg = _h_seg_sig(bs)
+            cands_w = _wl_seg_sig_map.get(sg)
+            if cands_w and _unm_b_seg_cnt[sg] <= len(cands_w):
+                bs_u = getattr(bs, 'uuid', None)
+                match_idx = next((idx_w for idx_w, ws in enumerate(cands_w)
+                                  if not (bs_u and getattr(ws, 'uuid', None) and bs_u != ws.uuid)), None)
+                if match_idx is not None:
+                    ws = cands_w.pop(match_idx)
+                    board_seg_to_wl[id(bs)] = id(ws)
+                    _claimed_wl_seg.add(id(ws))
+                    _unm_b_seg_cnt[sg] -= 1
+
+        board_via_to_wl = {}
+        _claimed_wl_via = set()
+        _b_via_by_id = {id(v): v for v in pcb_data.vias}
+        for wv in _wl_vias:
+            if id(wv) in _b_via_by_id and id(wv) not in _ex_via_ids:
+                board_via_to_wl[id(wv)] = id(wv)
+                _claimed_wl_via.add(id(wv))
+        _wl_via_uuid = defaultdict(list)
+        for wv in _wl_vias:
+            if id(wv) not in _claimed_wl_via and getattr(wv, 'uuid', None):
+                _wl_via_uuid[wv.uuid].append(wv)
+        for bv in pcb_data.vias:
+            if id(bv) in board_via_to_wl or id(bv) in _ex_via_ids:
+                continue
+            bu = getattr(bv, 'uuid', None)
+            if bu and bu not in _ex_via_uuids and _wl_via_uuid.get(bu):
+                wv = _wl_via_uuid[bu].pop()
+                board_via_to_wl[id(bv)] = id(wv)
+                _claimed_wl_via.add(id(wv))
+        _wl_via_sig_map = defaultdict(list)
+        for wv in _wl_vias:
+            if id(wv) not in _claimed_wl_via and (not keep_input_copper or not getattr(wv, 'uuid', None)):
+                _wl_via_sig_map[_h_via_sig(wv)].append(wv)
+        _unm_b_vias = [bv for bv in pcb_data.vias
+                       if id(bv) not in board_via_to_wl and id(bv) not in _ex_via_ids
+                       and (not keep_input_copper or not getattr(bv, 'uuid', None))
+                       and not _locked(bv)]
+        _unm_b_via_cnt = _HCounter(_h_via_sig(bv) for bv in _unm_b_vias)
+        for bv in _unm_b_vias:
+            vg = _h_via_sig(bv)
+            cands_v = _wl_via_sig_map.get(vg)
+            if cands_v and _unm_b_via_cnt[vg] <= len(cands_v):
+                bv_u = getattr(bv, 'uuid', None)
+                match_idx = next((idx_v for idx_v, wv in enumerate(cands_v)
+                                  if not (bv_u and getattr(wv, 'uuid', None) and bv_u != wv.uuid)), None)
+                if match_idx is not None:
+                    wv = cands_v.pop(match_idx)
+                    board_via_to_wl[id(bv)] = id(wv)
+                    _claimed_wl_via.add(id(wv))
+                    _unm_b_via_cnt[vg] -= 1
+
+        routed_seg_ids = set(board_seg_to_wl.keys())
+        routed_via_ids = set(board_via_to_wl.keys())
 
         zoned_nets = {z.net_id for z in pour_zones(getattr(pcb_data, 'zones', None))}
         skip_set = set(skip_net_ids or ())
@@ -6656,15 +6776,22 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                         for s in comp:
                             if id(s) in routed_seg_ids:
                                 removed_routed_seg_ids.add(id(s))
+                                _wl_id = board_seg_to_wl.get(id(s))
+                                if _wl_id is not None:
+                                    removed_routed_seg_ids.add(_wl_id)
                             else:
                                 orig_segs_to_remove.append(s)
                         for v in v_touch:
                             if id(v) in routed_via_ids:
                                 removed_routed_via_ids.add(id(v))
+                                _wl_vid = board_via_to_wl.get(id(v))
+                                if _wl_vid is not None:
+                                    removed_routed_via_ids.add(_wl_vid)
                             else:
                                 orig_vias_to_remove.append(v)
                         for ns in chosen:
                             routed_seg_ids.add(id(ns))
+                            board_seg_to_wl[id(ns)] = id(ns)
                         added_all.extend(chosen)
 
                         pcb_data.segments = [s for s in pcb_data.segments if id(s) not in comp_ids]
@@ -6693,17 +6820,30 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             if not round_progress:
                 break
 
-        # Sync results write-lists
+        # Cancel transient segments added in an earlier hop and removed in a later hop (Codex #2)
+        if removed_routed_seg_ids and added_all:
+            added_all = [s for s in added_all if id(s) not in removed_routed_seg_ids]
+
+        # Sync writable results write-lists (never mutate is_existing_route rows -- Codex #1)
         if removed_routed_seg_ids or removed_routed_via_ids or added_all:
             for r in (results or ()):
+                if r.get('is_existing_route'):
+                    continue
                 if removed_routed_seg_ids and r.get('new_segments'):
                     r['new_segments'] = [s for s in r['new_segments']
                                          if id(s) not in removed_routed_seg_ids]
                 if removed_routed_via_ids and r.get('new_vias'):
                     r['new_vias'] = [v for v in r['new_vias']
                                      if id(v) not in removed_routed_via_ids]
-            if added_all:
-                _target = next((r for r in (results or ()) if r.get('new_segments') is not None), None)
+            if added_all and results is not None:
+                _target = next(
+                    (r for r in results
+                     if not r.get('is_existing_route') and r.get('new_segments') is not None),
+                    None,
+                )
+                if _target is None and isinstance(results, list):
+                    _target = {'cleanup': 'layer_hop', 'new_segments': [], 'new_vias': []}
+                    results.append(_target)
                 if _target is not None:
                     _target.setdefault('new_segments', []).extend(added_all)
 
@@ -9979,34 +10119,110 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
         else:
             s.end_x, s.end_y = xy
 
-    # Survivors start as every pre-existing same-net board via (reuse targets).
-    # CRITICAL: route_planes/route_disconnected stamp the new vias INTO pcb_data
-    # during routing, so pcb_data.vias already contains all_new_vias -- exclude
-    # those positions or each new via matches its own copy at distance 0 and every
-    # via gets "merged" away (hackrf: 358 false merges, planes disconnected).
-    new_pos = {(round(_via_get(nv, 'x'), 4), round(_via_get(nv, 'y'), 4))
-               for nv in all_new_vias}
+    # Build an explicit 1-to-1 mapping from write-list entries `all_new_vias` to
+    # stamped board vias in `pcb_data.vias` BEFORE selecting survivors (Codex #7):
+    # - Prefers object identity, then UUID, then unambiguous full signature
+    #   (net, x, y, size, drill, via_type, copper span).
+    # - Unmatched board vias (including an existing via coincident with a new via!)
+    #   remain existing survivors.
+    # - Write-only entries map to None so removing them never deletes a keeper from pcb_data.vias.
     from geometry_utils import via_copper_layers, _copper_order
     _cu_layers = list(getattr(getattr(pcb_data, 'board_info', None),
                               'copper_layers', None) or [])
     if not _cu_layers:
-        # No stack on the board object: span over the layers the vias name
-        # themselves, or an inner layer would drop out of every span and an
-        # empty span would cover anything.
         _cu_layers = sorted({'F.Cu', 'B.Cu'}
                             | {ln for v in pcb_data.vias for ln in (v.layers or ())}
                             | {ln for nv in all_new_vias
                                for ln in (_via_get(nv, 'layers') or ())},
                             key=_copper_order)
-    survivors_by_net = {}  # net_id -> [(x, y, drill, span)]
-    for v in pcb_data.vias:
-        if (round(v.x, 4), round(v.y, 4)) in new_pos:
+
+    def _nv_has(obj, field):
+        return (field in obj and obj[field] is not None) if isinstance(obj, dict) else (getattr(obj, field, None) is not None)
+
+    nv_to_board = [None] * len(all_new_vias)
+    claimed_board_ids = set()
+    board_vias_list = list(pcb_data.vias)
+    from kicad_parser import is_immutable_copper as _merge_imm_early
+    # Pass 1: exact object identity (never claim a locked/immutable board via -- Codex D)
+    for _idx_nv, nv in enumerate(all_new_vias):
+        if not isinstance(nv, dict):
+            if _merge_imm_early(nv) or getattr(nv, 'locked', False):
+                continue
+            for pv in board_vias_list:
+                if (pv is nv and id(pv) not in claimed_board_ids
+                        and not _merge_imm_early(pv) and not getattr(pv, 'locked', False)):
+                    nv_to_board[_idx_nv] = pv
+                    claimed_board_ids.add(id(pv))
+                    break
+    # Pass 2: exact UUID (never claim a locked/immutable board via -- Codex D)
+    for _idx_nv, nv in enumerate(all_new_vias):
+        if nv_to_board[_idx_nv] is not None:
             continue
-        # The survivor's copper by its TYPE, not its stored pair (found
-        # reviewing #1268): a through via covers every layer, a typed
-        # blind/micro via the run between its ends.
+        nuuid = _via_get(nv, 'uuid', None)
+        if nuuid:
+            for pv in board_vias_list:
+                if (id(pv) not in claimed_board_ids
+                        and not _merge_imm_early(pv) and not getattr(pv, 'locked', False)
+                        and getattr(pv, 'uuid', None) == nuuid):
+                    nv_to_board[_idx_nv] = pv
+                    claimed_board_ids.add(id(pv))
+                    break
+    # Pass 3: full signature match (net, XY, span, drill, optional size & via_type).
+    # NEVER claim locked/immutable board vias or vias with a contradictory UUID (Codex D).
+    for _idx_nv, nv in enumerate(all_new_vias):
+        if nv_to_board[_idx_nv] is not None:
+            continue
+        nid_nv = _via_get(nv, 'net_id')
+        nx_nv, ny_nv = _via_get(nv, 'x'), _via_get(nv, 'y')
+        nd_nv = float(_via_get(nv, 'drill', 0.0) or 0.0)
+        nuuid_nv = _via_get(nv, 'uuid', None)
+        ns_has = _nv_has(nv, 'size')
+        ns_nv = float(_via_get(nv, 'size', 0.0) or 0.0) if ns_has else None
+        nt_has = _nv_has(nv, 'via_type')
+        nt_nv = str(_via_get(nv, 'via_type', '') or '') if nt_has else None
+        nspan_nv = _span(via_copper_layers(nv, _cu_layers))
+        cands_pv = []
+        for pv in board_vias_list:
+            if id(pv) in claimed_board_ids:
+                continue
+            if _merge_imm_early(pv) or getattr(pv, 'locked', False):
+                continue
+            pv_u = getattr(pv, 'uuid', None)
+            if nuuid_nv and pv_u and pv_u != nuuid_nv:
+                continue
+            if pv.net_id != nid_nv:
+                continue
+            if abs(pv.x - nx_nv) >= EPS or abs(pv.y - ny_nv) >= EPS:
+                continue
+            if abs(float(getattr(pv, 'drill', 0.0) or 0.0) - nd_nv) > 1e-3:
+                continue
+            if _span(via_copper_layers(pv, _cu_layers)) != nspan_nv:
+                continue
+            if ns_has and abs(float(getattr(pv, 'size', 0.0) or 0.0) - ns_nv) > 1e-3:
+                continue
+            if nt_has and str(getattr(pv, 'via_type', '') or '') != nt_nv:
+                continue
+            cands_pv.append(pv)
+        if cands_pv:
+            nouuid_cands = [pv for pv in cands_pv if not getattr(pv, 'uuid', None)]
+            if not nuuid_nv and nouuid_cands:
+                chosen_pv = nouuid_cands[-1]
+                nv_to_board[_idx_nv] = chosen_pv
+                claimed_board_ids.add(id(chosen_pv))
+            elif len(cands_pv) == 1:
+                chosen_pv = cands_pv[0]
+                nv_to_board[_idx_nv] = chosen_pv
+                claimed_board_ids.add(id(chosen_pv))
+            # If multiple distinct-UUID unlocked vias match a UUID-less dict entry,
+            # ownership is ambiguous: leave all of them unclaimed as survivors (Codex D).
+
+    survivors_by_net = {}  # net_id -> [(x, y, drill, span, size)]
+    for v in board_vias_list:
+        if id(v) in claimed_board_ids:
+            continue
+        vsz = float(getattr(v, 'size', 0.0) or 0.0) or float(v.drill or 0.3) * 2.0
         survivors_by_net.setdefault(v.net_id, []).append(
-            (v.x, v.y, v.drill, _span(via_copper_layers(v, _cu_layers))))
+            (v.x, v.y, v.drill, _span(via_copper_layers(v, _cu_layers)), vsz))
     # #479 reuse-audit gap 3: plated THT PAD barrels are reuse targets too --
     # they span every copper layer, and a new via within hole-to-hole of one
     # is the U12.10 class (KiCad's hole_to_hole is net-independent, so the
@@ -10022,7 +10238,8 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                 survivors_by_net.setdefault(_p.net_id, []).append(
                     (_p.hole_x if _p.hole_x is not None else _p.global_x,
                      _p.hole_y if _p.hole_y is not None else _p.global_y,
-                     _p.drill, _all_cu))
+                     _p.drill, _all_cu,
+                     float(min(getattr(_p, 'size_x', 0.0), getattr(_p, 'size_y', 0.0)) if (getattr(_p, 'size_x', 0.0) and getattr(_p, 'size_y', 0.0)) else (_p.drill or 0.3))))
 
     # Build exact clearance checker once (lazily on first merge candidate) so
     # re-anchored tracks can never sweep across foreign copper/pads/vias/edge.
@@ -10072,7 +10289,7 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                 getattr(s, 'layer', None),
                 float(getattr(s, 'width', 0.2) or 0.2))
 
-    def _build_and_verify_merge_plan(nid, nx, ny, survivor):
+    def _build_and_verify_merge_plan(nid, nx, ny, survivor, mapped_pv=None, nv_size=0.6, nv_layers=None, surv_size=0.6):
         """Build a unified edit plan over all_new_segments and pcb_data.segments,
         rejecting locked/immutable moves, checking exact clearance (including
         write-list-only foreign segments) and connectivity, and dropping any
@@ -10107,15 +10324,78 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                     seen_keys.add(key)
                     staged_specs.append((na[0], na[1], nb[0], nb[1], slayer, sw))
 
+        from collections import Counter as _MCounter
+        _pcb_seg_ids = {id(ps) for ps in (getattr(pcb_data, 'segments', None) or ())}
+        _new_edit_ids = {id(s) for s, _ha, _hb, _dg in new_seg_edits}
+        _new_edit_uuids = _MCounter()
+        _new_edit_geom = _MCounter()
+        for s, _ha, _hb, _dg in new_seg_edits:
+            if id(s) in _pcb_seg_ids:
+                continue  # already paired 1-to-1 by object identity; must not also authorize a second copy (Codex E)
+            ea, eb = _seg_ends(s)
+            _sn, _sl, _sw = _seg_meta(s)
+            _su = s.get('uuid') if isinstance(s, dict) else getattr(s, 'uuid', None)
+            if _su:
+                _new_edit_uuids[_su] += 1
+            elif ea and eb:
+                pa_k = (round(ea[0], 6), round(ea[1], 6))
+                pb_k = (round(eb[0], 6), round(eb[1], 6))
+                _new_edit_geom[(min(pa_k, pb_k), max(pa_k, pb_k), _sl, round(_sw, 6))] += 1
+
+        nv_r = float(nv_size or 0.6) / 2.0
+        surv_r = float(surv_size or 0.6) / 2.0
+        nv_lset = set(nv_layers) if nv_layers is not None else None
+
+        # Check non-coincident segments in all_new_segments that physically touch removed via barrel (Codex E)
+        for s in (all_new_segments or ()):
+            if id(s) in _new_edit_ids:
+                continue
+            snid, slayer, sw = _seg_meta(s)
+            if snid is not None and snid != nid:
+                continue
+            if nv_lset is not None and slayer and slayer not in nv_lset:
+                continue
+            a, b = _seg_ends(s)
+            if not a or not b:
+                continue
+            if _pt_seg(nx, ny, a[0], a[1], b[0], b[1]) <= nv_r + sw / 2.0 + 0.01:
+                if _pt_seg(sx, sy, a[0], a[1], b[0], b[1]) > surv_r + sw / 2.0 - 1e-4:
+                    return None
+
         for ps in (getattr(pcb_data, 'segments', None) or ()):
             if getattr(ps, 'net_id', None) != nid:
                 continue
             hit_a = abs(ps.start_x - nx) < EPS and abs(ps.start_y - ny) < EPS
             hit_b = abs(ps.end_x - nx) < EPS and abs(ps.end_y - ny) < EPS
             if not (hit_a or hit_b):
+                ps_layer = getattr(ps, 'layer', None)
+                if nv_lset is None or not ps_layer or ps_layer in nv_lset:
+                    psw = float(getattr(ps, 'width', 0.2) or 0.2)
+                    if _pt_seg(nx, ny, ps.start_x, ps.start_y, ps.end_x, ps.end_y) <= nv_r + psw / 2.0 + 0.01:
+                        if _pt_seg(sx, sy, ps.start_x, ps.start_y, ps.end_x, ps.end_y) > surv_r + psw / 2.0 - 1e-4:
+                            return None
                 continue
             if getattr(ps, 'graphic', False) or _merge_imm(ps):
                 return None
+            # Reject mutating an untracked original board segment when caller's write-list
+            # does not own it (unless coincident merge has zero endpoint motion) (Codex E).
+            if math.hypot(sx - nx, sy - ny) >= EPS:
+                if id(ps) not in _new_edit_ids:
+                    _psu = getattr(ps, 'uuid', None)
+                    if _psu:
+                        if _new_edit_uuids[_psu] > 0:
+                            _new_edit_uuids[_psu] -= 1
+                        else:
+                            return None
+                    else:
+                        _pa_k = (round(ps.start_x, 6), round(ps.start_y, 6))
+                        _pb_k = (round(ps.end_x, 6), round(ps.end_y, 6))
+                        _ps_g = (min(_pa_k, _pb_k), max(_pa_k, _pb_k),
+                                 getattr(ps, 'layer', None), round(float(getattr(ps, 'width', 0.2) or 0.2), 6))
+                        if _new_edit_geom[_ps_g] > 0:
+                            _new_edit_geom[_ps_g] -= 1
+                        else:
+                            return None
             nax, nay = (sx, sy) if hit_a else (ps.start_x, ps.start_y)
             nbx, nby = (sx, sy) if hit_b else (ps.end_x, ps.end_y)
             is_deg = math.hypot(nbx - nax, nby - nay) < 1e-5
@@ -10161,8 +10441,10 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
             pcb_vias = [pv for pv in (getattr(pcb_data, 'vias', None) or ()) if pv.net_id == nid]
             pcb_zones = [z for z in (getattr(pcb_data, 'zones', None) or ()) if z.net_id == nid] or None
             before = _merge_check_conn(nid, pcb_segs, pcb_vias, net_pads, pcb_zones, pcb_data=pcb_data)
-            trial_vias = [pv for pv in pcb_vias
-                          if not (abs(pv.x - nx) < EPS and abs(pv.y - ny) < EPS)]
+            if mapped_pv is not None:
+                trial_vias = [pv for pv in pcb_vias if pv is not mapped_pv]
+            else:
+                trial_vias = list(pcb_vias)
             deg_pcb_ids = {id(ps) for ps, _ha, _hb, is_deg in pcb_seg_edits if is_deg}
             edit_pcb_map = {id(ps): (ha, hb) for ps, ha, hb, is_deg in pcb_seg_edits if not is_deg}
             trial_segs = []
@@ -10191,18 +10473,30 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
         return (new_seg_edits, pcb_seg_edits)
 
     kept, merged, unmergeable = [], 0, 0
-    for nv in all_new_vias:
+    for _idx_nv, nv in enumerate(all_new_vias):
+        mapped_pv = nv_to_board[_idx_nv]
         nid = _via_get(nv, 'net_id')
         nx, ny = _via_get(nv, 'x'), _via_get(nv, 'y')
         ndrill = _via_get(nv, 'drill', 0.0)
         nspan = _span(via_copper_layers(nv, _cu_layers))
+        nv_sz = float(_via_get(nv, 'size', 0.0) or 0.0) or float(ndrill or 0.3) * 2.0
+        # Never merge/delete a locked or immutable via even if passed in all_new_vias (Codex D)
+        if ((not isinstance(nv, dict) and (_merge_imm_early(nv) or getattr(nv, 'locked', False)))
+                or (isinstance(nv, dict) and nv.get('locked'))
+                or (mapped_pv is not None and (_merge_imm_early(mapped_pv) or getattr(mapped_pv, 'locked', False)))):
+            kept.append(nv)
+            survivors_by_net.setdefault(nid, []).append((nx, ny, ndrill, nspan, nv_sz))
+            continue
         survivor = None
         plan = None
         blocked = False
-        for (sx, sy, sdrill, sspan) in survivors_by_net.get(nid, []):
+        nv_layers_list = via_copper_layers(nv, _cu_layers)
+        for (sx, sy, sdrill, sspan, ssize) in survivors_by_net.get(nid, []):
             if math.hypot(nx - sx, ny - sy) < (ndrill + sdrill) / 2 + hole_to_hole_clearance - EPS:
                 if nspan <= sspan:
-                    p_cand = _build_and_verify_merge_plan(nid, nx, ny, (sx, sy))
+                    p_cand = _build_and_verify_merge_plan(
+                        nid, nx, ny, (sx, sy), mapped_pv=mapped_pv,
+                        nv_size=nv_sz, nv_layers=nv_layers_list, surv_size=ssize)
                     if p_cand is not None:
                         survivor = (sx, sy)
                         plan = p_cand
@@ -10223,11 +10517,13 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                     _set_end(s, 'end', survivor)
             if deg_new_ids and isinstance(all_new_segments, list):
                 all_new_segments[:] = [s for s in all_new_segments if id(s) not in deg_new_ids]
-            # #508 finding 12: mirror the merge into pcb_data
-            pcb_data.vias[:] = [pv for pv in pcb_data.vias
-                                if not (pv.net_id == nid
-                                        and abs(pv.x - nx) < EPS
-                                        and abs(pv.y - ny) < EPS)]
+            # #508 finding 12 / Codex #7: remove ONLY the exact mapped board via (if any);
+            # removing a write-only via leaves pcb_data.vias untouched.
+            if mapped_pv is not None:
+                for _vi, pv in enumerate(pcb_data.vias):
+                    if pv is mapped_pv:
+                        del pcb_data.vias[_vi]
+                        break
             for ps, hit_a, hit_b, is_deg in pcb_seg_edits:
                 if is_deg:
                     continue
@@ -10248,7 +10544,7 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
         if blocked:
             unmergeable += 1
         kept.append(nv)
-        survivors_by_net.setdefault(nid, []).append((nx, ny, ndrill, nspan))
+        survivors_by_net.setdefault(nid, []).append((nx, ny, ndrill, nspan, nv_sz))
 
     if merged:
         all_new_vias[:] = kept
