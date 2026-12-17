@@ -474,8 +474,6 @@ class _Occ:
         disk -- mirrors the main obstacle map's polygon rasteriser so a
         meander-antenna / comb pad stops phantom-blocking escapes far from any
         real copper (#232 class, BGA side)."""
-        from check_drc import _point_in_poly
-        from geometry_utils import point_to_segment_distance
         pts = [pt for poly in polys for pt in poly]
         if not pts:
             return
@@ -484,6 +482,45 @@ class _Occ:
         ia, ja = self.cell(min(xs) - r, min(ys) - r)
         ib, jb = self.cell(max(xs) + r, max(ys) + r)
         thr = r + 1e-9
+        poly_keepout_cells = None
+        np_mod = None
+        _get_kernels = None
+        try:
+            import numpy as np_mod
+        except ModuleNotFoundError as exc:
+            if exc.name != 'numpy':
+                raise
+        if np_mod is not None:
+            try:
+                from routing_utils import _kernels as _get_kernels
+            except ModuleNotFoundError as exc:
+                if exc.name != 'routing_utils':
+                    raise
+        if _get_kernels is not None:
+            mod = _get_kernels()
+            if mod is not None:
+                poly_keepout_cells = getattr(mod, 'poly_keepout_cells', None)
+        if (poly_keepout_cells is not None and np_mod is not None
+                and type(r) in (float, int, np_mod.float64)
+                and all(type(p[0]) in (float, int, np_mod.float64)
+                        and type(p[1]) in (float, int, np_mod.float64)
+                        for p in pts)):
+            offs = [0]
+            for poly in polys:
+                offs.append(offs[-1] + len(poly))
+            hits = poly_keepout_cells(
+                np_mod.asarray(pts, dtype=np_mod.float64),
+                np_mod.asarray(offs, dtype=np_mod.int64), thr,
+                float(self.x0), float(self.y0), float(self.res),
+                max(0, ia), min(self.nx, ib + 1),
+                max(0, ja), min(self.ny, jb + 1), self.ny)
+            if len(hits) == 0:
+                return
+            for k in (range(self.nl) if li is None else (li,)):
+                np_mod.frombuffer(self.grid[k], dtype=np_mod.uint8)[hits] = 1
+            return
+        from check_drc import _point_in_poly
+        from geometry_utils import point_to_segment_distance
         # #561: threshold DECISION, not exact distance -- early-exit on the
         # first edge within thr, with a per-edge bbox reject (identical
         # accept/reject outcome to _point_to_polys_distance(...) <= thr;

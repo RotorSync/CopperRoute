@@ -12,6 +12,7 @@ use std::collections::HashMap;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;  // v0.17.3: return freed pages to OS
 
 mod types;
+mod geometry_kernels;
 mod obstacle_map;
 mod router;
 mod dubins;
@@ -445,6 +446,11 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;
     m.add_function(wrap_pyfunction!(lane_search::lane_search, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::capsule_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::capsule_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::point_segment_distances, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::poly_keepout_cells, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::component_labels, m)?)?;
     Ok(())
 }
 
