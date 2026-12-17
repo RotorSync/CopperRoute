@@ -317,6 +317,42 @@ def segment_to_segment_closest_points(seg1: "Segment", seg2: "Segment") -> Tuple
 
     Returns (distance, point_on_seg1, point_on_seg2).
     """
+    # Explicit collinear overlap and proper-crossing detection (scale-aware)
+    rx = seg1.end_x - seg1.start_x
+    ry = seg1.end_y - seg1.start_y
+    sx = seg2.end_x - seg2.start_x
+    sy = seg2.end_y - seg2.start_y
+    r2 = rx * rx + ry * ry
+    s2 = sx * sx + sy * sy
+    denom = rx * sy - ry * sx
+    scale = math.sqrt(r2 * s2)
+    if scale > 0.0 and abs(denom) > 1e-12 * scale:
+        qpx = seg2.start_x - seg1.start_x
+        qpy = seg2.start_y - seg1.start_y
+        t = (qpx * sy - qpy * sx) / denom
+        u = (qpx * ry - qpy * rx) / denom
+        if -1e-12 <= t <= 1.0 + 1e-12 and -1e-12 <= u <= 1.0 + 1e-12:
+            tc = max(0.0, min(1.0, t))
+            pt = (seg1.start_x + tc * rx, seg1.start_y + tc * ry)
+            return (0.0, pt, pt)
+    elif r2 > 1e-24 and s2 > 1e-24:
+        # Parallel: check collinearity (perpendicular distance from seg2.start to line1)
+        qpx = seg2.start_x - seg1.start_x
+        qpy = seg2.start_y - seg1.start_y
+        if abs(qpx * ry - qpy * rx) <= 1e-9 * math.sqrt(r2):
+            t0 = (qpx * rx + qpy * ry) / r2
+            t1 = ((seg2.end_x - seg1.start_x) * rx + (seg2.end_y - seg1.start_y) * ry) / r2
+            lo = max(0.0, min(t0, t1))
+            hi = min(1.0, max(t0, t1))
+            if hi >= lo - 1e-12:
+                tm = max(0.0, min(1.0, 0.5 * (lo + hi)))
+                pt = (seg1.start_x + tm * rx, seg1.start_y + tm * ry)
+                return (0.0, pt, pt)
+    elif segments_intersect(seg1.start_x, seg1.start_y, seg1.end_x, seg1.end_y,
+                            seg2.start_x, seg2.start_y, seg2.end_x, seg2.end_y):
+        pt = (seg1.start_x, seg1.start_y) if r2 <= s2 else (seg2.start_x, seg2.start_y)
+        return (0.0, pt, pt)
+
     candidates = []
 
     # seg1 endpoints to seg2

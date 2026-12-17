@@ -666,82 +666,188 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _beautify_on = _beautify_env in ('', '1', 'true', 'on')
     if _beautify_on:
         _prog("beautify")
-        from beautify import beautify_stub_cleanup, beautify_pad_entry
-        # PASS A (stub trim) skips protected / impedance nets -- removing
-        # copper from a matched pair or impedance leg could break its length
-        # matching / coupling, exactly like smoothing. PASS B (pad-entry
-        # re-bend) does NOT skip them: it only re-angles the final approach
-        # at a pad (endpoint-preserving, exact-clearance-gated), which is a
-        # safe cosmetic change even on a pair leg.
-        _skip = _smooth_skip_net_ids(pcb_data)
-        _routed_ids_b = ({id(s) for r in results for s in (r.get('new_segments') or [])}
-                         if keep_input_copper else None)
-        _readonly_b = ({id(s) for s in pcb_data.segments if id(s) not in _routed_ids_b}
-                       if _routed_ids_b is not None else None)
-        _b_removed, _ = beautify_stub_cleanup(
-            pcb_data, scope_net_ids=_sub_scope, skip_net_ids=_skip)
-        _b2a, _b2b = beautify_pad_entry(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            readonly_seg_ids=_readonly_b)
-        # Pass 2b sub-passes 1 + 3: jog consolidation then pad-entry redo.
-        # Both are conservative (exact-clearance-gated incl keepout/edge,
-        # same-net-overlap-guarded, per-net connectivity-gated) and skip
-        # protected/impedance nets like stub cleanup.
+        from collections import Counter as _BCounter
+        from beautify import (beautify_stub_cleanup, beautify_pad_entry,
+                              beautify_channel_center, _sense_net_ids)
         from beautify_jog import (beautify_jog_consolidation,
                                   beautify_pad_entry_redo)
-        _b3a, _b3b = beautify_jog_consolidation(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip)
-        _b4a, _b4b = beautify_pad_entry_redo(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip)
-        # Pass 2b sub-pass 4: stub repair (Class B off-center pad/via landings
-        # extended to center, same-net gap-pair completion, safe spur trim).
-        # Conservative like the others: exact-clearance-gated incl keepout/edge,
-        # per-net connectivity-gated, skips protected/impedance nets.
         from beautify_stub_repair import beautify_stub_repair
-        _b5a, _b5b = beautify_stub_repair(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip)
-        _b_removed = list(_b_removed) + list(_b2a) + list(_b3a) + list(_b4a) + list(_b5a)
-        _b_added = list(_b2b) + list(_b3b) + list(_b4b) + list(_b5b)
-        if keep_input_copper:
-            # Input-file copper is read-only (chained flows whose earlier
-            # stages author escape stubs must still see them verbatim): PASS A
-            # may only trim THIS-RUN copper. Keep input segments as anchors.
-            _routed_ids = {id(s) for r in results for s in (r.get('new_segments') or [])}
-            _b_removed = [s for s in _b_removed if id(s) in _routed_ids]
-        if _b_removed or _b_added:
-            # Removed copper must be dropped from BOTH pcb_data and the
-            # write-list. After smoothing, pcb_data.segments and a results
-            # entry can hold DIFFERENT Segment object instances for the same
-            # copper, so match by geometry+net signature, not by object id.
-            def _sig(s):
-                a = (round(min(s.start_x, s.end_x), 3), round(min(s.start_y, s.end_y), 3))
-                b = (round(max(s.start_x, s.end_x), 3), round(max(s.start_y, s.end_y), 3))
-                return (a, b, s.layer, round(s.width, 3), s.net_id)
-            rem_sigs = {_sig(s) for s in _b_removed}
-            routed_sigs = {_sig(s) for r in results for s in (r.get('new_segments') or [])}
-            for r in results:
+        from pcb_modification import bump_copper_epoch as _bump_ep_b
+
+        # Apply each beautify sub-pass SEQUENTIALLY and ATOMICALLY to
+        # pcb_data.segments + results[].new_segments so every pass validates
+        # against the live post-previous-pass copper (never a stale board),
+        # and protected input-copper removals never leave orphan additions.
+        _skip = _smooth_skip_net_ids(pcb_data) | _sense_net_ids(pcb_data)
+        _beautify_bucket = [None]
+
+        def _writable_results():
+            return [r for r in results
+                    if not r.get('is_existing_route') and r.get('new_segments') is not None]
+
+        def _ensure_target():
+            wr = _writable_results()
+            if wr:
+                return wr[0]
+            if _beautify_bucket[0] is None:
+                _beautify_bucket[0] = {'cleanup': 'beautify', 'new_segments': [], 'new_vias': []}
+                results.append(_beautify_bucket[0])
+            return _beautify_bucket[0]
+
+        def _sig_exact(s):
+            # Writer-precision (6dp) tuple-sorted signature: distinguishes opposite
+            # diagonals AND avoids 1um bucket aliasing (Codex #3).
+            a = (round(s.start_x, 6), round(s.start_y, 6))
+            b = (round(s.end_x, 6), round(s.end_y, 6))
+            return (min(a, b), max(a, b), s.layer, round(s.width, 6), s.net_id)
+
+        def _writable_seg_ids():
+            w_ids = {id(s) for r in _writable_results() for s in (r.get('new_segments') or ())}
+            orig_ids = set(original_segment_ids) if original_segment_ids is not None else set()
+            if orig_ids:
+                return {id(s) for s in pcb_data.segments if id(s) not in orig_ids} | w_ids
+            w_sigs = _BCounter(_sig_exact(s) for r in _writable_results() for s in (r.get('new_segments') or ()))
+            out_ids = set(w_ids)
+            for s in pcb_data.segments:
+                if id(s) in out_ids:
+                    continue
+                sg = _sig_exact(s)
+                if w_sigs[sg] > 0:
+                    w_sigs[sg] -= 1
+                    out_ids.add(id(s))
+            return out_ids
+
+        def _current_readonly_ids():
+            if not keep_input_copper:
+                return None
+            w_ids = _writable_seg_ids()
+            return {id(s) for s in pcb_data.segments if id(s) not in w_ids}
+
+        _total_b_removed = 0
+        _total_b_added = 0
+
+        def _apply_beautify_step(step_rem, step_add):
+            nonlocal _total_b_removed, _total_b_added
+            step_rem = list(step_rem or ())
+            step_add = list(step_add or ())
+            if not step_rem and not step_add:
+                return
+            # Cancel any transient segment that appears in BOTH rem and add (Codex #2)
+            rem_set_raw = {id(s) for s in step_rem}
+            add_set_raw = {id(s) for s in step_add}
+            both = rem_set_raw & add_set_raw
+            if both:
+                step_rem = [s for s in step_rem if id(s) not in both]
+                step_add = [s for s in step_add if id(s) not in both]
+            seen_ri = set()
+            dedup_rem = []
+            for s in step_rem:
+                if id(s) not in seen_ri:
+                    seen_ri.add(id(s))
+                    dedup_rem.append(s)
+            step_rem = dedup_rem
+            if not step_rem and not step_add:
+                return
+            if keep_input_copper and step_rem:
+                # Atomic per-net guard: if any net attempted to remove
+                # non-writable input copper, drop that net's entire delta so
+                # protected removals NEVER leave orphan additions.
+                w_ids = _writable_seg_ids()
+                bad_nets = {s.net_id for s in step_rem if id(s) not in w_ids}
+                if bad_nets:
+                    step_rem = [s for s in step_rem if s.net_id not in bad_nets]
+                    step_add = [s for s in step_add if s.net_id not in bad_nets]
+                if not step_rem and not step_add:
+                    return
+            # Reconcile write-list removals ONE-TO-ONE (identity first, then at most
+            # one 6dp signature match per unmatched removal; unmatched go to strip) (Codex #3).
+            rem_ids = {id(s) for s in step_rem}
+            matched_rem_ids = set()
+            wr_list = _writable_results()
+            for r in wr_list:
                 segs = r.get('new_segments')
-                if segs is not None:
-                    r['new_segments'] = [s for s in segs if _sig(s) not in rem_sigs]
-            for s in _b_removed:
-                if _sig(s) not in routed_sigs:
+                if not segs:
+                    continue
+                kept_r = []
+                for s in segs:
+                    if id(s) in rem_ids and id(s) not in matched_rem_ids:
+                        matched_rem_ids.add(id(s))
+                    else:
+                        kept_r.append(s)
+                r['new_segments'] = kept_r
+            unmatched_by_sig = _BCounter(
+                _sig_exact(s) for s in step_rem if id(s) not in matched_rem_ids
+            )
+            if unmatched_by_sig:
+                for r in wr_list:
+                    segs = r.get('new_segments')
+                    if not segs:
+                        continue
+                    kept_r = []
+                    for s in segs:
+                        sg = _sig_exact(s)
+                        if unmatched_by_sig[sg] > 0:
+                            unmatched_by_sig[sg] -= 1
+                        else:
+                            kept_r.append(s)
+                    r['new_segments'] = kept_r
+            # Any removal NOT consumed from writable results is original input copper -> strip
+            for s in step_rem:
+                if id(s) in matched_rem_ids:
+                    continue
+                sg = _sig_exact(s)
+                if unmatched_by_sig[sg] > 0:
+                    unmatched_by_sig[sg] -= 1
                     strip.append(s)
-            rem_ids = {id(s) for s in _b_removed}
             pcb_data.segments = [s for s in pcb_data.segments if id(s) not in rem_ids]
-            pcb_data.segments.extend(_b_added)
-            # Add the re-bent copper to ONE results entry (there may be several
-            # after smoothing); adding to every entry would double-emit it.
-            _target = next((r for r in results if r.get('new_segments') is not None), None)
-            if _target is not None:
-                _target.setdefault('new_segments', []).extend(_b_added)
-            counts['beautify_removed'] = len(_b_removed)
-            counts['beautify_added'] = len(_b_added)
+            pcb_data.segments.extend(step_add)
+            if step_add:
+                _ensure_target().setdefault('new_segments', []).extend(step_add)
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            _bump_ep_b(pcb_data)
+            _total_b_removed += len(step_rem)
+            _total_b_added += len(step_add)
+
+        # Clean sequential order:
+        # 1. jog consolidation -> 2. pad-entry redo -> 3. pad-entry rebend
+        # -> 4. stub cleanup -> 5. stub repair -> 6. channel center
+        _r1, _a1 = beautify_jog_consolidation(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r1, _a1)
+
+        _r2, _a2 = beautify_pad_entry_redo(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r2, _a2)
+
+        _r3, _a3 = beautify_pad_entry(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r3, _a3)
+
+        _r4, _ = beautify_stub_cleanup(
+            pcb_data, scope_net_ids=_sub_scope, skip_net_ids=_skip,
+            readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r4, [])
+
+        _r5, _a5 = beautify_stub_repair(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r5, _a5)
+
+        _r6, _a6 = beautify_channel_center(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r6, _a6)
+
+        if _total_b_removed or _total_b_added:
+            counts['beautify_removed'] = _total_b_removed
+            counts['beautify_added'] = _total_b_added
             _trace('beautify')
-            print(f"{label}Beautify: trimmed {len(_b_removed)} dangling "
-                  f"segment(s), re-bent {len(_b_added)//2} pad entry/ies")
+            print(f"{label}Beautify: replaced {_total_b_removed} segment(s), "
+                  f"added {_total_b_added} segment(s)")
 
     # Piecewise wide-net trunk width restoration (9d, #193 #2): restores full or
     # stepped target class/power width on every clear 0.5mm piece of escalated

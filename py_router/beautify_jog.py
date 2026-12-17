@@ -324,6 +324,9 @@ def _build_foreign_index(pcb_data, layer):
 
 
 def _seg_seg_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+    from geometry_utils import segments_intersect
+    if segments_intersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+        return 0.0
     def pt_seg(px, py, x1, y1, x2, y2):
         abx, aby = x2 - x1, y2 - y1
         L2 = abx * abx + aby * aby
@@ -335,6 +338,23 @@ def _seg_seg_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
                pt_seg(bx1, by1, ax1, ay1, ax2, ay2),
                pt_seg(bx2, by2, ax1, ay1, ax2, ay2))
     return best
+
+
+def _is_protected_seg(s, readonly_seg_ids=None):
+    from kicad_parser import is_immutable_copper
+    if getattr(s, 'graphic', False) or is_immutable_copper(s):
+        return True
+    if readonly_seg_ids is not None and id(s) in readonly_seg_ids:
+        return True
+    return False
+
+
+def _clears_extra_foreign(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
+                          clr, net_clearances=None, config=None):
+    from beautify import _clears_extra_foreign_exact
+    return _clears_extra_foreign_exact(
+        extra_foreign, layer, net_id, x1, y1, x2, y2, w,
+        clr, net_clearances=net_clearances, config=config)
 
 
 
@@ -463,19 +483,12 @@ def _net_gate_passes(nid,
 # ---------------------------------------------------------------------------
 
 def _pad_info(pad):
-    rot = getattr(pad,'rotation',0) or 0
-    sx = getattr(pad,'size_x',0) or 0
-    sy = getattr(pad,'size_y',0) or 0
-    if sy >= sx:
-        long_axis = (rot + 90.0) % 180.0
-    else:
-        long_axis = rot % 180.0
-    face_normal = (long_axis + 90.0) % 180.0
-    return long_axis, face_normal
+    from beautify import _pad_entry_info
+    return _pad_entry_info(pad)
 
 
 def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
-                               skip_net_ids=None):
+                               skip_net_ids=None, readonly_seg_ids=None):
     clr = getattr(config,'clearance',0.1) if config else 0.1
     bec = getattr(config,'board_edge_clearance',0.0) or 0.0
     edge_clr = max(clr, bec)
@@ -499,7 +512,15 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
     # Fix 4: foreign index is built once per layer and cached (same-net
     # filtering happens at query time), not once per net.
+    from pcb_modification import _make_exact_segment_clearance_checker
+    from beautify import _sense_net_ids, _same_net_segments_clean
+    _nc_cfg = getattr(pcb_data, '_beautify_nc', None)
+    _exact_clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clr, net_clearances=_nc_cfg,
+        board_edge_clearance=bec, config=config)
+    _sense_nets = _sense_net_ids(pcb_data)
     _foreign_cache = {}
+    extra_foreign = defaultdict(list)
 
     by_net_layer = defaultdict(list)
     for s in pcb_data.segments:
@@ -507,9 +528,19 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             by_net_layer[(s.net_id, s.layer)].append(s)
 
     for (nid, layer), segs in by_net_layer.items():
-        if skip_net_ids and nid in skip_net_ids:
+        if (skip_net_ids and nid in skip_net_ids) or nid in _sense_nets:
             continue
-        widths = [s.width for s in segs]
+        # Never remove or unlock locked/held/graphic/readonly segments:
+        # split chains at protected segments and pin their endpoints.
+        modifiable_segs = [s for s in segs if not _is_protected_seg(s, readonly_seg_ids)]
+        if len(modifiable_segs) < 2:
+            continue
+        protected_pts = set()
+        for s in segs:
+            if _is_protected_seg(s, readonly_seg_ids):
+                protected_pts.add((round(s.start_x, 3), round(s.start_y, 3)))
+                protected_pts.add((round(s.end_x, 3), round(s.end_y, 3)))
+        widths = [s.width for s in modifiable_segs]
         w = max(widths) if widths else 0.25
         # #498 / R2-2: honor both moving net's class clearance and per-layer .kicad_dru rules
         _nc_map = getattr(pcb_data, '_beautify_nc', None)
@@ -555,7 +586,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
         net_removed_ids = set()
         net_added = []
-        for poly, chain_segs in _chain_segments(segs):
+        for poly, chain_segs in _chain_segments(modifiable_segs):
             n = len(poly)
             if n < 3:
                 continue
@@ -567,10 +598,15 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 for j in range(n - 1, i + 1, -1):
                     if j - i > max_span:
                         continue
+                    # Preserve width transitions (e.g. wide trunk to narrow pad collar)
+                    span_w0 = chain_segs[i].width
+                    if any(abs(chain_segs[e].width - span_w0) > 1e-4 for e in range(i + 1, j)):
+                        continue
+                    w_span = span_w0 if span_w0 > 0 else w
                     blocked = False
                     for k in range(i+1, j):
                         key = (round(poly[k][0],3), round(poly[k][1],3))
-                        if key in via_pts or key in pad_pts or key in branch_pts:
+                        if key in via_pts or key in pad_pts or key in branch_pts or key in protected_pts:
                             blocked = True
                             break
                         for (pcx,pcy),reach in pad_reach.items():
@@ -608,22 +644,21 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 ok = False; break
                             ns = Segment(start_x=pts[q][0], start_y=pts[q][1],
                                          end_x=pts[q+1][0], end_y=pts[q+1][1],
-                                         width=w, layer=layer, net_id=nid)
+                                         width=w_span, layer=layer, net_id=nid)
                             new_segs.append(ns)
                         if not ok:
                             continue
-                        # Fix 2: clearance incl keepout/edge.
+                        # Fix 2: shared exact clearance checker (incl net_keepouts,
+                        # track_clearances, hole local floors, edge) + earlier nets.
                         for ns in new_segs:
-                            if not _seg_clears_prefiltered(
-                                    pcb_data, nid,
-                                    ns.start_x, ns.start_y,
-                                    ns.end_x, ns.end_y,
-                                    layer, w, layer_clr,
-                                    field=field,
-                                    keepout_areas=keepout_areas,
-                                    edge_geom=edge_geom,
-                                    edge_clr=edge_clr,
-                                    net_clearances=getattr(pcb_data,'_beautify_nc',None)):
+                            if not _exact_clears(ns.start_x, ns.start_y, ns.end_x, ns.end_y,
+                                                 layer, nid, w_span):
+                                ok = False; break
+                            if not _clears_extra_foreign(
+                                    extra_foreign, layer, nid,
+                                    ns.start_x, ns.start_y, ns.end_x, ns.end_y,
+                                    w_span, clr,
+                                    net_clearances=_nc_cfg, config=config):
                                 ok = False; break
                         if not ok:
                             continue
@@ -645,13 +680,12 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     # Fix 1: reject if any new segment duplicates a kept same-net
                     # segment (stacked-copper). Kept = same-net same-layer segs not
                     # being removed.
-                    kept_same_layer = [s for s in net_segs_all
-                                       if s.layer == layer and id(s) not in net_removed_ids]
-                    dup = False
-                    for ns in best_new:
-                        if _new_seg_overlaps_kept(ns, kept_same_layer):
-                            dup = True; break
-                    if dup:
+                    span_rem_ids = {id(chain_segs[e]) for e in range(i, best_j)}
+                    kept_same_layer = ([s for s in net_segs_all
+                                        if s.layer == layer and id(s) not in net_removed_ids
+                                        and id(s) not in span_rem_ids]
+                                       + [s for s in net_added if s.layer == layer])
+                    if not _same_net_segments_clean(best_new, kept_same_layer, (poly[i], poly[best_j])):
                         i += max(1, best_j - i)
                         continue
                     for e in range(i, best_j):
@@ -673,6 +707,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             continue
         removed.extend(rem_segs)
         added.extend(net_added)
+        for _asg in net_added:
+            extra_foreign[_asg.layer].append(_asg)
         nets_changed.add(nid)
 
     try:
@@ -686,7 +722,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
 
 def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
-                            skip_net_ids=None):
+                            skip_net_ids=None, readonly_seg_ids=None):
     """Sub-pass 3: re-embed the last few mm of each bad-angle pad approach so
     the entry is near-perpendicular AND stays jog-clean (single clean corner,
     no bend increase over the window). Replaces pass-1's append-a-jog."""
@@ -697,9 +733,17 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
     # #436: the per-net netclass map, so a jog re-bend is graded at the
     # PAIRWISE clearance, not the global one.
     pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    from pcb_modification import _make_exact_segment_clearance_checker
+    from beautify import _sense_net_ids, _same_net_segments_clean
+    _nc_cfg = getattr(pcb_data, '_beautify_nc', None)
+    _exact_clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clr, net_clearances=_nc_cfg,
+        board_edge_clearance=bec, config=config)
+    _sense_nets = _sense_net_ids(pcb_data)
     removed = []
     added = []
     nets_changed = set()
+    extra_foreign = defaultdict(list)
     max_dev = 0.4
 
     # Fix 2: build keepout areas + edge geometry once.
@@ -709,7 +753,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
     from check_connected import check_net_connectivity
 
     for nid in list(pcb_data.pads_by_net.keys()):
-        if skip_net_ids and nid in skip_net_ids:
+        if (skip_net_ids and nid in skip_net_ids) or nid in _sense_nets:
             continue
         if scope_net_ids is not None and nid not in scope_net_ids:
             continue
@@ -761,10 +805,11 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                             best_poly = _poly; best_csegs = _csegs
             if best_d > reach or best_E is None:
                 continue
-            _, face_normal = _pad_info(pad)
+            long_axis, face_normal = _pad_info(pad)
             entry_dir = math.degrees(math.atan2(best_E[1]-best_F[1],
                                                 best_E[0]-best_F[0])) % 180.0
-            if _angle_between(entry_dir % 180.0, face_normal % 180.0) <= 30:
+            if (_angle_between(entry_dir % 180.0, face_normal % 180.0) <= 30
+                    or _angle_between(entry_dir % 180.0, long_axis % 180.0) <= 15):
                 continue
             # window: last up-to-3 segments ending at E within ~4mm of pad center
             w = max((s.width for s in best_csegs), default=0.2)
@@ -793,6 +838,13 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 acc += math.hypot(poly[start+1][0]-poly[start][0],
                                   poly[start+1][1]-poly[start][1])
                 cnt += 1
+            # Never remove locked/held/readonly segments or cross width/layer boundaries
+            if any(_is_protected_seg(best_csegs[e], readonly_seg_ids)
+                   or best_csegs[e].layer != layer
+                   or abs(best_csegs[e].width - best_csegs[start].width) > 1e-4
+                   for e in range(start, eidx)):
+                continue
+            w = best_csegs[start].width if best_csegs[start].width > 0 else 0.2
             # skip if window contains a branch point (would strand a stub)
             inc2 = defaultdict(int)
             for s2 in segs:
@@ -861,17 +913,16 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         new_segs.append(ns)
                     if not ok:
                         continue
-                    # Fix 2: clearance incl keepout/edge.
+                    # Fix 2: shared exact clearance checker + earlier nets in this pass.
                     for ns in new_segs:
-                        if not _seg_clears_prefiltered(
-                                pcb_data,nid,
-                                ns.start_x,ns.start_y,
-                                ns.end_x,ns.end_y,
-                                layer,w,layer_clr,
-                                keepout_areas=keepout_areas,
-                                edge_geom=edge_geom,
-                                edge_clr=edge_clr,
-                                net_clearances=getattr(pcb_data,'_beautify_nc',None)):
+                        if not _exact_clears(ns.start_x, ns.start_y, ns.end_x, ns.end_y,
+                                             layer, nid, w):
+                            ok=False; break
+                        if not _clears_extra_foreign(
+                                extra_foreign, layer, nid,
+                                ns.start_x, ns.start_y, ns.end_x, ns.end_y,
+                                w, clr,
+                                net_clearances=_nc_cfg, config=config):
                             ok=False; break
                     if not ok:
                         continue
@@ -880,14 +931,13 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                     break
             if chosen_path is None or chosen_new is None:
                 continue
-            # Fix 1: reject if any new segment duplicates a kept same-net segment.
-            kept_same_layer=[s for s in net_segs_all
-                             if s.layer==layer and id(s) not in net_removed_ids]
-            dup=False
-            for ns in chosen_new:
-                if _new_seg_overlaps_kept(ns, kept_same_layer):
-                    dup=True; break
-            if dup:
+            # Fix 1: exact same-net non-overlap check against kept + net_added
+            win_rem_ids = {id(best_csegs[e]) for e in range(start, eidx)}
+            kept_same_layer = ([s for s in net_segs_all
+                                if s.layer == layer and id(s) not in net_removed_ids
+                                and id(s) not in win_rem_ids]
+                               + [s for s in net_added if s.layer == layer])
+            if not _same_net_segments_clean(chosen_new, kept_same_layer, (A, Ept)):
                 continue
             # remove window segments [start..eidx) from chain segs
             for e in range(start, eidx):
@@ -904,6 +954,8 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                                 pcb_data):
             continue
         removed.extend(rem_segs); added.extend(net_added); nets_changed.add(nid)
+        for _asg in net_added:
+            extra_foreign[_asg.layer].append(_asg)
 
     try:
         del pcb_data._beautify_clr

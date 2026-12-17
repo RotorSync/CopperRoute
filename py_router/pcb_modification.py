@@ -4839,13 +4839,14 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     window = _scan_window(pcb_data, eff + w / 2.0, net_clearances)
     nids, cx, cy, hx, hy, crr_, rc_, rs_, ex_, ey_, plc_, custom = \
         _foreign_pad_arrays(pcb_data, layer)
-    n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.02) + 1)
-    _t = np.linspace(0.0, 1.0, n + 1)
-    sx = x1 + (x2 - x1) * _t; sy = y1 + (y2 - y1) * _t
-    if custom and _custom_pad_min_dist(
-            custom, net_id, list(zip(sx.tolist(), sy.tolist())),
-            base_clearance, window=window) < thr:
-        return True
+    if custom:
+        n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.02) + 1)
+        _t = np.linspace(0.0, 1.0, n + 1)
+        sx = x1 + (x2 - x1) * _t; sy = y1 + (y2 - y1) * _t
+        if _custom_pad_min_dist(
+                custom, net_id, list(zip(sx.tolist(), sy.tolist())),
+                base_clearance, net_clearances=net_clearances, window=window) < thr:
+            return True
     if cx.size == 0:
         return False
     R = window
@@ -5804,23 +5805,92 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         float(getattr(config, 'via_cost', 75) or 75)
         * float(getattr(config, 'grid_step', 0.1) or 0.1)
     )
-    poured_layers = {
-        z.layer for z in pour_zones(getattr(pcb_data, 'zones', None))
-        if getattr(z, 'layer', None)
-    }
+    from obstacle_map import point_in_polygon as _pip
+    from geometry_utils import segments_intersect as _hop_segs_intersect
+    # Per-layer pour polygons (+ optional holes) with bboxes for exact geometric
+    # pour checks (replaces blanket layer-name veto so a small local pour on L_dst
+    # does not block collapsing an unrelated 2-via hop in open space on L_dst).
+    pour_polys_by_layer = defaultdict(list)
+    for z in pour_zones(getattr(pcb_data, 'zones', None)):
+        zl = getattr(z, 'layer', None)
+        poly = getattr(z, 'polygon', None) or []
+        if zl and len(poly) >= 3:
+            xs = [pt[0] for pt in poly]
+            ys = [pt[1] for pt in poly]
+            holes = [h for h in (getattr(z, 'holes', None) or ()) if len(h) >= 3]
+            z_clr = float(getattr(z, 'clearance', 0.0) or 0.0)
+            pour_polys_by_layer[zl].append((poly, holes, (min(xs), min(ys), max(xs), max(ys)), z_clr))
 
-    def _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved):
+    def _pt_in_filled_zone(x, y, poly, holes):
+        if not _pip(x, y, poly):
+            return False
+        for h in holes:
+            if _pip(x, y, h):
+                return False
+        return True
+
+    def _seg_overlaps_pour(s, layer):
+        polys = pour_polys_by_layer.get(layer)
+        if not polys:
+            return False
+        sx0, sx1 = min(s.start_x, s.end_x), max(s.start_x, s.end_x)
+        sy0, sy1 = min(s.start_y, s.end_y), max(s.start_y, s.end_y)
+        base_m = (s.width or 0.0) / 2.0 + clearance
+        for poly, holes, (px0, py0, px1, py1), z_clr in polys:
+            pad_m = max(base_m, (s.width or 0.0) / 2.0 + z_clr)
+            if sx1 + pad_m < px0 or sx0 - pad_m > px1 or sy1 + pad_m < py0 or sy0 - pad_m > py1:
+                continue
+            if (_pt_in_filled_zone(s.start_x, s.start_y, poly, holes)
+                    or _pt_in_filled_zone(s.end_x, s.end_y, poly, holes)
+                    or _pt_in_filled_zone(0.5 * (s.start_x + s.end_x), 0.5 * (s.start_y + s.end_y), poly, holes)):
+                return True
+            # Check swept track capsule against outer boundary edges and hole edges
+            rings = [poly] + holes
+            for ring in rings:
+                n_v = len(ring)
+                for k in range(n_v):
+                    a = ring[k]
+                    b = ring[(k + 1) % n_v]
+                    if (_hop_segs_intersect(s.start_x, s.start_y, s.end_x, s.end_y,
+                                            a[0], a[1], b[0], b[1])
+                            or _seg_seg_min_dist(s.start_x, s.start_y, s.end_x, s.end_y,
+                                                 a[0], a[1], b[0], b[1]) < pad_m):
+                        return True
+        return False
+
+    def _segs_overlap_pour(segs, layer):
+        if not segs or layer not in pour_polys_by_layer:
+            return False
+        return any(_seg_overlaps_pour(s, layer) for s in segs)
+
+    def _pt_in_pour(x, y, layer):
+        polys = pour_polys_by_layer.get(layer)
+        if not polys:
+            return False
+        for poly, holes, (px0, py0, px1, py1), _zc in polys:
+            if x < px0 or x > px1 or y < py0 or y > py1:
+                continue
+            if _pt_in_filled_zone(x, y, poly, holes):
+                return True
+        return False
+
+    def _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved,
+                      src_poured=None, dst_poured=None):
         c_src = layer_cost_map.get(L_src, 1.0)
         c_dst = layer_cost_map.get(L_dst, 1.0)
-        # Never push non-poured copper onto a poured plane layer (e.g. F.Cu ->
-        # B.Cu GND pour), which slices return paths and can starve TH thermals.
-        if L_dst in poured_layers and L_src not in poured_layers:
+        if src_poured is None:
+            src_poured = L_src in pour_polys_by_layer
+        if dst_poured is None:
+            dst_poured = L_dst in pour_polys_by_layer
+        # Never push non-poured copper into an actual pour polygon on L_dst
+        # (e.g. F.Cu -> B.Cu GND pour), which slices return paths and can starve TH thermals.
+        if dst_poured and not src_poured:
             return False
         # Strictly obey layer_costs: never push copper onto a higher-cost layer.
         if c_dst > c_src + 1e-9:
             return False
-        if c_dst < c_src - 1e-9 or (L_src in poured_layers and L_dst not in poured_layers):
-            # Moving OFF a higher-cost or poured plane layer (e.g. B.Cu -> F.Cu):
+        if c_dst < c_src - 1e-9 or (src_poured and not dst_poured):
+            # Moving OFF a higher-cost or poured plane region (e.g. B.Cu -> F.Cu):
             # double win (fewer vias + cleaner ground plane); allow slightly
             # wider detour around single-layer obstacles.
             return cand_len <= old_len * 1.65 + 4.0
@@ -5834,7 +5904,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return cand_len <= min(6.5, old_len * 1.25 + 1.0)
         return cand_len <= old_len * 1.45 + 3.0
 
-    def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len):
+    def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len,
+                                  src_poured=None, dst_poured=None):
         """Fast bounded 8-direction octolinear A* on L_dst inside a tight local
         window around ptA..ptB. Every returned segment is still verified by the
         exact clears() kernel afterward."""
@@ -5844,7 +5915,11 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return None
         c_src = layer_cost_map.get(L_src, 1.0)
         c_dst = layer_cost_map.get(L_dst, 1.0)
-        down_cost = (c_dst < c_src - 1e-9) or (L_src in poured_layers and L_dst not in poured_layers)
+        if src_poured is None:
+            src_poured = L_src in pour_polys_by_layer
+        if dst_poured is None:
+            dst_poured = L_dst in pour_polys_by_layer
+        down_cost = (c_dst < c_src - 1e-9) or (src_poured and not dst_poured)
         step = max(0.1, float(getattr(config, 'grid_step', 0.1) or 0.1))
         margin = (min(8.0, max(3.5, span * 0.5)) if down_cost
                   else min(5.0, max(2.5, span * 0.4)))
@@ -6272,18 +6347,31 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 cunion(cluster_owner[r], idx)
                             else:
                                 cluster_owner[r] = idx
-                    # Also union via interior T-junctions on L_src
-                    for i in range(m):
-                        si = l_segs[i]
-                        for j in range(m):
-                            if i == j or cfind(i) == cfind(j):
-                                continue
-                            sj = l_segs[j]
-                            if (point_on_segment(si.start_x, si.start_y,
-                                                 sj.start_x, sj.start_y, sj.end_x, sj.end_y, tol)
-                                    or point_on_segment(si.end_x, si.end_y,
-                                                        sj.start_x, sj.start_y, sj.end_x, sj.end_y, tol)):
-                                cunion(i, j)
+                    # Also union via interior T-junctions on L_src using a 2D spatial grid
+                    # (replaces O(m^2) all-pairs scan with O(m) cell-local lookups).
+                    if m > 1:
+                        _tcell = 2.0
+                        _tgrid = defaultdict(list)
+                        for j, sj in enumerate(l_segs):
+                            gx0 = int(math.floor((min(sj.start_x, sj.end_x) - tol) / _tcell))
+                            gx1 = int(math.floor((max(sj.start_x, sj.end_x) + tol) / _tcell))
+                            gy0 = int(math.floor((min(sj.start_y, sj.end_y) - tol) / _tcell))
+                            gy1 = int(math.floor((max(sj.start_y, sj.end_y) + tol) / _tcell))
+                            for gx in range(gx0, gx1 + 1):
+                                for gy in range(gy0, gy1 + 1):
+                                    _tgrid[(gx, gy)].append(j)
+                        for i, si in enumerate(l_segs):
+                            for px, py in ((si.start_x, si.start_y), (si.end_x, si.end_y)):
+                                cell_key = (int(math.floor(px / _tcell)),
+                                            int(math.floor(py / _tcell)))
+                                for j in _tgrid.get(cell_key, ()):
+                                    if i == j or cfind(i) == cfind(j):
+                                        continue
+                                    sj = l_segs[j]
+                                    if point_on_segment(px, py,
+                                                        sj.start_x, sj.start_y,
+                                                        sj.end_x, sj.end_y, tol):
+                                        cunion(i, j)
 
                     comps = defaultdict(list)
                     for i in range(m):
@@ -6374,8 +6462,18 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
 
                         n_vias_saved = len(v_touch)
                         old_len = sum(_seg_len(s) for s in comp)
-                        # Fast direction/cost rejection before generating candidates
-                        if not _cost_accepts(L_src, L_dst, 0.0, old_len, n_vias_saved):
+                        comp_src_poured = _segs_overlap_pour(comp, L_src)
+                        # Fast direction/cost rejection before generating candidates:
+                        # only fast-reject on pour if EVERY anchor already sits inside
+                        # a L_dst pour (otherwise a candidate can route around a local pour).
+                        _anchors_in_dst_pour = (
+                            bool(pour_polys_by_layer.get(L_dst))
+                            and all(_pt_in_pour(v.x, v.y, L_dst) for v in v_touch)
+                            and all(_pt_in_pour(p.global_x, p.global_y, L_dst) for p in p_touch)
+                        )
+                        if not _cost_accepts(L_src, L_dst, 0.0, old_len, n_vias_saved,
+                                             src_poured=comp_src_poured,
+                                             dst_poured=_anchors_in_dst_pour):
                             continue
 
                         # Find exact L_dst anchor coordinates for each v in v_touch
@@ -6482,7 +6580,10 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                         def _try_candidate(cand):
                             nonlocal base_conn, base_soft, base_sup, base_dangles
                             cand_len = sum(_seg_len(x) for x in cand)
-                            if not _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved):
+                            cand_dst_poured = _segs_overlap_pour(cand, L_dst)
+                            if not _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved,
+                                                 src_poured=comp_src_poured,
+                                                 dst_poured=cand_dst_poured):
                                 return False
                             if not all(clears(x.start_x, x.start_y, x.end_x, x.end_y,
                                               x.layer, net_id, x.width)
@@ -6542,7 +6643,9 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 ptA = via_anchor[id(v_touch[0])]
                                 ptB = (p_touch[0].global_x, p_touch[0].global_y)
                             astar_cand = _local_single_layer_route(
-                                ptA, ptB, L_src, L_dst, net_id, max_w, old_len)
+                                ptA, ptB, L_src, L_dst, net_id, max_w, old_len,
+                                src_poured=comp_src_poured,
+                                dst_poured=_anchors_in_dst_pour)
                             if astar_cand and _try_candidate(astar_cand):
                                 chosen = astar_cand
 
@@ -7019,15 +7122,104 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
 
         _SHIFT_OFFSETS = (0.03, -0.03, 0.06, -0.06, 0.09, -0.09, 0.12, -0.12, 0.15, -0.15)
 
+        from check_drc import (segment_to_rect_distance as _rw_seg_rect_dist,
+                               _into_pad_frame as _rw_into_pad_frame,
+                               point_to_pad_distance as _rw_pt_pad_dist)
+        from kicad_parser import pad_is_plated_through as _rw_pad_th
+        from net_queries import expand_pad_layers as _rw_expand_layers
+        _rw_cu_layers = list(
+            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+            or ['F.Cu', 'B.Cu']
+        )
+
+        def _rw_seg_pad_edge_dist(ax, ay, bx, by, pad):
+            if getattr(pad, 'polygons', None):
+                n_s = max(2, int(math.hypot(bx - ax, by - ay) / 0.05) + 1)
+                return min(_rw_pt_pad_dist(ax + (bx - ax) * k / n_s,
+                                           ay + (by - ay) * k / n_s, pad)
+                           for k in range(n_s + 1))
+            if pad.shape in ('circle', 'oval'):
+                cr = min(pad.size_x, pad.size_y) / 2.0
+            elif pad.shape == 'roundrect':
+                cr = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
+            else:
+                cr = 0.0
+            p1x, p1y, p2x, p2y = ax, ay, bx, by
+            if getattr(pad, 'rect_rotation', 0):
+                rad = math.radians(pad.rect_rotation)
+                c_r, s_r = math.cos(rad), math.sin(rad)
+                p1x, p1y = _rw_into_pad_frame(ax, ay, pad, c_r, s_r)
+                p2x, p2y = _rw_into_pad_frame(bx, by, pad, c_r, s_r)
+            return _rw_seg_rect_dist(p1x, p1y, p2x, p2y,
+                                     pad.global_x, pad.global_y,
+                                     pad.size_x / 2.0, pad.size_y / 2.0, cr)[0]
+
         def _try_microshift_wide_run(x0, y0, x1, y1, layer, net_id, cur_w, target_w,
                                      ladder, same_net_other_segs):
             """When a wide chunk fails ``target_w`` on one side by <= 0.15mm, try
             shifting its centerline orthogonally away from the tightest obstacle
             with exact-clearance-gated 45-degree bevel transitions that preserve
-            both endpoints verbatim (R2-6). Returns replacement list or None."""
+            both endpoints verbatim AND preserve all interior same-net pad, via,
+            and branch contacts (R2-6). Returns replacement list or None."""
             L = math.hypot(x1 - x0, y1 - y0)
             if L < 0.45:
                 return None
+            # Reject micro-shifting across an interior same-net branch/body contact
+            # (using sum of half-widths + segment-to-segment distance so touching
+            # side-attached branches or conductive graphics cannot be pulled open).
+            if same_net_other_segs:
+                for osg in same_net_other_segs:
+                    ow = osg.width or 0.0
+                    contact_r = (cur_w + ow) / 2.0 + 0.02
+                    # Only skip if osg meets this run EXCLUSIVELY at (x0,y0) or (x1,y1)
+                    d_seg = _seg_seg_min_dist(x0, y0, x1, y1,
+                                              osg.start_x, osg.start_y, osg.end_x, osg.end_y)
+                    if d_seg <= contact_r:
+                        end_a_ok = (math.hypot(osg.start_x - x0, osg.start_y - y0) <= 0.025
+                                    or math.hypot(osg.start_x - x1, osg.start_y - y1) <= 0.025)
+                        end_b_ok = (math.hypot(osg.end_x - x0, osg.end_y - y0) <= 0.025
+                                    or math.hypot(osg.end_x - x1, osg.end_y - y1) <= 0.025)
+                        if not (end_a_ok or end_b_ok):
+                            return None
+                        # Even if one end matches (x0,y0)/(x1,y1), check the other end doesn't touch interior
+                        for (ep_x, ep_y, is_shared) in ((osg.start_x, osg.start_y, end_a_ok),
+                                                        (osg.end_x, osg.end_y, end_b_ok)):
+                            if not is_shared and point_to_segment_distance(ep_x, ep_y, x0, y0, x1, y1) <= contact_r:
+                                return None
+
+            # Collect same-net pads and vias touching the original run so we
+            # never turn a touching/overlapping side-attached contact into an open.
+            rx0, rx1 = min(x0, x1), max(x0, x1)
+            ry0, ry1 = min(y0, y1), max(y0, y1)
+            touching_pads = []
+            for pad in pcb_data.pads_by_net.get(net_id, ()):
+                if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                if not _rw_pad_th(pad):
+                    p_layers = _rw_expand_layers(getattr(pad, 'layers', None) or (), _rw_cu_layers)
+                    if layer not in p_layers:
+                        continue
+                pm = math.hypot(pad.size_x, pad.size_y) / 2.0 + cur_w / 2.0 + 0.05
+                if (pad.global_x < rx0 - pm or pad.global_x > rx1 + pm
+                        or pad.global_y < ry0 - pm or pad.global_y > ry1 + pm):
+                    continue
+                d_orig = _rw_seg_pad_edge_dist(x0, y0, x1, y1, pad)
+                if d_orig <= cur_w / 2.0 + 0.02:
+                    touching_pads.append((pad, d_orig - cur_w / 2.0))
+
+            touching_vias = []
+            for v in pcb_data.vias:
+                if v.net_id != net_id:
+                    continue
+                vr = (getattr(v, 'size', 0.6) or 0.6) / 2.0
+                vm = vr + cur_w / 2.0 + 0.05
+                if (v.x < rx0 - vm or v.x > rx1 + vm
+                        or v.y < ry0 - vm or v.y > ry1 + vm):
+                    continue
+                d_orig = point_to_segment_distance(v.x, v.y, x0, y0, x1, y1)
+                if d_orig <= vr + cur_w / 2.0 + 0.02:
+                    touching_vias.append((v, vr, d_orig - vr - cur_w / 2.0))
+
             ux, uy = (x1 - x0) / L, (y1 - y0) / L
             nx, ny = -uy, ux
             bevel_widths = list(ladder) + [round(cur_w, 4)]
@@ -7067,6 +7259,38 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                     _rw_segs_cross(cs, osg)[0]
                     for cs in cand for osg in same_net_other_segs
                 ):
+                    continue
+                # Verify zero contact loss on every touching same-net pad and via
+                contact_lost = False
+                for pad, old_gap in touching_pads:
+                    new_gap = min(
+                        _rw_seg_pad_edge_dist(cs.start_x, cs.start_y, cs.end_x, cs.end_y, pad)
+                        - cs.width / 2.0
+                        for cs in cand
+                    )
+                    if old_gap <= 0.0:
+                        if new_gap > min(0.0, old_gap + 1e-4):
+                            contact_lost = True
+                            break
+                    elif new_gap > old_gap + 1e-4:
+                        contact_lost = True
+                        break
+                if contact_lost:
+                    continue
+                for v, vr, old_gap in touching_vias:
+                    new_gap = min(
+                        point_to_segment_distance(v.x, v.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
+                        - vr - cs.width / 2.0
+                        for cs in cand
+                    )
+                    if old_gap <= 0.0:
+                        if new_gap > min(0.0, old_gap + 1e-4):
+                            contact_lost = True
+                            break
+                    elif new_gap > old_gap + 1e-4:
+                        contact_lost = True
+                        break
+                if contact_lost:
                     continue
                 return cand
             return None
@@ -7114,7 +7338,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                 same_net_layer_others = [
                     osg for osg in pcb_data.segments
                     if osg is not seg and osg.net_id == net_id
-                    and osg.layer == seg.layer and not getattr(osg, 'graphic', False)
+                    and osg.layer == seg.layer
                 ]
                 shifted_whole = _try_microshift_wide_run(
                     seg.start_x, seg.start_y, seg.end_x, seg.end_y,
@@ -9701,7 +9925,11 @@ def _pt_seg_dist_t(x, y, s):
 
 
 def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
-                              hole_to_hole_clearance, verbose: bool = True):
+                              hole_to_hole_clearance, verbose: bool = True,
+                              clearance: Optional[float] = None,
+                              net_clearances=None,
+                              board_edge_clearance: float = 0.0,
+                              config=None):
     """Merge newly-placed plane vias that violate hole-to-hole clearance against a
     SAME-NET via into the existing/kept one (REUSE), reconnecting attached segments
     to the survivor. Returns the number of vias merged away.
@@ -9796,6 +10024,172 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                      _p.hole_y if _p.hole_y is not None else _p.global_y,
                      _p.drill, _all_cu))
 
+    # Build exact clearance checker once (lazily on first merge candidate) so
+    # re-anchored tracks can never sweep across foreign copper/pads/vias/edge.
+    from check_connected import check_net_connectivity as _merge_check_conn
+    _clr = clearance
+    if _clr is None and config is not None:
+        _clr = getattr(config, 'clearance', None)
+    if _clr is None:
+        try:
+            from design_rules import board_min_clearance_cached
+            _clr = board_min_clearance_cached(pcb_data)
+        except Exception:
+            _clr = None
+    if _clr is None or _clr <= 0:
+        _clr = 0.1
+    _nc_map = net_clearances if net_clearances is not None else (
+        getattr(config, 'net_clearances', None) if config is not None else None
+    )
+    _bec = board_edge_clearance
+    if not _bec and config is not None:
+        _bec = float(getattr(config, 'board_edge_clearance', 0.0) or 0.0)
+    _clears_cache = [None]
+
+    from kicad_parser import is_immutable_copper as _merge_imm
+
+    # Detect whether pcb_data is a full PCBData (has footprints + board_info + segments)
+    # vs a lightweight unit-test mock (_PCB without footprints/segments).
+    _has_full_pcb = (
+        hasattr(pcb_data, 'segments')
+        and hasattr(pcb_data, 'board_info')
+        and hasattr(pcb_data, 'footprints')
+    )
+
+    def _get_clears():
+        if not _has_full_pcb:
+            return None
+        if _clears_cache[0] is None:
+            _clears_cache[0] = _make_exact_segment_clearance_checker(
+                pcb_data, clearance=_clr, net_clearances=_nc_map,
+                board_edge_clearance=_bec, config=config)
+        return _clears_cache[0]
+
+    def _seg_meta(s):
+        if isinstance(s, dict):
+            return s.get('net_id'), s.get('layer'), float(s.get('width') or 0.2)
+        return (getattr(s, 'net_id', None),
+                getattr(s, 'layer', None),
+                float(getattr(s, 'width', 0.2) or 0.2))
+
+    def _build_and_verify_merge_plan(nid, nx, ny, survivor):
+        """Build a unified edit plan over all_new_segments and pcb_data.segments,
+        rejecting locked/immutable moves, checking exact clearance (including
+        write-list-only foreign segments) and connectivity, and dropping any
+        segments that collapse to zero length."""
+        sx, sy = survivor
+        new_seg_edits = []     # (seg, hit_a, hit_b, is_degenerate)
+        pcb_seg_edits = []     # (seg, hit_a, hit_b, is_degenerate)
+        staged_specs = []
+        seen_keys = set()
+
+        for s in (all_new_segments or ()):
+            snid, slayer, sw = _seg_meta(s)
+            if snid is not None and snid != nid:
+                continue
+            a, b = _seg_ends(s)
+            if not a or not b:
+                continue
+            hit_a = abs(a[0] - nx) < EPS and abs(a[1] - ny) < EPS
+            hit_b = abs(b[0] - nx) < EPS and abs(b[1] - ny) < EPS
+            if not (hit_a or hit_b):
+                continue
+            if not isinstance(s, dict) and (getattr(s, 'graphic', False) or _merge_imm(s)):
+                return None
+            na = (sx, sy) if hit_a else a
+            nb = (sx, sy) if hit_b else b
+            is_deg = math.hypot(nb[0] - na[0], nb[1] - na[1]) < 1e-5
+            new_seg_edits.append((s, hit_a, hit_b, is_deg))
+            if not is_deg and slayer:
+                key = (round(na[0], 5), round(na[1], 5),
+                       round(nb[0], 5), round(nb[1], 5), slayer, round(sw, 4))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    staged_specs.append((na[0], na[1], nb[0], nb[1], slayer, sw))
+
+        for ps in (getattr(pcb_data, 'segments', None) or ()):
+            if getattr(ps, 'net_id', None) != nid:
+                continue
+            hit_a = abs(ps.start_x - nx) < EPS and abs(ps.start_y - ny) < EPS
+            hit_b = abs(ps.end_x - nx) < EPS and abs(ps.end_y - ny) < EPS
+            if not (hit_a or hit_b):
+                continue
+            if getattr(ps, 'graphic', False) or _merge_imm(ps):
+                return None
+            nax, nay = (sx, sy) if hit_a else (ps.start_x, ps.start_y)
+            nbx, nby = (sx, sy) if hit_b else (ps.end_x, ps.end_y)
+            is_deg = math.hypot(nbx - nax, nby - nay) < 1e-5
+            pcb_seg_edits.append((ps, hit_a, hit_b, is_deg))
+            slayer = getattr(ps, 'layer', None)
+            sw = float(getattr(ps, 'width', 0.2) or 0.2)
+            if not is_deg and slayer:
+                key = (round(nax, 5), round(nay, 5),
+                       round(nbx, 5), round(nby, 5), slayer, round(sw, 4))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    staged_specs.append((nax, nay, nbx, nby, slayer, sw))
+
+        if staged_specs:
+            clears_fn = _get_clears()
+            if clears_fn is not None:
+                for ax, ay, bx, by, slayer, sw in staged_specs:
+                    if not clears_fn(ax, ay, bx, by, slayer, nid, sw):
+                        return None
+            # Also check write-list-only foreign segments (dicts not stamped into pcb_data)
+            from geometry_utils import segments_intersect as _m_si
+            eff = max(_clr, _nc_map.get(nid, _clr)) if _nc_map else _clr
+            for fs in (all_new_segments or ()):
+                fnid, flayer, fw = _seg_meta(fs)
+                if fnid is None or fnid == nid or not flayer:
+                    continue
+                fa, fb = _seg_ends(fs)
+                if not fa or not fb:
+                    continue
+                freq = max(eff, _nc_map.get(fnid, _clr) if _nc_map else _clr)
+                for ax, ay, bx, by, slayer, sw in staged_specs:
+                    if slayer != flayer:
+                        continue
+                    req = freq + (sw + fw) / 2.0
+                    if (_m_si(ax, ay, bx, by, fa[0], fa[1], fb[0], fb[1])
+                            or _seg_seg_min_dist(ax, ay, bx, by, fa[0], fa[1], fb[0], fb[1]) < req - 1e-4):
+                        return None
+
+        # Connectivity gate when full PCBData with >= 2 pads is present
+        net_pads = (getattr(pcb_data, 'pads_by_net', None) or {}).get(nid, ())
+        if _has_full_pcb and len(net_pads) >= 2:
+            pcb_segs = [ps for ps in (getattr(pcb_data, 'segments', None) or ()) if ps.net_id == nid]
+            pcb_vias = [pv for pv in (getattr(pcb_data, 'vias', None) or ()) if pv.net_id == nid]
+            pcb_zones = [z for z in (getattr(pcb_data, 'zones', None) or ()) if z.net_id == nid] or None
+            before = _merge_check_conn(nid, pcb_segs, pcb_vias, net_pads, pcb_zones, pcb_data=pcb_data)
+            trial_vias = [pv for pv in pcb_vias
+                          if not (abs(pv.x - nx) < EPS and abs(pv.y - ny) < EPS)]
+            deg_pcb_ids = {id(ps) for ps, _ha, _hb, is_deg in pcb_seg_edits if is_deg}
+            edit_pcb_map = {id(ps): (ha, hb) for ps, ha, hb, is_deg in pcb_seg_edits if not is_deg}
+            trial_segs = []
+            for ps in pcb_segs:
+                if id(ps) in deg_pcb_ids:
+                    continue
+                if id(ps) in edit_pcb_map:
+                    ha, hb = edit_pcb_map[id(ps)]
+                    nax, nay = (sx, sy) if ha else (ps.start_x, ps.start_y)
+                    nbx, nby = (sx, sy) if hb else (ps.end_x, ps.end_y)
+                    trial_segs.append(Segment(start_x=nax, start_y=nay,
+                                              end_x=nbx, end_y=nby,
+                                              width=ps.width, layer=ps.layer,
+                                              net_id=ps.net_id))
+                else:
+                    trial_segs.append(ps)
+            after = _merge_check_conn(nid, trial_segs, trial_vias, net_pads, pcb_zones, pcb_data=pcb_data)
+            b_disc = len(before.get('disconnected_pads') or [])
+            a_disc = len(after.get('disconnected_pads') or [])
+            b_comp = before.get('num_components') or 1
+            a_comp = after.get('num_components') or 1
+            if (a_disc > b_disc or a_comp > b_comp
+                    or (before.get('connected') and not after.get('connected'))):
+                return None
+
+        return (new_seg_edits, pcb_seg_edits)
+
     kept, merged, unmergeable = [], 0, 0
     for nv in all_new_vias:
         nid = _via_get(nv, 'net_id')
@@ -9803,37 +10197,52 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
         ndrill = _via_get(nv, 'drill', 0.0)
         nspan = _span(via_copper_layers(nv, _cu_layers))
         survivor = None
+        plan = None
         blocked = False
         for (sx, sy, sdrill, sspan) in survivors_by_net.get(nid, []):
             if math.hypot(nx - sx, ny - sy) < (ndrill + sdrill) / 2 + hole_to_hole_clearance - EPS:
                 if nspan <= sspan:
-                    survivor = (sx, sy)
-                    break
-                blocked = True  # within range but survivor doesn't cover our layers
-        if survivor is not None:
-            for s in all_new_segments:
-                a, b = _seg_ends(s)
-                if a and abs(a[0] - nx) < EPS and abs(a[1] - ny) < EPS:
+                    p_cand = _build_and_verify_merge_plan(nid, nx, ny, (sx, sy))
+                    if p_cand is not None:
+                        survivor = (sx, sy)
+                        plan = p_cand
+                        break
+                    blocked = True  # swept track failed clearance, immutability, or connectivity gate
+                else:
+                    blocked = True  # within range but survivor doesn't cover our layers
+        if survivor is not None and plan is not None:
+            new_seg_edits, pcb_seg_edits = plan
+            deg_new_ids = {id(s) for s, _ha, _hb, is_deg in new_seg_edits if is_deg}
+            deg_pcb_ids = {id(ps) for ps, _ha, _hb, is_deg in pcb_seg_edits if is_deg}
+            for s, hit_a, hit_b, is_deg in new_seg_edits:
+                if is_deg:
+                    continue
+                if hit_a:
                     _set_end(s, 'start', survivor)
-                if b and abs(b[0] - nx) < EPS and abs(b[1] - ny) < EPS:
+                if hit_b:
                     _set_end(s, 'end', survivor)
-            # #508 finding 12: the plane engines stamp the new via and its tap
-            # segments into pcb_data as OBJECTS during routing; updating only
-            # the write-list dicts left the BOARD carrying a via the file
-            # won't have, and board segment ends at the dropped position --
-            # every later pass (obstacle maps, connectivity gates, ledger)
-            # then reasons about copper that never ships. Mirror the merge.
+            if deg_new_ids and isinstance(all_new_segments, list):
+                all_new_segments[:] = [s for s in all_new_segments if id(s) not in deg_new_ids]
+            # #508 finding 12: mirror the merge into pcb_data
             pcb_data.vias[:] = [pv for pv in pcb_data.vias
                                 if not (pv.net_id == nid
                                         and abs(pv.x - nx) < EPS
                                         and abs(pv.y - ny) < EPS)]
-            for ps in (getattr(pcb_data, 'segments', None) or []):
-                if ps.net_id != nid:
+            for ps, hit_a, hit_b, is_deg in pcb_seg_edits:
+                if is_deg:
                     continue
-                if abs(ps.start_x - nx) < EPS and abs(ps.start_y - ny) < EPS:
+                if hit_a:
                     ps.start_x, ps.start_y = survivor
-                if abs(ps.end_x - nx) < EPS and abs(ps.end_y - ny) < EPS:
+                if hit_b:
                     ps.end_x, ps.end_y = survivor
+            if deg_pcb_ids and hasattr(pcb_data, 'segments') and isinstance(pcb_data.segments, list):
+                pcb_data.segments[:] = [ps for ps in pcb_data.segments if id(ps) not in deg_pcb_ids]
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            if hasattr(pcb_data, '_foreign_via_arr_cache'):
+                pcb_data._foreign_via_arr_cache = None
+            bump_copper_epoch(pcb_data)
+            _clears_cache[0] = None
             merged += 1
             continue
         if blocked:
