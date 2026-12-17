@@ -228,15 +228,15 @@ def _role_fingerprint(pcb_data, classes, role: str, grid_step: float = 0.1) -> s
     sub-micron move crossing a grid rounding boundary (0.0499 -> 0.0501) always
     invalidates both geometry and union caches.
     """
+    from routing_config import GridCoord
     gs = grid_step or 0.1
+    coord = GridCoord(gs)
     parts = []
     for s in pcb_data.segments:
         if s.net_id in classes and classes[s.net_id]['class'] == role:
-            gx1 = round(s.start_x / gs)
-            gy1 = round(s.start_y / gs)
-            gx2 = round(s.end_x / gs)
-            gy2 = round(s.end_y / gs)
-            hw_g = round(((s.width or 0.0) / 2.0) / gs)
+            gx1, gy1 = coord.to_grid(s.start_x, s.start_y)
+            gx2, gy2 = coord.to_grid(s.end_x, s.end_y)
+            hw_g = coord.to_grid_dist((s.width or 0.0) / 2.0)
             parts.append(f"{s.net_id}:{s.layer}:{gx1}:{gy1}:{gx2}:{gy2}:{hw_g}")
     return '|'.join(sorted(parts))
 
@@ -244,6 +244,27 @@ def _role_fingerprint(pcb_data, classes, role: str, grid_step: float = 0.1) -> s
 def _aggressor_fingerprint(pcb_data, classes, grid_step: float = 0.1) -> str:
     """Backward-compatible wrapper for AGGRESSOR copper fingerprint."""
     return _role_fingerprint(pcb_data, classes, 'AGGRESSOR', grid_step=grid_step)
+
+
+def _layer_cost_tuple(config) -> Tuple[float, ...]:
+    """Per-layer cost multipliers normalized from get_layer_costs() (1000 -> 1.0x).
+    Preserves negative forbidden-layer sentinels (< 0) verbatim so destination
+    field construction skips forbidden layers without stripping them as sources.
+    """
+    if hasattr(config, 'get_layer_costs'):
+        try:
+            out = []
+            for c in config.get_layer_costs():
+                if c < 0:
+                    out.append(-1.0)
+                elif c > 0:
+                    out.append(round(float(c) / 1000.0, 3))
+                else:
+                    out.append(1.0)
+            return tuple(out)
+        except Exception:
+            pass
+    return tuple(1.0 for _ in getattr(config, 'layers', ()))
 
 
 def _build_role_geometry(pcb_data, config, classes, role: str,
@@ -302,31 +323,42 @@ def _build_role_geometry(pcb_data, config, classes, role: str,
 
     radius_grid = max(1, int(round(radius_mm / grid_step)))
     cost_grid = config.cell_cost(cost_mm)
+    if cost_grid <= 0:
+        return {}
     sample_every = max(1, int(round(0.5 / grid_step)))
 
     from obstacle_costs import _get_proximity_offsets_np
     from bresenham_utils import walk_line
+    from routing_config import GridCoord
+    coord = GridCoord(grid_step)
 
+    layer_costs = _layer_cost_tuple(config)
     geo: Dict[int, List] = defaultdict(list)
     for lidx in sorted(layer_sources):
+        if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
+            continue  # forbidden destination layer (source copper still projects to neighbors)
         segs_list = layer_sources[lidx]
+        lc = layer_costs[lidx] if 0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0 else 1.0
+        # Scale SI penalty by layer cost (capped at 6x) so high-cost layers
+        # (e.g. 2L B.Cu at 8.0x) respect the same mm-equivalent keepaway as F.Cu.
+        layer_cost_grid = int(round(cost_grid * max(1.0, min(lc, 6.0))))
+        if layer_cost_grid <= 0:
+            continue
         by_width: Dict[int, List] = defaultdict(list)
         for s in segs_list:
-            hw_grid = round(((s.width or 0) / 2.0) / grid_step)
+            hw_grid = coord.to_grid_dist((s.width or 0.0) / 2.0)
             by_width[hw_grid].append(s)
         for hw_grid in sorted(by_width):
             offsets_np = _get_proximity_offsets_np(radius_grid,
-                                                   cost_grid,
+                                                   layer_cost_grid,
                                                    hw_grid)
             if len(offsets_np) == 0:
                 continue
             off_cells = offsets_np[:, :2].astype(np.int64)
             off_cost = offsets_np[:, 2].astype(np.int64)
             for s in by_width[hw_grid]:
-                gx1 = round(s.start_x / grid_step)
-                gy1 = round(s.start_y / grid_step)
-                gx2 = round(s.end_x / grid_step)
-                gy2 = round(s.end_y / grid_step)
+                gx1, gy1 = coord.to_grid(s.start_x, s.start_y)
+                gx2, gy2 = coord.to_grid(s.end_x, s.end_y)
                 pts = list(walk_line(gx1, gy1, gx2, gy2))[::sample_every]
                 if not pts:
                     continue
@@ -343,8 +375,10 @@ def _get_role_geometry(pcb_data, config, classes, role: str, fp=None):
     gs = config.grid_step or 0.1
     if fp is None:
         fp = _role_fingerprint(pcb_data, classes, role, grid_step=gs)
-    key = (role, fp, round(_radius_mm(), 4), round(_cost_mm(), 4),
-           round(gs, 6), tuple(config.layers))
+    _rg = max(1, int(round(_radius_mm() / gs)))
+    _cg = config.cell_cost(_cost_mm())
+    key = (role, fp, _rg, _cg,
+           round(gs, 6), tuple(config.layers), _layer_cost_tuple(config))
     cache = getattr(pcb_data, '_si_role_geo_cache', None)
     if cache is None:
         cache = {}
@@ -406,8 +440,10 @@ def _get_role_union_field(pcb_data, config, classes, role: str, fp=None):
     gs = config.grid_step or 0.1
     if fp is None:
         fp = _role_fingerprint(pcb_data, classes, role, grid_step=gs)
-    key = (role, fp, round(_radius_mm(), 4), round(_cost_mm(), 4),
-           round(gs, 6), tuple(config.layers))
+    _rg = max(1, int(round(_radius_mm() / gs)))
+    _cg = config.cell_cost(_cost_mm())
+    key = (role, fp, _rg, _cg,
+           round(gs, 6), tuple(config.layers), _layer_cost_tuple(config))
     cache = getattr(pcb_data, '_si_role_union_cache', None)
     if cache is None:
         cache = {}
@@ -435,25 +471,27 @@ def _own_pad_exempt_layer_cells(pcb_data, config, net_id: int) -> Dict[int, np.n
     board-frame rectangular half-extents rather than an oversized circle.
     """
     from kicad_parser import pad_is_plated_through
+    from routing_config import GridCoord
     grid_step = config.grid_step or 0.1
+    coord = GridCoord(grid_step)
     layer_map = {name: i for i, name in enumerate(config.layers)}
     all_lidxs = list(range(len(config.layers)))
     by_layer: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
 
     for p in pcb_data.pads_by_net.get(net_id, []):
         p_layers = list(getattr(p, 'layers', None) or ())
-        if pad_is_plated_through(p) or any('*' in L for L in p_layers):
+        if pad_is_plated_through(p):
             lidxs = all_lidxs
         else:
-            lidxs = [layer_map[L] for L in p_layers if L in layer_map]
+            from net_queries import expand_pad_layers
+            lidxs = [layer_map[L] for L in expand_pad_layers(p_layers, list(config.layers)) if L in layer_map]
         if not lidxs:
             continue
         sx = float(getattr(p, 'size_x', 0.0) or 0.0)
         sy = float(getattr(p, 'size_y', 0.0) or 0.0)
-        hx = max(1, int(math.ceil((sx / 2.0 + 0.2) / grid_step)))
-        hy = max(1, int(math.ceil((sy / 2.0 + 0.2) / grid_step)))
-        gx = int(round(p.global_x / grid_step))
-        gy = int(round(p.global_y / grid_step))
+        hx = max(1, int(math.ceil((sx / 2.0 + 0.2) * coord.inv_step)))
+        hy = max(1, int(math.ceil((sy / 2.0 + 0.2) * coord.inv_step)))
+        gx, gy = coord.to_grid(p.global_x, p.global_y)
         pts = [(gx + ex, gy + ey)
                for ex in range(-hx, hx + 1)
                for ey in range(-hy, hy + 1)]
