@@ -904,6 +904,71 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=None):
     return [_bound_rung_margin(r, net_id, config.grid_step) for r in rungs]
 
 
+#: The config fields a via step-down rung changes (upstream 78756b730).
+_VIA_GEOMETRY = frozenset(('via_size', 'via_drill', 'net_via_sizes'))
+
+
+def _repeats_search(searched, cfg, board, net_id) -> bool:
+    """True when rung ``cfg`` would search the exact same graph to the same
+    answer as the immediately preceding rung (upstream 78756b730).
+
+    On at most one usable layer (single-layer board or ``--layers`` forbidding
+    all others), via step-down rungs that differ only in ``_VIA_GEOMETRY``
+    cannot alter any legal state when every forbidden-layer seed has an
+    unblocked usable-layer twin costing <= 1.0, no net keep-out binds the net,
+    no size-less board via exists, and (on multi-layer maps) neither failed
+    probe was stuck.
+    """
+    prev, src, tgt, blocked_rows, result = searched
+    if not result or src is None or tgt is None or blocked_rows is None:
+        return False
+    if result.get('failed') and len(getattr(prev, 'layers', None) or ()) > 1:
+        lim = getattr(prev, 'max_probe_iterations', 0) or 0
+        if not (lim > 0 and (result.get('iterations_forward') or 0) >= lim
+                and (result.get('iterations_backward') or 0) >= lim):
+            return False
+    costs = list(prev.get_layer_costs())
+    usable = [i for i, c in enumerate(costs) if c >= 0]
+    if len(usable) > 1:
+        return False
+    if usable:
+        u = usable[0]
+        for rows in (src, tgt):
+            # Usable-layer twins must themselves be unblocked so no seed-move
+            # helper can shift a twin off u while leaving a forbidden-layer
+            # via start unblocked.
+            on_u = {
+                (r[0], r[1]) for r in rows
+                if r[2] == u and (r[0], r[1], u) not in blocked_rows
+            }
+            if any(r[2] != u and ((r[0], r[1]) not in on_u
+                                  or (r[0], r[1], r[2]) in blocked_rows)
+                   for r in rows):
+                return False
+        if costs[u] > 1000 and any(r[2] != u for r in list(src) + list(tgt)):
+            return False
+    from net_keepouts import _binding
+    if _binding(board, (net_id,)):
+        return False
+    if any(not ((getattr(v, 'size', 0) or 0) > 0) for v in (getattr(board, 'vias', None) or ())):
+        return False
+    a, b = vars(prev), vars(cfg)
+    if a.keys() != b.keys():
+        return False
+    for k, va in a.items():
+        if k in _VIA_GEOMETRY:
+            continue
+        vb = b[k]
+        if va is vb:
+            continue
+        try:
+            if not bool(va == vb):
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def _bound_rung_margin(cfg, net_id, run_grid):
     """Coarsen ONE rung's grid until the rescued net's A* track margin fits
     RESCUE_MAX_MARGIN_CELLS, never past the run's own grid.
@@ -1073,11 +1138,14 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
             if _on_end or _on_isl:
                 _gp.append(_p)
         _gap_pads = _gp
+    searched = None  # last rung whose search ran and kept nothing (78756b730)
     for cfg in _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=_gap_pads):
         if cancel_check and cancel_check():
             return None, None
         if deadline is not None and time.time() > deadline:
             return None, None
+        if searched is not None and _repeats_search(searched, cfg, window, net_id):
+            continue
         # Rung 0 keeps the run's exact clearance semantics (incl. per-netclass
         # spacing). The neck-down rungs' whole point is spacing below nominal
         # FOR THE RESCUED NET, so its own map entry is dropped (the builder's
@@ -1186,9 +1254,18 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                 window.board_info.board_bounds)
             if _sh_rows is not None and len(_sh_rows):
                 obstacles.set_layer_proximity_batch(_sh_rows)
+        try:
+            blocked_rows = (
+                {(r[0], r[1], r[2]) for r in list(src_over) + list(tgt_over)
+                 if obstacles.is_blocked(r[0], r[1], r[2])}
+                if src_over is not None and tgt_over is not None else None
+            )
+        except Exception:
+            blocked_rows = None
         result = route_net_with_obstacles(window, net_id, cfg, obstacles, bounds=bounds,
                                           sources_override=src_over,
                                           targets_override=tgt_over)
+        searched = (cfg, src_over, tgt_over, blocked_rows, result)
         if result and not result.get('failed'):
             if _result_escapes_window(result, window, cfg):
                 print(f"    rescue rung rejected: route escaped the window "

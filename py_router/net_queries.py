@@ -13,6 +13,38 @@ import re
 from dataclasses import dataclass
 from typing import List, Optional, Tuple, Dict, Set, Union
 
+#: KiCad's own DRC clearance tolerance (500 nm, upstream 69c83dab9 / bbee78f10):
+#: KiCad represents board geometry in whole nanometres and waives shortfalls
+#: <= 500 nm (0.0005 mm).
+KICAD_DRC_EPSILON_MM: float = 0.0005
+
+
+def kicad_nm_cutoff(margin_mm: float = KICAD_DRC_EPSILON_MM,
+                    fp_eps_mm: float = 1e-9) -> float:
+    """Floating-point cutoff matching KiCad's whole-nanometre rounding for an
+    absolute margin ``margin_mm`` (upstream 69c83dab9 / bbee78f10).
+
+    For ``margin_mm`` >= 0.5 nm (whole-nm >= 1), returns ``(nm + 0.25) * 1e-6``
+    so exact whole-nanometre shortfalls (e.g. 500.0 nm) pass while both half-nm
+    (500.5 nm, from odd-nm track widths) and whole-nm (501.0 nm) exceedances fail
+    identically regardless of board origin float64 residue across scalar and
+    vectorized checks.
+    """
+    nm = int(math.floor(margin_mm * 1e6 + 0.5))
+    if nm >= 1:
+        return max((nm + 0.25) * 1e-6, fp_eps_mm)
+    return max(margin_mm, fp_eps_mm)
+
+
+def kicad_grades_shortfall(shortfall_mm: float,
+                           margin_mm: float = KICAD_DRC_EPSILON_MM) -> bool:
+    """True when KiCad grades ``shortfall_mm`` (required - measured) as a DRC violation.
+
+    Matches KiCad's whole-nanometre rounding before the epsilon test
+    (upstream bbee78f10): 0.000500 mm (500 nm) passes; 0.000501 mm fails.
+    """
+    return shortfall_mm > kicad_nm_cutoff(margin_mm)
+
 
 def split_net_patterns(patterns: List[str],
                        known_net_names: Optional[Set[str]] = None) -> Tuple[List[str], List[str]]:

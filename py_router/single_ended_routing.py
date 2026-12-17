@@ -539,7 +539,7 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     R = window
     best_custom = (_custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
                                             base_clearance, net_clearances, R)
-                   if custom else math.inf)
+                   if custom else 1e9); best_custom = min(1e9, best_custom)
     if cx.size == 0:
         return best_custom
     sminx = (x1 if x1 < x2 else x2) - R

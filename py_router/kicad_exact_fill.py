@@ -799,7 +799,16 @@ def exact_clusters(pcb_data, net_id: int, islands,
         comp_of_via = ['v%d' % j for j in range(len(vias))]
     comp_of_via = [r if r is not None else 'v%d' % j
                    for j, r in enumerate(comp_of_via)]
-    pads = list(pcb_data.pads_by_net.get(net_id, []))
+    from net_queries import expand_pad_layers as _epl
+    from check_drc import point_to_pad_distance, segment_pad_gap
+    from geometry_utils import via_on_layer
+    _cu_layers = pcb_data.board_info.copper_layers
+    # Copperless pads (NPTH or pads with no copper layers, e.g. F.Mask-only)
+    # are not electrical terminals and must never join islands, bridge layers,
+    # or spawn phantom pad clusters.
+    pads = [p for p in pcb_data.pads_by_net.get(net_id, [])
+            if getattr(p, 'pad_type', '') != 'np_thru_hole'
+            and bool(_epl(p.layers or [], _cu_layers))]
 
     parent: dict = {}
 
@@ -815,15 +824,43 @@ def exact_clusters(pcb_data, net_id: int, islands,
         if ra != rb:
             parent[rb] = ra
 
-    _samples_cache = {}
+    _edges_cache = {}
 
-    def _island_samples(ii):
-        if ii not in _samples_cache:
-            _samples_cache[ii] = sample_poly_edges(islands[ii][1], cap=2000)
-        return _samples_cache[ii]
+    def _island_touches_pad(ii, p, reach):
+        # Measure the island's boundary edges within `reach` of the pad's
+        # centre directly against the pad's actual copper shape (upstream 49209f3d2).
+        import numpy as _np
+        from check_drc import segment_pad_gap
+        if ii not in _edges_cache:
+            poly = islands[ii][1]
+            if not poly or len(poly) < 3:
+                _edges_cache[ii] = None
+            else:
+                a = _np.asarray(poly, float)
+                b = _np.roll(a, -1, axis=0)
+                _edges_cache[ii] = (a, b, _np.minimum(a, b), _np.maximum(a, b),
+                                    a.min(axis=0), a.max(axis=0))
+        cached = _edges_cache[ii]
+        if cached is None:
+            return False
+        a, b, lo, hi, plo, phi = cached
+        px, py = p.global_x, p.global_y
+        if px + reach < plo[0] or px - reach > phi[0] \
+                or py + reach < plo[1] or py - reach > phi[1]:
+            return False
+        near = _np.nonzero((hi[:, 0] >= px - reach) & (lo[:, 0] <= px + reach)
+                           & (hi[:, 1] >= py - reach)
+                           & (lo[:, 1] <= py + reach))[0]
+        for k in near:
+            if segment_pad_gap(a[k, 0], a[k, 1], b[k, 0], b[k, 1],
+                               p) <= tolerance:
+                return True
+        return False
 
     # Island <-> copper components.
     for ii, (layer, poly) in enumerate(islands):
+        if not poly or len(poly) < 3:
+            continue
         inode = ('i', ii)
         parent.setdefault(inode, inode)
         for i, s in enumerate(segs):
@@ -833,41 +870,62 @@ def exact_clusters(pcb_data, net_id: int, islands,
                     or point_in_poly(s.end_x, s.end_y, poly):
                 union(inode, ('c', comp_of_seg[i]))
         for j, v in enumerate(vias):
+            if not via_on_layer(v, layer):
+                continue
             if point_in_poly(v.x, v.y, poly):
                 union(inode, ('c', comp_of_via[j]))
 
-    # Pads <-> copper (position lookup through the authoritative comps) and
-    # pads <-> islands (containment on a shared layer / plated barrel).
+    # Pads <-> copper (shape-accurate contact against segments & vias) and
+    # pads <-> islands (containment / edge touch on a shared layer or plated barrel).
     for p in pads:
         pnode = ('p', id(p))
         parent.setdefault(pnode, pnode)
-        cu = [l for l in p.layers if l.endswith('.Cu')]
+        cu = _epl(p.layers or [], _cu_layers)
+        cu_set = set(cu)
         _th = pad_is_plated_through(p)
-        lookup_layers = (None,) if _th or '*.Cu' in p.layers else tuple(cu)
-        for lyr in lookup_layers:
-            _, root = _cluster_points(pcb_data, net_id, p.global_x,
-                                      p.global_y, lyr, comps, tol=tolerance
-                                      + max(p.size_x, p.size_y) / 2.0)
-            if root is not None:
-                union(pnode, ('c', root))
-                break
-        # Pad <-> island: NEVER by center containment -- a thermal-relief
-        # connection excludes the pad area from the filled polygon (the
-        # spokes land on the pad ring), so the center tests OUTSIDE the
-        # fill. Touch = any island boundary sample within the pad's copper
-        # reach (+tol). zone_connection=none pads stay separate for free:
-        # their fill keeps full clearance, beyond the reach test.
-        _pr = max(p.size_x, p.size_y) / 2.0 + tolerance
-        for ii, (layer, poly) in enumerate(islands):
-            if not (_th or '*.Cu' in p.layers or layer in p.layers):
+        _pr = _m.hypot(p.size_x, p.size_y) / 2.0 + tolerance
+        _ppolys = getattr(p, 'polygons', None)
+        if _ppolys:
+            _max_v = max(
+                (_m.hypot(vx - p.global_x, vy - p.global_y)
+                 for _r in _ppolys for vx, vy in _r),
+                default=0.0,
+            )
+            _pr = max(_pr, _max_v + tolerance)
+        # Direct pad-to-track / pad-to-via contact requires physical copper
+        # touch (1 um rounding), NOT the 60 um thermal-spoke island tolerance.
+        _direct_tol = min(tolerance, 1e-3)
+        px, py = p.global_x, p.global_y
+        for i, s in enumerate(segs):
+            if not (_th or s.layer in cu_set):
                 continue
-            if point_in_poly(p.global_x, p.global_y, poly):
+            sw = (s.width or 0.0) / 2.0
+            reach = _pr + sw
+            if (max(s.start_x, s.end_x) < px - reach
+                    or min(s.start_x, s.end_x) > px + reach
+                    or max(s.start_y, s.end_y) < py - reach
+                    or min(s.start_y, s.end_y) > py + reach):
+                continue
+            if segment_pad_gap(s.start_x, s.start_y, s.end_x, s.end_y, p) - sw <= _direct_tol:
+                union(pnode, ('c', comp_of_seg[i]))
+        for j, v in enumerate(vias):
+            if not (_th or any(via_on_layer(v, l) for l in cu)):
+                continue
+            vr = (v.size or 0.0) / 2.0
+            if abs(v.x - px) > _pr + vr or abs(v.y - py) > _pr + vr:
+                continue
+            if point_to_pad_distance(v.x, v.y, p) - vr <= _direct_tol:
+                union(pnode, ('c', comp_of_via[j]))
+        for ii, (layer, poly) in enumerate(islands):
+            if not poly or len(poly) < 3:
+                continue
+            if not (_th or layer in cu_set):
+                continue
+            if point_in_poly(px, py, poly):
                 union(pnode, ('i', ii))
                 continue
-            for sx, sy in _island_samples(ii):
-                if _m.hypot(sx - p.global_x, sy - p.global_y) <= _pr:
-                    union(pnode, ('i', ii))
-                    break
+            if _island_touches_pad(ii, p, _pr):
+                union(pnode, ('i', ii))
 
     # Pad <-> pad: copper-overlap union (the dual-pad / castellated class).
     # Two same-net pads whose copper physically overlaps are one cluster
@@ -881,8 +939,6 @@ def exact_clusters(pcb_data, net_id: int, islands,
     # pairs); NPTH pads have no copper to touch (#328). Physical (#1157):
     # pads 15 um apart are two clusters to KiCad, so they are two here.
     from check_connected import _pads_join
-    from net_queries import expand_pad_layers as _epl
-    _cu_layers = pcb_data.board_info.copper_layers
     _cupads = [p for p in pads
                if getattr(p, 'pad_type', '') != 'np_thru_hole']
 
@@ -915,6 +971,8 @@ def exact_clusters(pcb_data, net_id: int, islands,
                                           'points': [], 'has_pads': False})
 
     for ii, (layer, poly) in enumerate(islands):
+        if not poly or len(poly) < 3:
+            continue
         c = bucket(find(('i', ii)))
         c['islands'].append(ii)
         c['points'].extend((x, y, layer)
@@ -923,7 +981,7 @@ def exact_clusters(pcb_data, net_id: int, islands,
         c = bucket(find(('p', id(p))))
         c['pads'].append(p)
         c['has_pads'] = True
-        cu = [l for l in p.layers if l.endswith('.Cu')]
+        cu = _epl(p.layers or [], _cu_layers)
         c['points'].append((p.global_x, p.global_y, cu[0] if cu else None))
     for i, s in enumerate(segs):
         c = bucket(find(('c', comp_of_seg[i])))

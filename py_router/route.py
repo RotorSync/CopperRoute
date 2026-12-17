@@ -17,9 +17,19 @@ from __future__ import annotations
 #: the board. Read by krt_registry.py -- by AST, never imported.
 KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'actor'}
 
+import os
+
+# Cap BLAS/OpenMP thread pools before numpy loads (upstream 49cfc9f57):
+# avoids oversubscribed spin-wait CPU across parallel worker processes while
+# respecting any explicit caller-set environment variable.
+for _blas_threads_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                          "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS",
+                          "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_blas_threads_var, "1")
+del _blas_threads_var
+
 import env_knobs
 import sys
-import os
 import copy
 
 # Run startup checks before other imports

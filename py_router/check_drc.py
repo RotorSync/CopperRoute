@@ -21,9 +21,11 @@ from geometry_utils import (
     closest_point_on_segment,
     segment_to_segment_closest_points,
     segment_to_segment_distance as _seg_seg_dist_coords,
+    segments_intersect as _segments_cross,
     via_on_layer,
 )
-from net_queries import expand_pad_layers
+from net_queries import expand_pad_layers, KICAD_DRC_EPSILON_MM, kicad_nm_cutoff
+import contextvars
 
 
 # A grading tolerance is a FRACTION of the clearance (--clearance-margin), which
@@ -39,9 +41,35 @@ from net_queries import expand_pad_layers
 # geometry, and many orders above the residue it exists to absorb.
 FP_EPS_MM = 1e-9
 
+# #1594 (upstream 69c83dab9): KiCad's own clearance tolerance is ABSOLUTE --
+# 500 nm on every pair (net_queries.KICAD_DRC_EPSILON_MM). An absolute margin
+# (`--clearance-margin-mm`, run_drc's `clearance_margin_mm`) replaces the
+# fraction for every clearance grade of one run via a ContextVar.
+_ABS_MARGIN_MM = contextvars.ContextVar('check_drc_abs_margin_mm', default=None)
+
+
+class _strict_margin_probe:
+    """Temporarily suspend _ABS_MARGIN_MM for strict margin-0 geometry probes."""
+    def __enter__(self):
+        self._tok = _ABS_MARGIN_MM.set(None)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _ABS_MARGIN_MM.reset(self._tok)
+        return False
+
 
 def _grade_tol(clearance: float, clearance_margin: float) -> float:
-    """The fractional grading tolerance, floored above float residue."""
+    """The grading tolerance, floored above float residue: the run's absolute
+    margin when one is set (#1594), else the fraction of the clearance.
+
+    Delegates positive absolute margins to ``net_queries.kicad_nm_cutoff`` so
+    scalar DRC, vectorized DRC, landing rejection, and stationary widening share
+    the exact same whole-nanometre threshold regardless of board origin.
+    """
+    a = _ABS_MARGIN_MM.get()
+    if a is not None:
+        return kicad_nm_cutoff(a, FP_EPS_MM)
     return max(clearance * clearance_margin, FP_EPS_MM)
 
 import routing_defaults as defaults
@@ -145,31 +173,36 @@ class SpatialIndex:
 
     def _get_cell(self, x: float, y: float) -> Tuple[int, int]:
         """Get cell coordinates for a point."""
-        return (int(x * self.inv_cell_size), int(y * self.inv_cell_size))
+        return (math.floor(x * self.inv_cell_size), math.floor(y * self.inv_cell_size))
 
     def _get_segment_cells(self, seg: Segment) -> Set[Tuple[int, int]]:
-        """Get all cells a segment passes through."""
-        cells = set()
+        """Get every cell a segment crosses (exact grid-line intersections)."""
         x1, y1 = seg.start_x, seg.start_y
         x2, y2 = seg.end_x, seg.end_y
-
-        # Add endpoint cells
-        cells.add(self._get_cell(x1, y1))
-        cells.add(self._get_cell(x2, y2))
-
-        # Walk along segment and add intermediate cells
+        c1 = self._get_cell(x1, y1)
+        c2 = self._get_cell(x2, y2)
+        cells = {c1, c2}
+        if c1 == c2:
+            return cells
+        ts = [0.0, 1.0]
         dx = x2 - x1
         dy = y2 - y1
-        length = math.sqrt(dx*dx + dy*dy)
-        if length > 0:
-            # Sample every half cell size
-            steps = max(1, int(length * self.inv_cell_size * 2))
-            for i in range(1, steps):
-                t = i / steps
-                x = x1 + t * dx
-                y = y1 + t * dy
-                cells.add(self._get_cell(x, y))
-
+        if abs(dx) > 1e-12:
+            lo, hi = (c1[0], c2[0]) if c1[0] <= c2[0] else (c2[0], c1[0])
+            for cx in range(lo + 1, hi + 1):
+                t = (cx * self.cell_size - x1) / dx
+                if 0.0 < t < 1.0:
+                    ts.append(t)
+        if abs(dy) > 1e-12:
+            lo, hi = (c1[1], c2[1]) if c1[1] <= c2[1] else (c2[1], c1[1])
+            for cy in range(lo + 1, hi + 1):
+                t = (cy * self.cell_size - y1) / dy
+                if 0.0 < t < 1.0:
+                    ts.append(t)
+        ts.sort()
+        for i in range(len(ts) - 1):
+            tm = 0.5 * (ts[i] + ts[i + 1])
+            cells.add(self._get_cell(x1 + tm * dx, y1 + tm * dy))
         return cells
 
     def add_segment(self, seg: Segment, net_id: int):
@@ -227,16 +260,23 @@ class SpatialIndex:
 
     def get_nearby_segments(self, seg: Segment) -> List[Tuple[Segment, int]]:
         """Get segments that might be near the given segment (same layer, nearby cells)."""
-        cells = self._get_segment_cells(seg)
+        base_cells = self._get_segment_cells(seg)
         layer_cells = self.cells_by_layer[seg.layer]
 
         seen = set()
         result = []
-        for cell in cells:
-            for obj, net_id in layer_cells.get(cell, []):
-                if isinstance(obj, Segment) and id(obj) not in seen:
-                    seen.add(id(obj))
-                    result.append((obj, net_id))
+        visited_cells = set()
+        for cx, cy in base_cells:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    cell = (cx + dx, cy + dy)
+                    if cell in visited_cells:
+                        continue
+                    visited_cells.add(cell)
+                    for obj, net_id in layer_cells.get(cell, []):
+                        if isinstance(obj, Segment) and id(obj) not in seen:
+                            seen.add(id(obj))
+                            result.append((obj, net_id))
         return result
 
     def get_nearby_for_via(self, via: Via, layer: str) -> List[Tuple[Any, int]]:
@@ -582,6 +622,24 @@ def _point_to_polys_distance(x: float, y: float, polys) -> float:
     return best
 
 
+def _nearest_point_on_polys(x: float, y: float, polys) -> Tuple[float, float]:
+    """The point of the polygons' copper nearest (x, y): (x, y) itself where
+    it is inside one (an overlap has no outward direction; upstream b1ba6647a)."""
+    best, bp = float('inf'), (x, y)
+    for poly in polys:
+        n = len(poly)
+        if n >= 3 and _point_in_poly(x, y, poly):
+            return (x, y)
+        for i in range(n):
+            ax, ay = poly[i]
+            bx, by = poly[(i + 1) % n]
+            qx, qy = closest_point_on_segment(x, y, ax, ay, bx, by)
+            d = math.hypot(x - qx, y - qy)
+            if d < best:
+                best, bp = d, (qx, qy)
+    return bp
+
+
 # Sweep item 6 (#625 follow-up): per-poly edge arrays, memoized like the
 # ring arrays above (a pad's polygons list lives as long as the pad).
 _POLYS_EDGE_CACHE: Dict[int, tuple] = {}
@@ -620,68 +678,84 @@ def _polys_edge_arrays(polys):
     return arrays
 
 
-def _segment_to_polys_distance(x1: float, y1: float, x2: float, y2: float, polys):
-    """Min distance from a segment to custom-pad polygon copper (0 if it enters),
-    sampled along the segment like segment_to_rect_distance. Returns (dist, pt).
+def _seg_nearest_to_edge(x1: float, y1: float, x2: float, y2: float,
+                         ax: float, ay: float, bx: float, by: float):
+    """(distance, nearest point on (x1, y1)-(x2, y2)) between that segment and
+    the edge (ax, ay)-(bx, by): 0 and the crossing where they cross, else the
+    least of the four endpoint-to-other-segment distances (upstream 6deb53852)."""
+    if _segments_cross(x1, y1, x2, y2, ax, ay, bx, by):
+        sdx, sdy, edx, edy = x2 - x1, y2 - y1, bx - ax, by - ay
+        den = sdx * edy - sdy * edx
+        if den != 0.0:
+            t = ((ax - x1) * edy - (ay - y1) * edx) / den
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            return 0.0, (x1 + t * sdx, y1 + t * sdy)
+    best = (point_to_segment_distance(x1, y1, ax, ay, bx, by), (x1, y1))
+    d = point_to_segment_distance(x2, y2, ax, ay, bx, by)
+    if d < best[0]:
+        best = (d, (x2, y2))
+    for px, py in ((ax, ay), (bx, by)):
+        q = closest_point_on_segment(px, py, x1, y1, x2, y2)
+        d = math.hypot(px - q[0], py - q[1])
+        if d < best[0]:
+            best = (d, (q[0], q[1]))
+    return best
 
-    Sweep item 6 (#625 follow-up): the 0.05mm samples x poly edges used to run
-    the scalar _point_to_polys_distance per sample (millions of calls per DRC
-    on custom-pad boards). The broadcast below NOMINATES the minimal samples
-    (multiply-squared kernel; **2 = libm pow rounds 1 ULP apart on rare
-    values), then the winners are recomputed with the scalar in sample order,
-    preserving the strict first-minimum tie-break -- returns byte-identical."""
-    length = math.hypot(x2 - x1, y2 - y1)
-    n = max(10, int(length / 0.05))
-    arrays = _polys_edge_arrays(polys)
-    if arrays is not None and (n + 1) * len(arrays[0]) >= 4096:
-        px1, py1, pdx, pdy, plen_sq = arrays
-        t = np.arange(n + 1, dtype=np.float64) / n
-        sx = x1 + t * (x2 - x1)
-        sy = y1 + t * (y2 - y1)
-        # inside-any test + min edge distance per sample, chunked.
-        best_d2 = np.empty(n + 1)
-        inside = np.zeros(n + 1, dtype=bool)
-        _B = max(1, 2_000_000 // max(1, len(px1)))
-        for s in range(0, n + 1, _B):
-            bx = sx[s:s + _B, None]
-            by = sy[s:s + _B, None]
-            for poly in polys:
-                P = np.asarray(poly, dtype=np.float64)
-                if len(P) < 2:
-                    continue
-                yi = P[:, 1][None, :]
-                yj = np.roll(P[:, 1], 1)[None, :]
-                xi = P[:, 0][None, :]
-                xj = np.roll(P[:, 0], 1)[None, :]
-                cond = (yi > by) != (yj > by)
-                with np.errstate(divide='ignore', invalid='ignore'):
-                    xint = (xj - xi) * (by - yi) / (yj - yi) + xi
-                    crossing = cond & (bx < xint)
-                inside[s:s + _B] |= (np.count_nonzero(crossing, axis=1) & 1).astype(bool)
-            best_d2[s:s + _B] = _pt_edges_d2(bx, by, px1[None, :], py1[None, :],
-                                             pdx[None, :], pdy[None, :],
-                                             plen_sq[None, :]).min(axis=1)
-        best_d2 = np.where(inside, 0.0, best_d2)
-        m = best_d2.min()
-        cand = np.nonzero(best_d2 <= m + 8 * np.spacing(m))[0]
-        best = float('inf')
-        best_pt = (x1, y1)
-        for i in cand:
-            d = _point_to_polys_distance(float(sx[i]), float(sy[i]), polys)
-            if d < best:
-                best = d
-                best_pt = (float(sx[i]), float(sy[i]))
-        return best, best_pt
-    best = float('inf')
-    best_pt = (x1, y1)
-    for i in range(n + 1):
-        t = i / n
-        px = x1 + t * (x2 - x1)
-        py = y1 + t * (y2 - y1)
-        d = _point_to_polys_distance(px, py, polys)
+
+def _segment_to_polys_distance(x1: float, y1: float, x2: float, y2: float, polys):
+    """EXACT min distance from the segment (x1, y1)-(x2, y2) to custom-pad
+    polygon copper, 0 where it touches or enters a polygon. Returns (dist, the
+    segment's nearest point). Upstream 6deb53852."""
+    for poly in polys:
+        if len(poly) >= 3:
+            if _point_in_poly(x1, y1, poly):
+                return 0.0, (x1, y1)
+            if _point_in_poly(x2, y2, poly):
+                return 0.0, (x2, y2)
+    edges = [(poly[i], poly[(i + 1) % n]) for poly in polys for n in (len(poly),)
+             if n >= 2 for i in range(n)]
+    single_pts = [poly[0] for poly in polys if len(poly) == 1]
+    if not edges and not single_pts:
+        return float('inf'), (x1, y1)
+    best, best_pt = float('inf'), (x1, y1)
+    for px, py in single_pts:
+        q = closest_point_on_segment(px, py, x1, y1, x2, y2)
+        d = math.hypot(px - q[0], py - q[1])
         if d < best:
-            best = d
-            best_pt = (px, py)
+            best, best_pt = d, (q[0], q[1])
+            if d == 0.0:
+                return 0.0, best_pt
+    if not edges:
+        return best, best_pt
+    cand = range(len(edges))
+    if len(edges) >= _RINGS_VECTOR_MIN_EDGES:
+        ex1, ey1, edx, edy, elen_sq = _polys_edge_arrays(polys)
+        ex2, ey2 = ex1 + edx, ey1 + edy
+
+        def _ccw(ax, ay, bx, by, cx, cy):
+            return (cy - ay) * (bx - ax) > (by - ay) * (cx - ax)
+        inter = ((_ccw(x1, y1, ex1, ey1, ex2, ey2) != _ccw(x2, y2, ex1, ey1, ex2, ey2))
+                 & (_ccw(x1, y1, x2, y2, ex1, ey1) != _ccw(x1, y1, x2, y2, ex2, ey2)))
+        sdx, sdy = x2 - x1, y2 - y1
+        slen_sq = sdx * sdx + sdy * sdy
+        d2 = np.minimum(
+            np.minimum(_pt_edges_d2(x1, y1, ex1, ey1, edx, edy, elen_sq),
+                       _pt_edges_d2(x2, y2, ex1, ey1, edx, edy, elen_sq)),
+            np.minimum(
+                _pt_edges_d2(ex1, ey1, np.float64(x1), np.float64(y1),
+                             np.float64(sdx), np.float64(sdy), np.float64(slen_sq)),
+                _pt_edges_d2(ex2, ey2, np.float64(x1), np.float64(y1),
+                             np.float64(sdx), np.float64(sdy), np.float64(slen_sq))))
+        d2 = np.where(inter, 0.0, d2)
+        m = d2.min()
+        cand = np.nonzero(d2 <= m + 1e-12 + 8 * np.spacing(m))[0].tolist()
+    for i in cand:
+        (ax, ay), (bx, by) = edges[i]
+        d, pt = _seg_nearest_to_edge(x1, y1, x2, y2, ax, ay, bx, by)
+        if d < best:
+            best, best_pt = d, pt
+            if d == 0.0:
+                break
     return best, best_pt
 
 
@@ -1080,7 +1154,8 @@ def filled_graphic_shapes(pcb_data) -> List[FilledGraphic]:
     return list(out.values())
 
 
-def filled_graphic_lift_nets(shape: FilledGraphic, own_pad_nets, footprints):
+def filled_graphic_lift_nets(shape: FilledGraphic, own_pad_nets, footprints,
+                             pad_net_overrides=None):
     """The nets a filled footprint shape's INTERIOR is lifted for (#1181): the
     one net its own pads give it, or a declared tie group's nets.
 
@@ -1097,7 +1172,8 @@ def filled_graphic_lift_nets(shape: FilledGraphic, own_pad_nets, footprints):
     if len(nets) <= 1:
         return frozenset(nets)
     fp = (footprints or {}).get(shape.owner_ref) if shape.owner_ref else None
-    tie = _net_tie_group_nets(fp, nets) if fp is not None else set()
+    tie = (_net_tie_group_nets(fp, nets, pad_net_overrides=pad_net_overrides)
+           if fp is not None else set())
     return frozenset(nets) if tie and nets <= tie else frozenset()
 
 
@@ -1557,7 +1633,7 @@ def graphic_item_label(seg) -> str:
     return f'Polygon({owner})' if owner else 'Graphic'
 
 
-def graphic_own_pad_nets(pcb_data):
+def graphic_own_pad_nets(pcb_data, pad_net_overrides=None):
     """`{id(graphic_segment): frozenset(net_ids)}` -- for each piece of copper
     a FOOTPRINT draws, the nets of that same footprint's pads it touches.
 
@@ -1598,15 +1674,18 @@ def graphic_own_pad_nets(pcb_data):
             continue
         hw = g.width / 2.0
         nets = set()
+        _cu_all = getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [g.layer]
         for pd in fp.pads:
-            if not pd.net_id:
+            pd_nid = (pad_net_overrides.get(id(pd), pd.net_id)
+                      if pad_net_overrides else pd.net_id)
+            if not pd_nid:
                 continue
-            lys = pd.layers or []
-            if g.layer not in lys and '*.Cu' not in lys:
+            lys = expand_pad_layers(pd.layers or [], _cu_all)
+            if g.layer not in lys:
                 continue
             if min(point_to_pad_distance(g.start_x, g.start_y, pd),
                    point_to_pad_distance(g.end_x, g.end_y, pd)) <= hw + 1e-6:
-                nets.add(pd.net_id)
+                nets.add(pd_nid)
         # A segment bridging pads of TWO DIFFERENT nets is lifted for BOTH
         # unless a declared tie says the short is intended -- and then each net
         # routes INTO it and they meet inside net-less copper, which KiCad
@@ -1618,7 +1697,7 @@ def graphic_own_pad_nets(pcb_data):
         # tie is the case KiCad itself exempts, so it still lifts; anything
         # else stays blocking, which is also the only answer that keeps this
         # generator no more permissive than the checker.
-        tie = _net_tie_group_nets(fp, nets)
+        tie = _net_tie_group_nets(fp, nets, pad_net_overrides=pad_net_overrides)
         if len(nets) > 1 and not (tie and nets <= tie):
             continue
         nets |= tie
@@ -1627,7 +1706,7 @@ def graphic_own_pad_nets(pcb_data):
     return out
 
 
-def _net_tie_group_nets(fp, touched):
+def _net_tie_group_nets(fp, touched, pad_net_overrides=None):
     """The tie-group nets to add for one piece of a NET TIE's own copper.
 
     A footprint declaring `(net_tie_pad_groups ...)` shorts those pads THROUGH
@@ -1658,7 +1737,12 @@ def _net_tie_group_nets(fp, touched):
     groups = getattr(fp, 'net_tie_groups', None) or []
     if not groups:
         return set()
-    by_number = {str(pd.pad_number): pd.net_id for pd in fp.pads if pd.net_id}
+    by_number = {}
+    for pd in fp.pads:
+        pd_nid = (pad_net_overrides.get(id(pd), pd.net_id)
+                  if pad_net_overrides else pd.net_id)
+        if pd_nid:
+            by_number[str(pd.pad_number)] = pd_nid
     group_nets = [{by_number[str(n)] for n in grp if str(n) in by_number}
                   for grp in groups]
     add = set()
@@ -3585,7 +3669,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             net_clearances: Optional[Dict[str, float]] = None,
             respect_edge_severity: bool = True,
             pcb_data: Optional[PCBData] = None,
-            baseline=None):
+            baseline=None,
+            clearance_margin_mm: Optional[float] = None):
     """Run DRC checks on the PCB file.
 
     Args:
@@ -3616,7 +3701,26 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             boards whose sibling .kicad_pro sets copper_edge_clearance severity to
             'ignore' -- matching the KiCad oracle, which runs no board-edge check
             there (#427). Pass False to force the check regardless of the setting.
+        clearance_margin_mm: An ABSOLUTE tolerance in mm for every clearance
+            grade of this run (pairs, copper-to-hole, hole-to-hole, board edge),
+            replacing ``clearance_margin``'s fraction (#1594).
+            ``KICAD_DRC_EPSILON_MM`` (0.0005) grades as KiCad does on every
+            class. None (default) = the fraction.
     """
+    if clearance_margin_mm is not None:
+        _cm_val = float(clearance_margin_mm)
+        if not (math.isfinite(_cm_val) and _cm_val >= 0.0):
+            raise ValueError(
+                f"clearance_margin_mm must be a non-negative finite number (got {clearance_margin_mm})"
+            )
+        _kw = dict(locals())
+        _kw.pop('clearance_margin_mm')
+        _kw.pop('_cm_val')
+        _tok = _ABS_MARGIN_MM.set(_cm_val)
+        try:
+            return run_drc(**_kw)
+        finally:
+            _ABS_MARGIN_MM.reset(_tok)
     # Board-edge clearance: the explicit/board value when set, else the fab
     # copper-to-edge floor (0.20, #439 -- the routers pin the edge up to it, so a
     # project-less final's copper is >=0.20 from the edge) or the copper clearance,
@@ -3818,17 +3922,31 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         return _coupled_cache[key]
 
     def _pad_pair_cl(pad, other_net: int, layer: str = None, other_pad=None,
-                     other_type: str = None) -> float:
-        eff = _pair_cl(pad.net_id, other_net)
+                     other_type: str = None, via=None) -> float:
+        base = _pair_cl(pad.net_id, other_net)
         if layer is not None:
-            eff = _layer_cl(layer, eff)
+            eff = _layer_cl(layer, base)
+            if other_type is not None:
+                _cv = _coupled_cl(pad.net_id, other_net, 'pad', other_type, (layer,))
+                if _cv is not None:
+                    eff = _cv
         else:
-            eff = _pads_cl(eff, pad, other_pad)
-        if other_type is not None:
-            _cv = _coupled_cl(pad.net_id, other_net, 'pad', other_type,
-                              (layer,) if layer is not None else _pad_copper(pad))
-            if _cv is not None:
-                eff = _cv
+            cu_layers = _pad_copper(pad)
+            if other_pad is not None:
+                _other_cu = set(_pad_copper(other_pad))
+                cu_layers = [l for l in cu_layers if l in _other_cu]
+            if via is not None:
+                cu_layers = [l for l in cu_layers if via_on_layer(via, l)]
+            if other_type is not None and _coupled_dr is not None and cu_layers:
+                vals = []
+                for l in cu_layers:
+                    _cv = _coupled_cl(pad.net_id, other_net, 'pad', other_type, (l,))
+                    vals.append(_cv if _cv is not None else _layer_cl(l, base))
+                eff = max(vals)
+            elif via is not None and cu_layers and _lcl:
+                eff = max(_layer_cl(l, base) for l in cu_layers)
+            else:
+                eff = _pads_cl(base, pad, other_pad)
         return _override_clr(eff, _board_min_clr, pad, other_pad)
 
     def _mark_required(v: dict, eff: float) -> dict:
@@ -3929,7 +4047,29 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     # Build spatial index for fast proximity queries
     if not quiet:
         print("Building spatial index...")
-    spatial_idx = SpatialIndex(cell_size=2.0)  # 2mm cells
+    _coupled_max = max(
+        (c['min'] for r in (getattr(_coupled_dr, 'rules', None) or ())
+         for c in (getattr(r, 'constraints', {}).get('clearance'),)
+         if isinstance(c, dict) and c.get('min') is not None),
+        default=0.0,
+    )
+    _max_via_r = max(((v.size or 0.0) for v in pcb_data.vias), default=0.0) / 2.0
+    _max_seg_hw = max(((s.width or 0.0) for s in pcb_data.segments), default=0.0) / 2.0
+    _max_pad_lc = max(
+        (_override_clr(0.0, _board_min_clr, p)
+         for ps in (pcb_data.pads_by_net or {}).values() for p in ps),
+        default=0.0,
+    )
+    _max_rule_clr = max(
+        clearance,
+        max((_lcl or {}).values(), default=0.0),
+        max((_ncl_by_id or {}).values(), default=0.0),
+        max((getattr(r, 'clearance_mm', 0.0) or 0.0 for r in (_track_rules or ())), default=0.0),
+        _coupled_max,
+        _max_pad_lc,
+    )
+    spatial_idx = SpatialIndex(
+        cell_size=max(2.0, _max_rule_clr + 2.0 * max(_max_via_r, _max_seg_hw) + 0.25))
 
     # Add all segments to spatial index
     for seg in pcb_data.segments:
@@ -4020,7 +4160,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 _rule_only = False
                 if _trule is not None:
                     _base = _pair_cl(net1, net2, layer=seg1.layer)
-                    _rule_only = (_eff - overlap) >= _base * (1 - clearance_margin)
+                    _rule_only = (_eff - overlap) >= _base - _grade_tol(_base, clearance_margin)
                 _v = {
                     'type': ('segment-segment-track-rule' if _rule_only
                              else 'segment-segment'),
@@ -4282,8 +4422,25 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             _x0, _y0, _x1, _y1 = _sh._bbox
             _shape_ok = matching_net_ids is None or _sh.net_id in matching_net_ids
             if len(_vxy) and _sh.layer in routing_layers:
-                _near = np.nonzero((_vxy[:, 0] >= _x0) & (_vxy[:, 0] <= _x1)
-                                   & (_vxy[:, 1] >= _y0) & (_vxy[:, 1] <= _y1))[0]
+                # For filled circles, a via whose center sits just outside the
+                # true radius can still overlap the circular disc between chord
+                # vertices, so expand the bbox prefilter by max via radius + clr.
+                _vpad = 0.0
+                _hw_circ = 0.0
+                if _sh.circle is not None:
+                    _hw_circ = max(
+                        ((getattr(m, 'drawn_width', None)
+                          if getattr(m, 'drawn_width', None) is not None
+                          else (getattr(m, 'width', 0.0) or 0.0))
+                         for m in (_sh.members or ())),
+                        default=0.0,
+                    ) / 2.0
+                    _vpad = (max((v.size or 0.0) for v in pcb_data.vias) / 2.0
+                             + _hw_circ
+                             + max(clearance, max((_lcl or {}).values(), default=0.0),
+                                   max((_ncl_by_id or {}).values(), default=0.0)) + 0.1)
+                _near = np.nonzero((_vxy[:, 0] >= _x0 - _vpad) & (_vxy[:, 0] <= _x1 + _vpad)
+                                   & (_vxy[:, 1] >= _y0 - _vpad) & (_vxy[:, 1] <= _y1 + _vpad))[0]
                 for _i in _near:
                     _v = pcb_data.vias[int(_i)]
                     if _v.net_id == _sh.net_id and _sh.net_id:
@@ -4293,12 +4450,20 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                     if not (_shape_ok or matching_net_ids is None
                             or _v.net_id in matching_net_ids):
                         continue
-                    if not _sh.contains(_v.x, _v.y):
-                        continue
                     _eff = _pair_cl(_v.net_id, _sh.net_id, layer=_sh.layer)
                     _r = (_v.size or 0.0) / 2.0
-                    _bd = _sh.boundary_distance(_v.x, _v.y)
-                    if _bd < _r + _hw + _eff - clearance_margin:
+                    _bd_tol = _grade_tol(_eff, clearance_margin)
+                    if _sh.circle is not None:
+                        _cx, _cy, _cr = _sh.circle
+                        _ov_fill = _eff + _r + (_cr + _hw_circ - math.hypot(_v.x - _cx, _v.y - _cy))
+                    elif _sh.contains(_v.x, _v.y):
+                        _ov_fill = _eff + _sh.boundary_distance(_v.x, _v.y) + _r
+                    else:
+                        continue
+                    if _ov_fill <= _bd_tol:
+                        continue
+                    if any(check_via_segment_overlap(_v, _m, _eff, clearance_margin)[0]
+                           for _m in _sh.members):
                         continue    # the stroke test reached it (flagged or waived)
                     if _graphic_pair_is_same_net(_g0, None, _sh.net_id, _v.net_id):
                         _own = _footprint_own_copper_owner(_g0, None, _sh.net_id, _v.net_id)
@@ -4311,7 +4476,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         'item2': graphic_item_label(_g0),
                         'net1': _name(_v.net_id), 'net2': _name(_sh.net_id),
                         'layer': _sh.layer,
-                        'overlap_mm': _eff + _bd + _r,
+                        'overlap_mm': _ov_fill,
                         'via_loc': (_v.x, _v.y),
                         'seg_loc': (_x0, _y0, _x1, _y1),
                         'inside_filled': True,
@@ -4341,7 +4506,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                                               _sh.members, _sh, frozenset())
                     _over, _c, _in = pad_graphic_piece_overlap(
                         _p, _piece, _eff, routing_layers)
-                    if not _in:
+                    if not _in or _over <= _grade_tol(_eff, clearance_margin):
                         continue
                     if _graphic_pair_is_same_net(_g0, None, _sh.net_id, _p.net_id):
                         _own = _footprint_own_copper_owner(_g0, None, _sh.net_id,
@@ -4367,10 +4532,21 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             _arr = _txy.get(_sh.layer)
             if _arr is None or not len(_arr):
                 continue
-            _near = np.nonzero((np.maximum(_arr[:, 0], _arr[:, 2]) >= _x0)
-                               & (np.minimum(_arr[:, 0], _arr[:, 2]) <= _x1)
-                               & (np.maximum(_arr[:, 1], _arr[:, 3]) >= _y0)
-                               & (np.minimum(_arr[:, 1], _arr[:, 3]) <= _y1))[0]
+            _tpad = 0.0
+            _hw_circ_t = 0.0
+            if _sh.circle is not None:
+                _hw_circ_t = max(
+                    ((getattr(m, 'drawn_width', None)
+                      if getattr(m, 'drawn_width', None) is not None
+                      else (getattr(m, 'width', 0.0) or 0.0))
+                     for m in (_sh.members or ())),
+                    default=0.0,
+                ) / 2.0
+                _tpad = _max_seg_hw + _hw_circ_t + _max_rule_clr + 0.1
+            _near = np.nonzero((np.maximum(_arr[:, 0], _arr[:, 2]) >= _x0 - _tpad)
+                               & (np.minimum(_arr[:, 0], _arr[:, 2]) <= _x1 + _tpad)
+                               & (np.maximum(_arr[:, 1], _arr[:, 3]) >= _y0 - _tpad)
+                               & (np.minimum(_arr[:, 1], _arr[:, 3]) <= _y1 + _tpad))[0]
             for _i in _near:
                 _t = _tracks_by_layer[_sh.layer][int(_i)]
                 if _t.net_id == _sh.net_id and _sh.net_id:
@@ -4378,16 +4554,36 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 if not (_shape_ok or matching_net_ids is None
                         or _t.net_id in matching_net_ids):
                     continue
-                _mx, _my = (_t.start_x + _t.end_x) / 2.0, (_t.start_y + _t.end_y) / 2.0
-                _pin = next(((px, py) for px, py in ((_t.start_x, _t.start_y),
-                                                     (_t.end_x, _t.end_y), (_mx, _my))
-                             if _sh.contains(px, py)), None)
-                if _pin is None:
-                    continue
-                _eff, _trule = _track_pair_cl(_t.net_id, _sh.net_id, layer=_sh.layer)
-                if any(check_segment_overlap(_t, _m, _eff, clearance_margin)[0]
-                       for _m in _sh.members):
-                    continue        # the stroke test reached it (flagged or waived)
+                if _sh.circle is not None:
+                    _cx, _cy, _cr = _sh.circle
+                    _eff, _trule = _track_pair_cl(_t.net_id, _sh.net_id, layer=_sh.layer)
+                    _d_tc = point_to_segment_distance(
+                        _cx, _cy, _t.start_x, _t.start_y, _t.end_x, _t.end_y)
+                    _ov_t = _eff + (_t.width or 0.0) / 2.0 + (_cr + _hw_circ_t - _d_tc)
+                    if _ov_t <= _grade_tol(_eff, clearance_margin):
+                        continue
+                    if any(check_segment_overlap(_t, _m, _eff, clearance_margin)[0]
+                           for _m in _sh.members):
+                        continue
+                    _dx, _dy = _t.end_x - _t.start_x, _t.end_y - _t.start_y
+                    _l2 = _dx * _dx + _dy * _dy
+                    _u = max(0.0, min(1.0, ((_cx - _t.start_x) * _dx + (_cy - _t.start_y) * _dy) / _l2)) if _l2 > 1e-18 else 0.0
+                    _pin = (_t.start_x + _u * _dx, _t.start_y + _u * _dy)
+                else:
+                    _mx, _my = (_t.start_x + _t.end_x) / 2.0, (_t.start_y + _t.end_y) / 2.0
+                    _contained = [(px, py) for px, py in ((_t.start_x, _t.start_y),
+                                                          (_t.end_x, _t.end_y), (_mx, _my))
+                                  if _sh.contains(px, py)]
+                    if not _contained:
+                        continue
+                    _pin = max(_contained, key=lambda pt: _sh.boundary_distance(*pt))
+                    _eff, _trule = _track_pair_cl(_t.net_id, _sh.net_id, layer=_sh.layer)
+                    if any(check_segment_overlap(_t, _m, _eff, clearance_margin)[0]
+                           for _m in _sh.members):
+                        continue        # the stroke test reached it (flagged or waived)
+                    _ov_t = _eff + _sh.boundary_distance(*_pin) + _t.width / 2.0
+                    if _ov_t <= _grade_tol(_eff, clearance_margin):
+                        continue
                 if _graphic_pair_is_same_net(_g0, _t, _sh.net_id, _t.net_id):
                     _own = _footprint_own_copper_owner(_g0, _t, _sh.net_id, _t.net_id)
                     if _own:
@@ -4400,7 +4596,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                     'item1': '', 'item2': graphic_item_label(_g0),
                     'no_net': _t.net_id == 0 or _sh.net_id == 0,
                     'layer': _sh.layer,
-                    'overlap_mm': _eff + _sh.boundary_distance(*_pin) + _t.width / 2.0,
+                    'overlap_mm': _ov_t,
                     'loc1': (_t.start_x, _t.start_y, _t.end_x, _t.end_y),
                     'loc2': (_x0, _y0, _x1, _y1),
                     'closest_pt1': _pin, 'closest_pt2': _pin,
@@ -4428,10 +4624,23 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 continue
             via_via_checked.add(pair_key)
 
-            _eff = _stack_cl(_pair_cl(net1, net2) if net1 != net2 else clearance)
-            _cv = _coupled_cl(net1, net2, 'via', 'via', _board_copper)
-            if _cv is not None:
-                _eff = _cv
+            _base = _pair_cl(net1, net2) if net1 != net2 else clearance
+            _shared_cu = [l for l in _board_copper
+                          if via_on_layer(via1, l) and via_on_layer(via2, l)]
+            if _board_copper and not _shared_cu:
+                continue
+            if net1 != net2 and _coupled_dr is not None and _shared_cu:
+                _vals = []
+                for _l in _shared_cu:
+                    _cv = _coupled_cl(net1, net2, 'via', 'via', (_l,))
+                    if _cv is None:
+                        _cv = _coupled_cl(net2, net1, 'via', 'via', (_l,))
+                    _vals.append(_cv if _cv is not None else _layer_cl(_l, _base))
+                _eff = max(_vals)
+            elif _shared_cu and _lcl:
+                _eff = max(_layer_cl(_l, _base) for _l in _shared_cu)
+            else:
+                _eff = _stack_cl(_base)
             has_violation, overlap = check_via_via_overlap(via1, via2, _eff, clearance_margin)
             if has_violation:
                 net1_name = pcb_data.nets.get(net1, None)
@@ -4533,7 +4742,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 if not via_net_matches and not pad_net_matches:
                     continue
 
-                _eff = _pad_pair_cl(pad, via_net, other_type='via')
+                _eff = _pad_pair_cl(pad, via_net, other_type='via', via=via)
                 has_violation, overlap = check_pad_via_overlap(
                     pad, via, _eff, routing_layers, clearance_margin
                 )
@@ -4641,7 +4850,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 vmatch = None
             else:
                 vmatch = np.array([v.net_id in matching_via_nets for v in all_vias], dtype=bool)
-            tolerance = hole_to_hole_clearance * 0.05
+            tolerance = _grade_tol(hole_to_hole_clearance, clearance_margin)
             for i in range(nv - 1):
                 required = vdrill[i] / 2 + vdrill[i + 1:] / 2 + hole_to_hole_clearance
                 actual = np.sqrt((vx[i] - vx[i + 1:]) ** 2 + (vy[i] - vy[i + 1:]) ** 2)
@@ -4702,7 +4911,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 pmatch = None
             else:
                 pmatch = np.array([pn in matching_pad_nets for pn in th_pad_nets], dtype=bool)
-            tolerance = hole_to_hole_clearance * 0.05
+            tolerance = _grade_tol(hole_to_hole_clearance, clearance_margin)
             for via in all_vias:
                 via_matches = matching_via_nets is None or via.net_id in matching_via_nets
                 required = prad + via.drill / 2 + hole_to_hole_clearance
@@ -5084,13 +5293,14 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             # +3V3 taps graze 0.008/0.020mm, below the 0.025mm margin, but are
             # pad-covered -- they were silently margin-dropped and left their kicad
             # findings orphaned as false-negative alarms).
-            if use_poly:
-                s_viol, s_overlap, s_edge = check_segment_board_edge_poly(
-                    seg, edge_rings, edge_outer, edge_cutouts,
-                    effective_board_edge_clearance, 0.0)
-            else:
-                s_viol, s_overlap, s_edge = check_segment_board_edge(
-                    seg, board_bounds, effective_board_edge_clearance, 0.0)
+            with _strict_margin_probe():
+                if use_poly:
+                    s_viol, s_overlap, s_edge = check_segment_board_edge_poly(
+                        seg, edge_rings, edge_outer, edge_cutouts,
+                        effective_board_edge_clearance, 0.0)
+                else:
+                    s_viol, s_overlap, s_edge = check_segment_board_edge(
+                        seg, board_bounds, effective_board_edge_clearance, 0.0)
             if not s_viol:
                 continue  # no sub-rule edge graze at all
             net_name = pcb_data.nets.get(seg.net_id, None)
@@ -5198,13 +5408,14 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 continue
             # One STRICT check; the margined verdict is derived from it (same
             # distances, different tolerance -- avoids a second ring scan).
-            if use_poly:
-                s_viol, s_overlap, s_edge = check_via_board_edge_poly(
-                    via, edge_rings, edge_outer, edge_cutouts,
-                    effective_board_edge_clearance, 0.0)
-            else:
-                s_viol, s_overlap, s_edge = check_via_board_edge(
-                    via, board_bounds, effective_board_edge_clearance, 0.0)
+            with _strict_margin_probe():
+                if use_poly:
+                    s_viol, s_overlap, s_edge = check_via_board_edge_poly(
+                        via, edge_rings, edge_outer, edge_cutouts,
+                        effective_board_edge_clearance, 0.0)
+                else:
+                    s_viol, s_overlap, s_edge = check_via_board_edge(
+                        via, board_bounds, effective_board_edge_clearance, 0.0)
             has_violation = s_viol and (
                 s_edge == "off-board"
                 or s_overlap > _grade_tol(effective_board_edge_clearance, clearance_margin))
@@ -5740,8 +5951,18 @@ if __name__ == "__main__":
                              f'(0 = auto: the project\'s min_hole_clearance, else '
                              f'the {defaults.NPTH_TO_TRACK_CLEARANCE} fab floor). '
                              f'Raises the floor, never lowers it.')
-    parser.add_argument('--clearance-margin', type=float, default=0.05,
-                        help='Fraction of clearance to use as tolerance (default: 0.05 = 5%%). Violations smaller than clearance*margin are ignored.')
+    _margin = parser.add_mutually_exclusive_group()
+    _margin.add_argument('--clearance-margin', type=float, default=0.05,
+                         help='Fraction of clearance to use as tolerance (default: 0.05 = 5%%). Violations smaller than clearance*margin are ignored.')
+    _margin.add_argument('--clearance-margin-mm', type=float, default=None,
+                         metavar='MM',
+                         help=f'An ABSOLUTE tolerance in mm for every clearance '
+                              f'grade, instead of --clearance-margin\'s fraction '
+                              f'(#1594). KiCad\'s own is {KICAD_DRC_EPSILON_MM:g} '
+                              f'(500 nm) on every pair, so '
+                              f'--clearance-margin-mm {KICAD_DRC_EPSILON_MM:g} '
+                              f'grades as KiCad does on every net class, which '
+                              f'no single fraction can.')
     parser.add_argument('--nets', '-n', nargs='+', default=None,
                         help='Optional net name patterns to focus on (fnmatch wildcards supported, e.g., "*lvds*")')
     parser.add_argument('--debug-lines', '-d', action='store_true',
@@ -5797,6 +6018,11 @@ if __name__ == "__main__":
     # same code as "violations found" (pre-push review).
     if args.baseline and not os.path.isfile(args.baseline):
         parser.error('--baseline: no such board file: %s' % args.baseline)
+    if args.clearance_margin_mm is not None and not (
+        math.isfinite(args.clearance_margin_mm) and args.clearance_margin_mm >= 0
+    ):
+        parser.error('--clearance-margin-mm: must be a non-negative finite number of mm '
+                     '(got %s)' % args.clearance_margin_mm)
     set_default_fab_tier(*fab_tier_from_args(args))
 
     # Grade at the clearance the board was actually routed to. When -c is not
@@ -5983,6 +6209,15 @@ if __name__ == "__main__":
               f"{max(args.clearance or 0.0, args.hole_clearance):.4g} mm to "
               f"NPTH holes only. Via drills and ordinary plated holes are "
               f"not graded against it, unlike KiCad's hole_clearance)")
+        if args.clearance_margin_mm is not None:
+            print(f"Clearance tolerance: {args.clearance_margin_mm:g} mm on every "
+                  f"pair (--clearance-margin-mm; KiCad's own is "
+                  f"{KICAD_DRC_EPSILON_MM:g})")
+        else:
+            print(f"Clearance tolerance: {100 * args.clearance_margin:g}% of each "
+                  f"pair's clearance (--clearance-margin {args.clearance_margin:g}; "
+                  f"KiCad's own is an absolute {KICAD_DRC_EPSILON_MM:g} mm, "
+                  f"--clearance-margin-mm)")
 
     violations = run_drc(args.pcb, args.clearance, args.nets, args.debug_lines, args.quiet,
                          args.hole_to_hole_clearance, args.board_edge_clearance,
@@ -5995,7 +6230,8 @@ if __name__ == "__main__":
                          size_margin=args.size_margin,
                          check_pad_edge=args.check_pad_edge,
                          net_clearances=net_clearances,
-                         baseline=args.baseline)
+                         baseline=args.baseline,
+                         clearance_margin_mm=args.clearance_margin_mm)
     if args.render and any(not v.get('accepted') for v in violations):
         render_violation_panels(args.pcb, violations, args.render)
     if args.json:
@@ -6026,6 +6262,7 @@ if __name__ == "__main__":
             'graded_at': {
                 'clearance': args.clearance,
                 'clearance_margin': args.clearance_margin,
+                'clearance_margin_mm': args.clearance_margin_mm,
                 'hole_to_hole_clearance': args.hole_to_hole_clearance,
                 # #1038: copper-to-hole, as graded (the NPTH track arm uses
                 # max(clearance, NPTH fab floor, this)), and where it came
