@@ -1701,6 +1701,124 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     }
 
 
+# Cache edge-list -> int64 (E, 2) numpy conversion across calls to
+# analyze_conn_excluding on the same graph. Cleanup passes probe one graph
+# hundreds of times with different exclusions; converting the list once avoids
+# turning the Rust call into a Python-list-to-array loop. The entry holds the
+# original list and a shallow snapshot of its elements so id() reuse, appends,
+# or same-length in-place edits cannot return a stale array.
+from collections import OrderedDict as _OrderedDict
+
+_EDGES_NP_CACHE: "_OrderedDict[int, tuple]" = _OrderedDict()
+_EDGES_NP_CAP = 32
+
+
+def _edges_array(edges, np_mod):
+    if isinstance(edges, np_mod.ndarray):
+        if edges.size == 0:
+            return np_mod.empty((0, 2), dtype=np_mod.int64)
+        return np_mod.ascontiguousarray(edges, dtype=np_mod.int64)
+    eid = id(edges)
+    entry = _EDGES_NP_CACHE.get(eid)
+    if entry is not None and entry[0] is edges:
+        try:
+            same = (entry[1] == edges)
+        except ValueError:
+            same = False
+        if same:
+            _EDGES_NP_CACHE.move_to_end(eid)
+            return entry[2]
+    if len(edges) == 0:
+        arr = np_mod.empty((0, 2), dtype=np_mod.int64)
+    else:
+        arr = np_mod.asarray(edges, dtype=np_mod.int64)
+    # Only cache when every row is an immutable tuple of 2 ints so in-place
+    # mutation of mutable inner rows (e.g. edges=[[0, 1]]) can never return a
+    # stale array.
+    if isinstance(edges, (list, tuple)) and all(
+        type(row) is tuple and len(row) == 2
+        and type(row[0]) is int and type(row[1]) is int
+        for row in edges
+    ):
+        snap = tuple(edges) if isinstance(edges, tuple) else list(edges)
+        if eid not in _EDGES_NP_CACHE and len(_EDGES_NP_CACHE) >= _EDGES_NP_CAP:
+            _EDGES_NP_CACHE.popitem(last=False)
+        _EDGES_NP_CACHE[eid] = (edges, snap, arr)
+        _EDGES_NP_CACHE.move_to_end(eid)
+    return arr
+
+
+def _analyze_conn_labels(graph, excl, excluded, excluded_vias,
+                         component_labels, np_mod):
+    """Fast path for analyze_conn_excluding(return_uf=False) using the Rust
+    component_labels kernel. Mirrors the exact pad deduplication and picks the
+    main root as the first-seen pad component with the most pads -- so the
+    result equals the Python union-find's exactly. Returns None to fall back to
+    sparse Python UnionFind if a legacy graph has huge sparse IDs."""
+    pad_ids = graph['pad_ids']
+    pad_locations = graph['pad_locations']
+    if not pad_ids:
+        return {'connected': True, 'num_components': 0, 'disconnected_pads': [],
+                'num_copper_components': 0}
+    queries = list(pad_ids)
+    n_pads = len(queries)
+    for j, vid in graph.get('via_index_repr', {}).items():
+        if j not in excluded_vias:
+            queries.append(vid)
+    n_segs_total = graph.get('num_segments', 0)
+    for i_ in range(n_segs_total):
+        if i_ not in excluded:
+            queries.append(2 * i_)
+    try:
+        edges_arr = _edges_array(graph['edges'], np_mod)
+    except OverflowError:
+        return None
+    num_points = graph.get('num_points')
+    if num_points is None:
+        # Legacy/synthetic graphs that omit num_points: infer from queries and
+        # edges only (an out-of-range exclusion cannot affect any query/edge).
+        mx = max(queries) if queries else -1
+        if len(edges_arr):
+            if int(edges_arr.min()) < 0:
+                return None
+            mx = max(mx, int(edges_arr.max()))
+        if queries and min(queries) < 0:
+            return None
+        num_points = mx + 1
+    if num_points < 0 or num_points > 0xFFFFFFFF:
+        return None
+    # Guard against sparse graphs (whether num_points is explicit or inferred)
+    # that would allocate huge dense Rust vectors vs tiny Python UnionFind.
+    if num_points > max(65536, 4 * (len(edges_arr) + len(queries) + 1)):
+        return None
+    # Drop out-of-range exclusions (a caller may pass segment indices beyond
+    # the graph's num_points, which the Python UF quietly ignores).
+    excl_in = [x for x in excl if 0 <= x < num_points]
+    labels = component_labels(
+        num_points,
+        edges_arr,
+        np_mod.asarray(excl_in, dtype=np_mod.int64),
+        np_mod.asarray(queries, dtype=np_mod.int64),
+    ).tolist()
+    pad_labels = labels[:n_pads]
+    root_counts = defaultdict(int)
+    for r in pad_labels:
+        root_counts[r] += 1
+    main_root = max(root_counts.keys(), key=lambda r: root_counts[r])
+    disconnected = []
+    seen_pads = set()
+    for lab, loc in zip(pad_labels, pad_locations):
+        if lab != main_root:
+            pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+            if pad_key not in seen_pads:
+                seen_pads.add(pad_key)
+                disconnected.append(loc)
+    return {'connected': len(root_counts) == 1,
+            'num_components': len(root_counts),
+            'disconnected_pads': disconnected,
+            'num_copper_components': len(set(labels))}
+
+
 def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
                            excluded_via_indices=(), return_uf: bool = False) -> Dict:
     """Re-evaluate net connectivity from a prebuilt graph (check_net_connectivity
@@ -1725,8 +1843,9 @@ def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
     never the case on a plane net with zones + many segments per layer. Callers
     that need a hard guarantee should equivalence-check against a real recompute.
     """
+    excluded = set(excluded_seg_indices)
     excl = set()
-    for i in excluded_seg_indices:
+    for i in excluded:
         excl.add(2 * i)
         excl.add(2 * i + 1)
     excluded_vias = set(excluded_via_indices)
@@ -1737,6 +1856,31 @@ def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
                              'via point ids, so a via cannot be excluded')
         for j in excluded_vias:
             excl.update(vpids.get(j, ()))
+    if not return_uf:
+        component_labels = None
+        np_mod = None
+        _get_kernels = None
+        try:
+            import numpy as np_mod
+        except ModuleNotFoundError as exc:
+            if exc.name != 'numpy':
+                raise
+        if np_mod is not None:
+            try:
+                from routing_utils import _kernels as _get_kernels
+            except ModuleNotFoundError as exc:
+                if exc.name != 'routing_utils':
+                    raise
+        if _get_kernels is not None:
+            mod = _get_kernels()
+            if mod is not None:
+                component_labels = getattr(mod, 'component_labels', None)
+        if component_labels is not None and np_mod is not None:
+            fast_res = _analyze_conn_labels(
+                graph, excl, excluded, excluded_vias,
+                component_labels, np_mod)
+            if fast_res is not None:
+                return fast_res
     uf = UnionFind()
     for a, b in graph['edges']:
         if a in excl or b in excl:
@@ -1757,7 +1901,6 @@ def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
     # on, but never RETURNED -- so the island gate in collapse_strict_redundant
     # and check_weird compared the .get() default 1 against itself and could
     # never fire.)
-    excluded = set(excluded_seg_indices)
     copper_roots = set(unique_roots)
     for j, vid in graph.get('via_index_repr', {}).items():
         if j in excluded_vias:

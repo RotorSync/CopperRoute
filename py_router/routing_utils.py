@@ -493,6 +493,58 @@ _CIRCLE_OFFSETS_CACHE: Dict[Tuple[int, float], "np.ndarray"] = {}
 # stores nm integers so a sub-nm violation is not even representable.
 GRID_TIE_EPS = 1e-6
 
+# Lazy handle to the Rust geometry_kernels functions (none loaded until a cache
+# miss needs them, so processes that never build obstacles pay nothing).
+_GRID_ROUTER_UNLOADED = object()
+_GRID_ROUTER = _GRID_ROUTER_UNLOADED
+
+
+def _is_f64_capsule_args(*vals) -> bool:
+    """True when every scalar uses exact f64 arithmetic matching _capsule_mask
+    (Python float, np.float64, or small Python int whose endpoint differences
+    and squared length fit exact IEEE-754 53-bit precision: |v| <= 2^25).
+    Large Python ints and narrow NumPy scalars stay on _capsule_mask with a
+    type-tagged cache key."""
+    for v in vals:
+        t = type(v)
+        if t is float or t is np.float64:
+            continue
+        if t is int and -33554432 <= v <= 33554432:
+            continue
+        return False
+    return True
+
+
+def _kernels():
+    """Return the compiled grid_router module (with geometry_kernels), or None
+    if the optional extension module itself is absent. Unexpected initialization
+    errors or missing transitive dependencies propagate."""
+    global _GRID_ROUTER
+    if _GRID_ROUTER is _GRID_ROUTER_UNLOADED:
+        # The extension lives in rust_router/; put it on the path the way
+        # obstacle_map does, so callers that never import a routing module
+        # (check_connected, the cleanup passes, tests) can load it too.
+        import os
+        import sys
+        rust_dir = os.path.abspath(os.path.join(
+            os.path.dirname(__file__), '..', 'rust_router'))
+        if rust_dir not in sys.path:
+            sys.path.insert(0, rust_dir)
+        try:
+            import rust_alloc  # noqa: F401  # issue #419: before grid_router loads
+        except ModuleNotFoundError as exc:
+            if exc.name != 'rust_alloc':
+                raise
+        try:
+            import grid_router
+        except ModuleNotFoundError as exc:
+            if exc.name == 'grid_router':
+                _GRID_ROUTER = None
+                return None
+            raise
+        _GRID_ROUTER = grid_router
+    return _GRID_ROUTER
+
 
 def _capsule_mask(x1: float, y1: float, x2: float, y2: float,
                   margin: float, grid_step: float):
@@ -553,27 +605,37 @@ def segment_blocked_spans(x1: float, y1: float, x2: float, y2: float,
     Read-only and shared, exactly like the cell form.
     """
     global _SEG_SPAN_ROWS
-    key = (x1, y1, x2, y2, margin, grid_step)
+    f64_ok = _is_f64_capsule_args(x1, y1, x2, y2, margin, grid_step)
+    key = ((x1, y1, x2, y2, margin, grid_step) if f64_ok else (
+        'typed',
+        type(x1), x1, type(y1), y1, type(x2), x2,
+        type(y2), y2, type(margin), margin, type(grid_step), grid_step,
+    ))
     cached = _SEG_SPAN_CACHE.get(key)
     if cached is not None:
         _SEG_SPAN_CACHE.move_to_end(key)
         return cached
-    xs, ys, _gxg, _gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
-    any_col = mask.any(axis=1)
-    sel = np.flatnonzero(any_col)
-    if sel.size:
-        lo = mask.argmax(axis=1)[sel]
-        hi = mask.shape[1] - 1 - mask[:, ::-1].argmax(axis=1)[sel]
-        out = np.empty((sel.size, 3), dtype=np.int32)
-        out[:, 0] = xs[sel]
-        out[:, 1] = ys[lo]
-        out[:, 2] = ys[hi]
-        # Convexity says each column is contiguous; verify rather than trust,
-        # because a non-contiguous column would silently BLOCK EXTRA cells.
-        if int((out[:, 2] - out[:, 1] + 1).sum()) != int(mask.sum()):
-            raise AssertionError("capsule column not contiguous")
+    mod = _kernels() if f64_ok else None
+    fn = getattr(mod, 'capsule_spans', None) if mod is not None else None
+    if fn is not None:
+        out = fn(x1, y1, x2, y2, margin, grid_step, GRID_TIE_EPS)
     else:
-        out = np.empty((0, 3), dtype=np.int32)
+        xs, ys, _gxg, _gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
+        any_col = mask.any(axis=1)
+        sel = np.flatnonzero(any_col)
+        if sel.size:
+            lo = mask.argmax(axis=1)[sel]
+            hi = mask.shape[1] - 1 - mask[:, ::-1].argmax(axis=1)[sel]
+            out = np.empty((sel.size, 3), dtype=np.int32)
+            out[:, 0] = xs[sel]
+            out[:, 1] = ys[lo]
+            out[:, 2] = ys[hi]
+            # Convexity says each column is contiguous; verify rather than trust,
+            # because a non-contiguous column would silently BLOCK EXTRA cells.
+            if int((out[:, 2] - out[:, 1] + 1).sum()) != int(mask.sum()):
+                raise AssertionError("capsule column not contiguous")
+        else:
+            out = np.empty((0, 3), dtype=np.int32)
     out.setflags(write=False)
     _SEG_SPAN_CACHE[key] = out
     _SEG_SPAN_ROWS += len(out)
@@ -604,15 +666,25 @@ def segment_blocked_cells_array(x1: float, y1: float, x2: float, y2: float,
     mutate it.
     """
     global _SEG_CAPSULE_ROWS
-    key = (x1, y1, x2, y2, margin, grid_step)
+    f64_ok = _is_f64_capsule_args(x1, y1, x2, y2, margin, grid_step)
+    key = ((x1, y1, x2, y2, margin, grid_step) if f64_ok else (
+        'typed',
+        type(x1), x1, type(y1), y1, type(x2), x2,
+        type(y2), y2, type(margin), margin, type(grid_step), grid_step,
+    ))
     cached = _SEG_CAPSULE_CACHE.get(key)
     if cached is not None:
         _SEG_CAPSULE_CACHE.move_to_end(key)
         return cached
-    _xs, _ys, gxg, gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
-    out = np.empty((int(mask.sum()), 2), dtype=np.int32)
-    out[:, 0] = gxg[mask]
-    out[:, 1] = gyg[mask]
+    mod = _kernels() if f64_ok else None
+    fn = getattr(mod, 'capsule_cells', None) if mod is not None else None
+    if fn is not None:
+        out = fn(x1, y1, x2, y2, margin, grid_step, GRID_TIE_EPS)
+    else:
+        _xs, _ys, gxg, gyg, mask = _capsule_mask(x1, y1, x2, y2, margin, grid_step)
+        out = np.empty((int(mask.sum()), 2), dtype=np.int32)
+        out[:, 0] = gxg[mask]
+        out[:, 1] = gyg[mask]
     out.setflags(write=False)
     _SEG_CAPSULE_CACHE[key] = out
     _SEG_CAPSULE_ROWS += len(out)
