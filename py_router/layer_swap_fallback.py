@@ -292,14 +292,7 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
     else:
         endpoints_by_layer = stub_endpoints_by_layer
 
-    # Track all accumulated modifications from layer swaps (even if routing fails)
-    accumulated_mods = []
-    accumulated_vias = []
-
     for side, endpoints, initial_layer in sides_to_try:
-        # Track current layer (changes after each failed swap since we don't revert)
-        current_layer = initial_layer
-
         # Determine correct net_ids to use for looking up stubs in pcb_data
         # After target swap, TARGET stubs have the swap partner's net_ids in pcb_data
         lookup_p_net_id = pair.p_net_id
@@ -316,26 +309,25 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
 
         # Try candidate layers ordered by how open they are around this terminal,
         # preferring non-plane (signal) layers over plane layers (issue #121).
-        # The terminal's own layer may be fully blocked (dense pad row, congested
-        # outer layer) while an inner layer is wide open - via the pair P/N down
-        # there instead of failing to launch.
+        # Each trial starts from initial_layer and is reverted cleanly on failure
+        # so failed escape trials never leak orphaned vias onto the board.
         term_cx = (endpoints[0][5] + endpoints[0][7]) / 2
         term_cy = (endpoints[0][6] + endpoints[0][8]) / 2
         candidate_layers = rank_fallback_layers(
-            config, pcb_data, diff_pair_base_obstacles, term_cx, term_cy, current_layer)
+            config, pcb_data, diff_pair_base_obstacles, term_cx, term_cy, initial_layer)
         for candidate_layer in candidate_layers:
-            if candidate_layer == current_layer:
+            if candidate_layer == initial_layer:
                 continue
 
-            # Get fresh stub info on current layer (may have changed from previous swap)
+            # Get fresh stub info on initial_layer (always restored between trials)
             # Use lookup_*_net_id which may be swap partner's for target stubs with target swap
             p_stub = get_stub_info(pcb_data, lookup_p_net_id,
-                                   endpoints[0][5], endpoints[0][6], current_layer)
+                                   endpoints[0][5], endpoints[0][6], initial_layer)
             n_stub = get_stub_info(pcb_data, lookup_n_net_id,
-                                   endpoints[0][7], endpoints[0][8], current_layer)
+                                   endpoints[0][7], endpoints[0][8], initial_layer)
 
             if not p_stub or not n_stub:
-                print(f"    Could not get stub info for {side} side on {current_layer}")
+                print(f"    Could not get stub info for {side} side on {initial_layer}")
                 break  # Can't continue with this side
 
             # Validate swap
@@ -363,8 +355,8 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
                 print(f"    {side} swap to {candidate_layer}: overlaps existing copper on {candidate_layer}")
                 continue
 
-            # Apply the swap
-            print(f"    Applying fallback {side} swap: {current_layer} -> {candidate_layer}")
+            # Apply the swap (reversible trial -- reverted if routing + rip-up fail)
+            print(f"    Applying fallback {side} swap: {initial_layer} -> {candidate_layer}")
             vias1, mods1 = apply_stub_layer_switch(pcb_data, p_stub, candidate_layer, config, debug=False)
             vias2, mods2 = apply_stub_layer_switch(pcb_data, n_stub, candidate_layer, config, debug=False)
             all_mods = mods1 + mods2
@@ -385,13 +377,6 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
                       f"can't shrink to fab floor")
                 break
 
-            # Note: No net_id translation needed - we looked up stubs with the correct
-            # net_ids (swap partner's for target side), so modifications are recorded correctly
-
-            # Accumulate modifications (even if routing fails, segments are changed)
-            accumulated_mods.extend(all_mods)
-            accumulated_vias.extend(all_vias)
-
             # Rebuild obstacles and retry, on the map the main diff-pair loop
             # builds (ripped ghosts, free vias, cross-layer tracks included).
             retry_obstacles, unrouted_stubs = _pair_map(pair)
@@ -399,17 +384,19 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
             retry_result = route_diff_pair_with_obstacles(pcb_data, pair, config, retry_obstacles, base_obstacles, unrouted_stubs)
 
             if retry_result and not retry_result.get('failed') and not retry_result.get('probe_blocked'):
-                # SUCCESS - track vias and mods for file writing
-                all_swap_vias.extend(accumulated_vias)
-                all_segment_modifications.extend(accumulated_mods)
+                # SUCCESS - commit ONLY this trial's vias and mods for file writing
+                all_swap_vias.extend(all_vias)
+                all_segment_modifications.extend(all_mods)
+                _refresh_map(working_obstacles, net_obstacles_cache,
+                             pcb_data, config, [lookup_p_net_id, lookup_n_net_id])
 
                 # Update stubs_by_layer to reflect the layer change (for subsequent fallbacks)
                 if stubs_by_layer is not None:
                     combined_segments = p_stub.segments + n_stub.segments
                     # Remove from old layer
-                    if current_layer in stubs_by_layer:
-                        stubs_by_layer[current_layer] = [
-                            s for s in stubs_by_layer[current_layer] if s[0] != pair_name
+                    if initial_layer in stubs_by_layer:
+                        stubs_by_layer[initial_layer] = [
+                            s for s in stubs_by_layer[initial_layer] if s[0] != pair_name
                         ]
                     # Add to new layer
                     if candidate_layer not in stubs_by_layer:
@@ -443,13 +430,17 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
                         obstacle_cache=obstacle_cache
                     )
 
-                    # Filter to rippable blockers
+                    # Filter to rippable diff-pair blockers (the reroute loop below
+                    # only reroutes diff-pair victims; ripping a single-ended net
+                    # would leave its copper gone while returning success).
                     rippable_blockers = []
                     seen_canonical_ids = set()
                     for b in blockers:
-                        if b.net_id in routed_results and not rip_refusal(
-                                pcb_data, b.net_id, "diff-pair fallback rip",
-                                diff_pair_by_net_id):
+                        if (b.net_id in diff_pair_by_net_id
+                                and b.net_id in routed_results
+                                and not rip_refusal(
+                                    pcb_data, b.net_id, "diff-pair fallback rip",
+                                    diff_pair_by_net_id)):
                             canonical = get_canonical_net_id(b.net_id, diff_pair_by_net_id)
                             if canonical not in seen_canonical_ids:
                                 seen_canonical_ids.add(canonical)
@@ -550,14 +541,16 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
                                             break
 
                                 if all_ripped_rerouted:
-                                    # SUCCESS
-                                    all_swap_vias.extend(accumulated_vias)
-                                    all_segment_modifications.extend(accumulated_mods)
+                                    # SUCCESS - commit ONLY this trial's vias and mods
+                                    all_swap_vias.extend(all_vias)
+                                    all_segment_modifications.extend(all_mods)
+                                    _refresh_map(working_obstacles, net_obstacles_cache,
+                                                 pcb_data, config, [lookup_p_net_id, lookup_n_net_id])
                                     if stubs_by_layer is not None:
                                         combined_segments = p_stub.segments + n_stub.segments
-                                        if current_layer in stubs_by_layer:
-                                            stubs_by_layer[current_layer] = [
-                                                s for s in stubs_by_layer[current_layer] if s[0] != pair_name
+                                        if initial_layer in stubs_by_layer:
+                                            stubs_by_layer[initial_layer] = [
+                                                s for s in stubs_by_layer[initial_layer] if s[0] != pair_name
                                             ]
                                         if candidate_layer not in stubs_by_layer:
                                             stubs_by_layer[candidate_layer] = []
@@ -617,15 +610,9 @@ def try_fallback_layer_swap(pcb_data, pair, pair_name: str, config,
                                 for rid in ripped_ids:
                                     track_proximity_cache[rid] = compute_track_proximity_for_net(pcb_data, rid, config, layer_map)
 
-            print(f"    Rip-up failed after {side} swap to {candidate_layer}")
-            # Don't revert layer swap - update current_layer so next iteration knows where stubs are
-            current_layer = candidate_layer
-
-    # Even on failure, add accumulated modifications to trackers so file output reflects actual state
-    if accumulated_mods:
-        print(f"    Adding {len(accumulated_mods)} accumulated segment modifications to output")
-        all_segment_modifications.extend(accumulated_mods)
-    if accumulated_vias:
-        all_swap_vias.extend(accumulated_vias)
+            print(f"    Rip-up failed after {side} swap to {candidate_layer}, reverting trial swap")
+            revert_stub_layer_switch(pcb_data, all_mods, all_vias)
+            _refresh_map(working_obstacles, net_obstacles_cache,
+                         pcb_data, config, [lookup_p_net_id, lookup_n_net_id])
 
     return False, None, [], []

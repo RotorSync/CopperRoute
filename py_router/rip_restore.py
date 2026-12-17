@@ -113,12 +113,36 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
                 owners.add(v.net_id)
                 if not collect:
                     return owners
+    h2h = (getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0) if config is not None else 0.0
     for cv in vias:
+        cv_drill = getattr(cv, 'drill', 0.0) or 0.0
         for v in board_vias:
-            if v.net_id in own_ids or v.net_id in owners:
+            if v.net_id in owners:
+                continue
+            v_drill = getattr(v, 'drill', 0.0) or 0.0
+            dist = math.hypot(cv.x - v.x, cv.y - v.y)
+            if v.net_id in own_ids:
+                # Only exempt a coincident via of the EXACT same net (never a P/N
+                # diff-pair partner via sitting on top of the other half).
+                if v.net_id != cv.net_id:
+                    need = cv.size / 2 + v.size / 2 + _pair_clr(cv.net_id, v.net_id)
+                    if h2h > 0 and cv_drill > 0 and v_drill > 0:
+                        need = max(need, cv_drill / 2 + v_drill / 2 + h2h)
+                    if dist < need:
+                        owners.add(v.net_id)
+                        if not collect:
+                            return owners
+                    continue
+                if h2h > 0 and cv_drill > 0 and v_drill > 0 and dist > 1e-4:
+                    if dist < cv_drill / 2 + v_drill / 2 + h2h:
+                        owners.add(v.net_id)
+                        if not collect:
+                            return owners
                 continue
             need = cv.size / 2 + v.size / 2 + _pair_clr(cv.net_id, v.net_id)
-            if math.hypot(cv.x - v.x, cv.y - v.y) < need:
+            if h2h > 0 and cv_drill > 0 and v_drill > 0:
+                need = max(need, cv_drill / 2 + v_drill / 2 + h2h)
+            if dist < need:
                 owners.add(v.net_id)
                 if not collect:
                     return owners

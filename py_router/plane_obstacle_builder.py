@@ -472,16 +472,31 @@ def build_via_obstacle_map(
     # max(run clearance, their netclass clearance) -- so tap vias honor KiCad's
     # pairwise max(classA, classB); same-net vias keep the run clearance.
     # Group by (size, clearance); all-Default boards collapse to the old groups.
-    centers_by_size: Dict[Tuple[float, float], List[Tuple[int, int]]] = {}
+    # Rasterize around each existing via's TRUE float center (not its grid-
+    # snapped cell) so diagonally off-grid vias cannot under-block by up to
+    # grid_step/sqrt(2) - grid_step/2. Mirrors precompute_via_placement_obstacles
+    # cell-for-cell so SharedViaMaps reference counting stays exact.
+    _via_via_chunks = []
     for via in pcb_data.vias:
         _clr = (config.clearance if via.net_id == exclude_net_id
                 else config.obstacle_clearance(via.net_id))
         _clr = config.stack_clearance(_clr)  # #498: barrels meet on every layer
-        centers_by_size.setdefault((via.size, _clr), []).append(coord.to_grid(via.x, via.y))
-    for (vsize, _clr), via_centers in centers_by_size.items():
-        via_via_expansion_mm = vsize / 2 + config.via_size / 2 + _clr + grid_cushion
-        circle_offsets = _precompute_circle_offsets((via_via_expansion_mm / config.grid_step) ** 2)
-        _batch_block_circles_via(obstacles, via_centers, circle_offsets)
+        gx, gy = coord.to_grid(via.x, via.y)
+        r_mm = via.size / 2 + config.via_size / 2 + _clr + grid_cushion
+        rg = coord.to_grid_dist_safe(r_mm) + 1
+        r_sq = (r_mm - GRID_TIE_EPS) ** 2
+        off = np.arange(-rg, rg + 1, dtype=np.int32)
+        exg, eyg = np.meshgrid(off, off, indexing="ij")
+        ddx = (gx + exg) * config.grid_step - via.x
+        ddy = (gy + eyg) * config.grid_step - via.y
+        mask = (ddx * ddx + ddy * ddy) <= r_sq
+        if mask.any():
+            _via_via_chunks.append(
+                np.column_stack([(gx + exg)[mask], (gy + eyg)[mask]]).astype(np.int32))
+    if _via_via_chunks:
+        _vv_all = (np.concatenate(_via_via_chunks) if len(_via_via_chunks) > 1
+                   else _via_via_chunks[0])
+        obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vv_all, dtype=np.int32))
     if verbose:
         print(f"  Vias: {len(pcb_data.vias)} vias in {time.time() - t0:.2f}s")
 
@@ -525,6 +540,27 @@ def build_via_obstacle_map(
                  else _seg_via_arrs[0])
         obstacles.add_blocked_via_spans_batch(
             np.ascontiguousarray(_vall.astype(np.int32)))
+    # #1181 parity: block the INTERIOR of filled foreign copper graphics so a
+    # tap via cannot land wholly inside foreign filled copper.
+    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
+                           graphic_own_pad_nets)
+    from obstacle_map import (filled_graphic_interior_cells,
+                              filled_graphic_interior_spans)
+    _filled_v = filled_graphic_shapes(pcb_data)
+    if _filled_v:
+        _clip_v = getattr(pcb_data.board_info, 'board_bounds', None)
+        _fps_v = getattr(pcb_data, 'footprints', None) or {}
+        _own_pad_nets_v = graphic_own_pad_nets(pcb_data) if exclude_net_id is not None else {}
+        for _sh in _filled_v:
+            if _sh.net_id == exclude_net_id:
+                continue
+            if (_own_pad_nets_v and exclude_net_id in
+                    filled_graphic_lift_nets(_sh, _own_pad_nets_v, _fps_v)):
+                continue
+            _gx, _gy = filled_graphic_interior_cells(pcb_data, coord, _sh, _clip_v)
+            if len(_gx):
+                obstacles.add_blocked_via_spans_batch(
+                    filled_graphic_interior_spans(_gx, _gy))
     if verbose:
         print(f"  Segments: {seg_count} tracks in {time.time() - t0:.2f}s")
 
@@ -798,9 +834,12 @@ def _cutout_fingerprint(cutout):
     from 0, and the cache dict rides along on the shallow copy -- so window A
     cached cutout #56's mask under index 0 and window B (near cutout #12) hit
     that key and stamped the WRONG cutout's band, leaving its real cutout
-    unguarded (crkbd: 105 tap grazes on the 72 key-switch cutouts, #490)."""
-    n = len(cutout)
-    return (n, cutout[0], cutout[n // 2], cutout[-1])
+    unguarded (crkbd: 105 tap grazes on the 72 key-switch cutouts, #490).
+
+    Includes EVERY vertex (rounded to 1e-6 mm) so two polygons with the same
+    length and endpoints/midpoint can never alias in the shared cache.
+    """
+    return tuple((round(float(pt[0]), 6), round(float(pt[1]), 6)) for pt in cutout)
 
 
 def _rasterize_cutout_cached(pcb_data, cutout_idx: int, cutout, coord: GridCoord,
@@ -1276,14 +1315,37 @@ def build_routing_obstacle_map(
         _rows[:, :3] = _call
         _rows[:, 3] = layer_idx
         obstacles.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
+    # #1181 parity: block the INTERIOR of filled foreign copper graphics on route_layer.
+    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
+                           graphic_own_pad_nets)
+    from obstacle_map import (filled_graphic_interior_cells,
+                              filled_graphic_interior_spans)
+    _filled_r = filled_graphic_shapes(pcb_data)
+    if _filled_r:
+        _clip_r = getattr(pcb_data.board_info, 'board_bounds', None)
+        _fps_r = getattr(pcb_data, 'footprints', None) or {}
+        _own_pad_nets_r = graphic_own_pad_nets(pcb_data) if exclude_net_id is not None else {}
+        for _sh in _filled_r:
+            if _sh.net_id == exclude_net_id or _sh.layer != route_layer:
+                continue
+            if (_own_pad_nets_r and exclude_net_id in
+                    filled_graphic_lift_nets(_sh, _own_pad_nets_r, _fps_r)):
+                continue
+            _gx, _gy = filled_graphic_interior_cells(pcb_data, coord, _sh, _clip_r)
+            if len(_gx):
+                obstacles.add_blocked_cell_spans_batch(
+                    filled_graphic_interior_spans(_gx, _gy, layer_idx))
     if verbose:
         print(f"  Segments: {seg_count} tracks in {time.time() - t0:.2f}s")
 
-    # Add vias as obstacles (they block all layers)
+    # Add vias as obstacles only on layers they actually span (respecting blind/microvias)
+    from geometry_utils import via_on_layer
     t0 = time.time()
     via_count = 0
     for via in pcb_data.vias:
         if via.net_id == exclude_net_id:
+            continue
+        if not via_on_layer(via, route_layer):
             continue
         gx, gy = coord.to_grid(via.x, via.y)
         # Block cells by REAL distance to the via centre (not the grid-quantised

@@ -474,6 +474,7 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
     # each foreign item's box grows by its own half size, so the prefilter
     # drops only copper that cannot collide. (It was a fixed 1 mm, which a
     # 2 mm power track's threshold already exceeds before any clearance.)
+    h2h = (getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0) if config is not None else 0.0
     xs, ys = [], []
     own_half = 0.0
     for s in segs:
@@ -483,9 +484,9 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
     for v in vias:
         xs.append(v.x)
         ys.append(v.y)
-        own_half = max(own_half, v.size / 2.0)
-    margin = own_half + (config.max_pair_clearance(base=clearance)
-                         if pairwise else clearance)
+        own_half = max(own_half, v.size / 2.0, (getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+    max_clr_base = config.max_pair_clearance(base=clearance) if pairwise else clearance
+    margin = own_half + max(max_clr_base, h2h)
     minx, maxx = min(xs) - margin, max(xs) + margin
     miny, maxy = min(ys) - margin, max(ys) + margin
 
@@ -501,12 +502,20 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
                    min(s.start_y, s.end_y) - h, max(s.start_y, s.end_y) + h):
             o_segs.append(s)
     o_vias = []
+    own_board_vias = []
     for v in pcb_data.vias:
-        if v.net_id in own or v.net_id == 0:
+        h = max(v.size / 2.0, (getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+        if not _in_box(v.x - h, v.x + h, v.y - h, v.y + h):
             continue
-        h = v.size / 2.0
-        if _in_box(v.x - h, v.x + h, v.y - h, v.y + h):
-            o_vias.append(v)
+        if v.net_id in own:
+            if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
+                own_board_vias.append(v)
+            continue
+        if v.net_id == 0:
+            if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
+                own_board_vias.append(v)
+            continue
+        o_vias.append(v)
 
     hits = []
     seen = set()
@@ -537,7 +546,8 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
     if o_vias:
         ovx = np.array([v.x for v in o_vias], dtype=np.float64)
         ovy = np.array([v.y for v in o_vias], dtype=np.float64)
-        ovr = np.array([v.size * 0.5 for v in o_vias], dtype=np.float64)
+        ovr = np.array([max(v.size * 0.5, (getattr(v, 'drill', 0.0) or 0.0) * 0.5)
+                        for v in o_vias], dtype=np.float64)
     else:
         ovx = ovy = ovr = None
 
@@ -582,10 +592,12 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
                     if first_only:
                         return hits
 
-    # Restored vias (span layers) vs other-net vias and segments.
+    # Restored vias (span layers) vs other-net vias and segments, plus
+    # net-independent hole-to-hole drill spacing against all existing vias.
     for vv in vias:
         vr = vv.size / 2.0
-        pad_m = vr + max_clr + 1e-6
+        vdrill = getattr(vv, 'drill', 0.0) or 0.0
+        pad_m = max(vr + max_clr, vdrill / 2.0 + h2h) + 1e-6
         vx0, vx1 = vv.x - pad_m, vv.x + pad_m
         vy0, vy1 = vv.y - pad_m, vv.y + pad_m
         if ovx is not None:
@@ -594,7 +606,32 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
             for idx in vcands:
                 v = o_vias[int(idx)]
                 thr = vr + v.size / 2.0 + _clr(vv.net_id, v, None, 'stack')
+                odrill = getattr(v, 'drill', 0.0) or 0.0
+                if h2h > 0 and vdrill > 0 and odrill > 0:
+                    thr = max(thr, vdrill / 2.0 + odrill / 2.0 + h2h)
                 if (vv.x - v.x) ** 2 + (vv.y - v.y) ** 2 < thr * thr:
+                    _hit('via', v)
+                    if first_only:
+                        return hits
+        if h2h > 0 and vdrill > 0 and own_board_vias:
+            for v in own_board_vias:
+                odrill = getattr(v, 'drill', 0.0) or 0.0
+                d2 = (vv.x - v.x) ** 2 + (vv.y - v.y) ** 2
+                # Only a coincident via of the EXACT same net is a shared anchor
+                # (never a P/N diff-pair partner sitting at the same coordinates).
+                if d2 <= 1e-8 and v.net_id == vv.net_id:
+                    continue
+                if v.net_id in own and v.net_id != vv.net_id:
+                    thr_p = vr + v.size / 2.0 + _clr(vv.net_id, v, None, 'stack')
+                    if odrill > 0:
+                        thr_p = max(thr_p, vdrill / 2.0 + odrill / 2.0 + h2h)
+                    if d2 < thr_p * thr_p:
+                        _hit('via', v)
+                        if first_only:
+                            return hits
+                    continue
+                h_thr = vdrill / 2.0 + odrill / 2.0 + h2h
+                if d2 < h_thr * h_thr:
                     _hit('via', v)
                     if first_only:
                         return hits
@@ -733,6 +770,25 @@ def restore_net(net_id: int, saved_result: dict, ripped_net_ids: List[int],
                 routed_net_ids.append(net_id)
             if net_id in remaining_net_ids:
                 remaining_net_ids.remove(net_id)
+        # Keep track proximity, incremental working obstacles, and rip avoidance
+        # in sync with the restored branch (mirroring full restore below).
+        _partial_ids = list(ripped_net_ids) if ripped_net_ids else [net_id]
+        if track_proximity_cache is not None and layer_map is not None:
+            for rid in _partial_ids:
+                track_proximity_cache[rid] = compute_track_proximity_for_net(
+                    pcb_data, rid, config, layer_map)
+        if working_obstacles is not None and net_obstacles_cache is not None:
+            for rid in _partial_ids:
+                if rid in net_obstacles_cache:
+                    remove_net_obstacles_from_cache(working_obstacles, net_obstacles_cache[rid])
+                net_obstacles_cache[rid] = precompute_net_obstacles(pcb_data, rid, config)
+                add_net_obstacles_from_cache(working_obstacles, net_obstacles_cache[rid])
+        if ripped_route_layer_costs is not None:
+            for rid in _partial_ids:
+                ripped_route_layer_costs.pop(rid, None)
+        if ripped_route_via_positions is not None:
+            for rid in _partial_ids:
+                ripped_route_via_positions.pop(rid, None)
         return
 
     # Issue #134: collision-aware restoration. If re-adding this net's stale

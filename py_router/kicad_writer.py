@@ -1528,37 +1528,41 @@ def swap_segment_nets_at_positions(content: str, positions: set,
     return result, count
 
 
+_SEXPR_TOK_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[()"]')
+
+
 def assert_balanced_sexpr(text: str, label: str = 'board'):
     """#523 backstop: refuse to write a structurally broken board.
 
-    Quote-aware paren balance of the full text must be exactly zero; a text
-    transform that ate or duplicated a paren otherwise ships a file KiCad
-    cannot load while check_drc/check_connected (text parsers) grade it
-    normally -- the worst kind of corruption, invisible to our own checkers.
+    Quote-aware paren balance of the full text must be non-negative at every
+    prefix and exactly zero at EOF, with no unclosed string; a text transform
+    that ate or duplicated a paren otherwise ships a file KiCad cannot load
+    while check_drc/check_connected (text parsers) grade it normally -- the
+    worst kind of corruption, invisible to our own checkers.
     Raises ValueError; callers must NOT catch-and-continue.
     """
     depth = 0
-    in_str = False
-    esc = False
-    for ch in text:
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == '\\':
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == '(':
+    for m in _SEXPR_TOK_RE.finditer(text):
+        tok = m.group(0)
+        ch = tok[0]
+        if ch == '(':
             depth += 1
         elif ch == ')':
             depth -= 1
-    if depth != 0 or in_str:
+            if depth < 0:
+                raise ValueError(
+                    f"{label}: refusing to write structurally broken s-expression "
+                    f"(paren depth {depth}, in_string=False) -- a text transform "
+                    f"corrupted the board (#523)")
+        elif len(tok) == 1:  # unclosed opening quote '"' -> fail immediately, O(N)
+            raise ValueError(
+                f"{label}: refusing to write structurally broken s-expression "
+                f"(paren depth {depth}, in_string=True) -- a text transform "
+                f"corrupted the board (#523)")
+    if depth != 0:
         raise ValueError(
             f"{label}: refusing to write structurally broken s-expression "
-            f"(paren depth {depth}, in_string={in_str}) -- a text transform "
+            f"(paren depth {depth}, in_string=False) -- a text transform "
             f"corrupted the board (#523)")
 
 

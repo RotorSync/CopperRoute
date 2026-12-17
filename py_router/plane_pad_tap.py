@@ -199,6 +199,152 @@ def clamp_tap_via_to_edge(via_pos: Tuple[float, float], pad: Pad,
     return (vx, vy), moved
 
 
+def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
+                        via_drill: float, net_id: int,
+                        pcb_data: PCBData, config: GridRouteConfig,
+                        check_copper: bool = False,
+                        pad: Optional[Pad] = None,
+                        zone_filter=None,
+                        board_pcb: Optional[PCBData] = None) -> bool:
+    """Final physical legality gate for a tap via site after board-edge clamping.
+
+    1. When ``config.board_edge_clearance > 0``, verifies the final signed edge
+       distance against the real board outline is >= ``edge_clr + via_size / 2 - 1e-4``
+       (honoring check_drc's #448 via-in-edge-pad exemption when the via sits
+       inside ``pad`` and its ring is no closer to the edge than ``pad`` itself).
+    2. When ``check_copper`` is True (i.e. clamping moved the via away from the
+       obstacle-map-verified coordinate), re-verifies zone containment, keepouts,
+       copper clearance against foreign segments (including foreign graphics),
+       vias, and pads (priced on each pad's own copper layers), and
+       net-independent drill hole-to-hole spacing against all existing drills.
+    """
+    vx, vy = via_pos
+    edge_pcb = board_pcb if board_pcb is not None else pcb_data
+    edge_clr = getattr(config, 'board_edge_clearance', 0.0) or 0.0
+    if edge_clr > 0:
+        from check_drc import (board_edge_geometry, _point_to_rings_distance,
+                               _point_on_board)
+        bi = edge_pcb.board_info
+        required = edge_clr + via_size / 2.0
+        rings, outer, cutouts = board_edge_geometry(bi)
+        bb = getattr(bi, 'parent_board_bounds', None) or getattr(bi, 'board_bounds', None)
+
+        def _ed(px, py):
+            if rings:
+                d = _point_to_rings_distance(px, py, rings)
+                return d if _point_on_board(px, py, outer, cutouts) else -d
+            if bb:
+                return min(px - bb[0], bb[2] - px, py - bb[1], bb[3] - py)
+            return float('inf')
+
+        ed = _ed(vx, vy)
+        if ed < required - 1e-4:
+            # Mirror check_drc #448 via-in-edge-pad exemption: an on-board via
+            # landing inside `pad` whose ring stays no closer to the outline than
+            # `pad`'s own copper adds no new edge exposure.
+            exempt = False
+            if (ed >= 0.0 and pad is not None
+                    and point_in_pad_rect(vx, vy, pad, 1e-6)):
+                hx = max(pad.size_x, 0.0) * 0.5
+                hy = max(pad.size_y, 0.0) * 0.5
+                ang = math.radians(getattr(pad, 'rotation', 0.0) or 0.0)
+                ca, sa = math.cos(ang), math.sin(ang)
+                pad_edge_d = min(
+                    _ed(pad.global_x + lx * ca - ly * sa,
+                        pad.global_y + lx * sa + ly * ca)
+                    for (lx, ly) in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy))
+                )
+                via_ring_d = ed - via_size / 2.0
+                if pad_edge_d < edge_clr and via_ring_d >= pad_edge_d - 1e-6:
+                    exempt = True
+            if not exempt:
+                return False
+
+    if not check_copper:
+        return True
+
+    if zone_filter is not None and not zone_filter(vx, vy):
+        return False
+
+    from geometry_utils import point_to_segment_distance
+    from check_drc import (point_to_pad_distance, _pad_has_no_copper,
+                           graphic_own_pad_nets)
+
+    vr = via_size / 2.0
+    h2h = getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
+    eps = 1e-4
+
+    # Keepout / rule-area via check on moved coordinate
+    from check_connected import point_in_polygon
+    for ko in (getattr(edge_pcb.board_info, 'keepouts', None) or ()):
+        if getattr(ko, 'no_vias', True):
+            poly = getattr(ko, 'polygon', None) or (ko if isinstance(ko, (list, tuple)) else None)
+            if poly and len(poly) >= 3 and point_in_polygon(vx, vy, poly):
+                return False
+
+    # Foreign segments (including foreign graphic copper, respecting own-pad lift)
+    own_gfx = graphic_own_pad_nets(pcb_data)
+    for seg in pcb_data.segments:
+        if seg.net_id == net_id:
+            continue
+        if not seg.layer.endswith('.Cu'):
+            continue
+        if getattr(seg, 'graphic', False) and net_id in own_gfx.get(id(seg), ()):
+            continue
+        clr = config.layer_clearance(seg.layer, config.obstacle_clearance(seg.net_id))
+        need = vr + seg.width / 2.0 + clr - eps
+        if point_to_segment_distance(vx, vy, seg.start_x, seg.start_y,
+                                     seg.end_x, seg.end_y) < need:
+            return False
+
+    # All vias: copper clearance (foreign) + drill hole-to-hole (all nets)
+    for v in pcb_data.vias:
+        d = math.hypot(vx - v.x, vy - v.y)
+        if v.net_id != net_id:
+            clr = config.stack_clearance(config.obstacle_clearance(v.net_id))
+            need_cu = vr + (v.size or 0.0) / 2.0 + clr - eps
+            if d < need_cu:
+                return False
+        if h2h > 0 and via_drill > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
+            if d > 1e-6 or v.net_id != net_id:
+                need_h = via_drill / 2.0 + v.drill / 2.0 + h2h - eps
+                if d < need_h:
+                    return False
+
+    # Foreign pads (priced on each pad's actual copper layers) + drill hole-to-hole
+    all_cu = list(getattr(edge_pcb.board_info, 'copper_layers', None) or config.layers)
+    for pnid, plist in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
+        for p in plist:
+            p_drill = getattr(p, 'drill', 0.0) or 0.0
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                if h2h > 0 and via_drill > 0 and p_drill > 0:
+                    if math.hypot(vx - p.global_x, vy - p.global_y) < via_drill / 2.0 + p_drill / 2.0 + h2h - eps:
+                        return False
+                continue
+            if pnid == net_id:
+                if h2h > 0 and via_drill > 0 and p_drill > 0:
+                    d_p = math.hypot(vx - p.global_x, vy - p.global_y)
+                    if d_p > 1e-6 and d_p < via_drill / 2.0 + p_drill / 2.0 + h2h - eps:
+                        return False
+                continue
+            if _pad_has_no_copper(p):
+                continue
+            p_lyrs = [l for l in (getattr(p, 'layers', None) or ()) if l in all_cu]
+            obs_c = config.obstacle_clearance(pnid)
+            if '*.Cu' in (getattr(p, 'layers', None) or ()) or not p_lyrs:
+                clr = config.stack_clearance(obs_c)
+            else:
+                clr = max(config.layer_clearance(l, obs_c) for l in p_lyrs)
+            clr = config.pad_override_clearance(clr, p)
+            if point_to_pad_distance(vx, vy, p) < vr + clr - eps:
+                return False
+            if h2h > 0 and via_drill > 0 and p_drill > 0:
+                if math.hypot(vx - p.global_x, vy - p.global_y) < via_drill / 2.0 + p_drill / 2.0 + h2h - eps:
+                    return False
+
+    return True
+
+
 def _clearance_ladder(nominal: float, fab_floor: float, n_steps: int) -> List[float]:
     """Descending clearances from just below ``nominal`` down to ``fab_floor``
     (inclusive) in ``n_steps`` even steps. If ``nominal`` is already at/below the
@@ -405,6 +551,24 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                   if in_window(v.x, v.y, v.size)]
     local.segments = [s for s in _query_bucket(seg_b, wmin_x, wmin_y, wmax_x, wmax_y)
                       if _segment_overlaps_window(s, wmin_x, wmin_y, wmax_x, wmax_y)]
+    # Carry filled copper graphics whose polygon bbox overlaps this window
+    # (even when the window lies wholly inside the shape and misses its perimeter).
+    from check_drc import filled_graphic_shapes
+    _fshapes = filled_graphic_shapes(pcb_data)
+    if _fshapes:
+        _have_seg_ids = {id(s) for s in local.segments}
+        for _sh in _fshapes:
+            _xs = [pt[0] for pt in _sh.ring]
+            _ys = [pt[1] for pt in _sh.ring]
+            if not _xs:
+                continue
+            if (max(_xs) < wmin_x or min(_xs) > wmax_x or
+                    max(_ys) < wmin_y or min(_ys) > wmax_y):
+                continue
+            for _ms in _sh.members:
+                if id(_ms) not in _have_seg_ids:
+                    _have_seg_ids.add(id(_ms))
+                    local.segments.append(_ms)
     pads_by_net: Dict[int, List[Pad]] = {}
     for nid, p in _query_bucket(pad_b, wmin_x, wmin_y, wmax_x, wmax_y):
         if in_window(p.global_x, p.global_y, max(p.size_x, p.size_y)):
@@ -1305,9 +1469,15 @@ def try_tap_pad(
     # can sit sub-grid closer to the edge than the obstacle map's grid keep-out
     # blocks; pull it interior to honor min_copper_edge_clearance (inert when
     # the project sets no edge rule / the via already clears). See
-    # clamp_tap_via_to_edge.
+    # clamp_tap_via_to_edge. Reject if clamping still cannot clear the edge
+    # rule OR if moving the via pushed it into foreign copper / drill spacing.
     via_pos, _edge_moved = clamp_tap_via_to_edge(
         via_pos, pad, pcb_data, config, via_size)
+    if not _tap_via_site_legal(via_pos, via_size, via_drill, net_id,
+                               local, config, check_copper=_edge_moved,
+                               pad=pad, zone_filter=zone_filter,
+                               board_pcb=pcb_data):
+        return TapResult(success=False, via_blocked=True)
 
     segments: List[Dict] = []
     # A via landing inside the pad's own copper connects it directly (via-in-pad)
