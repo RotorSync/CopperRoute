@@ -14,9 +14,10 @@ These rows call the REAL `snap_exit_xy` (extracted to module level so it has a
 seam), not a copy of its arithmetic.  Disabling the floor in underpad.py makes
 test_haasoscope_ck_t_a_reaches_the_boundary fail.
 """
+from pathlib import Path
 import sys
 
-sys.path.insert(0, "/home/austin/krt_work/py_router")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "py_router"))
 
 from bga_fanout.underpad import snap_exit_xy  # noqa: E402
 

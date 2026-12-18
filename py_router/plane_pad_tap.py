@@ -19,8 +19,10 @@ on large boards.
 from __future__ import annotations
 
 import copy
+import heapq
 import math
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, replace, field
 from typing import List, Dict, Optional, Tuple, Set
 
@@ -430,11 +432,20 @@ def _polygon_overlaps_window(points, min_x, min_y, max_x, max_y) -> bool:
 # one pad. Doing that as an O(all-board) scan per call is fine once, but the
 # plane-repair sweep and the via-in-pad escape call it for many pads; a coarse
 # bucket index makes each window query O(window) instead of O(board). The index
-# is cached on pcb_data and rebuilt only when the copper count changes, so it is
-# correct as routing adds/removes copper (the signature catches every mutation
-# that changes a count) while being reused across the many static-copper queries
-# of the repair sweep.
+# is cached on pcb_data and rebuilt when indexed geometry or board order
+# changes. Stable art buckets survive edits to routed tracks and vias.
 _TAP_INDEX_CELL = 8.0  # mm bucket size
+
+
+def _filled_ring_bbox(seg):
+    """The bounding box of the FILLED shape `seg` traces (`graphic_ring`,
+    #1181), or None for any other segment."""
+    ring = getattr(seg, 'graphic_ring', None)
+    if not ring or len(ring) < 3:
+        return None
+    xs = [p[0] for p in ring]
+    ys = [p[1] for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 def _cells_for_bbox(min_x, min_y, max_x, max_y):
@@ -446,15 +457,91 @@ def _cells_for_bbox(min_x, min_y, max_x, max_y):
             yield (cx, cy)
 
 
+def _seg_index_cells(s):
+    """The index cells segment `s` is filed under."""
+    r = s.width / 2
+    bb = (min(s.start_x, s.end_x) - r, min(s.start_y, s.end_y) - r,
+          max(s.start_x, s.end_x) + r, max(s.start_y, s.end_y) + r)
+    ring_bb = _filled_ring_bbox(s)
+    if ring_bb is not None:
+        # #1545: a filled shape's edge is found by every window its
+        # interior reaches (see make_local_window).
+        bb = (min(bb[0], ring_bb[0]), min(bb[1], ring_bb[1]),
+              max(bb[2], ring_bb[2]), max(bb[3], ring_bb[3]))
+    return _cells_for_bbox(*bb)
+
+
+def _seg_index_key(s):
+    # The immutable ring tuple can be shared by every edge of the graphic.
+    return (id(s), s.start_x, s.start_y, s.end_x, s.end_y, s.width,
+            getattr(s, 'graphic', False), getattr(s, 'graphic_ring', None))
+
+
+def _tap_art_buckets(pcb_data: PCBData, art):
+    """The cell -> segments map of the board's copper ART (`art`, its graphic
+    segments in board order): input graphics no pass moves or edits (#337),
+    so it is built once and kept while the same objects stand in the same
+    order. A board with tens of thousands of art segments (a strip-array
+    detector board: 89k, 7,564 filled shapes) rebuilt them all at every copper
+    change: 236 rebuilds, 616 s of one route step."""
+    key = tuple(map(_seg_index_key, art))
+    memo = getattr(pcb_data, '_tap_art_index', None)
+    if memo is not None and memo[0] == key:
+        return memo[1]
+    art_b: Dict[Tuple[int, int], list] = {}
+    for s in art:
+        for k in _seg_index_cells(s):
+            art_b.setdefault(k, []).append(s)
+    # the memo holds the segments, so their ids cannot be reused while it lives
+    pcb_data._tap_art_index = (key, art_b, art)
+    return art_b
+
+
+class _SplitSegBuckets:
+    """A cell -> segments map kept as two -- the art's (`_tap_art_buckets`)
+    and every other segment's -- and read as one: a cell's list is both maps'
+    rows merged in board list order, which is exactly the list one map built
+    over every segment held."""
+    __slots__ = ('art', 'rest', 'segs', '_pos', '_merged')
+
+    def __init__(self, art, rest, segs):
+        self.art, self.rest, self.segs = art, rest, segs
+        self._pos = None
+        self._merged = {}
+
+    def get(self, k, default=()):
+        m = self._merged.get(k)
+        if m is not None:
+            return m
+        a, b = self.art.get(k), self.rest.get(k)
+        if not a and not b:
+            return default
+        if not b:
+            m = a
+        elif not a:
+            m = b
+        else:
+            if self._pos is None:
+                self._pos = {id(s): i for i, s in enumerate(self.segs)}
+            pos = self._pos
+            m = list(heapq.merge(a, b, key=lambda s: pos[id(s)]))
+        self._merged[k] = m
+        return m
+
+
 def _build_tap_spatial_index(pcb_data: PCBData):
-    seg_b: Dict[Tuple[int, int], list] = {}
     via_b: Dict[Tuple[int, int], list] = {}
     pad_b: Dict[Tuple[int, int], list] = {}
-    for s in pcb_data.segments:
-        r = s.width / 2
-        for k in _cells_for_bbox(min(s.start_x, s.end_x) - r, min(s.start_y, s.end_y) - r,
-                                 max(s.start_x, s.end_x) + r, max(s.start_y, s.end_y) + r):
-            seg_b.setdefault(k, []).append(s)
+    segs = pcb_data.segments
+    art = [s for s in segs if getattr(s, 'graphic', False)]
+    rest_b: Dict[Tuple[int, int], list] = {}
+    for s in segs:
+        if getattr(s, 'graphic', False):
+            continue
+        for k in _seg_index_cells(s):
+            rest_b.setdefault(k, []).append(s)
+    seg_b = (_SplitSegBuckets(_tap_art_buckets(pcb_data, art), rest_b, segs)
+             if art else rest_b)
     for v in pcb_data.vias:
         r = v.size
         for k in _cells_for_bbox(v.x - r, v.y - r, v.x + r, v.y + r):
@@ -470,31 +557,13 @@ def _build_tap_spatial_index(pcb_data: PCBData):
 
 
 def _tap_spatial_index(pcb_data: PCBData):
-    # #803: the signature must be CONTENT-sensitive, not count-only.
-    #
-    # Counts alone are safe only while copper is exclusively ADDED -- then the
-    # lengths strictly increase and every mutation changes the signature. Any
-    # pass that REMOVES copper breaks that: the in-loop stub-debris trim, and
-    # rip_up_net/restore_net cycles. Remove k items, add k others, and the
-    # counts return to a cached value with completely different content, so
-    # this returns a STALE index. make_local_window builds the rescue/tap
-    # window FROM this index, so the window silently omits copper that exists
-    # -- and the rescue then drops a fab-ladder via straight through a foreign
-    # track. Measured on glasgow_revC: a /~{ALERT} rescue via (0.30/0.15, the
-    # fine rung) landed on /RD's B.Cu track, 0.100mm centre-to-axis against a
-    # 0.250mm touch distance. The working obstacle map was CORRECT throughout
-    # -- the rescue never consults it, which is why every ref-count audit of
-    # that map came back clean.
-    #
-    # Summing id()s is O(n) per call, but building the index is O(n) too and
-    # this only replaces a hit that was silently wrong. Identity of the list
-    # objects is included so a REBIND is caught even if the contents' ids
-    # happen to sum the same.
-    segs, vias = pcb_data.segments, pcb_data.vias
-    sig = (len(segs), len(vias),
-           sum(len(v) for v in pcb_data.pads_by_net.values()),
-           id(segs), id(vias),
-           sum(map(id, segs)), sum(map(id, vias)))
+    # #803: equal counts after a rip/restore can hide different copper.
+    # In-place moves also change bucket membership. Only fields used to
+    # locate the item belong here; the map key covers the stamping rules.
+    sig = (tuple(map(_seg_index_key, pcb_data.segments)),
+           tuple((id(v), v.x, v.y, v.size) for v in pcb_data.vias),
+           tuple((nid, id(p), p.global_x, p.global_y, p.size_x, p.size_y)
+                 for nid, pads in pcb_data.pads_by_net.items() for p in pads))
     cached = getattr(pcb_data, '_tap_spatial_index_cache', None)
     if cached is not None and cached[0] == sig:
         return cached[1]
@@ -516,8 +585,8 @@ def _query_bucket(bucket, min_x, min_y, max_x, max_y):
 
 
 def make_local_window(pcb_data: PCBData, cx: float, cy: float,
-                      half_size: float) -> PCBData:
-    """Build a shallow PCBData copy restricted to a square window around (cx, cy).
+                      half_size: float, half_y: Optional[float] = None) -> PCBData:
+    """Build a shallow PCBData copy restricted to a rectangle (square when half_y is omitted).
 
     Used so per-pad obstacle maps (especially at fine grid steps) only pay for
     geometry near the pad instead of the whole board. The window's bounds are
@@ -526,8 +595,10 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
     inside half_size.
     """
     bb = pcb_data.board_info.board_bounds
-    min_x, min_y = cx - half_size, cy - half_size
-    max_x, max_y = cx + half_size, cy + half_size
+    if half_y is None:
+        half_y = half_size
+    min_x, min_y = cx - half_size, cy - half_y
+    max_x, max_y = cx + half_size, cy + half_y
     if bb:
         min_x = max(min_x, bb[0])
         min_y = max(min_y, bb[1])
@@ -547,28 +618,28 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
     # result is identical to the old O(board) scan.
     seg_b, via_b, pad_b = _tap_spatial_index(pcb_data)
     local = copy.copy(pcb_data)
+    local._plane_fill_models = {}
+    local._isolated_fill = True
     local.vias = [v for v in _query_bucket(via_b, wmin_x, wmin_y, wmax_x, wmax_y)
                   if in_window(v.x, v.y, v.size)]
+    # A FILLED shape the window reaches comes whole (#1545): its interior is
+    # copper (#1181), and the obstacle builders find a shape by its perimeter
+    # segments, which can all lie outside a window inside the shape.
+    _ring_hit: Dict[tuple, bool] = {}
+
+    def _keep(s):
+        if _segment_overlaps_window(s, wmin_x, wmin_y, wmax_x, wmax_y):
+            return True
+        ring = getattr(s, 'graphic_ring', None)
+        if not ring or len(ring) < 3:
+            return False
+        hit = _ring_hit.get(ring)
+        if hit is None:
+            hit = _ring_hit[ring] = _polygon_overlaps_window(
+                ring, wmin_x, wmin_y, wmax_x, wmax_y)
+        return hit
     local.segments = [s for s in _query_bucket(seg_b, wmin_x, wmin_y, wmax_x, wmax_y)
-                      if _segment_overlaps_window(s, wmin_x, wmin_y, wmax_x, wmax_y)]
-    # Carry filled copper graphics whose polygon bbox overlaps this window
-    # (even when the window lies wholly inside the shape and misses its perimeter).
-    from check_drc import filled_graphic_shapes
-    _fshapes = filled_graphic_shapes(pcb_data)
-    if _fshapes:
-        _have_seg_ids = {id(s) for s in local.segments}
-        for _sh in _fshapes:
-            _xs = [pt[0] for pt in _sh.ring]
-            _ys = [pt[1] for pt in _sh.ring]
-            if not _xs:
-                continue
-            if (max(_xs) < wmin_x or min(_xs) > wmax_x or
-                    max(_ys) < wmin_y or min(_ys) > wmax_y):
-                continue
-            for _ms in _sh.members:
-                if id(_ms) not in _have_seg_ids:
-                    _have_seg_ids.add(id(_ms))
-                    local.segments.append(_ms)
+                      if _keep(s)]
     pads_by_net: Dict[int, List[Pad]] = {}
     for nid, p in _query_bucket(pad_b, wmin_x, wmin_y, wmax_x, wmax_y):
         if in_window(p.global_x, p.global_y, max(p.size_x, p.size_y)):
@@ -589,16 +660,19 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_foreign_seg_arr_trust',
                    '_foreign_via_arr_cache', '_foreign_hole_cap_cache',
                    '_edge_grid_cache', '_edge_mask_cache',
-                   '_cutout_mask_cache', '_tap_spatial_index_cache',
-                   '_net_tie_lift', '_attach_pts_memo'):
+                   '_cutout_mask_cache', '_tap_spatial_index_cache', '_tap_art_index',
+                   '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
+                   # the keep-outs' cells: the window's are clipped to it, so
+                   # kept on the board they stayed there after the window
+                   '_net_keepout_cells', '_net_keepout_unions'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
     board_info = copy.copy(pcb_data.board_info)
     board_info.board_bounds = (min_x, min_y, max_x, max_y)
-    # Real board bounds, so the edge-band pad exemption (#338) can tell a pad
-    # at the TRUE board edge from one merely straddling the synthetic window
-    # boundary (the latter must not punch reach holes in the window fence).
+    # Real board bounds: a window side strictly inside them is synthetic, and
+    # on a polygonal board (whose outline the window keeps) the track edge
+    # band fences exactly those sides (_add_board_edge_track_obstacles).
     board_info.parent_board_bounds = (getattr(pcb_data.board_info,
                                               'parent_board_bounds', None)
                                       or bb)
@@ -635,6 +709,95 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
             if _polygon_overlaps_window(z.points, wmin_x, wmin_y, wmax_x, wmax_y)
         ]
     return local
+
+
+# Tap window-map memo. try_tap_pad builds a via map and a routing map for a
+# window around every pad it tries, and the ladder (escalation steps, retries,
+# rounds over pending pads) rebuilds the same window with the same inputs again
+# and again: on watchy ~75% of the window builds repeat an earlier identical
+# input. The memo keys a build on everything the builders read from the
+# window -- copper values, pad identity and placement, board_info, the other
+# window attributes -- plus config, net and arguments, and hands back a clone
+# of the stored map, so callers may mutate the result (corridor ghosts do).
+# KRT_TAP_MAP_CACHE sets the number of maps kept (0 disables the memo).
+_TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '96'))
+
+
+def _window_value(value):
+    """Immutable snapshot of map inputs, excluding derived object caches."""
+    if value is None or isinstance(value, (int, float, str, bytes)) or callable(value):
+        return value
+    if isinstance(value, dict):
+        return tuple((k, _window_value(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return tuple(_window_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_window_value(v) for v in value)
+    if hasattr(value, '__dict__'):
+        # All edges of an input graphic share its immutable ring. Keep that
+        # tuple once instead of copying every vertex into every edge's key.
+        fields = tuple((k, v if k == 'graphic_ring' else _window_value(v))
+                       for k, v in vars(value).items() if not k.startswith('_'))
+        return type(value), fields
+    return value
+
+
+def _tap_window_key(local: PCBData, parent: PCBData):
+    """Capture copper membership and values before either builder runs.
+
+    Filled footprint graphics consult all their owner's pads, including pads
+    outside the window. Pin the objects used as identity keys until eviction.
+    """
+    refs = []
+
+    def copper(items):
+        refs.extend(items)
+        return tuple((id(item), _window_value(item)) for item in items)
+
+    owners = {s.owner_ref for s in local.segments if getattr(s, 'owner_ref', None)}
+    footprints = getattr(local, 'footprints', None) or {}
+    owned = tuple((ref, copper(footprints[ref].pads),
+                   _window_value(getattr(footprints[ref], 'net_tie_groups', None)))
+                  for ref in sorted(owners) if ref in footprints)
+    pads = tuple((net, copper(items)) for net, items in local.pads_by_net.items())
+    key = (copper(local.segments), copper(local.vias), pads, owned,
+           _window_value(local.board_info), _window_value(getattr(local, 'keepout_zones', None)),
+           _window_value(getattr(local, 'sense_branches', None)))
+    return key, refs
+
+
+def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
+                       net_id: int, *args, **kwargs):
+    """builder(local, config, net_id, *args, **kwargs), memoized on the parent
+    board by the window key from _tap_window_key. Returns a fresh clone."""
+    if _TAP_MAP_CACHE_SIZE <= 0 or wkey is None:
+        return builder(local, config, net_id, *args, **kwargs)
+    cache = parent.__dict__.get('_tap_map_cache')
+    if cache is None:
+        cache = parent.__dict__['_tap_map_cache'] = OrderedDict()
+    from obstacle_map import paste_keepout_apertures, resolve_hole_clearance
+    import routing_defaults as defaults
+    # The paste association can depend on pads beyond this window. Snapshot
+    # its resolved openings only for the build that actually stamps them.
+    paste = ()
+    if builder is build_via_obstacle_map:
+        clearance = kwargs.get('same_net_pad_clearance', args[1] if len(args) > 1 else -1)
+        if clearance is None or clearance < 0:
+            clearance = getattr(config, 'same_net_pad_clearance', None)
+        if clearance is not None and clearance > 0:
+            paste = _window_value(paste_keepout_apertures(local, net_id))
+    key = (builder, wkey[0], _window_value(config), net_id, args,
+           tuple(sorted(kwargs.items())), paste, resolve_hole_clearance(local, config),
+           defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN)
+    hit = cache.get(key)
+    if hit is not None:
+        cache.move_to_end(key)
+        return hit[0].clone()
+    m = builder(local, config, net_id, *args, **kwargs)
+    cache[key] = (m.clone(), wkey[1])
+    if len(cache) > _TAP_MAP_CACHE_SIZE:
+        cache.popitem(last=False)
+    return m
 
 
 # --- In-flight copper registry (issue #310) ------------------------------------
@@ -1290,6 +1453,8 @@ def try_tap_pad(
             if _segment_overlaps_window(seg, *bbx):
                 local.segments.append(seg)
 
+    wkey = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
+
     # Cross-pad via-map reuse (#263): use the pass-shared whole-board map when
     # available. Equivalent to the per-pad window map for every cell this tap
     # can query (see SharedViaMaps); the window path is kept for callers with
@@ -1306,9 +1471,9 @@ def try_tap_pad(
                                    same_net_pad_clearance, pad, max_search_radius,
                                    full_pcb_data=pcb_data)
     if obstacles is None:
-        obstacles = build_via_obstacle_map(
-            local, config, net_id, verbose=False,
-            same_net_pad_clearance=same_net_pad_clearance)
+        obstacles = _memo_window_build(
+            pcb_data, build_via_obstacle_map, wkey, local, config, net_id,
+            verbose=False, same_net_pad_clearance=same_net_pad_clearance)
     routing_obs = None
     # The routing-obstacle map is consulted ONLY to route a via->pad TRACE -- i.e.
     # when reusing nearby same-net copper (steps 1/1b, gated on not disable_reuse),
@@ -1331,9 +1496,9 @@ def try_tap_pad(
         if routing_clearance_cushion:
             routing_config = replace(
                 config, clearance=config.clearance + config.grid_step / 2)
-        routing_obs = build_routing_obstacle_map(
-            local, routing_config, net_id, pad_layer,
-            skip_pad_blocking=False, verbose=False)
+        routing_obs = _memo_window_build(
+            pcb_data, build_routing_obstacle_map, wkey, local, routing_config,
+            net_id, pad_layer, skip_pad_blocking=False, verbose=False)
         if corridor_ghosts is not None:
             # #517 arm 2: steer this tap's trace away from OTHER rips'
             # vacated corridors (single-layer map: this layer is index 0).
@@ -1491,8 +1656,9 @@ def try_tap_pad(
         # pad), leaving routing_obs None. Build it lazily here instead of
         # dereferencing None in route_via_to_pad.
         if routing_obs is None:
-            routing_obs = build_routing_obstacle_map(
-                local, config, net_id, pad_layer, skip_pad_blocking=False, verbose=False)
+            routing_obs = _memo_window_build(
+                pcb_data, build_routing_obstacle_map, wkey, local, config,
+                net_id, pad_layer, skip_pad_blocking=False, verbose=False)
         # Capture the search frontier on failure so a caller doing rip-up can
         # identify which net is blocking the via->pad trace (route_disconnected_
         # planes --rip-blocker-nets).

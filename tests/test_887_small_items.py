@@ -164,7 +164,10 @@ def _repo_local_names():
     and is imported bare at module scope in six files; a scanner blind to
     binaries would report six false failures and get itself deleted.
     """
-    names = set()
+    # This checkout provides the Rust module even when its built binary
+    # is installed on sys.path outside the source tree.
+    names = {'grid_router'} if os.path.isfile(
+        os.path.join(ROOT, 'rust_router', 'src', 'lib.rs')) else set()
     for root, dirs, files in os.walk(ROOT):
         # RELATIVE to ROOT, not the absolute path: the dot-prefix skip is meant
         # to drop `.git`/`.claude` INSIDE the repo, and splitting the absolute
@@ -216,7 +219,28 @@ def test_every_module_scope_third_party_import_is_declared():
     module-scope import went undeclared long enough for a fresh clone to be
     unable to render anything.
     """
-    stdlib = set(getattr(sys, 'stdlib_module_names', ()))
+    if hasattr(sys, 'stdlib_module_names'):
+        stdlib = sys.stdlib_module_names
+    else:
+        import pkgutil
+        import sysconfig
+        base_paths = [
+            sysconfig.get_path('stdlib'),
+            sysconfig.get_path('platstdlib'),
+            os.path.dirname(os.__file__),
+        ]
+        paths = []
+        for bp in base_paths:
+            if bp and bp not in paths:
+                paths.append(bp)
+            dl = os.path.join(bp, 'lib-dynload') if bp else ''
+            if dl and os.path.isdir(dl) and dl not in paths:
+                paths.append(dl)
+        dynload = sysconfig.get_config_var('DESTSHARED')
+        if dynload and dynload not in paths:
+            paths.append(dynload)
+        stdlib = set(sys.builtin_module_names)
+        stdlib.update(m.name for m in pkgutil.iter_modules(paths))
     local = _repo_local_names()
     declared = {DIST_TO_MODULE.get(d, d).lower() for d in _declared_distributions()}
     checked, undeclared = 0, {}

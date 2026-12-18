@@ -708,6 +708,14 @@ def _ship_via_protection962(pcb_data, output_file, return_results, results_data,
     return record
 
 
+def _copy_for_write_model(pcb_data):
+    """Give a shallow write-model view its own zone-fill cache and identity scope."""
+    board = copy.copy(pcb_data)
+    board._plane_fill_models = {}
+    board._isolated_fill = True
+    return board
+
+
 def _late_strict_collapse1063(pcb_data, output_file, return_results, results_data,
                               write_model, input_signature, scope_names,
                               keep_input_copper):
@@ -736,7 +744,6 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
 
     Returns (segments removed, vias dropped).
     """
-    import copy as _copy
     from collections import Counter
     from improvement_gate import copper_signature, copper_item_key
     from pcb_modification import (collapse_strict_redundant,
@@ -745,7 +752,7 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
         if return_results:
             rd = results_data or {}
             segs_by_net, vias_by_net = write_model(rd)
-            board = _copy.copy(pcb_data)
+            board = _copy_for_write_model(pcb_data)
             board.segments = [s for _l in segs_by_net.values() for s in _l]
             board.vias = [v for _l in vias_by_net.values() for v in _l]
         elif output_file and os.path.isfile(output_file):
@@ -975,7 +982,6 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
     ships -- the written file on the CLI, the write model on the GUI -- and
     puts its connectors on that board's channel. Returns connectors added.
     """
-    import copy as _copy
     from pcb_modification import close_soft_joints
     # Two call forms are in the wild. The #984 port's is
     # (results_data, scope_names, config); the pre-port one threaded the GUI
@@ -993,7 +999,7 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
     try:
         if return_results:
             rd = results_data if results_data is not None else {}
-            board = _copy.copy(pcb_data)
+            board = _copy_for_write_model(pcb_data)
             if write_model is not None:
                 segs_by_net, vias_by_net = write_model(rd)
                 board.segments = [s for _l in segs_by_net.values() for s in _l]
@@ -1059,7 +1065,6 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
     is told from the run's by VALUE (input_signature), and
     --keep-input-copper makes it read-only. Returns (segments, vias) removed.
     """
-    import copy as _copy
     from collections import Counter
     from improvement_gate import copper_item_key
     from pcb_modification import sweep_dangling_via_branches
@@ -1067,7 +1072,7 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
         rd = None
         if return_results:
             rd = results_data if results_data is not None else {}
-            board = _copy.copy(pcb_data)
+            board = _copy_for_write_model(pcb_data)
             if write_model is not None:
                 segs_by_net, vias_by_net = write_model(rd)
                 board.segments = [x for _l in segs_by_net.values() for x in _l]

@@ -251,8 +251,7 @@ def test_place_seed_charges_a_band_pad_it_placed_and_not_one_it_inherited():
         assert s['oob_keepout_copper_count'] >= 1, s
         # The reason names the band only when nothing earlier fired: an
         # intent error outranks it, so read the summary, not the line.
-        # INHERITED: rp2350's human C6 sits 0.1187mm in its own band, and a
-        # seed of the human board only moves it shallower.
+        # INHERITED: rp2350's locked C6 should retain its original overhang.
         doc = fp.emit_intent(parse_kicad_pcb(RP), RP)
         ip2 = os.path.join(td, 'rp.json')
         with open(ip2, 'w', encoding='utf-8') as fh:
@@ -273,11 +272,11 @@ def test_place_seed_charges_a_band_pad_it_placed_and_not_one_it_inherited():
         assert s2['keepout_copper_seeded'] == [], s2['keepout_copper_seeded']
         out_band = dict(legality.board_keepout_findings(
             parse_kicad_pcb(out2), CLEARANCE, out2)['oob_keepout_copper_refs'])
-        assert out_band.get('C6', 0) > 0.1, out_band
+        assert out_band.get('C6', 0) > 0, out_band
         assert s2['oob_keepout_copper_count'] >= 1, s2
         inherited = legality.board_keepout_findings(
             parse_kicad_pcb(src2), CLEARANCE, src2)['oob_keepout_copper_refs']
-        assert dict(inherited).get('C6', 0) > 0.1, inherited
+        assert dict(inherited).get('C6') == out_band['C6'], inherited
     print(f"  PASS: exit 4 with J3 {seeded['J3']}mm charged; the human C6 "
           f"({dict(inherited)['C6']}mm, inherited) is not")
 

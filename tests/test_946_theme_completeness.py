@@ -37,6 +37,7 @@ and names the cause when it fires.
 **PIL-FREE.** `py_tools/render_placement.py` imports `render_theme` at module
 scope and must keep importing with `sys.modules['PIL'] = None`.
 """
+from importlib.util import find_spec
 import os
 import subprocess
 import sys
@@ -271,22 +272,26 @@ def test_it_imports_without_pillow():
 
 def test_layer_palette_matches_route_renders_assignment():
     """The mapping moved modules; it must not have moved behaviour."""
-    import route_render as RR
+    has_pillow = find_spec('PIL') is not None
+    if has_pillow:
+        import route_render as RR
     stacks = (['F.Cu', 'B.Cu'],
               ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
               ['F.Cu'] + ['In%d.Cu' % i for i in range(1, 13)] + ['B.Cu'])
     for st in stacks:
-        a, b = RR.layer_palette(st), RT.layer_palette(st)
-        if a != b:
+        palette = RT.layer_palette(st)
+        if has_pillow and RR.layer_palette(st) != palette:
             fail('layer_palette differs on %d layers: %s vs %s'
-                 % (len(st), a, b))
+                 % (len(st), RR.layer_palette(st), palette))
             return
         _d = RT.default_theme()          # None-theme = the configured one
-        if a['F.Cu'] != _d.layers[0] or a.get('B.Cu') != _d.layers[1]:
+        if palette['F.Cu'] != _d.layers[0] or palette.get('B.Cu') != _d.layers[1]:
             fail('F.Cu/B.Cu are not slots 0 and 1 on a %d-layer stack'
                  % len(st))
             return
-    print('  PASS: layer assignment identical on 3 stackups, F.Cu/B.Cu pinned')
+    if not has_pillow:
+        print('  SKIP: route_render palette comparison needs Pillow')
+    print('  PASS: F.Cu/B.Cu pinned on 3 stackups')
 
 
 def test_the_film_chrome_reads_the_active_theme():
@@ -298,6 +303,10 @@ def test_the_film_chrome_reads_the_active_theme():
     this also checked was retired with every film layout but stage3d.) Asserted by PIXEL on each, under LIGHT --
     and by source for `make_film`, whose module must not bind DARK at all."""
     _mark = len(_FAIL)
+    with open(os.path.join(ROOT, 'py_tools', 'make_film.py'), encoding='utf-8') as f:
+        src = f.read()
+    if 'DARK as _TH' in src or 'import DARK' in src:
+        fail('make_film still binds DARK')
     try:
         from PIL import Image
     except ImportError:
@@ -324,9 +333,6 @@ def test_the_film_chrome_reads_the_active_theme():
     if make_film._card_frame((50, 40), None, '').getpixel((2, 2)) \
             != D.rgb('chrome_panel') and RT.default_theme().name == 'dark':
         fail('the default card is no longer DARK chrome_panel')
-    src = open(make_film.__file__, encoding='utf-8').read()
-    if 'DARK as _TH' in src or 'import DARK' in src:
-        fail('make_film still binds DARK')
     if len(_FAIL) == _mark:
         print('  PASS: cards, badges and clock band draw in the '
               'active theme')
@@ -352,6 +358,9 @@ def test_the_theme_flag_is_validated_but_not_case_sensitive():
               or "choices=('dark', 'light')" not in args[0]):
             fail('%s: --theme is not case-folded AND validated: %s'
                  % (rel, args[0][:90]))
+    if find_spec('PIL') is None:
+        print('  SKIP: route_render needs Pillow')
+        return
     board = os.path.join(ROOT, 'kicad_files', 'cap_chain.kicad_pcb')
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, 'r.png')

@@ -844,8 +844,8 @@ class TestEveryExistingNudgerRigIsUnmoved(unittest.TestCase):
 class TestInertOnTheTrackedCorpus(unittest.TestCase):
     """The row's self-expiring bound. #756 is inert on the tracked corpus at
     file poses for THREE independent reasons, and a "0 diffs" run proves
-    nothing unless all three are stated: 19 of 22 boards carry no project at
-    all, the 3 that do never reach the via-nudge, and none declares above 0.45.
+    nothing unless all three are stated: 18 of 22 boards carry no project at
+    all, the 4 that do never reach the via-nudge, and none declares above 0.45.
 
     So this asserts the REASONS, not just the outcome.
 
@@ -866,13 +866,13 @@ class TestInertOnTheTrackedCorpus(unittest.TestCase):
                                 'nothing below is a bound'
                                 % len(self.boards))
 
-    def test_only_three_tracked_boards_can_declare_anything(self):
+    def test_only_four_tracked_boards_can_declare_anything(self):
         withpro = [os.path.basename(b) for b in self.boards
                    if os.path.exists(os.path.splitext(b)[0] + '.kicad_pro')]
         self.assertEqual(
             sorted(withpro),
             ['flat_hierarchy.kicad_pcb', 'glasgow_revC.kicad_pcb',
-             'routed_output.kicad_pcb'],
+             'routed_output.kicad_pcb', 'rp2350_fpga_eensy_prePlane.kicad_pcb'],
             'the set of tracked boards carrying a sibling project has '
             'CHANGED: %r. The "inert on the corpus" claim in the #756 PR has '
             'EXPIRED -- re-run the before/after sweep and record the new '

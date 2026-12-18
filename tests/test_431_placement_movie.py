@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import sys
+import unittest
 import tempfile
 
 # stage3d is the only film layout, so an unnamed layout is a stage3d
@@ -27,7 +28,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_tools'))  # placement split
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_router'))  # placement split
 
-from PIL import ImageChops  # noqa: E402
+try:
+    from PIL import ImageChops
+except ModuleNotFoundError as exc:
+    if exc.name != 'PIL':
+        raise
+    if __name__ == '__main__':
+        print('SKIP: needs Pillow')
+        sys.exit(77)
+    raise unittest.SkipTest('needs Pillow')
 
 import animate_route as A  # noqa: E402
 import make_movie as MM  # noqa: E402

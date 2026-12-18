@@ -14,12 +14,23 @@ where caps go is not in scope.
 import os
 import shutil
 import sys
+import unittest
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_router'))  # placement split
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_placer'))  # placement split
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'py_tools'))  # placement split
+
+try:
+    from PIL import Image
+except ModuleNotFoundError as exc:
+    if exc.name != 'PIL':
+        raise
+    if __name__ == '__main__':
+        print('SKIP: needs Pillow')
+        sys.exit(77)
+    raise unittest.SkipTest('needs Pillow')
 
 import animate_fanout_clearance as AFC  # noqa: E402
 from kicad_parser import parse_kicad_pcb  # noqa: E402
@@ -77,7 +88,6 @@ class _Rec:
 
 
 def _frames(path):
-    from PIL import Image
     im = Image.open(path)
     n = 0
     sizes = set()

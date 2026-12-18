@@ -40,15 +40,19 @@ def _check(ok, msg):
 _PROBE = r'''
 import sys
 sys.path[:0] = [%r, %r]
-import frame_layout, render_theme, route_render
-from kicad_parser import parse_kicad_pcb
+import frame_layout, render_theme
+from importlib.util import find_spec
 aspect = frame_layout.resolve_aspect(None)
 frame_layout.resolve_aspect(None)          # a second call says nothing more
-r = route_render.BoardRenderer(parse_kicad_pcb(%r), size=64)
+if find_spec('PIL') is None:
+    print('SKIP_RENDERER', 'needs Pillow')
+else:
+    import route_render
+    from kicad_parser import parse_kicad_pcb
+    print('RENDERER', route_render.BoardRenderer(parse_kicad_pcb(%r), size=64).theme.name)
 print('LAYOUT', frame_layout.plan_frame(None).layout)
 print('ASPECT', aspect)
 print('THEME', render_theme.default_theme().name)
-print('RENDERER', r.theme.name)
 print('PALETTE', render_theme.layer_palette(['F.Cu', 'B.Cu'])['F.Cu']
       == render_theme.default_theme().layers[0])
 print('FALLBACK', render_theme.theme('chartreuse', strict=False).name)
@@ -94,9 +98,12 @@ def test_the_defaults_are_stage3d_and_light():
            % _retired_lines(got))
     _check(got.get('THEME') == 'light', 'the default theme is light (%r)'
            % got.get('THEME'))
-    _check(got.get('RENDERER') == 'light',
-           'a BoardRenderer built with no theme draws light (%r)'
-           % got.get('RENDERER'))
+    if 'SKIP_RENDERER' in got:
+        print('  SKIP: BoardRenderer needs Pillow')
+    else:
+        _check(got.get('RENDERER') == 'light',
+               'a BoardRenderer built with no theme draws light (%r)'
+               % got.get('RENDERER'))
     _check(got.get('PALETTE') == 'True',
            'layer_palette with no theme follows the default')
     _check(got.get('BOARD3D') == 'auto',
@@ -111,7 +118,8 @@ def test_the_variables_still_override():
     got = _probe({'KICAD_MOVIE_ASPECT': '4:3', 'KICAD_RENDER_THEME': 'dark',
                   'KICAD_MOVIE_BOARD3D': '2d'})
     _check(got.get('ASPECT') == '4:3' and got.get('THEME') == 'dark'
-           and got.get('RENDERER') == 'dark' and got.get('BOARD3D') == '2d',
+           and ('SKIP_RENDERER' in got or got.get('RENDERER') == 'dark')
+           and got.get('BOARD3D') == '2d',
            '$KICAD_MOVIE_ASPECT=4:3, $KICAD_RENDER_THEME=dark and '
            '$KICAD_MOVIE_BOARD3D=2d win (%s)'
            % {k: v for k, v in got.items() if not k.startswith('_')})

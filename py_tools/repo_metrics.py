@@ -515,7 +515,7 @@ def _line_chart(series, width=880, height=200, mark=None):
         pts = ' '.join(xy(i, s['points'].get(d, 0)) for i, d in enumerate(days))
         out.append(f'<polyline points="{pts}" fill="none" stroke="{s["color"]}" '
                    f'stroke-width="2" stroke-linejoin="round" '
-                   f'{"stroke-dasharray=\"6 4\" " if s.get("dash") else ""}'
+                   + ('stroke-dasharray="6 4" ' if s.get('dash') else '') +
                    f'vector-effect="non-scaling-stroke"/>')
     if mark and mark[0] in days:
         x = xy(days.index(mark[0]), 0).split(',')[0]

@@ -304,7 +304,7 @@ def t_worst_floor_is_a_property_not_only_a_dict_key():
     """`worst_deficit` exists only as a to_dict key, so
     `getattr(p, 'worst_deficit', 0)` silently returned 0 and turned "38 faces
     are short" into "0". One monument to that is enough."""
-    pcb, path = _board('rp2350_fpga_eensy_prePlane')
+    pcb, path = _board('orangecrab_ext_pll')
     led = escape.escape_ledger(pcb, pcb_file=path)
     hit = [p for p in led if p.worst_floor]
     assert hit, 'no part is short at the floor; pick another fixture'
@@ -481,7 +481,7 @@ def t_deficit_totals_can_sum_either_field_and_refuses_a_third():
     """An allowlist, not a getattr with a default -- the silent 0 is the exact
     failure this function's docstring is about."""
     from placement.options import deficit_totals
-    pcb, path = _board('rp2350_fpga_eensy_prePlane')
+    pcb, path = _board('orangecrab_ext_pll')
     led = escape.escape_ledger(pcb, pcb_file=path)
     own = deficit_totals(led)
     floor = deficit_totals(led, field='deficit_floor')
