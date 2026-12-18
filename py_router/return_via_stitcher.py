@@ -1001,48 +1001,42 @@ def stitch_return_vias(
             _pxs = [pt[0] for pt in _pts]
             _pys = [pt[1] for pt in _pts]
             _pour_bboxes_by_net.setdefault(_pnid, []).append((min(_pxs), min(_pys), max(_pxs), max(_pys)))
-    _foreign_pour_baseline: Dict[int, Tuple[int, int]] = {}
+    import copy as _rv_copy
+    _max_zone_clr = max(
+        [float(getattr(_pz, "clearance", 0.0) or 0.0) for _pz in _all_pours]
+        + [float(eff_base_clr), float(h2h_clr), 0.25]
+    )
 
-    def _inval_foreign_pour_caches(_zlist):
-        try:
-            delattr(pcb_data, "_plane_fill_models")
-        except AttributeError:
-            pass
-        try:
-            delattr(norm_pcb, "_plane_fill_models")
-        except AttributeError:
-            pass
-        try:
-            import plane_fill_model as _pfm_fp
-            _by_z = getattr(_pfm_fp, "_MODELS_BY_ZONE_ID", None)
-            if isinstance(_by_z, dict):
-                for _zz in _zlist:
-                    _by_z.pop(id(_zz), None)
-        except Exception:
-            pass
+    def _make_isolated_probe(_extra_via=None, _extra_seg=None):
+        _pb = _rv_copy.copy(norm_pcb)
+        _pb._plane_fill_models = {}
+        _pb._isolated_fill = True
+        _pb.vias = list(pcb_data.vias) + ([_extra_via] if _extra_via is not None else [])
+        _pb.segments = list(pcb_data.segments) + ([_extra_seg] if _extra_seg is not None else [])
+        return _pb
 
-    def _foreign_pour_conn(_fnid: int) -> Tuple[int, int]:
-        _fsegs = [sg for sg in pcb_data.segments if sg.net_id == _fnid]
-        _fvias = [vv for vv in pcb_data.vias if vv.net_id == _fnid]
-        _fpads = (getattr(pcb_data, "pads_by_net", None) or {}).get(_fnid, ())
+    def _foreign_pour_conn(_pb, _fnid: int) -> Tuple[int, int]:
+        _fsegs = [sg for sg in _pb.segments if sg.net_id == _fnid]
+        _fvias = [vv for vv in _pb.vias if vv.net_id == _fnid]
+        _fpads = (getattr(_pb, "pads_by_net", None) or {}).get(_fnid, ())
         _fzones = [zz for zz in _all_pours if zz.net_id == _fnid]
-        _inval_foreign_pour_caches(_fzones)
-        _res = _rv_check_conn(_fnid, _fsegs, _fvias, _fpads, _fzones, pcb_data=pcb_data)
+        _res = _rv_check_conn(_fnid, _fsegs, _fvias, _fpads, _fzones, pcb_data=_pb)
         return (len(_res.get("disconnected_pads") or ()),
                 int(_res.get("num_components", 0) or 0))
 
     def _would_split_foreign_pour(vx: float, vy: float, rnid: int, v_size: float, v_drill: float,
                                   via_layer_pair: List[str], tie_seg: Optional[Segment] = None) -> bool:
         _hit_fnids = []
+        _pad_m = v_size / 2.0 + _max_zone_clr + 0.5
         for _fnid, _bboxes in _pour_bboxes_by_net.items():
             if _fnid == rnid:
                 continue
             for _bx0, _by0, _bx1, _by1 in _bboxes:
-                if _bx0 - v_size <= vx <= _bx1 + v_size and _by0 - v_size <= vy <= _by1 + v_size:
+                if _bx0 - _pad_m <= vx <= _bx1 + _pad_m and _by0 - _pad_m <= vy <= _by1 + _pad_m:
                     _hit_fnids.append(_fnid)
                     break
                 if tie_seg is not None:
-                    _tm = (tie_seg.width or 0.2) + v_size
+                    _tm = (tie_seg.width or 0.2) / 2.0 + _max_zone_clr + 0.5
                     if (min(tie_seg.start_x, tie_seg.end_x) - _tm <= _bx1
                             and max(tie_seg.start_x, tie_seg.end_x) + _tm >= _bx0
                             and min(tie_seg.start_y, tie_seg.end_y) - _tm <= _by1
@@ -1051,26 +1045,16 @@ def stitch_return_vias(
                         break
         if not _hit_fnids:
             return False
-        for _fnid in _hit_fnids:
-            if _fnid not in _foreign_pour_baseline:
-                _foreign_pour_baseline[_fnid] = _foreign_pour_conn(_fnid)
+        _pb_before = _make_isolated_probe()
         _probe_via = Via(x=vx, y=vy, size=v_size, drill=v_drill,
                          layers=list(via_layer_pair), net_id=rnid)
-        pcb_data.vias.append(_probe_via)
-        if tie_seg is not None:
-            pcb_data.segments.append(tie_seg)
-        try:
-            for _fnid in _hit_fnids:
-                _b_disc, _b_comp = _foreign_pour_baseline[_fnid]
-                _a_disc, _a_comp = _foreign_pour_conn(_fnid)
-                if _a_disc > _b_disc or _a_comp > _b_comp:
-                    return True
-            return False
-        finally:
-            pcb_data.vias.pop()
-            if tie_seg is not None:
-                pcb_data.segments.pop()
-            _inval_foreign_pour_caches(_all_pours)
+        _pb_after = _make_isolated_probe(_extra_via=_probe_via, _extra_seg=tie_seg)
+        for _fnid in _hit_fnids:
+            _b_disc, _b_comp = _foreign_pour_conn(_pb_before, _fnid)
+            _a_disc, _a_comp = _foreign_pour_conn(_pb_after, _fnid)
+            if _a_disc > _b_disc or _a_comp > _b_comp:
+                return True
+        return False
 
     uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
 
@@ -1080,8 +1064,9 @@ def stitch_return_vias(
     by_rnid_segs: Dict[int, List[Segment]] = {}
     skipped = 0
 
-    for sv in uncovered_vias:
+    for _sv_idx, sv in enumerate(uncovered_vias):
         if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
+            skipped += len(uncovered_vias) - _sv_idx
             break
         rnid = model.return_net_for(sv)
         if rnid is None:
