@@ -1464,6 +1464,30 @@ def _create_grid_router(config, net_id, attraction_path=None, **kwargs):
     return GridRouter(**kwargs), lane_configured
 
 
+from contextlib import contextmanager as _se_contextmanager
+from contextvars import ContextVar as _se_ContextVar
+
+_FINE_GRID_RESCUE_SEARCH = _se_ContextVar("_wt5_fine_grid_rescue_search", default=False)
+
+
+def in_fine_grid_rescue_search() -> bool:
+    """True inside per-net fine-parameter rescue searches (net_rescue.py)."""
+    return bool(_FINE_GRID_RESCUE_SEARCH.get())
+
+
+@_se_contextmanager
+def fine_grid_rescue_search(enabled: bool = True):
+    """Mark searches launched from net_rescue so bidirectional weighted-A* is skipped."""
+    if not enabled:
+        yield
+        return
+    token = _FINE_GRID_RESCUE_SEARCH.set(True)
+    try:
+        yield
+    finally:
+        _FINE_GRID_RESCUE_SEARCH.reset(token)
+
+
 def _effective_layer_costs(pcb_data, config, net_id):
     try:
         from si_enforce import effective_ref_plane_layer_costs
@@ -2681,12 +2705,29 @@ def _probe_route_with_frontier_once(
     # Track 4A feature-detected hook: deterministic meet-in-the-middle bidirectional A*
     # activates automatically when Rust GridRouter exposes `route_bidirectional` on
     # symmetric hard searches where both probes hit max_probe_iterations.
+    # Weighted bidirectional A* (h_weight > 1.0) with non-uniform effective
+    # layer costs cannot satisfy Rust's best_mu <= min(top_f_f, top_f_b)
+    # stopping bound on higher-cost layer detours (since heuristic uses
+    # min_layer_cost), burning the full 1.5M iteration budget. Similarly,
+    # fine-grid local rescue windows carry dense proximity/fragility fields
+    # where greedy directional A* is much faster and cleaner.
+    _bidir_eff_lc = (
+        _effective_layer_costs(pcb_data, config, current_net_id)
+        if pcb_data is not None else list(config.get_layer_costs())
+    )
+    _bidir_pos_lc = [c for c in _bidir_eff_lc if c >= 0]
+    _bidir_weighted_nonuniform = (
+        float(getattr(config, 'heuristic_weight', 1.0) or 1.0) > 1.0
+        and len(set(_bidir_pos_lc)) > 1
+    )
     _use_bidir = (
         hasattr(router, 'route_bidirectional')
         and _symmetric_search
         and first_reached_max
         and second_reached_max
         and not single_direction
+        and not _FINE_GRID_RESCUE_SEARCH.get()
+        and not _bidir_weighted_nonuniform
         and os.environ.get('KICAD_BIDIR_SEARCH', '1').strip().lower()
         not in ('0', 'false', 'off', 'no')
     )
@@ -3447,6 +3488,7 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
                   f"hole-to-hole: ({_bv.x:.2f},{_bv.y:.2f}) {_bd:.3f}mm from "
                   f"({_bo.x:.2f},{_bo.y:.2f}), need {_bneed:.3f}mm -- "
                   f"rejecting the route rather than shipping it{RESET}")
+            _uncommit_unblock_copper(pcb_data, unblock_vias, unblock_segments)
             return {
                 'failed': True,
                 'iterations': total_iterations,
@@ -3990,6 +4032,24 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 # MEZZANINE6 vs MEZZANINE5). A graze at this size falls through to
                 # the next (smaller) ladder rung, whose tap may also relocate it.
                 _tv = tap_res.via
+                from si_enforce import via_violates_mounting_hole, segment_violates_mounting_hole
+                if via_violates_mounting_hole(pcb_data, net_id, _tv['x'], _tv['y'], _tv['size'], config):
+                    tap_res = None
+                    continue
+                _esc_mh_bad = False
+                for _es in (getattr(tap_res, 'segments', None) or ()):
+                    _sx1 = _es['start'][0] if isinstance(_es, dict) else _es.start_x
+                    _sy1 = _es['start'][1] if isinstance(_es, dict) else _es.start_y
+                    _sx2 = _es['end'][0] if isinstance(_es, dict) else _es.end_x
+                    _sy2 = _es['end'][1] if isinstance(_es, dict) else _es.end_y
+                    _sw = _es.get('width', config.track_width) if isinstance(_es, dict) else _es.width
+                    _sl = _es.get('layer', pad_layer) if isinstance(_es, dict) else _es.layer
+                    if segment_violates_mounting_hole(pcb_data, net_id, _sx1, _sy1, _sx2, _sy2, _sw, _sl, config):
+                        _esc_mh_bad = True
+                        break
+                if _esc_mh_bad:
+                    tap_res = None
+                    continue
                 if _unblock_via_refit(pcb_data, net_id, _tv['x'], _tv['y'],
                                       (_tv['size'], _tv['drill']), config) != (_tv['size'], _tv['drill']):
                     tap_res = None
@@ -4036,6 +4096,25 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                     try_default=False, fine_for_all=True,
                     distant_trace_radius=0.0, disable_reuse=True)
                 if tap_res.success and tap_res.via is not None:
+                    _tv2 = tap_res.via
+                    from si_enforce import via_violates_mounting_hole, segment_violates_mounting_hole
+                    if via_violates_mounting_hole(pcb_data, net_id, _tv2['x'], _tv2['y'], _tv2['size'], config):
+                        tap_res = None
+                        continue
+                    _esc2_bad = False
+                    for _es2 in (getattr(tap_res, 'segments', None) or ()):
+                        _sx1 = _es2['start'][0] if isinstance(_es2, dict) else _es2.start_x
+                        _sy1 = _es2['start'][1] if isinstance(_es2, dict) else _es2.start_y
+                        _sx2 = _es2['end'][0] if isinstance(_es2, dict) else _es2.end_x
+                        _sy2 = _es2['end'][1] if isinstance(_es2, dict) else _es2.end_y
+                        _sw = _es2.get('width', config.track_width) if isinstance(_es2, dict) else _es2.width
+                        _sl = _es2.get('layer', pad_layer) if isinstance(_es2, dict) else _es2.layer
+                        if segment_violates_mounting_hole(pcb_data, net_id, _sx1, _sy1, _sx2, _sy2, _sw, _sl, config):
+                            _esc2_bad = True
+                            break
+                    if _esc2_bad:
+                        tap_res = None
+                        continue
                     _used_radius = 0.0
                     break
     if tap_res is None or not tap_res.success or tap_res.via is None:

@@ -215,6 +215,115 @@ def _swap_blocking_net_ids(pcb_data, stub, dest_layer, config, moved_segs):
     return hits
 
 
+class _PreRipBoardView:
+    """Lightweight read-only board proxy including copper held in ripped_items."""
+    __slots__ = ("_pcb", "segments", "vias")
+
+    def __init__(self, pcb_data, held_ripped_items=None):
+        self._pcb = pcb_data
+        extra_segs = []
+        extra_vias = []
+        if held_ripped_items:
+            for item in held_ripped_items:
+                sv = item[1] if len(item) >= 2 else None
+                if sv is None:
+                    continue
+                extra_segs.extend(sv.get('new_segments') or ())
+                extra_vias.extend(sv.get('new_vias') or ())
+        self.segments = (list(pcb_data.segments) + extra_segs) if extra_segs else pcb_data.segments
+        self.vias = (list(pcb_data.vias) + extra_vias) if extra_vias else pcb_data.vias
+
+    def __getattr__(self, name):
+        return getattr(self._pcb, name)
+
+
+def _branch_exclusive_vias(pcb_data, net_id, live_segs):
+    """Return vias on net_id matching rip_up_net's exact 4-decimal endpoint rule."""
+    live_ids = {id(s) for s in live_segs}
+    rm_pts = {(round(s.start_x, 4), round(s.start_y, 4)) for s in live_segs} |              {(round(s.end_x, 4), round(s.end_y, 4)) for s in live_segs}
+    survivor_pts = set()
+    for s in pcb_data.segments:
+        if s.net_id != net_id or id(s) in live_ids:
+            continue
+        survivor_pts.add((round(s.start_x, 4), round(s.start_y, 4)))
+        survivor_pts.add((round(s.end_x, 4), round(s.end_y, 4)))
+    return [
+        v for v in pcb_data.vias
+        if v.net_id == net_id
+        and (round(v.x, 4), round(v.y, 4)) in rm_pts
+        and (round(v.x, 4), round(v.y, 4)) not in survivor_pts
+    ]
+
+
+def _preexisting_rip_is_restorable(pcb_data, net_id, routed_results,
+                                   diff_pair_by_net_id, config,
+                                   only_segments=None, held_ripped_items=None) -> bool:
+    """Preflight whether a pre-existing victim's copper can pass #134 restore check.
+
+    Handles single nets, differential pairs (atomic combined P+N payload),
+    partial-leg rips (only live branch segments + branch-exclusive vias), and
+    N>1 ladders (read-only board view including copper held in held_ripped_items).
+    Returns True immediately for non-pre-existing nets.
+    """
+    dp_map = diff_pair_by_net_id or {}
+    if net_id in dp_map:
+        _pname, pair = dp_map[net_id]
+        own_ids = [pair.p_net_id, pair.n_net_id]
+        p_sv = routed_results.get(pair.p_net_id)
+        n_sv = routed_results.get(pair.n_net_id)
+        is_pre = bool((p_sv and p_sv.get('is_existing_route'))
+                      or (n_sv and n_sv.get('is_existing_route')))
+        if not is_pre:
+            return True
+        # rip_up_net assumes a single shared pair result record when ripping a
+        # diff pair; if P and N carry distinct result records, rip_up_net saves
+        # only one leg while dropping both entries, so decline upfront.
+        if p_sv is None or n_sv is None or p_sv is not n_sv:
+            return False
+        payload = p_sv
+    else:
+        sv = routed_results.get(net_id)
+        if sv is None or not sv.get('is_existing_route'):
+            return True
+        own_ids = [net_id]
+        if only_segments:
+            keep_ids = {id(s) for s in only_segments}
+            live = [s for s in pcb_data.segments if s.net_id == net_id and id(s) in keep_ids]
+            if live:
+                payload = {
+                    'new_segments': live,
+                    'new_vias': _branch_exclusive_vias(pcb_data, net_id, live),
+                }
+            else:
+                payload = sv
+        else:
+            payload = sv
+
+    from rip_up_reroute import _saved_route_collides
+    board_view = _PreRipBoardView(pcb_data, held_ripped_items) if held_ripped_items else pcb_data
+    return not _saved_route_collides(payload, board_view, own_ids, config.clearance, config=config)
+
+
+def _restore_net_checked(rid, saved_result, ripped_ids, was_in_results,
+                         pcb_data, routed_net_ids, routed_net_paths,
+                         routed_results, diff_pair_by_net_id, remaining_net_ids,
+                         results, config, track_proximity_cache, layer_map,
+                         state) -> bool:
+    """Call restore_net with a fresh per-call refusal sink and return True iff restored."""
+    call_refused = set()
+    restore_net(rid, saved_result, ripped_ids, was_in_results,
+                pcb_data, routed_net_ids, routed_net_paths,
+                routed_results, diff_pair_by_net_id, remaining_net_ids,
+                results, config, track_proximity_cache, layer_map,
+                state.working_obstacles, state.net_obstacles_cache,
+                state.ripped_route_layer_costs, state.ripped_route_via_positions,
+                refused_sink=call_refused)
+    if call_refused:
+        state.collision_refused_net_ids.update(call_refused)
+    check_ids = list(ripped_ids) if ripped_ids else [rid]
+    return not any(r in call_refused for r in check_ids)
+
+
 def _route_on_prepared_map(pcb_data, net_id, config, state, routed_net_ids,
                            track_proximity_cache, layer_map):
     """Route one net on the working map prepared for it, as the main pass
@@ -227,17 +336,20 @@ def _route_on_prepared_map(pcb_data, net_id, config, state, routed_net_ids,
     back on the map as an obstacle, which blocked rescues that should succeed
     (#1146 audit: 6 of 10 two-pad nets on a fanned board against 10 of 10 on
     a prepared map)."""
-    _stubs, via_cells = prepare_obstacles_inplace(
-        state.working_obstacles, pcb_data, config, net_id,
-        state.all_unrouted_net_ids, routed_net_ids, track_proximity_cache,
-        layer_map, state.net_obstacles_cache,
-        state.ripped_route_layer_costs, state.ripped_route_via_positions)
-    try:
-        return route_net_with_obstacles(pcb_data, net_id, config,
-                                        state.working_obstacles)
-    finally:
-        restore_obstacles_inplace(state.working_obstacles, net_id,
-                                  state.net_obstacles_cache, via_cells)
+    from si_enforce import relax_ref_plane_penalties
+    _relax_rp = len(getattr(config, 'layers', ()) or ()) >= 4
+    with relax_ref_plane_penalties(_relax_rp):
+        _stubs, via_cells = prepare_obstacles_inplace(
+            state.working_obstacles, pcb_data, config, net_id,
+            state.all_unrouted_net_ids, routed_net_ids, track_proximity_cache,
+            layer_map, state.net_obstacles_cache,
+            state.ripped_route_layer_costs, state.ripped_route_via_positions)
+        try:
+            return route_net_with_obstacles(pcb_data, net_id, config,
+                                            state.working_obstacles)
+        finally:
+            restore_obstacles_inplace(state.working_obstacles, net_id,
+                                      state.net_obstacles_cache, via_cells)
 
 
 def _tap_relocation_rescue(pcb_data, net_id, config, state, results,
@@ -419,6 +531,9 @@ def _stub_swap_rescue(pcb_data, net_id, config, state, results,
             return None    # v1: leave diff pairs alone
         if rip_refusal(pcb_data, bnid, "stub-swap rescue"):
             return None    # #1261: protected / KiCad-locked
+        if not _preexisting_rip_is_restorable(
+                pcb_data, bnid, routed_results, diff_pair_by_net_id, config):
+            return None
         saved, ripped_ids, was_in = rip_up_net(
             bnid, pcb_data, routed_net_ids, routed_net_paths,
             routed_results, diff_pair_by_net_id or {}, remaining_net_ids,
@@ -483,7 +598,12 @@ def _stub_swap_rescue(pcb_data, net_id, config, state, results,
             # The pad via must clear every existing hole (same net included)
             # by hole-to-hole -- the same funnel as the optimizer sites.
             from layer_swap_optimization import _swap_vias_fit_or_shrink
-            if new_vias and not _swap_vias_fit_or_shrink(pcb_data, new_vias, config):
+            from si_enforce import via_violates_mounting_hole
+            _ss_mh_bad = any(
+                via_violates_mounting_hole(pcb_data, net_id, _v.x, _v.y, _v.size, config)
+                for _v in (new_vias or ())
+            )
+            if _ss_mh_bad or (new_vias and not _swap_vias_fit_or_shrink(pcb_data, new_vias, config)):
                 revert_stub_layer_switch(pcb_data, seg_mods, new_vias)
                 _restore_rips(rips)
                 continue
@@ -1102,6 +1222,28 @@ def route_single_ended_nets(
                         blockers, routed_results, diff_pair_by_net_id, get_canonical_net_id,
                         pcb_data=pcb_data, context="SE rip ladder"
                     )
+                    if rippable_blockers:
+                        def _cand_pre_ok(_bid, _bcells, _held=None):
+                            _only_b = None
+                            if (LEG_RIP_ENABLED and _bcells
+                                    and _bid not in (diff_pair_by_net_id or {})
+                                    and (routed_results.get(_bid) or {}).get('is_existing_route')):
+                                _only_b = select_blocking_branch(
+                                    pcb_data, _bid, _bcells, config, verbose=False)
+                            return _preexisting_rip_is_restorable(
+                                pcb_data, _bid, routed_results,
+                                diff_pair_by_net_id, config,
+                                only_segments=_only_b, held_ripped_items=_held)
+                        _elig = [
+                            b for b in rippable_blockers
+                            if _cand_pre_ok(b.net_id, blocked_cells)
+                        ]
+                        if len(_elig) < len(rippable_blockers):
+                            rippable_blockers = _elig
+                            seen_canonical_ids = {
+                                get_canonical_net_id(b.net_id, diff_pair_by_net_id)
+                                for b in rippable_blockers
+                            }
                     # Blocker-selection algorithm (#424 audit; --ripup-blocker-select).
                     _bsel = getattr(config, 'ripup_blocker_select', 'count')
                     _hyb_env = os.environ.get('KICAD_RIPUP_HYBRID', '').strip().lower()
@@ -1201,6 +1343,17 @@ def route_single_ended_nets(
                             if _why:
                                 _protected_blame.append(f"{_bn!r} ({_why})")
                                 continue
+                            _only_bl = (
+                                select_blocking_branch(pcb_data, bid, blocked_cells, config, verbose=False)
+                                if (LEG_RIP_ENABLED and blocked_cells
+                                    and bid not in (diff_pair_by_net_id or {})
+                                    and (routed_results.get(bid) or {}).get('is_existing_route'))
+                                else None
+                            )
+                            if not _preexisting_rip_is_restorable(
+                                    pcb_data, bid, routed_results,
+                                    diff_pair_by_net_id, config, only_segments=_only_bl):
+                                continue
                             canonical = get_canonical_net_id(bid, diff_pair_by_net_id)
                             if canonical in seen_canonical_ids:
                                 continue
@@ -1232,6 +1385,8 @@ def route_single_ended_nets(
                     slot0_guard_used = False
                     hybrid_mincut_done = False
                     hybrid_mincut_queue = []
+                    declined_preexisting_canonicals = set()
+                    preselected_leg_by_net = {}
                     N = 0
                     while N < config.max_rip_up_count:
                         N += 1
@@ -1272,9 +1427,14 @@ def route_single_ended_nets(
                             _mc_cand = hybrid_mincut_queue.pop(0)
                             _mc_can = get_canonical_net_id(_mc_cand.net_id, diff_pair_by_net_id)
                             if (_mc_can not in ripped_canonical_ids
+                                    and _mc_can not in declined_preexisting_canonicals
                                     and _mc_cand.net_id in routed_results
                                     and not rip_refusal(pcb_data, _mc_cand.net_id,
-                                                        "SE rip ladder", diff_pair_by_net_id)):
+                                                        "SE rip ladder", diff_pair_by_net_id)
+                                    and _preexisting_rip_is_restorable(
+                                        pcb_data, _mc_cand.net_id, routed_results,
+                                        diff_pair_by_net_id, config,
+                                        held_ripped_items=ripped_items)):
                                 for _idx_h, _bh in enumerate(rippable_blockers):
                                     if get_canonical_net_id(_bh.net_id, diff_pair_by_net_id) == _mc_can:
                                         if _idx_h != N - 1 and N - 1 < len(rippable_blockers):
@@ -1304,7 +1464,23 @@ def route_single_ended_nets(
                                 if b.net_id in routed_results and not rip_refusal(
                                         pcb_data, b.net_id, "SE rip ladder", diff_pair_by_net_id):
                                     canonical = get_canonical_net_id(b.net_id, diff_pair_by_net_id)
-                                    if canonical not in ripped_canonical_ids:
+                                    _only_fr = (
+                                        select_blocking_branch(
+                                            pcb_data, b.net_id, last_retry_blocked_cells, config, verbose=False)
+                                        if (LEG_RIP_ENABLED and last_retry_blocked_cells
+                                            and b.net_id not in (diff_pair_by_net_id or {})
+                                            and (routed_results.get(b.net_id) or {}).get('is_existing_route'))
+                                        else None
+                                    )
+                                    if (canonical not in ripped_canonical_ids
+                                            and canonical not in declined_preexisting_canonicals
+                                            and _preexisting_rip_is_restorable(
+                                                pcb_data, b.net_id, routed_results,
+                                                diff_pair_by_net_id, config,
+                                                only_segments=_only_fr,
+                                                held_ripped_items=ripped_items)):
+                                        if _only_fr is not None:
+                                            preselected_leg_by_net[b.net_id] = _only_fr
                                         next_blocker = b
                                         break
                             if next_blocker is None:
@@ -1327,13 +1503,12 @@ def route_single_ended_nets(
                                     print(f"  Slot-0 guard: re-analysis refutes {rippable_blockers[0].net_name} -> "
                                           f"retrying {next_blocker.net_name} ALONE first")
                                     for rid, saved_result, ripped_ids, was_in_results in reversed(ripped_items):
-                                        restore_net(rid, saved_result, ripped_ids, was_in_results,
-                                                   pcb_data, routed_net_ids, routed_net_paths,
-                                                   routed_results, diff_pair_by_net_id, remaining_net_ids,
-                                                   results, config, track_proximity_cache, layer_map,
-                                                   state.working_obstacles, state.net_obstacles_cache,
-                                                   state.ripped_route_layer_costs, state.ripped_route_via_positions, refused_sink=state.collision_refused_net_ids)
-                                        if was_in_results:
+                                        _ok_r = _restore_net_checked(
+                                            rid, saved_result, ripped_ids, was_in_results,
+                                            pcb_data, routed_net_ids, routed_net_paths,
+                                            routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                            results, config, track_proximity_cache, layer_map, state)
+                                        if was_in_results and _ok_r:
                                             successful += 1
                                     ripped_items = []
                                     ripped_canonical_ids.discard(_c_slot0)
@@ -1420,19 +1595,37 @@ def route_single_ended_nets(
                             else:
                                 print(f"  Extending to N={N}: ripping {blocker.net_name}...")
 
+                        _declined_blocker_idx = None
                         for i in range(len(ripped_items), N):
                             blocker = rippable_blockers[i]
                             if blocker.net_id not in routed_results:
                                 continue
-                            # #510: rip only the branch that actually blocks THIS
-                            # route, using the frontier cells the blocker analysis
-                            # already consumed. None => not localizable, or it is
-                            # the whole net anyway: fall back to the whole-net rip.
+                            # #510: select blocking branch BEFORE preflight so partial-leg
+                            # preflight evaluates only the branch being removed.
                             _only = None
                             if LEG_RIP_ENABLED and blocker.net_id not in diff_pair_by_net_id:
-                                _only = select_blocking_branch(
-                                    pcb_data, blocker.net_id, blocked_cells, config,
-                                    verbose=True)
+                                if blocker.net_id in preselected_leg_by_net:
+                                    _only = preselected_leg_by_net.pop(blocker.net_id)
+                                else:
+                                    _branch_cells = (
+                                        last_retry_blocked_cells
+                                        if (N > 1 and last_retry_blocked_cells)
+                                        else blocked_cells
+                                    )
+                                    _only = select_blocking_branch(
+                                        pcb_data, blocker.net_id, _branch_cells, config,
+                                        verbose=True)
+                            if not _preexisting_rip_is_restorable(
+                                    pcb_data, blocker.net_id, routed_results,
+                                    diff_pair_by_net_id, config,
+                                    only_segments=_only,
+                                    held_ripped_items=ripped_items):
+                                print(f"    Skipping pre-existing rip of {blocker.net_name}: "
+                                      f"earlier-step copper sits below nominal clearance "
+                                      f"{config.clearance:g}mm (un-restorable on rollback)")
+                                _declined_blocker_idx = i
+                                rip_successful = False
+                                break
                             saved_result, ripped_ids, was_in_results = rip_up_net(
                                 blocker.net_id, pcb_data, routed_net_ids, routed_net_paths,
                                 routed_results, diff_pair_by_net_id, remaining_net_ids,
@@ -1442,6 +1635,7 @@ def route_single_ended_nets(
                                 layer_map, only_segments=_only
                             )
                             if saved_result is None:
+                                _declined_blocker_idx = i
                                 rip_successful = False
                                 break
                             # Invalidate cache for ripped nets
@@ -1468,69 +1662,115 @@ def route_single_ended_nets(
 
                         if not rip_successful:
                             for rid, saved_result, ripped_ids, was_in_results in reversed(new_ripped_this_level):
-                                restore_net(rid, saved_result, ripped_ids, was_in_results,
-                                           pcb_data, routed_net_ids, routed_net_paths,
-                                           routed_results, diff_pair_by_net_id, remaining_net_ids,
-                                           results, config, track_proximity_cache, layer_map,
-                                           state.working_obstacles, state.net_obstacles_cache,
-                                           state.ripped_route_layer_costs, state.ripped_route_via_positions, refused_sink=state.collision_refused_net_ids)
-                                if was_in_results:
+                                _ok_r = _restore_net_checked(
+                                    rid, saved_result, ripped_ids, was_in_results,
+                                    pcb_data, routed_net_ids, routed_net_paths,
+                                    routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                    results, config, track_proximity_cache, layer_map, state)
+                                if was_in_results and _ok_r:
                                     successful += 1
                                 ripped_items.pop()
+                            ripped_canonical_ids = {
+                                get_canonical_net_id(it[0], diff_pair_by_net_id)
+                                for it in ripped_items
+                            }
+                            if (_declined_blocker_idx is not None
+                                    and 0 <= _declined_blocker_idx < len(rippable_blockers)):
+                                _dropped = rippable_blockers.pop(_declined_blocker_idx)
+                                _drop_can = get_canonical_net_id(_dropped.net_id, diff_pair_by_net_id)
+                                seen_canonical_ids.discard(_drop_can)
+                                declined_preexisting_canonicals.add(_drop_can)
+                                preselected_leg_by_net.pop(_dropped.net_id, None)
+                                N -= 1
+                                if len(rippable_blockers) < N + 1:
+                                    break
                             continue
 
-                        # Prepare obstacles in-place for retry (saves memory vs cloning)
+                        # Prepare obstacles in-place for retry (saves memory vs cloning).
+                        # On 4L+ boards, relax soft reference-plane penalties on rip-up
+                        # retries (before obstacle prep + routing) so dense retries can
+                        # use any legal layer while hard mounting-hole rings stay intact.
+                        from si_enforce import relax_ref_plane_penalties
+                        _relax_retry_rp = len(getattr(config, 'layers', ()) or ()) >= 4
                         retry_via_cells = None
-                        if state.working_obstacles is not None and state.net_obstacles_cache:
-                            _, retry_via_cells = prepare_obstacles_inplace(
-                                state.working_obstacles, pcb_data, config, net_id,
-                                all_unrouted_net_ids, routed_net_ids, track_proximity_cache, layer_map,
-                                state.net_obstacles_cache,
-                                state.ripped_route_layer_costs, state.ripped_route_via_positions
-                            )
-                            retry_obstacles = state.working_obstacles
-                        else:
-                            retry_obstacles, _ = build_single_ended_obstacles(
-                                base_obstacles, pcb_data, config, routed_net_ids, remaining_net_ids,
-                                all_unrouted_net_ids, net_id, gnd_net_id, track_proximity_cache, layer_map,
-                                ripped_route_layer_costs=state.ripped_route_layer_costs,
-                                ripped_route_via_positions=state.ripped_route_via_positions
-                            )
+                        with relax_ref_plane_penalties(_relax_retry_rp):
+                            _prepared_inplace = False
+                            try:
+                                if state.working_obstacles is not None and state.net_obstacles_cache:
+                                    _, retry_via_cells = prepare_obstacles_inplace(
+                                        state.working_obstacles, pcb_data, config, net_id,
+                                        all_unrouted_net_ids, routed_net_ids, track_proximity_cache, layer_map,
+                                        state.net_obstacles_cache,
+                                        state.ripped_route_layer_costs, state.ripped_route_via_positions
+                                    )
+                                    retry_obstacles = state.working_obstacles
+                                    _prepared_inplace = True
+                                else:
+                                    retry_obstacles, _ = build_single_ended_obstacles(
+                                        base_obstacles, pcb_data, config, routed_net_ids, remaining_net_ids,
+                                        all_unrouted_net_ids, net_id, gnd_net_id, track_proximity_cache, layer_map,
+                                        ripped_route_layer_costs=state.ripped_route_layer_costs,
+                                        ripped_route_via_positions=state.ripped_route_via_positions
+                                    )
 
-                        # Bus attraction for the retry, multipoint included
-                        retry_attraction_path, retry_reverse_direction = bus_attraction_context(
-                            net_id, bus_net_to_group, bus_corridors, bus_routed_paths)
-                        if retry_attraction_path is None:
-                            # #656: keep the plan lane through rip retries
-                            from global_plan import plan_attraction_path
-                            retry_attraction_path = plan_attraction_path(
-                                config, net_id, pcb_data)
-                            retry_reverse_direction = False
-                        retry_cfg = bus_stick_config(config, retry_attraction_path)
-                        # #572: a forced-link net retries its EXACT links
-                        # against the post-rip board (same reason as the
-                        # initial attempt: derivation is model-blind to the
-                        # gap; a failed attempt's partial link copper was
-                        # discarded with it, so all links re-route).
-                        _olinks_r = (getattr(state, 'oracle_links_by_net', None)
-                                     or {}).get(net_id)
-                        # Check for multi-point net in retry as well
-                        retry_multipoint_pads = get_multipoint_net_pads(pcb_data, net_id, config)
-                        if _olinks_r:
-                            retry_result = route_oracle_links(
-                                pcb_data, net_id, retry_cfg, retry_obstacles,
-                                _olinks_r,
-                                attraction_path=retry_attraction_path)
-                        elif retry_multipoint_pads:
-                            retry_result = route_multipoint_main(pcb_data, net_id, retry_cfg, retry_obstacles, retry_multipoint_pads,
-                                                                 attraction_path=retry_attraction_path, state=state)
-                            # Track for Phase 3 completion after length matching
-                            if retry_result and not retry_result.get('failed') and retry_result.get('is_multipoint'):
-                                state.pending_multipoint_nets[net_id] = retry_result
-                        else:
-                            retry_result = route_net_with_obstacles(pcb_data, net_id, retry_cfg, retry_obstacles,
-                                                                     attraction_path=retry_attraction_path,
-                                                                     reverse_direction=retry_reverse_direction)
+                                # Bus attraction for the retry, multipoint included
+                                retry_attraction_path, retry_reverse_direction = bus_attraction_context(
+                                    net_id, bus_net_to_group, bus_corridors, bus_routed_paths)
+                                if retry_attraction_path is None:
+                                    # #656: keep the plan lane through rip retries
+                                    from global_plan import plan_attraction_path
+                                    retry_attraction_path = plan_attraction_path(
+                                        config, net_id, pcb_data)
+                                    retry_reverse_direction = False
+                                retry_cfg = bus_stick_config(config, retry_attraction_path)
+                                # #572: a forced-link net retries its EXACT links
+                                # against the post-rip board (same reason as the
+                                # initial attempt: derivation is model-blind to the
+                                # gap; a failed attempt's partial link copper was
+                                # discarded with it, so all links re-route).
+                                _olinks_r = (getattr(state, 'oracle_links_by_net', None)
+                                             or {}).get(net_id)
+                                # Check for multi-point net in retry as well
+                                retry_multipoint_pads = get_multipoint_net_pads(pcb_data, net_id, config)
+                                if _olinks_r:
+                                    retry_result = route_oracle_links(
+                                        pcb_data, net_id, retry_cfg, retry_obstacles,
+                                        _olinks_r,
+                                        attraction_path=retry_attraction_path)
+                                elif retry_multipoint_pads:
+                                    retry_result = route_multipoint_main(pcb_data, net_id, retry_cfg, retry_obstacles, retry_multipoint_pads,
+                                                                         attraction_path=retry_attraction_path, state=state)
+                                    # Track for Phase 3 completion after length matching
+                                    if retry_result and not retry_result.get('failed') and retry_result.get('is_multipoint'):
+                                        state.pending_multipoint_nets[net_id] = retry_result
+                                else:
+                                    retry_result = route_net_with_obstacles(pcb_data, net_id, retry_cfg, retry_obstacles,
+                                                                             attraction_path=retry_attraction_path,
+                                                                             reverse_direction=retry_reverse_direction)
+                            except Exception:
+                                if state.working_obstacles is not None:
+                                    if _prepared_inplace and state.net_obstacles_cache is not None:
+                                        try:
+                                            restore_obstacles_inplace(state.working_obstacles, net_id,
+                                                                      state.net_obstacles_cache, retry_via_cells)
+                                        except Exception:
+                                            state.working_obstacles = None
+                                    else:
+                                        # prepare_obstacles_inplace may have partially mutated the shared map
+                                        state.working_obstacles = None
+                                for _rid_e, _sv_e, _rids_e, _wir_e in reversed(ripped_items):
+                                    try:
+                                        _ok_e = _restore_net_checked(
+                                            _rid_e, _sv_e, _rids_e, _wir_e,
+                                            pcb_data, routed_net_ids, routed_net_paths,
+                                            routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                            results, config, track_proximity_cache, layer_map, state)
+                                        if _wir_e and _ok_e:
+                                            successful += 1
+                                    except Exception:
+                                        pass
+                                ripped_items.clear()
+                                raise
 
                         if retry_result and not retry_result.get('failed'):
                             route_length = calculate_route_length(retry_result['new_segments'], retry_result.get('new_vias', []), pcb_data)
@@ -1693,16 +1933,13 @@ def route_single_ended_nets(
                                     successful -= 1
                                     state.pending_multipoint_nets.pop(net_id, None)
                                     for _rid, _sv, _rids, _wir in reversed(ripped_items):
-                                        restore_net(_rid, _sv, _rids, _wir,
-                                                    pcb_data, routed_net_ids, routed_net_paths,
-                                                    routed_results, diff_pair_by_net_id,
-                                                    remaining_net_ids, results, config,
-                                                    track_proximity_cache, layer_map,
-                                                    state.working_obstacles, state.net_obstacles_cache,
-                                                    state.ripped_route_layer_costs,
-                                                    state.ripped_route_via_positions,
-                                                    refused_sink=state.collision_refused_net_ids)
-                                        if _wir:
+                                        _ok_a = _restore_net_checked(
+                                            _rid, _sv, _rids, _wir,
+                                            pcb_data, routed_net_ids, routed_net_paths,
+                                            routed_results, diff_pair_by_net_id,
+                                            remaining_net_ids, results, config,
+                                            track_proximity_cache, layer_map, state)
+                                        if _wir and _ok_a:
                                             successful += 1
                                     ripped_items.clear()
                                     rip_and_retry_history.add((net_id, blocker_canonicals))
@@ -1818,13 +2055,12 @@ def route_single_ended_nets(
                         })
                         print(f"  {RED}All rip-up attempts failed: Restoring {len(ripped_items)} net(s){RESET}")
                         for rid, saved_result, ripped_ids, was_in_results in reversed(ripped_items):
-                            restore_net(rid, saved_result, ripped_ids, was_in_results,
-                                       pcb_data, routed_net_ids, routed_net_paths,
-                                       routed_results, diff_pair_by_net_id, remaining_net_ids,
-                                       results, config, track_proximity_cache, layer_map,
-                                       state.working_obstacles, state.net_obstacles_cache,
-                                       state.ripped_route_layer_costs, state.ripped_route_via_positions, refused_sink=state.collision_refused_net_ids)
-                            if was_in_results:
+                            _ok_f = _restore_net_checked(
+                                rid, saved_result, ripped_ids, was_in_results,
+                                pcb_data, routed_net_ids, routed_net_paths,
+                                routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                results, config, track_proximity_cache, layer_map, state)
+                            if was_in_results and _ok_f:
                                 successful += 1
 
             if not ripped_up:

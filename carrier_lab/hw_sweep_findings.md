@@ -92,7 +92,7 @@ Air bench (idle M1, adds the combos):
 
 ## Bench
 
-The M1 Air (192.168.68.188, `~/krt_bench/`, aliyan) is a standing experiment
+The M1 Air (<lab-host>, `<bench-dir>`, <bench-user>) is a standing experiment
 bench: repo at 8e5c5318, native grid_router 0.27.0, KiCad 9.0.8 (kicad-cli at
 the oracle's probe path), Python 3.14.7 venv, `mac_bench_sweep.py
 name:hw:tc [...]` + `mac_grade.py`. Serial-only (8GB), vm_stat memory gate at
