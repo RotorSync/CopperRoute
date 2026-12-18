@@ -454,7 +454,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _prog("cycle prune")
         _cy_segs, _cy_nets, _cy_strip = prune_redundant_cycles(
             results, pcb_data, _sub_scope, clearance=config.clearance,
-            keep_input_copper=keep_input_copper)
+            keep_input_copper=keep_input_copper, net_clearances=_nc, board_edge_clearance=_bec, config=config)
         counts['cycles_pruned'] = _cy_segs
         _trace('cycles')
         strip.extend(_cy_strip)
@@ -671,7 +671,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                               beautify_channel_center, _sense_net_ids)
         from beautify_jog import (beautify_jog_consolidation,
                                   beautify_pad_entry_redo)
-        from beautify_stub_repair import beautify_stub_repair
+        from beautify_stub_repair import beautify_stub_repair, beautify_t_junction_split
         from pcb_modification import bump_copper_epoch as _bump_ep_b
 
         # Apply each beautify sub-pass SEQUENTIALLY and ATOMICALLY to
@@ -918,6 +918,11 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
         _apply_beautify_step(_r5, _a5)
 
+        _r5b, _a5b = beautify_t_junction_split(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+        _apply_beautify_step(_r5b, _a5b)
+
         _r6, _a6 = beautify_channel_center(
             pcb_data, config=config, scope_net_ids=_sub_scope,
             skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
@@ -1070,6 +1075,72 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if _mc_n:
             print(f"{label}Merged {_mc_stats.get('joints', 0)} collinear joint(s) "
                   f"on {_mc_nets} net(s): -{_mc_n} redundant segment(s) (#811)")
+
+    # Final T-junction host split micro-pass: ensures any T-junctions exposed by
+    # final strict collapse or collinear merge become proper 3-way nodes for KiCad
+    # and quality/score.py while respecting keep_input_copper and soft-joint bridges.
+    if _beautify_on:
+        from beautify_stub_repair import beautify_t_junction_split as _btj_post
+        _close_ids_tj = {id(s) for r in results
+                         if r.get('cleanup') in CLOSE_SOFT_JOINT_KINDS
+                         for s in (r.get('new_segments') or [])}
+        _ro_tj = _current_readonly_ids()
+        if _ro_tj is not None:
+            _ro_tj = _ro_tj | _close_ids_tj
+        else:
+            _ro_tj = _close_ids_tj or None
+        _prev_tj_rem, _prev_tj_add = _total_b_removed, _total_b_added
+        _rtj, _atj = _btj_post(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_ro_tj,
+            strict_check=True)
+        _apply_beautify_step(_rtj, _atj)
+        if _total_b_removed != _prev_tj_rem or _total_b_added != _prev_tj_add:
+            counts['beautify_removed'] = _total_b_removed
+            counts['beautify_added'] = _total_b_added
+            _trace('beautify_t_junction_post')
+
+    # Optional Track 4B return-via stitcher hook: runs AFTER final strict collapse
+    # and collinear merge (so final signal via positions are settled and strict
+    # collapse can never strip a freshly stitched via/tie), and ONLY for full routing
+    # flows with a dataclass config and an added-via write channel (via_nudge=True
+    # and smooth=True, avoiding plane cleanup's SimpleNamespace -- Codex R1 P1 #12/#13, P2 #4).
+    import dataclasses as _dc_rv
+    _rv_env = os.environ.get('KICAD_AUTO_RETURN_VIAS', '1').strip().lower()
+    if (_rv_env not in ('0', 'false', 'off', 'no')
+            and via_nudge and smooth
+            and results is not None
+            and _dc_rv.is_dataclass(config)):
+        try:
+            from return_via_stitcher import stitch_return_vias as _stitch_return_vias
+        except ImportError:
+            _stitch_return_vias = None
+        if _stitch_return_vias is not None:
+            _prog("return-via stitching")
+            _rv_res = _stitch_return_vias(
+                pcb_data, config, results=results,
+                respect_keep_input_copper=keep_input_copper)
+            _rv_placed = int((_rv_res or {}).get('placed', 0) or 0)
+            counts['return_vias_placed'] = _rv_placed
+            if _rv_placed > 0:
+                if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                    pcb_data._foreign_seg_arr_cache = None
+                try:
+                    delattr(pcb_data, '_plane_fill_models')
+                except AttributeError:
+                    pass
+                try:
+                    import plane_fill_model as _pfm_rv
+                    _by_zid = getattr(_pfm_rv, '_MODELS_BY_ZONE_ID', None)
+                    if isinstance(_by_zid, dict):
+                        for _z in getattr(pcb_data, 'zones', None) or ():
+                            _by_zid.pop(id(_z), None)
+                except Exception:
+                    pass
+                _trace('return_via_stitch')
+                print(f"{label}Return-via stitch: placed {_rv_placed} return via(s) "
+                      f"(uncovered {(_rv_res or {}).get('uncovered_before', '?')} -> "
+                      f"{(_rv_res or {}).get('uncovered_after', '?')})")
 
     # The passes above edit pcb_data's copper in place; anything cached
     # against the old copper must not answer for the new.
