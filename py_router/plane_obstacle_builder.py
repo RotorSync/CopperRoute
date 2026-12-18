@@ -406,6 +406,43 @@ def identify_target_pads(
     return target_pads
 
 
+def _foreign_filled_graphic_interiors(pcb_data: PCBData, coord: GridCoord,
+                                      exclude_net_id: int):
+    """``[(layer, runs)]``: the interior cells of every FILLED copper
+    graphic foreign to ``exclude_net_id`` (#1545), as the routing map stamps
+    them (#1181, `obstacle_map.build_base_obstacle_map`) and in the form it
+    stamps them: column runs ``(K, 3)`` [gx, gy_lo, gy_hi]
+    (`obstacle_map.filled_graphic_interior_runs`, which keeps a board-level
+    shape's runs between builds), a fresh array per shape.
+
+    The perimeter is stamped with the other segments; the interior was free
+    to these maps, so a tap or last-resort via landed wholly inside a filled
+    graphic of another net. A shape is the net's own copper when it carries
+    that net, or when its owner's own pads lift it for that net
+    (`check_drc.filled_graphic_lift_nets`).
+    """
+    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
+                           graphic_own_pad_nets)
+    from obstacle_map import filled_graphic_interior_runs
+    shapes = filled_graphic_shapes(pcb_data)
+    if not shapes:
+        return []
+    fps = getattr(pcb_data, 'footprints', None) or {}
+    own = (graphic_own_pad_nets(pcb_data)
+           if any(sh.owner_ref for sh in shapes) else {})
+    clip = getattr(pcb_data.board_info, 'board_bounds', None)
+    out = []
+    for sh in shapes:
+        if sh.net_id and sh.net_id == exclude_net_id:
+            continue
+        if own and exclude_net_id in filled_graphic_lift_nets(sh, own, fps):
+            continue
+        runs = filled_graphic_interior_runs(pcb_data, coord, sh, clip)
+        if len(runs):
+            out.append((sh.layer, runs))
+    return out
+
+
 def build_via_obstacle_map(
     pcb_data: PCBData,
     config: GridRouteConfig,
@@ -540,27 +577,12 @@ def build_via_obstacle_map(
                  else _seg_via_arrs[0])
         obstacles.add_blocked_via_spans_batch(
             np.ascontiguousarray(_vall.astype(np.int32)))
-    # #1181 parity: block the INTERIOR of filled foreign copper graphics so a
-    # tap via cannot land wholly inside foreign filled copper.
-    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
-                           graphic_own_pad_nets)
-    from obstacle_map import (filled_graphic_interior_cells,
-                              filled_graphic_interior_spans)
-    _filled_v = filled_graphic_shapes(pcb_data)
-    if _filled_v:
-        _clip_v = getattr(pcb_data.board_info, 'board_bounds', None)
-        _fps_v = getattr(pcb_data, 'footprints', None) or {}
-        _own_pad_nets_v = graphic_own_pad_nets(pcb_data) if exclude_net_id is not None else {}
-        for _sh in _filled_v:
-            if _sh.net_id == exclude_net_id:
-                continue
-            if (_own_pad_nets_v and exclude_net_id in
-                    filled_graphic_lift_nets(_sh, _own_pad_nets_v, _fps_v)):
-                continue
-            _gx, _gy = filled_graphic_interior_cells(pcb_data, coord, _sh, _clip_v)
-            if len(_gx):
-                obstacles.add_blocked_via_spans_batch(
-                    filled_graphic_interior_spans(_gx, _gy))
+    # #1545: a filled graphic's interior; a via spans the stack, so a shape
+    # on any copper layer blocks it.
+    for _layer, _runs in _foreign_filled_graphic_interiors(
+            pcb_data, coord, exclude_net_id):
+        if _layer.endswith('.Cu'):
+            obstacles.add_blocked_via_spans_batch(_runs)
     if verbose:
         print(f"  Segments: {seg_count} tracks in {time.time() - t0:.2f}s")
 
@@ -1063,6 +1085,26 @@ def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
         gx_flat, gy_flat, cell_mask = _board_edge_cell_mask_cached(
             pcb_data, coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
             grid_margin, track_edge_clearance)
+        # A make_local_window copy keeps a polygonal board's outline, which
+        # blocks only what lies outside the BOARD: a window side inside the
+        # board stays open, and past this band the map holds nothing at all,
+        # so a trace search walks out of the window into copper the window
+        # never loaded (a rescue tap's via->pad trace crossed a foreign track
+        # that way). Fence every such side with the rectangular branch's band;
+        # a side the window shares with the board's own bounds is the
+        # outline's. The cached mask is shared, so it is never edited in place.
+        parent = getattr(pcb_data.board_info, 'parent_board_bounds', None)
+        if parent:
+            fence = np.zeros_like(cell_mask)
+            if min_x > parent[0]:
+                fence |= gx_flat < gmin_x + track_expand
+            if min_y > parent[1]:
+                fence |= gy_flat < gmin_y + track_expand
+            if max_x < parent[2]:
+                fence |= gx_flat > gmax_x - track_expand
+            if max_y < parent[3]:
+                fence |= gy_flat > gmax_y - track_expand
+            cell_mask = cell_mask | fence
         _block_cells_on_layers(obstacles, gx_flat, gy_flat, cell_mask, [layer_idx])
     else:
         # Rectangular board - simple bounding box band, vectorized.
@@ -1315,26 +1357,13 @@ def build_routing_obstacle_map(
         _rows[:, :3] = _call
         _rows[:, 3] = layer_idx
         obstacles.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
-    # #1181 parity: block the INTERIOR of filled foreign copper graphics on route_layer.
-    from check_drc import (filled_graphic_shapes, filled_graphic_lift_nets,
-                           graphic_own_pad_nets)
-    from obstacle_map import (filled_graphic_interior_cells,
-                              filled_graphic_interior_spans)
-    _filled_r = filled_graphic_shapes(pcb_data)
-    if _filled_r:
-        _clip_r = getattr(pcb_data.board_info, 'board_bounds', None)
-        _fps_r = getattr(pcb_data, 'footprints', None) or {}
-        _own_pad_nets_r = graphic_own_pad_nets(pcb_data) if exclude_net_id is not None else {}
-        for _sh in _filled_r:
-            if _sh.net_id == exclude_net_id or _sh.layer != route_layer:
-                continue
-            if (_own_pad_nets_r and exclude_net_id in
-                    filled_graphic_lift_nets(_sh, _own_pad_nets_r, _fps_r)):
-                continue
-            _gx, _gy = filled_graphic_interior_cells(pcb_data, coord, _sh, _clip_r)
-            if len(_gx):
-                obstacles.add_blocked_cell_spans_batch(
-                    filled_graphic_interior_spans(_gx, _gy, layer_idx))
+    # #1545: a filled graphic's interior on this layer.
+    from obstacle_map import _interior_run_rows
+    for _layer, _runs in _foreign_filled_graphic_interiors(
+            pcb_data, coord, exclude_net_id):
+        if _layer == route_layer:
+            obstacles.add_blocked_cell_spans_batch(
+                _interior_run_rows(_runs, layer_idx))
     if verbose:
         print(f"  Segments: {seg_count} tracks in {time.time() - t0:.2f}s")
 

@@ -777,11 +777,38 @@ def _small_via_pair(config, pcb_data):
     return None
 
 
+class _NetItems:
+    """One net's tracks, vias and filled copper graphics, in board order."""
+    __slots__ = ('segments', 'vias', 'filled')
+
+    def __init__(self):
+        self.segments, self.vias, self.filled = [], [], []
+
+
+_NO_ITEMS = _NetItems()
+
+
+def _index_net_items(pcb_data: PCBData) -> Dict[int, _NetItems]:
+    """Group segments, vias and filled shapes in their original board order."""
+    from collections import defaultdict
+    from check_drc import filled_graphic_shapes
+
+    index = defaultdict(_NetItems)
+    for seg in pcb_data.segments:
+        index[seg.net_id].segments.append(seg)
+    for via in pcb_data.vias:
+        index[via.net_id].vias.append(via)
+    for shape in filled_graphic_shapes(pcb_data):
+        index[shape.net_id].filled.append(shape)
+    return index
+
+
 def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                               extra_clearance: float = 0.0,
                               diagonal_margin: float = defaults.DIAGONAL_MARGIN,
                               _small_pass: bool = False,
-                              _seg_by_net=None, _via_by_net=None) -> NetObstacleData:
+                              _seg_by_net=None, _via_by_net=None,
+                              _items: Optional[_NetItems] = None) -> NetObstacleData:
     """Pre-compute obstacle cells for a single net.
 
     Returns cached data that can be quickly added to obstacle maps via batch operations.
@@ -792,11 +819,7 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
         config: Routing configuration
         extra_clearance: Additional clearance (for diff pair routing)
         diagonal_margin: Extra margin for via blocking near diagonal segments
-        _seg_by_net / _via_by_net: optional fresh-per-call by-net copper index
-            ({net_id -> [seg,...]} / {net_id -> [via,...]}, board order within
-            each bucket) built once by precompute_all_net_obstacles (C4). When
-            None, the historical full-board scan is used. The index preserves
-            exact iteration order, so results are bit-for-bit identical.
+        _items: preselected copper, shared with every via rung.
 
     Returns:
         NetObstacleData with blocked_cells and blocked_vias lists
@@ -867,15 +890,17 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     # (build_base_obstacle_map) already stamps foreign copper at seg.width;
     # this keeps the cache at parity. Normal tracks (seg.width == configured)
     # are unaffected - no blanket margin.
-    # C4 (#bulk-profile): when precompute_all_net_obstacles supplied a
-    # fresh-per-call by-net index, iterate the net's own bucket (board order
-    # preserved) instead of scanning all segments; identical objects/order ->
-    # bit-for-bit identical results.
-    _segs_iter = (_seg_by_net.get(net_id, []) if _seg_by_net is not None
-                  else pcb_data.segments)
-    for seg in _segs_iter:
-        if _seg_by_net is None and seg.net_id != net_id:
-            continue
+    if _items is None:
+        from check_drc import filled_graphic_shapes
+        _items = _NetItems()
+        _items.segments = (_seg_by_net.get(net_id, []) if _seg_by_net is not None else
+                           [s for s in pcb_data.segments if s.net_id == net_id])
+        _items.vias = (_via_by_net.get(net_id, []) if _via_by_net is not None else
+                       [v for v in pcb_data.vias if v.net_id == net_id])
+        if net_id:
+            _items.filled = [sh for sh in filled_graphic_shapes(pcb_data)
+                             if sh.net_id == net_id]
+    for seg in _items.segments:
         layer_idx = layer_map.get(seg.layer)
         if layer_idx is None:
             # Copper on a layer OUTSIDE config.layers: tracks cannot go there,
@@ -913,23 +938,15 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     # loop above stamped only its perimeter (net-0 footprint copper never gets
     # here -- the base map stamps it).
     if net_id:
-        from check_drc import filled_graphic_shapes
-        from obstacle_map import (filled_graphic_interior_cells,
-                                  filled_graphic_interior_spans)
-        for _sh in filled_graphic_shapes(pcb_data):
-            if _sh.net_id != net_id:
-                continue
-            _gx, _gy = filled_graphic_interior_cells(
-                pcb_data, coord, _sh,
-                getattr(pcb_data.board_info, 'board_bounds', None))
-            if not len(_gx):
-                continue
-            if not _small_pass:
-                _li = layer_map.get(_sh.layer)
-                if _li is not None:
-                    blocked_cell_spans_set.append(
-                        filled_graphic_interior_spans(_gx, _gy, _li))
-            blocked_via_spans_set.append(filled_graphic_interior_spans(_gx, _gy))
+        from obstacle_map import filled_graphic_interior_runs, _interior_run_rows
+        for shape in _items.filled:
+            runs = filled_graphic_interior_runs(
+                pcb_data, coord, shape, getattr(pcb_data.board_info, 'board_bounds', None))
+            if len(runs):
+                layer = layer_map.get(shape.layer)
+                if not _small_pass and layer is not None:
+                    blocked_cell_spans_set.append(_interior_run_rows(runs, layer))
+                blocked_via_spans_set.append(runs)
 
     # Process vias. Keep-out from the via's ACTUAL size, not config.via_size: a
     # fanout via-in-pad is larger (e.g. 0.45 vs 0.3), and using config under-
@@ -937,12 +954,7 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     # off-grid offset (off_cells) of those vias; at grid 0.05 the same vias land
     # on-grid (off_cells=0), exposing 74 track-via grazes. Matches the non-cache
     # add_net_vias_as_obstacles, which already uses via.size.
-    # C4: same by-net index as the segment loop (see above).
-    _vias_iter = (_via_by_net.get(net_id, []) if _via_by_net is not None
-                  else pcb_data.vias)
-    for via in _vias_iter:
-        if _via_by_net is None and via.net_id != net_id:
-            continue
+    for via in _items.vias:
         vs = via.size if (getattr(via, 'size', 0) and via.size > 0) else config.via_size
         # #498: the via meets each layer's copper ON that layer -> per-layer rule.
         via_track_list = ([] if _small_pass else [max(1, coord.to_grid_dist_safe(
@@ -1035,7 +1047,7 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
                 pcb_data, net_id,
                 _dc_replace(config, via_size=_sp[0], via_drill=_sp[1]),
                 extra_clearance, diagonal_margin, _small_pass=True,
-                _seg_by_net=_seg_by_net, _via_by_net=_via_by_net)
+                _items=_items)
             # #568 small rung still stamps CELLS (add_blocked_vias_small_batch
             # has no span twin, and this path is off unless KICAD_VIA_RUNG=2),
             # so expand the segment spans back and merge with the cell part.
@@ -1060,7 +1072,7 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
                 pcb_data, net_id,
                 _dc_replace(config, via_size=_d, via_drill=_h),
                 extra_clearance, diagonal_margin, _small_pass=True,
-                _seg_by_net=_seg_by_net, _via_by_net=_via_by_net)
+                _items=_items)
             _cells = [_rd.blocked_vias]
             if len(_rd.blocked_via_spans):
                 _cells.append(expand_via_spans(_rd.blocked_via_spans))
@@ -1314,29 +1326,13 @@ def precompute_all_net_obstacles(pcb_data: PCBData, net_ids: List[int], config: 
     Returns:
         Dict mapping net_id to NetObstacleData
     """
-    # C4 (#bulk-profile): build a fresh-per-call by-net copper index ONCE and
-    # pass it to every per-net precompute, eliminating the O(nets x all-
-    # segments) rescans (the historical loop scanned all segments/vias once
-    # per net). The index is rebuilt from the LIVE lists every call and
-    # preserves board order within each bucket, so per-net iteration order is
-    # identical -> bit-for-bit identical results. Gated by KICAD_CACHE_BY_NET
-    # (default ON; '0' restores the historical full-board scan).
-    import env_knobs as _ek
-    if _ek.CACHE_BY_NET:
-        _seg_by = {}
-        for _s in pcb_data.segments:
-            _seg_by.setdefault(_s.net_id, []).append(_s)
-        _via_by = {}
-        for _v in pcb_data.vias:
-            _via_by.setdefault(_v.net_id, []).append(_v)
-    else:
-        _seg_by = _via_by = None
+    import env_knobs
+    index = _index_net_items(pcb_data) if net_ids and env_knobs.CACHE_BY_NET else None
     cache: Dict[int, NetObstacleData] = {}
     for net_id in net_ids:
-        cache[net_id] = precompute_net_obstacles(pcb_data, net_id, config,
-                                                   extra_clearance, diagonal_margin,
-                                                   _seg_by_net=_seg_by,
-                                                   _via_by_net=_via_by)
+        cache[net_id] = precompute_net_obstacles(
+            pcb_data, net_id, config, extra_clearance, diagonal_margin,
+            _items=index.get(net_id, _NO_ITEMS) if index is not None else None)
     return cache
 
 

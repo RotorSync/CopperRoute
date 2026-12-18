@@ -90,10 +90,10 @@ from placement.fanout_clearance import (CAP_EDGE_CLEARANCE, _Repair,
                                         nudge_vias_for_unresolved,
                                         resolve_cap_edge_clearance)
 
-# The inert board (#732's, for the same reason): no netclass, no .kicad_dru, no
+# The inert board: no netclass, no .kicad_dru, no
 # pad override and NO sibling .kicad_pro, so every pair requirement collapses to
 # `clearance` and the EDGE MARGIN is the only variable this file can move.
-BOARD = os.path.join(_ROOT, 'kicad_files', 'rp2350_fpga_eensy_prePlane.kicad_pcb')
+BOARD = os.path.join(_ROOT, 'kicad_files', 'cap_chain.kicad_pcb')
 # The only tracked board with real interior Edge.Cuts rings that also carries no
 # vias of its own, so its outline can be borrowed without foreign copper.
 WATCHY = os.path.join(_ROOT, 'kicad_files', 'watchy.kicad_pcb')

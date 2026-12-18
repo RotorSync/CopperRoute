@@ -26,6 +26,7 @@ What this file pins:
     once as retired and films at the default 16:9 on every path, where it
     used to raise and lose the movie.
 """
+from importlib.util import find_spec
 import os
 import subprocess
 import sys
@@ -284,6 +285,9 @@ def test_a_retired_layout_name_as_the_aspect_is_said_not_fatal():
            'a retired name is matched case-blind')
     _check('GARBAGE raises' in r.stdout,
            'a value that is no ratio and no retired name still raises')
+    if find_spec('PIL') is None:
+        print('  SKIP: film renders need Pillow')
+        return
     d = tempfile.mkdtemp(prefix='t1081_aspect_')
     arms = []
     out = os.path.join(d, 'cli.gif')

@@ -20,11 +20,10 @@ MEASURED on watchy, which shipped exactly that cascade:
 The tap rip-up path has had this accounting since #310 ("tap rip-up lost N
 pad(s) to gain M; abandoning tap"); the pre-existing path never got it.
 
-THE RULE IS DELIBERATELY NARROW, and the narrowness is the point: EVERY
-blocker must be a pre-existing victim that is still disconnected. One connected
-net holding the corridor and the restore stays refused exactly as before, so
-this can never trade working copper for a restore -- which is the failure #134
-exists to prevent.
+R3-5 considers every disconnected blocker. Small nets and pre-existing
+victims can be ripped whole; on larger nets only the colliding pieces can
+be stripped, preserving previously connected pad groups. A connected holder
+or a failed corridor preflight vetoes the rollback.
 """
 import os
 import sys
@@ -63,30 +62,35 @@ def t_the_rule_exists_and_is_wired():
           'route.py imports and calls the named-collider helper')
 
 
-def t_every_blocker_must_be_a_disconnected_victim():
-    """The narrowing clause: a connected holder still refuses the restore."""
-    s = _source()
-    seg = s[s.find('_worthless = {_b for _b in _blk'):][:400]
-    check('t_only_preexisting_victims_qualify',
-          '_b in _pe_ripped_reg' in seg,
-          'a blocker must be a pre-existing victim')
-    check('t_only_disconnected_holders_qualify',
-          'not _pe_connected(_b)' in seg,
-          'a blocker must itself be still disconnected')
-    check('t_all_blockers_must_qualify_not_just_one',
-          '_worthless != _blk' in s,
-          'ANY connected blocker keeps the old refusal (set equality, not '
-          'intersection)')
-
-
-def t_the_corridor_is_rechecked_after_clearing():
-    """Clearing the worthless copper does not license an unchecked restore."""
-    s = _source()
-    tail = s[s.find('_worthless != _blk'):][:1800]
-    check('t_the_corridor_is_rechecked_after_clearing',
-          tail.count('_pe_collides(_orig_pe[0]') >= 1
-          and 'something else holds it after all' in tail,
-          'the collision test is re-run before restoring')
+def t_atomic_rollback_guards():
+    # Inspect the executable guards in order, including the refusal branch.
+    # Ignore comments and line wrapping so neither can satisfy a guard.
+    src = _source().partition('if _orig_collides:')[2]
+    code = ' '.join(' '.join(line.split('#')[0] for line in src.splitlines()).split())
+    guards = [
+        ('connected holder', 'if not _blk or any(_pe_connected(_b) for _b in _blk): continue'),
+        ('every blocker', 'for _b in sorted(_blk):'),
+        ('missing result', 'if _br is None: _can_clear_all = False break'),
+        ('intact existing route', "if _b not in _pe_ripped_reg and _br.get('is_existing_route'): _can_clear_all = False break"),
+        ('immutable collider', 'if any(_pe_imm(_co) for _ck, _co in _citems): _can_clear_all = False break'),
+        ('whole-net eligibility', 'if _b in _pe_ripped_reg or len(_b_pads) <= 4:'),
+        ('connected diff-pair partner', 'if _partner != _b and _pe_connected(_partner): _can_clear_all = False break'),
+        ('planned whole-net rip', "_planned_actions.append(('rip', _b, None, None))"),
+        ('preserve every pad group', 'if not all(any(g <= ag for ag in _groups_after) for g in _groups_before): _can_clear_all = False break'),
+        ('planned colliding-piece strip', "_planned_actions.append(('strip', _b, _cs_ids, _cv_ids))"),
+        ('all blockers clearable', 'if not _can_clear_all: continue'),
+        ('combined trial', '_still_blocked = _pe_collides(_orig_pe[0]'),
+        ('refuse before commit', 'if _still_blocked: continue'),
+        ('commit planned actions', 'for _act, _b, _cs_ids, _cv_ids in _planned_actions:'),
+        ('recheck after clearing', '_post_blocked = _pe_collides(_orig_pe[0]'),
+        ('refuse blocked restore', 'if _post_blocked: continue'),
+        ('restore original', '_pe_restore( _rid, _orig_pe[0]'),
+    ]
+    for name, guard in guards:
+        _, found, tail = code.partition(guard)
+        check(name, bool(found), guard)
+        if found:
+            code = tail
 
 
 def t_the_helpers_behave_as_the_rule_assumes():
@@ -127,8 +131,7 @@ def t_the_helpers_behave_as_the_rule_assumes():
 
 def main():
     t_the_rule_exists_and_is_wired()
-    t_every_blocker_must_be_a_disconnected_victim()
-    t_the_corridor_is_rechecked_after_clearing()
+    t_atomic_rollback_guards()
     t_the_helpers_behave_as_the_rule_assumes()
     print()
     if FAILS:

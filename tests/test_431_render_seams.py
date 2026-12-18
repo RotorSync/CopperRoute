@@ -16,6 +16,7 @@ comparison of two images produced by the same Pillow.
 
 import os
 import sys
+import unittest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # #522 moved the engine modules out of the repo root into py_router/ (and the
@@ -25,7 +26,15 @@ for _p in (_ROOT, os.path.join(_ROOT, 'py_router'),
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from PIL import Image, ImageChops, ImageDraw  # noqa: E402
+try:
+    from PIL import Image, ImageChops, ImageDraw
+except ModuleNotFoundError as exc:
+    if exc.name != 'PIL':
+        raise
+    if __name__ == '__main__':
+        print('SKIP: needs Pillow')
+        sys.exit(77)
+    raise unittest.SkipTest('needs Pillow')
 
 from kicad_parser import parse_kicad_pcb  # noqa: E402
 from route_render import (BoardRenderer, Transform, _geometry_bounds,  # noqa: E402

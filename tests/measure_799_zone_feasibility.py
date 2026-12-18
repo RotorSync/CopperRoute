@@ -206,10 +206,9 @@ def arm_a(dump):
         probe[first[0]]['grade'] = list(probe[first[0]]['grade']) + [
             'injected|X||error|control record']
         detected = [k for k in out if out.get(k) != probe.get(k)]
+        status = '(OK)' if detected == [first[0]] else '(BLIND -- the comparison proves nothing)'
         print(f"  comparator positive control: injected 1 record into "
-              f"{first[0]} -> {len(detected)} board(s) reported differing "
-              f"{'(OK)' if detected == [first[0]] else '(BLIND -- the '
-               'comparison proves nothing)'}")
+              f"{first[0]} -> {len(detected)} board(s) reported differing {status}")
     ok = [v for v in out.values() if 'error' not in v]
     print(f"ARM A: {len(out)} board(s), {len(ok)} graded, "
           f"{sum(v['keepouts_declared'] for v in ok)} keep-out(s) declared "

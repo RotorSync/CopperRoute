@@ -287,10 +287,20 @@ def test_the_issues_own_acceptance_criterion():
     json.dump({'schema': 1, 'kind': 'floorplan-intent',
                'overlap_waivers': [{'pair': ['H1', 'CB'], 'reason': 'mechanical'}]},
               open(intent, 'w', encoding='utf-8'))
-    _rc0, blind = _checklist([])
+    # The published checklist is built after the panel is drawn. Exercise
+    # that real path even on a checkout that cannot rasterize the PNG.
+    from contextlib import nullcontext
+    from importlib.util import find_spec
+    from unittest.mock import patch
+    panel = nullcontext()
+    if find_spec('PIL') is None:
+        print('  SKIP: rendering the panel needs Pillow')
+        panel = patch.object(RP, 'render_panel')
+    with panel:
+        _rc0, blind = _checklist([])
+        _rc1, seeing = _checklist(['--intent', intent])
     check('waiver-blind, it IS in b_courtyard_blocking_pairs (control)',
           any({'H1', 'CB'} <= set(r[:2]) for r in blind), blind)
-    _rc1, seeing = _checklist(['--intent', intent])
     check('and given the intent it does NOT appear there',
           seeing == [], seeing)
 
