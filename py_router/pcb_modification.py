@@ -584,7 +584,7 @@ def _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2) -> float:
     own-net barrel IS this net's copper. An unplated one is not copper at all
     (#328) -- it is a hole, and a track crossing it is a fab defect no
     clearance check was looking at."""
-    from kicad_parser import pad_drill_circles
+    from kicad_parser import pad_drill_capsule
     best = float('inf')
     for pads in pcb_data.pads_by_net.values():
         for pad in pads:
@@ -592,12 +592,14 @@ def _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2) -> float:
                 continue
             if getattr(pad, 'net_id', 0) != net_id:
                 continue          # foreign NPTH holes: the foreign scan has them
-            # pad_drill_circles yields (x, y, DIAMETER), and a slot yields
-            # several circles along its axis -- so this follows a slotted
-            # mounting hole rather than treating it as one disc.
-            for (hx, hy, hdia) in pad_drill_circles(pad):
-                best = min(best,
-                           _pt_seg_dist(hx, hy, x1, y1, x2, y2) - hdia / 2.0)
+            # Exact capsule distance (handles both circular drills and milled slots
+            # without circle-sampling error -- Codex R3 #4).
+            (ax, ay), (bx, by), radius = pad_drill_capsule(pad)
+            if radius <= 0.0:
+                continue
+            d_cap = _seg_seg_min_dist(x1, y1, x2, y2, ax, ay, bx, by) - radius
+            if d_cap < best:
+                best = d_cap
     return best
 
 
@@ -610,6 +612,27 @@ def _sense_copper(item) -> bool:
     dead end at clearance from the sense trace, read as a soft joint and was
     bridged onto it: load current on the sense copper, off the join pad."""
     return bool(getattr(item, 'sense', '') or getattr(item, 'held_by', ''))
+
+
+def _resolve_descended_clearance(nom_clr: float, config) -> float:
+    """Resolve effective clearance honoring clearance_ledger descents without
+    dropping below any binding board_min['min_clearance'] in config.rules
+    (Codex R2 #4)."""
+    try:
+        import clearance_ledger as _cl_rdc
+        eff = _cl_rdc.effective(nom_clr)
+    except Exception:
+        eff = nom_clr
+    bmin = 0.0
+    if config is not None:
+        _rules = getattr(config, 'rules', None)
+        if _rules is not None:
+            _bm = getattr(_rules, 'board_min', None) or {}
+            bmin = max(bmin, float(_bm.get('min_clearance', 0.0) or 0.0))
+        bmin = max(bmin, float(getattr(config, 'board_min_clearance', 0.0) or 0.0))
+    if bmin > eff:
+        eff = bmin
+    return eff
 
 
 def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
@@ -637,7 +660,10 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
                                        _seg_foreign_via_dist, _seg_foreign_hole_dist,
                                        _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
-    clr = config.clearance if clearance is None else clearance
+    nom_clr = config.clearance if clearance is None else clearance
+    clr = _resolve_descended_clearance(nom_clr, config) if clearance is None else nom_clr
+    _sj_nc = getattr(config, 'net_clearances', None) if config is not None else None
+    _sj_bec = float(getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config is not None else 0.0
     # NPTH holes are graded at the higher NPTH-to-track fab floor, not the
     # routing clearance (#370 B2; mirrors the microshift's #308 term).
     #
@@ -715,24 +741,13 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
             dangles[(s.net_id, s.layer)].append(
                 (x, y, s.width, getattr(s, 'graphic', False), id(s)))
 
-    def clears(nid, x1, y1, x2, y2, layer, w):
-        win = _scan_window(pcb_data, clr + w / 2.0)
-        d = min(_seg_foreign_pad_dist(pcb_data, nid, x1, y1, x2, y2, layer,
-                                      base_clearance=clr),
-                _seg_foreign_seg_dist(pcb_data, nid, x1, y1, x2, y2, layer),
-                _seg_foreign_via_dist(pcb_data, nid, x1, y1, x2, y2, layer))
-        hd = _seg_foreign_hole_dist(pcb_data, nid, x1, y1, x2, y2)
-        # _seg_foreign_hole_dist filters `nid != net_id` ("own-net holes are
-        # excluded"), which is right for a PLATED barrel -- that copper is the
-        # net. It is wrong for an UNPLATED one: an NPTH pad has no copper
-        # whatever net it is tagged with (#328), so a net-tied mounting hole is
-        # a hole this bridge must clear like any other. Without this the gate
-        # was structurally blind to the one hole a same-net bridge is most
-        # likely to cross.
-        hd = min(hd, _own_net_npth_hole_dist(pcb_data, nid, x1, y1, x2, y2))
-        return (d >= clr + w / 2.0 - 1e-4 and
-                hd >= npth_clr + w / 2.0 - 1e-4)
+    _sj_exact_clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clr, net_clearances=_sj_nc,
+        board_edge_clearance=_sj_bec, config=config,
+        npth_clearance_override=npth_clr)
 
+    def clears(nid, x1, y1, x2, y2, layer, w):
+        return _sj_exact_clears(x1, y1, x2, y2, layer, nid, w)
     new_conns = []
     for (net_id, layer), ends in dangles.items():
         used = set()
@@ -3710,7 +3725,7 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                       allow_split: bool = True,
                       added_out: Optional[List[Segment]] = None,
                       dropped_vias_out: Optional[List[Via]] = None,
-                      web_floor: float = 0.0):
+                      web_floor: float = 0.0, exact_clears_fn=None):
     """Reduce one net's routed copper to a spanning tree (forest if split).
 
     Builds a spanning tree by union-find over the segments, so every segment that
@@ -3923,7 +3938,158 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                 ra, rb = _qfind(base_r), _qfind(r)
                 if ra != rb:
                     _qpar[ra] = rb
-    if not _has_cycle:
+    def _find_collinear_overlap_actions(seg_list):
+        """Find same-layer collinear/near-collinear overlapping segment pairs
+        where one segment's interior contains an endpoint of the other (producing
+        a parallel-edge cycle in check_cycles.py even when both overlap ends lie
+        inside an SMD pad). Returns candidate ('remove'|'split', orig, kept_pcs,
+        dropped_pcs) actions validated by the exact same oracle guards below."""
+        if not allow_split or len(seg_list) < 2:
+            return []
+        by_l = defaultdict(list)
+        for seg in seg_list:
+            by_l[seg.layer].append(seg)
+        ovl_acts = []
+        seen_target = set()
+        for _lyr, lsegs in by_l.items():
+            if len(lsegs) < 2:
+                continue
+            # Precompute AABBs and unit directions
+            meta = []
+            for seg in lsegs:
+                dx_ = seg.end_x - seg.start_x
+                dy_ = seg.end_y - seg.start_y
+                L_ = math.hypot(dx_, dy_)
+                if L_ < 1e-6:
+                    meta.append(None)
+                else:
+                    meta.append((
+                        min(seg.start_x, seg.end_x) - tol,
+                        max(seg.start_x, seg.end_x) + tol,
+                        min(seg.start_y, seg.end_y) - tol,
+                        max(seg.start_y, seg.end_y) + tol,
+                        dx_ / L_, dy_ / L_, L_
+                    ))
+            m_len = len(lsegs)
+            for idx_a in range(m_len):
+                ma = meta[idx_a]
+                if ma is None:
+                    continue
+                sa = lsegs[idx_a]
+                for idx_b in range(idx_a + 1, m_len):
+                    mb = meta[idx_b]
+                    if mb is None:
+                        continue
+                    # Fast AABB reject
+                    if ma[1] < mb[0] or mb[1] < ma[0] or ma[3] < mb[2] or mb[3] < ma[2]:
+                        continue
+                    # Require near-collinear orientation (within ~10 deg)
+                    if abs(ma[4] * mb[4] + ma[5] * mb[5]) < 0.985:
+                        continue
+                    sb = lsegs[idx_b]
+                    # Check both orientations: host A trims/subsumes candidate B
+                    for host, cand in ((sa, sb), (sb, sa)):
+                        if id(cand) in seen_target or id(host) in seen_target:
+                            continue
+                        if _locked(cand) or (protected_ids and id(cand) in protected_ids):
+                            continue
+                        if cand.width > host.width + 1e-4:
+                            continue
+                        c0_on = point_on_segment(cand.start_x, cand.start_y,
+                                                 host.start_x, host.start_y, host.end_x, host.end_y, tol)
+                        c1_on = point_on_segment(cand.end_x, cand.end_y,
+                                                 host.start_x, host.start_y, host.end_x, host.end_y, tol)
+                        if c0_on and c1_on:
+                            # cand is fully subsumed by host; verify no third branch depends on cand alone (Codex R2 #9)
+                            _cw_f = (cand.width or 0.0) / 2.0
+                            _hw_f = (host.width or 0.0) / 2.0
+                            _strands_f = False
+                            for _oth in lsegs:
+                                if _oth is cand or _oth is host:
+                                    continue
+                                _ow_f = (_oth.width or 0.0) / 2.0
+                                if _seg_seg_min_dist(_oth.start_x, _oth.start_y, _oth.end_x, _oth.end_y,
+                                                     cand.start_x, cand.start_y, cand.end_x, cand.end_y) <= _ow_f + _cw_f + tol:
+                                    if _seg_seg_min_dist(_oth.start_x, _oth.start_y, _oth.end_x, _oth.end_y,
+                                                         host.start_x, host.start_y, host.end_x, host.end_y) > _ow_f + _hw_f - 1e-4:
+                                        _strands_f = True
+                                        break
+                            if not _strands_f:
+                                seen_target.add(id(cand))
+                                ovl_acts.append(('remove', cand, [], [cand]))
+                            break
+                        if c0_on == c1_on:
+                            continue
+                        # Exactly one end of cand lies on host's interior
+                        if c0_on:
+                            bin_x, bin_y = cand.start_x, cand.start_y
+                            bout_x, bout_y = cand.end_x, cand.end_y
+                        else:
+                            bin_x, bin_y = cand.end_x, cand.end_y
+                            bout_x, bout_y = cand.start_x, cand.start_y
+                        if (points_match(bin_x, bin_y, host.start_x, host.start_y, tol)
+                                or points_match(bin_x, bin_y, host.end_x, host.end_y, tol)):
+                            continue
+                        # Find the host endpoint lying strictly inside cand
+                        h_in = None
+                        for hx_, hy_ in ((host.start_x, host.start_y), (host.end_x, host.end_y)):
+                            if (point_on_segment(hx_, hy_, cand.start_x, cand.start_y,
+                                                 cand.end_x, cand.end_y, tol)
+                                    and not points_match(hx_, hy_, bin_x, bin_y, tol)
+                                    and not points_match(hx_, hy_, bout_x, bout_y, tol)):
+                                h_in = (hx_, hy_)
+                                break
+                        if h_in is None:
+                            continue
+                        rem_len = math.hypot(bout_x - h_in[0], bout_y - h_in[1])
+                        if rem_len < 0.02:
+                            continue
+                        trimmed = Segment(start_x=h_in[0], start_y=h_in[1],
+                                          end_x=bout_x, end_y=bout_y,
+                                          width=cand.width, layer=cand.layer, net_id=cand.net_id)
+                        dropped_stub = Segment(start_x=bin_x, start_y=bin_y,
+                                               end_x=h_in[0], end_y=h_in[1],
+                                               width=cand.width, layer=cand.layer, net_id=cand.net_id)
+                        _cw = (cand.width or 0.0) / 2.0
+                        _hw = (host.width or 0.0) / 2.0
+                        _strands_third = False
+                        for _oth in lsegs:
+                            if _oth is cand or _oth is host:
+                                continue
+                            _ow = (_oth.width or 0.0) / 2.0
+                            if _seg_seg_min_dist(_oth.start_x, _oth.start_y, _oth.end_x, _oth.end_y,
+                                                 bin_x, bin_y, h_in[0], h_in[1]) <= _ow + _cw + tol:
+                                _d_h = _seg_seg_min_dist(_oth.start_x, _oth.start_y, _oth.end_x, _oth.end_y,
+                                                         host.start_x, host.start_y, host.end_x, host.end_y)
+                                _d_t = _seg_seg_min_dist(_oth.start_x, _oth.start_y, _oth.end_x, _oth.end_y,
+                                                         trimmed.start_x, trimmed.start_y, trimmed.end_x, trimmed.end_y)
+                                if _d_h > _ow + _hw - 1e-4 and _d_t > _ow + _cw - 1e-4:
+                                    _strands_third = True
+                                    break
+                        if _strands_third:
+                            continue
+                        _cdx = cand.end_x - cand.start_x
+                        _cdy = cand.end_y - cand.start_y
+                        _cL = math.hypot(_cdx, _cdy)
+                        _perp = (abs((h_in[0] - cand.start_x) * _cdy - (h_in[1] - cand.start_y) * _cdx) / _cL
+                                 if _cL > 1e-9 else 1e9)
+                        if _perp > 1e-4:
+                            if exact_clears_fn is not None:
+                                if not exact_clears_fn(trimmed.start_x, trimmed.start_y,
+                                                       trimmed.end_x, trimmed.end_y,
+                                                       trimmed.layer, trimmed.net_id, trimmed.width):
+                                    continue
+                            elif grazes(trimmed):
+                                continue
+                        elif grazes(trimmed) and not grazes(cand):
+                            continue
+                        seen_target.add(id(cand))
+                        ovl_acts.append(('split', cand, [trimmed], [dropped_stub]))
+                        break
+        return ovl_acts
+
+    _ovl_actions = _find_collinear_overlap_actions(net_segs)
+    if not _has_cycle and not _ovl_actions:
         return list(net_segs), []
 
     cpar = {r: r for r in reps}
@@ -3983,6 +4149,13 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
             actions.append(('remove', s, [], [s]))
         else:
             actions.append(('split', s, kp_pcs, rem_pcs))
+
+    if _ovl_actions:
+        _act_ids = {id(a[1]) for a in actions}
+        for _oa in _ovl_actions:
+            if id(_oa[1]) not in _act_ids:
+                actions.append(_oa)
+                _act_ids.add(id(_oa[1]))
 
     if not actions:
         return list(net_segs), []
@@ -4098,6 +4271,42 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                     return True
         return False
 
+    def _strands_any_branch(cur_segs, trial_segs, dropped_list):
+        """Return True if dropping dropped_list physically isolates any kept
+        same-layer segment that previously touched dropped_list (Codex R3 #5)."""
+        if not dropped_list:
+            return False
+        kept_by_l = defaultdict(list)
+        for ks in trial_segs:
+            kept_by_l[ks.layer].append(ks)
+        for ds in dropped_list:
+            dw = (ds.width or 0.0) / 2.0
+            kl = kept_by_l.get(ds.layer)
+            if not kl:
+                continue
+            for ks in kl:
+                kw = (ks.width or 0.0) / 2.0
+                if _seg_seg_min_dist(ks.start_x, ks.start_y, ks.end_x, ks.end_y,
+                                     ds.start_x, ds.start_y, ds.end_x, ds.end_y) <= kw + dw + tol:
+                    still_linked = False
+                    for osg in kl:
+                        if osg is ks:
+                            continue
+                        ow = (osg.width or 0.0) / 2.0
+                        if _seg_seg_min_dist(ks.start_x, ks.start_y, ks.end_x, ks.end_y,
+                                             osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= kw + ow - 1e-4:
+                            still_linked = True
+                            break
+                    if not still_linked:
+                        for _v in (net_vias or ()):
+                            _vr = (getattr(_v, 'size', 0.6) or 0.6) / 2.0
+                            if _pt_seg_dist(_v.x, _v.y, ks.start_x, ks.start_y, ks.end_x, ks.end_y) <= _vr + kw + tol:
+                                still_linked = True
+                                break
+                    if not still_linked:
+                        return True
+        return False
+
     cur = list(net_segs)
     active_vias = set(range(len(net_vias or [])))
     cur_supported = supported_vias(cur, active_vias)
@@ -4135,6 +4344,8 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                     and len(_bt.get('disconnected_pads') or []) <= base_disc
                     and not (_soft_joint_pairs(_b_trial, _b_vias, net_pads) - base_soft)
                     and not _creates_narrow_pad_joint(
+                        cur, _b_trial, [act[1] for act in _batch_acts])
+                    and not _strands_any_branch(
                         cur, _b_trial, [act[1] for act in _batch_acts])):
                 cur = _b_trial
                 cur_supported = _b_sup
@@ -4150,6 +4361,25 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
         if kind == 'remove':
             trial = [x for x in cur if x is not s]
         else:
+            # Verify any displaced split piece (>1e-4 mm off original segment's centerline)
+            # passes exact clearance before committing (Codex R2 #2).
+            if exact_clears_fn is not None:
+                _sdx = s.end_x - s.start_x
+                _sdy = s.end_y - s.start_y
+                _sL = math.hypot(_sdx, _sdy)
+                _disp_fail = False
+                for _kp in kp_pcs:
+                    _d0 = (abs((_kp.start_x - s.start_x) * _sdy - (_kp.start_y - s.start_y) * _sdx) / _sL
+                           if _sL > 1e-9 else 1e9)
+                    _d1 = (abs((_kp.end_x - s.start_x) * _sdy - (_kp.end_y - s.start_y) * _sdx) / _sL
+                           if _sL > 1e-9 else 1e9)
+                    if max(_d0, _d1) > 1e-4:
+                        if not exact_clears_fn(_kp.start_x, _kp.start_y, _kp.end_x, _kp.end_y,
+                                               _kp.layer, _kp.net_id, _kp.width):
+                            _disp_fail = True
+                            break
+                if _disp_fail:
+                    continue
             trial = [x for x in cur if x is not s] + list(kp_pcs)
         # Check cheap via-support guard BEFORE expensive check_net_connectivity (R3-3)
         trial_supported = supported_vias(trial, active_vias)
@@ -4171,6 +4401,8 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
             continue
         if _creates_narrow_pad_joint(cur, trial, dropped_pcs):
             continue
+        if _strands_any_branch(cur, trial, dropped_pcs):
+            continue
         cur = trial
         active_vias = new_active_vias
         cur_supported = supported_vias(cur, active_vias)
@@ -4191,7 +4423,10 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
                            clearance: float = 0.1,
                            keep_input_copper: bool = False,
                            added_segments_out: Optional[List[Segment]] = None,
-                           dropped_vias_out: Optional[List[Via]] = None) -> Tuple[int, int, List[Segment]]:
+                           dropped_vias_out: Optional[List[Via]] = None,
+                           net_clearances=None,
+                           board_edge_clearance: Optional[float] = None,
+                           config=None) -> Tuple[int, int, List[Segment]]:
     """Enforce the per-net TREE invariant: remove redundant cycle edges (the cycle
     analog of sweep_dead_ends).
 
@@ -4265,6 +4500,18 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
     _allow_split = bool(_has_write_target or added_segments_out is not None or not results)
     from fix_kicad_drc_settings import connection_width_floor
     web_floor = connection_width_floor(pcb_data, shipped=True)
+    _cyc_clr_eff = _resolve_descended_clearance(clearance, config)
+    _cyc_nc = net_clearances if net_clearances is not None else (
+        getattr(config, 'net_clearances', None) if config is not None else None
+    )
+    _cyc_bec = (float(board_edge_clearance)
+                if board_edge_clearance is not None
+                else float((getattr(config, 'board_edge_clearance', 0.0) if config is not None else 0.0)
+                           or getattr(getattr(pcb_data, 'board_info', None), 'edge_clearance', 0.0)
+                           or 0.0))
+    _cyc_exact_clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=_cyc_clr_eff, net_clearances=_cyc_nc,
+        board_edge_clearance=_cyc_bec, config=config)
 
     vias_by_net = defaultdict(list)
     for v in pcb_data.vias:
@@ -4292,7 +4539,8 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
                                           allow_split=_allow_split,
                                           added_out=net_added,
                                           dropped_vias_out=net_dropped_vias,
-                                          web_floor=web_floor)
+                                          web_floor=web_floor,
+                                          exact_clears_fn=_cyc_exact_clears)
         if not removed:
             continue
         if not net_added and not net_dropped_vias:
@@ -5599,7 +5847,8 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                                           net_clearances=None,
                                           board_edge_clearance: float = 0.0,
                                           config=None,
-                                          kicad_epsilon: bool = False):
+                                          kicad_epsilon: bool = False,
+                                          npth_clearance_override: float = None):
     """Build an exact segment-clearance predicate matching smooth_octolinear_chains
     and check_drc: pairwise netclass, .kicad_dru layer & track rules (#498/#735),
     NPTH / per-hole floor (#1038/#760), board outline + NPTH slots (#448), and
@@ -5638,8 +5887,10 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             return not kicad_grades_shortfall(required - measured)
         return measured >= required - 1e-4
 
-    npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE,
-                   resolve_hole_clearance(pcb_data, config))
+    npth_clr = (float(npth_clearance_override)
+                if npth_clearance_override is not None
+                else max(clearance, NPTH_TO_TRACK_CLEARANCE,
+                         resolve_hole_clearance(pcb_data, config)))
     _cfg_max_seg_hw = max(
         (getattr(config, 'track_width', 0.0) or 0.0) if config is not None else 0.0,
         max((getattr(config, 'power_net_widths', None) or {}).values(), default=0.0)
@@ -6089,8 +6340,11 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                     return False
         hole_req = npth_clr + w / 2.0
         hole_win = _scan_window(pcb_data, hole_req, None, None) + _cur_via_r
-        hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                    window=hole_win, base_clearance=npth_clr)
+        hd = min(
+            _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
+                                   window=hole_win, base_clearance=npth_clr),
+            _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2),
+        )
         if not _dist_ok(hd, hole_req):
             return False
         if not edge_clears(x1, y1, x2, y2, w):
@@ -8105,6 +8359,18 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     # like config.track_obstacle_clearance does at the stamp sites.
     _trk_clr = (getattr(config, 'track_clearances', None) or None
                 if config is not None else None)
+    _sm_rules = getattr(config, 'rules', None) if config is not None else None
+    _sm_has_coupled = bool(
+        _sm_rules is not None
+        and ((callable(getattr(_sm_rules, 'has_coupled_rules', None)) and _sm_rules.has_coupled_rules())
+             or bool(getattr(_sm_rules, 'rules', None)))
+    )
+    _sm_rule_clears = (
+        _make_exact_segment_clearance_checker(
+            pcb_data, clearance=clearance, net_clearances=net_clearances,
+            board_edge_clearance=board_edge_clearance, config=config)
+        if _sm_has_coupled else None
+    )
 
     edge_rings, edge_outer, edge_cutouts = board_edge_geometry(pcb_data.board_info)
     board_bounds = pcb_data.board_info.board_bounds
@@ -8265,6 +8531,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     _665trace = bool(_665os.environ.get('KICAD_665_TRACE'))
 
     def clears(x1, y1, x2, y2, layer, net_id, w):
+        if _sm_rule_clears is not None:
+            return _sm_rule_clears(x1, y1, x2, y2, layer, net_id, w)
         eff = pair_base(net_id, layer)
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances, _trk_clr)
         # Phase 2.5 Task 1 prefilter: if the per-stage field's lower bound over
@@ -8279,7 +8547,25 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                 win_all = max(win, _scan_window(pcb_data, npth_clr + w / 2.0))
                 bnd = _cf_bound(fld, x1, y1, x2, y2)
                 if bnd is not None and bnd >= win_all:
-                    return True
+                    if _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2) >= npth_clr + w / 2.0 - 1e-4:
+                        return True
+                    return False
+        if _rust_spatial_idx is not None and not _665trace:
+            _rv = _rust_spatial_idx.fast_copper_verdict(
+                net_id, layer, x1, y1, x2, y2, w, eff, win)
+            if _rv is False:
+                return False
+            if _rv is True:
+                hd = min(
+                    _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
+                                           base_clearance=npth_clr),
+                    _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2),
+                )
+                return (hd >= npth_clr + w / 2.0 - 1e-4 and
+                        edge_clears(x1, y1, x2, y2, w) and
+                        keepout_clears(x1, y1, x2, y2, layer, w, net_id))
+        if _inc_seg_cache is not None:
+            _inc_seg_cache.ensure_layer_cached(layer)
         pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                    base_clearance=eff, net_clearances=net_clearances,
                                    window=win)
@@ -8291,8 +8577,11 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                       track_clearances=_trk_clr),  # dru track rules
                 _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff))
-        hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                    base_clearance=npth_clr)  # #1038, per-hole #760
+        hd = min(
+            _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
+                                   base_clearance=npth_clr),  # #1038, per-hole #760
+            _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2),
+        )
         ok = (d >= eff + w / 2.0 - 1e-4 and
               hd >= npth_clr + w / 2.0 - 1e-4 and
               edge_clears(x1, y1, x2, y2, w) and
@@ -8330,6 +8619,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         passing it into the batch kernels yields bit-for-bit identical verdicts
         while shrinking the matrix ops from full-layer to chain-local."""
         import numpy as np
+        if _sm_rule_clears is not None:
+            return np.array([_sm_rule_clears(s[0], s[1], s[2], s[3], layer, net_id, w) for s in segs], dtype=bool)
         eff = pair_base(net_id, layer)
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances, _trk_clr)
         hwin = _scan_window(pcb_data, npth_clr + w / 2.0)
@@ -8411,8 +8702,11 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
               (vd >= eff + w / 2.0 - 1e-4) &
               (hd >= npth_clr + w / 2.0 - 1e-4))
         for _k, (_x1, _y1, _x2, _y2) in enumerate(segs):
-            if ok[_k] and not (edge_clears(_x1, _y1, _x2, _y2, w) and
-                               keepout_clears(_x1, _y1, _x2, _y2, layer, w)):
+            if ok[_k] and not (
+                _own_net_npth_hole_dist(pcb_data, net_id, _x1, _y1, _x2, _y2) >= npth_clr + w / 2.0 - 1e-4
+                and edge_clears(_x1, _y1, _x2, _y2, w)
+                and keepout_clears(_x1, _y1, _x2, _y2, layer, w, net_id)
+            ):
                 ok[_k] = False
         return ok
 
@@ -8556,7 +8850,9 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                  _seg_foreign_seg_dist_batch as _cf_seg_b,
                                  _seg_foreign_via_dist_batch as _cf_via_b,
                                  _seg_foreign_hole_dist_batch as _cf_hole_b,
-                                 _seg_foreign_seg_dist_batch)
+                                 _seg_foreign_seg_dist_batch,
+                                 IncrementalForeignSegCache as _IncForeignSegCache,
+                                 SpatialClearanceAdapter as _SpatialClearanceAdapter)
     import os as _cfo2
     _cf_disabled = bool(_cfo2.environ.get('KICAD_CF_DISABLE'))
     _cf_fields = {}   # layer -> LayerField (built lazily, once per stage)
@@ -8576,10 +8872,18 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     # invalidations the cache is trusted (no per-query O(segments) digest,
     # see _foreign_seg_arrays); the flag is cleared on every exit path.
     _trust_prev = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _inc_seg_cache = None
+    _rust_spatial_idx = None
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
     pcb_data._foreign_seg_arr_trust = True
     try:
+        _inc_seg_cache = _IncForeignSegCache(pcb_data)
+        _rust_spatial_idx = _SpatialClearanceAdapter(
+            pcb_data, net_clearances=net_clearances, track_clearances=_trk_clr,
+            base_clearance=clearance, config=config)
+        if not _rust_spatial_idx.available:
+            _rust_spatial_idx = None
         for net_id in sorted(segs_by_net.keys()):
             if net_id in skip_net_ids:
                 continue
@@ -9044,8 +9348,9 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                         # chains/nets must see this one's copper at its new place.
                         pcb_data.segments = [s for s in pcb_data.segments
                                              if id(s) not in _rm] + new_chain_segs
-                        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
-                            pcb_data._foreign_seg_arr_cache = None
+                        _inc_seg_cache.apply_splice(removed_chain, new_chain_segs)
+                        if _rust_spatial_idx is not None:
+                            _rust_spatial_idx.apply_splice(removed_chain, new_chain_segs)
                         # Stamp the clearance field's dirty grid (#1067). The
                         # field is built ONCE per stage from the copper present
                         # at the start, and `clears()` trusts it whenever the

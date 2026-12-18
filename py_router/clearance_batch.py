@@ -335,3 +335,448 @@ def _seg_foreign_hole_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s,
     res = np.min(d, axis=1)
     out[any_row] = np.where(np.isinf(res), 1e9, res)
     return out
+
+# ---------------------------------------------------------------------------
+# Incremental foreign-segment cache + feature-detected Rust SpatialClearanceIndex
+# ---------------------------------------------------------------------------
+
+def _get_rust_spatial_index_cls():
+    """Feature-detect Track 4A's grid_router.SpatialClearanceIndex if compiled."""
+    try:
+        import grid_router
+        return getattr(grid_router, 'SpatialClearanceIndex', None)
+    except Exception:
+        return None
+
+
+def _compute_trusted_seg_sig(pcb_data):
+    """Exact trusted signature matching single_ended_routing._foreign_seg_arrays
+    when pcb_data._foreign_seg_arr_trust is True."""
+    segs, vias = pcb_data.segments, pcb_data.vias
+    tail = segs[-1] if segs else None
+    vtail = vias[-1] if vias else None
+    return (
+        len(segs), len(vias), id(segs), id(vias),
+        getattr(pcb_data, '_copper_epoch', 0),
+        (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
+         tail.layer, tail.width, tail.net_id) if tail is not None else None,
+        (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None,
+    )
+
+
+def _via_generation_sig(pcb_data):
+    vias = pcb_data.vias
+    vtail = vias[-1] if vias else None
+    gfx_sig = tuple(
+        (s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer, s.net_id)
+        for s in pcb_data.segments if getattr(s, 'graphic', False)
+    )
+    return (
+        getattr(pcb_data, '_copper_epoch', 0),
+        len(vias), id(vias),
+        (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None,
+        gfx_sig,
+    )
+
+
+class _LayerSegBuffer:
+    """Mutable per-layer numpy buffer with O(1) swap-with-last removal and
+    amortized O(1) append. Graphic segments and vias live in the immutable
+    prefix [0 .. n_fixed) so giftrows indices never shift across splices."""
+
+    __slots__ = (
+        'layer', 'n_fixed', 'count', 'cap',
+        'nid', 'ax', 'ay', 'bx', 'by', 'hw',
+        'bminx', 'bmaxx', 'bminy', 'bmaxy',
+        'slot_to_id', 'id_to_slot', 'giftrows',
+    )
+
+    def __init__(self, layer, pcb_data, own_pad_nets):
+        self.layer = layer
+        fixed_segs = []
+        dyn_segs = []
+        for s in pcb_data.segments:
+            if s.layer != layer:
+                continue
+            if getattr(s, 'graphic', False):
+                fixed_segs.append(s)
+            else:
+                dyn_segs.append(s)
+        vias = list(pcb_data.vias)
+        g_rows, g_nets = [], []
+        for i, s in enumerate(fixed_segs):
+            lift = own_pad_nets.get(id(s))
+            if lift:
+                g_rows.append(i)
+                g_nets.append(lift)
+        self.giftrows = (g_rows, g_nets)
+        self.n_fixed = len(fixed_segs) + len(vias)
+        total = self.n_fixed + len(dyn_segs)
+        cap = max(16, int(total * 1.5) + 16)
+        self.cap = cap
+        self.count = total
+        self.nid = np.empty(cap, dtype=np.int64)
+        self.ax = np.empty(cap, dtype=float)
+        self.ay = np.empty(cap, dtype=float)
+        self.bx = np.empty(cap, dtype=float)
+        self.by = np.empty(cap, dtype=float)
+        self.hw = np.empty(cap, dtype=float)
+        self.bminx = np.empty(cap, dtype=float)
+        self.bmaxx = np.empty(cap, dtype=float)
+        self.bminy = np.empty(cap, dtype=float)
+        self.bmaxy = np.empty(cap, dtype=float)
+        self.slot_to_id = {}
+        self.id_to_slot = {}
+
+        idx = 0
+        for s in fixed_segs:
+            self._write_seg(idx, s)
+            idx += 1
+        for v in vias:
+            r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
+            self.nid[idx] = v.net_id
+            self.ax[idx] = v.x
+            self.ay[idx] = v.y
+            self.bx[idx] = v.x
+            self.by[idx] = v.y
+            self.hw[idx] = r
+            self.bminx[idx] = v.x - r
+            self.bmaxx[idx] = v.x + r
+            self.bminy[idx] = v.y - r
+            self.bmaxy[idx] = v.y + r
+            idx += 1
+        for s in dyn_segs:
+            self._write_seg(idx, s)
+            sid = id(s)
+            self.slot_to_id[idx] = sid
+            self.id_to_slot[sid] = idx
+            idx += 1
+
+    def _write_seg(self, idx, s):
+        hw = (s.width if s.width > 0 else 0.0) / 2.0
+        x1, y1, x2, y2 = s.start_x, s.start_y, s.end_x, s.end_y
+        self.nid[idx] = s.net_id
+        self.ax[idx] = x1
+        self.ay[idx] = y1
+        self.bx[idx] = x2
+        self.by[idx] = y2
+        self.hw[idx] = hw
+        self.bminx[idx] = (x1 if x1 < x2 else x2) - hw
+        self.bmaxx[idx] = (x1 if x1 > x2 else x2) + hw
+        self.bminy[idx] = (y1 if y1 < y2 else y2) - hw
+        self.bmaxy[idx] = (y1 if y1 > y2 else y2) + hw
+
+    def _grow(self, min_cap):
+        new_cap = max(self.cap * 2, min_cap)
+        for attr in ('nid', 'ax', 'ay', 'bx', 'by', 'hw',
+                     'bminx', 'bmaxx', 'bminy', 'bmaxy'):
+            old = getattr(self, attr)
+            nxt = np.empty(new_cap, dtype=old.dtype)
+            nxt[:self.count] = old[:self.count]
+            setattr(self, attr, nxt)
+        self.cap = new_cap
+
+    def remove_seg(self, seg_obj):
+        sid = id(seg_obj)
+        slot = self.id_to_slot.pop(sid, None)
+        if slot is None:
+            return
+        last = self.count - 1
+        self.slot_to_id.pop(slot, None)
+        if slot != last:
+            moved_id = self.slot_to_id.pop(last)
+            self.nid[slot] = self.nid[last]
+            self.ax[slot] = self.ax[last]
+            self.ay[slot] = self.ay[last]
+            self.bx[slot] = self.bx[last]
+            self.by[slot] = self.by[last]
+            self.hw[slot] = self.hw[last]
+            self.bminx[slot] = self.bminx[last]
+            self.bmaxx[slot] = self.bmaxx[last]
+            self.bminy[slot] = self.bminy[last]
+            self.bmaxy[slot] = self.bmaxy[last]
+            self.slot_to_id[slot] = moved_id
+            self.id_to_slot[moved_id] = slot
+        self.count = last
+
+    def add_seg(self, seg_obj):
+        sid = id(seg_obj)
+        if sid in self.id_to_slot:
+            return
+        if self.count >= self.cap:
+            self._grow(self.count + 16)
+        idx = self.count
+        self._write_seg(idx, seg_obj)
+        self.slot_to_id[idx] = sid
+        self.id_to_slot[sid] = idx
+        self.count = idx + 1
+
+    def views(self):
+        c = self.count
+        arr = (self.nid[:c], self.ax[:c], self.ay[:c],
+               self.bx[:c], self.by[:c], self.hw[:c])
+        bbox = (self.bminx[:c], self.bmaxx[:c],
+                self.bminy[:c], self.bmaxy[:c])
+        return arr, bbox, self.giftrows
+
+
+class IncrementalForeignSegCache:
+    """Maintains per-layer foreign-segment numpy arrays incrementally across
+    splice commits in smooth_octolinear_chains, avoiding O(N_board) full-layer
+    rebuilds on every commit. Syncs directly into pcb_data._foreign_seg_arr_cache
+    using _foreign_seg_arrays' exact trusted schema, and rebuilds automatically
+    on any external epoch/via/graphic mutation (Codex R1 P1 #6, P2 #2)."""
+
+    def __init__(self, pcb_data):
+        from single_ended_routing import _cached_own_pad_nets
+        self.pcb_data = pcb_data
+        self._buffers = {}  # layer -> _LayerSegBuffer
+        self._base_gen = _via_generation_sig(pcb_data)
+        self._exp_seg_len = len(pcb_data.segments)
+        self._exp_seg_id_sum = sum(map(id, pcb_data.segments))
+        # Publish a valid (sig, {}) BEFORE calling _cached_own_pad_nets so
+        # getattr(pcb_data, '_foreign_seg_arr_cache', (None,))[0] never sees None!
+        self._sync_cache_dict()
+        self._own_pad_nets = _cached_own_pad_nets(pcb_data)
+
+    def _check_external_change(self, removed_segs=(), added_segs=()):
+        cur_gen = _via_generation_sig(self.pcb_data)
+        exp_len = self._exp_seg_len - len(removed_segs) + len(added_segs)
+        exp_sum = (self._exp_seg_id_sum
+                   - sum(map(id, removed_segs))
+                   + sum(map(id, added_segs)))
+        cur_segs = self.pcb_data.segments
+        if (cur_gen != self._base_gen
+                or len(cur_segs) != exp_len
+                or sum(map(id, cur_segs)) != exp_sum):
+            from single_ended_routing import _cached_own_pad_nets
+            self._buffers.clear()
+            self._base_gen = cur_gen
+            self._exp_seg_len = len(cur_segs)
+            self._exp_seg_id_sum = sum(map(id, cur_segs))
+            self._sync_cache_dict()
+            self._own_pad_nets = _cached_own_pad_nets(self.pcb_data)
+            return True
+        self._exp_seg_len = exp_len
+        self._exp_seg_id_sum = exp_sum
+        return False
+
+    def _ensure_layer(self, layer):
+        buf = self._buffers.get(layer)
+        if buf is None:
+            buf = _LayerSegBuffer(layer, self.pcb_data, self._own_pad_nets)
+            self._buffers[layer] = buf
+        return buf
+
+    def _sync_cache_dict(self):
+        sig = _compute_trusted_seg_sig(self.pcb_data)
+        per_layer = {}
+        for layer, buf in self._buffers.items():
+            arr, bbox, gift = buf.views()
+            per_layer[layer] = arr
+            per_layer[(layer, 'bbox')] = bbox
+            per_layer[(layer, 'giftrows')] = gift
+        self.pcb_data._foreign_seg_arr_cache = (sig, per_layer)
+
+    def ensure_layer_cached(self, layer):
+        self._check_external_change()
+        if layer not in self._buffers:
+            self._ensure_layer(layer)
+            self._sync_cache_dict()
+
+    def apply_splice(self, removed_segs, added_segs):
+        """Update affected layer buffers in O(len(removed) + len(added)) and
+        re-publish zero-copy views into pcb_data._foreign_seg_arr_cache."""
+        if self._check_external_change(removed_segs, added_segs):
+            return
+        for s in removed_segs:
+            if getattr(s, 'graphic', False):
+                self._buffers.clear()
+                self._sync_cache_dict()
+                return
+            buf = self._buffers.get(s.layer)
+            if buf is not None:
+                buf.remove_seg(s)
+        for s in added_segs:
+            if getattr(s, 'graphic', False):
+                self._buffers.clear()
+                self._sync_cache_dict()
+                return
+            buf = self._buffers.get(s.layer)
+            if buf is not None:
+                buf.add_seg(s)
+        self._sync_cache_dict()
+
+
+class SpatialClearanceAdapter:
+    """Feature-detected adapter for Track 4A's Rust grid_router.SpatialClearanceIndex.
+
+    Exact Track 4A contract:
+      - SpatialClearanceIndex(cell_size_mm=2.0)
+      - add_segment(seg_id, net_id, layer, x1, y1, x2, y2, half_w)
+      - remove_segment(seg_id)
+      - add_pad(pad_id, net_id, layer, cx, cy, sx, sy, rot_deg, shape, corner_r)
+      - add_via(via_id, net_id, layer_mask, x, y, half_d, drill_r)
+      - min_foreign_seg_dist(net_id, layer, x1, y1, x2, y2, search_r) -> float
+      - min_foreign_pad_dist(net_id, layer, x1, y1, x2, y2, search_r) -> float
+      - min_foreign_via_dist(net_id, layer_bit, x1, y1, x2, y2, search_r) -> float
+
+    Verdict-exact fast-path: returns None (falling back to exact numpy) whenever
+    custom DRU pair rules, custom polygon pads (pad.polygons), graphic net ties,
+    or per-class/local clearance excess bands apply (Codex R1 P1 #11, P2 #3).
+    """
+
+    def __init__(self, pcb_data, *, net_clearances=None, track_clearances=None,
+                 base_clearance=0.0, config=None, cell_size_mm=2.0, index_cls=None):
+        cls = index_cls if index_cls is not None else _get_rust_spatial_index_cls()
+        self.available = cls is not None
+        self._idx = None
+        if not self.available:
+            return
+        from net_queries import expand_pad_layers
+        from single_ended_routing import _cached_own_pad_nets
+
+        cu_layers = list(
+            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+            or ['F.Cu', 'B.Cu']
+        )
+        self._layer_to_int = {nm: i for i, nm in enumerate(cu_layers)}
+        self._idx = cls(float(cell_size_mm))
+        self._seg_handles = {}
+        self._next_seg_id = 1
+        self._has_graphic_ties = False
+        self._has_custom_pads = False
+        # Defer to rule-aware exact checker when custom DRU rules or board-floored
+        # pad overrides are active (Codex R1 P1 #11).
+        _rules = getattr(config, 'rules', None) if config is not None else None
+        _has_coupled = False
+        if _rules is not None:
+            _hc = getattr(_rules, 'has_coupled_rules', None)
+            _has_coupled = bool(_hc() if callable(_hc) else _hc)
+        self._has_unbounded_rules = bool(
+            _rules is not None and (
+                bool(getattr(_rules, 'rules', None))
+                or _has_coupled
+                or bool(getattr(_rules, 'board_min', None))
+                or getattr(_rules, 'has_pair_rules', False)
+                or getattr(_rules, 'custom_rules', None)
+                or getattr(_rules, 'min_clearance', 0.0)
+            )
+        )
+        self._max_pad_local_clr = 0.0
+        self._max_net_clr = max((net_clearances or {}).values(), default=0.0)
+        self._max_trk_clr = max((track_clearances or {}).values(), default=0.0)
+
+        # Ensure _foreign_seg_arr_cache is not None before calling _cached_own_pad_nets
+        if getattr(pcb_data, '_foreign_seg_arr_cache', None) is None:
+            pcb_data._foreign_seg_arr_cache = (_compute_trusted_seg_sig(pcb_data), {})
+        own_pad_nets = _cached_own_pad_nets(pcb_data)
+        for s in pcb_data.segments:
+            li = self._layer_to_int.get(s.layer)
+            if li is None:
+                continue
+            if getattr(s, 'graphic', False) and own_pad_nets.get(id(s)):
+                self._has_graphic_ties = True
+            hw = (s.width if s.width > 0 else 0.0) / 2.0
+            h = self._next_seg_id
+            self._next_seg_id += 1
+            self._seg_handles[id(s)] = h
+            self._idx.add_segment(h, int(s.net_id), int(li),
+                                  float(s.start_x), float(s.start_y),
+                                  float(s.end_x), float(s.end_y), float(hw))
+
+        pad_id = 1
+        for nid, pads in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
+            for p in pads:
+                if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                if (getattr(p, 'polygons', None) or getattr(p, 'custom_polygons', None)
+                        or getattr(p, 'shape', '') == 'custom'):
+                    self._has_custom_pads = True
+                    continue
+                plc = float(getattr(p, 'local_clearance', 0.0) or 0.0)
+                if plc > self._max_pad_local_clr:
+                    self._max_pad_local_clr = plc
+                # Match _foreign_pad_arrays layer policy verbatim via expand_pad_layers
+                # (never over-index F&B.Cu plated pads onto inner layers — Codex R1 P2 #3).
+                p_layers = expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers)
+                shape = str(getattr(p, 'shape', 'rect') or 'rect')
+                if shape not in ('circle', 'oval', 'roundrect', 'rect'):
+                    shape = 'rect'
+                sx = float(getattr(p, 'size_x', 0.0) or 0.0)
+                sy = float(getattr(p, 'size_y', 0.0) or 0.0)
+                rot = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
+                rr = float(getattr(p, 'roundrect_rratio', 0.25) or 0.0)
+                corner_r = min(sx, sy) * rr if shape == 'roundrect' else 0.0
+                for pl in p_layers:
+                    li = self._layer_to_int.get(pl)
+                    if li is None:
+                        continue
+                    self._idx.add_pad(pad_id, int(nid), int(li),
+                                      float(p.global_x), float(p.global_y),
+                                      sx, sy, rot, shape, float(corner_r))
+                pad_id += 1
+
+        via_id = 1
+        for v in pcb_data.vias:
+            # Match _foreign_via_arrays / _foreign_seg_arrays conservative all-layer
+            # policy (lmask=-1) so Rust and NumPy verdicts agree on blind/buried vias
+            # (Codex R1 P2 #3).
+            half_d = float((getattr(v, 'size', 0.0) or 0.0) / 2.0)
+            drill_r = float((getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+            self._idx.add_via(via_id, int(v.net_id), -1,
+                              float(v.x), float(v.y), half_d, drill_r)
+            via_id += 1
+
+    def apply_splice(self, removed_segs, added_segs):
+        if not self.available or self._idx is None:
+            return
+        for s in removed_segs:
+            h = self._seg_handles.pop(id(s), None)
+            if h is not None:
+                self._idx.remove_segment(h)
+        for s in added_segs:
+            li = self._layer_to_int.get(s.layer)
+            if li is None:
+                continue
+            hw = (s.width if s.width > 0 else 0.0) / 2.0
+            h = self._next_seg_id
+            self._next_seg_id += 1
+            self._seg_handles[id(s)] = h
+            self._idx.add_segment(h, int(s.net_id), int(li),
+                                  float(s.start_x), float(s.start_y),
+                                  float(s.end_x), float(s.end_y), float(hw))
+
+    def fast_copper_verdict(self, net_id, layer, x1, y1, x2, y2, w,
+                            eff_clearance, search_r):
+        """Return True (provably clears foreign pads/segs/vias), False (provably
+        violates foreign pads/segs/vias), or None (must fall back to exact numpy).
+        Does NOT evaluate NPTH holes, board edges, or keepouts."""
+        if not self.available or self._idx is None:
+            return None
+        if self._has_graphic_ties or self._has_custom_pads or self._has_unbounded_rules:
+            return None
+        li = self._layer_to_int.get(layer)
+        if li is None:
+            return None
+        req = eff_clearance + w / 2.0 - 1e-4
+        sr = float(search_r)
+        nid_i = int(net_id)
+        fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+
+        pd = float(self._idx.min_foreign_pad_dist(nid_i, li, fx1, fy1, fx2, fy2, sr))
+        if pd < req:
+            return False
+        sd = float(self._idx.min_foreign_seg_dist(nid_i, li, fx1, fy1, fx2, fy2, sr))
+        if sd < req:
+            return False
+        vd = float(self._idx.min_foreign_via_dist(nid_i, 1 << li, fx1, fy1, fx2, fy2, sr))
+        if vd < req:
+            return False
+
+        pad_exc = max(0.0, max(self._max_pad_local_clr, self._max_net_clr) - eff_clearance)
+        seg_exc = max(0.0, max(self._max_net_clr, self._max_trk_clr) - eff_clearance)
+        via_exc = max(0.0, self._max_net_clr - eff_clearance)
+        if (pd - pad_exc >= req and sd - seg_exc >= req and vd - via_exc >= req):
+            return True
+        return None

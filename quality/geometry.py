@@ -378,10 +378,16 @@ def pad_entry_angle_deg(pad, entry_dir_deg: float) -> float:
     sy0 = getattr(pad, 'size_y', 0.0) or 0.0
     if min(sx0, sy0) > 0 and max(sx0, sy0) / min(sx0, sy0) < 1.2:
         return None
-    # pad rotation is absolute board angle in degrees.
-    rot = getattr(pad, 'rotation', 0.0) or 0.0
-    # The pad's long axis: for a rect/roundrect pad, size_x lies along the pad's
-    # rotation direction and size_y perpendicular to it. The LONG axis is the
+    # kicad_parser._resolve_pad_rect already folds orthogonal rotations
+    # (0/90/180/270 deg) into size_x/size_y and stores only the residual
+    # global-frame tilt in pad.rect_rotation. Using pad.rotation here
+    # double-rotated 90/270 deg pads, misclassifying axial exits as side (90 deg).
+    if hasattr(pad, 'rect_rotation'):
+        rot = getattr(pad, 'rect_rotation', 0.0) or 0.0
+    else:
+        rot = getattr(pad, 'rotation', 0.0) or 0.0
+    # The pad's long axis: size_x lies along the pad's residual rotation
+    # direction and size_y perpendicular to it. The LONG axis is the
     # larger of the two; the face normal (the direction a trace should approach
     # from for a clean head-on entry) is perpendicular to the long axis.
     sx = getattr(pad, 'size_x', 0.0) or 0.0
