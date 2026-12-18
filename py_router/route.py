@@ -868,6 +868,308 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
         return 0, 0
 
 
+def _late_post_collapse_polish(pcb_data, output_file, return_results,
+                               results_data, write_model, input_signature,
+                               scope_names, config, keep_input_copper,
+                               smoothing=True):
+    """Post-collapse Phase 1 stub repair + return-via stitcher on the final board.
+
+    Runs ONCE at the end of the outermost run, right after
+    `_late_strict_collapse1063`, `_late_dangling_via_sweep1166`, and
+    `_late_orphan_sweep659`, and before `_ship_via_protection962`:
+      1. `beautify_stub_repair(..., phase1_only=True, strict_check=True)` repairs
+         off-center pad/via stubs exposed by late strict collapse.
+      2. `stitch_return_vias(...)` ensures uncovered signal vias get GND return
+         stitching vias even if late collapse/sweep stripped an earlier unzoned
+         return-via tie (idempotent; gated on `smoothing`, dataclass `config`,
+         and `KICAD_AUTO_RETURN_VIAS != 0`).
+
+    Same dual-front plumbing as `_late_strict_collapse1063`: operates on the
+    written file (CLI) or `_gui_write_model` (GUI), preserving input copper by
+    value against `input_signature` when `keep_input_copper=True`.
+    """
+    import dataclasses as _dc_pcp
+    from collections import Counter
+    from improvement_gate import copper_signature, copper_item_key
+
+    _beautify_env = (env_knobs.BEAUTIFY or '').strip().lower()
+    _beautify_on = _beautify_env in ('', '1', 'true', 'on')
+    _rv_env = os.environ.get('KICAD_AUTO_RETURN_VIAS', '1').strip().lower()
+    _rv_on = (_rv_env not in ('0', 'false', 'off', 'no')
+              and bool(smoothing)
+              and _dc_pcp.is_dataclass(config))
+    if not _beautify_on and not _rv_on:
+        return 0, 0, 0
+
+    def _invalidate_fill_cache(_b):
+        if hasattr(_b, '_foreign_seg_arr_cache'):
+            _b._foreign_seg_arr_cache = None
+        try:
+            delattr(_b, '_plane_fill_models')
+        except AttributeError:
+            pass
+        try:
+            import plane_fill_model as _pfm_pcp
+            _by_zid = getattr(_pfm_pcp, '_MODELS_BY_ZONE_ID', None)
+            if isinstance(_by_zid, dict):
+                for _z in getattr(_b, 'zones', None) or ():
+                    _by_zid.pop(id(_z), None)
+        except Exception:                                       # noqa: BLE001
+            pass
+
+    def _remap_config_for_board(_cfg, _src_pcb, _dst_pcb):
+        """Remap net-id-keyed dicts on `config` by net name for re-parsed boards
+        (KiCad 10 name-only files can assign synthetic net IDs in a different order)."""
+        if not _dc_pcp.is_dataclass(_cfg):
+            return _cfg
+        _src_name = {nid: n.name for nid, n in (_src_pcb.nets or {}).items()}
+        _dst_by_name = {n.name: nid for nid, n in (_dst_pcb.nets or {}).items()}
+        _id_map = {
+            oid: _dst_by_name[nm]
+            for oid, nm in _src_name.items()
+            if nm in _dst_by_name
+        }
+        if all(oid == nid for oid, nid in _id_map.items()):
+            return _cfg
+        _updates = {}
+        for _attr in (
+            'net_layer_widths', 'power_net_widths', 'net_track_widths',
+            'netclass_width_floors', 'net_clearances', 'track_clearances',
+            'net_via_sizes',
+        ):
+            _d = getattr(_cfg, _attr, None)
+            if _d:
+                _updates[_attr] = {_id_map[k]: v for k, v in _d.items() if k in _id_map}
+        _cp = getattr(_cfg, 'coupled_pair_clearances', None)
+        if _cp:
+            _new_cp = {}
+            for _pair, _val in _cp.items():
+                _mapped = [_id_map[k] for k in _pair if k in _id_map]
+                if len(_mapped) == len(_pair):
+                    _new_cp[frozenset(_mapped)] = _val
+            _updates['coupled_pair_clearances'] = _new_cp
+        return _dc_pcp.replace(_cfg, **_updates) if _updates else _cfg
+
+    try:
+        rd = None
+        board_cfg = config
+        if return_results:
+            if results_data is None or write_model is None:
+                return 0, 0, 0
+            rd = results_data
+            board = _copy_for_write_model(pcb_data)
+            segs_by_net, vias_by_net = write_model(rd)
+            board.segments = [x for _l in segs_by_net.values() for x in _l]
+            board.vias = [x for _l in vias_by_net.values() for x in _l]
+        elif output_file and os.path.isfile(output_file):
+            from kicad_parser import parse_kicad_pcb as _pk_pcp
+            board = _pk_pcp(output_file)
+            board_cfg = _remap_config_for_board(config, pcb_data, board)
+            # Re-attach per-net rule keepouts and mounting-hole keepouts onto
+            # the re-parsed CLI board; do NOT swallow failures so polish never
+            # runs unprotected.
+            _nk = getattr(pcb_data, '_net_keepouts', None)
+            if _nk:
+                import net_keepouts as _nko_pcp
+                _nko_pcp.attach(board, list(_nk))
+            from si_enforce import register_mounting_hole_keepouts as _reg_mh_pcp
+            _reg_mh_pcp(board, board_cfg)
+        else:
+            return 0, 0, 0
+
+        name_of = {nid: n.name for nid, n in board.nets.items()}
+        final_sig = copper_signature(board.segments, board.vias, name_of.get)
+        left = {n: Counter(c) for n, c in (input_signature or {}).items()}
+        in_seg_ids = set()
+        for item in list(board.segments):
+            c = left.get(name_of.get(item.net_id))
+            k = copper_item_key(item)
+            if c and c[k] > 0:
+                c[k] -= 1
+                in_seg_ids.add(id(item))
+        changed = {n for n in set(final_sig) | set(input_signature or {})
+                   if final_sig.get(n) != (input_signature or {}).get(n)}
+        names = set(scope_names) | changed
+        scope = {nid for nid, nm in name_of.items() if nm in names}
+
+        b_rem, b_add = [], []
+        if _beautify_on and scope:
+            from beautify import _sense_net_ids as _sense_pcp
+            from beautify_stub_repair import beautify_stub_repair as _bsr_pcp
+            from cleanup_pipeline import _smooth_skip_net_ids as _skip_pcp
+            # Union protected/sense net names from BOTH original pcb_data (has
+            # companion .kicad_pro) and the shipped board.
+            _skip_names = {
+                pcb_data.nets[_n].name
+                for _n in (_skip_pcp(pcb_data) | _sense_pcp(pcb_data))
+                if _n in pcb_data.nets
+            }
+            _skip_ids = (
+                {nid for nid, nm in name_of.items() if nm in _skip_names}
+                | _skip_pcp(board) | _sense_pcp(board)
+            )
+            _ro_ids = set(in_seg_ids) if keep_input_copper else None
+            if keep_input_copper and not return_results and in_seg_ids:
+                # CLI remove_segments_from_content matches by endpoints/layer/net
+                # (ignoring width/UUID). Protect any segment coincident with a
+                # protected input segment so removing it cannot delete the input track.
+                _in_by_ln = {}
+                for _s in board.segments:
+                    if id(_s) in in_seg_ids:
+                        _in_by_ln.setdefault((_s.net_id, _s.layer), []).append(_s)
+                for _s in board.segments:
+                    if id(_s) in _ro_ids:
+                        continue
+                    for _is in _in_by_ln.get((_s.net_id, _s.layer), ()):
+                        if ((abs(_s.start_x - _is.start_x) < 0.015
+                             and abs(_s.start_y - _is.start_y) < 0.015
+                             and abs(_s.end_x - _is.end_x) < 0.015
+                             and abs(_s.end_y - _is.end_y) < 0.015)
+                            or (abs(_s.start_x - _is.end_x) < 0.015
+                                and abs(_s.start_y - _is.end_y) < 0.015
+                                and abs(_s.end_x - _is.start_x) < 0.015
+                                and abs(_s.end_y - _is.start_y) < 0.015)):
+                            _ro_ids.add(id(_s))
+                            break
+            _raw_rem, _raw_add = _bsr_pcp(
+                board, config=board_cfg, scope_net_ids=scope,
+                skip_net_ids=_skip_ids, readonly_seg_ids=_ro_ids,
+                phase1_only=True, strict_check=True)
+            _raw_rem = list(_raw_rem or ())
+            _raw_add = list(_raw_add or ())
+            _both = {id(s) for s in _raw_rem} & {id(s) for s in _raw_add}
+            if _both:
+                _raw_rem = [s for s in _raw_rem if id(s) not in _both]
+                _raw_add = [s for s in _raw_add if id(s) not in _both]
+            _seen_r = set()
+            _dedup_rem = []
+            for _s in _raw_rem:
+                if id(_s) not in _seen_r:
+                    _seen_r.add(id(_s))
+                    _dedup_rem.append(_s)
+            _raw_rem = _dedup_rem
+            if keep_input_copper and _raw_rem:
+                _bad_nets = {s.net_id for s in _raw_rem if id(s) in _ro_ids}
+                if _bad_nets:
+                    _raw_rem = [s for s in _raw_rem if s.net_id not in _bad_nets]
+                    _raw_add = [s for s in _raw_add if s.net_id not in _bad_nets]
+            if _raw_rem or _raw_add:
+                b_rem, b_add = _raw_rem, _raw_add
+                _rem_ids = {id(s) for s in b_rem}
+                board.segments = [s for s in board.segments if id(s) not in _rem_ids] + b_add
+                _invalidate_fill_cache(board)
+
+        rv_vias, rv_segs = [], []
+        if _rv_on:
+            try:
+                from return_via_stitcher import stitch_return_vias as _srv_pcp
+            except ImportError:
+                _srv_pcp = None
+            if _srv_pcp is not None:
+                _rv_res = _srv_pcp(
+                    board, board_cfg, results=None,
+                    respect_keep_input_copper=keep_input_copper)
+                rv_vias = list((_rv_res or {}).get('vias') or ())
+                rv_segs = list((_rv_res or {}).get('segments') or ())
+
+        if not (b_rem or b_add or rv_vias or rv_segs):
+            return 0, 0, 0
+
+        if return_results:
+            if b_rem:
+                _gone = {id(s) for s in b_rem}
+                for r in rd.get('results') or []:
+                    if r.get('new_segments'):
+                        r['new_segments'] = [s for s in r['new_segments']
+                                             if id(s) not in _gone]
+                if rd.get('all_swap_segments'):
+                    rd['all_swap_segments'] = [s for s in rd['all_swap_segments']
+                                               if id(s) not in _gone]
+                rd.setdefault('segments_to_remove', []).extend(
+                    s for s in b_rem if id(s) in in_seg_ids)
+                pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _gone]
+            if b_add:
+                _by_nid_add = {}
+                for _s in b_add:
+                    _by_nid_add.setdefault(_s.net_id, []).append(_s)
+                for _nid, _nsegs in sorted(_by_nid_add.items()):
+                    _target = next((
+                        r for r in (rd.get('results') or [])
+                        if not r.get('is_existing_route')
+                        and r.get('net_id') == _nid
+                        and r.get('new_segments') is not None
+                    ), None)
+                    if _target is not None:
+                        _target.setdefault('new_segments', []).extend(_nsegs)
+                    else:
+                        rd.setdefault('results', []).append({
+                            'net_id': _nid,
+                            'cleanup': 'post_collapse_polish',
+                            'new_segments': list(_nsegs),
+                            'new_vias': [],
+                        })
+                pcb_data.segments.extend(b_add)
+            if rv_vias or rv_segs:
+                _by_rnid_v = {}
+                _by_rnid_s = {}
+                for _v in rv_vias:
+                    _by_rnid_v.setdefault(_v.net_id, []).append(_v)
+                for _s in rv_segs:
+                    _by_rnid_s.setdefault(_s.net_id, []).append(_s)
+                for _rnid in sorted(set(_by_rnid_v) | set(_by_rnid_s)):
+                    rd.setdefault('results', []).append({
+                        'net_id': _rnid,
+                        'new_segments': list(_by_rnid_s.get(_rnid, ())),
+                        'new_vias': list(_by_rnid_v.get(_rnid, ())),
+                        'return_via_stitch': True,
+                    })
+                pcb_data.vias.extend(rv_vias)
+                pcb_data.segments.extend(rv_segs)
+            _invalidate_fill_cache(pcb_data)
+            bump_copper_epoch(pcb_data)
+        else:
+            from kicad_parser import board_uses_name_nets as _bunn_pcp
+            from kicad_writer import (remove_segments_from_content as _rsc_pcp,
+                                      generate_segment_sexpr as _gss_pcp,
+                                      generate_via_sexpr as _gvs_pcp)
+            with open(output_file, 'r', encoding='utf-8') as _f:
+                _c = _f.read()
+            _map = name_of if _bunn_pcp(_c) else None
+            if b_rem:
+                _c, _n_rm = _rsc_pcp(_c, b_rem, net_id_to_name=_map)
+                if _n_rm != len(b_rem):
+                    print(f"  (post-collapse polish skipped: matched {_n_rm}/{len(b_rem)} segment(s))")
+                    return 0, 0, 0
+            _ins_parts = []
+            for _s in list(b_add) + list(rv_segs):
+                _ins_parts.append(
+                    '\n' + _gss_pcp((_s.start_x, _s.start_y),
+                                     (_s.end_x, _s.end_y),
+                                     _s.width, _s.layer, _s.net_id,
+                                     net_name=(_map.get(_s.net_id) if _map else None)))
+            for _v in rv_vias:
+                _ins_parts.append(
+                    '\n' + _gvs_pcp(_v.x, _v.y, _v.size, _v.drill,
+                                     _v.layers, _v.net_id,
+                                     net_name=(_map.get(_v.net_id) if _map else None)))
+            if _ins_parts:
+                _pos = _c.rfind(')')
+                if _pos != -1:
+                    _c = _c[:_pos] + ''.join(_ins_parts) + '\n' + _c[_pos:]
+            with open(output_file, 'w', encoding='utf-8') as _f:
+                _f.write(_c)
+
+        if b_rem or b_add:
+            print(f"  Post-collapse stub polish: -{len(b_rem)} / +{len(b_add)} segment(s)")
+        if rv_vias:
+            print(f"  Post-collapse return-via stitch: placed {len(rv_vias)} return via(s)"
+                  + (f" (+{len(rv_segs)} tie stub(s))" if rv_segs else ""))
+        return len(b_rem), len(b_add), len(rv_vias)
+    except Exception as _e:                                     # noqa: BLE001
+        print(f"  (post-collapse polish skipped: {type(_e).__name__}: {_e})")
+        return 0, 0, 0
+
+
 def _merge_staged_oracle_copper(orc, results_data, pcb_data,
                                 all_swap_segments, all_swap_vias,
                                 entry_name, label):
@@ -7913,6 +8215,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         pcb_data, output_file, return_results,
         locals().get('results_data'), _protect_unfinished, keep_input_copper,
         skip_routing)
+
+    # Wave 4 integration: post-collapse Phase 1 stub repair + return-via
+    # stitching on the final shipped board (before #962 Type VII stamp and
+    # #1069 improvement gate).
+    if final_reconcile and not skip_routing and not _ckpt_stop:
+        _late_post_collapse_polish(
+            pcb_data, output_file, return_results, locals().get('results_data'),
+            _gui_write_model, _input_sig1069,
+            {pcb_data.nets[_n].name for _n in sweep_scope_ids
+             if _n in pcb_data.nets},
+            config, keep_input_copper, smoothing=smoothing)
 
     # #962: declare Type VII on every via this run put in a pad or a paste
     # opening. It runs HERE because this is after the last pass that adds or
