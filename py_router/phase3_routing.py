@@ -359,7 +359,7 @@ def _phase3_abandon_retry(metric, pcb_data, config, state, net_id,
     return abandon, f"{detail} [{metric}]"
 
 
-def _order_nets_by_boxed_in_risk(pending_multipoint_nets, pcb_data):
+def _order_nets_by_boxed_in_risk(pending_multipoint_nets, pcb_data, config=None):
     """Order Phase 3 nets so the most boxed-in pending terminals route FIRST
     (issue #347, core1106 RST1).
 
@@ -438,11 +438,20 @@ def _order_nets_by_boxed_in_risk(pending_multipoint_nets, pcb_data):
                   f"{', '.join(names)}")
         return ordered
 
-    ordered = sorted(items, key=lambda kv: -risks[kv[0]])
+    import os as _p3_os
+    _pw_map = getattr(config, 'power_net_widths', None) or {}
+    _base_tw = float(getattr(config, 'track_width', 0.25) or 0.25)
+    _pwr_p3 = (_p3_os.environ.get('KICAD_PHASE3_POWER_FIRST', '1').strip().lower()
+               not in ('0', 'false', 'off', 'no'))
+    def _is_wide_pwr(nid):
+        return bool(_pwr_p3 and float(_pw_map.get(nid, 0.0) or 0.0) > _base_tw * 1.4)
+
+    ordered = sorted(items, key=lambda kv: (0 if _is_wide_pwr(kv[0]) else 1, -risks[kv[0]]))
     if [k for k, _ in ordered] != [k for k, _ in items]:
         names = [pcb_data.nets[k].name if k in pcb_data.nets else f"net_{k}"
                  for k, _ in ordered]
-        print(f"Phase 3 order (boxed-in risk first): {', '.join(names)}")
+        _tag = "wide power trunks + boxed-in risk" if any(_is_wide_pwr(k) for k, _ in ordered) else "boxed-in risk first"
+        print(f"Phase 3 order ({_tag}): {', '.join(names)}")
     return ordered
 
 
@@ -699,7 +708,7 @@ def run_phase3_tap_routing(
     total_multipoint_nets = len(state.pending_multipoint_nets)
     net_index = 0
     _p3_pairs = list(_order_nets_by_boxed_in_risk(
-        state.pending_multipoint_nets, pcb_data))
+        state.pending_multipoint_nets, pcb_data, config=config))
     # Net-story recording: the tap-routing order is part of every deferred
     # terminal's story (which siblings sealed a ball first, and why).
     state.story_phase3_order = [

@@ -153,7 +153,7 @@ RIPUP_BLOCKER_SELECT = 'count'
 # CHEAP net is preferred as the rip victim. Plain 'count' correlates with
 # victim SIZE, so the router systematically rips the most expensive net it
 # could have picked (muzy_zynq2: +3V3 ripped 67x = 40% of all torn copper).
-RIPUP_BLOCKER_SELECT_CHOICES = ('count', 'near-target', 'bidir', 'mincut', 'cost')
+RIPUP_BLOCKER_SELECT_CHOICES = ('count', 'near-target', 'bidir', 'mincut', 'cost', 'hybrid', 'hybrid-near')
 
 # Layer direction preference (0=horizontal, 1=vertical, 255=none)
 # Alternates H/V starting with horizontal on top layer
@@ -428,3 +428,8 @@ PARAM_RANGES = {
     'bus_attraction_bonus': {'min': 0, 'max': 10000},
     'bus_min_nets': {'min': 2, 'max': 20},
 }
+
+# Off-lane pricing defaults (upstream 1bc3c0803 / Track 4A set_lane_path)
+LANE_COST = 5.0  # steps off-lane penalty multiplier
+LANE_FREE = 0.5  # mm half-width free band around lane
+LANE_RAMP = 1.0  # mm linear ramp outside free band

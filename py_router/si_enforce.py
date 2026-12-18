@@ -579,12 +579,19 @@ def stamp_victim_si_field(obstacles,
                           config,
                           net_id: int,
                           classes=None) -> int:
-    """Stamp symmetric SI enforcement costs for a VICTIM or AGGRESSOR net."""
+    """Stamp symmetric SI enforcement + reference-plane void/split avoidance costs."""
     arr = compute_victim_si_field(pcb_data, config, net_id,
                                   classes=classes)
+    total = 0
     if len(arr):
         obstacles.set_layer_proximity_batch(arr)
-    return len(arr)
+        total += len(arr)
+    rp_arr = compute_reference_plane_field(pcb_data, config, net_id,
+                                           classes=classes)
+    if len(rp_arr):
+        obstacles.set_layer_proximity_batch(rp_arr)
+        total += len(rp_arr)
+    return total
 
 
 def si_field_summary(pcb_data,
@@ -761,3 +768,899 @@ def _own_pad_exempt_cells(pcb_data, config, net_id):
     if not by_l:
         return np.empty((0, 2), dtype=np.int32)
     return np.concatenate(list(by_l.values()), axis=0)
+
+
+# ---------------------------------------------------------------------------
+# Deliverable 1: Mechanical mounting-hole screw-head keepouts (default ON)
+# ---------------------------------------------------------------------------
+
+import contextlib as _contextlib
+
+
+def mounting_hole_keepouts_enabled() -> bool:
+    """True unless KICAD_MOUNTING_HOLE_KEEPOUTS explicitly disables it."""
+    return (_si_os.environ.get("KICAD_MOUNTING_HOLE_KEEPOUTS", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
+
+
+def _mounting_holes_revision(pcb_data):
+    """Exact geometry/net fingerprint for mounting-hole footprints & Edge.Cuts holes."""
+    fps = getattr(pcb_data, "footprints", None) or {}
+    fp_sig = []
+    for ref in sorted(fps):
+        fp = fps[ref]
+        pads = getattr(fp, "pads", None) or ()
+        if not any((getattr(p, "drill", 0.0) or 0.0) >= 2.0 for p in pads):
+            continue
+        psig = tuple(
+            (round(float(getattr(p, "drill", 0.0) or 0.0), 4),
+             round(float(getattr(p, "drill_w", 0.0) or 0.0), 4),
+             round(float(getattr(p, "drill_h", 0.0) or 0.0), 4),
+             round(float(p.hole_x if getattr(p, "hole_x", None) is not None else p.global_x), 4),
+             round(float(p.hole_y if getattr(p, "hole_y", None) is not None else p.global_y), 4),
+             round(float(getattr(p, "size_x", 0.0) or 0.0), 4),
+             round(float(getattr(p, "size_y", 0.0) or 0.0), 4),
+             int(getattr(p, "net_id", 0) or 0),
+             getattr(p, "net_name", "") or "")
+            for p in pads
+        )
+        fp_sig.append((
+            ref,
+            round(float(getattr(fp, "x", 0.0) or 0.0), 4),
+            round(float(getattr(fp, "y", 0.0) or 0.0), 4),
+            round(float(getattr(fp, "rotation", 0.0) or 0.0), 3),
+            psig,
+        ))
+    binfo = getattr(pcb_data, "board_info", None)
+    cutouts = getattr(binfo, "board_cutouts", None) or ()
+    cut_sig = tuple(
+        tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in c)
+        for c in cutouts
+    )
+    contours = getattr(binfo, "board_edge_contours", None) or ()
+    cont_sig = len(contours)
+    return (tuple(fp_sig), cut_sig, cont_sig, getattr(pcb_data, "source_path", None))
+
+
+def _cached_mounting_holes(pcb_data):
+    """Return cached list of MountingHole objects for pcb_data."""
+    fp_key = _mounting_holes_revision(pcb_data)
+    cache = getattr(pcb_data, "_wt4_mh_cache", None)
+    if cache is not None and cache[0] == fp_key:
+        return cache[1]
+    from mounting_holes import mounting_holes as _find_mh
+    holes = list(_find_mh(pcb_data))
+    try:
+        pcb_data._wt4_mh_cache = (fp_key, holes)
+    except Exception:
+        pass
+    return holes
+
+
+def _circle_vertical_spans(cx: float, cy: float, radius_mm: float,
+                           coord) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (spans_Nx3 [gx, gy_lo, gy_hi], pts_Mx2 [gx, gy]) for a disk of radius_mm."""
+    if radius_mm <= 0.0:
+        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+    g = float(coord.grid_step)
+    r2 = (radius_mm - 1e-9) ** 2
+    gx_min = int(math.floor((cx - radius_mm) * coord.inv_step))
+    gx_max = int(math.ceil((cx + radius_mm) * coord.inv_step))
+    spans = []
+    pts_x = []
+    pts_y = []
+    for gx in range(gx_min, gx_max + 1):
+        dx = gx * g - cx
+        rem = r2 - dx * dx
+        if rem <= 0.0:
+            continue
+        dy_max = math.sqrt(rem)
+        gy_lo = int(math.ceil((cy - dy_max) * coord.inv_step))
+        gy_hi = int(math.floor((cy + dy_max) * coord.inv_step))
+        if gy_hi >= gy_lo:
+            spans.append((gx, gy_lo, gy_hi))
+            n = gy_hi - gy_lo + 1
+            pts_x.append(np.full(n, gx, dtype=np.int32))
+            pts_y.append(np.arange(gy_lo, gy_hi + 1, dtype=np.int32))
+    if not spans:
+        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+    sp_arr = np.asarray(spans, dtype=np.int32)
+    pts_arr = np.column_stack([np.concatenate(pts_x), np.concatenate(pts_y)]).astype(np.int32)
+    return sp_arr, pts_arr
+
+
+def _mounting_hole_base_geometry(pcb_data, hole_idx: int, hole, config):
+    """Cached (track_spans_Nx4, via_spans_Nx3, via_pts_Mx2, r_track) for one hole."""
+    from mounting_holes import reach as _mh_reach
+    from routing_config import GridCoord
+
+    g = float(config.grid_step or 0.1)
+    tw = float(config.track_width or 0.2)
+    vs = float(config.via_size or 0.6)
+    n_layers = len(config.layers)
+    key = (hole_idx, round(hole.x, 4), round(hole.y, 4), round(hole.drill, 4),
+           round(g, 6), round(tw, 5), round(vs, 5), n_layers)
+    cache = getattr(pcb_data, "_wt4_mh_geo_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            pcb_data._wt4_mh_geo_cache = cache
+        except Exception:
+            pass
+    if key in cache:
+        return cache[key]
+
+    coord = GridCoord(g)
+    far = _mh_reach(hole.drill)
+    # 0.5*g guards 45-deg chords from dipping inside the screw-head circle;
+    # 0.08 mm floor keeps post-route octolinear smoothing outside the ring.
+    r_track = far + tw / 2.0 + max(0.5 * g, 0.08)
+    r_via = far + vs / 2.0 + 0.5 * g
+
+    t_sp, _ = _circle_vertical_spans(hole.x, hole.y, r_track, coord)
+    v_sp, v_pts = _circle_vertical_spans(hole.x, hole.y, r_via, coord)
+    if len(t_sp) and n_layers > 0:
+        t_layers = []
+        for li in range(n_layers):
+            rows = np.empty((len(t_sp), 4), dtype=np.int32)
+            rows[:, :3] = t_sp
+            rows[:, 3] = li
+            t_layers.append(rows)
+        t_spans_all = np.ascontiguousarray(np.concatenate(t_layers, axis=0))
+    else:
+        t_spans_all = np.empty((0, 4), dtype=np.int32)
+
+    val = (t_spans_all, np.ascontiguousarray(v_sp), np.ascontiguousarray(v_pts), r_track)
+    cache[key] = val
+    return val
+
+
+def _mounting_hole_has_own_pad_overlap(pcb_data, net_id: int, hole, r_track: float) -> bool:
+    """True if any pad of net_id sits inside (or within escape reach of) hole's screw ring."""
+    for pad in pcb_data.pads_by_net.get(net_id, []):
+        pr = max(float(getattr(pad, "size_x", 0.0) or 0.0),
+                 float(getattr(pad, "size_y", 0.0) or 0.0)) / 2.0
+        if math.hypot(pad.global_x - hole.x, pad.global_y - hole.y) < r_track + pr + 0.35:
+            return True
+    return False
+
+
+def _filter_hole_cells_for_own_pads(hole, r_track: float, pcb_data, net_id: int,
+                                    config) -> np.ndarray:
+    """Build (N, 3) [gx, gy, layer] track cells for hole, carving out net_id's own pads."""
+    from routing_config import GridCoord
+    g = float(config.grid_step or 0.1)
+    coord = GridCoord(g)
+    _, t_pts = _circle_vertical_spans(hole.x, hole.y, r_track, coord)
+    if len(t_pts) == 0:
+        return np.empty((0, 3), dtype=np.int32)
+    exempt_by_layer = _own_pad_exempt_layer_cells(pcb_data, config, net_id)
+    out = []
+    for li in range(len(config.layers)):
+        pts = t_pts
+        ex = exempt_by_layer.get(li)
+        if ex is not None and len(ex):
+            ex_keys = np.unique(_pack_xy_np(ex))
+            pt_keys = _pack_xy_np(pts)
+            pts = pts[~np.isin(pt_keys, ex_keys)]
+        if len(pts):
+            lcol = np.full((len(pts), 1), li, dtype=np.int32)
+            out.append(np.hstack([pts, lcol]))
+    if not out:
+        return np.empty((0, 3), dtype=np.int32)
+    return np.ascontiguousarray(np.concatenate(out, axis=0), dtype=np.int32)
+
+
+@_contextlib.contextmanager
+def mounting_hole_keepout_stamp(obstacles, pcb_data, net_id: int, config):
+    """Temporarily stamp mechanical mounting-hole screw-head keepouts onto obstacles.
+
+    Respects:
+      - KICAD_MOUNTING_HOLE_KEEPOUTS=0 opt-out;
+      - hole.nets (a mounting hole's own net, e.g. GND ring, is never blocked);
+      - any own-net pad pre-placed inside a hole ring (carved out on its layers);
+      - small and per-net via rungs, with symmetric ref-count balanced removal.
+    """
+    if obstacles is None or not mounting_hole_keepouts_enabled():
+        yield
+        return
+    holes = _cached_mounting_holes(pcb_data)
+    if not holes:
+        yield
+        return
+    active = [(idx, h) for idx, h in enumerate(holes) if net_id not in h.nets]
+    if not active:
+        yield
+        return
+
+    track_spans_list = []
+    track_cells_list = []
+    via_spans_list = []
+    via_pts_list = []
+    for idx, h in active:
+        t_sp, v_sp, v_pts, r_track = _mounting_hole_base_geometry(pcb_data, idx, h, config)
+        if _mounting_hole_has_own_pad_overlap(pcb_data, net_id, h, r_track):
+            tc = _filter_hole_cells_for_own_pads(h, r_track, pcb_data, net_id, config)
+            if len(tc):
+                track_cells_list.append(tc)
+        elif len(t_sp):
+            track_spans_list.append(t_sp)
+        if len(v_sp):
+            via_spans_list.append(v_sp)
+        if len(v_pts):
+            via_pts_list.append(v_pts)
+
+    t_spans = (np.ascontiguousarray(np.concatenate(track_spans_list, axis=0))
+               if track_spans_list else np.empty((0, 4), dtype=np.int32))
+    t_cells = (np.ascontiguousarray(np.concatenate(track_cells_list, axis=0))
+               if track_cells_list else np.empty((0, 3), dtype=np.int32))
+    v_spans = (np.ascontiguousarray(np.concatenate(via_spans_list, axis=0))
+               if via_spans_list else np.empty((0, 3), dtype=np.int32))
+    v_pts = (np.ascontiguousarray(np.concatenate(via_pts_list, axis=0))
+             if via_pts_list else np.empty((0, 2), dtype=np.int32))
+
+    from obstacle_map import (
+        _rung_small_armed,
+        populated_via_rungs,
+        _per_net_rung_geometry,
+    )
+    from mounting_holes import reach as _mh_reach
+    from routing_config import GridCoord
+
+    # CRITICAL (#568/#1226): ONLY stamp into non-zero via rungs that are ALREADY
+    # populated on this obstacle map! An unpopulated rung falls back to rung 0
+    # (which already gets v_spans); populating an empty rung with mounting holes
+    # alone would hide all base/routed copper on that rung!
+    pop_rungs = (set(populated_via_rungs(obstacles))
+                 if (len(v_pts) and hasattr(obstacles, "rung_count")) else set())
+    stamped_per_net_rungs = []
+    stamped_small = False
+
+    if len(pop_rungs):
+        geos = [g for g in _per_net_rung_geometry(obstacles, config) if g[0] in pop_rungs]
+        rg = float(config.grid_step or 0.1)
+        rcoord = GridCoord(rg)
+        seen_rung_ids = set()
+        for r_idx, d_via, _h_via in geos:
+            seen_rung_ids.add(r_idx)
+            r_all = []
+            for _i, _h in active:
+                r_via = _mh_reach(_h.drill) + float(d_via) / 2.0 + 0.5 * rg
+                _, pts_r = _circle_vertical_spans(_h.x, _h.y, r_via, rcoord)
+                if len(pts_r):
+                    r_all.append(pts_r)
+            if r_all:
+                rcells = np.ascontiguousarray(np.concatenate(r_all, axis=0))
+                stamped_per_net_rungs.append((r_idx, rcells))
+        if (1 in pop_rungs and 1 not in seen_rung_ids and _rung_small_armed()
+                and hasattr(obstacles, "add_blocked_vias_small_batch")):
+            stamped_small = True
+
+    undo_stack = []
+    try:
+        if len(t_spans):
+            obstacles.add_blocked_cell_spans_batch(t_spans)
+            undo_stack.append((obstacles.remove_blocked_cell_spans_batch, (t_spans,)))
+        if len(t_cells):
+            obstacles.add_blocked_cells_batch(t_cells)
+            undo_stack.append((obstacles.remove_blocked_cells_batch, (t_cells,)))
+        if len(v_spans):
+            obstacles.add_blocked_via_spans_batch(v_spans)
+            undo_stack.append((obstacles.remove_blocked_via_spans_batch, (v_spans,)))
+        if stamped_small:
+            obstacles.add_blocked_vias_small_batch(v_pts)
+            undo_stack.append((obstacles.remove_blocked_vias_small_batch, (v_pts,)))
+        for r_idx, rcells in stamped_per_net_rungs:
+            obstacles.add_blocked_vias_rung_batch(r_idx, rcells)
+            undo_stack.append((obstacles.remove_blocked_vias_rung_batch, (r_idx, rcells)))
+        yield
+    finally:
+        for fn, args in reversed(undo_stack):
+            fn(*args)
+
+
+def register_mounting_hole_keepouts(pcb_data, config) -> int:
+    """Register in-memory screw-head keepout polygons on board_info.keepouts for
+    un-netted mounting holes (no hole.nets and no pre-existing pads inside ring),
+    so post-route beautify / octolinear smoothing / via-nudge also respect them.
+
+    Idempotent (replaces prior __wt4_mounting_hole entries). Never writes to disk.
+    """
+    binfo = getattr(pcb_data, "board_info", None)
+    if binfo is None:
+        return 0
+    existing = list(getattr(binfo, "keepouts", None) or ())
+    cleaned = [ko for ko in existing if not ko.get("__wt4_mounting_hole")]
+    if not mounting_hole_keepouts_enabled():
+        binfo.keepouts = cleaned
+        return 0
+    holes = _cached_mounting_holes(pcb_data)
+    if not holes:
+        binfo.keepouts = cleaned
+        return 0
+
+    from mounting_holes import reach as _mh_reach, pads_near as _mh_pads_near
+
+    clr = float(getattr(config, "clearance", 0.0) or 0.0)
+    added = 0
+    sides = 24
+    cos_half = math.cos(math.pi / sides)
+    for h in holes:
+        if h.nets:
+            continue
+        # Do not install a net-blind keepout if another component's pad already
+        # sits inside the screw-head ring (per-net stamp handles own-pad carving).
+        if _mh_pads_near(pcb_data, h.x, h.y, h.drill, skip_refs=(h.ref,)):
+            continue
+        # pcb_modification.keepout_clears adds (clearance + track_width/2) around
+        # the polygon; sizing the polygon at (reach - clearance + 0.02) enforces
+        # dist >= reach + track_width/2 + 0.02 cleanly without shrinking corridors.
+        r_eff = max(0.1, _mh_reach(h.drill) - clr + 0.02) / cos_half
+        poly = [(h.x + r_eff * math.cos(2.0 * math.pi * k / sides),
+                 h.y + r_eff * math.sin(2.0 * math.pi * k / sides))
+                for k in range(sides)]
+        cleaned.append({
+            "name": f"__wt4_mh_{h.ref}",
+            "polygon": poly,
+            "holes": [],
+            "layers": set(),
+            "tracks_allowed": False,
+            "vias_allowed": False,
+            "copperpour_allowed": True,
+            "__wt4_mounting_hole": True,
+        })
+        added += 1
+    binfo.keepouts = cleaned
+    return added
+
+
+# ---------------------------------------------------------------------------
+# Deliverable 2: Reference-plane split & slot void avoidance penalty in A*
+# ---------------------------------------------------------------------------
+
+_DEFAULT_REF_PLANE_COST_MM = 0.6
+
+
+def ref_plane_avoid_enabled() -> bool:
+    """True unless KICAD_REF_PLANE_AVOID explicitly disables it."""
+    return (_si_os.environ.get("KICAD_REF_PLANE_AVOID", "1").strip().lower()
+            not in ("0", "false", "off", "no"))
+
+
+def _ref_plane_cost_mm() -> float:
+    raw = _si_os.environ.get("KICAD_REF_PLANE_COST", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_REF_PLANE_COST_MM
+
+
+def _ref_plane_revision(pcb_data):
+    """Geometry + ownership + keepout + net revision for all reference-plane caches."""
+    binfo = getattr(pcb_data, "board_info", None)
+    copper = tuple(getattr(binfo, "copper_layers", None) or ())
+    zones = getattr(pcb_data, "zones", None) or ()
+    z_sig = tuple(
+        (getattr(z, "layer", ""),
+         int(getattr(z, "net_id", 0) or 0),
+         getattr(z, "net_name", "") or "",
+         int(getattr(z, "priority", 0) or 0),
+         round(float(getattr(z, "clearance", 0.0) or 0.0), 5),
+         tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in (getattr(z, "polygon", None) or ())),
+         tuple(tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in h)
+               for h in (getattr(z, "holes", None) or ())))
+        for z in zones
+    )
+    kos = getattr(binfo, "keepouts", None) or ()
+    ko_sig = tuple(
+        (bool(ko.get("copperpour_allowed", True)),
+         tuple(sorted(ko.get("layers") or ())),
+         tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in (ko.get("polygon") or ())),
+         tuple(tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in h)
+               for h in (ko.get("holes") or ())))
+        for ko in kos if not ko.get("copperpour_allowed", True)
+    )
+    nets = getattr(pcb_data, "nets", None) or {}
+    net_sig = tuple((int(nid), getattr(n, "name", "") or "") for nid, n in sorted(nets.items()))
+    outline = getattr(binfo, "board_outline", None) or ()
+    out_sig = tuple((round(float(pt[0]), 4), round(float(pt[1]), 4)) for pt in outline)
+    return hash((copper, z_sig, ko_sig, net_sig, out_sig))
+
+
+def _cached_ref_plane_meta(pcb_data):
+    """Cached (refs_by_layer, pour_nets_by_layer, zone_clr_by_layer, signal_nids) for pcb_data."""
+    zones = getattr(pcb_data, "zones", None) or ()
+    key = _ref_plane_revision(pcb_data)
+    cache = getattr(pcb_data, "_wt4_ref_plane_meta", None)
+    if cache is not None and cache[0] == key:
+        return cache[1]
+
+    from kicad_parser import pour_zones
+    from reference_plane import reference_layers, signal_net_ids, _zone_clearance
+
+    refs = reference_layers(pcb_data)
+    if not any(refs.values()):
+        val = (refs, {}, {}, set())
+    else:
+        pours = pour_zones(zones)
+        pour_nets_by_layer: Dict[str, set] = defaultdict(set)
+        zone_clr_by_layer: Dict[str, float] = {}
+        for z in pours:
+            if z.net_id:
+                pour_nets_by_layer[z.layer].add(z.net_id)
+            zc = _zone_clearance(z)
+            if z.layer not in zone_clr_by_layer or zc > zone_clr_by_layer[z.layer]:
+                zone_clr_by_layer[z.layer] = zc
+        sig_ids = signal_net_ids(pcb_data)
+        val = (refs, dict(pour_nets_by_layer), zone_clr_by_layer, sig_ids)
+
+    try:
+        pcb_data._wt4_ref_plane_meta = (key, val)
+    except Exception:
+        pass
+    return val
+
+
+def _static_ref_void_cells(pcb_data, config) -> Dict[int, np.ndarray]:
+    """Per-signal-layer (M, 2) int32 [gx, gy] cells where adjacent poured reference layer(s)
+    have a static void or split gap (outside pour outline, inside cutouts, or in knockout gaps).
+
+    Computed once per (pcb_data, grid_step, layers) and cached on pcb_data.
+    """
+    refs, _, _, _ = _cached_ref_plane_meta(pcb_data)
+    if not any(refs.values()):
+        return {}
+    gs = float(config.grid_step or 0.1)
+    bounds = getattr(getattr(pcb_data, "board_info", None), "board_bounds", None)
+    if not bounds:
+        return {}
+    key = (round(gs, 6), tuple(config.layers), tuple(round(float(b), 4) for b in bounds),
+           _ref_plane_revision(pcb_data))
+    cache = getattr(pcb_data, "_wt4_ref_static_voids", None)
+    if cache is not None and cache[0] == key:
+        return cache[1]
+
+    from kicad_parser import pour_zones
+    from check_connected import points_in_polygon_mask
+    from reference_plane import _Knockout, _zone_clearance
+    from routing_config import GridCoord
+
+    coord = GridCoord(gs)
+    min_x, min_y, max_x, max_y = bounds
+    stride = 1
+    nx_raw = max(1, int(math.ceil((max_x - min_x) / gs)) + 1)
+    ny_raw = max(1, int(math.ceil((max_y - min_y) / gs)) + 1)
+    if nx_raw * ny_raw > 600_000:
+        stride = max(2, int(math.ceil(math.sqrt((nx_raw * ny_raw) / 400_000.0))))
+    gx_lo = int(math.floor(min_x * coord.inv_step))
+    gx_hi = int(math.ceil(max_x * coord.inv_step))
+    gy_lo = int(math.floor(min_y * coord.inv_step))
+    gy_hi = int(math.ceil(max_y * coord.inv_step))
+    gxs = np.arange(gx_lo, gx_hi + 1, stride, dtype=np.int32)
+    gys = np.arange(gy_lo, gy_hi + 1, stride, dtype=np.int32)
+    if len(gxs) == 0 or len(gys) == 0:
+        return {}
+
+    GX, GY = np.meshgrid(gxs, gys)
+    px = (GX.ravel().astype(np.float64)) * gs
+    py = (GY.ravel().astype(np.float64)) * gs
+
+    pours = pour_zones(getattr(pcb_data, "zones", None))
+    by_ref_layer: Dict[str, List] = defaultdict(list)
+    for z in pours:
+        if len(getattr(z, "polygon", None) or ()) >= 3:
+            by_ref_layer[z.layer].append(z)
+
+    ref_void_mask: Dict[str, np.ndarray] = {}
+    needed_ref_layers = {rl for rls in refs.values() for rl in rls}
+    for rl in needed_ref_layers:
+        zlist = sorted(by_ref_layer.get(rl, ()),
+                       key=lambda z: getattr(z, "priority", 0), reverse=True)
+        if not zlist:
+            continue
+        covered = np.zeros(len(px), dtype=bool)
+        split_gap = np.zeros(len(px), dtype=bool)
+        ko_void = np.zeros(len(px), dtype=bool)
+        for ko in (getattr(getattr(pcb_data, "board_info", None), "keepouts", None) or ()):
+            if ko.get("copperpour_allowed", True):
+                continue
+            kls = set(ko.get("layers") or ())
+            if kls and rl not in kls and "*.Cu" not in kls and not (
+                rl in ("F.Cu", "B.Cu") and ("F&B.Cu" in kls or "F&B" in kls)
+            ):
+                continue
+            kpoly = ko.get("polygon") or ()
+            if len(kpoly) >= 3:
+                km = points_in_polygon_mask(px, py, kpoly)
+                for kh in (ko.get("holes") or ()):
+                    if len(kh) >= 3:
+                        km &= ~points_in_polygon_mask(px, py, kh)
+                ko_void |= km
+
+        for i, z in enumerate(zlist):
+            inside = points_in_polygon_mask(px, py, z.polygon)
+            for h in (getattr(z, "holes", None) or ()):
+                if len(h) >= 3:
+                    inside &= ~points_in_polygon_mask(px, py, h)
+            blocked_by_hi = np.zeros(len(px), dtype=bool)
+            for hi_z in zlist[:i]:
+                if hi_z.net_id == z.net_id:
+                    continue
+                gap = max(_zone_clearance(z), _zone_clearance(hi_z))
+                ko_obj = _Knockout(hi_z, gap)
+                blocked_by_hi |= ko_obj.covers(px, py)
+            eff = inside & ~blocked_by_hi & ~ko_void
+            split_gap |= (inside & blocked_by_hi & ~covered)
+            covered |= eff
+
+        void_m = (~covered) | split_gap
+        outline = getattr(getattr(pcb_data, "board_info", None), "board_outline", None)
+        if outline and len(outline) >= 3:
+            try:
+                in_board = points_in_polygon_mask(px, py, outline)
+                void_m &= in_board
+            except Exception:
+                pass
+        ref_void_mask[rl] = void_m
+
+    layer_map = {name: i for i, name in enumerate(config.layers)}
+    result: Dict[int, np.ndarray] = {}
+    for sig_layer, ref_layers in refs.items():
+        if not ref_layers or sig_layer not in layer_map:
+            continue
+        masks = [ref_void_mask[rl] for rl in ref_layers if rl in ref_void_mask]
+        if not masks:
+            continue
+        comb = masks[0].copy()
+        for m in masks[1:]:
+            comb &= m
+        if not comb.any():
+            continue
+        vx = GX.ravel()[comb]
+        vy = GY.ravel()[comb]
+        if stride == 1:
+            result[layer_map[sig_layer]] = np.column_stack([vx, vy]).astype(np.int32)
+        else:
+            offs = np.arange(stride, dtype=np.int32)
+            ox, oy = np.meshgrid(offs, offs)
+            ox = ox.ravel()
+            oy = oy.ravel()
+            ex = (vx[:, None] + ox[None, :]).ravel()
+            ey = (vy[:, None] + oy[None, :]).ravel()
+            result[layer_map[sig_layer]] = np.column_stack([ex, ey]).astype(np.int32)
+
+    try:
+        pcb_data._wt4_ref_static_voids = (key, result)
+    except Exception:
+        pass
+    return result
+
+
+def _dynamic_ref_slot_field(pcb_data, config, cost_mm: float,
+                            want_signal_layers: bool,
+                            want_poured_layers: bool,
+                            net_id: int) -> np.ndarray:
+    """Dynamic soft penalty from tracks that cut slots in poured reference planes."""
+    refs, pour_nets_by_layer, zone_clr_by_layer, sig_ids = _cached_ref_plane_meta(pcb_data)
+    if not any(refs.values()):
+        return np.empty((0, 4), dtype=np.int32)
+
+    gs = float(config.grid_step or 0.1)
+    layer_map = {name: i for i, name in enumerate(config.layers)}
+    layer_costs = _layer_cost_tuple(config)
+    cost_grid = config.cell_cost(cost_mm)
+    if cost_grid <= 0:
+        return np.empty((0, 4), dtype=np.int32)
+
+    from routing_config import GridCoord
+    from bresenham_utils import walk_line
+    from obstacle_costs import _get_proximity_offsets_np
+
+    coord = GridCoord(gs)
+    sample_every = max(1, int(round(0.4 / gs)))
+
+    poured_layers = {rl for rls in refs.values() for rl in rls}
+    sig_layers = {sl for sl, rls in refs.items() if rls}
+
+    segs_by_layer: Dict[str, List] = defaultdict(list)
+    fp_parts = []
+    for s in pcb_data.segments:
+        if getattr(s, "graphic", False):
+            continue
+        if s.layer in poured_layers or s.layer in sig_layers:
+            segs_by_layer[s.layer].append(s)
+            gx1, gy1 = coord.to_grid(s.start_x, s.start_y)
+            gx2, gy2 = coord.to_grid(s.end_x, s.end_y)
+            hw_g = coord.to_grid_dist((s.width or 0.0) / 2.0)
+            fp_parts.append((s.layer, s.net_id, gx1, gy1, gx2, gy2, hw_g))
+
+    if not fp_parts:
+        return np.empty((0, 4), dtype=np.int32)
+    fp = hash(tuple(fp_parts))
+
+    cache_key = (_ref_plane_revision(pcb_data), fp, round(gs, 6), tuple(config.layers), layer_costs, cost_grid)
+    cache = getattr(pcb_data, "_wt4_ref_dyn_cache", None)
+    if cache is not None and cache[0] == cache_key:
+        sig_layer_arr, poured_layer_arr = cache[1]
+    else:
+        def _rasterize_layer_sources(dest_sources: Dict[int, List[Tuple[object, float, float]]]) -> np.ndarray:
+            out_l, out_c, out_v = [], [], []
+            for lidx in sorted(dest_sources):
+                if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
+                    continue
+                lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
+                scale = max(1.0, min(lc, 6.0))
+                l_cells, l_costs = [], []
+                by_bucket: Dict[Tuple[int, int, int], List] = defaultdict(list)
+                for seg, rad_mm, mult in dest_sources[lidx]:
+                    hw_g = coord.to_grid_dist((seg.width or 0.0) / 2.0)
+                    r_g = max(1, int(math.ceil(rad_mm / gs)))
+                    c_g = int(round(cost_grid * mult * scale))
+                    if c_g > 0:
+                        by_bucket[(hw_g, r_g, c_g)].append(seg)
+                for (hw_g, r_g, c_g), slist in by_bucket.items():
+                    offsets_np = _get_proximity_offsets_np(r_g, c_g, hw_g)
+                    if len(offsets_np) == 0:
+                        continue
+                    off_xy = offsets_np[:, :2].astype(np.int64)
+                    off_v = offsets_np[:, 2].astype(np.int64)
+                    for seg in slist:
+                        gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
+                        gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
+                        pts = list(walk_line(gx1, gy1, gx2, gy2))[::sample_every]
+                        if not pts:
+                            continue
+                        pts_arr = np.asarray(pts, dtype=np.int64)
+                        cells = (pts_arr[:, None, :] + off_xy[None, :, :]).reshape(-1, 2)
+                        costs = np.broadcast_to(off_v[None, :], (len(pts_arr), len(off_v))).reshape(-1)
+                        l_cells.append(cells)
+                        l_costs.append(costs)
+                if not l_cells:
+                    continue
+                all_c = np.concatenate(l_cells, axis=0)
+                all_v = np.concatenate(l_costs, axis=0)
+                keyed = _pack_xy_np(all_c)
+                uniq, inv = np.unique(keyed, return_inverse=True)
+                max_v = np.zeros(len(uniq), dtype=np.int64)
+                np.maximum.at(max_v, inv, all_v)
+                gx, gy = _unpack_xy_np(uniq)
+                out_l.append(np.full(len(uniq), lidx, dtype=np.int32))
+                out_c.append(np.stack([gx, gy], axis=1))
+                out_v.append(max_v.astype(np.int32))
+            if not out_l:
+                return np.empty((0, 4), dtype=np.int32)
+            return np.concatenate([
+                np.concatenate(out_l)[:, None],
+                np.concatenate(out_c),
+                np.concatenate(out_v)[:, None],
+            ], axis=1).astype(np.int32)
+
+        from kicad_parser import pour_zones as _pz_dyn
+        from check_connected import point_in_polygon as _pip_dyn
+        _pours_by_rl = defaultdict(list)
+        for _z in _pz_dyn(getattr(pcb_data, "zones", None)):
+            if len(getattr(_z, "polygon", None) or ()) >= 3:
+                _pours_by_rl[_z.layer].append(_z)
+        for _rl_k in _pours_by_rl:
+            _pours_by_rl[_rl_k].sort(key=lambda z: getattr(z, "priority", 0), reverse=True)
+
+        def _owner_at_rl(rl_pours_sorted, qx: float, qy: float):
+            for _z in rl_pours_sorted:
+                if _pip_dyn(qx, qy, _z.polygon) and not any(
+                    _pip_dyn(qx, qy, _h) for _h in (getattr(_z, "holes", None) or ()) if len(_h) >= 3
+                ):
+                    return _z.net_id
+            return None
+
+        sig_dest: Dict[int, List] = defaultdict(list)
+        for sl, rls in refs.items():
+            if not rls or sl not in layer_map:
+                continue
+            mult = 1.0 if len(rls) == 1 else 0.55
+            for rl in rls:
+                pnids = pour_nets_by_layer.get(rl, set())
+                zclr = zone_clr_by_layer.get(rl, 0.25)
+                rad = max(0.35, zclr + 0.15)
+                rl_pours = _pours_by_rl.get(rl, ())
+                multi_pour = len(pnids) > 1
+                for s in segs_by_layer.get(rl, ()):
+                    if s.net_id not in pnids:
+                        sig_dest[layer_map[sl]].append((s, rad, mult))
+                    elif multi_pour:
+                        # Split/overlapping pour layer: clip segment into sub-runs
+                        # whose highest-priority pour owner != s.net_id so even partial
+                        # crossings (e.g. GND track crossing into a power island) stamp!
+                        seg_len = math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                        n_sub = max(2, int(math.ceil(seg_len / max(0.15, min(0.25, gs)))))
+                        run_start = None
+                        for k_i in range(n_sub + 1):
+                            t = k_i / n_sub
+                            qx = s.start_x + t * (s.end_x - s.start_x)
+                            qy = s.start_y + t * (s.end_y - s.start_y)
+                            cuts = (_owner_at_rl(rl_pours, qx, qy) != s.net_id)
+                            if cuts and run_start is None:
+                                run_start = (qx, qy)
+                            elif not cuts and run_start is not None:
+                                t_prev = max(0.0, (k_i - 1) / n_sub)
+                                ex = s.start_x + t_prev * (s.end_x - s.start_x)
+                                ey = s.start_y + t_prev * (s.end_y - s.start_y)
+                                sub_s = type("_SubSeg", (), {
+                                    "start_x": run_start[0], "start_y": run_start[1],
+                                    "end_x": ex, "end_y": ey, "width": s.width, "net_id": s.net_id
+                                })()
+                                sig_dest[layer_map[sl]].append((sub_s, rad, mult))
+                                run_start = None
+                        if run_start is not None:
+                            sub_s = type("_SubSeg", (), {
+                                "start_x": run_start[0], "start_y": run_start[1],
+                                "end_x": s.end_x, "end_y": s.end_y, "width": s.width, "net_id": s.net_id
+                            })()
+                            sig_dest[layer_map[sl]].append((sub_s, rad, mult))
+
+        poured_dest: Dict[int, List] = defaultdict(list)
+        for sl, rls in refs.items():
+            if not rls:
+                continue
+            mult = 0.85 if len(rls) == 1 else 0.45
+            for rl in rls:
+                if rl not in layer_map:
+                    continue
+                zclr = zone_clr_by_layer.get(rl, 0.25)
+                rad = max(0.35, zclr + 0.10)
+                for s in segs_by_layer.get(sl, ()):
+                    if s.net_id in sig_ids:
+                        poured_dest[layer_map[rl]].append((s, rad, mult))
+
+        sig_layer_arr = _rasterize_layer_sources(sig_dest)
+        poured_layer_arr = _rasterize_layer_sources(poured_dest)
+        try:
+            pcb_data._wt4_ref_dyn_cache = (cache_key, (sig_layer_arr, poured_layer_arr))
+        except Exception:
+            pass
+
+    parts = []
+    if want_signal_layers and len(sig_layer_arr):
+        parts.append(sig_layer_arr)
+    if want_poured_layers and len(poured_layer_arr):
+        # Only exempt net_id on a poured layer where net_id is the SOLE pour net
+        # (on a split/island layer, net_id can still slice another net's pour!).
+        p_layers_for_net = {
+            layer_map[rl] for rl, pnids in pour_nets_by_layer.items()
+            if pnids == {net_id} and rl in layer_map
+        }
+        if p_layers_for_net:
+            keep = ~np.isin(poured_layer_arr[:, 0], list(p_layers_for_net))
+            if keep.any():
+                parts.append(poured_layer_arr[keep])
+        else:
+            parts.append(poured_layer_arr)
+    if not parts:
+        return np.empty((0, 4), dtype=np.int32)
+    return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+
+
+def compute_reference_plane_field(pcb_data, config, net_id: int,
+                                  classes=None) -> np.ndarray:
+    """Return (N, 4) int32 [layer_idx, gx, gy, cost] soft penalty for reference-plane voids/splits."""
+    if not ref_plane_avoid_enabled():
+        return np.empty((0, 4), dtype=np.int32)
+    # Fine-grid local rescue passes (e.g. 0.025 / 0.0125 mm) are short desperation
+    # hops where a board-wide SI ref-plane soft penalty grid explodes O(1/gs^2).
+    if float(getattr(config, "grid_step", 0.1) or 0.1) < 0.049:
+        return np.empty((0, 4), dtype=np.int32)
+    cost_mm = _ref_plane_cost_mm()
+    if cost_mm <= 0.0:
+        return np.empty((0, 4), dtype=np.int32)
+
+    refs, pour_nets_by_layer, _, sig_ids = _cached_ref_plane_meta(pcb_data)
+    if not any(refs.values()):
+        return np.empty((0, 4), dtype=np.int32)
+
+    is_signal = net_id in sig_ids
+    if is_signal and classes is None:
+        try:
+            classes = _classes_for(pcb_data)
+        except Exception:
+            classes = None
+    is_victim = bool(classes and classes.get(net_id, {}).get("class") == "VICTIM")
+    eff_cost_mm = cost_mm * (1.25 if is_victim else 1.0)
+
+    parts = []
+    if is_signal:
+        static_voids = _static_ref_void_cells(pcb_data, config)
+        if static_voids:
+            layer_costs = _layer_cost_tuple(config)
+            base_cg = config.cell_cost(eff_cost_mm)
+            for lidx, xy in static_voids.items():
+                if len(xy) == 0:
+                    continue
+                if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
+                    continue
+                lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
+                cg = int(round(base_cg * max(1.0, min(lc, 6.0))))
+                if cg <= 0:
+                    continue
+                rows = np.empty((len(xy), 4), dtype=np.int32)
+                rows[:, 0] = lidx
+                rows[:, 1:3] = xy
+                rows[:, 3] = cg
+                parts.append(rows)
+
+    # Want poured-layer steering whenever ANY poured layer has a foreign pour net
+    want_poured = any(pnids != {net_id} for pnids in pour_nets_by_layer.values())
+    dyn = _dynamic_ref_slot_field(pcb_data, config, eff_cost_mm,
+                                  want_signal_layers=is_signal,
+                                  want_poured_layers=want_poured,
+                                  net_id=net_id)
+    if len(dyn):
+        parts.append(dyn)
+
+    if not parts:
+        return np.empty((0, 4), dtype=np.int32)
+    arr = parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
+    return _filter_own_pad_exempt(arr, pcb_data, config, net_id)
+
+
+def stamp_reference_plane_field(obstacles, pcb_data, config, net_id: int,
+                                classes=None) -> int:
+    """Stamp soft reference-plane split/void avoidance costs onto obstacles."""
+    arr = compute_reference_plane_field(pcb_data, config, net_id, classes=classes)
+    if len(arr):
+        obstacles.set_layer_proximity_batch(arr)
+    return len(arr)
+
+
+def effective_ref_plane_layer_costs(pcb_data, config, net_id: int) -> List[int]:
+    """Return layer costs for GridRouter with soft reference-plane preservation.
+
+    When KICAD_REF_PLANE_AVOID is ON (default), the caller left all routable
+    layers at uniform cost (e.g. default [1.0, 1.0]), and a subset of routable
+    layers carry poured reference planes (e.g. 2L board with GND pour on B.Cu),
+    elevate the poured reference layer's cost for non-pour nets so signals stay
+    on non-poured layers and keep jumpers through the reference plane short
+    instead of slicing long slots through it.
+
+    Never overrides caller-differentiated layer costs (e.g. --layer-costs 1 8),
+    never blocks a layer (purely soft cost), and never penalizes a pour's own net.
+    """
+    base = list(config.get_layer_costs())
+    if not ref_plane_avoid_enabled() or pcb_data is None:
+        return base
+    pos_costs = [c for c in base if c >= 0]
+    if len(pos_costs) < 2 or len(set(pos_costs)) > 1:
+        return base
+    refs, pour_nets_by_layer, _, _ = _cached_ref_plane_meta(pcb_data)
+    if not pour_nets_by_layer or not any(refs.values()):
+        return base
+
+    raw_floor = _si_os.environ.get("KICAD_REF_PLANE_LAYER_FLOOR", "").strip()
+    try:
+        floor_mult = float(raw_floor) if raw_floor else 3.5
+    except ValueError:
+        floor_mult = 3.5
+    if floor_mult <= 1.0:
+        return base
+
+    poured_idxs = []
+    unpoured_idxs = []
+    for i, lname in enumerate(config.layers):
+        if i >= len(base) or base[i] < 0:
+            continue
+        pnids = pour_nets_by_layer.get(lname)
+        if pnids and net_id not in pnids:
+            poured_idxs.append(i)
+        else:
+            unpoured_idxs.append(i)
+    if not poured_idxs or not unpoured_idxs:
+        return base
+
+    min_unpoured = min(base[i] for i in unpoured_idxs)
+    target_poured = int(round(max(1000, min_unpoured) * floor_mult))
+    out = list(base)
+    for i in poured_idxs:
+        # Raise poured reference plane's cost floor (never lowers explicit high costs like 8.0x)
+        if out[i] < target_poured:
+            out[i] = target_poured
+    return out
