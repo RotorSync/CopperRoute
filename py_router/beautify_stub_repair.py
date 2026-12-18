@@ -96,15 +96,19 @@ def _dangling_endpoints_layered(pcb_data, tol: float = _STUB_TOL):
 
     tcell = 2.0
     tgrid = defaultdict(list)
+    tlarge = defaultdict(list)
     for (nid, layer), segs in segs_by_net_layer.items():
         for s in segs:
             gx0 = int(math.floor((min(s.start_x, s.end_x) - tol) / tcell))
             gx1 = int(math.floor((max(s.start_x, s.end_x) + tol) / tcell))
             gy0 = int(math.floor((min(s.start_y, s.end_y) - tol) / tcell))
             gy1 = int(math.floor((max(s.start_y, s.end_y) + tol) / tcell))
-            for gx in range(gx0, gx1 + 1):
-                for gy in range(gy0, gy1 + 1):
-                    tgrid[(nid, layer, gx, gy)].append(s)
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                tlarge[(nid, layer)].append(s)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        tgrid[(nid, layer, gx, gy)].append(s)
 
     def count_near(px, py, net_id, layer):
         c = 0
@@ -119,6 +123,14 @@ def _dangling_endpoints_layered(pcb_data, tol: float = _STUB_TOL):
                             return c
         tkx, tky = int(math.floor(px / tcell)), int(math.floor(py / tcell))
         for o in tgrid.get((net_id, layer, tkx, tky), ()):
+            if (math.hypot(px - o.start_x, py - o.start_y) <= tol
+                    or math.hypot(px - o.end_x, py - o.end_y) <= tol):
+                continue
+            if _pt_seg_dist(px, py, o.start_x, o.start_y, o.end_x, o.end_y) <= tol:
+                c += 1
+                if c >= 2:
+                    return c
+        for o in tlarge.get((net_id, layer), ()):
             if (math.hypot(px - o.start_x, py - o.start_y) <= tol
                     or math.hypot(px - o.end_x, py - o.end_y) <= tol):
                 continue
@@ -347,6 +359,286 @@ def _same_net_clean_segs(cand_segs, other_same_net_layer_segs, anchor_a, anchor_
     return _same_net_segments_clean(cand_segs, other_same_net_layer_segs, (anchor_a, anchor_c), tol=0.025)
 
 
+def _pad_bbox_pad_repair(p):
+    """Exact conservative global bbox (minx, miny, maxx, maxy) of pad ``p``."""
+    cx = float(getattr(p, 'global_x', 0.0) or 0.0)
+    cy = float(getattr(p, 'global_y', 0.0) or 0.0)
+    hx = abs(float(getattr(p, 'size_x', 0.0) or 0.0)) * 0.5
+    hy = abs(float(getattr(p, 'size_y', 0.0) or 0.0)) * 0.5
+    rot = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
+    if rot:
+        rad = math.radians(rot)
+        c = abs(math.cos(rad))
+        s = abs(math.sin(rad))
+        ex = hx * c + hy * s
+        ey = hx * s + hy * c
+    else:
+        ex, ey = hx, hy
+    minx, maxx = cx - ex, cx + ex
+    miny, maxy = cy - ey, cy + ey
+    polys = getattr(p, 'polygons', None)
+    if polys:
+        for poly in polys:
+            if not poly:
+                continue
+            for pt in poly:
+                if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                    px, py = float(pt[0]), float(pt[1])
+                    if px < minx:
+                        minx = px
+                    if px > maxx:
+                        maxx = px
+                    if py < miny:
+                        miny = py
+                    if py > maxy:
+                        maxy = py
+    return (minx, miny, maxx, maxy)
+
+
+def _build_via_support_cache(vias_nid, net_segs_cur, pads_nid, zones_nid, cu_layers):
+    """Precompute per-via (via, radius, span, fixed_layers, by_seg_id, before_sup)
+    for O(1) exact incremental via-support preservation checks."""
+    from check_weird import via_support_parts as _vsp
+    out = []
+    zlist = zones_nid or []
+    for v in vias_nid:
+        span, fixed, by_seg = _vsp(v, net_segs_cur, pads_nid, zlist, cu_layers)
+        by_seg_id = {id(net_segs_cur[idx]): ly for idx, ly in by_seg.items()}
+        before_sup = fixed | set(by_seg_id.values())
+        r = (getattr(v, 'size', 0.6) or 0.6) / 2.0
+        out.append((v, r, span, fixed, by_seg_id, before_sup))
+    return out
+
+
+def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
+    """Spatially-indexed exact twin of py_tools/check_cycles.py::net_cyclomatic()[0].
+
+    Returns the exact same cyclomatic number (E - V + C) without O(N^2) endpoint
+    or O(N_segs * N_reps) T-junction scans."""
+    if not segs:
+        return 0
+    from check_connected import points_match, point_on_segment
+
+    P = []
+    seg_ep = []
+    seg_lens = []
+    for s in segs:
+        i = len(P)
+        P.append((s.start_x, s.start_y, s.layer))
+        j = len(P)
+        P.append((s.end_x, s.end_y, s.layer))
+        seg_ep.append((i, j))
+        seg_lens.append(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y))
+    n = len(P)
+    parent = list(range(n))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    ep_cell = max(0.04, 2.0 * tol)
+    ep_grid = defaultdict(list)
+    for a in range(n):
+        xa, ya, la = P[a]
+        ep_grid[(la, int(math.floor(xa / ep_cell)), int(math.floor(ya / ep_cell)))].append(a)
+
+    near_pairs = []
+    for a in range(n):
+        xa, ya, la = P[a]
+        gx = int(math.floor(xa / ep_cell))
+        gy = int(math.floor(ya / ep_cell))
+        for dgx in (-1, 0, 1):
+            for dgy in (-1, 0, 1):
+                bkt = ep_grid.get((la, gx + dgx, gy + dgy))
+                if not bkt:
+                    continue
+                for b in bkt:
+                    if b <= a:
+                        continue
+                    dx = abs(P[b][0] - xa)
+                    dy = abs(P[b][1] - ya)
+                    if dx >= tol or dy >= tol:
+                        continue
+                    d = math.hypot(dx, dy)
+                    if d <= 1e-4:
+                        if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
+                            union(a, b)
+                    else:
+                        near_pairs.append((d, a, b))
+    if near_pairs:
+        near_pairs.sort()
+        nz_segs = [(i, 2 * i, 2 * i + 1) for i, L in enumerate(seg_lens) if L > 1e-6]
+        for _d, a, b in near_pairs:
+            ra, rb = find(a), find(b)
+            if ra == rb:
+                continue
+            collapses = False
+            for _si, u, v in nz_segs:
+                ru, rv = find(u), find(v)
+                if (ru == ra and rv == rb) or (ru == rb and rv == ra):
+                    collapses = True
+                    break
+            if not collapses:
+                union(ra, rb)
+
+    pcell = 2.0
+    pt_grid = defaultdict(list)
+    for i in range(n):
+        px, py, _ = P[i]
+        pt_grid[(int(math.floor(px / pcell)), int(math.floor(py / pcell)))].append(i)
+
+    def join_near(cx, cy, reach):
+        gx0 = int(math.floor((cx - reach) / pcell))
+        gx1 = int(math.floor((cx + reach) / pcell))
+        gy0 = int(math.floor((cy - reach) / pcell))
+        gy1 = int(math.floor((cy + reach) / pcell))
+        near = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for i in pt_grid.get((gx, gy), ()):
+                    if math.hypot(P[i][0] - cx, P[i][1] - cy) < reach:
+                        near.append(i)
+        if len(near) >= 2:
+            n0 = near[0]
+            for k in near[1:]:
+                union(n0, k)
+
+    for v in (vias or ()):
+        join_near(v.x, v.y, max((getattr(v, 'size', 0.6) or 0.6) / 4.0, tol))
+    for p in (pads or ()):
+        if getattr(p, 'drill', 0) and p.drill > 0:
+            join_near(p.global_x, p.global_y, max(max(p.size_x, p.size_y) / 4.0, tol))
+
+    reps = {}
+    rep_layers = defaultdict(set)
+    for i in range(n):
+        r = find(i)
+        reps.setdefault(r, P[i])
+        rep_layers[r].add(P[i][2])
+
+    n_reps = len(reps)
+    rcell = 1.0
+    rep_grid = defaultdict(list)
+    rep_by_layer = defaultdict(list)
+    for r, (cx, cy, _cl) in reps.items():
+        rgx = int(math.floor(cx / rcell))
+        rgy = int(math.floor(cy / rcell))
+        for rl in rep_layers[r]:
+            item = (r, cx, cy)
+            rep_grid[(rl, rgx, rgy)].append(item)
+            rep_by_layer[rl].append(item)
+
+    extra_splits = defaultdict(set)
+    for si, s in enumerate(segs):
+        L = seg_lens[si]
+        if L <= 1e-6:
+            continue
+        ra, rb = find(seg_ep[si][0]), find(seg_ep[si][1])
+        seg_tol = min(tol, 0.45 * L)
+        end_tol = seg_tol if seg_tol > 1e-4 else 1e-4
+        sminx = (s.start_x if s.start_x < s.end_x else s.end_x) - seg_tol
+        smaxx = (s.end_x if s.start_x < s.end_x else s.start_x) + seg_tol
+        sminy = (s.start_y if s.start_y < s.end_y else s.end_y) - seg_tol
+        smaxy = (s.end_y if s.start_y < s.end_y else s.start_y) + seg_tol
+        gx0 = int(math.floor(sminx / rcell))
+        gx1 = int(math.floor(smaxx / rcell))
+        gy0 = int(math.floor(sminy / rcell))
+        gy1 = int(math.floor(smaxy / rcell))
+        layer_reps = rep_by_layer.get(s.layer)
+        if not layer_reps:
+            continue
+        n_cells = (gx1 - gx0 + 1) * (gy1 - gy0 + 1)
+        if n_cells > len(layer_reps):
+            for (r, cx, cy) in layer_reps:
+                if r == ra or r == rb:
+                    continue
+                if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
+                    continue
+                if (point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, seg_tol)
+                        and not points_match(cx, cy, s.start_x, s.start_y, end_tol)
+                        and not points_match(cx, cy, s.end_x, s.end_y, end_tol)):
+                    extra_splits[si].add(r)
+        else:
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    for (r, cx, cy) in rep_grid.get((s.layer, gx, gy), ()):
+                        if r == ra or r == rb:
+                            continue
+                        if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
+                            continue
+                        if (point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, seg_tol)
+                                and not points_match(cx, cy, s.start_x, s.start_y, end_tol)
+                                and not points_match(cx, cy, s.end_x, s.end_y, end_tol)):
+                            extra_splits[si].add(r)
+
+    roots = list(reps.keys())
+    ridx = {r: k for k, r in enumerate(roots)}
+    cpar = list(range(len(roots)))
+
+    def cfind(x):
+        while cpar[x] != x:
+            cpar[x] = cpar[cpar[x]]
+            x = cpar[x]
+        return x
+
+    for si in range(len(segs)):
+        ra, rb = find(seg_ep[si][0]), find(seg_ep[si][1])
+        u = cfind(ridx[ra])
+        v = cfind(ridx[rb])
+        if u != v:
+            cpar[u] = v
+            u = v
+        sp = extra_splits.get(si)
+        if sp:
+            for r in sp:
+                w_r = cfind(ridx[r])
+                if u != w_r:
+                    cpar[w_r] = u
+
+    V = len(roots)
+    E = len(segs) + sum(len(sp) for sp in extra_splits.values())
+    C = len({cfind(k) for k in range(V)})
+    return E - V + C
+
+
+def _via_support_preserved(via_cache, rem_id_set, add_segs):
+    """Return True iff replacing ``rem_id_set`` with ``add_segs`` keeps every
+    via's supported copper-layer set a superset of its prior support (exact)."""
+    for (v, r, span, fixed, by_seg_id, before_sup) in via_cache:
+        if not by_seg_id:
+            continue
+        lost_any = False
+        for rid in rem_id_set:
+            if rid in by_seg_id:
+                lost_any = True
+                break
+        if not lost_any:
+            continue
+        sup_a = set(fixed)
+        for sid, ly in by_seg_id.items():
+            if sid not in rem_id_set:
+                sup_a.add(ly)
+        if before_sup <= sup_a:
+            continue
+        vx, vy = v.x, v.y
+        for ns in add_segs:
+            if ns.layer not in span:
+                continue
+            if _pt_seg_dist(vx, vy, ns.start_x, ns.start_y,
+                            ns.end_x, ns.end_y) < r + ns.width / 2.0 - 1e-6:
+                sup_a.add(ns.layer)
+        if not (before_sup <= sup_a):
+            return False
+    return True
+
+
 def beautify_stub_repair(pcb_data,
                          config=None,
                          scope_net_ids=None,
@@ -355,7 +647,8 @@ def beautify_stub_repair(pcb_data,
                          max_extend=0.05,
                          readonly_seg_ids=None,
                          phase1_only=False,
-                         strict_check=False):
+                         strict_check=False,
+                         spatial_adapter=None):
     """PASS 3 -- stub repair: Class B pad/via center re-embed + gap-pair
     completion + safe spur trim.
 
@@ -369,7 +662,9 @@ def beautify_stub_repair(pcb_data,
     from beautify_jog import (_octolinear_intermediates, _pt_to_polyline_dist)
     from beautify import _sense_net_ids, _clears_extra_foreign_exact
     from geometry_utils import via_copper_layers
-    from pcb_modification import _make_exact_segment_clearance_checker
+    from clearance_batch import (SpatialClearanceAdapter,
+                                 IncrementalForeignSegCache,
+                                 make_fast_exact_segment_clearance_checker)
 
     from pcb_modification import _resolve_descended_clearance
     nom_clr = getattr(config, 'clearance', 0.1) if config else 0.1
@@ -378,6 +673,7 @@ def beautify_stub_repair(pcb_data,
     has_descended_clr = (eff_clr < nom_clr - 1e-6)
     bec = getattr(config, 'board_edge_clearance', 0.0) or 0.0
     _nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    _tc = (getattr(config, 'track_clearances', None) or None) if config else None
     sense_nets = _sense_net_ids(pcb_data)
     cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
@@ -447,33 +743,101 @@ def beautify_stub_repair(pcb_data,
     rem_ids = set()
     _clears_holder = [None, None]  # [0]: nom_clr, [1]: eff_clr (descended fallback)
 
-    def _refresh_cache():
-        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+    _owned_adapter = spatial_adapter is None
+    if _owned_adapter:
+        spatial_adapter = SpatialClearanceAdapter(
+            pcb_data,
+            net_clearances=_nc,
+            track_clearances=_tc,
+            base_clearance=nom_clr,
+            board_edge_clearance=bec,
+            config=config,
+        )
+    else:
+        spatial_adapter.sync_from_pcb(pcb_data)
+
+    _trust_prev = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _inc_seg_cache = None
+    _net_before_cache = {}
+    _segs_by_net = defaultdict(list)
+    for _s in cur_segs:
+        _segs_by_net[_s.net_id].append(_s)
+    _vias_by_net = defaultdict(list)
+    for _v in pcb_data.vias:
+        _vias_by_net[_v.net_id].append(_v)
+    _zones_by_net = defaultdict(list)
+    for _z in pcb_data.zones:
+        _zones_by_net[_z.net_id].append(_z)
+    _pad_bbox_cache = {}
+
+    def _get_pad_bbox(p):
+        pid = id(p)
+        b = _pad_bbox_cache.get(pid)
+        if b is None:
+            b = _pad_bbox_pad_repair(p)
+            _pad_bbox_cache[pid] = b
+        return b
+
+    def _apply_live_splice(rem_list, add_list, affected_nid=None):
+        _np_ok = False
+        if _inc_seg_cache is not None:
+            _inc_seg_cache.apply_splice(rem_list, add_list)
+            _np_ok = True
+        elif hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
-        _clears_holder[0] = None
-        _clears_holder[1] = None
+        if spatial_adapter is not None and spatial_adapter.available:
+            spatial_adapter.apply_splice(rem_list, add_list, numpy_synced=_np_ok)
+        rset = {id(s) for s in rem_list}
+        if affected_nid is not None:
+            if rset:
+                _segs_by_net[affected_nid] = [s for s in _segs_by_net[affected_nid] if id(s) not in rset]
+            if add_list:
+                _segs_by_net[affected_nid].extend(add_list)
+            _net_before_cache.pop(affected_nid, None)
+        else:
+            touched = set()
+            for s in rem_list:
+                touched.add(s.net_id)
+            for s in add_list:
+                touched.add(s.net_id)
+            for tn in touched:
+                if rset:
+                    _segs_by_net[tn] = [s for s in _segs_by_net[tn] if id(s) not in rset]
+                _net_before_cache.pop(tn, None)
+            for s in add_list:
+                _segs_by_net[s.net_id].append(s)
 
     def clears(nid, x1, y1, x2, y2, layer, w, use_descended=False):
         try:
             idx_c = 1 if (use_descended and has_descended_clr) else 0
             c_val = eff_clr if idx_c == 1 else nom_clr
             if _clears_holder[idx_c] is None:
-                _clears_holder[idx_c] = _make_exact_segment_clearance_checker(
+                _clears_holder[idx_c] = make_fast_exact_segment_clearance_checker(
                     pcb_data, clearance=c_val, net_clearances=_nc,
-                    board_edge_clearance=bec, config=config)
+                    board_edge_clearance=bec, config=config,
+                    spatial_adapter=spatial_adapter)
             if not _clears_holder[idx_c](x1, y1, x2, y2, layer, nid, w):
                 return False
-            if not _clears_extra_foreign_exact(
-                    extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
-                    net_clearances=_nc, config=config):
-                return False
+            # All live additions are already spliced into pcb_data.segments &
+            # spatial_adapter; query extra_foreign when track_clearances is active
+            # OR in sampled mode (KICAD_SEG_DIST_EXACT=0, Codex R2 P2 #2).
+            import single_ended_routing as _ser_bsr
+            if (_tc or not getattr(_ser_bsr, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
+                if not _clears_extra_foreign_exact(
+                        extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
+                        net_clearances=_nc, config=config):
+                    return False
             return True
         except Exception:
             return False
 
+    _aborted = True
     try:
       pcb_data.segments = cur_segs
-      _refresh_cache()
+      if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+          pcb_data._foreign_seg_arr_cache = None
+      pcb_data._foreign_seg_arr_trust = True
+      _inc_seg_cache = IncrementalForeignSegCache(pcb_data)
 
       # ---- Phase 1: Class B off-center pad/via landing repair -> exact center ----
       # Respect max_extend <= 0 (caller explicitly disabled Phase 1 extension/re-embed).
@@ -594,26 +958,32 @@ def beautify_stub_repair(pcb_data,
             return math.hypot(px - tgt_via.x, py - tgt_via.y) > tgt_via.size / 2.0 + 0.02
 
         fx, fy = (o.end_x, o.end_y) if math.hypot(o.start_x - x, o.start_y - y) <= _TOL else (o.start_x, o.start_y)
-        net_segs_cur = [s for s in cur_segs if s.net_id == nid]
+        net_segs_cur = _segs_by_net[nid]
         layer_segs_cur = [s for s in net_segs_cur if s.layer == layer]
-        vias_nid = [v for v in pcb_data.vias if v.net_id == nid]
+        vias_nid = _vias_by_net.get(nid, ())
         pads_nid = pcb_data.pads_by_net.get(nid, [])
-        zones_nid = [z for z in pcb_data.zones if z.net_id == nid] or None
+        zones_nid = _zones_by_net.get(nid) or None
         layer_vias_other = [v for v in vias_nid
                             if v is not tgt_via and layer in via_copper_layers(v, cu_layers)]
         layer_pads_other = [p for p in pads_nid
                             if p is not tgt_pad and getattr(p, 'pad_type', '') != 'np_thru_hole'
                             and (pad_is_plated_through(p)
                                  or layer in expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers))]
+        layer_pads_other_bb = [(_op, _get_pad_bbox(_op)) for _op in layer_pads_other]
 
         def _pt_outside_all_anchors(px, py):
             if not _pt_outside_tgt(px, py):
                 return False
-            for _op in layer_pads_other:
+            for (_op, (bx0, by0, bx1, by1)) in layer_pads_other_bb:
+                if px < bx0 - 0.021 or px > bx1 + 0.021 or py < by0 - 0.021 or py > by1 + 0.021:
+                    continue
                 if point_to_pad_distance(px, py, _op) <= 0.02:
                     return False
             for _ov in layer_vias_other:
-                if math.hypot(px - _ov.x, py - _ov.y) <= (getattr(_ov, 'size', 0.6) or 0.6) / 2.0 + 0.02:
+                _vr_ov = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0 + 0.02
+                if abs(px - _ov.x) > _vr_ov or abs(py - _ov.y) > _vr_ov:
+                    continue
+                if math.hypot(px - _ov.x, py - _ov.y) <= _vr_ov:
                     return False
             return True
 
@@ -650,13 +1020,9 @@ def beautify_stub_repair(pcb_data,
 
         from beautify import _seg_pad_edge_dist_exact
         from geometry_utils import segment_to_segment_closest_points as _bsr_seg_closest
-        from check_weird import via_support_parts as _via_support_parts
         chosen_rem = None
         chosen_add = None
-        before_via_sup = None
-        before_strict_n = None
-        before_soft_pairs = None
-        before_cyc = None
+        _ncache = _net_before_cache.setdefault(nid, {})
 
         for rem_list, anchor_A, orig_poly in attempts:
             ax, ay = anchor_A
@@ -668,14 +1034,33 @@ def beautify_stub_repair(pcb_data,
             # the MOVED endpoint (x, y); exempt ONLY strict physical contact at the
             # preserved endpoint anchor_A and verify replacement keeps that contact.
             other_layer_segs = [s for s in layer_segs_cur if id(s) not in rem_local_ids]
+            rem_bboxes = [
+                (min(rs.start_x, rs.end_x), min(rs.start_y, rs.end_y),
+                 max(rs.start_x, rs.end_x), max(rs.start_y, rs.end_y),
+                 (rs.width or w) / 2.0 + 0.011)
+                for rs in rem_list
+            ]
+            c_minx = min(b[0] - b[4] for b in rem_bboxes)
+            c_miny = min(b[1] - b[4] for b in rem_bboxes)
+            c_maxx = max(b[2] + b[4] for b in rem_bboxes)
+            c_maxy = max(b[3] + b[4] for b in rem_bboxes)
             has_t = False
             _branches_at_A = []
             _body_contacts = []
             for osg in other_layer_segs:
                 ow_h = (osg.width or w) / 2.0
+                ox0 = osg.start_x if osg.start_x < osg.end_x else osg.end_x
+                ox1 = osg.end_x if osg.start_x < osg.end_x else osg.start_x
+                oy0 = osg.start_y if osg.start_y < osg.end_y else osg.end_y
+                oy1 = osg.end_y if osg.start_y < osg.end_y else osg.start_y
+                if ox1 + ow_h < c_minx or ox0 - ow_h > c_maxx or oy1 + ow_h < c_miny or oy0 - ow_h > c_maxy:
+                    continue
                 _touched_chain = False
                 _touched_body = False
                 for _idx_r, rs in enumerate(rem_list):
+                    rx0, ry0, rx1, ry1, rpad = rem_bboxes[_idx_r]
+                    if ox1 + ow_h < rx0 - rpad or ox0 - ow_h > rx1 + rpad or oy1 + ow_h < ry0 - rpad or oy0 - ow_h > ry1 + rpad:
+                        continue
                     d_or, _po, _pr = _bsr_seg_closest(osg, rs)
                     if d_or <= ow_h + (rs.width or w) / 2.0 + 0.01:
                         _touched_chain = True
@@ -731,12 +1116,22 @@ def beautify_stub_repair(pcb_data,
                 continue
 
             _pads_at_A = set()
-            for _p in layer_pads_other:
-                _at_A = point_to_pad_distance(ax, ay, _p) <= w / 2.0 - 1e-4
+            for (_p, (pbx0, pby0, pbx1, pby1)) in layer_pads_other_bb:
+                _pad_m = w / 2.0 + 0.03
+                if (pbx1 < c_minx - _pad_m or pbx0 > c_maxx + _pad_m
+                        or pby1 < c_miny - _pad_m or pby0 > c_maxy + _pad_m):
+                    continue
+                _at_A = (ax >= pbx0 - _pad_m and ax <= pbx1 + _pad_m
+                         and ay >= pby0 - _pad_m and ay <= pby1 + _pad_m
+                         and point_to_pad_distance(ax, ay, _p) <= w / 2.0 - 1e-4)
                 if _at_A:
                     _pads_at_A.add(id(_p))
                 for _idx_r, rs in enumerate(rem_list):
                     if _at_A and _idx_r == len(rem_list) - 1:
+                        continue
+                    rx0, ry0, rx1, ry1, _ = rem_bboxes[_idx_r]
+                    _rm = (rs.width or w) / 2.0 + 0.026
+                    if pbx1 < rx0 - _rm or pbx0 > rx1 + _rm or pby1 < ry0 - _rm or pby0 > ry1 + _rm:
                         continue
                     if _seg_pad_edge_dist_exact(rs, _p) <= (rs.width or w) / 2.0 + 0.025:
                         _chain_anchor_blocked = True
@@ -1063,8 +1458,16 @@ def beautify_stub_repair(pcb_data,
                             _sw_hit = True
                             break
                 if not _sw_hit:
-                    for _p in layer_pads_other:
-                        if id(_p) in _pads_at_A:
+                    _ns_m = w / 2.0 + 0.026
+                    _ns_x0 = min(min(ns.start_x, ns.end_x) for ns in nsegs) - _ns_m
+                    _ns_x1 = max(max(ns.start_x, ns.end_x) for ns in nsegs) + _ns_m
+                    _ns_y0 = min(min(ns.start_y, ns.end_y) for ns in nsegs) - _ns_m
+                    _ns_y1 = max(max(ns.start_y, ns.end_y) for ns in nsegs) + _ns_m
+                    for (_p, (pbx0, pby0, pbx1, pby1)) in layer_pads_other_bb:
+                        _is_at_A = id(_p) in _pads_at_A
+                        if not _is_at_A and (pbx1 < _ns_x0 or pbx0 > _ns_x1 or pby1 < _ns_y0 or pby0 > _ns_y1):
+                            continue
+                        if _is_at_A:
                             if _seg_pad_edge_dist_exact(nsegs[0], _p) > w / 2.0 - 1e-4:
                                 _sw_hit = True
                                 break
@@ -1091,10 +1494,44 @@ def beautify_stub_repair(pcb_data,
                             break
                 if _sw_hit:
                     continue
-                # Per-net connectivity gate
+                # Order pure boolean gates cheapest-first (exact same conjunction):
+                # 1) Unnetted filled graphic hit count (O(1))
+                if _increases_unnetted_graphic_hits(layer, rem_list, nsegs, nom_clr + 0.02):
+                    continue
+                # 2) Incremental via-support grade preservation (O(1) per via)
+                if vias_nid:
+                    _vsup_c = _ncache.get('via_sup')
+                    if _vsup_c is None:
+                        _vsup_c = _build_via_support_cache(
+                            vias_nid, net_segs_cur, pads_nid, zones_nid, cu_layers)
+                        _ncache['via_sup'] = _vsup_c
+                    if not _via_support_preserved(_vsup_c, rem_local_ids, nsegs):
+                        continue
+                trial_net_segs = [s for s in net_segs_cur if id(s) not in rem_local_ids] + nsegs
+                # 3) Soft-joint non-increase (when strict_check=True)
+                from kicad_parser import pour_zones as _bsr_pour_zones
+                _do_strict = bool(strict_check and len(pads_nid) >= 2 and not _bsr_pour_zones(zones_nid))
+                if _do_strict:
+                    from pcb_modification import StrictRemovalModel, _soft_joint_pairs
+                    _ro_set = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
+                    before_soft_pairs = _ncache.get('soft')
+                    if before_soft_pairs is None:
+                        before_soft_pairs = _soft_joint_pairs(net_segs_cur, vias_nid, pads_nid)
+                        _ncache['soft'] = before_soft_pairs
+                    if _soft_joint_pairs(trial_net_segs, vias_nid, pads_nid) - before_soft_pairs:
+                        continue
+                # 4) Cycle count non-increase (exact spatial twin of check_cycles.net_cyclomatic)
+                before_cyc = _ncache.get('cyc')
+                if before_cyc is None:
+                    before_cyc = _fast_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)
+                    _ncache['cyc'] = before_cyc
+                if _fast_net_cyclomatic(trial_net_segs, vias_nid, pads_nid) > before_cyc:
+                    continue
+                # 5) Per-net connectivity gate
+                before_conn = _ncache.get('conn')
                 if before_conn is None:
                     before_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
-                trial_net_segs = [s for s in net_segs_cur if id(s) not in rem_local_ids] + nsegs
+                    _ncache['conn'] = before_conn
                 after_conn = cnc(nid, trial_net_segs, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
                 bd = len(before_conn.get('disconnected_pads') or [])
                 ad = len(after_conn.get('disconnected_pads') or [])
@@ -1102,32 +1539,8 @@ def beautify_stub_repair(pcb_data,
                 ac = after_conn.get('num_components') or 1
                 if ad > bd or ac > bc or (before_conn.get('connected') and not after_conn.get('connected')):
                     continue
-                # Via-support grade preservation (Codex #4): never drop any supported layer on any via
-                if vias_nid:
-                    if before_via_sup is None:
-                        before_via_sup = []
-                        for _v in vias_nid:
-                            _sp, _fx, _bs = _via_support_parts(_v, net_segs_cur, pads_nid, zones_nid or [], cu_layers)
-                            before_via_sup.append(_fx | set(_bs.values()))
-                    _via_worse = False
-                    for _vi, _v in enumerate(vias_nid):
-                        _sp, _fx, _bs = _via_support_parts(_v, trial_net_segs, pads_nid, zones_nid or [], cu_layers)
-                        _sup_a = _fx | set(_bs.values())
-                        if not (before_via_sup[_vi] <= _sup_a):
-                            _via_worse = True
-                            break
-                    if _via_worse:
-                        continue
-                # Post-collapse strict contract gate (Codex #6): when strict_check=True,
-                # verify replacement introduces no newly strictly-removable copper or new soft joints.
-                from kicad_parser import pour_zones as _bsr_pour_zones
-                if strict_check and len(pads_nid) >= 2 and not _bsr_pour_zones(zones_nid):
-                    from pcb_modification import StrictRemovalModel, _soft_joint_pairs
-                    _ro_set = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
-                    if before_soft_pairs is None:
-                        before_soft_pairs = _soft_joint_pairs(net_segs_cur, vias_nid, pads_nid)
-                    if _soft_joint_pairs(trial_net_segs, vias_nid, pads_nid) - before_soft_pairs:
-                        continue
+                # 6) Post-collapse strict contract gate (most expensive — run last)
+                if _do_strict:
                     _wf = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
                     _m_after = StrictRemovalModel(nid, trial_net_segs, vias_nid, pads_nid,
                                                   copper_layers=cu_layers,
@@ -1138,20 +1551,16 @@ def beautify_stub_repair(pcb_data,
                         _new_idxs = [idx_s for idx_s, s_t in enumerate(trial_net_segs) if id(s_t) in _new_ids]
                         if any(_m_after.trial(frozenset(), frozenset(), (idx_s,))[0] for idx_s in _new_idxs):
                             continue
+                        before_strict_n = _ncache.get('strict_n')
                         if before_strict_n is None:
                             _m_before = StrictRemovalModel(nid, net_segs_cur, vias_nid, pads_nid,
                                                            copper_layers=cu_layers,
                                                            readonly_ids=_ro_set,
                                                            web_floor=_wf)
                             before_strict_n = len(_m_before.greedy()[0]) if _m_before.valid else 0
+                            _ncache['strict_n'] = before_strict_n
                         if len(_m_after.greedy()[0]) > before_strict_n:
                             continue
-                if _increases_unnetted_graphic_hits(layer, rem_list, nsegs, nom_clr + 0.02):
-                    continue
-                if before_cyc is None:
-                    before_cyc = _bsr_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)[0]
-                if _bsr_net_cyclomatic(trial_net_segs, vias_nid, pads_nid)[0] > before_cyc:
-                    continue
                 chosen_rem = rem_list
                 chosen_add = nsegs
                 break
@@ -1175,7 +1584,7 @@ def beautify_stub_repair(pcb_data,
                 extra_foreign[ns.layer].append(ns)
             cur_segs = [s for s in cur_segs if id(s) not in rem_local_ids] + chosen_add
             pcb_data.segments = cur_segs
-            _refresh_cache()
+            _apply_live_splice(chosen_rem, chosen_add, affected_nid=nid)
             nets_changed.add(nid)
             done.add(key)
             done.add((nid, layer, round(tx_, 4), round(ty_, 4)))
@@ -1217,15 +1626,19 @@ def beautify_stub_repair(pcb_data,
         cell_sz = 1.0
         for l_nm, l_list in by_layer.items():
             sgrid = defaultdict(list)
+            slarge = []
             for s in l_list:
                 hw = (s.width or 0.2) / 2.0 + 0.05
                 gx0 = int(math.floor((min(s.start_x, s.end_x) - hw) / cell_sz))
                 gx1 = int(math.floor((max(s.start_x, s.end_x) + hw) / cell_sz))
                 gy0 = int(math.floor((min(s.start_y, s.end_y) - hw) / cell_sz))
                 gy1 = int(math.floor((max(s.start_y, s.end_y) + hw) / cell_sz))
-                for gx in range(gx0, gx1 + 1):
-                    for gy in range(gy0, gy1 + 1):
-                        sgrid[(gx, gy)].append(s)
+                if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                    slarge.append(s)
+                else:
+                    for gx in range(gx0, gx1 + 1):
+                        for gy in range(gy0, gy1 + 1):
+                            sgrid[(gx, gy)].append(s)
             seen_pairs = set()
             for bucket in sgrid.values():
                 bn = len(bucket)
@@ -1246,24 +1659,56 @@ def beautify_stub_repair(pcb_data,
                         if _p2_ss_dist(sa.start_x, sa.start_y, sa.end_x, sa.end_y,
                                        sb.start_x, sb.start_y, sb.end_x, sb.end_y) < wa + wb:
                             phys_edges.append((2 * ia, 2 * ib))
+            if slarge:
+                for sa in slarge:
+                    ia = seg_idx[id(sa)]
+                    wa = (sa.width or 0.2) / 2.0
+                    ax0 = min(sa.start_x, sa.end_x) - wa
+                    ax1 = max(sa.start_x, sa.end_x) + wa
+                    ay0 = min(sa.start_y, sa.end_y) - wa
+                    ay1 = max(sa.start_y, sa.end_y) + wa
+                    for sb in l_list:
+                        ib = seg_idx[id(sb)]
+                        if ia == ib:
+                            continue
+                        pk = (ia, ib) if ia < ib else (ib, ia)
+                        if pk in seen_pairs:
+                            continue
+                        seen_pairs.add(pk)
+                        wb = (sb.width or 0.2) / 2.0
+                        if (max(sb.start_x, sb.end_x) + wb < ax0
+                                or min(sb.start_x, sb.end_x) - wb > ax1
+                                or max(sb.start_y, sb.end_y) + wb < ay0
+                                or min(sb.start_y, sb.end_y) - wb > ay1):
+                            continue
+                        if _p2_ss_dist(sa.start_x, sa.start_y, sa.end_x, sa.end_y,
+                                       sb.start_x, sb.start_y, sb.end_x, sb.end_y) < wa + wb:
+                            phys_edges.append((2 * ia, 2 * ib))
         # Via barrel physical overlap (>0) wired directly into g's REAL via_point_ids (Codex I)!
         via_pt_ids = g.get('via_point_ids') or {}
         via_fallback_base = 2 * len(nsegs) + 1000000
         # Build spatial lookup per layer for via queries too
         v_sgrids = {}
+        v_slarge = {}
         if nvias:
             for l_nm, l_list in by_layer.items():
                 sg = defaultdict(list)
+                sl = []
                 for s in l_list:
                     hw = (s.width or 0.2) / 2.0 + 0.5
                     gx0 = int(math.floor((min(s.start_x, s.end_x) - hw) / cell_sz))
                     gx1 = int(math.floor((max(s.start_x, s.end_x) + hw) / cell_sz))
                     gy0 = int(math.floor((min(s.start_y, s.end_y) - hw) / cell_sz))
                     gy1 = int(math.floor((max(s.start_y, s.end_y) + hw) / cell_sz))
-                    for gx in range(gx0, gx1 + 1):
-                        for gy in range(gy0, gy1 + 1):
-                            sg[(gx, gy)].append(s)
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                        sl.append(s)
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                sg[(gx, gy)].append(s)
                 v_sgrids[l_nm] = sg
+                if sl:
+                    v_slarge[l_nm] = sl
         for v_i, v in enumerate(nvias):
             v_ls = set(via_copper_layers(v, cu_layers))
             vr = (getattr(v, 'size', 0.6) or 0.6) / 2.0
@@ -1276,17 +1721,23 @@ def beautify_stub_repair(pcb_data,
             seen_s = set()
             for l_nm in v_ls:
                 sg = v_sgrids.get(l_nm)
-                if not sg:
-                    continue
-                for gx in range(gx0, gx1 + 1):
-                    for gy in range(gy0, gy1 + 1):
-                        for s in sg.get((gx, gy), ()):
-                            idx_s = seg_idx[id(s)]
-                            if idx_s in seen_s:
-                                continue
-                            seen_s.add(idx_s)
-                            if _pt_seg_dist(v.x, v.y, s.start_x, s.start_y, s.end_x, s.end_y) < vr + (s.width or 0.2) / 2.0:
-                                phys_edges.append((v_node, 2 * idx_s))
+                if sg:
+                    for gx in range(gx0, gx1 + 1):
+                        for gy in range(gy0, gy1 + 1):
+                            for s in sg.get((gx, gy), ()):
+                                idx_s = seg_idx[id(s)]
+                                if idx_s in seen_s:
+                                    continue
+                                seen_s.add(idx_s)
+                                if _pt_seg_dist(v.x, v.y, s.start_x, s.start_y, s.end_x, s.end_y) < vr + (s.width or 0.2) / 2.0:
+                                    phys_edges.append((v_node, 2 * idx_s))
+                for s in v_slarge.get(l_nm, ()):
+                    idx_s = seg_idx[id(s)]
+                    if idx_s in seen_s:
+                        continue
+                    seen_s.add(idx_s)
+                    if _pt_seg_dist(v.x, v.y, s.start_x, s.start_y, s.end_x, s.end_y) < vr + (s.width or 0.2) / 2.0:
+                        phys_edges.append((v_node, 2 * idx_s))
         return seg_idx, edges + phys_edges, by_layer
 
       def _tip_point_id(seg_idx, seg, tx, ty):
@@ -1400,7 +1851,7 @@ def beautify_stub_repair(pcb_data,
                 extra_foreign[ns.layer].append(ns)
             cur_segs = cur_segs + newsegs
             pcb_data.segments = cur_segs
-            _refresh_cache()
+            _apply_live_splice((), newsegs, affected_nid=nid1)
             # Invalidate the ENTIRE net across ALL layers (Codex #12)
             net_graph_cache.pop(nid1, None)
             nets_changed.add(nid1)
@@ -1442,11 +1893,11 @@ def beautify_stub_repair(pcb_data,
         if not rem_ids_local:
             continue
         kept = [s for s in cur_segs if id(s) not in rem_ids_local]
-        vv = [v for v in pcb_data.vias if v.net_id == nid]
+        vv = _vias_by_net.get(nid, ())
         pp = pcb_data.pads_by_net.get(nid, [])
-        zz = [z for z in pcb_data.zones if z.net_id == nid]
-        net_before_segs = [s for s in cur_segs if s.net_id == nid]
-        net_after_segs = [s for s in kept if s.net_id == nid]
+        zz = _zones_by_net.get(nid, ())
+        net_before_segs = _segs_by_net[nid]
+        net_after_segs = [s for s in net_before_segs if id(s) not in rem_ids_local]
         # Reject trimming any chain whose body touches a kept same-layer track away
         # from the single branch junction (or ANY kept track when jtype == 'free'),
         # or touches any layer-valid pad/via copper (Codex J).
@@ -1489,13 +1940,19 @@ def beautify_stub_repair(pcb_data,
                     return u
                 # Spatial-hashed union of physically overlapping segments on this layer
                 lg = defaultdict(list)
+                lg_large = []
                 for idx_l, sl in enumerate(seg_list):
                     hw = (sl.width or 0.2) / 2.0 + 0.05
-                    for gx in range(int(math.floor((min(sl.start_x, sl.end_x) - hw) / 1.0)),
-                                    int(math.floor((max(sl.start_x, sl.end_x) + hw) / 1.0)) + 1):
-                        for gy in range(int(math.floor((min(sl.start_y, sl.end_y) - hw) / 1.0)),
-                                        int(math.floor((max(sl.start_y, sl.end_y) + hw) / 1.0)) + 1):
-                            lg[(gx, gy)].append(idx_l)
+                    gx0 = int(math.floor((min(sl.start_x, sl.end_x) - hw) / 1.0))
+                    gx1 = int(math.floor((max(sl.start_x, sl.end_x) + hw) / 1.0))
+                    gy0 = int(math.floor((min(sl.start_y, sl.end_y) - hw) / 1.0))
+                    gy1 = int(math.floor((max(sl.start_y, sl.end_y) + hw) / 1.0))
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                        lg_large.append(idx_l)
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                lg[(gx, gy)].append(idx_l)
                 for bkt in lg.values():
                     bn = len(bkt)
                     for ai in range(bn):
@@ -1511,6 +1968,29 @@ def beautify_stub_repair(pcb_data,
                             if _p3_ss_d(su.start_x, su.start_y, su.end_x, su.end_y,
                                         sv.start_x, sv.start_y, sv.end_x, sv.end_y) < wu + (sv.width or 0.2) / 2.0:
                                 par_l[ru] = rv
+                for u in lg_large:
+                    su = seg_list[u]
+                    wu = (su.width or 0.2) / 2.0
+                    ux0 = min(su.start_x, su.end_x) - wu
+                    ux1 = max(su.start_x, su.end_x) + wu
+                    uy0 = min(su.start_y, su.end_y) - wu
+                    uy1 = max(su.start_y, su.end_y) + wu
+                    for v_i in range(n_l):
+                        if u == v_i:
+                            continue
+                        ru, rv = _fl(u), _fl(v_i)
+                        if ru == rv:
+                            continue
+                        sv = seg_list[v_i]
+                        wv = (sv.width or 0.2) / 2.0
+                        if (max(sv.start_x, sv.end_x) + wv < ux0
+                                or min(sv.start_x, sv.end_x) - wv > ux1
+                                or max(sv.start_y, sv.end_y) + wv < uy0
+                                or min(sv.start_y, sv.end_y) - wv > uy1):
+                            continue
+                        if _p3_ss_d(su.start_x, su.start_y, su.end_x, su.end_y,
+                                    sv.start_x, sv.start_y, sv.end_x, sv.end_y) < wu + wv:
+                            par_l[ru] = rv
                 return len({_fl(u) for u in range(n_l)})
             if _layer_copper_comps(_kept_on_layer) > _layer_copper_comps(_bef_on_layer):
                 _p3_body_hit = True
@@ -1524,12 +2004,20 @@ def beautify_stub_repair(pcb_data,
                     _p3_body_hit = True
                     break
         if not _p3_body_hit:
+            _c_pad_m = max(((getattr(_rs, 'width', 0.2) or 0.2) / 2.0 for _rs in chain), default=0.1) + 0.011
+            _cx0 = min(min(_rs.start_x, _rs.end_x) for _rs in chain) - _c_pad_m
+            _cx1 = max(max(_rs.start_x, _rs.end_x) for _rs in chain) + _c_pad_m
+            _cy0 = min(min(_rs.start_y, _rs.end_y) for _rs in chain) - _c_pad_m
+            _cy1 = max(max(_rs.start_y, _rs.end_y) for _rs in chain) + _c_pad_m
             for _p in pp:
                 if getattr(_p, 'pad_type', '') == 'np_thru_hole':
                     continue
                 if not pad_is_plated_through(_p):
                     if layer not in expand_pad_layers(getattr(_p, 'layers', None) or (), cu_layers):
                         continue
+                pbx0, pby0, pbx1, pby1 = _get_pad_bbox(_p)
+                if pbx1 < _cx0 or pbx0 > _cx1 or pby1 < _cy0 or pby0 > _cy1:
+                    continue
                 if any(_p3_pad_dist(_rs, _p) <= (_rs.width or 0.2) / 2.0 + 0.01 for _rs in chain):
                     _p3_body_hit = True
                     break
@@ -1537,17 +2025,18 @@ def beautify_stub_repair(pcb_data,
             continue
         # Reject any trim that worsens via layer support (Codex #5)
         if vv:
-            from check_weird import via_support_parts as _p3_via_sup
-            _p3_via_worse = False
-            for _v in vv:
-                _sp_b, _fx_b, _bs_b = _p3_via_sup(_v, net_before_segs, pp, zz, cu_layers)
-                _sp_a, _fx_a, _bs_a = _p3_via_sup(_v, net_after_segs, pp, zz, cu_layers)
-                if not ((_fx_b | set(_bs_b.values())) <= (_fx_a | set(_bs_a.values()))):
-                    _p3_via_worse = True
-                    break
-            if _p3_via_worse:
+            _nc3 = _net_before_cache.setdefault(nid, {})
+            _vsup3 = _nc3.get('via_sup')
+            if _vsup3 is None:
+                _vsup3 = _build_via_support_cache(vv, net_before_segs, pp, zz, cu_layers)
+                _nc3['via_sup'] = _vsup3
+            if not _via_support_preserved(_vsup3, rem_ids_local, ()):
                 continue
-        before = cnc(nid, net_before_segs, vv, pp, zz or None, pcb_data=pcb_data)
+        _nc3 = _net_before_cache.setdefault(nid, {})
+        before = _nc3.get('conn')
+        if before is None:
+            before = cnc(nid, net_before_segs, vv, pp, zz or None, pcb_data=pcb_data)
+            _nc3['conn'] = before
         after = cnc(nid, net_after_segs, vv, pp, zz or None, pcb_data=pcb_data)
         bd = len(before.get('disconnected_pads') or [])
         ad = len(after.get('disconnected_pads') or [])
@@ -1555,26 +2044,35 @@ def beautify_stub_repair(pcb_data,
         ac = after.get('num_components') or 1
         if ad > bd or ac > bc or (before.get('connected') and not after.get('connected')):
             continue
-        removed.extend([s for s in cur_segs if id(s) in rem_ids_local])
+        rem_chain_segs = [s for s in cur_segs if id(s) in rem_ids_local]
+        removed.extend(rem_chain_segs)
         nets_changed.add(nid)
         done.add(key)
         cur_segs = kept
         rem_ids |= rem_ids_local
         pcb_data.segments = cur_segs
-        _refresh_cache()
+        _apply_live_splice(rem_chain_segs, (), affected_nid=nid)
         seg_index, seg_cell = _build_seg_index(pcb_data)
+      _aborted = False
     finally:
+        # Deduplicate removals & ensure nothing both added and removed stays in removed
+        seen_r = set()
+        removed_dedup = []
+        for s in removed:
+            if id(s) not in seen_r and id(s) not in added_ids:
+                seen_r.add(id(s))
+                removed_dedup.append(s)
+        added_dedup = [s for s in added if id(s) not in rem_ids]
         pcb_data.segments = saved_segs
-        _refresh_cache()
+        pcb_data._foreign_seg_arr_trust = _trust_prev
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        if not _owned_adapter and spatial_adapter is not None:
+            if _aborted:
+                spatial_adapter.sync_from_pcb(pcb_data, force=True)
+            elif spatial_adapter.available and (added_dedup or removed_dedup):
+                spatial_adapter.apply_splice(added_dedup, removed_dedup)
 
-    # Deduplicate removals & ensure nothing both added and removed stays in removed
-    seen_r = set()
-    removed_dedup = []
-    for s in removed:
-        if id(s) not in seen_r and id(s) not in added_ids:
-            seen_r.add(id(s))
-            removed_dedup.append(s)
-    added_dedup = [s for s in added if id(s) not in rem_ids]
     return removed_dedup, added_dedup
 
 
@@ -1620,12 +2118,14 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
 
     P = []
     seg_ep = []
+    seg_lens = []
     for s in segs:
         i = len(P)
         P.append((s.start_x, s.start_y, s.layer))
         j = len(P)
         P.append((s.end_x, s.end_y, s.layer))
         seg_ep.append((i, j))
+        seg_lens.append(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y))
     n = len(P)
     parent = list(range(n))
 
@@ -1640,23 +2140,36 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
         if ra != rb:
             parent[ra] = rb
 
-    seg_lens = [math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) for s in segs]
+    # Spatial grid for exact endpoint proximity (replaces O(n^2) scan)
+    ep_cell = max(0.04, 2.0 * tol)
+    ep_grid = defaultdict(list)
+    for a in range(n):
+        xa, ya, la = P[a]
+        ep_grid[(la, int(math.floor(xa / ep_cell)), int(math.floor(ya / ep_cell)))].append(a)
+
     near_pairs = []
     for a in range(n):
         xa, ya, la = P[a]
-        for b in range(a + 1, n):
-            if P[b][2] != la:
-                continue
-            dx = abs(P[b][0] - xa)
-            dy = abs(P[b][1] - ya)
-            if dx >= tol or dy >= tol:
-                continue
-            d = math.hypot(dx, dy)
-            if d <= 1e-4:
-                if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
-                    union(a, b)
-            else:
-                near_pairs.append((d, a, b))
+        gx = int(math.floor(xa / ep_cell))
+        gy = int(math.floor(ya / ep_cell))
+        for dgx in (-1, 0, 1):
+            for dgy in (-1, 0, 1):
+                bkt = ep_grid.get((la, gx + dgx, gy + dgy))
+                if not bkt:
+                    continue
+                for b in bkt:
+                    if b <= a:
+                        continue
+                    dx = abs(P[b][0] - xa)
+                    dy = abs(P[b][1] - ya)
+                    if dx >= tol or dy >= tol:
+                        continue
+                    d = math.hypot(dx, dy)
+                    if d <= 1e-4:
+                        if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
+                            union(a, b)
+                    else:
+                        near_pairs.append((d, a, b))
     if near_pairs:
         near_pairs.sort()
         nz_segs = [(i, 2 * i, 2 * i + 1) for i, L in enumerate(seg_lens) if L > 1e-6]
@@ -1673,43 +2186,144 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
             if not collapses:
                 union(ra, rb)
 
-    def join_near(cx, cy, reach):
-        near = [i for i in range(n) if math.hypot(P[i][0] - cx, P[i][1] - cy) < reach]
-        for k in near[1:]:
-            union(near[0], k)
+    # Spatial grid (2.0 mm cells) for exact via/pad endpoint & segment lookup
+    pcell = 2.0
+    pt_grid_all = defaultdict(list)
+    pt_grid_by_l = defaultdict(list)
+    for i in range(n):
+        px, py, pl = P[i]
+        gx = int(math.floor(px / pcell))
+        gy = int(math.floor(py / pcell))
+        pt_grid_all[(gx, gy)].append(i)
+        pt_grid_by_l[(pl, gx, gy)].append(i)
+
+    # Build segment grid lazily ONLY if there are SMD pads to query (Codex R1 P2 #2),
+    # and store huge diagonal segments in large_segs_by_l instead of walking thousands of cells.
+    seg_grid_by_l = None
+    large_segs_by_l = None
+    has_smd_pads = any(
+        getattr(p, 'pad_type', '') != 'np_thru_hole' and not pad_is_plated_through(p)
+        for p in (pads or ())
+    )
+    if has_smd_pads:
+        seg_grid_by_l = defaultdict(list)
+        large_segs_by_l = defaultdict(list)
+        for idx_s, s in enumerate(segs):
+            hw = (s.width or 0.0) / 2.0 + tol
+            gx0 = int(math.floor((min(s.start_x, s.end_x) - hw) / pcell))
+            gx1 = int(math.floor((max(s.start_x, s.end_x) + hw) / pcell))
+            gy0 = int(math.floor((min(s.start_y, s.end_y) - hw) / pcell))
+            gy1 = int(math.floor((max(s.start_y, s.end_y) + hw) / pcell))
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                large_segs_by_l[s.layer].append(idx_s)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        seg_grid_by_l[(s.layer, gx, gy)].append(idx_s)
 
     for v in (vias or ()):
-        join_near(v.x, v.y, max((getattr(v, 'size', 0.6) or 0.6) / 4.0, tol))
+        vx, vy = v.x, v.y
+        reach = max((getattr(v, 'size', 0.6) or 0.6) / 4.0, tol)
+        gx0 = int(math.floor((vx - reach) / pcell))
+        gx1 = int(math.floor((vx + reach) / pcell))
+        gy0 = int(math.floor((vy - reach) / pcell))
+        gy1 = int(math.floor((vy + reach) / pcell))
+        near = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for i in pt_grid_all.get((gx, gy), ()):
+                    if math.hypot(P[i][0] - vx, P[i][1] - vy) < reach:
+                        near.append(i)
+        if len(near) >= 2:
+            n0 = near[0]
+            for k in near[1:]:
+                union(n0, k)
+
     from check_drc import point_to_pad_distance as _ncr_pt_pad
+    from beautify import _seg_pad_edge_dist_exact as _ncr_seg_pad
     _ncr_cu = list(copper_layers or ['F.Cu', 'B.Cu'])
     for p in (pads or ()):
         if getattr(p, 'pad_type', '') == 'np_thru_hole':
             continue
+        pbx0, pby0, pbx1, pby1 = _pad_bbox_pad_repair(p)
         if pad_is_plated_through(p):
             reach = max(max(p.size_x, p.size_y) / 4.0, tol)
-            near = [
-                i for i in range(n)
-                if (math.hypot(P[i][0] - p.global_x, P[i][1] - p.global_y) < reach
-                    or _ncr_pt_pad(P[i][0], P[i][1], p) <= tol)
-            ]
-            for k in near[1:]:
-                union(near[0], k)
+            qminx = min(pbx0 - tol, p.global_x - reach)
+            qmaxx = max(pbx1 + tol, p.global_x + reach)
+            qminy = min(pby0 - tol, p.global_y - reach)
+            qmaxy = max(pby1 + tol, p.global_y + reach)
+            gx0 = int(math.floor(qminx / pcell))
+            gx1 = int(math.floor(qmaxx / pcell))
+            gy0 = int(math.floor(qminy / pcell))
+            gy1 = int(math.floor(qmaxy / pcell))
+            near = []
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    for i in pt_grid_all.get((gx, gy), ()):
+                        px, py, _ = P[i]
+                        if px < qminx or px > qmaxx or py < qminy or py > qmaxy:
+                            continue
+                        if (math.hypot(px - p.global_x, py - p.global_y) < reach
+                                or _ncr_pt_pad(px, py, p) <= tol):
+                            near.append(i)
+            if len(near) >= 2:
+                n0 = near[0]
+                for k in near[1:]:
+                    union(n0, k)
         else:
             p_layers = set(expand_pad_layers(getattr(p, 'layers', None) or (), _ncr_cu))
             if not p_layers:
                 continue
-            from beautify import _seg_pad_edge_dist_exact as _ncr_seg_pad
+            qminx, qmaxx = pbx0 - tol, pbx1 + tol
+            qminy, qmaxy = pby0 - tol, pby1 + tol
+            gx0 = int(math.floor(qminx / pcell))
+            gx1 = int(math.floor(qmaxx / pcell))
+            gy0 = int(math.floor(qminy / pcell))
+            gy1 = int(math.floor(qmaxy / pcell))
             by_l = defaultdict(list)
-            for i in range(n):
-                if P[i][2] in p_layers and _ncr_pt_pad(P[i][0], P[i][1], p) <= tol:
-                    by_l[P[i][2]].append(i)
-            for idx_s, s in enumerate(segs):
-                if s.layer in p_layers:
-                    if _ncr_seg_pad(s, p) <= (s.width or 0.0) / 2.0 + tol:
-                        by_l[s.layer].append(seg_ep[idx_s][0])
+            for pl in p_layers:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        for i in pt_grid_by_l.get((pl, gx, gy), ()):
+                            px, py, _ = P[i]
+                            if px < qminx or px > qmaxx or py < qminy or py > qmaxy:
+                                continue
+                            if _ncr_pt_pad(px, py, p) <= tol:
+                                by_l[pl].append(i)
+                seen_s = set()
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        for idx_s in seg_grid_by_l.get((pl, gx, gy), ()):
+                            if idx_s in seen_s:
+                                continue
+                            seen_s.add(idx_s)
+                            s = segs[idx_s]
+                            hw_t = (s.width or 0.0) / 2.0 + tol
+                            if (max(s.start_x, s.end_x) < pbx0 - hw_t
+                                    or min(s.start_x, s.end_x) > pbx1 + hw_t
+                                    or max(s.start_y, s.end_y) < pby0 - hw_t
+                                    or min(s.start_y, s.end_y) > pby1 + hw_t):
+                                continue
+                            if _ncr_seg_pad(s, p) <= hw_t:
+                                by_l[pl].append(seg_ep[idx_s][0])
+                for idx_s in large_segs_by_l.get(pl, ()):
+                    if idx_s in seen_s:
+                        continue
+                    seen_s.add(idx_s)
+                    s = segs[idx_s]
+                    hw_t = (s.width or 0.0) / 2.0 + tol
+                    if (max(s.start_x, s.end_x) < pbx0 - hw_t
+                            or min(s.start_x, s.end_x) > pbx1 + hw_t
+                            or max(s.start_y, s.end_y) < pby0 - hw_t
+                            or min(s.start_y, s.end_y) > pby1 + hw_t):
+                        continue
+                    if _ncr_seg_pad(s, p) <= hw_t:
+                        by_l[pl].append(seg_ep[idx_s][0])
             for idxs in by_l.values():
-                for k in idxs[1:]:
-                    union(idxs[0], k)
+                if len(idxs) >= 2:
+                    i0 = idxs[0]
+                    for k in idxs[1:]:
+                        union(i0, k)
 
     reps = {}
     rep_layers = defaultdict(set)
@@ -1717,7 +2331,19 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
         r = find(i)
         reps.setdefault(r, (P[i][0], P[i][1]))
         rep_layers[r].add(P[i][2])
-    rep_items = list(reps.items())
+
+    # Spatial grid for interior T-junction reps; fall back to direct layer scan
+    # when a long diagonal segment's bbox spans more cells than layer reps (Codex R1 P2 #2).
+    rcell = 1.0
+    rep_grid = defaultdict(list)
+    rep_by_layer = defaultdict(list)
+    for r, (cx, cy) in reps.items():
+        rgx = int(math.floor(cx / rcell))
+        rgy = int(math.floor(cy / rcell))
+        for rl in rep_layers[r]:
+            item = (r, cx, cy)
+            rep_grid[(rl, rgx, rgy)].append(item)
+            rep_by_layer[rl].append(item)
 
     edges = []
     for idx_s, s in enumerate(segs):
@@ -1727,16 +2353,43 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
         l2 = dx * dx + dy * dy
         if l2 <= 1e-12:
             continue
+        sminx = (s.start_x if s.start_x < s.end_x else s.end_x) - tol
+        smaxx = (s.end_x if s.start_x < s.end_x else s.start_x) + tol
+        sminy = (s.start_y if s.start_y < s.end_y else s.end_y) - tol
+        smaxy = (s.end_y if s.start_y < s.end_y else s.start_y) + tol
+        gx0 = int(math.floor(sminx / rcell))
+        gx1 = int(math.floor(smaxx / rcell))
+        gy0 = int(math.floor(sminy / rcell))
+        gy1 = int(math.floor(smaxy / rcell))
         interior = []
-        for r, (cx, cy) in rep_items:
-            if r == ra or r == rb or s.layer not in rep_layers[r]:
-                continue
-            if (point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, tol)
-                    and not points_match(cx, cy, s.start_x, s.start_y, tol)
-                    and not points_match(cx, cy, s.end_x, s.end_y, tol)):
-                t = ((cx - s.start_x) * dx + (cy - s.start_y) * dy) / l2
-                if 0.0 < t < 1.0:
-                    interior.append((t, r))
+        layer_reps = rep_by_layer.get(s.layer)
+        if layer_reps:
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > len(layer_reps):
+                for (r, cx, cy) in layer_reps:
+                    if r == ra or r == rb:
+                        continue
+                    if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
+                        continue
+                    if (point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, tol)
+                            and not points_match(cx, cy, s.start_x, s.start_y, tol)
+                            and not points_match(cx, cy, s.end_x, s.end_y, tol)):
+                        t = ((cx - s.start_x) * dx + (cy - s.start_y) * dy) / l2
+                        if 0.0 < t < 1.0:
+                            interior.append((t, r))
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        for (r, cx, cy) in rep_grid.get((s.layer, gx, gy), ()):
+                            if r == ra or r == rb:
+                                continue
+                            if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
+                                continue
+                            if (point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, tol)
+                                    and not points_match(cx, cy, s.start_x, s.start_y, tol)
+                                    and not points_match(cx, cy, s.end_x, s.end_y, tol)):
+                                t = ((cx - s.start_x) * dx + (cy - s.start_y) * dy) / l2
+                                if 0.0 < t < 1.0:
+                                    interior.append((t, r))
         if not interior:
             edges.append((ra, rb))
         else:
@@ -1832,7 +2485,8 @@ def beautify_t_junction_split(pcb_data,
                               scope_net_ids=None,
                               skip_net_ids=None,
                               readonly_seg_ids=None,
-                              strict_check=False):
+                              strict_check=False,
+                              spatial_adapter=None):
     """Exact-clearance-gated T-junction host splitting with immediate per-edit
     trial commits so successive edits always validate against the live board
     (preventing cross-net shorts, stale host/branch races, via drops, and
@@ -1844,11 +2498,14 @@ def beautify_t_junction_split(pcb_data,
     from check_connected import check_net_connectivity as cnc
     from beautify import _sense_net_ids, _clears_extra_foreign_exact
     from pcb_modification import (
-        _make_exact_segment_clearance_checker,
         _soft_joint_pairs,
         StrictRemovalModel,
     )
-    from check_weird import via_support_parts as _via_support_parts
+    from clearance_batch import (
+        SpatialClearanceAdapter,
+        IncrementalForeignSegCache,
+        make_fast_exact_segment_clearance_checker,
+    )
     from kicad_parser import pour_zones as _pour_zones
 
     from pcb_modification import _resolve_descended_clearance
@@ -1857,6 +2514,7 @@ def beautify_t_junction_split(pcb_data,
     has_desc = (eff_clr < nom_clr - 1e-6)
     bec = getattr(config, 'board_edge_clearance', 0.0) or 0.0
     _nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    _tc = (getattr(config, 'track_clearances', None) or None) if config else None
     sense_nets = _sense_net_ids(pcb_data)
     cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
@@ -1872,26 +2530,49 @@ def beautify_t_junction_split(pcb_data,
     extra_foreign = defaultdict(list)
     _clears_holder = [None, None]
 
-    def _refresh_cache():
-        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
-            pcb_data._foreign_seg_arr_cache = None
-        _clears_holder[0] = None
-        _clears_holder[1] = None
+    _owned_adapter = spatial_adapter is None
+    if _owned_adapter:
+        spatial_adapter = SpatialClearanceAdapter(
+            pcb_data,
+            net_clearances=_nc,
+            track_clearances=_tc,
+            base_clearance=nom_clr,
+            board_edge_clearance=bec,
+            config=config,
+        )
+    else:
+        spatial_adapter.sync_from_pcb(pcb_data)
+
+    _trust_prev = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _inc_seg_cache = None
+    _net_before_cache = {}
+    _segs_by_net = defaultdict(list)
+    for _s in cur_segs:
+        _segs_by_net[_s.net_id].append(_s)
+    _vias_by_net = defaultdict(list)
+    for _v in pcb_data.vias:
+        _vias_by_net[_v.net_id].append(_v)
+    _zones_by_net = defaultdict(list)
+    for _z in pcb_data.zones:
+        _zones_by_net[_z.net_id].append(_z)
 
     def clears(nid, x1, y1, x2, y2, layer, w, use_descended=False):
         try:
             idx_c = 1 if (use_descended and has_desc) else 0
             c_val = eff_clr if idx_c == 1 else nom_clr
             if _clears_holder[idx_c] is None:
-                _clears_holder[idx_c] = _make_exact_segment_clearance_checker(
+                _clears_holder[idx_c] = make_fast_exact_segment_clearance_checker(
                     pcb_data, clearance=c_val, net_clearances=_nc,
-                    board_edge_clearance=bec, config=config)
+                    board_edge_clearance=bec, config=config,
+                    spatial_adapter=spatial_adapter)
             if not _clears_holder[idx_c](x1, y1, x2, y2, layer, nid, w):
                 return False
-            if not _clears_extra_foreign_exact(
-                    extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
-                    net_clearances=_nc, config=config):
-                return False
+            import single_ended_routing as _ser_tj
+            if (_tc or not getattr(_ser_tj, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
+                if not _clears_extra_foreign_exact(
+                        extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
+                        net_clearances=_nc, config=config):
+                    return False
             return True
         except Exception:
             return False
@@ -1904,9 +2585,11 @@ def beautify_t_junction_split(pcb_data,
     def _commit_edit(rem_list, add_list, segs_by_nl):
         nonlocal cur_segs
         rset = {id(s) for s in rem_list}
+        touched_nets = set()
         for s in rem_list:
             removed.append(s)
             rem_ids.add(id(s))
+            touched_nets.add(s.net_id)
             nl = segs_by_nl.get((s.net_id, s.layer))
             if nl is not None:
                 segs_by_nl[(s.net_id, s.layer)] = [x for x in nl if id(x) not in rset]
@@ -1916,11 +2599,24 @@ def beautify_t_junction_split(pcb_data,
         for ns in add_list:
             added.append(ns)
             added_ids.add(id(ns))
+            touched_nets.add(ns.net_id)
             segs_by_nl[(ns.net_id, ns.layer)].append(ns)
             extra_foreign[ns.layer].append(ns)
         cur_segs = [s for s in cur_segs if id(s) not in rset] + list(add_list)
         pcb_data.segments = cur_segs
-        _refresh_cache()
+        for tn in touched_nets:
+            _segs_by_net[tn] = [x for x in _segs_by_net[tn] if id(x) not in rset]
+            _net_before_cache.pop(tn, None)
+        for ns in add_list:
+            _segs_by_net[ns.net_id].append(ns)
+        _np_ok = False
+        if _inc_seg_cache is not None:
+            _inc_seg_cache.apply_splice(rem_list, add_list)
+            _np_ok = True
+        elif hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        if spatial_adapter is not None and spatial_adapter.available:
+            spatial_adapter.apply_splice(rem_list, add_list, numpy_synced=_np_ok)
 
     def _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl):
         """Full trial validation for any edit that moves a branch endpoint:
@@ -1935,38 +2631,53 @@ def beautify_t_junction_split(pcb_data,
         other_ls = [s for s in segs_by_nl[(nid, layer)] if s is not bseg and s is not h]
         if not _same_net_clean_segs([nb], other_ls, (nb.start_x, nb.start_y), (nb.end_x, nb.end_y)):
             return False
-        net_segs_cur = [s for s in cur_segs if s.net_id == nid]
-        vias_nid = [v for v in pcb_data.vias if v.net_id == nid]
+        net_segs_cur = _segs_by_net[nid]
+        vias_nid = _vias_by_net.get(nid, ())
         pads_nid = pcb_data.pads_by_net.get(nid, [])
-        zones_nid = [z for z in pcb_data.zones if z.net_id == nid] or None
+        zones_nid = _zones_by_net.get(nid) or None
+        _ncache = _net_before_cache.setdefault(nid, {})
+        rem_pair = {id(bseg), id(h)}
+        add_triple = (nb, h1, h2)
+        # 1) Incremental via layer support (O(1) per via)
+        if vias_nid:
+            _vsup = _ncache.get('via_sup')
+            if _vsup is None:
+                _vsup = _build_via_support_cache(
+                    vias_nid, net_segs_cur, pads_nid, zones_nid, cu_layers)
+                _ncache['via_sup'] = _vsup
+            if not _via_support_preserved(_vsup, rem_pair, add_triple):
+                return False
         trial_net = [s for s in net_segs_cur if s is not bseg and s is not h] + [nb, h1, h2]
-        # Connectivity must not degrade
-        b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+        # 2) Never introduce a new soft joint
+        before_soft = _ncache.get('soft')
+        if before_soft is None:
+            before_soft = _soft_joint_pairs(net_segs_cur, vias_nid, pads_nid)
+            _ncache['soft'] = before_soft
+        if _soft_joint_pairs(trial_net, vias_nid, pads_nid) - before_soft:
+            return False
+        # 3) Never close an open loop / increase cycle rank (Codex R1 P1 #3)
+        _has_pour = bool(_pour_zones(zones_nid))
+        if not _has_pour:
+            before_rank = _ncache.get('rank')
+            if before_rank is None:
+                before_rank = _net_cycle_rank(net_segs_cur, vias_nid, pads_nid, copper_layers=cu_layers)
+                _ncache['rank'] = before_rank
+            if _net_cycle_rank(trial_net, vias_nid, pads_nid, copper_layers=cu_layers) > before_rank:
+                return False
+        # 4) Connectivity must not degrade
+        b_conn = _ncache.get('conn')
+        if b_conn is None:
+            b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+            _ncache['conn'] = b_conn
         a_conn = cnc(nid, trial_net, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
         if (len(a_conn.get('disconnected_pads') or []) > len(b_conn.get('disconnected_pads') or [])
                 or (a_conn.get('num_components') or 1) > (b_conn.get('num_components') or 1)
                 or (b_conn.get('connected') and not a_conn.get('connected'))):
             return False
-        # Via layer support must not degrade
-        if vias_nid:
-            for _v in vias_nid:
-                _, _fx_b, _bs_b = _via_support_parts(_v, net_segs_cur, pads_nid, zones_nid or [], cu_layers)
-                _, _fx_a, _bs_a = _via_support_parts(_v, trial_net, pads_nid, zones_nid or [], cu_layers)
-                if not ((_fx_b | set(_bs_b.values())) <= (_fx_a | set(_bs_a.values()))):
-                    return False
-        # Never close an open loop / increase cycle rank (Codex R1 P1 #3)
-        if not _pour_zones(zones_nid):
-            if _net_cycle_rank(trial_net, vias_nid, pads_nid, copper_layers=cu_layers) > _net_cycle_rank(net_segs_cur, vias_nid, pads_nid, copper_layers=cu_layers):
-                return False
-        # Never introduce a new soft joint
-        if _soft_joint_pairs(trial_net, vias_nid, pads_nid) - _soft_joint_pairs(net_segs_cur, vias_nid, pads_nid):
-            return False
-        # StrictRemovalModel check when requested
-        if strict_check and len(pads_nid) >= 2 and not _pour_zones(zones_nid):
+        # 5) StrictRemovalModel check when requested (most expensive — run last)
+        if strict_check and len(pads_nid) >= 2 and not _has_pour:
             _ro_set = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
             _wf = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
-            _mb = StrictRemovalModel(nid, net_segs_cur, vias_nid, pads_nid,
-                                     copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
             _ma = StrictRemovalModel(nid, trial_net, vias_nid, pads_nid,
                                      copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
             if _ma.valid:
@@ -1974,13 +2685,23 @@ def beautify_t_junction_split(pcb_data,
                 _nidxs = [ii for ii, ss in enumerate(trial_net) if id(ss) in _nids_new]
                 if any(_ma.trial(frozenset(), frozenset(), (ii,))[0] for ii in _nidxs):
                     return False
-                if _mb.valid and len(_ma.greedy()[0]) > len(_mb.greedy()[0]):
+                before_strict = _ncache.get('strict')
+                if before_strict is None:
+                    _mb = StrictRemovalModel(nid, net_segs_cur, vias_nid, pads_nid,
+                                             copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
+                    before_strict = (bool(_mb.valid), len(_mb.greedy()[0]) if _mb.valid else 0)
+                    _ncache['strict'] = before_strict
+                if before_strict[0] and len(_ma.greedy()[0]) > before_strict[1]:
                     return False
         return True
 
+    _aborted_tj = True
     try:
         pcb_data.segments = cur_segs
-        _refresh_cache()
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        pcb_data._foreign_seg_arr_trust = True
+        _inc_seg_cache = IncrementalForeignSegCache(pcb_data)
 
         segs_by_nl = defaultdict(list)
         for s in cur_segs:
@@ -2090,18 +2811,26 @@ def beautify_t_junction_split(pcb_data,
                         progress = True
             if not progress:
                 break
+        _aborted_tj = False
 
     finally:
+        seen_r = set()
+        removed_dedup = []
+        for s in removed:
+            if id(s) not in seen_r and id(s) not in added_ids:
+                seen_r.add(id(s))
+                removed_dedup.append(s)
+        added_dedup = [s for s in added if id(s) not in rem_ids]
         pcb_data.segments = saved_segs
-        _refresh_cache()
+        pcb_data._foreign_seg_arr_trust = _trust_prev
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        if not _owned_adapter and spatial_adapter is not None:
+            if _aborted_tj:
+                spatial_adapter.sync_from_pcb(pcb_data, force=True)
+            elif spatial_adapter.available and (added_dedup or removed_dedup):
+                spatial_adapter.apply_splice(added_dedup, removed_dedup)
 
-    seen_r = set()
-    removed_dedup = []
-    for s in removed:
-        if id(s) not in seen_r and id(s) not in added_ids:
-            seen_r.add(id(s))
-            removed_dedup.append(s)
-    added_dedup = [s for s in added if id(s) not in rem_ids]
     return removed_dedup, added_dedup
 
 def run_beautify_stub_repair(pcb_data,
@@ -2110,7 +2839,8 @@ def run_beautify_stub_repair(pcb_data,
                              config=None,
                              gap=0.15,
                              max_extend=0.05,
-                             readonly_seg_ids=None):
+                             readonly_seg_ids=None,
+                             spatial_adapter=None):
     """Convenience wrapper matching run_beautify's signature shape."""
     return beautify_stub_repair(pcb_data,
                                 config=config,
@@ -2118,4 +2848,5 @@ def run_beautify_stub_repair(pcb_data,
                                 skip_net_ids=skip_net_ids,
                                 gap=gap,
                                 max_extend=max_extend,
-                                readonly_seg_ids=readonly_seg_ids)
+                                readonly_seg_ids=readonly_seg_ids,
+                                spatial_adapter=spatial_adapter)

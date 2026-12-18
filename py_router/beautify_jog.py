@@ -488,7 +488,8 @@ def _pad_info(pad):
 
 
 def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
-                               skip_net_ids=None, readonly_seg_ids=None):
+                               skip_net_ids=None, readonly_seg_ids=None,
+                               spatial_adapter=None):
     clr = getattr(config,'clearance',0.1) if config else 0.1
     bec = getattr(config,'board_edge_clearance',0.0) or 0.0
     edge_clr = max(clr, bec)
@@ -512,7 +513,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
     # Fix 4: foreign index is built once per layer and cached (same-net
     # filtering happens at query time), not once per net.
-    from pcb_modification import _make_exact_segment_clearance_checker
+    from clearance_batch import make_fast_exact_segment_clearance_checker
     from beautify import _sense_net_ids, _same_net_segments_clean, _seg_pad_edge_dist_exact
     from geometry_utils import via_copper_layers, point_to_segment_distance as _bj_pt_seg_d
     from kicad_parser import pad_is_plated_through as _bj_pad_th
@@ -522,9 +523,10 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         or ['F.Cu', 'B.Cu']
     )
     _nc_cfg = getattr(pcb_data, '_beautify_nc', None)
-    _exact_clears = _make_exact_segment_clearance_checker(
+    _exact_clears = make_fast_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=_nc_cfg,
-        board_edge_clearance=bec, config=config)
+        board_edge_clearance=bec, config=config,
+        spatial_adapter=spatial_adapter)
     _sense_nets = _sense_net_ids(pcb_data)
     _foreign_cache = {}
     extra_foreign = defaultdict(list)
@@ -868,7 +870,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
 
 def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
-                            skip_net_ids=None, readonly_seg_ids=None):
+                            skip_net_ids=None, readonly_seg_ids=None,
+                            spatial_adapter=None):
     """Sub-pass 3: re-embed the last few mm of each bad-angle pad approach so
     the entry is near-perpendicular AND stays jog-clean (single clean corner,
     no bend increase over the window). Replaces pass-1's append-a-jog."""
@@ -879,12 +882,13 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
     # #436: the per-net netclass map, so a jog re-bend is graded at the
     # PAIRWISE clearance, not the global one.
     pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
-    from pcb_modification import _make_exact_segment_clearance_checker
+    from clearance_batch import make_fast_exact_segment_clearance_checker
     from beautify import _sense_net_ids, _same_net_segments_clean
     _nc_cfg = getattr(pcb_data, '_beautify_nc', None)
-    _exact_clears = _make_exact_segment_clearance_checker(
+    _exact_clears = make_fast_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=_nc_cfg,
-        board_edge_clearance=bec, config=config)
+        board_edge_clearance=bec, config=config,
+        spatial_adapter=spatial_adapter)
     _sense_nets = _sense_net_ids(pcb_data)
     removed = []
     added = []
