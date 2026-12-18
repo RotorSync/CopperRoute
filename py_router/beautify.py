@@ -206,21 +206,31 @@ def _clears_extra_foreign_exact(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
     tc_map = getattr(config, 'track_clearances', None) if config is not None else None
     if tc_map:
         eff = max(eff, tc_map.get(net_id, 0.0))
-    if config is not None and hasattr(config, 'layer_clearance'):
+    has_lc = config is not None and hasattr(config, 'layer_clearance')
+    if has_lc:
         eff = config.layer_clearance(layer, eff)
+    qminx = x1 if x1 < x2 else x2
+    qmaxx = x2 if x1 < x2 else x1
+    qminy = y1 if y1 < y2 else y2
+    qmaxy = y2 if y1 < y2 else y1
+    hw = w * 0.5
     for osg in fsegs:
         if osg.net_id == net_id:
             continue
         f_clr = max(eff, net_clearances.get(osg.net_id, clr) if net_clearances else clr)
         if tc_map:
             f_clr = max(f_clr, tc_map.get(osg.net_id, 0.0))
-        if config is not None and hasattr(config, 'layer_clearance'):
+        if has_lc:
             f_clr = config.layer_clearance(layer, f_clr)
-        req = f_clr + (w + (osg.width or 0.2)) / 2.0
-        if (segments_intersect(x1, y1, x2, y2,
-                               osg.start_x, osg.start_y, osg.end_x, osg.end_y)
-                or _seg_seg_min_dist(x1, y1, x2, y2,
-                                     osg.start_x, osg.start_y, osg.end_x, osg.end_y) < req - 1e-4):
+        req = f_clr + hw + (osg.width or 0.2) * 0.5
+        ox1, oy1, ox2, oy2 = osg.start_x, osg.start_y, osg.end_x, osg.end_y
+        if ((ox1 if ox1 > ox2 else ox2) < qminx - req
+                or (ox1 if ox1 < ox2 else ox2) > qmaxx + req
+                or (oy1 if oy1 > oy2 else oy2) < qminy - req
+                or (oy1 if oy1 < oy2 else oy2) > qmaxy + req):
+            continue
+        if (segments_intersect(x1, y1, x2, y2, ox1, oy1, ox2, oy2)
+                or _seg_seg_min_dist(x1, y1, x2, y2, ox1, oy1, ox2, oy2) < req - 1e-4):
             return False
     return True
 
@@ -684,14 +694,15 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
 
 
 def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
-                       skip_net_ids=None, readonly_seg_ids=None):
+                       skip_net_ids=None, readonly_seg_ids=None,
+                       spatial_adapter=None):
     """PASS B -- normalize acute/odd-angle pad entries by re-bending the last
     segment so the entry is near-perpendicular to the pad edge (or along its
     major axis), only when the new geometry passes the exact clearance kernels.
     Returns (removed_segments, added_segments)."""
     import math as _m
     from kicad_parser import is_immutable_copper
-    from pcb_modification import _make_exact_segment_clearance_checker
+    from clearance_batch import make_fast_exact_segment_clearance_checker
     clr = getattr(config, 'clearance', 0.1) if config else 0.1
     nc = (getattr(config, 'net_clearances', None) or None) if config else None
     bec = (getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config else 0.0
@@ -699,9 +710,10 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
     # #436: the per-net netclass map, so a re-bend is graded at the PAIRWISE
     # clearance (max of the two nets' classes), not the global one.
     pcb_data._beautify_nc = nc
-    clears_fn = _make_exact_segment_clearance_checker(
+    clears_fn = make_fast_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=nc,
-        board_edge_clearance=bec, config=config)
+        board_edge_clearance=bec, config=config,
+        spatial_adapter=spatial_adapter)
     extra_foreign = defaultdict(list)
     orig_seg_ids = {id(s) for s in pcb_data.segments}
     sense_nets = _sense_net_ids(pcb_data)
@@ -926,7 +938,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
 
 
 def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
-                            skip_net_ids=None, readonly_seg_ids=None):
+                            skip_net_ids=None, readonly_seg_ids=None,
+                            spatial_adapter=None):
     """PASS C -- Pro-PCB channel centering.
 
     Slides straight octolinear interior runs (>= 1.0 mm) orthogonally away from
@@ -942,8 +955,8 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
     Returns (removed_segments, added_segments).
     """
     from kicad_parser import is_immutable_copper
-    from pcb_modification import (_make_exact_segment_clearance_checker,
-                                  _seg_seg_min_dist, _pt_seg)
+    from clearance_batch import make_fast_exact_segment_clearance_checker
+    from pcb_modification import (_seg_seg_min_dist, _pt_seg)
     from geometry_utils import (segments_intersect, via_copper_layers,
                                 point_to_segment_distance as _cc_pt_seg_d)
     from check_drc import (segment_to_rect_distance as _cc_seg_rect_d,
@@ -962,9 +975,10 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
     )
     sense_nets = _sense_net_ids(pcb_data)
 
-    clears_fn = _make_exact_segment_clearance_checker(
+    clears_fn = make_fast_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=nc,
-        board_edge_clearance=bec, config=config)
+        board_edge_clearance=bec, config=config,
+        spatial_adapter=spatial_adapter)
 
     # Spatial obstacle grid per layer (segments + layer-accurate vias)
     _ocell = 2.0

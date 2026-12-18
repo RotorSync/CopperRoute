@@ -673,7 +673,17 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         from beautify_jog import (beautify_jog_consolidation,
                                   beautify_pad_entry_redo)
         from beautify_stub_repair import beautify_stub_repair, beautify_t_junction_split
+        from clearance_batch import SpatialClearanceAdapter as _BeautifySpatialAdapter
         from pcb_modification import bump_copper_epoch as _bump_ep_b
+
+        _beautify_spatial = _BeautifySpatialAdapter(
+            pcb_data,
+            net_clearances=_nc,
+            track_clearances=getattr(config, 'track_clearances', None) if config else None,
+            base_clearance=getattr(config, 'clearance', 0.1) if config else 0.1,
+            board_edge_clearance=_bec,
+            config=config,
+        )
 
         # Apply each beautify sub-pass SEQUENTIALLY and ATOMICALLY to
         # pcb_data.segments + results[].new_segments so every pass validates
@@ -888,6 +898,8 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             _bump_ep_b(pcb_data)
+            if _beautify_spatial is not None and _beautify_spatial.available:
+                _beautify_spatial.apply_splice(step_rem, step_add)
             _total_b_removed += len(step_rem)
             _total_b_added += len(step_add)
 
@@ -896,17 +908,20 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # -> 4. stub cleanup -> 5. stub repair -> 6. channel center
         _r1, _a1 = beautify_jog_consolidation(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r1, _a1)
 
         _r2, _a2 = beautify_pad_entry_redo(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r2, _a2)
 
         _r3, _a3 = beautify_pad_entry(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r3, _a3)
 
         _r4, _ = beautify_stub_cleanup(
@@ -916,17 +931,20 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
 
         _r5, _a5 = beautify_stub_repair(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r5, _a5)
 
         _r5b, _a5b = beautify_t_junction_split(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r5b, _a5b)
 
         _r6, _a6 = beautify_channel_center(
             pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids())
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r6, _a6)
 
         if _total_b_removed or _total_b_added:
@@ -1049,11 +1067,14 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             _ro_post = _ro_post | _close_ids_post
         else:
             _ro_post = _close_ids_post or None
+        if _beautify_spatial is not None and _beautify_spatial.available:
+            _beautify_spatial.sync_from_pcb(pcb_data, force=True)
         _prev_b_rem, _prev_b_add = _total_b_removed, _total_b_added
         _rp, _ap = _bsr_post(
             pcb_data, config=config, scope_net_ids=_sub_scope,
             skip_net_ids=_skip, readonly_seg_ids=_ro_post,
-            phase1_only=True, strict_check=True)
+            phase1_only=True, strict_check=True,
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_rp, _ap)
         if _total_b_removed != _prev_b_rem or _total_b_added != _prev_b_add:
             counts['beautify_removed'] = _total_b_removed
@@ -1090,11 +1111,14 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             _ro_tj = _ro_tj | _close_ids_tj
         else:
             _ro_tj = _close_ids_tj or None
+        if _beautify_spatial is not None and _beautify_spatial.available:
+            _beautify_spatial.sync_from_pcb(pcb_data, force=True)
         _prev_tj_rem, _prev_tj_add = _total_b_removed, _total_b_added
         _rtj, _atj = _btj_post(
             pcb_data, config=config, scope_net_ids=_sub_scope,
             skip_net_ids=_skip, readonly_seg_ids=_ro_tj,
-            strict_check=True)
+            strict_check=True,
+            spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_rtj, _atj)
         if _total_b_removed != _prev_tj_rem or _total_b_added != _prev_tj_add:
             counts['beautify_removed'] = _total_b_removed

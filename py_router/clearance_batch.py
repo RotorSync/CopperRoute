@@ -608,6 +608,108 @@ class IncrementalForeignSegCache:
         self._sync_cache_dict()
 
 
+def _pad_custom_bbox(p):
+    """Conservative global bounding box (minx, miny, maxx, maxy) for a custom polygon pad."""
+    xs = []
+    ys = []
+    for attr in ('polygons', 'custom_polygons'):
+        polys = getattr(p, attr, None)
+        if not polys:
+            continue
+        for poly in polys:
+            if not poly:
+                continue
+            for pt in poly:
+                if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+    cx = float(getattr(p, 'global_x', 0.0) or 0.0)
+    cy = float(getattr(p, 'global_y', 0.0) or 0.0)
+    hx = abs(float(getattr(p, 'size_x', 0.0) or 0.0)) * 0.5
+    hy = abs(float(getattr(p, 'size_y', 0.0) or 0.0)) * 0.5
+    rot = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
+    if rot:
+        rad = math.radians(rot)
+        c = abs(math.cos(rad))
+        s = abs(math.sin(rad))
+        ex = hx * c + hy * s
+        ey = hx * s + hy * c
+    else:
+        ex, ey = hx, hy
+    minx = cx - ex
+    maxx = cx + ex
+    miny = cy - ey
+    maxy = cy + ey
+    if xs and ys:
+        minx = min(minx, min(xs))
+        maxx = max(maxx, max(xs))
+        miny = min(miny, min(ys))
+        maxy = max(maxy, max(ys))
+    return (minx, miny, maxx, maxy)
+
+
+def _rect_outer_bounds(edge_outer, edge_cutouts):
+    """If edge_outer is a simple axis-aligned rectangle with no cutouts, return
+    (rx0, ry0, rx1, ry1); otherwise return None."""
+    if edge_cutouts or not edge_outer:
+        return None
+    pts = list(edge_outer)
+    if len(pts) >= 2 and abs(pts[0][0] - pts[-1][0]) < 1e-9 and abs(pts[0][1] - pts[-1][1]) < 1e-9:
+        pts = pts[:-1]
+    if len(pts) != 4:
+        return None
+    xs = [float(p[0]) for p in pts]
+    ys = [float(p[1]) for p in pts]
+    rx0, rx1 = min(xs), max(xs)
+    ry0, ry1 = min(ys), max(ys)
+    if rx1 - rx0 <= 1e-6 or ry1 - ry0 <= 1e-6:
+        return None
+    for x, y in zip(xs, ys):
+        if (abs(x - rx0) > 1e-6 and abs(x - rx1) > 1e-6) or (abs(y - ry0) > 1e-6 and abs(y - ry1) > 1e-6):
+            return None
+    # Verify shoelace area equals rectangle area (rules out bowties / duplicates)
+    area2 = 0.0
+    for i in range(4):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % 4]
+        area2 += x1 * y2 - x2 * y1
+    if abs(abs(area2) * 0.5 - (rx1 - rx0) * (ry1 - ry0)) > 1e-4:
+        return None
+    return (rx0, ry0, rx1, ry1)
+
+
+def _scalar_seg_seg_dist(ax, ay, bx, by, cx, cy, dx, dy):
+    """Exact distance between segments (a-b) and (c-d), 0.0 on proper crossing."""
+    abx, aby = bx - ax, by - ay
+    cdx, cdy = dx - cx, dy - cy
+    o1 = abx * (cy - ay) - aby * (cx - ax)
+    o2 = abx * (dy - ay) - aby * (dx - ax)
+    o3 = cdx * (ay - cy) - cdy * (ax - cx)
+    o4 = cdx * (by - cy) - cdy * (bx - cx)
+    if (o1 * o2 < 0.0) and (o3 * o4 < 0.0):
+        return 0.0
+    ab2 = abx * abx + aby * aby
+    cd2 = cdx * cdx + cdy * cdy
+
+    def _p2s(px, py, qx1, qy1, qdx, qdy, q2):
+        if q2 <= 0.0:
+            return math.hypot(px - qx1, py - qy1)
+        t = ((px - qx1) * qdx + (py - qy1) * qdy) / q2
+        if t < 0.0:
+            t = 0.0
+        elif t > 1.0:
+            t = 1.0
+        return math.hypot(px - (qx1 + t * qdx), py - (qy1 + t * qdy))
+
+    d1 = _p2s(cx, cy, ax, ay, abx, aby, ab2)
+    d2 = _p2s(dx, dy, ax, ay, abx, aby, ab2)
+    d3 = _p2s(ax, ay, cx, cy, cdx, cdy, cd2)
+    d4 = _p2s(bx, by, cx, cy, cdx, cdy, cd2)
+    m1 = d1 if d1 < d2 else d2
+    m2 = d3 if d3 < d4 else d4
+    return m1 if m1 < m2 else m2
+
+
 class SpatialClearanceAdapter:
     """Feature-detected adapter for Track 4A's Rust grid_router.SpatialClearanceIndex.
 
@@ -620,17 +722,30 @@ class SpatialClearanceAdapter:
       - min_foreign_seg_dist(net_id, layer, x1, y1, x2, y2, search_r) -> float
       - min_foreign_pad_dist(net_id, layer, x1, y1, x2, y2, search_r) -> float
       - min_foreign_via_dist(net_id, layer_bit, x1, y1, x2, y2, search_r) -> float
+      - remove_via(via_id) (optional; guarded via hasattr for mocks)
 
-    Verdict-exact fast-path: returns None (falling back to exact numpy) whenever
-    custom DRU pair rules, custom polygon pads (pad.polygons), graphic net ties,
-    or per-class/local clearance excess bands apply (Codex R1 P1 #11, P2 #3).
+    Verdict-exact fast-path: returns None (falling back to exact numpy) ONLY
+    when custom DRU pair rules, coupled diff-pair rules for the queried net,
+    a nearby foreign custom polygon pad, a nearby lifted graphic net tie for
+    the queried net, or per-class/local clearance excess bands apply.
     """
 
     def __init__(self, pcb_data, *, net_clearances=None, track_clearances=None,
-                 base_clearance=0.0, config=None, cell_size_mm=2.0, index_cls=None):
+                 base_clearance=0.0, board_edge_clearance=0.0,
+                 config=None, cell_size_mm=2.0, index_cls=None):
         cls = index_cls if index_cls is not None else _get_rust_spatial_index_cls()
         self.available = cls is not None
         self._idx = None
+        self._pcb_data = pcb_data
+        self._config = config
+        self._net_clearances = net_clearances
+        self._track_clearances = track_clearances
+        self._base_clearance = float(base_clearance or 0.0)
+        self._board_edge_clearance = float(board_edge_clearance or 0.0)
+        self._non_copper_cache = None
+        self._keepout_cache = {}
+        self._exact_fallback_cache = {}
+        self._pending_numpy_invalidation = False
         if not self.available:
             return
         from net_queries import expand_pad_layers
@@ -640,14 +755,25 @@ class SpatialClearanceAdapter:
             getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
             or ['F.Cu', 'B.Cu']
         )
+        self._cu_layers = cu_layers
         self._layer_to_int = {nm: i for i, nm in enumerate(cu_layers)}
         self._idx = cls(float(cell_size_mm))
         self._seg_handles = {}
+        self._seg_state = {}   # id(s) -> (handle, net_id, li, x1, y1, x2, y2, hw, is_graphic)
+        self._via_state = {}   # id(v) -> (via_id, net_id, x, y, half_d, drill_r)
         self._next_seg_id = 1
+        self._next_via_id = 1
         self._has_graphic_ties = False
+        self._graphic_ties_by_net_layer = {}  # (lifted_nid, li) -> [(minx, miny, maxx, maxy)]
+        self._graphic_ties_dirty = False
         self._has_custom_pads = False
-        # Defer to rule-aware exact checker when custom DRU rules or board-floored
-        # pad overrides are active (Codex R1 P1 #11).
+        self._custom_pads_by_layer = {}  # li -> [(nid, minx, miny, maxx, maxy)]
+        self._local_clr_pads_by_layer = {}  # li -> [(nid, eff_plc, minx, miny, maxx, maxy)]
+        self._coupled_net_ids = set()
+
+        # Defer to rule-aware exact checker ONLY when custom DRU pair rules are
+        # active; coupled diff-pair rules are scoped per diff-pair net, and
+        # board_min['min_clearance'] pad floors are folded into _max_pad_local_clr.
         _rules = getattr(config, 'rules', None) if config is not None else None
         _has_coupled = False
         if _rules is not None:
@@ -656,16 +782,34 @@ class SpatialClearanceAdapter:
         self._has_unbounded_rules = bool(
             _rules is not None and (
                 bool(getattr(_rules, 'rules', None))
-                or _has_coupled
-                or bool(getattr(_rules, 'board_min', None))
                 or getattr(_rules, 'has_pair_rules', False)
-                or getattr(_rules, 'custom_rules', None)
-                or getattr(_rules, 'min_clearance', 0.0)
+                or bool(getattr(_rules, 'custom_rules', None))
             )
         )
+        if _has_coupled and not self._has_unbounded_rules:
+            try:
+                from design_rules import match_dp_suffix
+                _by_name = {
+                    n.name: nid
+                    for nid, n in (getattr(pcb_data, 'nets', None) or {}).items()
+                    if getattr(n, 'name', None)
+                }
+                for _nm, _nid in _by_name.items():
+                    _m_dp = match_dp_suffix(_nm)
+                    if _m_dp[0] and _m_dp[1] in _by_name:
+                        self._coupled_net_ids.add(int(_nid))
+            except Exception:
+                self._has_unbounded_rules = True
+
         self._max_pad_local_clr = 0.0
         self._max_net_clr = max((net_clearances or {}).values(), default=0.0)
         self._max_trk_clr = max((track_clearances or {}).values(), default=0.0)
+        self._layer_clearances = (
+            dict(getattr(config, 'layer_clearances', None) or {})
+            if config is not None else {}
+        )
+        self._max_seg_hw = 0.0
+        self._max_via_r = 0.0
 
         # Ensure _foreign_seg_arr_cache is not None before calling _cached_own_pad_nets
         if getattr(pcb_data, '_foreign_seg_arr_cache', None) is None:
@@ -675,108 +819,787 @@ class SpatialClearanceAdapter:
             li = self._layer_to_int.get(s.layer)
             if li is None:
                 continue
-            if getattr(s, 'graphic', False) and own_pad_nets.get(id(s)):
-                self._has_graphic_ties = True
+            is_g = bool(getattr(s, 'graphic', False))
             hw = (s.width if s.width > 0 else 0.0) / 2.0
+            if hw > self._max_seg_hw:
+                self._max_seg_hw = hw
+            fx1, fy1, fx2, fy2 = float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y)
+            if is_g:
+                lifted = own_pad_nets.get(id(s))
+                if lifted:
+                    self._has_graphic_ties = True
+                    b = (
+                        (fx1 if fx1 < fx2 else fx2) - hw,
+                        (fy1 if fy1 < fy2 else fy2) - hw,
+                        (fx1 if fx1 > fx2 else fx2) + hw,
+                        (fy1 if fy1 > fy2 else fy2) + hw,
+                    )
+                    for lnid in lifted:
+                        self._graphic_ties_by_net_layer.setdefault((int(lnid), int(li)), []).append(b)
             h = self._next_seg_id
             self._next_seg_id += 1
+            nid_i = int(s.net_id)
             self._seg_handles[id(s)] = h
-            self._idx.add_segment(h, int(s.net_id), int(li),
-                                  float(s.start_x), float(s.start_y),
-                                  float(s.end_x), float(s.end_y), float(hw))
+            self._seg_state[id(s)] = (h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw), is_g)
+            self._idx.add_segment(h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw))
 
+        has_pad_ovc = config is not None and hasattr(config, 'pad_override_clearance')
         pad_id = 1
         for nid, pads in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
+            nid_i = int(nid)
             for p in pads:
-                if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                # Match _foreign_pad_arrays layer policy verbatim via expand_pad_layers
+                # (including any pad declaring copper layers; NPTH holes are also
+                # checked separately at npth_clr in the non-copper gate).
+                p_layers = expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers)
+                if not p_layers:
                     continue
                 if (getattr(p, 'polygons', None) or getattr(p, 'custom_polygons', None)
                         or getattr(p, 'shape', '') == 'custom'):
                     self._has_custom_pads = True
+                    c_plc = float(getattr(p, 'local_clearance', 0.0) or 0.0)
+                    c_eff_plc = c_plc
+                    if has_pad_ovc and c_plc > 0.0:
+                        c_ovc = float(config.pad_override_clearance(0.0, p) or 0.0)
+                        if c_ovc > c_eff_plc:
+                            c_eff_plc = c_ovc
+                    if c_eff_plc > self._max_pad_local_clr:
+                        self._max_pad_local_clr = c_eff_plc
+                    cb = _pad_custom_bbox(p)
+                    for pl in p_layers:
+                        li = self._layer_to_int.get(pl)
+                        if li is not None:
+                            self._custom_pads_by_layer.setdefault(int(li), []).append(
+                                (nid_i, c_eff_plc, cb[0], cb[1], cb[2], cb[3])
+                            )
                     continue
                 plc = float(getattr(p, 'local_clearance', 0.0) or 0.0)
-                if plc > self._max_pad_local_clr:
-                    self._max_pad_local_clr = plc
-                # Match _foreign_pad_arrays layer policy verbatim via expand_pad_layers
-                # (never over-index F&B.Cu plated pads onto inner layers — Codex R1 P2 #3).
-                p_layers = expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers)
+                eff_plc = plc
+                if has_pad_ovc and plc > 0.0:
+                    ovc = float(config.pad_override_clearance(0.0, p) or 0.0)
+                    if ovc > eff_plc:
+                        eff_plc = ovc
+                if eff_plc > self._max_pad_local_clr:
+                    self._max_pad_local_clr = eff_plc
                 shape = str(getattr(p, 'shape', 'rect') or 'rect')
                 if shape not in ('circle', 'oval', 'roundrect', 'rect'):
                     shape = 'rect'
                 sx = float(getattr(p, 'size_x', 0.0) or 0.0)
                 sy = float(getattr(p, 'size_y', 0.0) or 0.0)
                 rot = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
-                rr = float(getattr(p, 'roundrect_rratio', 0.25) or 0.0)
+                rr = float(getattr(p, 'roundrect_rratio', 0.0) or 0.0)
                 corner_r = min(sx, sy) * rr if shape == 'roundrect' else 0.0
+                px_c = float(p.global_x)
+                py_c = float(p.global_y)
+                if eff_plc > 0.0:
+                    hx_p = abs(sx) * 0.5
+                    hy_p = abs(sy) * 0.5
+                    if rot:
+                        rad_p = math.radians(rot)
+                        cp, sp = abs(math.cos(rad_p)), abs(math.sin(rad_p))
+                        ex_p = hx_p * cp + hy_p * sp
+                        ey_p = hx_p * sp + hy_p * cp
+                    else:
+                        ex_p, ey_p = hx_p, hy_p
+                    pbb = (px_c - ex_p, py_c - ey_p, px_c + ex_p, py_c + ey_p)
+                else:
+                    pbb = None
                 for pl in p_layers:
                     li = self._layer_to_int.get(pl)
                     if li is None:
                         continue
-                    self._idx.add_pad(pad_id, int(nid), int(li),
-                                      float(p.global_x), float(p.global_y),
+                    self._idx.add_pad(pad_id, nid_i, int(li),
+                                      px_c, py_c,
                                       sx, sy, rot, shape, float(corner_r))
+                    if pbb is not None:
+                        self._local_clr_pads_by_layer.setdefault(int(li), []).append(
+                            (nid_i, eff_plc, pbb[0], pbb[1], pbb[2], pbb[3])
+                        )
                 pad_id += 1
 
-        via_id = 1
         for v in pcb_data.vias:
             # Match _foreign_via_arrays / _foreign_seg_arrays conservative all-layer
-            # policy (lmask=-1) so Rust and NumPy verdicts agree on blind/buried vias
-            # (Codex R1 P2 #3).
+            # policy (lmask=-1) so Rust and NumPy verdicts agree on blind/buried vias.
             half_d = float((getattr(v, 'size', 0.0) or 0.0) / 2.0)
-            drill_r = float((getattr(v, 'drill', 0.0) or 0.0) / 2.0)
-            self._idx.add_via(via_id, int(v.net_id), -1,
-                              float(v.x), float(v.y), half_d, drill_r)
-            via_id += 1
+            raw_dr = float((getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+            drill_r = raw_dr if raw_dr <= half_d else half_d
+            if half_d > self._max_via_r:
+                self._max_via_r = half_d
+            vid = self._next_via_id
+            self._next_via_id += 1
+            vx, vy = float(v.x), float(v.y)
+            vnid = int(v.net_id)
+            self._via_state[id(v)] = (vid, vnid, vx, vy, half_d, drill_r)
+            self._idx.add_via(vid, vnid, -1, vx, vy, half_d, drill_r)
 
-    def apply_splice(self, removed_segs, added_segs):
+        self._sync_sig = self._compute_sync_sig(pcb_data)
+
+    @staticmethod
+    def _compute_sync_sig(pcb_data):
+        segs = getattr(pcb_data, 'segments', None) or ()
+        vias = getattr(pcb_data, 'vias', None) or ()
+        shead = segs[0] if segs else None
+        stail = segs[-1] if segs else None
+        vtail = vias[-1] if vias else None
+        return (
+            getattr(pcb_data, '_copper_epoch', 0),
+            id(segs), len(segs),
+            id(shead) if shead is not None else 0,
+            id(stail) if stail is not None else 0,
+            (stail.start_x, stail.start_y, stail.end_x, stail.end_y,
+             stail.layer, stail.width, stail.net_id) if stail is not None else None,
+            id(vias), len(vias),
+            id(vtail) if vtail is not None else 0,
+            (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None,
+        )
+
+    def _rebuild_graphic_ties(self, pcb_data):
+        from single_ended_routing import _cached_own_pad_nets
+        # Force fresh graphic ownership computation (Codex R1 P1 #4, R2 P1 #1)
+        if hasattr(pcb_data, '_gopn_cache'):
+            pcb_data._gopn_cache = None
+        pcb_data._foreign_seg_arr_cache = (_compute_trusted_seg_sig(pcb_data), {})
+        own_pad_nets = _cached_own_pad_nets(pcb_data)
+        self._graphic_ties_by_net_layer.clear()
+        self._has_graphic_ties = False
+        for s in pcb_data.segments:
+            if not getattr(s, 'graphic', False):
+                continue
+            li = self._layer_to_int.get(s.layer)
+            if li is None:
+                continue
+            lifted = own_pad_nets.get(id(s))
+            if lifted:
+                self._has_graphic_ties = True
+                hw = (s.width if s.width > 0 else 0.0) / 2.0
+                fx1, fy1, fx2, fy2 = float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y)
+                b = (
+                    (fx1 if fx1 < fx2 else fx2) - hw,
+                    (fy1 if fy1 < fy2 else fy2) - hw,
+                    (fx1 if fx1 > fx2 else fx2) + hw,
+                    (fy1 if fy1 > fy2 else fy2) + hw,
+                )
+                for lnid in lifted:
+                    self._graphic_ties_by_net_layer.setdefault((int(lnid), int(li)), []).append(b)
+        self._graphic_ties_dirty = False
+
+    def apply_splice(self, removed_segs, added_segs, *, numpy_synced=False):
         if not self.available or self._idx is None:
+            if not numpy_synced and (removed_segs or added_segs):
+                self._pending_numpy_invalidation = True
             return
+        changed = False
         for s in removed_segs:
-            h = self._seg_handles.pop(id(s), None)
+            sid = id(s)
+            h = self._seg_handles.get(sid)
             if h is not None:
                 self._idx.remove_segment(h)
+                self._seg_handles.pop(sid, None)
+                st = self._seg_state.pop(sid, None)
+                changed = True
+                if st is not None and st[8]:
+                    self._graphic_ties_dirty = True
+            else:
+                st = self._seg_state.pop(sid, None)
+                if st is not None and st[8]:
+                    self._graphic_ties_dirty = True
         for s in added_segs:
             li = self._layer_to_int.get(s.layer)
             if li is None:
                 continue
+            sid = id(s)
+            old_h = self._seg_handles.get(sid)
+            if old_h is not None:
+                self._idx.remove_segment(old_h)
+                self._seg_handles.pop(sid, None)
+                self._seg_state.pop(sid, None)
+            is_g = bool(getattr(s, 'graphic', False))
+            if is_g:
+                self._graphic_ties_dirty = True
             hw = (s.width if s.width > 0 else 0.0) / 2.0
+            if hw > self._max_seg_hw:
+                self._max_seg_hw = hw
             h = self._next_seg_id
             self._next_seg_id += 1
-            self._seg_handles[id(s)] = h
-            self._idx.add_segment(h, int(s.net_id), int(li),
-                                  float(s.start_x), float(s.start_y),
-                                  float(s.end_x), float(s.end_y), float(hw))
+            nid_i = int(s.net_id)
+            fx1, fy1, fx2, fy2 = float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y)
+            self._seg_handles[sid] = h
+            self._seg_state[sid] = (h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw), is_g)
+            self._idx.add_segment(h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw))
+            changed = True
+        if changed and not numpy_synced:
+            self._pending_numpy_invalidation = True
+        if self._pcb_data is not None:
+            self._sync_sig = self._compute_sync_sig(self._pcb_data)
+
+    def sync_from_pcb(self, pcb_data, *, force=False):
+        """Incrementally reconcile Rust index against live pcb_data.segments & vias.
+
+        Always scans live segments/vias against tracked state so middle-element
+        replacements or in-place mutations without an epoch bump are never missed
+        (Codex R1 P1 #3). Invalidates NumPy, graphic-ownership, and fallback caches
+        whenever copper changes OR when Rust is unavailable (Codex R1 P1 #4, R2 P1 #1-#3).
+        Use apply_splice() for O(1) known-delta updates."""
+        self._pcb_data = pcb_data
+        if not self.available or self._idx is None:
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            if hasattr(pcb_data, '_foreign_via_arr_cache'):
+                pcb_data._foreign_via_arr_cache = None
+            if hasattr(pcb_data, '_gopn_cache'):
+                pcb_data._gopn_cache = None
+            self._exact_fallback_cache.clear()
+            self._pending_numpy_invalidation = False
+            return
+        cur_sig = self._compute_sync_sig(pcb_data)
+
+        live_seg_ids = set()
+        seg_changed = False
+        graphic_changed = False
+        for s in pcb_data.segments:
+            li = self._layer_to_int.get(s.layer)
+            if li is None:
+                continue
+            sid = id(s)
+            live_seg_ids.add(sid)
+            is_g = bool(getattr(s, 'graphic', False))
+            hw = (s.width if s.width > 0 else 0.0) / 2.0
+            if hw > self._max_seg_hw:
+                self._max_seg_hw = hw
+            nid_i = int(s.net_id)
+            fx1, fy1, fx2, fy2 = float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y)
+            prev = self._seg_state.get(sid)
+            if prev is not None:
+                if (prev[1] == nid_i and prev[2] == li and prev[3] == fx1 and prev[4] == fy1
+                        and prev[5] == fx2 and prev[6] == fy2 and prev[7] == hw and prev[8] == is_g):
+                    continue
+                self._idx.remove_segment(prev[0])
+                seg_changed = True
+                if prev[8] or is_g:
+                    graphic_changed = True
+            else:
+                seg_changed = True
+                if is_g:
+                    graphic_changed = True
+            h = self._next_seg_id
+            self._next_seg_id += 1
+            self._seg_handles[sid] = h
+            self._seg_state[sid] = (h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw), is_g)
+            self._idx.add_segment(h, nid_i, int(li), fx1, fy1, fx2, fy2, float(hw))
+
+        dead_seg_ids = [sid for sid in self._seg_state if sid not in live_seg_ids]
+        for sid in dead_seg_ids:
+            prev = self._seg_state.pop(sid)
+            self._seg_handles.pop(sid, None)
+            self._idx.remove_segment(prev[0])
+            seg_changed = True
+            if prev[8]:
+                graphic_changed = True
+
+        # Reconcile vias (supports moved/added/removed vias via remove_via/add_via)
+        has_rm_via = hasattr(self._idx, 'remove_via')
+        live_via_ids = set()
+        via_changed = False
+        for v in pcb_data.vias:
+            vid_key = id(v)
+            live_via_ids.add(vid_key)
+            half_d = float((getattr(v, 'size', 0.0) or 0.0) / 2.0)
+            raw_dr = float((getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+            drill_r = raw_dr if raw_dr <= half_d else half_d
+            if half_d > self._max_via_r:
+                self._max_via_r = half_d
+            vx, vy = float(v.x), float(v.y)
+            vnid = int(v.net_id)
+            prev_v = self._via_state.get(vid_key)
+            if prev_v is not None:
+                if (prev_v[1] == vnid and prev_v[2] == vx and prev_v[3] == vy
+                        and prev_v[4] == half_d and prev_v[5] == drill_r):
+                    continue
+                via_changed = True
+                if not has_rm_via:
+                    self.available = False
+                    break
+                self._idx.remove_via(prev_v[0])
+            else:
+                via_changed = True
+            vid = self._next_via_id
+            self._next_via_id += 1
+            self._via_state[vid_key] = (vid, vnid, vx, vy, half_d, drill_r)
+            self._idx.add_via(vid, vnid, -1, vx, vy, half_d, drill_r)
+
+        dead_via_ids = [vk for vk in self._via_state if vk not in live_via_ids]
+        if dead_via_ids:
+            via_changed = True
+            if not has_rm_via:
+                self.available = False
+            else:
+                for vk in dead_via_ids:
+                    prev_v = self._via_state.pop(vk)
+                    self._idx.remove_via(prev_v[0])
+
+        if (seg_changed or via_changed or graphic_changed
+                or self._graphic_ties_dirty or self._pending_numpy_invalidation):
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            if via_changed and hasattr(pcb_data, '_foreign_via_arr_cache'):
+                pcb_data._foreign_via_arr_cache = None
+            if (graphic_changed or self._graphic_ties_dirty) and hasattr(pcb_data, '_gopn_cache'):
+                pcb_data._gopn_cache = None
+            self._exact_fallback_cache.clear()
+            self._pending_numpy_invalidation = False
+        if (graphic_changed or self._graphic_ties_dirty) and self.available:
+            self._rebuild_graphic_ties(pcb_data)
+        self._sync_sig = cur_sig
 
     def fast_copper_verdict(self, net_id, layer, x1, y1, x2, y2, w,
-                            eff_clearance, search_r):
+                            eff_clearance, search_r, *,
+                            eff_nc_active=True,
+                            max_net_clr_override=None,
+                            max_trk_clr_override=None):
         """Return True (provably clears foreign pads/segs/vias), False (provably
         violates foreign pads/segs/vias), or None (must fall back to exact numpy).
         Does NOT evaluate NPTH holes, board edges, or keepouts."""
         if not self.available or self._idx is None:
             return None
-        if self._has_graphic_ties or self._has_custom_pads or self._has_unbounded_rules:
+        if self._has_unbounded_rules or self._graphic_ties_dirty:
+            return None
+        import single_ended_routing as _ser_mod
+        if not getattr(_ser_mod, '_SEG_DIST_EXACT', True):
+            return None
+        nid_i = int(net_id)
+        if nid_i in self._coupled_net_ids:
             return None
         li = self._layer_to_int.get(layer)
         if li is None:
             return None
-        req = eff_clearance + w / 2.0 - 1e-4
-        sr = float(search_r)
-        nid_i = int(net_id)
+
         fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+        sminx = fx1 if fx1 < fx2 else fx2
+        smaxx = fx2 if fx1 < fx2 else fx1
+        sminy = fy1 if fy1 < fy2 else fy2
+        smaxy = fy2 if fy1 < fy2 else fy1
+
+        req = eff_clearance + w / 2.0 - 1e-4
+        # Re-read live maxima from adapter's rule maps if present so in-place
+        # rule tightening is observed by direct fast_copper_verdict callers too (Codex R3 P1 #3).
+        _live_self_nc = max(self._net_clearances.values()) if self._net_clearances else 0.0
+        _live_self_tc = max(self._track_clearances.values()) if self._track_clearances else 0.0
+        _base_nc = _live_self_nc if _live_self_nc > self._max_net_clr else self._max_net_clr
+        _base_tc = _live_self_tc if _live_self_tc > self._max_trk_clr else self._max_trk_clr
+        nc_max = (
+            max(_base_nc, max_net_clr_override)
+            if max_net_clr_override is not None else _base_nc
+        ) if eff_nc_active else 0.0
+        trk_max = (
+            max(_base_tc, max_trk_clr_override)
+            if max_trk_clr_override is not None else _base_tc
+        )
+        local_pad_clr = 0.0
+        if self._max_pad_local_clr > eff_clearance:
+            lpads = self._local_clr_pads_by_layer.get(li)
+            if lpads:
+                if len(lpads) <= 64:
+                    hw_q = w * 0.5
+                    for (lnid, lclr, bx0, by0, bx1, by1) in lpads:
+                        if lnid == nid_i or lclr <= eff_clearance:
+                            continue
+                        reach_l = lclr + hw_q + 0.01
+                        if bx1 >= sminx - reach_l and bx0 <= smaxx + reach_l and by1 >= sminy - reach_l and by0 <= smaxy + reach_l:
+                            if lclr > local_pad_clr:
+                                local_pad_clr = lclr
+                else:
+                    local_pad_clr = self._max_pad_local_clr
+        pad_exc = max(0.0, max(local_pad_clr, nc_max) - eff_clearance)
+        seg_exc = max(0.0, max(nc_max, trk_max) - eff_clearance)
+        # _foreign_seg_arrays also grades vias as zero-length segments and applies
+        # track_clearances to them, so via_exc must include trk_max (Codex R1 P1 #1).
+        via_exc = seg_exc
+        max_exc = max(pad_exc, seg_exc, via_exc)
+
+        sr = float(search_r)
+        min_sr = req + max_exc + 0.01
+        if sr < min_sr:
+            sr = min_sr
+
+        qminx = sminx - sr
+        qmaxx = smaxx + sr
+        qminy = sminy - sr
+        qmaxy = smaxy + sr
+
+        # Only fall back on custom polygon pads when a foreign custom pad bbox
+        # (expanded by its own effective local clearance override, Codex R1 P1 #2)
+        # is within search range of the query segment on this layer.
+        cpads = self._custom_pads_by_layer.get(li)
+        if cpads:
+            hw_c = w * 0.5
+            for (cnid, c_plc, bx0, by0, bx1, by1) in cpads:
+                if cnid == nid_i:
+                    continue
+                c_reach = max(sr, c_plc + hw_c + 0.01)
+                if bx1 >= sminx - c_reach and bx0 <= smaxx + c_reach and by1 >= sminy - c_reach and by0 <= smaxy + c_reach:
+                    return None
 
         pd = float(self._idx.min_foreign_pad_dist(nid_i, li, fx1, fy1, fx2, fy2, sr))
         if pd < req:
             return False
-        sd = float(self._idx.min_foreign_seg_dist(nid_i, li, fx1, fy1, fx2, fy2, sr))
-        if sd < req:
-            return False
         vd = float(self._idx.min_foreign_via_dist(nid_i, 1 << li, fx1, fy1, fx2, fy2, sr))
         if vd < req:
             return False
+        sd = float(self._idx.min_foreign_seg_dist(nid_i, li, fx1, fy1, fx2, fy2, sr))
+        if sd < req:
+            # A lifted graphic tie for (nid_i, li) could cause Rust to report a
+            # violation where exact Python exempts it -> defer to exact check.
+            gties = self._graphic_ties_by_net_layer.get((nid_i, li))
+            if gties:
+                for (gx0, gy0, gx1, gy1) in gties:
+                    if gx1 >= qminx and gx0 <= qmaxx and gy1 >= qminy and gy0 <= qmaxy:
+                        return None
+            return False
 
-        pad_exc = max(0.0, max(self._max_pad_local_clr, self._max_net_clr) - eff_clearance)
-        seg_exc = max(0.0, max(self._max_net_clr, self._max_trk_clr) - eff_clearance)
-        via_exc = max(0.0, self._max_net_clr - eff_clearance)
         if (pd - pad_exc >= req and sd - seg_exc >= req and vd - via_exc >= req):
             return True
         return None
+
+    def _get_non_copper_cache(self, pcb_data):
+        if self._non_copper_cache is not None:
+            return self._non_copper_cache
+        from check_drc import board_edge_geometry, npth_slot_capsules
+        from kicad_parser import pad_drill_capsule
+
+        # Foreign hole capsules (same set as single_ended_routing._foreign_hole_capsules)
+        hnid, hax, hay, hbx, hby, hr, hlc = _foreign_hole_capsules(pcb_data)
+        foreign_holes = []
+        max_hole_r = 0.0
+        max_hole_lc = 0.0
+        for i in range(int(hnid.size)):
+            ax_i, ay_i = float(hax[i]), float(hay[i])
+            bx_i, by_i = float(hbx[i]), float(hby[i])
+            r_i = float(hr[i])
+            lc_i = float(hlc[i])
+            if r_i > max_hole_r:
+                max_hole_r = r_i
+            if lc_i > max_hole_lc:
+                max_hole_lc = lc_i
+            foreign_holes.append((
+                int(hnid[i]), ax_i, ay_i, bx_i, by_i, r_i, lc_i,
+                (ax_i if ax_i < bx_i else bx_i) - r_i,
+                (ay_i if ay_i < by_i else by_i) - r_i,
+                (ax_i if ax_i > bx_i else bx_i) + r_i,
+                (ay_i if ay_i > by_i else by_i) + r_i,
+            ))
+
+        # Own-net NPTH holes (matching pcb_modification._own_net_npth_hole_dist)
+        own_npth = {}
+        for pads in (getattr(pcb_data, 'pads_by_net', None) or {}).values():
+            for pad in pads:
+                if getattr(pad, 'pad_type', '') != 'np_thru_hole':
+                    continue
+                (ax_i, ay_i), (bx_i, by_i), r_i = pad_drill_capsule(pad)
+                if r_i <= 0.0:
+                    continue
+                pnid = int(getattr(pad, 'net_id', 0) or 0)
+                own_npth.setdefault(pnid, []).append((
+                    float(ax_i), float(ay_i), float(bx_i), float(by_i), float(r_i),
+                    min(ax_i, bx_i) - r_i, min(ay_i, by_i) - r_i,
+                    max(ax_i, bx_i) + r_i, max(ay_i, by_i) + r_i,
+                ))
+
+        board_info = getattr(pcb_data, 'board_info', None)
+        edge_rings, edge_outer, edge_cutouts = (
+            board_edge_geometry(board_info) if board_info is not None else (None, None, None)
+        )
+        board_bounds = getattr(board_info, 'board_bounds', None) if board_info is not None else None
+        slot_caps = npth_slot_capsules(pcb_data)
+        # board_edge_geometry returns edge_outer as a list of outer rings (Codex R1 P1 #5).
+        rect_bounds = (
+            _rect_outer_bounds(edge_outer[0], ())
+            if (edge_rings and len(edge_rings) == 1
+                and edge_outer and len(edge_outer) == 1
+                and not edge_cutouts and not slot_caps)
+            else None
+        )
+        self._non_copper_cache = (
+            tuple(foreign_holes), max_hole_r, max_hole_lc,
+            own_npth,
+            edge_rings, edge_outer, edge_cutouts, board_bounds, slot_caps, rect_bounds,
+        )
+        return self._non_copper_cache
+
+    def _get_keepout_areas(self, pcb_data, keepout_enabled):
+        key = bool(keepout_enabled)
+        cached = self._keepout_cache.get(key)
+        if cached is not None:
+            return cached
+        board_info = getattr(pcb_data, 'board_info', None)
+        areas = []
+        for _ko in (getattr(board_info, 'keepouts', None) or []):
+            if _ko.get('tracks_allowed', True):
+                continue
+            _poly = _ko.get('polygon') or []
+            if len(_poly) < 3:
+                continue
+            _rings = [_poly] + [h for h in (_ko.get('holes') or []) if len(h) >= 3]
+            _kxs = [p[0] for r in _rings for p in r]
+            _kys = [p[1] for r in _rings for p in r]
+            _kls = _ko.get('layers') or set()
+            areas.append((_rings, (min(_kxs), min(_kys), max(_kxs), max(_kys)),
+                          set(_kls) if _kls else None, None))
+        for _ko in (getattr(pcb_data, '_net_keepouts', None) or []):
+            if _ko.get('tracks_allowed', True):
+                continue
+            _poly = _ko['polygon']
+            areas.append(([_poly] + [h for h in (_ko.get('holes') or []) if len(h) >= 3],
+                          (min(p[0] for p in _poly), min(p[1] for p in _poly),
+                           max(p[0] for p in _poly), max(p[1] for p in _poly)),
+                          set(_ko.get('layers') or ()) or None, _ko))
+        if key:
+            for _kz in (getattr(pcb_data, 'keepout_zones', None) or []):
+                if len(_kz.points) >= 3:
+                    _kxs = [p[0] for p in _kz.points]
+                    _kys = [p[1] for p in _kz.points]
+                    areas.append(([list(_kz.points)],
+                                  (min(_kxs), min(_kys), max(_kxs), max(_kys)),
+                                  None, None))
+        res = tuple(areas)
+        self._keepout_cache[key] = res
+        return res
+
+    def make_exact_checker(self, pcb_data, *, clearance=0.1, net_clearances=None,
+                           board_edge_clearance=0.0, config=None,
+                           kicad_epsilon=False, npth_clearance_override=None):
+        """Return a fast exact segment-clearance predicate with 100% parity with
+        pcb_modification._make_exact_segment_clearance_checker."""
+        from routing_defaults import NPTH_TO_TRACK_CLEARANCE
+        from obstacle_map import (resolve_hole_clearance,
+                                  point_in_polygon,
+                                  point_to_polygon_edge_distance)
+        from check_drc import (_point_on_board, _segment_to_rings_distance,
+                               segment_to_npth_slots_distance)
+        from net_keepouts import binds as _nk_binds
+        from pcb_modification import _make_exact_segment_clearance_checker
+
+        if net_clearances is None and config is not None:
+            net_clearances = getattr(config, 'net_clearances', None)
+        clr = float(clearance)
+        bec = float(board_edge_clearance or 0.0)
+        # Preserve dict identity even if initially empty so in-place updates are observed (Codex R3 P1 #3).
+        _trk_clr = getattr(config, 'track_clearances', None) if config is not None else None
+        _layer_clrs = getattr(config, 'layer_clearances', None) if config is not None else None
+        _has_layer_clr = config is not None and hasattr(config, 'layer_clearance')
+
+        # Check whether config introduces rules not represented in self
+        _cfg_rules = getattr(config, 'rules', None) if config is not None else None
+        _cfg_unbounded = False
+        if _cfg_rules is not None and _cfg_rules is not getattr(self._config, 'rules', None):
+            _hc = getattr(_cfg_rules, 'has_coupled_rules', None)
+            _cfg_unbounded = bool(
+                bool(getattr(_cfg_rules, 'rules', None))
+                or bool(_hc() if callable(_hc) else _hc)
+                or bool(getattr(_cfg_rules, 'board_min', None))
+                or getattr(_cfg_rules, 'has_pair_rules', False)
+                or bool(getattr(_cfg_rules, 'custom_rules', None))
+            )
+
+        fb_key = (
+            clr, bec, bool(kicad_epsilon), npth_clearance_override,
+            id(net_clearances), id(config),
+        )
+
+        def _get_fallback():
+            if self._pending_numpy_invalidation or self._graphic_ties_dirty:
+                if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                    pcb_data._foreign_seg_arr_cache = None
+                if hasattr(pcb_data, '_gopn_cache'):
+                    pcb_data._gopn_cache = None
+                self._exact_fallback_cache.clear()
+                self._pending_numpy_invalidation = False
+            fn = self._exact_fallback_cache.get(fb_key)
+            if fn is None:
+                fn = _make_exact_segment_clearance_checker(
+                    pcb_data, clearance=clr, net_clearances=net_clearances,
+                    board_edge_clearance=bec, config=config,
+                    kicad_epsilon=kicad_epsilon,
+                    npth_clearance_override=npth_clearance_override,
+                )
+                self._exact_fallback_cache[fb_key] = fn
+            return fn
+
+        if not self.available or self._idx is None or kicad_epsilon or _cfg_unbounded:
+            # Delegate dynamically so sync_from_pcb() invalidations refresh already-issued
+            # checkers (Codex R3 P1 #2).
+            return lambda x1, y1, x2, y2, layer, net_id, w: _get_fallback()(
+                x1, y1, x2, y2, layer, net_id, w
+            )
+
+        npth_clr = (
+            float(npth_clearance_override)
+            if npth_clearance_override is not None
+            else max(clr, NPTH_TO_TRACK_CLEARANCE,
+                     resolve_hole_clearance(pcb_data, config))
+        )
+        edge_clr = max(clr, bec)
+        (
+            foreign_holes, _max_hr, _max_hlc,
+            own_npth,
+            edge_rings, edge_outer, edge_cutouts, board_bounds, slot_caps, rect_bounds,
+        ) = self._get_non_copper_cache(pcb_data)
+        keepout_areas = self._get_keepout_areas(
+            pcb_data, getattr(config, 'keepout_enabled', False)
+        )
+        nets_map = getattr(pcb_data, 'nets', None) or {}
+
+        def _ko_on_layer(kls, layer):
+            if kls is None:
+                return True
+            return (layer in kls or '*.Cu' in kls
+                    or (layer in ('F.Cu', 'B.Cu') and 'F&B.Cu' in kls))
+
+        def clears(x1, y1, x2, y2, layer, net_id, w):
+            if not self.available or self._idx is None:
+                return _get_fallback()(x1, y1, x2, y2, layer, net_id, w)
+
+            eff = max(clr, net_clearances.get(net_id, clr)) if net_clearances else clr
+            if _has_layer_clr:
+                eff = config.layer_clearance(layer, eff)
+            eff_nc_active = not (_layer_clrs and layer in _layer_clrs)
+
+            hw = w * 0.5
+            sr = eff + hw + 0.5
+            # Re-read live maxima if rule maps are non-empty so in-place rule
+            # tightening cannot be missed by a live checker (Codex R2 P2 #3).
+            _nc_now = max(net_clearances.values()) if net_clearances else 0.0
+            _tc_now = max(_trk_clr.values()) if _trk_clr else 0.0
+            verdict = self.fast_copper_verdict(
+                net_id, layer, x1, y1, x2, y2, w, eff, sr,
+                eff_nc_active=eff_nc_active,
+                max_net_clr_override=_nc_now,
+                max_trk_clr_override=_tc_now,
+            )
+            if verdict is False:
+                return False
+            if verdict is None:
+                return _get_fallback()(x1, y1, x2, y2, layer, net_id, w)
+
+            # Fast non-copper checks (holes, board edge + slots, keepouts)
+            minx = x1 if x1 < x2 else x2
+            maxx = x2 if x1 < x2 else x1
+            miny = y1 if y1 < y2 else y2
+            maxy = y2 if y1 < y2 else y1
+
+            # 1. Foreign & own-net NPTH holes
+            hole_req = npth_clr + hw - 1e-4
+            if foreign_holes:
+                nid_i = int(net_id)
+                for (hnid, hax, hay, hbx, hby, hr, hlc, hx0, hy0, hx1, hy1) in foreign_holes:
+                    if hnid == nid_i:
+                        continue
+                    req_h = (hlc if hlc > npth_clr else npth_clr) + hw - 1e-4
+                    if hx1 < minx - req_h or hx0 > maxx + req_h or hy1 < miny - req_h or hy0 > maxy + req_h:
+                        continue
+                    if _scalar_seg_seg_dist(x1, y1, x2, y2, hax, hay, hbx, hby) - hr < req_h:
+                        return False
+            if own_npth:
+                own_list = own_npth.get(int(net_id))
+                if own_list:
+                    for (hax, hay, hbx, hby, hr, hx0, hy0, hx1, hy1) in own_list:
+                        if hx1 < minx - hole_req or hx0 > maxx + hole_req or hy1 < miny - hole_req or hy0 > maxy + hole_req:
+                            continue
+                        if _scalar_seg_seg_dist(x1, y1, x2, y2, hax, hay, hbx, hby) - hr < hole_req:
+                            return False
+
+            # 2. Board edge & NPTH slots
+            edge_req = edge_clr + hw - 1e-4
+            if rect_bounds is not None:
+                rx0, ry0, rx1, ry1 = rect_bounds
+                if not (minx >= rx0 + edge_req and maxx <= rx1 - edge_req
+                        and miny >= ry0 + edge_req and maxy <= ry1 - edge_req):
+                    if (not _point_on_board(x1, y1, edge_outer, edge_cutouts)
+                            or not _point_on_board(x2, y2, edge_outer, edge_cutouts)):
+                        return False
+                    if _segment_to_rings_distance(x1, y1, x2, y2, edge_rings) < edge_req:
+                        return False
+            else:
+                if slot_caps and segment_to_npth_slots_distance(slot_caps, x1, y1, x2, y2) < edge_req:
+                    return False
+                if edge_rings:
+                    if (not _point_on_board(x1, y1, edge_outer, edge_cutouts)
+                            or not _point_on_board(x2, y2, edge_outer, edge_cutouts)):
+                        return False
+                    if _segment_to_rings_distance(x1, y1, x2, y2, edge_rings) < edge_req:
+                        return False
+                elif board_bounds:
+                    bx0, by0, bx1, by1 = board_bounds
+                    if (min(x1 - bx0, bx1 - x1, y1 - by0, by1 - y1) < edge_req
+                            or min(x2 - bx0, bx1 - x2, y2 - by0, by1 - y2) < edge_req):
+                        return False
+
+            # 3. Keepout areas
+            if keepout_areas:
+                margin = eff + hw - 1e-4
+                _nobj = nets_map.get(net_id)
+                _nname = _nobj.name if _nobj is not None else ''
+                for rings, (kx0, ky0, kx1, ky1), kls, nko in keepout_areas:
+                    if not _ko_on_layer(kls, layer):
+                        continue
+                    if nko is not None and not (_nname and _nk_binds(nko, _nname)):
+                        continue
+                    if maxx < kx0 - margin or minx > kx1 + margin or maxy < ky0 - margin or miny > ky1 + margin:
+                        continue
+                    n_samp = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.1) + 1)
+                    for q in range(n_samp + 1):
+                        t = q / n_samp
+                        px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
+                        inside = False
+                        for ring in rings:
+                            if point_in_polygon(px, py, ring):
+                                inside = not inside
+                        if inside:
+                            return False
+                        if any(point_to_polygon_edge_distance(px, py, ring) < margin
+                               for ring in rings):
+                            return False
+            return True
+
+        return clears
+
+
+def make_fast_exact_segment_clearance_checker(
+    pcb_data, *, clearance=0.1, net_clearances=None, board_edge_clearance=0.0,
+    config=None, spatial_adapter=None, kicad_epsilon=False,
+    npth_clearance_override=None
+):
+    """Build an exact segment-clearance checker accelerated by a shared
+    SpatialClearanceAdapter when available (100% parity fallback otherwise)."""
+    if spatial_adapter is None:
+        _nc = net_clearances
+        if _nc is None and config is not None:
+            _nc = getattr(config, 'net_clearances', None)
+        _tc = getattr(config, 'track_clearances', None) if config is not None else None
+        spatial_adapter = SpatialClearanceAdapter(
+            pcb_data,
+            net_clearances=_nc,
+            track_clearances=_tc,
+            base_clearance=clearance,
+            board_edge_clearance=board_edge_clearance,
+            config=config,
+        )
+    if spatial_adapter is not None and spatial_adapter.available:
+        return spatial_adapter.make_exact_checker(
+            pcb_data,
+            clearance=clearance,
+            net_clearances=net_clearances,
+            board_edge_clearance=board_edge_clearance,
+            config=config,
+            kicad_epsilon=kicad_epsilon,
+            npth_clearance_override=npth_clearance_override,
+        )
+    from pcb_modification import _make_exact_segment_clearance_checker
+    return _make_exact_segment_clearance_checker(
+        pcb_data,
+        clearance=clearance,
+        net_clearances=net_clearances,
+        board_edge_clearance=board_edge_clearance,
+        config=config,
+        kicad_epsilon=kicad_epsilon,
+        npth_clearance_override=npth_clearance_override,
+    )
