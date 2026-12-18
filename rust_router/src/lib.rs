@@ -21,6 +21,11 @@ mod dubins;
 mod pose_router;
 mod lane_search;
 mod pair_search;
+mod plan_search;
+mod lattice_route;
+mod ends_kernel;
+mod ends_nbhd;
+mod cage;
 
 pub use clearance_index::SpatialClearanceIndex;
 pub use obstacle_map::{GridObstacleMap, ProximityField};
@@ -459,6 +464,13 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::point_segment_distances, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::poly_keepout_cells, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::component_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_search::plan_search, m)?)?;
+    m.add_function(wrap_pyfunction!(lattice_route::lattice_route, m)?)?;
+    m.add_function(wrap_pyfunction!(cage::cage_test, m)?)?;
+    m.add_function(wrap_pyfunction!(cage::far_cage_test, m)?)?;
+    m.add_class::<lattice_route::LatticeState>()?;
+    m.add_class::<ends_kernel::EndsKernel>()?;
+    m.add_class::<ends_nbhd::EndsNbhd>()?;
     Ok(())
 }
 
