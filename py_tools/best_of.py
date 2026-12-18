@@ -53,6 +53,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,7 @@ import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ROUTE = os.path.join(ROOT, "py_router", "route.py")
+PLAN_TOGETHER = os.path.join(ROOT, "py_router", "plan_together.py")
 SCORE = os.path.join(HERE, "board_score.py")
 CYCLES = os.path.join(HERE, "check_cycles.py")
 
@@ -132,7 +134,8 @@ DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
                     "grid_step=0.05", "via_cost=2000+ordering=original",
                     "grid_step=0.05+clearance=0.15+track=0.15",
                     "via_cost=500+direction_preference_cost=100",
-                    "fanout"]
+                    "fanout",
+                    "plan_together"]
 
 
 def _parse_variant(text):
@@ -198,7 +201,7 @@ _NETCLASS_FLOOR_KEYS = (
     "microvia_drill",
 )
 
-_DRU_SEVERITY_RANK = {"ignore": 0, "warning": 1, "error": 2}
+_DRU_SEVERITY_RANK = {"ignore": 0, "exclusion": 0, "warning": 1, "error": 2}
 
 
 def _is_finite_num(v):
@@ -239,6 +242,15 @@ def _read_dru_floors(board):
                 entry = (float(min_v), sev_rank, layer_clause, cond_src)
                 if key not in out or entry[0] > out[key][0]:
                     out[key] = entry
+            dis = spec.get("disallow")
+            if dis:
+                key = f"dru_disallow:{rname}:{kind}"
+                dis_set = frozenset(str(x).lower() for x in dis)
+                prev = out.get(key)
+                if prev is None:
+                    out[key] = (dis_set, sev_rank, layer_clause, cond_src)
+                else:
+                    out[key] = (prev[0] | dis_set, max(prev[1], sev_rank), layer_clause, cond_src)
     return out, True
 
 
@@ -314,6 +326,15 @@ def _rule_floor_relaxed(input_floors, out_board):
         out_v = out_floors.get(k)
         if out_v is None:
             return 1
+        if k.startswith("dru_disallow:"):
+            # (frozenset(disallowed_items), sev_rank, layer_clause, cond_src)
+            if not isinstance(out_v, tuple) or len(out_v) != 4:
+                return 1
+            if not in_v[0].issubset(out_v[0]):
+                return 1
+            if out_v[1] < in_v[1] or out_v[2] != in_v[2] or out_v[3] != in_v[3]:
+                return 1
+            continue
         if k.startswith("dru:"):
             # (min_val, sev_rank, layer_clause, cond_src)
             if not isinstance(out_v, tuple) or len(out_v) < 4:
@@ -337,10 +358,57 @@ def _rule_floor_relaxed(input_floors, out_board):
     return 0
 
 
+def _split_plan_together_variant(variant):
+    """Parse negotiated-congestion variant specs such as `plan_together`,
+    `plan_together=1`, `plan_together=0+grid_step=0.05`, or
+    `plan_together+track=0.15`.
+
+    Returns `(is_plan_together, had_selector, remaining_route_flags)` where
+    `plan_together=...` is ALWAYS consumed so it never leaks to route.py.
+    """
+    if not variant:
+        return False, False, []
+    parts = [p.strip() for p in variant.split("+") if p.strip()]
+    is_pt = False
+    had_selector = False
+    rest = []
+    for part in parts:
+        norm = part.replace("-", "_")
+        if norm == "plan_together":
+            is_pt = True
+            had_selector = True
+            continue
+        if "=" in norm:
+            k, v = norm.split("=", 1)
+            if k.strip() == "plan_together":
+                had_selector = True
+                vl = v.strip().lower()
+                if vl in ("1", "true", "yes", "on"):
+                    is_pt = True
+                elif vl in ("0", "false", "no", "off"):
+                    is_pt = False
+                else:
+                    raise SystemExit(f"invalid boolean value for plan_together: {v!r}")
+                continue
+        rest.append(part)
+    if not had_selector:
+        return False, False, []
+    flags = []
+    for part in rest:
+        flags.extend(_parse_variant(part))
+    return is_pt, True, flags
+
+
 def _is_slow_variant(variant):
-    """Return True if this arm requests a fine search grid (e.g. grid_step=0.05),
-    placing it in Tier 2 of 2-tier parallel scheduling."""
-    if not variant or variant == "default" or "=" not in variant:
+    """Return True if this arm belongs in Tier 2 of 2-tier parallel scheduling
+    (fine search grid e.g. grid_step=0.05, or negotiated-congestion plan_together
+    arm so clean boards pay zero extra wall time)."""
+    if not variant or variant == "default":
+        return False
+    is_pt, _had, _ = _split_plan_together_variant(variant)
+    if is_pt:
+        return True
+    if "=" not in variant:
         return False
     for part in variant.split("+"):
         if "=" not in part:
@@ -576,7 +644,11 @@ def _expand_layer_costs(board, flags):
     i = flags.index("--layer-costs")
     vals = []
     j = i + 1
-    while j < len(flags) and not flags[j].startswith("--"):
+    while j < len(flags):
+        try:
+            float(flags[j])
+        except ValueError:
+            break
         vals.append(flags[j])
         j += 1
     n = _board_layer_count(board)
@@ -668,7 +740,7 @@ def _copy_siblings(src_board, dst_board, only_missing=False):
         shutil.copyfile(s_path, d_path)
 
 
-def _route(board, flags, out_path, timeout, route_args=None):
+def _route(board, flags, out_path, timeout, route_args=None, script=ROUTE, extra_env=None):
     # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
     # rules (route.py:9341-9349 carries the input's siblings to the output
     # only when the input HAS them). A stale project left at the output path
@@ -692,14 +764,46 @@ def _route(board, flags, out_path, timeout, route_args=None):
     # skipped. Expand a single-value layer_costs arm to the board's own
     # layer count so the arm means the same thing on every board.
     flags = _expand_layer_costs(board, list(route_args or ()) + list(flags))
-    cmd = [sys.executable, ROUTE, board, "--output", out_path] + flags
+    cmd = [sys.executable, script, board, "--output", out_path] + flags
+    env = None
+    if extra_env is not None:
+        env = os.environ.copy()
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = str(v)
+    use_pg = hasattr(os, "killpg")
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env, start_new_session=use_pg,
+    )
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout)
+        proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
+        if use_pg:
+            try:
+                os.killpg(proc.pid, getattr(signal, "SIGKILL", 9))
+            except OSError:
+                proc.kill()
+        else:
+            if sys.platform == "win32":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+            proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
         return False, "timeout"
-    if r.returncode != 0 or not os.path.isfile(out_path):
-        return False, f"exit {r.returncode}"
+    if proc.returncode != 0 or not os.path.isfile(out_path):
+        return False, f"exit {proc.returncode}"
     # Carry any siblings route.py does not rewrite (e.g. .kicad_dru,
     # .design-brief.json) so board_score grades against the full spec (#441).
     _copy_siblings(board, out_path, only_missing=True)
@@ -723,6 +827,9 @@ def _run_arm(idx, total, variant, board, tmp_root, timeout, route_args,
     _copy_siblings(board, staged_in)
 
     src = staged_in
+    script = ROUTE
+    extra_env = None
+    is_pt, had_pt, pt_flags = _split_plan_together_variant(variant)
     if variant == "fanout":
         flags = []
         src = _fanout_chain(staged_in, arm_dir, timeout)
@@ -731,12 +838,19 @@ def _run_arm(idx, total, variant, board, tmp_root, timeout, route_args,
                   f"no BGA or fanout chain failed, skipped", flush=True)
             return (idx, None, variant, "", "no fanout")
         _copy_siblings(staged_in, src, only_missing=True)
+    elif is_pt:
+        flags = pt_flags
+        script = PLAN_TOGETHER
+        extra_env = {"KICAD_PLAN_TOGETHER": "1", "KICAD_PLAN_ONLY": None}
+    elif had_pt:
+        flags = pt_flags
     else:
         flags = _parse_variant(variant)
 
     out = os.path.join(arm_dir, "out.kicad_pcb")
     print(f"[{idx+1}/{total}] {variant} ...", flush=True)
-    ok, why = _route(src, flags, out, timeout, route_args=route_args)
+    ok, why = _route(src, flags, out, timeout, route_args=route_args,
+                     script=script, extra_env=extra_env)
     if not ok:
         print(f"    {variant}: route failed ({why})", flush=True)
         return (idx, None, variant, out, why)
@@ -762,12 +876,17 @@ def main(argv=None):
                     help="keep every variant's board + siblings here for inspection")
     ap.add_argument("--no-tiered", action="store_true",
                     help="run all arms together instead of 2-tier fast-first scheduling")
+    ap.add_argument("--include-plan-together", action="store_true",
+                    help="ensure the negotiated-congestion plan_together Tier-2 arm is included")
     ap.add_argument("--allow-relaxed-rules", action="store_true",
                     help="allow rule-relaxed arms to beat non-relaxed arms when blocking is lower")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.board):
         raise SystemExit(f"no such board: {args.board}")
+    args.variants = list(args.variants)
+    if args.include_plan_together and not any(_split_plan_together_variant(v)[0] for v in args.variants):
+        args.variants.append("plan_together")
     if args.jobs is None:
         _cores = max(1, (os.cpu_count() or 2) - 2)
         args.jobs = max(1, min(len(args.variants), _cores))
@@ -819,7 +938,7 @@ def main(argv=None):
             )
             if tier1_clean:
                 print(f"Tier 1 achieved blocking=0 (rule_relaxed=0, mounting_holes=0); "
-                      f"skipping {len(tier2)} slow fine-grid arm(s)", flush=True)
+                      f"skipping {len(tier2)} Tier-2 arm(s) (fine-grid / plan_together)", flush=True)
             else:
                 raw_results.extend(_run_batch(tier2, total))
                 raw_results.sort(key=lambda r: r[0])
@@ -852,6 +971,15 @@ def main(argv=None):
         # .kicad_dru, .kicad_prl, .design-brief.json) so the winner ships with
         # its full DRC floor, custom rules, and brief (#441).
         _copy_siblings(best[2], args.out)
+        # Remove destination-only stale siblings (e.g. an older board .kicad_dru)
+        _sb = os.path.splitext(best[2])[0]
+        _db = os.path.splitext(args.out)[0]
+        for _ext in _sibling_exts():
+            if not os.path.isfile(_sb + _ext) and os.path.isfile(_db + _ext):
+                try:
+                    os.remove(_db + _ext)
+                except FileNotFoundError:
+                    pass
         print(f"winner: {best[1]} (score={best[0]}) -> {args.out}")
 
         if args.keep:
@@ -862,6 +990,14 @@ def main(argv=None):
                     dst = os.path.join(args.keep, safe_name + ".kicad_pcb")
                     shutil.copyfile(path, dst)
                     _copy_siblings(path, dst)
+                    _ksb = os.path.splitext(path)[0]
+                    _kdb = os.path.splitext(dst)[0]
+                    for _ext in _sibling_exts():
+                        if not os.path.isfile(_ksb + _ext) and os.path.isfile(_kdb + _ext):
+                            try:
+                                os.remove(_kdb + _ext)
+                            except FileNotFoundError:
+                                pass
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
