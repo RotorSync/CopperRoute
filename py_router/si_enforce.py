@@ -18,6 +18,8 @@ import math
 import os as _si_os
 import re
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -1059,6 +1061,120 @@ def mounting_hole_keepout_stamp(obstacles, pcb_data, net_id: int, config):
             fn(*args)
 
 
+def via_violates_mounting_hole(pcb_data, net_id: int, x: float, y: float,
+                               via_size: float, config=None) -> bool:
+    """True if a via at (x, y) with diameter via_size intrudes on any mounting hole's screw ring."""
+    if pcb_data is None or not mounting_hole_keepouts_enabled():
+        return False
+    holes = _cached_mounting_holes(pcb_data)
+    if not holes:
+        return False
+    from mounting_holes import reach as _mh_reach
+    vr = float(via_size or 0.0) * 0.5
+    for h in holes:
+        if net_id in h.nets:
+            continue
+        if math.hypot(x - h.x, y - h.y) < _mh_reach(h.drill) + vr - 1e-6:
+            return True
+    return False
+
+
+def _point_inside_own_pad(pcb_data, net_id: int, x: float, y: float, layer: str) -> bool:
+    """True if (x, y) lies within an own-net pad's actual rotated body on `layer`."""
+    for pad in (pcb_data.pads_by_net.get(net_id, []) or []):
+        pl = pad.layers or []
+        if layer and layer not in pl and "*.Cu" not in pl:
+            continue
+        hx = float(pad.size_x or 0.0) * 0.5 + 1e-3
+        hy = float(pad.size_y or 0.0) * 0.5 + 1e-3
+        rx = x - pad.global_x
+        ry = y - pad.global_y
+        shape = getattr(pad, "shape", "")
+        if shape == "circle":
+            if math.hypot(rx, ry) <= max(hx, hy):
+                return True
+            continue
+        rot_deg = float(getattr(pad, "rotation", 0.0) or 0.0)
+        if rot_deg:
+            rad = math.radians(-rot_deg)
+            c, s = math.cos(rad), math.sin(rad)
+            lx = rx * c - ry * s
+            ly = rx * s + ry * c
+        else:
+            lx, ly = rx, ry
+        if shape == "oval":
+            if hx >= hy:
+                cap_r = hy
+                straight = max(0.0, hx - cap_r)
+                dx_c = max(0.0, abs(lx) - straight)
+                if math.hypot(dx_c, ly) <= cap_r:
+                    return True
+            else:
+                cap_r = hx
+                straight = max(0.0, hy - cap_r)
+                dy_c = max(0.0, abs(ly) - straight)
+                if math.hypot(lx, dy_c) <= cap_r:
+                    return True
+        else:
+            if abs(lx) <= hx and abs(ly) <= hy:
+                return True
+    return False
+
+
+def segment_violates_mounting_hole(pcb_data, net_id: int,
+                                   x1: float, y1: float, x2: float, y2: float,
+                                   width: float, layer: str = "", config=None) -> bool:
+    """True if any part of a trace segment outside own-net pads intrudes on any mounting hole's screw ring."""
+    if pcb_data is None or not mounting_hole_keepouts_enabled():
+        return False
+    holes = _cached_mounting_holes(pcb_data)
+    if not holes:
+        return False
+    from mounting_holes import reach as _mh_reach
+    hw = float(width or 0.0) * 0.5
+    dx, dy = x2 - x1, y2 - y1
+    seg_len = math.hypot(dx, dy)
+    seg_len_sq = dx * dx + dy * dy
+    for h in holes:
+        if net_id in h.nets:
+            continue
+        thresh = _mh_reach(h.drill) + hw - 1e-6
+        if seg_len_sq <= 1e-12:
+            if math.hypot(x1 - h.x, y1 - h.y) < thresh:
+                if not _point_inside_own_pad(pcb_data, net_id, x1, y1, layer):
+                    return True
+            continue
+        # Exact continuous intersection interval [t_lo, t_hi] of segment with disk(h, thresh).
+        fx = x1 - h.x
+        fy = y1 - h.y
+        a = seg_len_sq
+        b = 2.0 * (fx * dx + fy * dy)
+        c = fx * fx + fy * fy - thresh * thresh
+        disc = b * b - 4.0 * a * c
+        if disc <= 0.0:
+            continue
+        sd = math.sqrt(disc)
+        t_lo = max(0.0, (-b - sd) / (2.0 * a))
+        t_hi = min(1.0, (-b + sd) / (2.0 * a))
+        if t_hi <= t_lo + 1e-12:
+            continue
+        # Sample exact interval endpoints + <=0.01mm dense interior points so
+        # even sub-0.03mm protrusions past a pad edge inside the ring are caught.
+        span_mm = (t_hi - t_lo) * seg_len
+        n_steps = max(8, int(math.ceil(span_mm / 0.01)))
+        eps_t = min(1e-5, (t_hi - t_lo) * 0.01)
+        ts = [t_lo + eps_t, t_hi - eps_t] + [
+            t_lo + (t_hi - t_lo) * (k / float(n_steps)) for k in range(n_steps + 1)
+        ]
+        for t in ts:
+            px = x1 + t * dx
+            py = y1 + t * dy
+            if math.hypot(px - h.x, py - h.y) < thresh:
+                if not _point_inside_own_pad(pcb_data, net_id, px, py, layer):
+                    return True
+    return False
+
+
 def register_mounting_hole_keepouts(pcb_data, config) -> int:
     """Register in-memory screw-head keepout polygons on board_info.keepouts for
     un-netted mounting holes (no hole.nets and no pre-existing pads inside ring),
@@ -1119,6 +1235,30 @@ def register_mounting_hole_keepouts(pcb_data, config) -> int:
 # ---------------------------------------------------------------------------
 
 _DEFAULT_REF_PLANE_COST_MM = 0.6
+
+
+_RELAX_REF_PLANE: ContextVar[bool] = ContextVar("_wt5_relax_ref_plane", default=False)
+
+
+def ref_plane_penalties_relaxed() -> bool:
+    """True inside an active retry/rescue soft reference-plane relaxation scope."""
+    return bool(_RELAX_REF_PLANE.get())
+
+
+@contextmanager
+def relax_ref_plane_penalties(enabled: bool = True):
+    """Temporarily relax soft reference-plane penalties (layer costs + void/slot field).
+
+    Hard mounting-hole keepout rings and aggressor/victim SI fields stay active.
+    """
+    if not enabled:
+        yield
+        return
+    token = _RELAX_REF_PLANE.set(True)
+    try:
+        yield
+    finally:
+        _RELAX_REF_PLANE.reset(token)
 
 
 def ref_plane_avoid_enabled() -> bool:
@@ -1544,7 +1684,7 @@ def _dynamic_ref_slot_field(pcb_data, config, cost_mm: float,
 def compute_reference_plane_field(pcb_data, config, net_id: int,
                                   classes=None) -> np.ndarray:
     """Return (N, 4) int32 [layer_idx, gx, gy, cost] soft penalty for reference-plane voids/splits."""
-    if not ref_plane_avoid_enabled():
+    if not ref_plane_avoid_enabled() or ref_plane_penalties_relaxed():
         return np.empty((0, 4), dtype=np.int32)
     # Fine-grid local rescue passes (e.g. 0.025 / 0.0125 mm) are short desperation
     # hops where a board-wide SI ref-plane soft penalty grid explodes O(1/gs^2).
@@ -1626,7 +1766,7 @@ def effective_ref_plane_layer_costs(pcb_data, config, net_id: int) -> List[int]:
     never blocks a layer (purely soft cost), and never penalizes a pour's own net.
     """
     base = list(config.get_layer_costs())
-    if not ref_plane_avoid_enabled() or pcb_data is None:
+    if not ref_plane_avoid_enabled() or ref_plane_penalties_relaxed() or pcb_data is None:
         return base
     pos_costs = [c for c in base if c >= 0]
     if len(pos_costs) < 2 or len(set(pos_costs)) > 1:
@@ -1655,6 +1795,20 @@ def effective_ref_plane_layer_costs(pcb_data, config, net_id: int) -> List[int]:
             unpoured_idxs.append(i)
     if not poured_idxs or not unpoured_idxs:
         return base
+
+    # On 4L+ boards with pours on nearly every layer (e.g. F.Cu unpoured,
+    # In1.Cu/In2.Cu internal planes, and B.Cu outer GND flood), elevating all
+    # poured layers to 3.5x starves routing down to a single 1.0x layer.
+    # Exempt outer poured layer(s) (F.Cu/B.Cu) when internal poured planes
+    # exist so signals retain two outer routing layers while internal reference
+    # planes stay protected.
+    if len(pos_costs) >= 4 and len(unpoured_idxs) < 2:
+        outer_names = {"F.Cu", "B.Cu"}
+        internal_poured = [i for i in poured_idxs if config.layers[i] not in outer_names]
+        outer_poured = [i for i in poured_idxs if config.layers[i] in outer_names]
+        if internal_poured and outer_poured:
+            poured_idxs = internal_poured
+            unpoured_idxs = unpoured_idxs + outer_poured
 
     min_unpoured = min(base[i] for i in unpoured_idxs)
     target_poured = int(round(max(1000, min_unpoured) * floor_mult))

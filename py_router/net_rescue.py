@@ -1121,6 +1121,20 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
                   pending_pad_nets=None, deadline=None, cancel_check=None,
                   fit_gap=False):
+    from si_enforce import relax_ref_plane_penalties
+    from single_ended_routing import fine_grid_rescue_search
+    with relax_ref_plane_penalties(), fine_grid_rescue_search():
+        return _attempt_edge_impl(
+            pcb_data, net_id, gap, config, net_clearances,
+            strict_endpoints=strict_endpoints, island_points=island_points,
+            pending_pad_nets=pending_pad_nets, deadline=deadline,
+            cancel_check=cancel_check, fit_gap=fit_gap)
+
+
+def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
+                       strict_endpoints: bool = False, island_points=None,
+                       pending_pad_nets=None, deadline=None, cancel_check=None,
+                       fit_gap=False):
     """Try to route one gap inside a scoped window. Returns (result, cfg_used)
     or (None, None). Routes through free space only - no rip-up.
 
@@ -2883,6 +2897,15 @@ def _escalation_ladder(config, pcb_data, net_id):
 
 def _attempt_net_at_geometry(pcb_data, net_id, cfg, net_clearances,
                              cancel_check=None):
+    from si_enforce import relax_ref_plane_penalties
+    from single_ended_routing import fine_grid_rescue_search
+    with relax_ref_plane_penalties(), fine_grid_rescue_search():
+        return _attempt_net_at_geometry_impl(
+            pcb_data, net_id, cfg, net_clearances, cancel_check=cancel_check)
+
+
+def _attempt_net_at_geometry_impl(pcb_data, net_id, cfg, net_clearances,
+                                  cancel_check=None):
     """One escalation rung: a BOARD-GLOBAL obstacle map rebuilt at the rung's
     geometry (a smaller width/via gains nothing on the run's shared map --
     its inflation is baked at the run geometry, the #371 lesson), then the
@@ -2916,6 +2939,26 @@ def _attempt_net_at_geometry(pcb_data, net_id, cfg, net_clearances,
     failed_gaps = set()
     attempts = 0
     num, comp_points, comp_pads = _net_component_info(pcb_data, net_id)
+    try:
+        return _attempt_net_at_geometry_loop(
+            pcb_data, net_id, cfg, obstacles, edge_results, failed_gaps,
+            num, comp_points, comp_pads, cancel_check)
+    except Exception:
+        for _er in reversed(edge_results):
+            try:
+                remove_route_from_pcb_data(pcb_data, _er)
+            except Exception:
+                pass
+        raise
+
+
+def _attempt_net_at_geometry_loop(pcb_data, net_id, cfg, obstacles,
+                                  edge_results, failed_gaps,
+                                  num, comp_points, comp_pads, cancel_check):
+    from pcb_modification import add_route_to_pcb_data, remove_route_from_pcb_data
+    from single_ended_routing import route_net_with_obstacles
+    from connectivity import get_net_endpoints_anchor_split
+    attempts = 0
     while attempts < defaults.RESCUE_MAX_EDGES_PER_NET and num > 1:
         if cancel_check and cancel_check():
             break
@@ -2954,17 +2997,18 @@ def _attempt_net_at_geometry(pcb_data, net_id, cfg, net_clearances,
         if not result or result.get('failed'):
             failed_gaps.add(key)
             continue
+        edge_results.append(result)
         add_route_to_pcb_data(pcb_data, result, debug_lines=cfg.debug_lines)
         num_after, comp_points, comp_pads = _net_component_info(pcb_data,
                                                                 net_id)
         if num_after >= num:
-            # The route joined nothing new (authoritative check) - undo.
+            # The route joined nothing new (authoritative check) - undo before popping.
             remove_route_from_pcb_data(pcb_data, result)
+            edge_results.pop()
             num, comp_points, comp_pads = _net_component_info(pcb_data, net_id)
             failed_gaps.add(key)
             continue
         num = num_after
-        edge_results.append(result)
     return edge_results, num <= 1
 
 
