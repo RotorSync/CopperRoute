@@ -719,7 +719,15 @@ def stitch_return_vias(
             )
         return anchor_cache[rnid]
 
+    _pair_clr_cache: Dict[Tuple[int, int, Optional[str]], float] = {}
+    _pair_clr_all_layers_cache: Dict[Tuple[int, int], float] = {}
+    _pad_pclr_cache: Dict[Tuple[int, int], float] = {}
+
     def _pair_clearance_for(rnid: int, other_nid: int, layer: Optional[str] = None) -> float:
+        ck = (rnid, other_nid, layer)
+        cached = _pair_clr_cache.get(ck)
+        if cached is not None:
+            return cached
         base_clr, ncl = _pair_floor(eff_cfg, rnid, layer)
         other_c = ncl.get(other_nid, base_clr) if ncl else base_clr
         c = max(base_clr, other_c)
@@ -737,6 +745,16 @@ def stitch_return_vias(
                     pass
             except Exception:
                 pass
+        _pair_clr_cache[ck] = c
+        return c
+
+    def _pair_clearance_all_layers(rnid: int, other_nid: int) -> float:
+        ck = (rnid, other_nid)
+        cached = _pair_clr_all_layers_cache.get(ck)
+        if cached is not None:
+            return cached
+        c = max(_pair_clearance_for(rnid, other_nid, L) for L in copper_layers)
+        _pair_clr_all_layers_cache[ck] = c
         return c
 
     # Routable layers for tie stubs (respects negative forbidden layer_costs!)
@@ -848,21 +866,25 @@ def stitch_return_vias(
                 req = max(ov.size / 2.0 + r_cu + 0.05,
                           ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
             else:
-                pclr = max(_pair_clearance_for(rnid, ov.net_id, L) for L in copper_layers)
+                pclr = _pair_clearance_all_layers(rnid, ov.net_id)
                 req = max(ov.size / 2.0 + r_cu + pclr,
                           ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
             if d2 < req * req:
                 return False
 
         # 5. All pads (per-layer pair clearance, clearance-aware bounding check, drills)
-        for pad, pnid, pl, is_npth, cap, pr, local_clr in all_pads_info:
-            if pl and pnid != rnid:
-                pclr_pad = max(
-                    max(_pair_clearance_for(rnid, pnid, L) for L in pl),
-                    local_clr,
-                )
-            else:
-                pclr_pad = max(base_clr, local_clr)
+        for _pidx, (pad, pnid, pl, is_npth, cap, pr, local_clr) in enumerate(all_pads_info):
+            _pk = (rnid, _pidx)
+            pclr_pad = _pad_pclr_cache.get(_pk)
+            if pclr_pad is None:
+                if pl and pnid != rnid:
+                    pclr_pad = max(
+                        max(_pair_clearance_for(rnid, pnid, L) for L in pl),
+                        local_clr,
+                    )
+                else:
+                    pclr_pad = max(base_clr, local_clr)
+                _pad_pclr_cache[_pk] = pclr_pad
             max_r = pr + r_cu + max(pclr_pad, npth_hole_clr, h2h_clr) + 0.5
             if abs(vx - pad.global_x) > max_r or abs(vy - pad.global_y) > max_r:
                 continue
@@ -1011,9 +1033,34 @@ def stitch_return_vias(
                         chosen = (qx, qy, None)
                         break
 
+        from geometry_utils import point_to_segment_distance as _p2sd_cyc
+        def _via_creates_nonpoured_cycle(vx: float, vy: float) -> bool:
+            if pour_layers:
+                return False
+            touched_layers = set()
+            for sg in getattr(norm_pcb, "segments", None) or ():
+                if sg.net_id != rnid or getattr(sg, "graphic", False):
+                    continue
+                sw = (sg.width or 0.2) / 2.0
+                r_hit = r_cu + sw + 0.02
+                d_a = math.hypot(vx - sg.start_x, vy - sg.start_y)
+                d_b = math.hypot(vx - sg.end_x, vy - sg.end_y)
+                # Both endpoints inside the new via barrel turns sg into a self-loop
+                if d_a <= r_hit and d_b <= r_hit:
+                    return True
+                # Touching same-net tracks on >1 layer closes a layer-to-layer loop
+                if min(d_a, d_b) <= r_hit or _p2sd_cyc(
+                        vx, vy, sg.start_x, sg.start_y, sg.end_x, sg.end_y) <= r_hit:
+                    touched_layers.add(sg.layer)
+                    if len(touched_layers) > 1:
+                        return True
+            return False
+
         # Strategy 2: Additive via directly on a CONNECTED same-net GND segment
         if chosen is None and not poured_only and conn_s:
             for qx, qy in _on_track_candidates(sv.x, sv.y, rnid, conn_s, min_d, dist_max):
+                if _via_creates_nonpoured_cycle(qx, qy):
+                    continue
                 if _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
                     chosen = (qx, qy, None)
                     break
@@ -1025,6 +1072,8 @@ def stitch_return_vias(
                 clearance=eff_base_clr + _SAFETY_MM,
             )
             for qx, qy in _radial_candidates(sv.x, sv.y, min_d, dist_max):
+                if _via_creates_nonpoured_cycle(qx, qy):
+                    continue
                 if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
                     continue
                 if not tie_layers:

@@ -384,6 +384,53 @@ def beautify_stub_repair(pcb_data,
         or ['F.Cu', 'B.Cu']
     )
     extra_foreign = defaultdict(list)
+    from check_drc import filled_graphic_shapes as _bsr_fg_shapes
+    from geometry_utils import segment_to_segment_distance as _bsr_s2s
+    _unnetted_fg_by_layer = defaultdict(list)
+    for _sh in _bsr_fg_shapes(pcb_data):
+        if _sh.net_id == 0:
+            _unnetted_fg_by_layer[_sh.layer].append(_sh)
+
+    def _seg_hits_filled_shape(_ns, _sh, margin):
+        gx0, gy0, gx1, gy1 = _sh._bbox
+        sx0 = min(_ns.start_x, _ns.end_x) - margin
+        sy0 = min(_ns.start_y, _ns.end_y) - margin
+        sx1 = max(_ns.start_x, _ns.end_x) + margin
+        sy1 = max(_ns.start_y, _ns.end_y) + margin
+        if sx0 > gx1 or sx1 < gx0 or sy0 > gy1 or sy1 < gy0:
+            return False
+        if _sh.contains(_ns.start_x, _ns.start_y) or _sh.contains(_ns.end_x, _ns.end_y):
+            return True
+        ring = _sh.ring
+        n_r = len(ring)
+        for _ri in range(n_r):
+            ax, ay = ring[_ri]
+            bx, by = ring[(_ri + 1) % n_r]
+            if _bsr_s2s(_ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y,
+                        ax, ay, bx, by) < margin:
+                return True
+        return False
+
+    def _increases_unnetted_graphic_hits(layer, old_segs_list, new_segs_list, pad_margin):
+        shapes = _unnetted_fg_by_layer.get(layer)
+        if not shapes:
+            return False
+        def _hit_count(slist):
+            cnt = 0
+            for _s in slist:
+                m = pad_margin + (_s.width or 0.2) / 2.0
+                for _sh in shapes:
+                    if _seg_hits_filled_shape(_s, _sh, m):
+                        cnt += 1
+            return cnt
+        return _hit_count(new_segs_list) > _hit_count(old_segs_list)
+
+    import os as _os_bsr, sys as _sys_bsr
+    _pt_dir_bsr = _os_bsr.path.join(
+        _os_bsr.path.dirname(_os_bsr.path.dirname(_os_bsr.path.abspath(__file__))), 'py_tools')
+    if _pt_dir_bsr not in _sys_bsr.path:
+        _sys_bsr.path.append(_pt_dir_bsr)
+    from check_cycles import net_cyclomatic as _bsr_net_cyclomatic
 
     def _is_prot(s):
         return (getattr(s, 'graphic', False) or is_immutable_copper(s)
@@ -609,6 +656,7 @@ def beautify_stub_repair(pcb_data,
         before_via_sup = None
         before_strict_n = None
         before_soft_pairs = None
+        before_cyc = None
 
         for rem_list, anchor_A, orig_poly in attempts:
             ax, ay = anchor_A
@@ -1098,6 +1146,12 @@ def beautify_stub_repair(pcb_data,
                             before_strict_n = len(_m_before.greedy()[0]) if _m_before.valid else 0
                         if len(_m_after.greedy()[0]) > before_strict_n:
                             continue
+                if _increases_unnetted_graphic_hits(layer, rem_list, nsegs, nom_clr + 0.02):
+                    continue
+                if before_cyc is None:
+                    before_cyc = _bsr_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)[0]
+                if _bsr_net_cyclomatic(trial_net_segs, vias_nid, pads_nid)[0] > before_cyc:
+                    continue
                 chosen_rem = rem_list
                 chosen_add = nsegs
                 break

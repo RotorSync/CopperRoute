@@ -4774,7 +4774,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # run (_late_strict_collapse1063), never here -- the plane finalize
         # and the reconciliation route around this copper, and collapsing it
         # first steered their rip/reroute (cparti_fpga 6 open nets -> 15).
-        strict_collapse=False)
+        strict_collapse=False,
+        stitch_return=False)
     # The cleanup pipeline MOVES and STRIPS copper -- nudge_grazing_octolinear /
     # _microshift / _vias re-bend and shift it, the prunes, sweeps and the #536
     # smoother delete and replace it -- all by mutating pcb_data directly. None

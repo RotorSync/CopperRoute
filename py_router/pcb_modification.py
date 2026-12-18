@@ -4303,6 +4303,15 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                             if _pt_seg_dist(_v.x, _v.y, ks.start_x, ks.start_y, ks.end_x, ks.end_y) <= _vr + kw + tol:
                                 still_linked = True
                                 break
+                    if not still_linked and net_pads:
+                        from connectivity import endpoint_reaches_pad as _erp_sab
+                        for _p in net_pads:
+                            if (_erp_sab(ks.start_x, ks.start_y, kw + tol, (ks.layer,), _p,
+                                         unflashed_hole_only=True)
+                                    or _erp_sab(ks.end_x, ks.end_y, kw + tol, (ks.layer,), _p,
+                                                unflashed_hole_only=True)):
+                                still_linked = True
+                                break
                     if not still_linked:
                         return True
         return False

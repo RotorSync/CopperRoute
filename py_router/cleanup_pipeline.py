@@ -144,6 +144,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                            smooth: bool = False,
                            merge_collinear: bool = True,
                            strict_collapse: bool = True,
+                           stitch_return: bool = True,
                            ) -> CleanupOutcome:
     """Run the post-route cleanup passes in their one canonical order.
 
@@ -1108,6 +1109,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     import dataclasses as _dc_rv
     _rv_env = os.environ.get('KICAD_AUTO_RETURN_VIAS', '1').strip().lower()
     if (_rv_env not in ('0', 'false', 'off', 'no')
+            and stitch_return
             and via_nudge and smooth
             and results is not None
             and _dc_rv.is_dataclass(config)):
