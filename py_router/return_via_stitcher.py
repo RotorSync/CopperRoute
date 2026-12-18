@@ -521,6 +521,7 @@ def stitch_return_vias(
     poured_only: bool = False,
     enabled: Optional[bool] = None,
     verbose: bool = False,
+    time_budget_s: Optional[float] = 15.0,
 ) -> Dict[str, Any]:
     """Place exact-clearance-gated GND return stitching vias near uncovered signal vias."""
     _ = respect_keep_input_copper  # stitcher is strictly additive; never mutates existing copper
@@ -979,6 +980,98 @@ def stitch_return_vias(
             r += 0.20
         return cands
 
+    import time as _rv_time
+    _rv_deadline = (_rv_time.monotonic() + float(time_budget_s)) if (time_budget_s is not None and time_budget_s > 0) else None
+
+    # Pre-index foreign pour zones by net_id + bbox for pour-split protection:
+    # punching a through-hole GND via through a foreign power pour (e.g. VCC on
+    # F.Cu of a 2L board or an inner power plane) must NEVER split that pour.
+    from kicad_parser import pour_zones as _rv_pour_zones
+    from check_connected import check_net_connectivity as _rv_check_conn
+    _all_pours = list(_rv_pour_zones(getattr(norm_pcb, "zones", None) or ()))
+    _pour_layers_by_net: Dict[int, set] = {}
+    _pour_bboxes_by_net: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    for _pz in _all_pours:
+        _pnid = getattr(_pz, "net_id", 0) or 0
+        if _pnid <= 0:
+            continue
+        _pour_layers_by_net.setdefault(_pnid, set()).add(getattr(_pz, "layer", ""))
+        _pts = getattr(_pz, "polygon", None) or ()
+        if _pts:
+            _pxs = [pt[0] for pt in _pts]
+            _pys = [pt[1] for pt in _pts]
+            _pour_bboxes_by_net.setdefault(_pnid, []).append((min(_pxs), min(_pys), max(_pxs), max(_pys)))
+    _foreign_pour_baseline: Dict[int, Tuple[int, int]] = {}
+
+    def _inval_foreign_pour_caches(_zlist):
+        try:
+            delattr(pcb_data, "_plane_fill_models")
+        except AttributeError:
+            pass
+        try:
+            delattr(norm_pcb, "_plane_fill_models")
+        except AttributeError:
+            pass
+        try:
+            import plane_fill_model as _pfm_fp
+            _by_z = getattr(_pfm_fp, "_MODELS_BY_ZONE_ID", None)
+            if isinstance(_by_z, dict):
+                for _zz in _zlist:
+                    _by_z.pop(id(_zz), None)
+        except Exception:
+            pass
+
+    def _foreign_pour_conn(_fnid: int) -> Tuple[int, int]:
+        _fsegs = [sg for sg in pcb_data.segments if sg.net_id == _fnid]
+        _fvias = [vv for vv in pcb_data.vias if vv.net_id == _fnid]
+        _fpads = (getattr(pcb_data, "pads_by_net", None) or {}).get(_fnid, ())
+        _fzones = [zz for zz in _all_pours if zz.net_id == _fnid]
+        _inval_foreign_pour_caches(_fzones)
+        _res = _rv_check_conn(_fnid, _fsegs, _fvias, _fpads, _fzones, pcb_data=pcb_data)
+        return (len(_res.get("disconnected_pads") or ()),
+                int(_res.get("num_components", 0) or 0))
+
+    def _would_split_foreign_pour(vx: float, vy: float, rnid: int, v_size: float, v_drill: float,
+                                  via_layer_pair: List[str], tie_seg: Optional[Segment] = None) -> bool:
+        _hit_fnids = []
+        for _fnid, _bboxes in _pour_bboxes_by_net.items():
+            if _fnid == rnid:
+                continue
+            for _bx0, _by0, _bx1, _by1 in _bboxes:
+                if _bx0 - v_size <= vx <= _bx1 + v_size and _by0 - v_size <= vy <= _by1 + v_size:
+                    _hit_fnids.append(_fnid)
+                    break
+                if tie_seg is not None:
+                    _tm = (tie_seg.width or 0.2) + v_size
+                    if (min(tie_seg.start_x, tie_seg.end_x) - _tm <= _bx1
+                            and max(tie_seg.start_x, tie_seg.end_x) + _tm >= _bx0
+                            and min(tie_seg.start_y, tie_seg.end_y) - _tm <= _by1
+                            and max(tie_seg.start_y, tie_seg.end_y) + _tm >= _by0):
+                        _hit_fnids.append(_fnid)
+                        break
+        if not _hit_fnids:
+            return False
+        for _fnid in _hit_fnids:
+            if _fnid not in _foreign_pour_baseline:
+                _foreign_pour_baseline[_fnid] = _foreign_pour_conn(_fnid)
+        _probe_via = Via(x=vx, y=vy, size=v_size, drill=v_drill,
+                         layers=list(via_layer_pair), net_id=rnid)
+        pcb_data.vias.append(_probe_via)
+        if tie_seg is not None:
+            pcb_data.segments.append(tie_seg)
+        try:
+            for _fnid in _hit_fnids:
+                _b_disc, _b_comp = _foreign_pour_baseline[_fnid]
+                _a_disc, _a_comp = _foreign_pour_conn(_fnid)
+                if _a_disc > _b_disc or _a_comp > _b_comp:
+                    return True
+            return False
+        finally:
+            pcb_data.vias.pop()
+            if tie_seg is not None:
+                pcb_data.segments.pop()
+            _inval_foreign_pour_caches(_all_pours)
+
     uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
 
     placed_vias: List[Via] = []
@@ -988,6 +1081,8 @@ def stitch_return_vias(
     skipped = 0
 
     for sv in uncovered_vias:
+        if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
+            break
         rnid = model.return_net_for(sv)
         if rnid is None:
             skipped += 1
@@ -999,6 +1094,15 @@ def stitch_return_vias(
 
         pour_layers = pours_by_net.get(rnid, [])
         if poured_only and not pour_layers:
+            skipped += 1
+            continue
+        # On a 2-layer board where rnid has a pour on ONLY one layer and the
+        # opposite layer carries a foreign pour (e.g. VCC on F.Cu, GND on B.Cu),
+        # punching a through-hole GND via stitches no second GND plane and only
+        # perforates the opposite power plane.
+        if (len(copper_layers) == 2 and len(pour_layers) == 1
+                and any(_fnid != rnid and (set(_fls) - set(pour_layers))
+                        for _fnid, _fls in _pour_layers_by_net.items())):
             skipped += 1
             continue
 
@@ -1105,6 +1209,9 @@ def stitch_return_vias(
             continue
 
         vx, vy, tie_seg = chosen
+        if _would_split_foreign_pour(vx, vy, rnid, v_size, v_drill, via_layer_pair, tie_seg=tie_seg):
+            skipped += 1
+            continue
         new_via = Via(
             x=vx, y=vy, size=v_size, drill=v_drill,
             layers=list(via_layer_pair), net_id=rnid,
