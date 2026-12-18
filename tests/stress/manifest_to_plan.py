@@ -124,6 +124,10 @@ REFUSED_TOOLS = {
     'route_lanes.py': (
         'routes chosen lanes of an awx bus plan one at a time; the plan format '
         'has no bus step. Run it on the CLI'),
+    'qfn_lattice.py': (
+        "plans and lays an awx radial lattice QFN fanout; the plan's fanout "
+        "step is bga_fanout / qfn_fanout, not this. Run it on the CLI and "
+        "start the plan from its output"),
     'joint_escape.py': (
         'plans and lays one awx escape for every signal ball of an array; the '
         'plan\'s fanout step is bga_fanout / qfn_fanout, not this. Run it on '

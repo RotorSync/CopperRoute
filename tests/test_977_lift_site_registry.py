@@ -103,6 +103,10 @@ REGISTRY = {
                     'reservation stamps, no copper'),
 
     # --- routes without the lift: recorded #908 gaps ----------------------
+    ('py_router/plan_together.py', 'plan_base'): (
+        NO_LIFT, 'multi-net negotiated congestion base map built across planned '
+                 'nets via build_base_obstacle_map(..., via_exact=True); no '
+                 'per-net own-pad lift (DRC-audited before commit)'),
     ('py_router/routing_context.py', 'build_incremental_obstacles'): (
         NO_LIFT, 'phase-3 fast clone of the working map. Its callers that '
                  'route MULTIPOINT taps go through route_multipoint_taps, '

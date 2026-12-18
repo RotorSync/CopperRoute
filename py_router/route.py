@@ -3451,6 +3451,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if relocatable_plane_ids:
             print(f"Tap relocation armed: {len(relocatable_plane_ids)} plane "
                   f"net(s) cached for single-tap surgery")
+    explicit_existing_rippable = set(existing_rippable)
     # Main-pass rip candidacy for PRE-EXISTING nets (0805, design intent):
     # a blocker routed by an EARLIER chain step used to be visible only as a
     # text hint ("the blocking copper belongs to N pre-existing net(s) ...")
@@ -3928,6 +3929,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             'new_vias': _reg_vias.get(nid, []),
             'iterations': 0,
             'is_existing_route': True,
+            'explicit_rip_existing': (nid in explicit_existing_rippable),
         }
         # #585 item 3a (env-gated): pre-existing copper emits track-proximity
         # ghosts like copper routed this run, so an already-routed board

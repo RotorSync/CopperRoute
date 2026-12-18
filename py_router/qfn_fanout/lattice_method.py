@@ -157,8 +157,9 @@ def _board_state_fingerprint(pcb, reference: str, pcb_path: Optional[str] = None
     }
     h.update(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     if pcb_path and os.path.isfile(pcb_path):
+        from copy_board import SIBLING_EXTS
         base = os.path.splitext(pcb_path)[0]
-        for ext in (".kicad_pro", ".kicad_dru"):
+        for ext in SIBLING_EXTS:
             sp = base + ext
             h.update(f"\n--sib:{ext}--\n".encode("utf-8"))
             if os.path.isfile(sp):
@@ -197,7 +198,7 @@ def _resolve_net_class_clearances(pcb, pro: Dict[str, Any]) -> Dict[int, float]:
         for pat in patterns:
             p_str = pat.get("pattern")
             p_cls = pat.get("netclass")
-            if p_str and p_cls in cls_clr and fnmatch.fnmatch(net.name, p_str):
+            if p_str and p_cls in cls_clr and fnmatch.fnmatchcase(net.name, p_str):
                 val = cls_clr[p_cls]
                 if best is None or val > best:
                     best = val

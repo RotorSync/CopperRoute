@@ -2748,7 +2748,7 @@ def _resolve_project_classes(pcb_data, pro):
         for pat in patterns:
             p_str = pat.get("pattern")
             p_cls = pat.get("netclass")
-            if p_str and p_cls and fnmatch.fnmatch(net.name, p_str):
+            if p_str and p_cls and fnmatch.fnmatchcase(net.name, p_str):
                 matched_classes.append(p_cls)
         best_c = None
         best_w = None
@@ -2946,15 +2946,15 @@ def _select_signal_nets(pcb_data, config, overrides=None):
         if not nid or not net.name:
             continue
         nm = net.name
-        if include_globs and not any(fnmatch.fnmatch(nm, pat) for pat in include_globs):
+        if include_globs and not any(fnmatch.fnmatchcase(nm, pat) for pat in include_globs):
             continue
-        if ignore_globs and any(fnmatch.fnmatch(nm, pat) for pat in ignore_globs):
+        if ignore_globs and any(fnmatch.fnmatchcase(nm, pat) for pat in ignore_globs):
             continue
         if nid in poured or nid in power_ids or nm in power_names:
             continue
-        if power_globs and any(fnmatch.fnmatch(nm, pat) for pat in power_globs):
+        if power_globs and any(fnmatch.fnmatchcase(nm, pat) for pat in power_globs):
             continue
-        if nm in diff_names or (diff_globs and any(fnmatch.fnmatch(nm, pat) for pat in diff_globs)):
+        if nm in diff_names or (diff_globs and any(fnmatch.fnmatchcase(nm, pat) for pat in diff_globs)):
             continue
         if nid in net_widths and abs(net_widths[nid] - config.track_width) > 1e-5:
             continue
@@ -3230,6 +3230,7 @@ def plan_and_route_board(
                 "size": v.size,
                 "drill": v.drill,
                 "layers": list(v.layers),
+                "via_type": getattr(v, "via_type", "through"),
                 "net_id": nid,
             })
 

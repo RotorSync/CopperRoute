@@ -275,6 +275,9 @@ def _preexisting_rip_is_restorable(pcb_data, net_id, routed_results,
                       or (n_sv and n_sv.get('is_existing_route')))
         if not is_pre:
             return True
+        if ((p_sv and p_sv.get('explicit_rip_existing'))
+                or (n_sv and n_sv.get('explicit_rip_existing'))):
+            return True
         # rip_up_net assumes a single shared pair result record when ripping a
         # diff pair; if P and N carry distinct result records, rip_up_net saves
         # only one leg while dropping both entries, so decline upfront.
@@ -283,7 +286,7 @@ def _preexisting_rip_is_restorable(pcb_data, net_id, routed_results,
         payload = p_sv
     else:
         sv = routed_results.get(net_id)
-        if sv is None or not sv.get('is_existing_route'):
+        if sv is None or not sv.get('is_existing_route') or sv.get('explicit_rip_existing'):
             return True
         own_ids = [net_id]
         if only_segments:
