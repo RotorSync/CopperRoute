@@ -398,6 +398,9 @@ def test_d1_routed_nets():
     from kicad_parser import parse_kicad_pcb
 
     board = os.path.join(ROOT_DIR, 'carrier_lab/d1.kicad_pcb')
+    if not os.path.exists(board):
+        print("  SKIP: carrier_lab/d1.kicad_pcb not present in public repo")
+        return
     pcb = parse_kicad_pcb(board)
     res = si.classify_board(pcb, board_path=board)
     by_name = {info['name']: info['class'] for nid, info in res.items() if nid != -1}
