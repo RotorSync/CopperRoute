@@ -1530,6 +1530,23 @@ def swap_segment_nets_at_positions(content: str, positions: set,
 
 _SEXPR_TOK_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[()"]')
 
+try:
+    import os as _kw_os
+    import sys as _kw_sys
+    _kw_rust_dir = _kw_os.path.abspath(
+        _kw_os.path.join(_kw_os.path.dirname(__file__), '..', 'rust_router'))
+    if _kw_rust_dir not in _kw_sys.path:
+        _kw_sys.path.insert(0, _kw_rust_dir)
+    from grid_router import (
+        assert_balanced_sexpr_fast as _rust_assert_balanced_sexpr,
+        strip_segments_fast as _rust_strip_segments_fast,
+        strip_vias_fast as _rust_strip_vias_fast,
+    )
+except Exception:
+    _rust_assert_balanced_sexpr = None
+    _rust_strip_segments_fast = None
+    _rust_strip_vias_fast = None
+
 
 def assert_balanced_sexpr(text: str, label: str = 'board'):
     """#523 backstop: refuse to write a structurally broken board.
@@ -1541,6 +1558,14 @@ def assert_balanced_sexpr(text: str, label: str = 'board'):
     worst kind of corruption, invisible to our own checkers.
     Raises ValueError; callers must NOT catch-and-continue.
     """
+    if _rust_assert_balanced_sexpr is not None:
+        ok, depth, in_str = _rust_assert_balanced_sexpr(text)
+        if not ok:
+            raise ValueError(
+                f"{label}: refusing to write structurally broken s-expression "
+                f"(paren depth {depth}, in_string={in_str}) -- a text transform "
+                f"corrupted the board (#523)")
+        return
     depth = 0
     for m in _SEXPR_TOK_RE.finditer(text):
         tok = m.group(0)
@@ -1582,6 +1607,25 @@ def remove_segments_from_content(content: str, segments: List,
     """
     if not segments:
         return content, 0
+
+    if _rust_strip_segments_fast is not None:
+        _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
+                 if net_id_to_name else None)
+        _targets = []
+        for _s in segments:
+            _nid = int(_s.net_id)
+            _nm = _nmap.get(_nid) if _nmap else None
+            _targets.append((
+                float(_s.start_x), float(_s.start_y),
+                float(_s.end_x), float(_s.end_y),
+                str(_s.layer), _nm, _nid,
+            ))
+        _out, _count, _unm_idx = _rust_strip_segments_fast(
+            content, _targets, _nmap, POSITION_DECIMALS)
+        if unmatched_out is not None and _unm_idx:
+            for _i in _unm_idx:
+                unmatched_out.append(segments[_i])
+        return _out, _count
 
     # Net tokens are resolved PER BLOCK, in whichever dialect that block
     # uses -- never from a file-level gate. The #369 A1 gate (match by the
@@ -1702,6 +1746,21 @@ def remove_vias_from_content(content: str, vias: List,
     """
     if not vias:
         return content, 0
+
+    if _rust_strip_vias_fast is not None:
+        _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
+                 if net_id_to_name else None)
+        _targets = []
+        for _v in vias:
+            _nid = int(_v.net_id)
+            _nm = _nmap.get(_nid) if _nmap else None
+            _targets.append((float(_v.x), float(_v.y), _nm, _nid))
+        _out, _count, _unm_idx = _rust_strip_vias_fast(
+            content, _targets, _nmap, POSITION_DECIMALS)
+        if unmatched_out is not None and _unm_idx:
+            for _i in _unm_idx:
+                unmatched_out.append(vias[_i])
+        return _out, _count
 
     # Net tokens resolved PER BLOCK in either dialect -- see the segment
     # twin above for the mixed-dialect hole this closes (#748/#749 boards:

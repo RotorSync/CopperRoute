@@ -514,7 +514,6 @@ def build_single_ended_obstacles(
     # stub surplus, one composition pass)
     from congestion_field import congestion2_rows
     from history_congestion import add_history_source
-    from keep_away import add_keepaway_source
     from global_plan import add_plan_source
     from keep_away import add_keepaway_source
     _c2 = congestion2_rows(config, net_id, routed_net_ids)

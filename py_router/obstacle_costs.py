@@ -6,6 +6,8 @@ and cross-layer track alignment tracking.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+import zlib
 from typing import List, Tuple, Dict, Set
 import numpy as np
 
@@ -503,6 +505,134 @@ _MERGE_MEMO: dict = {}
 _MERGE_MEMO_MAX = 32
 _MERGE_MEMO_BYTES_MAX = 256 * 2 ** 20
 
+# Persistent Rust ProximityField caches (Wave 4A):
+# - _SOURCE_PROX_CACHE: compiles large individual sources (e.g. 500k-1M row
+#   plane-fragility / BGA arrays) into a Rust ProximityField ONCE, pinning the
+#   source array so id(arr) cannot be recycled while cached.
+# - _BASE_PROX_CACHE: maps (num_layers, source_sig) -> (ProximityField, refs,
+#   items_map) for O(1) Arc-shared attachment via merge_base_proximity_field,
+#   plus O(delta) incremental append when new routed nets join the base dict.
+_SOURCE_PROX_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_SOURCE_PROX_CACHE_MAX = 16
+_SOURCE_PROX_MIN_ROWS = 2048
+
+_BASE_PROX_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_BASE_PROX_CACHE_MAX = 8
+_BASE_PROX_CELLS_MAX = 4_000_000
+_LAST_BASE_BY_DICT: "OrderedDict[tuple, tuple]" = OrderedDict()
+_LAST_BASE_BY_DICT_MAX = 8
+
+try:
+    from grid_router import ProximityField as _RustProximityField
+except Exception:
+    _RustProximityField = None
+
+
+def _array_sig(arr: np.ndarray) -> tuple:
+    """Content-aware signature for a proximity array (Codex #14 / R2-P2).
+
+    Read-only arrays key by `(id, shape)` in O(1); writable arrays compute a
+    full-buffer C-speed CRC32 (hardware accelerated on ARM64) so any in-place
+    edit anywhere in the array immediately invalidates cached fields.
+    """
+    if not arr.flags.writeable:
+        return (id(arr), arr.shape, None)
+    buf = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
+    return (id(arr), arr.shape, zlib.crc32(memoryview(buf).cast('B')))
+
+
+def _evict_base_cache_budget():
+    total = sum(entry[0].len() for entry in _BASE_PROX_CACHE.values())
+    evicted_sigs = set()
+    while len(_BASE_PROX_CACHE) > _BASE_PROX_CACHE_MAX or (
+        len(_BASE_PROX_CACHE) > 1 and total > _BASE_PROX_CELLS_MAX
+    ):
+        ev_sig, evicted = _BASE_PROX_CACHE.popitem(last=False)
+        evicted_sigs.add(ev_sig)
+        total -= evicted[0].len()
+    if evicted_sigs:
+        for dk in [k for k, v in _LAST_BASE_BY_DICT.items() if v[1] in evicted_sigs]:
+            _LAST_BASE_BY_DICT.pop(dk, None)
+
+
+def _get_source_proximity_field(num_layers: int, arr: np.ndarray):
+    """Return a cached Rust ProximityField for a single large source array."""
+    asig = _array_sig(arr)
+    key = (num_layers, asig)
+    hit = _SOURCE_PROX_CACHE.get(key)
+    if hit is not None and hit[0] is arr:
+        _SOURCE_PROX_CACHE.move_to_end(key)
+        return hit[1]
+    field = _RustProximityField(num_layers)
+    field.add_rows_batch(arr)
+    _SOURCE_PROX_CACHE[key] = (arr, field)
+    while len(_SOURCE_PROX_CACHE) > _SOURCE_PROX_CACHE_MAX:
+        _SOURCE_PROX_CACHE.popitem(last=False)
+    return field
+
+
+def _get_or_build_base_proximity_field(num_layers: int,
+                                       per_net_costs: Dict,
+                                       non_empty_items: list):
+    """Build, reuse, or incrementally extend a persistent Rust ProximityField
+    for `per_net_costs` in MAX mode.
+
+    - Exact signature hit: O(1) return (zero tile writes, zero vstack).
+    - Incremental append (same dict, all prior (key, arr_sig) pairs unchanged,
+      only new keys added): evicts the superseded generation BEFORE mutating so
+      unshared Arc tiles extend IN-PLACE without cloning 50k tiles (Codex #15).
+    - Subset/rebuild miss: tile-merges cached large-source ProximityFields in
+      Rust and inserts small arrays directly (no Python np.vstack).
+    """
+    item_sigs = [(k, a, _array_sig(a)) for k, a in non_empty_items]
+    sig = (num_layers, tuple(s for _, _, s in item_sigs))
+    hit = _BASE_PROX_CACHE.get(sig)
+    if hit is not None:
+        _BASE_PROX_CACHE.move_to_end(sig)
+        return hit[0]
+
+    # Check if this dict is an incremental append over the last base built for
+    # the same dict object (the common per-net routing progression).
+    dict_key = (id(per_net_costs), num_layers)
+    prev = _LAST_BASE_BY_DICT.get(dict_key)
+    field = None
+    if prev is not None and prev[0] is per_net_costs:
+        prev_sig, prev_items_map, prev_field = prev[1], prev[2], prev[3]
+        if prev_items_map and len(item_sigs) > len(prev_items_map):
+            cur_map = {k: s for k, _, s in item_sigs}
+            if all(cur_map.get(k) == v for k, v in prev_items_map.items()):
+                # Pure append! Evict superseded generation FIRST so strong_count
+                # drops to 1 and Arc::make_mut extends in-place (zero tile copy).
+                _BASE_PROX_CACHE.pop(prev_sig, None)
+                _LAST_BASE_BY_DICT.pop(dict_key, None)
+                field = prev_field
+                del prev, prev_field
+                for k, arr, _ in item_sigs:
+                    if k not in prev_items_map:
+                        if len(arr) >= _SOURCE_PROX_MIN_ROWS:
+                            field.merge_from(
+                                _get_source_proximity_field(num_layers, arr))
+                        else:
+                            field.add_rows_batch(arr)
+
+    if field is None:
+        field = _RustProximityField(num_layers)
+        for _, arr, _ in item_sigs:
+            if len(arr) >= _SOURCE_PROX_MIN_ROWS:
+                field.merge_from(_get_source_proximity_field(num_layers, arr))
+            else:
+                field.add_rows_batch(arr)
+
+    refs = tuple(a for _, a, _ in item_sigs)
+    _BASE_PROX_CACHE[sig] = (field, refs)
+    _evict_base_cache_budget()
+
+    items_map = {k: s for k, _, s in item_sigs}
+    _LAST_BASE_BY_DICT[dict_key] = (per_net_costs, sig, items_map, field, refs)
+    while len(_LAST_BASE_BY_DICT) > _LAST_BASE_BY_DICT_MAX:
+        _LAST_BASE_BY_DICT.popitem(last=False)
+    return field
+
 
 def merge_track_proximity_costs(obstacles: GridObstacleMap,
                                  per_net_costs: Dict[int, np.ndarray],
@@ -541,6 +671,31 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
                   f"(double-merge guard): {sorted(overlap)}")
             ghost_costs = {k: v for k, v in ghost_costs.items()
                            if k not in overlap}
+
+    use_persistent = (
+        _RustProximityField is not None
+        and hasattr(obstacles, 'merge_base_proximity_field')
+        and hasattr(obstacles, 'num_layers')
+    )
+
+    # Fast persistent ProximityField path for MAX mode (default):
+    # per_net_costs (fragility/BGA/routed tracks) attach in O(1) via Arc-shared
+    # persistent ProximityField; small per-net ghost_costs write directly into
+    # the overlay without re-inserting 500k-1M unchanged rows or vstacking.
+    if use_persistent and not env_knobs.PROXIMITY_SUM:
+        base_items = [(k, arr) for k, arr in per_net_costs.items() if len(arr) > 0]
+        ghost_arrays = ([arr for arr in ghost_costs.values() if len(arr) > 0]
+                        if ghost_costs else [])
+        if not base_items and not ghost_arrays:
+            return
+        if base_items:
+            base_field = _get_or_build_base_proximity_field(
+                int(obstacles.num_layers), per_net_costs, base_items)
+            obstacles.merge_base_proximity_field(base_field)
+        for arr in ghost_arrays:
+            obstacles.set_layer_proximity_batch(arr)
+        return
+
     # Concatenate all arrays for efficient batch processing
     arrays_to_merge = [arr for arr in per_net_costs.values() if len(arr) > 0]
     if ghost_costs:
@@ -548,51 +703,27 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
     if not arrays_to_merge:
         return
 
-    # P5 (soft-knobs review): phase-3 and diff-pair paths re-prepare many
-    # times between cache changes; memoize the concatenation keyed on the
-    # cache's identity signature so unchanged caches skip the O(all-nets)
-    # vstack. Exact-behavior: any entry add/replace changes the signature.
-    # KEEPALIVE + BOUNDED. This memo is keyed on id(per_net_costs) and its
-    # signature also mixes id(a) of the member arrays. Bare id() keys are unsafe
-    # in a long-lived process (the GUI): once the keyed dict is garbage
-    # collected, a NEW dict can be allocated at the SAME address, and if the
-    # id-derived signature also collides, this returns ANOTHER run's merged
-    # costs -- silently wrong track-proximity costs, i.e. different routing with
-    # identical inputs. The CLI never sees it (fresh process per step).
-    #
-    # Two guards, both required:
-    #   * store the keyed object (and the arrays) IN the entry, so nothing can
-    #     be freed while its id is a live key -- ids can no longer be recycled
-    #     out from under us;
-    #   * bound the memo, so holding those references cannot grow without limit
-    #     across a long GUI session.
-    # Measured note: this was NOT the eth_tap step-11 divergence (disabling the
-    # memo entirely left it unchanged), but the hazard is real and latent.
     _zone_rects = None
     if env_knobs.PROXIMITY_SUM_MODE == 'zoned' and config is not None:
         _zone_rects = proximity_max_zone_rects(config, GridCoord(config.grid_step))
     key = id(per_net_costs)
-    # The member arrays' ids IN FULL, not a sum of their low bits: two
-    # different compositions summing to the same value would replay the
-    # wrong costs. The entry pins its arrays, so a live id is never reused.
+    num_layers = int(obstacles.num_layers) if use_persistent else 0
     sig = (len(arrays_to_merge),
            sum(len(a) for a in arrays_to_merge),
-           tuple(id(a) for a in arrays_to_merge),
+           tuple(_array_sig(a) for a in arrays_to_merge),
            env_knobs.PROXIMITY_SUM_MODE,
            env_knobs.PROXIMITY_SOFTCAP_ALPHA,
-           tuple(_zone_rects) if _zone_rects else None)
+           tuple(_zone_rects) if _zone_rects else None,
+           num_layers)
     memo = _MERGE_MEMO.get(key)
     if memo is not None and memo[0] == sig:
+        if use_persistent and memo[4] is not None:
+            obstacles.merge_base_proximity_field(memo[4])
+            return
         all_costs = memo[1]
     else:
         all_costs = np.vstack(arrays_to_merge)
         if env_knobs.PROXIMITY_SUM:
-            # Compose the SUM in numpy so the Rust write primitive stays the
-            # idempotent max-insert: pack (layer, gx, gy) into one int64 key,
-            # group, and sum each cell's per-source costs. Output rows are
-            # unique per cell. In 'zoned' mode, cells inside a BGA escape
-            # field take the per-cell MAX instead (mandatory approaches are
-            # not an avoidable crowd).
             _OFF = 1 << 23  # grid coords are well inside +/-2^23
             packed = ((all_costs[:, 0].astype(np.int64) << 48)
                       | ((all_costs[:, 1].astype(np.int64) + _OFF) << 24)
@@ -606,8 +737,6 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
             composed[:, 2] = (uniq & ((1 << 24) - 1)).astype(np.int32) - _OFF
             composed[:, 3] = np.minimum(sums, float(np.iinfo(np.int32).max)).astype(np.int32)
             if env_knobs.PROXIMITY_SUM_MODE == 'softcap':
-                # softcap (#584): per-cell max + alpha*(sum - max) -- the
-                # max-mode floor plus a fraction of the crowd pressure.
                 maxs = np.zeros(len(uniq), dtype=np.int64)
                 np.maximum.at(maxs, inv, all_costs[:, 3].astype(np.int64))
                 a = env_knobs.PROXIMITY_SOFTCAP_ALPHA
@@ -623,16 +752,19 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
                                 & (composed[:, 2] >= y0) & (composed[:, 2] <= y1))
                 composed[in_zone, 3] = maxs[in_zone]
             all_costs = composed
-        # Bound first, then store WITH keepalive refs (see the note above):
-        # per_net_costs and the member arrays are held so their ids cannot be
-        # recycled while this entry is live.
+        composed_field = None
+        if use_persistent:
+            composed_field = _RustProximityField(num_layers)
+            composed_field.add_rows_batch(all_costs)
         if (len(_MERGE_MEMO) >= _MERGE_MEMO_MAX
                 or sum(e[1].nbytes for e in _MERGE_MEMO.values())
                 + all_costs.nbytes > _MERGE_MEMO_BYTES_MAX):
             _MERGE_MEMO.clear()
-        _MERGE_MEMO[key] = (sig, all_costs, per_net_costs, arrays_to_merge)
+        _MERGE_MEMO[key] = (sig, all_costs, per_net_costs, arrays_to_merge, composed_field)
+        if composed_field is not None:
+            obstacles.merge_base_proximity_field(composed_field)
+            return
     obstacles.set_layer_proximity_batch(all_costs)
-
 
 def add_cross_layer_tracks(obstacles: GridObstacleMap, pcb_data: PCBData,
                             config: GridRouteConfig, layer_map: Dict[str, int],

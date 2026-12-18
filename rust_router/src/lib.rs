@@ -13,6 +13,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;  // v0.17.3: return free
 
 mod types;
 mod geometry_kernels;
+mod clearance_index;
+mod sexpr_fast;
 mod obstacle_map;
 mod router;
 mod dubins;
@@ -20,7 +22,8 @@ mod pose_router;
 mod lane_search;
 mod pair_search;
 
-pub use obstacle_map::GridObstacleMap;
+pub use clearance_index::SpatialClearanceIndex;
+pub use obstacle_map::{GridObstacleMap, ProximityField};
 pub use router::GridRouter;
 pub use pose_router::PoseRouter;
 
@@ -441,8 +444,13 @@ fn identify_blocking_obstacles(
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<GridObstacleMap>()?;
+    m.add_class::<ProximityField>()?;
+    m.add_class::<SpatialClearanceIndex>()?;
     m.add_class::<GridRouter>()?;
     m.add_class::<PoseRouter>()?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;
     m.add_function(wrap_pyfunction!(lane_search::lane_search, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;

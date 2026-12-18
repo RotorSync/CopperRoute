@@ -1,6 +1,7 @@
 //! Grid-based obstacle map for PCB routing.
 
 use std::sync::Arc;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use numpy::PyReadonlyArray2;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,6 +18,7 @@ const PROX_TILE_CELLS: usize = 1 << (PROX_TILE_BITS * 2); // 256
 #[derive(Clone)]
 pub struct TiledI32Map {
     tiles: Vec<[i32; PROX_TILE_CELLS]>,
+    tile_coords: Vec<(i32, i32)>,
     index: FxHashMap<u64, u32>,
     count: usize,
     last_key: u64,
@@ -33,6 +35,7 @@ impl TiledI32Map {
     pub fn new() -> Self {
         Self {
             tiles: Vec::new(),
+            tile_coords: Vec::new(),
             index: FxHashMap::default(),
             count: 0,
             last_key: 0,
@@ -94,7 +97,7 @@ impl TiledI32Map {
     }
 
     #[inline]
-    fn ensure_tile(&mut self, tkey: u64) -> usize {
+    fn ensure_tile(&mut self, tkey: u64, tx: i32, ty: i32) -> usize {
         if tkey == self.last_key && self.last_idx != u32::MAX {
             return self.last_idx as usize;
         }
@@ -103,6 +106,7 @@ impl TiledI32Map {
             None => {
                 let idx = self.tiles.len() as u32;
                 self.tiles.push([0i32; PROX_TILE_CELLS]);
+                self.tile_coords.push((tx, ty));
                 self.index.insert(tkey, idx);
                 idx
             }
@@ -117,8 +121,10 @@ impl TiledI32Map {
         if cost <= 0 {
             return;
         }
-        let tkey = Self::tile_key(gx, gy);
-        let t = self.ensure_tile(tkey);
+        let tx = gx >> PROX_TILE_BITS;
+        let ty = gy >> PROX_TILE_BITS;
+        let tkey = pack_xy(tx, ty);
+        let t = self.ensure_tile(tkey, tx, ty);
         let slot = &mut self.tiles[t][Self::slot_of(gx, gy)];
         if *slot == 0 {
             self.count += 1;
@@ -133,8 +139,10 @@ impl TiledI32Map {
         if cost <= 0 {
             return;
         }
-        let tkey = Self::tile_key(gx, gy);
-        let t = self.ensure_tile(tkey);
+        let tx = gx >> PROX_TILE_BITS;
+        let ty = gy >> PROX_TILE_BITS;
+        let tkey = pack_xy(tx, ty);
+        let t = self.ensure_tile(tkey, tx, ty);
         let slot = &mut self.tiles[t][Self::slot_of(gx, gy)];
         if *slot == 0 {
             self.count += 1;
@@ -142,8 +150,55 @@ impl TiledI32Map {
         *slot = slot.saturating_add(cost);
     }
 
+    /// Visit every cell with positive cost in tile order.
+    pub fn for_each_nonzero<F: FnMut(i32, i32, i32)>(&self, mut f: F) {
+        if self.count == 0 {
+            return;
+        }
+        for (ti, tile) in self.tiles.iter().enumerate() {
+            let (tx, ty) = self.tile_coords[ti];
+            let bx = tx << PROX_TILE_BITS;
+            let by = ty << PROX_TILE_BITS;
+            for (slot, &val) in tile.iter().enumerate() {
+                if val > 0 {
+                    let gx = bx | (slot & (PROX_TILE_MASK as usize)) as i32;
+                    let gy = by | (slot >> PROX_TILE_BITS) as i32;
+                    f(gx, gy, val);
+                }
+            }
+        }
+    }
+
+    /// Tile-level max-merge from `other` into `self` (contiguous 256-cell loop).
+    pub fn merge_max_from(&mut self, other: &TiledI32Map) {
+        if other.count == 0 {
+            return;
+        }
+        for (ti, src_tile) in other.tiles.iter().enumerate() {
+            let (tx, ty) = other.tile_coords[ti];
+            let tkey = pack_xy(tx, ty);
+            let dst_idx = self.ensure_tile(tkey, tx, ty);
+            let dst_tile = &mut self.tiles[dst_idx];
+            let mut added = 0usize;
+            for s in 0..PROX_TILE_CELLS {
+                let v = src_tile[s];
+                if v > 0 {
+                    let cur = dst_tile[s];
+                    if cur == 0 {
+                        dst_tile[s] = v;
+                        added += 1;
+                    } else if v > cur {
+                        dst_tile[s] = v;
+                    }
+                }
+            }
+            self.count += added;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.tiles.clear();
+        self.tile_coords.clear();
         self.index.clear();
         self.count = 0;
         self.last_idx = u32::MAX;
@@ -151,6 +206,7 @@ impl TiledI32Map {
 
     pub fn shrink_to_fit(&mut self) {
         self.tiles.shrink_to_fit();
+        self.tile_coords.shrink_to_fit();
         self.index.shrink_to_fit();
     }
 }
@@ -186,7 +242,7 @@ pub struct TiledRefCount {
     tile_coords: Vec<(i32, i32)>, // parallel (tx, ty) for fast iteration
     index: FxHashMap<u64, u32>,
     /// Exact counts > u16::MAX (only populated if a cell exceeds 65,535 stamps).
-    overflow_counts: FxHashMap<u64, u32>,
+    overflow_counts: FxHashMap<u64, u64>,
     count: usize,
     last_key: u64,
     last_idx: u32,
@@ -296,14 +352,14 @@ impl TiledRefCount {
     #[cold]
     fn inc_overflow(&mut self, gx: i32, gy: i32) {
         let key = pack_xy(gx, gy);
-        let e = self.overflow_counts.entry(key).or_insert(u16::MAX as u32);
+        let e = self.overflow_counts.entry(key).or_insert(u16::MAX as u64);
         *e = e.saturating_add(1);
     }
 
     #[cold]
-    fn add_count_overflow(&mut self, gx: i32, gy: i32, old: u16, delta: u32) {
+    fn add_count_overflow(&mut self, gx: i32, gy: i32, old: u16, delta: u64) {
         let key = pack_xy(gx, gy);
-        let e = self.overflow_counts.entry(key).or_insert(old as u32);
+        let e = self.overflow_counts.entry(key).or_insert(old as u64);
         *e = e.saturating_add(delta);
     }
 
@@ -311,7 +367,7 @@ impl TiledRefCount {
     fn dec_at_max(&mut self, tile_idx: usize, slot: usize, gx: i32, gy: i32) {
         let key = pack_xy(gx, gy);
         if let Some(ov) = self.overflow_counts.get_mut(&key) {
-            if *ov > (u16::MAX as u32) + 1 {
+            if *ov > (u16::MAX as u64) + 1 {
                 *ov -= 1;
                 return;
             }
@@ -383,7 +439,7 @@ impl TiledRefCount {
 
     /// Add `delta` to refcount at (gx, gy). Returns true on 0 -> >0 transition.
     #[inline]
-    pub fn add_count(&mut self, gx: i32, gy: i32, delta: u32) -> bool {
+    pub fn add_count(&mut self, gx: i32, gy: i32, delta: u64) -> bool {
         if delta == 0 {
             return false;
         }
@@ -391,8 +447,8 @@ impl TiledRefCount {
         let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
         let tile = &mut self.tiles[t];
         let old = tile.counts[slot];
-        let sum = (old as u32).saturating_add(delta);
-        if sum <= u16::MAX as u32 {
+        let sum = (old as u64).saturating_add(delta);
+        if sum <= u16::MAX as u64 {
             tile.counts[slot] = sum as u16;
         } else {
             tile.counts[slot] = u16::MAX;
@@ -430,6 +486,60 @@ impl TiledRefCount {
             false
         } else {
             false
+        }
+    }
+
+    #[cold]
+    fn sub_count_at_max(&mut self, tile_idx: usize, slot: usize, gx: i32, gy: i32, delta: u64) -> bool {
+        let key = pack_xy(gx, gy);
+        let cur = self.overflow_counts.get(&key).copied().unwrap_or(u16::MAX as u64);
+        if delta >= cur {
+            self.overflow_counts.remove(&key);
+            self.tiles[tile_idx].counts[slot] = 0;
+            self.tiles[tile_idx].mask[slot >> 6] &= !(1u64 << (slot & 63));
+            self.count -= 1;
+            true
+        } else {
+            let rem = cur - delta;
+            if rem <= u16::MAX as u64 {
+                self.overflow_counts.remove(&key);
+                self.tiles[tile_idx].counts[slot] = rem as u16;
+            } else {
+                self.overflow_counts.insert(key, rem);
+            }
+            false
+        }
+    }
+
+    /// Subtract `delta` from refcount at (gx, gy), saturating at 0.
+    /// Returns true iff the cell transitioned from >0 to 0.
+    #[inline]
+    pub fn sub_count(&mut self, gx: i32, gy: i32, delta: u64) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let t = match self.find_tile(gx >> REF_TILE_BITS, gy >> REF_TILE_BITS) {
+            Some(idx) => idx,
+            None => return false,
+        };
+        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+        let tile = &mut self.tiles[t];
+        let old = tile.counts[slot];
+        if old == 0 {
+            return false;
+        }
+        if old < u16::MAX {
+            if delta >= old as u64 {
+                tile.counts[slot] = 0;
+                tile.mask[slot >> 6] &= !(1u64 << (slot & 63));
+                self.count -= 1;
+                true
+            } else {
+                tile.counts[slot] = old - (delta as u16);
+                false
+            }
+        } else {
+            self.sub_count_at_max(t, slot, gx, gy, delta)
         }
     }
 
@@ -577,7 +687,7 @@ impl TiledRefCount {
 
     /// Visit every cell with refcount > 0 via 4-word bitmask scan.
     #[inline]
-    pub fn for_each_set<F: FnMut(i32, i32, u32)>(&self, mut f: F) {
+    pub fn for_each_set<F: FnMut(i32, i32, u64)>(&self, mut f: F) {
         if self.count == 0 {
             return;
         }
@@ -595,9 +705,9 @@ impl TiledRefCount {
                     let gy = base_y | ((slot >> REF_TILE_BITS) as i32);
                     let raw = tile.counts[slot];
                     let cnt = if raw == u16::MAX && has_ov {
-                        self.overflow_counts.get(&pack_xy(gx, gy)).copied().unwrap_or(u16::MAX as u32)
+                        self.overflow_counts.get(&pack_xy(gx, gy)).copied().unwrap_or(u16::MAX as u64)
                     } else {
-                        raw as u32
+                        raw as u64
                     };
                     f(gx, gy, cnt);
                 }
@@ -975,6 +1085,105 @@ impl BlockedBitmap {
     }
 }
 
+/// Persistent Arc-backed per-layer proximity field for zero-copy attachment
+/// onto `GridObstacleMap` (eliminates re-inserting 500k-1M unchanged static/
+/// fragility/track proximity rows on every net prepare).
+#[pyclass]
+pub struct ProximityField {
+    #[pyo3(get)]
+    pub num_layers: usize,
+    pub(crate) layers: Arc<Vec<TiledI32Map>>,
+}
+
+#[pymethods]
+impl ProximityField {
+    #[new]
+    pub fn new(num_layers: usize) -> Self {
+        Self {
+            num_layers,
+            layers: Arc::new((0..num_layers).map(|_| TiledI32Map::new()).collect()),
+        }
+    }
+
+    /// Insert [layer, gx, gy, cost] rows via per-cell max (CoW via Arc::make_mut).
+    pub fn add_rows_batch(&mut self, costs: PyReadonlyArray2<i32>) -> PyResult<()> {
+        let arr = costs.as_array();
+        if arr.nrows() == 0 {
+            return Ok(());
+        }
+        if arr.ncols() != 4 {
+            return Err(PyValueError::new_err(
+                "ProximityField.add_rows_batch expects array of shape (N, 4)",
+            ));
+        }
+        let num_layers = self.num_layers;
+        let layers = Arc::make_mut(&mut self.layers);
+        if let Some(sl) = arr.as_slice() {
+            for c in sl.chunks_exact(4) {
+                let layer = c[0] as usize;
+                let cost = c[3];
+                if layer < num_layers && cost > 0 {
+                    layers[layer].set_max(c[1], c[2], cost);
+                }
+            }
+            return Ok(());
+        }
+        for row in arr.rows() {
+            let layer = row[0] as usize;
+            let cost = row[3];
+            if layer < num_layers && cost > 0 {
+                layers[layer].set_max(row[1], row[2], cost);
+            }
+        }
+        Ok(())
+    }
+
+    /// Tile-level max-merge another ProximityField into this one (CoW via Arc::make_mut).
+    pub fn merge_from(&mut self, other: &ProximityField) -> PyResult<()> {
+        if self.num_layers != other.num_layers {
+            return Err(PyValueError::new_err(
+                "ProximityField.merge_from requires matching num_layers",
+            ));
+        }
+        if other.is_empty() {
+            return Ok(());
+        }
+        let layers = Arc::make_mut(&mut self.layers);
+        for l in 0..self.num_layers {
+            layers[l].merge_max_from(&other.layers[l]);
+        }
+        Ok(())
+    }
+
+    /// O(1) Arc-shared clone of this ProximityField.
+    pub fn clone_field(&self) -> Self {
+        Self {
+            num_layers: self.num_layers,
+            layers: Arc::clone(&self.layers),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.layers = Arc::new((0..self.num_layers).map(|_| TiledI32Map::new()).collect());
+    }
+
+    #[inline]
+    pub fn get(&self, gx: i32, gy: i32, layer: usize) -> i32 {
+        if layer >= self.num_layers {
+            return 0;
+        }
+        self.layers[layer].get(gx, gy)
+    }
+
+    pub fn len(&self) -> usize {
+        self.layers.iter().map(|m| m.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.iter().all(|m| m.is_empty())
+    }
+}
+
 /// Grid-based obstacle map with reference counting for incremental updates.
 /// Reference counting allows cells blocked by multiple nets to be correctly
 /// managed when nets are added/removed.
@@ -999,8 +1208,10 @@ pub struct GridObstacleMap {
     pub blocked_vias_rungs: Vec<TiledRefCount>,
     /// Stub proximity costs: (gx, gy) -> cost (16x16 tiled)
     pub stub_proximity: TiledI32Map,
-    /// Layer-specific proximity costs (for track proximity on same layer, 16x16 tiled)
+    /// Layer-specific proximity costs (per-net overlay / delta, 16x16 tiled)
     pub layer_proximity_costs: Vec<TiledI32Map>,
+    /// Persistent Arc-shared base layer proximity field (O(1) attach/clone; effective cost = max(base, overlay))
+    pub base_layer_proximity: Option<Arc<Vec<TiledI32Map>>>,
     /// Number of layers
     #[pyo3(get)]
     pub num_layers: usize,
@@ -1045,6 +1256,7 @@ impl GridObstacleMap {
             blocked_vias_rungs: Vec::new(),
             stub_proximity: TiledI32Map::new(),
             layer_proximity_costs: (0..num_layers).map(|_| TiledI32Map::new()).collect(),
+            base_layer_proximity: None,
             num_layers,
             bga_zones: Vec::new(),
             bga_proximity_radius: 0,
@@ -1102,6 +1314,7 @@ impl GridObstacleMap {
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
+            base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
             num_layers: self.num_layers,
             bga_zones: self.bga_zones.clone(),
             bga_proximity_radius: self.bga_proximity_radius,
@@ -1129,6 +1342,7 @@ impl GridObstacleMap {
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
+            base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
             num_layers: self.num_layers,
             bga_zones: self.bga_zones.clone(),
             bga_proximity_radius: self.bga_proximity_radius,
@@ -1154,7 +1368,27 @@ impl GridObstacleMap {
         let blocked_vias_small_count: usize =
             self.blocked_vias_rungs.iter().map(|m| m.len()).sum();
         let stub_proximity_count = self.stub_proximity.len();
-        let layer_proximity_count: usize = self.layer_proximity_costs.iter().map(|m| m.len()).sum();
+        let layer_proximity_count: usize = if let Some(ref base) = self.base_layer_proximity {
+            let mut total = 0usize;
+            for l in 0..self.num_layers {
+                let ov = &self.layer_proximity_costs[l];
+                if let Some(bm) = base.get(l) {
+                    total += bm.len();
+                    if !ov.is_empty() {
+                        ov.for_each_nonzero(|gx, gy, _| {
+                            if bm.get(gx, gy) == 0 {
+                                total += 1;
+                            }
+                        });
+                    }
+                } else {
+                    total += ov.len();
+                }
+            }
+            total
+        } else {
+            self.layer_proximity_costs.iter().map(|m| m.len()).sum()
+        };
         let cross_layer_count = self.cross_layer_tracks.len();
         let source_target_count: usize = self.source_target_cells.iter().map(|s| s.len()).sum();
         let free_vias_count = self.free_via_positions.len();
@@ -1900,6 +2134,159 @@ impl GridObstacleMap {
         });
     }
 
+    /// Subtract another map's refcounts from this one (exact inverse of
+    /// `merge_blocked_from`): blocked cells, blocked vias, and via rungs.
+    /// Cells whose count reaches 0 clear their `blocked_bitmap` bit; counts
+    /// below what `other` holds saturate at 0.
+    pub fn subtract_counts(&mut self, other: &GridObstacleMap) {
+        for (layer, other_cells) in other.blocked_cells.iter().enumerate() {
+            if layer >= self.num_layers {
+                break;
+            }
+            let dst = &mut self.blocked_cells[layer];
+            let bm = &mut self.blocked_bitmap;
+            other_cells.for_each_set(|gx, gy, count| {
+                if dst.sub_count(gx, gy, count) {
+                    bm.clear(gx, gy, layer);
+                }
+            });
+        }
+        other.blocked_vias.for_each_set(|gx, gy, count| {
+            self.blocked_vias.sub_count(gx, gy, count);
+        });
+        for (i, other_rung) in other.blocked_vias_rungs.iter().enumerate() {
+            if i >= self.blocked_vias_rungs.len() {
+                break;
+            }
+            let mine = &mut self.blocked_vias_rungs[i];
+            other_rung.for_each_set(|gx, gy, count| {
+                mine.sub_count(gx, gy, count);
+            });
+        }
+    }
+
+    /// Order-independent 64-bit digest of obstacle content (refcounts, bitmaps,
+    /// BGA zones, stub & effective layer proximity, allowed cells, free vias,
+    /// cross-layer tracks). Independent of tile insertion or hash iteration order.
+    pub fn content_digest(&self) -> u64 {
+        #[inline]
+        fn mix(mut z: u64) -> u64 {
+            z = z.wrapping_add(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        }
+        #[inline]
+        fn item(tag: u64, key: u64, val: u64) -> u64 {
+            mix(mix(mix(tag) ^ key) ^ val)
+        }
+        let mut h: u64 = 0;
+        for (layer, cells) in self.blocked_cells.iter().enumerate() {
+            let tag = 1 + (layer as u64) * 16;
+            cells.for_each_set(|gx, gy, c| {
+                h = h.wrapping_add(item(tag, pack_xy(gx, gy), c as u64));
+            });
+        }
+        self.blocked_vias.for_each_set(|gx, gy, c| {
+            h = h.wrapping_add(item(2, pack_xy(gx, gy), c as u64));
+        });
+        for (r, rung) in self.blocked_vias_rungs.iter().enumerate() {
+            let tag = 3 + (r as u64) * 16;
+            rung.for_each_set(|gx, gy, c| {
+                h = h.wrapping_add(item(tag, pack_xy(gx, gy), c as u64));
+            });
+        }
+        let bm = |b: &BlockedBitmap, tag: u64, h: &mut u64| {
+            for layer in 0..b.num_layers {
+                let ltag = tag + (layer as u64) * 16;
+                if b.width > 0 && b.height > 0 {
+                    let base = layer * b.words_per_layer;
+                    for row in 0..(b.height as usize) {
+                        let gy = b.min_y + row as i32;
+                        let row_base = base + row * b.row_words;
+                        for w in 0..b.row_words {
+                            let mut word = b.bits[row_base + w];
+                            while word != 0 {
+                                let bit = word.trailing_zeros() as usize;
+                                word &= word - 1;
+                                let gx = b.min_x + ((w << 6) + bit) as i32;
+                                *h = h.wrapping_add(item(ltag, pack_xy(gx, gy), 0));
+                            }
+                        }
+                    }
+                }
+                for &k in b.overflow[layer].iter() {
+                    *h = h.wrapping_add(item(ltag, k, 0));
+                }
+            }
+        };
+        bm(&self.blocked_bitmap, 4, &mut h);
+        bm(&self.static_blocked_bitmap, 5, &mut h);
+        bm(&self.static_via_bitmap, 6, &mut h);
+        for &(a, b, c, d) in self.bga_zones.iter() {
+            h = h.wrapping_add(item(
+                7,
+                ((a as u32 as u64) << 32) | (b as u32 as u64),
+                ((c as u32 as u64) << 32) | (d as u32 as u64),
+            ));
+        }
+        h = h.wrapping_add(item(
+            8,
+            self.bga_proximity_radius as u32 as u64,
+            self.num_layers as u64,
+        ));
+        self.stub_proximity.for_each_nonzero(|gx, gy, v| {
+            h = h.wrapping_add(item(9, pack_xy(gx, gy), v as u32 as u64));
+        });
+        for layer in 0..self.num_layers {
+            let ltag = 10 + (layer as u64) * 16;
+            let ov = &self.layer_proximity_costs[layer];
+            if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
+                bm.for_each_nonzero(|gx, gy, bv| {
+                    let v = bv.max(ov.get(gx, gy));
+                    h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
+                });
+                ov.for_each_nonzero(|gx, gy, v| {
+                    if bm.get(gx, gy) == 0 {
+                        h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
+                    }
+                });
+            } else {
+                ov.for_each_nonzero(|gx, gy, v| {
+                    h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
+                });
+            }
+        }
+        for &k in self.allowed_cells.iter() {
+            h = h.wrapping_add(item(11, k, 0));
+        }
+        for &k in self.free_via_positions.iter() {
+            h = h.wrapping_add(item(12, k, 0));
+        }
+        for (&k, &v) in self.cross_layer_tracks.iter() {
+            h = h.wrapping_add(item(13, k, v as u64));
+        }
+        for (layer, st) in self.source_target_cells.iter().enumerate() {
+            let ltag = 14 + (layer as u64) * 16;
+            for &k in st.iter() {
+                h = h.wrapping_add(item(ltag, k, 0));
+            }
+        }
+        if self.endpoint_exempt_radius > 0 && !self.endpoint_exempt_positions.is_empty() {
+            h = h.wrapping_add(item(15, self.endpoint_exempt_radius as u32 as u64, self.endpoint_exempt_positions.len() as u64));
+            for &(ex, ey) in self.endpoint_exempt_positions.iter() {
+                h = h.wrapping_add(item(15, pack_xy(ex, ey), 1));
+            }
+        }
+        for (layer, af) in self.attraction_field.iter().enumerate() {
+            let ltag = 16 + (layer as u64) * 16;
+            af.for_each_nonzero(|gx, gy, v| {
+                h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
+            });
+        }
+        h
+    }
+
     /// Remove blocked cells from numpy array (decrements reference count, removes entry when count reaches 0)
     pub fn remove_blocked_cells_batch(&mut self, cells: PyReadonlyArray2<i32>) {
         let arr = cells.as_array();
@@ -2475,17 +2862,48 @@ impl GridObstacleMap {
         }
     }
 
-    /// Get layer-specific proximity cost
+    /// Attach (or clear with None) a persistent Arc-shared base ProximityField
+    /// in O(1) time. Effective layer proximity cost at any cell is
+    /// `max(base_cost, overlay_cost)`.
+    #[pyo3(signature = (field=None))]
+    pub fn set_base_proximity_field(&mut self, field: Option<&ProximityField>) -> PyResult<()> {
+        self.set_base_proximity_field_inner(field)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Attach or max-merge a persistent `ProximityField` into the base slot:
+    /// O(1) `Arc::clone` when empty, O(1) no-op when already attached to the
+    /// same `Arc`, or CoW tile-level max-merge when stacking a distinct field.
+    pub fn merge_base_proximity_field(&mut self, field: &ProximityField) -> PyResult<()> {
+        self.merge_base_proximity_field_inner(field)
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Clear ONLY the per-net overlay layer proximity costs, keeping any
+    /// attached persistent base `ProximityField` intact.
+    pub fn clear_layer_proximity_overlay(&mut self) {
+        for layer_map in &mut self.layer_proximity_costs {
+            layer_map.clear();
+        }
+    }
+
+    /// Get layer-specific proximity cost (max of persistent base and per-net overlay)
     #[inline]
     pub fn get_layer_proximity_cost(&self, gx: i32, gy: i32, layer: usize) -> i32 {
         if layer >= self.num_layers {
             return 0;
         }
-        self.layer_proximity_costs[layer].get(gx, gy)
+        let ov = self.layer_proximity_costs[layer].get(gx, gy);
+        if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
+            ov.max(bm.get(gx, gy))
+        } else {
+            ov
+        }
     }
 
-    /// Clear layer-specific proximity costs
+    /// Clear ALL layer-specific proximity costs (both persistent base and overlay)
     pub fn clear_layer_proximity(&mut self) {
+        self.base_layer_proximity = None;
         for layer_map in &mut self.layer_proximity_costs {
             layer_map.clear();
         }
@@ -2680,6 +3098,74 @@ impl GridObstacleMap {
 
     /// Fast `is_blocked` helper for `GridSearch::step`'s 8-neighbor loop when
     /// `layer < num_layers`, `has_bga`, and `has_st` are hoisted outside the loop.
+    pub(crate) fn set_base_proximity_field_inner(
+        &mut self,
+        field: Option<&ProximityField>,
+    ) -> Result<(), &'static str> {
+        if let Some(f) = field {
+            if f.num_layers != self.num_layers {
+                return Err("ProximityField num_layers must match GridObstacleMap num_layers");
+            }
+            self.base_layer_proximity = Some(Arc::clone(&f.layers));
+        } else {
+            self.base_layer_proximity = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge_base_proximity_field_inner(
+        &mut self,
+        field: &ProximityField,
+    ) -> Result<(), &'static str> {
+        if field.num_layers != self.num_layers {
+            return Err("ProximityField num_layers must match GridObstacleMap num_layers");
+        }
+        if field.is_empty() {
+            return Ok(());
+        }
+        match self.base_layer_proximity {
+            None => {
+                self.base_layer_proximity = Some(Arc::clone(&field.layers));
+            }
+            Some(ref mut cur) => {
+                if Arc::ptr_eq(cur, &field.layers) {
+                    return Ok(());
+                }
+                let dst = Arc::make_mut(cur);
+                for l in 0..self.num_layers {
+                    dst[l].merge_max_from(&field.layers[l]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn has_layer_proximity(&self, layer: usize) -> bool {
+        let has_ov = layer < self.layer_proximity_costs.len()
+            && !self.layer_proximity_costs[layer].is_empty();
+        if has_ov {
+            return true;
+        }
+        self.base_layer_proximity
+            .as_ref()
+            .and_then(|b| b.get(layer))
+            .map_or(false, |m| !m.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn base_layer_proximity_tile(
+        &self,
+        layer: usize,
+        tx: i32,
+        ty: i32,
+    ) -> Option<&[i32; PROX_TILE_CELLS]> {
+        self.base_layer_proximity
+            .as_ref()
+            .and_then(|b| b.get(layer))
+            .and_then(|m| m.tile_slice(tx, ty))
+    }
+
     #[inline]
     pub(crate) fn is_blocked_hoisted(
         &self,
@@ -3510,5 +3996,80 @@ mod tests {
         assert!(a.blocked_cells[0].is_set(-1, -16));
         assert!(a.blocked_cells[0].dec(-1, -16));
         assert!(!a.blocked_cells[0].is_set(-1, -16));
+    }
+
+    #[test]
+    fn subtract_counts_and_content_digest_parity() {
+        let mut base = GridObstacleMap::new(2);
+        let mut net_a = GridObstacleMap::new(2);
+        let mut net_b = GridObstacleMap::new(2);
+
+        // Stamp net_a (including >65,535 overflow count and via rungs)
+        net_a.blocked_cells[0].add_count(-10, 20, 70_000);
+        net_a.blocked_bitmap.set(-10, 20, 0);
+        net_a.add_blocked_cell(5, 6, 1);
+        net_a.add_blocked_via(10, 10);
+        net_a.add_blocked_via_rung(1, 10, 10);
+
+        // Stamp net_b overlapping (-10, 20) and disjoint (30, -40)
+        net_b.blocked_cells[0].add_count(-10, 20, 5);
+        net_b.blocked_bitmap.set(-10, 20, 0);
+        net_b.add_blocked_cell(30, -40, 0);
+        net_b.add_blocked_via(10, 10);
+        net_b.add_blocked_via_rung(1, 10, 10);
+
+        // Merge A then B into base, then subtract A -> must match net_b digest exactly
+        base.merge_blocked_from(&net_a);
+        base.merge_blocked_from(&net_b);
+        assert!(base.is_blocked(-10, 20, 0));
+        assert!(base.is_blocked(5, 6, 1));
+
+        // Also test subtract_counts on via rungs explicitly
+        base.add_blocked_via_rung(1, 10, 10);
+        base.add_blocked_via_rung(1, 10, 10);
+        base.subtract_counts(&net_a);
+        assert!(base.is_blocked(-10, 20, 0));
+        assert!(!base.is_blocked(5, 6, 1));
+        assert!(base.is_blocked(30, -40, 0));
+        assert!(base.is_via_blocked(10, 10));
+        assert!(base.is_via_blocked_rung(10, 10, 1));
+        assert_eq!(base.content_digest(), net_b.content_digest());
+
+        // Subtract B -> empty map digest
+        base.subtract_counts(&net_b);
+        let empty = GridObstacleMap::new(2);
+        assert!(!base.is_blocked(-10, 20, 0));
+        assert!(!base.is_via_blocked(10, 10));
+        assert!(!base.is_via_blocked_rung(10, 10, 1));
+        assert_eq!(base.get_stats(), empty.get_stats());
+        assert_eq!(base.content_digest(), empty.content_digest());
+
+        // ProximityField base+overlay must match flat layer_proximity_costs
+        let mut flat = GridObstacleMap::new(2);
+        flat.set_layer_proximity(3, 4, 0, 100);
+        flat.set_layer_proximity(3, 4, 0, 250);
+        flat.set_layer_proximity(7, -8, 1, 500);
+
+        let mut field = ProximityField::new(2);
+        Arc::make_mut(&mut field.layers)[0].set_max(3, 4, 100);
+        Arc::make_mut(&mut field.layers)[1].set_max(7, -8, 500);
+
+        let mut layered = GridObstacleMap::new(2);
+        layered.set_base_proximity_field_inner(Some(&field)).unwrap();
+        layered.set_layer_proximity(3, 4, 0, 250);
+
+        assert_eq!(layered.get_layer_proximity_cost(3, 4, 0), 250);
+        assert_eq!(layered.get_layer_proximity_cost(7, -8, 1), 500);
+        assert_eq!(layered.get_stats(), flat.get_stats());
+        assert_eq!(layered.content_digest(), flat.content_digest());
+
+        // clear_layer_proximity_overlay preserves base; clear_layer_proximity wipes both
+        layered.clear_layer_proximity_overlay();
+        assert_eq!(layered.get_layer_proximity_cost(3, 4, 0), 100);
+        assert_eq!(layered.get_layer_proximity_cost(7, -8, 1), 500);
+        layered.clear_layer_proximity();
+        assert_eq!(layered.get_layer_proximity_cost(3, 4, 0), 0);
+        assert_eq!(layered.get_layer_proximity_cost(7, -8, 1), 0);
+        assert_eq!(layered.get_stats(), empty.get_stats());
     }
 }
