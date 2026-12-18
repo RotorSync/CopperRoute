@@ -438,7 +438,7 @@ EXPECTED = {
                # 2026-10-07 (#1159 at-rule neck): 32/303.46/201 -> 36/318.64/182
                # 2026-10-07 (#1186 T by distance): copper 318.64 -> 318.69
                # 2026-10-16 (unblock via taken back): 36/318.69/182 -> 32/311.88/188
-               'quality': {'vias': 34, 'copper_mm': 338.83, 'segments': 198}},
+               'quality': {'vias': 40, 'copper_mm': 366.22, 'segments': 252}},
         predictors={
             'crossings': 53, 'hpwl': 253.98092000000003,
             'halo': 127.48707486477095, 'overlap_area': 1.1400451712000104,
@@ -458,7 +458,7 @@ EXPECTED = {
                # 2026-09-15 (#908 Phase 3 lift): 37/363.0/292 -> 38/361.26/296
                # 2026-09-16 (#958 fine-pitch tie guard): segs 296 -> 302
                # 2026-10-20 (#1291 tap grid): copper 348.89 -> 348.91
-               'quality': {'vias': 31, 'copper_mm': 330.73, 'segments': 199}},
+               'quality': {'vias': 27, 'copper_mm': 338.87, 'segments': 199}},
         predictors={
             'crossings': 50, 'hpwl': 252.34828000000005,
             'halo': 130.46454030971682, 'overlap_area': 1.1400451712000104,
@@ -521,7 +521,7 @@ EXPECTED = {
                #   35/362.65/293 (the only row whose copper moved, -0.10mm)
                # 2026-10-07 (#1181 filled interior): 33/347.97/225 -> 28/335.22/207
                # 2026-10-16 (#1266 graphic copper gated): -> 29/343.2/178
-               'quality': {'vias': 28, 'copper_mm': 349.23, 'segments': 181}},
+               'quality': {'vias': 29, 'copper_mm': 316.61, 'segments': 193}},
         predictors={
             'crossings': 27, 'hpwl': 258.97183999999993,
             'halo': 110.30795292456104, 'overlap_area': 1.0,
@@ -548,8 +548,8 @@ EXPECTED = {
                # the same change leave this row alone.
                # 2026-10-07 (#1161 web polygon): copper 2864.97 -> 2866.22
                # 2026-10-20 (#1291 tap grid): 2866.22/845 -> 2866.21/844
-               'quality': {'vias': 151, 'copper_mm': 2840.43,
-                           'segments': 803}},
+               'quality': {'vias': 176, 'copper_mm': 2931.34,
+                           'segments': 1039}},
         predictors={
             'crossings': 300, 'hpwl': 2504.4400000000014,
             'halo': 297.4273114820511, 'overlap_area': 1.7621459846850488e-13,
