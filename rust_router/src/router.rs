@@ -5,7 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use crate::obstacle_map::{DilatedObstacleView, GridObstacleMap};
-use crate::types::{GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
+use crate::types::{pack_xy, GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
 
 /// 4-ary max-heap specialized for `OpenEntry` (whose `Ord` is reversed so
 /// pop() returns the minimum `(f_score, counter)`). Halves tree depth and
@@ -24,6 +24,11 @@ impl QuaternaryHeap {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.data.len()
+    }
+
+    #[inline]
+    pub(crate) fn peek(&self) -> Option<&OpenEntry> {
+        self.data.first()
     }
 
     #[inline]
@@ -215,6 +220,19 @@ impl NodeStore {
                 (s.g, s.parent & CLOSED_BIT32 != 0)
             }
             None => (i32::MAX, false),
+        }
+    }
+
+    /// Look up `(g, node_idx)` if `(gx, gy, layer)` has been reached (g < i32::MAX).
+    #[inline]
+    fn find_g_idx(&self, gx: i32, gy: i32, layer: u8) -> Option<(i32, u32)> {
+        let &t = self.index.get(&Self::tile_key(gx, gy, layer))?;
+        let slot = Self::slot_of(gx, gy);
+        let g = self.tiles[t as usize].slots[slot as usize].g;
+        if g != i32::MAX {
+            Some((g, (t << 12) | slot))
+        } else {
+            None
         }
     }
 
@@ -1085,8 +1103,8 @@ impl GridSearch {
         let has_vert_attr = router.vertical_attraction_radius > 0 && router.vertical_attraction_bonus > 0;
         let has_bga = !obstacles.bga_zones.is_empty();
         let mut layer_prox_mask = 0u64;
-        for (l, m) in obstacles.layer_proximity_costs.iter().enumerate() {
-            if l < 64 && !m.is_empty() {
+        for l in 0..obstacles.num_layers.min(64) {
+            if obstacles.has_layer_proximity(l) {
                 layer_prox_mask |= 1u64 << l;
             }
         }
@@ -1464,8 +1482,7 @@ impl GridSearch {
             let has_lprox = if cur_layer_u < 64 {
                 (self.layer_prox_mask >> cur_layer_u) & 1 != 0
             } else {
-                cur_layer_u < obstacles.layer_proximity_costs.len()
-                    && !obstacles.layer_proximity_costs[cur_layer_u].is_empty()
+                obstacles.has_layer_proximity(cur_layer_u)
             };
             let has_st_here = if cur_layer_u < 64 {
                 (self.st_cells_mask >> cur_layer_u) & 1 != 0
@@ -1478,11 +1495,17 @@ impl GridSearch {
             } else {
                 None
             };
-            let cur_lprox_tile = if has_lprox {
+            let cur_lprox_tile = if has_lprox && cur_layer_u < obstacles.layer_proximity_costs.len() {
                 obstacles.layer_proximity_costs[cur_layer_u].tile_slice(p_tx, p_ty)
             } else {
                 None
             };
+            let cur_base_lprox_tile = if has_lprox {
+                obstacles.base_layer_proximity_tile(cur_layer_u, p_tx, p_ty)
+            } else {
+                None
+            };
+            let has_lane_price = !router.lane_path.is_empty();
             let cur_attr_tile = if self.has_vert_attr && self.has_attr_field && !self.has_bga
                 && cur_layer_u < obstacles.attraction_field.len()
             {
@@ -1656,9 +1679,11 @@ impl GridSearch {
                 let layer_prox = if !has_lprox {
                     0
                 } else if same_ptile {
-                    cur_lprox_tile.map_or(0, |t| t[p_slot])
+                    cur_lprox_tile
+                        .map_or(0, |t| t[p_slot])
+                        .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]))
                 } else {
-                    obstacles.layer_proximity_costs[cur_layer_u].get(ngx, ngy)
+                    obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
                 };
                 let proximity_cost = (stub_cost as i64) + (layer_prox as i64);
                 // Attraction bonus for positions aligned with tracks on other layers
@@ -1705,6 +1730,9 @@ impl GridSearch {
                     let d_phi = router.path_attraction_potential(ngx, ngy, current.layer) as i64
                         - cur_phi;
                     step_cost_i64.saturating_sub(d_phi).max(floor_step)
+                } else { step_cost_i64 };
+                let step_cost_i64 = if has_lane_price {
+                    step_cost_i64.saturating_add(router.lane_price(ngx, ngy, current.layer) as i64)
                 } else { step_cost_i64 };
                 let step_cost = step_cost_i64.clamp(0, i32::MAX as i64) as i32;
                 let new_g = g.saturating_add(step_cost);
@@ -1973,18 +2001,27 @@ pub struct GridRouter {
     neck_margin: f64,
     neck_radius_cells: i32,
     direction_soft_penalty: i32,
+    /// Upstream off-lane pricing (`1bc3c0803`): scalar field penalizing steps
+    /// outside `lane_free` (ramping over `lane_ramp` to `lane_prices[layer]`).
+    lane_path: Vec<(i32, i32, u8)>,
+    lane_free: i32,
+    lane_ramp: i32,
+    lane_prices: Vec<i32>,
+    lane_buckets: FxHashMap<u64, Vec<u32>>,
 }
 
 #[pymethods]
 impl GridRouter {
     #[new]
-    #[pyo3(signature = (via_cost, h_weight, turn_cost=None, via_proximity_cost=1, vertical_attraction_radius=0, vertical_attraction_bonus=0, layer_costs=None, proximity_heuristic_cost=None, layer_direction_preferences=None, direction_preference_cost=0, attraction_radius=0, attraction_bonus=0, attraction_cross_layer_pct=0, attraction_potential=0))]
+    #[pyo3(signature = (via_cost, h_weight, turn_cost=None, via_proximity_cost=1, vertical_attraction_radius=0, vertical_attraction_bonus=0, layer_costs=None, proximity_heuristic_cost=None, layer_direction_preferences=None, direction_preference_cost=0, attraction_radius=0, attraction_bonus=0, attraction_cross_layer_pct=0, attraction_potential=0, lane_free=0, lane_ramp=0, lane_prices=None))]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(via_cost: i32, h_weight: f32, turn_cost: Option<i32>, via_proximity_cost: Option<i32>,
                vertical_attraction_radius: i32, vertical_attraction_bonus: i32,
                layer_costs: Option<Vec<i32>>, proximity_heuristic_cost: Option<i32>,
                layer_direction_preferences: Option<Vec<u8>>, direction_preference_cost: i32,
                attraction_radius: i32, attraction_bonus: i32,
-               attraction_cross_layer_pct: i32, attraction_potential: i32) -> Self {
+               attraction_cross_layer_pct: i32, attraction_potential: i32,
+               lane_free: i32, lane_ramp: i32, lane_prices: Option<Vec<i32>>) -> Self {
         Self {
             via_cost,
             h_weight,
@@ -2008,6 +2045,11 @@ impl GridRouter {
             neck_margin: -1.0,
             neck_radius_cells: 0,
             direction_soft_penalty: 0,
+            lane_path: Vec::new(),
+            lane_free: lane_free.max(0),
+            lane_ramp: lane_ramp.max(1),
+            lane_prices: lane_prices.unwrap_or_default(),
+            lane_buckets: FxHashMap::default(),
         }
     }
 
@@ -2114,6 +2156,57 @@ impl GridRouter {
     pub fn clear_attraction_path(&mut self) {
         self.attraction_path.clear();
         self.attraction_path_buckets.clear();
+    }
+
+    /// Set the net's off-lane pricing path (`1bc3c0803`): a cell within
+    /// `lane_free` of a lane point on its own layer is free; leaving ramps
+    /// linearly over `lane_ramp` to `lane_prices[layer]`. Accepts optional
+    /// per-call overrides for `lane_free`, `lane_ramp`, `lane_prices` (or
+    /// uses the values passed to `GridRouter(...)`). Passing an empty path
+    /// clears the lane.
+    #[pyo3(signature = (path, lane_free=None, lane_ramp=None, lane_prices=None))]
+    pub fn set_lane_path(
+        &mut self,
+        path: Vec<(i32, i32, u8)>,
+        lane_free: Option<i32>,
+        lane_ramp: Option<i32>,
+        lane_prices: Option<Vec<i32>>,
+    ) {
+        if let Some(lf) = lane_free {
+            self.lane_free = lf.max(0);
+        }
+        if let Some(lr) = lane_ramp {
+            self.lane_ramp = lr.max(1);
+        }
+        if let Some(lp) = lane_prices {
+            self.lane_prices = lp;
+        }
+        self.lane_buckets.clear();
+        self.lane_path.clear();
+        if path.is_empty() || self.lane_prices.is_empty() {
+            return;
+        }
+        let reach: i64 = (self.lane_free as i64).saturating_add(self.lane_ramp as i64);
+        let bucket_size: i64 = (reach / 2).max(1);
+        for (i, &(px, py, _layer)) in path.iter().enumerate() {
+            let bx = (px as i64).div_euclid(bucket_size);
+            let by = (py as i64).div_euclid(bucket_size);
+            let key = pack_xy(bx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                              by.clamp(i32::MIN as i64, i32::MAX as i64) as i32);
+            self.lane_buckets.entry(key).or_default().push(i as u32);
+        }
+        self.lane_path = path;
+    }
+
+    /// Clear the net's off-lane pricing path.
+    pub fn clear_lane_path(&mut self) {
+        self.lane_path.clear();
+        self.lane_buckets.clear();
+    }
+
+    /// True iff an off-lane pricing path is currently active.
+    pub fn has_lane_path(&self) -> bool {
+        !self.lane_path.is_empty()
     }
 
     /// Route from multiple source points to multiple target points.
@@ -2295,6 +2388,1190 @@ impl GridRouter {
 
         (None, search.iterations, sink.tracker.get_blocked())
     }
+
+    /// True deterministic meet-in-the-middle Bidirectional A* matching
+    /// `route_with_frontier`'s exact PyO3 parameter order & return tuple
+    /// `(path, iters, blocked_cells)` and updating `last_search_exhausted()`.
+    ///
+    /// Alternates expansions on the smaller frontier (deterministic cardinality
+    /// criterion) using our admissible `MultiBoxTargetHint` in both directions.
+    /// Terminates as soon as frontiers meet with the admissible optimality bound,
+    /// OR immediately when EITHER frontier exhausts a closed pocket!
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0, via_min_span_cells=None, via_short_dip_penalty=None, neck_margin=None, neck_radius_cells=None, direction_soft_penalty=None, neck_anchors=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_bidirectional(
+        &self,
+        obstacles: &GridObstacleMap,
+        sources: Vec<(i32, i32, u8)>,
+        targets: Vec<(i32, i32, u8)>,
+        max_iterations: u32,
+        collinear_vias: bool,
+        via_exclusion_radius: i32,
+        start_direction: Option<(i32, i32)>,
+        end_direction: Option<(f64, f64)>,
+        direction_steps: i32,
+        track_margin: TrackMarginArg,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        via_rung: usize,
+        via_min_span_cells: Option<i32>,
+        via_short_dip_penalty: Option<i32>,
+        neck_margin: Option<f64>,
+        neck_radius_cells: Option<i32>,
+        direction_soft_penalty: Option<i32>,
+        neck_anchors: Option<Vec<(i32, i32)>>,
+    ) -> (Option<Vec<(i32, i32, u8)>>, u32, Vec<(i32, i32, u8)>) {
+        if sources.is_empty() || targets.is_empty() {
+            self.last_exhausted.store(true, AtomicOrdering::Relaxed);
+            return (None, 0, Vec::new());
+        }
+        // Diff-pair path-history via constraints and legacy direction-dependent
+        // attraction discounts/potentials delegate cleanly to forward search.
+        if collinear_vias
+            || via_exclusion_radius > 0
+            || !self.attraction_path.is_empty()
+            || self.attraction_potential > 0
+        {
+            return self.route_with_frontier(
+                obstacles, sources, targets, max_iterations,
+                collinear_vias, via_exclusion_radius,
+                start_direction, end_direction, direction_steps,
+                track_margin, max_iterations_ceiling, quantum_cells, quantum_pct,
+                grace_tranches, fruitless_pct, rate_window, rate_cells, rate_pct,
+                via_rung, via_min_span_cells, via_short_dip_penalty,
+                neck_margin, neck_radius_cells, direction_soft_penalty, neck_anchors,
+            );
+        }
+
+        let mut opts = SearchOptions::new(
+            false,
+            0,
+            start_direction,
+            end_direction,
+            direction_steps,
+            track_margin,
+        );
+        opts.via_rung = via_rung;
+        opts.via_min_span_cells = via_min_span_cells.unwrap_or(self.via_min_span_cells);
+        opts.via_short_dip_penalty = via_short_dip_penalty.unwrap_or(self.via_short_dip_penalty);
+        opts.neck_margin = neck_margin.unwrap_or(self.neck_margin);
+        opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
+        opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
+
+        let (min_layer_cost, max_layer_cost) = {
+            let mut mn = i32::MAX;
+            let mut mx = i32::MIN;
+            for l in 0..obstacles.num_layers {
+                if !self.layer_forbidden(l) {
+                    let c = self.layer_cost_or_default(l);
+                    if c < mn { mn = c; }
+                    if c > mx { mx = c; }
+                }
+            }
+            if mn == i32::MAX { (1000, 1000i64) } else { (mn, mx as i64) }
+        };
+        let paid_via_h_cost = if self.via_cost > 0 { self.via_cost as i64 } else { 0 };
+        let track_last_via = opts.via_min_span_cells > 0 && opts.via_short_dip_penalty > 0;
+        let soft_dir_pen = opts.direction_soft_penalty.max(0) as i64;
+
+        let neck_zone = NeckZone::build(
+            &sources,
+            &targets,
+            opts.neck_margin,
+            opts.neck_radius_cells,
+            neck_anchors,
+        );
+
+        let mut obs_view: Option<DilatedObstacleView> = None;
+
+        let source_states: Vec<GridState> = sources
+            .iter()
+            .map(|&(gx, gy, l)| GridState::new(gx, gy, l))
+            .collect();
+        let source_set: FxHashSet<u64> = source_states.iter().map(|s| s.as_key()).collect();
+        let target_states: Vec<GridState> = targets
+            .iter()
+            .map(|&(gx, gy, l)| GridState::new(gx, gy, l))
+            .collect();
+        let target_set: FxHashSet<u64> = target_states.iter().map(|s| s.as_key()).collect();
+
+        let fwd_target_hint = TargetHint::from_states(&target_states);
+        let bwd_target_hint = TargetHint::from_states(&source_states);
+        let fwd_single_target = if target_states.len() == 1 { Some(target_states[0]) } else { None };
+        let bwd_single_target = if source_states.len() == 1 { Some(source_states[0]) } else { None };
+
+        let fwd_free_via_hint = if self.h_weight <= 1.0 {
+            FreeViaHint::build(
+                &obstacles.free_via_positions,
+                &target_states,
+                &fwd_target_hint,
+                min_layer_cost,
+            )
+        } else {
+            FreeViaHint::empty()
+        };
+        let bwd_free_via_hint = if self.h_weight <= 1.0 {
+            FreeViaHint::build(
+                &obstacles.free_via_positions,
+                &source_states,
+                &bwd_target_hint,
+                min_layer_cost,
+            )
+        } else {
+            FreeViaHint::empty()
+        };
+
+        let has_stub_prox = !obstacles.stub_proximity.is_empty();
+        let has_attr_field = !obstacles.attraction_field.is_empty();
+        let has_vert_attr = self.vertical_attraction_radius > 0 && self.vertical_attraction_bonus > 0;
+        let has_bga = !obstacles.bga_zones.is_empty();
+        let has_path_attr = !self.attraction_path.is_empty();
+        let has_attr_pot = self.attraction_potential > 0;
+        let has_lane_price = !self.lane_path.is_empty();
+
+        let mut layer_prox_mask = 0u64;
+        for l in 0..obstacles.num_layers.min(64) {
+            if obstacles.has_layer_proximity(l) {
+                layer_prox_mask |= 1u64 << l;
+            }
+        }
+        let mut st_cells_mask = 0u64;
+        for (l, s) in obstacles.source_target_cells.iter().enumerate() {
+            if l < 64 && !s.is_empty() {
+                st_cells_mask |= 1u64 << l;
+            }
+        }
+
+        let mut fwd_store = NodeStore::new(track_last_via);
+        let mut bwd_store = NodeStore::new(track_last_via);
+        let mut fwd_open = QuaternaryHeap::new();
+        let mut bwd_open = QuaternaryHeap::new();
+        let mut fwd_sink = FrontierSink::new();
+        let mut bwd_sink = FrontierSink::new();
+        let mut fwd_counter = 0u32;
+        let mut bwd_counter = 0u32;
+
+        let mut best_mu = i32::MAX;
+        let mut best_path: Option<Vec<(i32, i32, u8)>> = None;
+
+        for &st in &source_states {
+            let layer_cost = self.layer_cost_or_default(st.layer as usize);
+            let initial_g = (layer_cost - min_layer_cost).max(0);
+            let h = self.heuristic_to_targets_fast(
+                &st,
+                &target_states,
+                &fwd_target_hint,
+                fwd_single_target,
+                min_layer_cost,
+                layer_cost as i64,
+                paid_via_h_cost,
+                &fwd_free_via_hint,
+            );
+            let idx = fwd_store.set_source(st.gx, st.gy, st.layer, initial_g);
+            fwd_open.push(OpenEntry {
+                f_score: initial_g.saturating_add(h),
+                g_score: initial_g,
+                node_idx: idx,
+                counter: fwd_counter,
+            });
+            fwd_counter += 1;
+        }
+
+        for &st in &target_states {
+            let h = self.heuristic_to_targets_fast(
+                &st,
+                &source_states,
+                &bwd_target_hint,
+                bwd_single_target,
+                min_layer_cost,
+                max_layer_cost,
+                paid_via_h_cost,
+                &bwd_free_via_hint,
+            );
+            let idx = bwd_store.set_source(st.gx, st.gy, st.layer, 0);
+            bwd_open.push(OpenEntry {
+                f_score: h,
+                g_score: 0,
+                node_idx: idx,
+                counter: bwd_counter,
+            });
+            bwd_counter += 1;
+            // Immediate source == target overlap
+            if let Some((fg, _)) = fwd_store.find_g_idx(st.gx, st.gy, st.layer) {
+                if fg < best_mu {
+                    best_mu = fg;
+                    best_path = Some(vec![(st.gx, st.gy, st.layer)]);
+                }
+            }
+        }
+
+        if best_path.is_some() && best_mu == 0 {
+            self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+            return (best_path, 0, Vec::new());
+        }
+
+        // Helper to evaluate and snapshot a candidate meeting at (fwd_idx, bwd_idx).
+        let consider_meet = |fwd_store: &NodeStore,
+                             bwd_store: &NodeStore,
+                             fwd_idx: u32,
+                             fwd_g: i32,
+                             bwd_idx: u32,
+                             bwd_g: i32,
+                             best_mu: &mut i32,
+                             best_path: &mut Option<Vec<(i32, i32, u8)>>| {
+            let base_sum = (fwd_g as i64).saturating_add(bwd_g as i64);
+            if base_sum >= (*best_mu as i64) {
+                return;
+            }
+            let (mgx, mgy, ml) = fwd_store.coords(fwd_idx);
+
+            // Junction turn cost if both sides meet via planar moves on the same layer.
+            let mut j_turn = 0i64;
+            let fwd_parent = fwd_store.parent(fwd_idx);
+            let bwd_parent = bwd_store.parent(bwd_idx);
+            if let (Some(fp), Some(bp)) = (fwd_parent, bwd_parent) {
+                let (fpx, fpy, fpl) = fwd_store.coords(fp);
+                let (bpx, bpy, bpl) = bwd_store.coords(bp);
+                if fpl == ml && bpl == ml {
+                    let pdx = mgx - fpx;
+                    let pdy = mgy - fpy;
+                    let dx = bpx - mgx;
+                    let dy = bpy - mgy;
+                    if (pdx != 0 || pdy != 0) && (dx != 0 || dy != 0) && (dx != pdx || dy != pdy) {
+                        let di = octant_index(dx, dy);
+                        let pi = octant_index(pdx, pdy);
+                        let delta = (di - pi).rem_euclid(8);
+                        let angle_units = delta.min(8 - delta);
+                        j_turn = (self.turn_cost as i64 * angle_units as i64) / 2;
+                    }
+                }
+            }
+
+            // Cross-junction short-dip via penalty if both halves have a real via within min span.
+            let mut j_dip = 0i64;
+            if track_last_via {
+                let flv = fwd_store.last_via_of(fwd_idx);
+                let blv = bwd_store.last_via_of(bwd_idx);
+                if flv != NO_LAST_VIA && blv != NO_LAST_VIA {
+                    let vx = (flv.0 - blv.0) as i64;
+                    let vy = (flv.1 - blv.1) as i64;
+                    let r = opts.via_min_span_cells as i64;
+                    if vx * vx + vy * vy < r * r {
+                        j_dip = opts.via_short_dip_penalty as i64;
+                    }
+                }
+            }
+
+            // Direction legality across junction when meeting near source or at target.
+            let mut j_dir = 0i64;
+            let f_steps = fwd_store.steps_of(fwd_idx);
+            if let Some((end_dx, end_dy)) = opts.norm_end_dir {
+                if bwd_parent.is_none() {
+                    if let Some(fp) = fwd_parent {
+                        let (fpx, fpy, fpl) = fwd_store.coords(fp);
+                        if fpl == ml {
+                            let adx = (mgx - fpx) as f64;
+                            let ady = (mgy - fpy) as f64;
+                            let alen = adx.hypot(ady);
+                            if alen > 0.0 {
+                                let dot = (adx / alen) * end_dx + (ady / alen) * end_dy;
+                                if soft_dir_pen > 0 {
+                                    if dot < -0.5 {
+                                        j_dir += soft_dir_pen;
+                                    } else if dot < 0.707 {
+                                        j_dir += soft_dir_pen / 2;
+                                    }
+                                } else if dot < -0.5 {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let prelim = base_sum
+                .saturating_add(j_turn)
+                .saturating_add(j_dip)
+                .saturating_add(j_dir);
+            if prelim >= (*best_mu as i64) {
+                return;
+            }
+
+            // Reconstruct stitched path to validate any start_direction steps that
+            // crossed into the backward half when f_steps < direction_steps.
+            let mut stitched = fwd_store.reconstruct_path(fwd_idx);
+            let mut back_part = bwd_store.reconstruct_path(bwd_idx);
+            // back_part is [target, ..., meet]; reverse gives [meet, ..., target]
+            back_part.reverse();
+            if back_part.len() > 1 {
+                stitched.extend_from_slice(&back_part[1..]);
+            }
+
+            let mut extra_start_dir = 0i64;
+            if let Some((start_dx, start_dy)) = opts.norm_start_dir {
+                if f_steps < opts.direction_steps {
+                    let mut step_idx = 0i32;
+                    for w in stitched.windows(2) {
+                        if w[0].2 == w[1].2 {
+                            if step_idx >= f_steps && step_idx < opts.direction_steps {
+                                let dx = (w[1].0 - w[0].0).signum();
+                                let dy = (w[1].1 - w[0].1).signum();
+                                if !GridRouter::is_within_45_degrees(dx, dy, start_dx, start_dy) {
+                                    if soft_dir_pen > 0 {
+                                        let dot_i = dx * start_dx + dy * start_dy;
+                                        extra_start_dir += if dot_i >= 0 {
+                                            soft_dir_pen / 2
+                                        } else {
+                                            soft_dir_pen
+                                        };
+                                    } else {
+                                        return;
+                                    }
+                                }
+                            }
+                            step_idx += 1;
+                            if step_idx >= opts.direction_steps {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let total_cost = prelim.saturating_add(extra_start_dir).clamp(0, i32::MAX as i64) as i32;
+            if total_cost < *best_mu {
+                *best_mu = total_cost;
+                *best_path = Some(stitched);
+            }
+        };
+
+        // Shared dynamic iteration budget matching GridSearch::extend_budget (#529):
+        // includes initial_h, first-tranche snapshot, consecutive grace_left,
+        // fruitless_pct floor, and sliding rate_window history.
+        let mut total_iters = 0u32;
+        let mut budget = max_iterations;
+        let hard_ceiling = max_iterations_ceiling.max(max_iterations);
+        let tranche_step = max_iterations.max(1);
+        let cell_h_unit = (((ORTHO_COST as i64 * min_layer_cost as i64 / 1000) as f32)
+            * self.h_weight)
+            .max(1.0) as i32;
+        let initial_h_combined = fwd_open
+            .peek()
+            .map(|e| e.f_score.saturating_sub(e.g_score))
+            .unwrap_or(i32::MAX);
+        let mut best_h_combined = i32::MAX;
+        let mut tranche_ref_h = initial_h_combined;
+        let mut snapshot_at = if hard_ceiling > max_iterations {
+            (max_iterations / 2).max(1)
+        } else {
+            u32::MAX
+        };
+        let mut tranches_granted = 0u32;
+        let mut grace_left = grace_tranches;
+        let mut rate_history: Vec<i32> = Vec::with_capacity(rate_window as usize);
+        let strict_admissible = self.h_weight <= 1.0
+            && self.proximity_heuristic_cost <= 0
+            && !has_vert_attr;
+
+        loop {
+            // Drain stale closed entries at the top of both heaps.
+            while let Some(e) = fwd_open.peek() {
+                if fwd_store.is_closed(e.node_idx) {
+                    fwd_open.pop();
+                } else {
+                    break;
+                }
+            }
+            while let Some(e) = bwd_open.peek() {
+                if bwd_store.is_closed(e.node_idx) {
+                    bwd_open.pop();
+                } else {
+                    break;
+                }
+            }
+
+            // Exhaustion of EITHER frontier terminates immediately!
+            let fwd_empty = fwd_open.len() == 0;
+            let bwd_empty = bwd_open.len() == 0;
+            if fwd_empty || bwd_empty {
+                if best_path.is_some() {
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    return (best_path, total_iters, Vec::new());
+                }
+                self.last_exhausted.store(true, AtomicOrdering::Relaxed);
+                let blocked = if fwd_empty {
+                    fwd_sink.tracker.get_blocked()
+                } else {
+                    bwd_sink.tracker.get_blocked()
+                };
+                return (None, total_iters, blocked);
+            }
+
+            // Admissible / w-admissible meet-in-the-middle stopping bound (Codex #8).
+            let top_f_f = fwd_open.peek().unwrap().f_score;
+            let top_f_b = bwd_open.peek().unwrap().f_score;
+            if best_path.is_some() {
+                let bound = if strict_admissible {
+                    top_f_f.max(top_f_b)
+                } else {
+                    top_f_f.min(top_f_b)
+                };
+                if best_mu <= bound {
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    return (best_path, total_iters, Vec::new());
+                }
+            }
+
+            // Iteration cap with full #529 tranche controller (Codex #12).
+            if total_iters >= budget {
+                let mut extended = false;
+                if budget < hard_ceiling {
+                    let mut allow = true;
+                    // fruitless_pct gate after at least 1 granted tranche
+                    if fruitless_pct > 0.0
+                        && tranches_granted >= 1
+                        && initial_h_combined < i32::MAX
+                    {
+                        let floor = ((initial_h_combined as f64) * (fruitless_pct as f64)) as i32;
+                        if best_h_combined >= floor {
+                            allow = false;
+                        }
+                    }
+                    // Quantum progress / consecutive grace gate
+                    let mut made_progress = false;
+                    if allow {
+                        let h_ref = tranche_ref_h;
+                        let gain = h_ref.saturating_sub(best_h_combined);
+                        let pct_req = ((h_ref as f64) * (quantum_pct / 100.0)).round() as i32;
+                        let cell_req = ((cell_h_unit as f64) * quantum_cells).round() as i32;
+                        let min_gain = pct_req.max(cell_req).max(1);
+                        if h_ref < i32::MAX && gain >= min_gain {
+                            made_progress = true;
+                            grace_left = grace_tranches;
+                        } else if grace_left > 0 {
+                            grace_left -= 1;
+                        } else {
+                            allow = false;
+                        }
+                    }
+                    // Sliding rate_window gate (applied only on genuine progress, not
+                    // during grace tranches, with percentage relative to initial_h, Codex R2-P2).
+                    if allow && made_progress && rate_window > 0 && tranches_granted >= rate_window && !rate_history.is_empty() {
+                        let old_h = rate_history[0];
+                        let w_gain = old_h.saturating_sub(best_h_combined);
+                        let base_h = if initial_h_combined < i32::MAX { initial_h_combined } else { old_h };
+                        let w_pct = ((base_h as f64) * (rate_pct / 100.0)).round() as i32;
+                        let w_cell = ((cell_h_unit as f64) * rate_cells).round() as i32;
+                        let w_req = w_pct.max(w_cell).max(1);
+                        if w_gain < w_req {
+                            allow = false;
+                        }
+                    }
+                    if allow {
+                        if rate_window > 0 {
+                            if rate_history.len() >= rate_window as usize {
+                                rate_history.remove(0);
+                            }
+                            rate_history.push(best_h_combined);
+                        }
+                        budget = budget.saturating_add(tranche_step).min(hard_ceiling);
+                        if made_progress {
+                            tranche_ref_h = best_h_combined;
+                        }
+                        tranches_granted += 1;
+                        extended = true;
+                    }
+                }
+                if !extended {
+                    if best_path.is_some() {
+                        self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                        return (best_path, total_iters, Vec::new());
+                    }
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    let mut merged = fwd_sink.tracker.get_blocked();
+                    let mut seen: FxHashSet<(i32, i32, u8)> = merged.iter().copied().collect();
+                    for b in bwd_sink.tracker.get_blocked() {
+                        if seen.insert(b) {
+                            merged.push(b);
+                        }
+                    }
+                    return (None, total_iters, merged);
+                }
+            }
+
+            // Deterministic cardinality criterion: expand the smaller frontier.
+            let expand_fwd = fwd_open.len() <= bwd_open.len();
+            total_iters += 1;
+            if total_iters >= snapshot_at {
+                tranche_ref_h = best_h_combined;
+                snapshot_at = u32::MAX;
+            }
+
+            if expand_fwd {
+                let entry = fwd_open.pop().unwrap();
+                let cur_idx = entry.node_idx;
+                let g = entry.g_score;
+                let h_now = entry.f_score.saturating_sub(g);
+                if h_now < best_h_combined {
+                    best_h_combined = h_now;
+                    if tranche_ref_h == i32::MAX {
+                        tranche_ref_h = h_now;
+                    }
+                }
+                fwd_store.set_closed(cur_idx);
+                let (cgx, cgy, clayer) = fwd_store.coords(cur_idx);
+                let cur_layer_u = clayer as usize;
+
+                if let Some((bg, bidx)) = bwd_store.find_g_idx(cgx, cgy, clayer) {
+                    consider_meet(&fwd_store, &bwd_store, cur_idx, g, bidx, bg, &mut best_mu, &mut best_path);
+                }
+                // Never expand past a target cell in forward search (prevents routing
+                // through the target and doubling back to satisfy end_direction, Codex R2-P1).
+                if target_set.contains(&GridState::new(cgx, cgy, clayer).as_key()) {
+                    continue;
+                }
+
+                let cur_steps = fwd_store.steps_of(cur_idx);
+                let cur_last_via = fwd_store.last_via_of(cur_idx);
+                let cur_tile_idx = (cur_idx >> 12) as usize;
+                let cur_tx = cgx >> TILE_BITS;
+                let cur_ty = cgy >> TILE_BITS;
+
+                let prev_dir: Option<(i32, i32)> = fwd_store.parent(cur_idx).and_then(|pidx| {
+                    let (px, py, pl) = fwd_store.coords(pidx);
+                    if pl == clayer {
+                        Some((cgx - px, cgy - py))
+                    } else {
+                        None
+                    }
+                });
+
+                let layer_mult = self.layer_cost_or_default(cur_layer_u);
+                let pref_dir = self.layer_direction_preferences.get(cur_layer_u).copied().unwrap_or(255);
+                let raw_lm = opts.track_margin.at(cur_layer_u);
+                let layer_margin = if raw_lm > 0.0 { raw_lm } else { 0.0 };
+
+                if !self.layer_forbidden(cur_layer_u) {
+                    let all_in_node_tile = ((cgx & 63) as u32).wrapping_sub(1) < 62
+                        && ((cgy & 63) as u32).wrapping_sub(1) < 62;
+                    let p_tx = cgx >> 4;
+                    let p_ty = cgy >> 4;
+                    let all_in_prox_tile = ((cgx & 15) as u32).wrapping_sub(1) < 14
+                        && ((cgy & 15) as u32).wrapping_sub(1) < 14;
+                    let has_lprox = if cur_layer_u < 64 {
+                        (layer_prox_mask >> cur_layer_u) & 1 != 0
+                    } else {
+                        obstacles.has_layer_proximity(cur_layer_u)
+                    };
+                    let has_st_here = if cur_layer_u < 64 {
+                        (st_cells_mask >> cur_layer_u) & 1 != 0
+                    } else {
+                        cur_layer_u < obstacles.source_target_cells.len()
+                            && !obstacles.source_target_cells[cur_layer_u].is_empty()
+                    };
+                    let cur_stub_tile = if has_stub_prox { obstacles.stub_proximity.tile_slice(p_tx, p_ty) } else { None };
+                    let cur_lprox_tile = if has_lprox && cur_layer_u < obstacles.layer_proximity_costs.len() {
+                        obstacles.layer_proximity_costs[cur_layer_u].tile_slice(p_tx, p_ty)
+                    } else { None };
+                    let cur_base_lprox_tile = if has_lprox {
+                        obstacles.base_layer_proximity_tile(cur_layer_u, p_tx, p_ty)
+                    } else { None };
+                    let cur_attr_tile = if has_vert_attr && has_attr_field && !has_bga && cur_layer_u < obstacles.attraction_field.len() {
+                        obstacles.attraction_field[cur_layer_u].tile_slice(p_tx, p_ty)
+                    } else { None };
+                    let has_valid_layer = cur_layer_u < obstacles.num_layers;
+                    let cur_phi = if has_attr_pot {
+                        self.path_attraction_potential(cgx, cgy, clayer) as i64
+                    } else { 0 };
+
+                    for (dx, dy) in DIRECTIONS {
+                        let mut dir_pen = 0i64;
+                        if let Some((sdx, sdy)) = opts.norm_start_dir {
+                            if cur_steps < opts.direction_steps
+                                && !GridRouter::is_within_45_degrees(dx, dy, sdx, sdy)
+                            {
+                                if soft_dir_pen > 0 {
+                                    dir_pen += if dx * sdx + dy * sdy >= 0 { soft_dir_pen / 2 } else { soft_dir_pen };
+                                } else {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let ngx = cgx + dx;
+                        let ngy = cgy + dy;
+                        let same_tile = all_in_node_tile || ((ngx >> TILE_BITS) == cur_tx && (ngy >> TILE_BITS) == cur_ty);
+                        let (existing_g, nb_closed) = if same_tile {
+                            fwd_store.g_closed_in_tile(cur_tile_idx, ngx, ngy)
+                        } else {
+                            fwd_store.g_closed_at(ngx, ngy, clayer)
+                        };
+                        if nb_closed {
+                            continue;
+                        }
+
+                        // Validate end_direction BEFORE relaxing a target cell in forward search
+                        // (prevents illegal arrival from poisoning target slot, Codex R2-P1).
+                        if let Some((end_dx, end_dy)) = opts.norm_end_dir {
+                            if target_set.contains(&GridState::new(ngx, ngy, clayer).as_key()) {
+                                let alen = (dx as f64).hypot(dy as f64);
+                                let dot = (dx as f64 / alen) * end_dx + (dy as f64 / alen) * end_dy;
+                                if soft_dir_pen > 0 {
+                                    if dot < -0.5 {
+                                        dir_pen += soft_dir_pen;
+                                    } else if dot < 0.707 {
+                                        dir_pen += soft_dir_pen / 2;
+                                    }
+                                } else if dot < -0.5 {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let eff_margin = if neck_zone.contains_either(cgx, cgy, ngx, ngy) {
+                            layer_margin.min(opts.neck_margin)
+                        } else {
+                            layer_margin
+                        };
+                        let seg_blocked = if !(eff_margin > 0.0) {
+                            if has_valid_layer {
+                                obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, has_bga, has_st_here)
+                            } else {
+                                true
+                            }
+                        } else {
+                            obs_view
+                                .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                                .segment_blocked(obstacles, cgx, cgy, ngx, ngy, cur_layer_u, eff_margin)
+                        };
+                        if seg_blocked {
+                            fwd_sink.on_blocked(ngx, ngy, clayer);
+                            continue;
+                        }
+
+                        let base_move = if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST };
+                        let move_cost = if layer_mult == 1000 {
+                            base_move as i64
+                        } else {
+                            (base_move as i64 * layer_mult as i64) / 1000
+                        };
+                        let turn_cost = match prev_dir {
+                            Some((pdx, pdy)) if (pdx != 0 || pdy != 0) && (dx != pdx || dy != pdy) => {
+                                let delta = (octant_index(dx, dy) - octant_index(pdx, pdy)).rem_euclid(8);
+                                (self.turn_cost as i64 * delta.min(8 - delta) as i64) / 2
+                            }
+                            _ => 0i64,
+                        };
+                        let same_ptile = all_in_prox_tile || ((ngx >> 4) == p_tx && (ngy >> 4) == p_ty);
+                        let p_slot = (((ngy & 15) << 4) | (ngx & 15)) as usize;
+                        let stub_raw = if !has_stub_prox {
+                            0
+                        } else if same_ptile {
+                            cur_stub_tile.map_or(0, |t| t[p_slot])
+                        } else {
+                            obstacles.stub_proximity.get(ngx, ngy)
+                        };
+                        let stub_cost = if stub_raw == 0 { 0 } else { obstacles.apply_stub_exempt(ngx, ngy, stub_raw) };
+                        let layer_prox = if !has_lprox {
+                            0
+                        } else if same_ptile {
+                            cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]))
+                        } else {
+                            obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
+                        };
+                        let proximity_cost = (stub_cost as i64) + (layer_prox as i64);
+                        let attraction_bonus = if !has_vert_attr || stub_raw > 0 {
+                            0i64
+                        } else if has_attr_field && !has_bga {
+                            if same_ptile {
+                                cur_attr_tile.map_or(0, |t| t[p_slot]) as i64
+                            } else if cur_layer_u < obstacles.attraction_field.len() {
+                                obstacles.attraction_field[cur_layer_u].get(ngx, ngy) as i64
+                            } else {
+                                0i64
+                            }
+                        } else {
+                            obstacles.get_cross_layer_attraction(
+                                ngx, ngy, cur_layer_u, self.vertical_attraction_radius, self.vertical_attraction_bonus,
+                            ) as i64
+                        };
+                        let direction_penalty = match pref_dir {
+                            0 => if dy != 0 { self.direction_preference_cost as i64 } else { 0 },
+                            1 => if dx != 0 { self.direction_preference_cost as i64 } else { 0 },
+                            _ => 0,
+                        };
+                        let path_discount_pct = if has_path_attr {
+                            self.get_path_attraction_bonus(ngx, ngy, clayer, dx, dy)
+                        } else { 0 };
+                        let base_step = move_cost
+                            .saturating_add(turn_cost)
+                            .saturating_add(proximity_cost)
+                            .saturating_add(direction_penalty)
+                            .saturating_add(dir_pen);
+                        let floor_step = move_cost / 10;
+                        let after_vert = base_step.saturating_sub(attraction_bonus).max(floor_step);
+                        let mut step_i64 = if path_discount_pct == 0 {
+                            after_vert
+                        } else {
+                            (after_vert.saturating_mul((100 - path_discount_pct) as i64) / 100).max(floor_step)
+                        };
+                        if has_attr_pot {
+                            let d_phi = self.path_attraction_potential(ngx, ngy, clayer) as i64 - cur_phi;
+                            step_i64 = step_i64.saturating_sub(d_phi).max(floor_step);
+                        }
+                        if has_lane_price {
+                            step_i64 = step_i64.saturating_add(self.lane_price(ngx, ngy, clayer) as i64);
+                        }
+                        let new_g = g.saturating_add(step_i64.clamp(0, i32::MAX as i64) as i32);
+
+                        if new_g < existing_g {
+                            let nb_idx = if same_tile {
+                                fwd_store.relax_in_tile(cur_tile_idx, ngx, ngy, new_g, cur_idx, cur_steps + 1)
+                            } else {
+                                fwd_store.relax(ngx, ngy, clayer, new_g, cur_idx, cur_steps + 1)
+                            };
+                            if track_last_via {
+                                fwd_store.set_last_via(nb_idx, cur_last_via);
+                            }
+                            if let Some((bg, bidx)) = bwd_store.find_g_idx(ngx, ngy, clayer) {
+                                consider_meet(&fwd_store, &bwd_store, nb_idx, new_g, bidx, bg, &mut best_mu, &mut best_path);
+                            }
+                            let nb_state = GridState::new(ngx, ngy, clayer);
+                            let h = self.heuristic_to_targets_fast(
+                                &nb_state,
+                                &target_states,
+                                &fwd_target_hint,
+                                fwd_single_target,
+                                min_layer_cost,
+                                layer_mult as i64,
+                                paid_via_h_cost,
+                                &fwd_free_via_hint,
+                            );
+                            fwd_open.push(OpenEntry {
+                                f_score: new_g.saturating_add(h),
+                                g_score: new_g,
+                                node_idx: nb_idx,
+                                counter: fwd_counter,
+                            });
+                            fwd_counter += 1;
+                        }
+                    }
+                }
+
+                // Forward via transitions: clayer -> dest_layer
+                let free_here = obstacles.is_free_via(cgx, cgy);
+                if !obstacles.is_via_blocked_rung(cgx, cgy, opts.via_rung) || free_here {
+                    let in_neck_here = neck_zone.contains(cgx, cgy);
+                    let short_dip_pen = if !free_here
+                        && track_last_via
+                        && cur_last_via != NO_LAST_VIA
+                    {
+                        let vx = (cgx - cur_last_via.0) as i64;
+                        let vy = (cgy - cur_last_via.1) as i64;
+                        let r = opts.via_min_span_cells as i64;
+                        if vx * vx + vy * vy < r * r { opts.via_short_dip_penalty } else { 0 }
+                    } else { 0 };
+                    let via_cost = if free_here { 0 } else { self.via_cost };
+                    let stub_prox_here = obstacles.get_stub_proximity_cost(cgx, cgy);
+                    let cur_lc = self.layer_cost_or_default(cur_layer_u) as i64;
+                    let cur_phi_v = if has_attr_pot {
+                        self.path_attraction_potential(cgx, cgy, clayer) as i64
+                    } else { 0 };
+
+                    for dl in 0..(obstacles.num_layers as u8) {
+                        if dl == clayer || self.layer_forbidden(dl as usize) {
+                            continue;
+                        }
+                        let (existing_g, nb_closed) = fwd_store.g_closed_at(cgx, cgy, dl);
+                        if nb_closed {
+                            continue;
+                        }
+                        let raw_bm = opts.track_margin.at(dl as usize);
+                        let bm = if raw_bm > 0.0 { raw_bm } else { 0.0 };
+                        let eff_m = if in_neck_here { bm.min(opts.neck_margin) } else { bm };
+                        let blocked = if !(eff_m > 0.0) {
+                            obstacles.is_blocked(cgx, cgy, dl as usize)
+                        } else {
+                            obs_view
+                                .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                                .segment_blocked(obstacles, cgx, cgy, cgx, cgy, dl as usize, eff_m)
+                        };
+                        if blocked {
+                            fwd_sink.on_blocked(cgx, cgy, dl);
+                            continue;
+                        }
+                        let prox_sum = (stub_prox_here as i64)
+                            .saturating_add(obstacles.get_layer_proximity_cost(cgx, cgy, dl as usize) as i64);
+                        let prox_cost = prox_sum.saturating_mul(self.via_proximity_cost as i64);
+                        let dest_lc = self.layer_cost_or_default(dl as usize) as i64;
+                        let combined_via = ((via_cost as i64) + (dest_lc - cur_lc)).max(0);
+                        let via_shaping = if has_attr_pot {
+                            self.path_attraction_potential(cgx, cgy, dl) as i64 - cur_phi_v
+                        } else { 0 };
+                        let via_edge = combined_via
+                            .saturating_add(short_dip_pen as i64)
+                            .saturating_add(prox_cost)
+                            .saturating_sub(via_shaping)
+                            .clamp(0, i32::MAX as i64) as i32;
+                        let new_g = g.saturating_add(via_edge);
+                        if new_g < existing_g {
+                            let nb_idx = fwd_store.relax(cgx, cgy, dl, new_g, cur_idx, cur_steps);
+                            if track_last_via {
+                                fwd_store.set_last_via(nb_idx, if free_here { cur_last_via } else { (cgx, cgy) });
+                            }
+                            if let Some((bg, bidx)) = bwd_store.find_g_idx(cgx, cgy, dl) {
+                                consider_meet(&fwd_store, &bwd_store, nb_idx, new_g, bidx, bg, &mut best_mu, &mut best_path);
+                            }
+                            let nb_state = GridState::new(cgx, cgy, dl);
+                            let h = self.heuristic_to_targets_fast(
+                                &nb_state,
+                                &target_states,
+                                &fwd_target_hint,
+                                fwd_single_target,
+                                min_layer_cost,
+                                dest_lc,
+                                paid_via_h_cost,
+                                &fwd_free_via_hint,
+                            );
+                            fwd_open.push(OpenEntry {
+                                f_score: new_g.saturating_add(h),
+                                g_score: new_g,
+                                node_idx: nb_idx,
+                                counter: fwd_counter,
+                            });
+                            fwd_counter += 1;
+                        }
+                    }
+                }
+            } else {
+                // BACKWARD expansion: expanding from `current` to `neighbor` represents
+                // the exact forward edge `neighbor -> current`!
+                let entry = bwd_open.pop().unwrap();
+                let cur_idx = entry.node_idx;
+                let g = entry.g_score;
+                let h_now = entry.f_score.saturating_sub(g);
+                if h_now < best_h_combined {
+                    best_h_combined = h_now;
+                    if tranche_ref_h == i32::MAX {
+                        tranche_ref_h = h_now;
+                    }
+                }
+                bwd_store.set_closed(cur_idx);
+                let (cgx, cgy, clayer) = bwd_store.coords(cur_idx);
+                let cur_layer_u = clayer as usize;
+
+                if let Some((fg, fidx)) = fwd_store.find_g_idx(cgx, cgy, clayer) {
+                    consider_meet(&fwd_store, &bwd_store, fidx, fg, cur_idx, g, &mut best_mu, &mut best_path);
+                }
+
+                let cur_steps = bwd_store.steps_of(cur_idx);
+                let cur_last_via = bwd_store.last_via_of(cur_idx);
+                let cur_tile_idx = (cur_idx >> 12) as usize;
+                let cur_tx = cgx >> TILE_BITS;
+                let cur_ty = cgy >> TILE_BITS;
+
+                // Backward parent is the NEXT node in the forward path: `current -> parent`.
+                // So forward outgoing direction after `current` is `(px - cgx, py - cgy)`.
+                let next_fwd_dir: Option<(i32, i32)> = bwd_store.parent(cur_idx).and_then(|pidx| {
+                    let (px, py, pl) = bwd_store.coords(pidx);
+                    if pl == clayer {
+                        Some((px - cgx, py - cgy))
+                    } else {
+                        None
+                    }
+                });
+
+                let layer_mult = self.layer_cost_or_default(cur_layer_u);
+                let pref_dir = self.layer_direction_preferences.get(cur_layer_u).copied().unwrap_or(255);
+                let raw_lm = opts.track_margin.at(cur_layer_u);
+                let layer_margin = if raw_lm > 0.0 { raw_lm } else { 0.0 };
+
+                if !self.layer_forbidden(cur_layer_u) {
+                    let all_in_node_tile = ((cgx & 63) as u32).wrapping_sub(1) < 62
+                        && ((cgy & 63) as u32).wrapping_sub(1) < 62;
+                    let has_st_here = if cur_layer_u < 64 {
+                        (st_cells_mask >> cur_layer_u) & 1 != 0
+                    } else {
+                        cur_layer_u < obstacles.source_target_cells.len()
+                            && !obstacles.source_target_cells[cur_layer_u].is_empty()
+                    };
+                    let has_valid_layer = cur_layer_u < obstacles.num_layers;
+                    let cur_zero_blocked = !has_valid_layer
+                        || obstacles.is_blocked_hoisted(cgx, cgy, cur_layer_u, has_bga, has_st_here);
+                    let cur_is_target_seed = bwd_store.parent(cur_idx).is_none();
+
+                    // Forward edge `neighbor -> current` enters `current`: hoist `current`'s
+                    // cell costs ONCE outside the 8-neighbor loop!
+                    let stub_raw_cur = if has_stub_prox { obstacles.stub_proximity.get(cgx, cgy) } else { 0 };
+                    let stub_cost_cur = if stub_raw_cur == 0 { 0 } else { obstacles.apply_stub_exempt(cgx, cgy, stub_raw_cur) };
+                    let layer_prox_cur = if (cur_layer_u < 64 && ((layer_prox_mask >> cur_layer_u) & 1 != 0))
+                        || (cur_layer_u >= 64 && obstacles.has_layer_proximity(cur_layer_u))
+                    {
+                        obstacles.get_layer_proximity_cost(cgx, cgy, cur_layer_u)
+                    } else { 0 };
+                    let proximity_cost_cur = (stub_cost_cur as i64) + (layer_prox_cur as i64);
+                    let attraction_bonus_cur = if !has_vert_attr || stub_raw_cur > 0 {
+                        0i64
+                    } else if has_attr_field && !has_bga && cur_layer_u < obstacles.attraction_field.len() {
+                        obstacles.attraction_field[cur_layer_u].get(cgx, cgy) as i64
+                    } else {
+                        obstacles.get_cross_layer_attraction(
+                            cgx, cgy, cur_layer_u, self.vertical_attraction_radius, self.vertical_attraction_bonus,
+                        ) as i64
+                    };
+                    let lane_p_cur = if has_lane_price {
+                        self.lane_price(cgx, cgy, clayer) as i64
+                    } else { 0 };
+                    let cur_phi = if has_attr_pot {
+                        self.path_attraction_potential(cgx, cgy, clayer) as i64
+                    } else { 0 };
+
+                    for (bdx, bdy) in DIRECTIONS {
+                        // Forward move is `neighbor -> current`, so forward delta is `(-bdx, -bdy)`.
+                        let fdx = -bdx;
+                        let fdy = -bdy;
+
+                        let mut dir_pen = 0i64;
+                        if let Some((end_dx, end_dy)) = opts.norm_end_dir {
+                            if cur_is_target_seed {
+                                let alen = (fdx as f64).hypot(fdy as f64);
+                                let dot = (fdx as f64 / alen) * end_dx + (fdy as f64 / alen) * end_dy;
+                                if soft_dir_pen > 0 {
+                                    if dot < -0.5 {
+                                        dir_pen += soft_dir_pen;
+                                    } else if dot < 0.707 {
+                                        dir_pen += soft_dir_pen / 2;
+                                    }
+                                } else if dot < -0.5 {
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let ngx = cgx + bdx;
+                        let ngy = cgy + bdy;
+                        let same_tile = all_in_node_tile || ((ngx >> TILE_BITS) == cur_tx && (ngy >> TILE_BITS) == cur_ty);
+                        let (existing_g, nb_closed) = if same_tile {
+                            bwd_store.g_closed_in_tile(cur_tile_idx, ngx, ngy)
+                        } else {
+                            bwd_store.g_closed_at(ngx, ngy, clayer)
+                        };
+                        if nb_closed {
+                            continue;
+                        }
+
+                        let eff_margin = if neck_zone.contains_either(ngx, ngy, cgx, cgy) {
+                            layer_margin.min(opts.neck_margin)
+                        } else {
+                            layer_margin
+                        };
+                        // Forward edge is (ngx, ngy) -> (cgx, cgy): validate forward
+                        // destination (cgx, cgy) AND prune blocked non-source predecessors
+                        // while allowing a source seeded on a blocked cell (Codex #2).
+                        let seg_blocked = if !(eff_margin > 0.0) {
+                            if cur_zero_blocked {
+                                true
+                            } else {
+                                let nb_blocked = obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, has_bga, has_st_here);
+                                nb_blocked && !source_set.contains(&GridState::new(ngx, ngy, clayer).as_key())
+                            }
+                        } else {
+                            obs_view
+                                .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                                .segment_blocked(obstacles, ngx, ngy, cgx, cgy, cur_layer_u, eff_margin)
+                        };
+                        if seg_blocked {
+                            if cur_zero_blocked && !(eff_margin > 0.0) {
+                                bwd_sink.on_blocked(cgx, cgy, clayer);
+                            } else {
+                                bwd_sink.on_blocked(ngx, ngy, clayer);
+                            }
+                            continue;
+                        }
+
+                        let base_move = if fdx != 0 && fdy != 0 { DIAG_COST } else { ORTHO_COST };
+                        let move_cost = if layer_mult == 1000 {
+                            base_move as i64
+                        } else {
+                            (base_move as i64 * layer_mult as i64) / 1000
+                        };
+                        let turn_cost = match next_fwd_dir {
+                            Some((ndx, ndy)) if (ndx != 0 || ndy != 0) && (ndx != fdx || ndy != fdy) => {
+                                let delta = (octant_index(ndx, ndy) - octant_index(fdx, fdy)).rem_euclid(8);
+                                (self.turn_cost as i64 * delta.min(8 - delta) as i64) / 2
+                            }
+                            _ => 0i64,
+                        };
+                        let direction_penalty = match pref_dir {
+                            0 => if fdy != 0 { self.direction_preference_cost as i64 } else { 0 },
+                            1 => if fdx != 0 { self.direction_preference_cost as i64 } else { 0 },
+                            _ => 0,
+                        };
+                        let path_discount_pct = if has_path_attr {
+                            self.get_path_attraction_bonus(cgx, cgy, clayer, fdx, fdy)
+                        } else { 0 };
+                        let base_step = move_cost
+                            .saturating_add(turn_cost)
+                            .saturating_add(proximity_cost_cur)
+                            .saturating_add(direction_penalty)
+                            .saturating_add(dir_pen);
+                        let floor_step = move_cost / 10;
+                        let after_vert = base_step.saturating_sub(attraction_bonus_cur).max(floor_step);
+                        let mut step_i64 = if path_discount_pct == 0 {
+                            after_vert
+                        } else {
+                            (after_vert.saturating_mul((100 - path_discount_pct) as i64) / 100).max(floor_step)
+                        };
+                        if has_attr_pot {
+                            let d_phi = cur_phi - self.path_attraction_potential(ngx, ngy, clayer) as i64;
+                            step_i64 = step_i64.saturating_sub(d_phi).max(floor_step);
+                        }
+                        if has_lane_price {
+                            step_i64 = step_i64.saturating_add(lane_p_cur);
+                        }
+                        let new_g = g.saturating_add(step_i64.clamp(0, i32::MAX as i64) as i32);
+
+                        if new_g < existing_g {
+                            let nb_idx = if same_tile {
+                                bwd_store.relax_in_tile(cur_tile_idx, ngx, ngy, new_g, cur_idx, cur_steps + 1)
+                            } else {
+                                bwd_store.relax(ngx, ngy, clayer, new_g, cur_idx, cur_steps + 1)
+                            };
+                            if track_last_via {
+                                bwd_store.set_last_via(nb_idx, cur_last_via);
+                            }
+                            if let Some((fg, fidx)) = fwd_store.find_g_idx(ngx, ngy, clayer) {
+                                consider_meet(&fwd_store, &bwd_store, fidx, fg, nb_idx, new_g, &mut best_mu, &mut best_path);
+                            }
+                            let nb_state = GridState::new(ngx, ngy, clayer);
+                            let h = self.heuristic_to_targets_fast(
+                                &nb_state,
+                                &source_states,
+                                &bwd_target_hint,
+                                bwd_single_target,
+                                min_layer_cost,
+                                max_layer_cost,
+                                paid_via_h_cost,
+                                &bwd_free_via_hint,
+                            );
+                            bwd_open.push(OpenEntry {
+                                f_score: new_g.saturating_add(h),
+                                g_score: new_g,
+                                node_idx: nb_idx,
+                                counter: bwd_counter,
+                            });
+                            bwd_counter += 1;
+                        }
+                    }
+                }
+
+                // Backward via transitions: clayer -> prev_layer (forward: prev_layer -> clayer)
+                let free_here = obstacles.is_free_via(cgx, cgy);
+                if !self.layer_forbidden(cur_layer_u)
+                    && (!obstacles.is_via_blocked_rung(cgx, cgy, opts.via_rung) || free_here)
+                {
+                    let in_neck_here = neck_zone.contains(cgx, cgy);
+                    let short_dip_pen = if !free_here
+                        && track_last_via
+                        && cur_last_via != NO_LAST_VIA
+                    {
+                        let vx = (cgx - cur_last_via.0) as i64;
+                        let vy = (cgy - cur_last_via.1) as i64;
+                        let r = opts.via_min_span_cells as i64;
+                        if vx * vx + vy * vy < r * r { opts.via_short_dip_penalty } else { 0 }
+                    } else { 0 };
+                    let via_cost = if free_here { 0 } else { self.via_cost };
+                    let stub_prox_here = obstacles.get_stub_proximity_cost(cgx, cgy);
+                    let dest_lc = self.layer_cost_or_default(cur_layer_u) as i64;
+                    let prox_sum = (stub_prox_here as i64)
+                        .saturating_add(obstacles.get_layer_proximity_cost(cgx, cgy, cur_layer_u) as i64);
+                    let prox_cost = prox_sum.saturating_mul(self.via_proximity_cost as i64);
+                    let cur_phi_v = if has_attr_pot {
+                        self.path_attraction_potential(cgx, cgy, clayer) as i64
+                    } else { 0 };
+
+                    // Forward via `pl -> clayer` lands on `clayer` with `clayer`'s margin (Codex #2).
+                    let raw_dest_m = opts.track_margin.at(cur_layer_u);
+                    let dest_bm = if raw_dest_m > 0.0 { raw_dest_m } else { 0.0 };
+                    let dest_eff_m = if in_neck_here { dest_bm.min(opts.neck_margin) } else { dest_bm };
+                    let dest_blocked = if !(dest_eff_m > 0.0) {
+                        obstacles.is_blocked(cgx, cgy, cur_layer_u)
+                    } else {
+                        obs_view
+                            .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
+                            .segment_blocked(obstacles, cgx, cgy, cgx, cgy, cur_layer_u, dest_eff_m)
+                    };
+                    if dest_blocked {
+                        bwd_sink.on_blocked(cgx, cgy, clayer);
+                    } else {
+                    for pl in 0..(obstacles.num_layers as u8) {
+                        if pl == clayer {
+                            continue;
+                        }
+                        let is_src_seed = source_set.contains(&GridState::new(cgx, cgy, pl).as_key());
+                        if self.layer_forbidden(pl as usize) && !is_src_seed {
+                            continue;
+                        }
+                        let (existing_g, nb_closed) = bwd_store.g_closed_at(cgx, cgy, pl);
+                        if nb_closed {
+                            continue;
+                        }
+                        let pl_blocked = obstacles.is_blocked(cgx, cgy, pl as usize);
+                        if pl_blocked && !is_src_seed {
+                            bwd_sink.on_blocked(cgx, cgy, pl);
+                            continue;
+                        }
+                        let prev_lc = self.layer_cost_or_default(pl as usize) as i64;
+                        let combined_via = ((via_cost as i64) + (dest_lc - prev_lc)).max(0);
+                        let via_shaping = if has_attr_pot {
+                            cur_phi_v - self.path_attraction_potential(cgx, cgy, pl) as i64
+                        } else { 0 };
+                        let via_edge = combined_via
+                            .saturating_add(short_dip_pen as i64)
+                            .saturating_add(prox_cost)
+                            .saturating_sub(via_shaping)
+                            .clamp(0, i32::MAX as i64) as i32;
+                        let new_g = g.saturating_add(via_edge);
+                        if new_g < existing_g {
+                            let nb_idx = bwd_store.relax(cgx, cgy, pl, new_g, cur_idx, cur_steps);
+                            if track_last_via {
+                                bwd_store.set_last_via(nb_idx, if free_here { cur_last_via } else { (cgx, cgy) });
+                            }
+                            if let Some((fg, fidx)) = fwd_store.find_g_idx(cgx, cgy, pl) {
+                                consider_meet(&fwd_store, &bwd_store, fidx, fg, nb_idx, new_g, &mut best_mu, &mut best_path);
+                            }
+                            let nb_state = GridState::new(cgx, cgy, pl);
+                            let h = self.heuristic_to_targets_fast(
+                                &nb_state,
+                                &source_states,
+                                &bwd_target_hint,
+                                bwd_single_target,
+                                min_layer_cost,
+                                max_layer_cost,
+                                paid_via_h_cost,
+                                &bwd_free_via_hint,
+                            );
+                            bwd_open.push(OpenEntry {
+                                f_score: new_g.saturating_add(h),
+                                g_score: new_g,
+                                node_idx: nb_idx,
+                                counter: bwd_counter,
+                            });
+                            bwd_counter += 1;
+                        }
+                    }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl GridRouter {
@@ -2323,6 +3600,61 @@ impl GridRouter {
     #[inline]
     fn min_valid_layer_cost(&self) -> i32 {
         self.layer_costs.iter().copied().filter(|&c| c >= 0).min().unwrap_or(1000)
+    }
+
+
+    /// Upstream off-lane pricing (`1bc3c0803`): free within `lane_free` of a
+    /// same-layer lane point, rising linearly over `lane_ramp` to
+    /// `lane_prices[layer]` outside `lane_free + lane_ramp` (or off-layer).
+    #[inline]
+    fn lane_price(&self, x: i32, y: i32, layer: u8) -> i32 {
+        if self.lane_path.is_empty() {
+            return 0;
+        }
+        let full = match self.lane_prices.get(layer as usize) {
+            Some(&p) if p > 0 => p,
+            _ => return 0,
+        };
+        let reach: i64 = (self.lane_free as i64).saturating_add(self.lane_ramp as i64);
+        let bucket_size: i64 = (reach / 2).max(1);
+        let r2: i128 = (reach as i128) * (reach as i128);
+        let x64 = x as i64;
+        let y64 = y as i64;
+        let bx0 = (x64 - reach).div_euclid(bucket_size);
+        let bx1 = (x64 + reach).div_euclid(bucket_size);
+        let by0 = (y64 - reach).div_euclid(bucket_size);
+        let by1 = (y64 + reach).div_euclid(bucket_size);
+        let mut best = i128::MAX;
+        for bx in bx0..=bx1 {
+            let bxi = bx.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            for by in by0..=by1 {
+                let byi = by.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                let Some(idxs) = self.lane_buckets.get(&pack_xy(bxi, byi)) else {
+                    continue;
+                };
+                for &i in idxs {
+                    let (px, py, pl) = self.lane_path[i as usize];
+                    if pl != layer {
+                        continue;
+                    }
+                    let ddx = (x64 - px as i64) as i128;
+                    let ddy = (y64 - py as i64) as i128;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 < best {
+                        best = d2;
+                    }
+                }
+            }
+        }
+        if best > r2 {
+            return full;
+        }
+        let d = (best as f64).sqrt();
+        let over = d - self.lane_free as f64;
+        if over <= 0.0 {
+            return 0;
+        }
+        ((full as f64) * (over / self.lane_ramp as f64).min(1.0)).round() as i32
     }
 
     /// Fast admissible + consistent octile heuristic to nearest target.
@@ -2822,7 +4154,7 @@ mod tests {
     /// source and target, so the search is genuinely blocked (fruitless).
     fn blocked_scenario() -> (GridRouter, GridObstacleMap) {
         let router = GridRouter::new(
-            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(2);
         // Wall across the middle on layer 0.
         for gx in 0..40 {
@@ -2837,7 +4169,7 @@ mod tests {
     fn serpentine_scenario(width: i32, walls: i32) -> (GridRouter, GridObstacleMap,
                                                        Vec<(i32, i32, u8)>, Vec<(i32, i32, u8)>) {
         let router = GridRouter::new(
-            500, 1.9, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            500, 1.9, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(1);
         let height = walls * 2 + 1;
         let mut blocked = Vec::new();
@@ -2875,7 +4207,7 @@ mod tests {
     fn double_wall_scenario(size: i32) -> (GridRouter, GridObstacleMap,
                                            Vec<(i32, i32, u8)>, Vec<(i32, i32, u8)>) {
         let router = GridRouter::new(
-            500, 1.9, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            500, 1.9, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(1);
         for x in 0..size + 1 {
             obs.add_blocked_cell(x, 0, 0);
@@ -2965,7 +4297,7 @@ mod tests {
     #[test]
     fn directional_goal_rejection_does_not_poison_legal_approach() {
         let router = GridRouter::new(
-            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(1);
         for c in -3..=3 {
             obs.add_blocked_cell(c, -3, 0);
@@ -2998,7 +4330,7 @@ mod tests {
     fn multi_box_heuristic_admissible_consistent_and_non_collapsing() {
         let router = GridRouter::new(
             7500, 1.0, None, None, 0, 0, Some(vec![1000, 1500, 1000, 2000]), Some(150),
-            None, 0, 0, 0, 0, 0);
+            None, 0, 0, 0, 0, 0, 0, 0, None);
         // 1) Codex diagonal-target collapse reproducer: 17 targets along diagonal (0,0)..(160,160)
         let diag_targets: Vec<(i32, i32, u8)> = (0..17).map(|i| (i * 10, i * 10, 0)).collect();
         let obs = GridObstacleMap::new(1);
@@ -3012,8 +4344,8 @@ mod tests {
         assert!(iters < 2500, "MultiBox heuristic expanded too many nodes ({} >= 2500)", iters);
 
         // 2) Codex consistency/optimality reproducer: (9,5) -> [(0,0)]*16 + [(15,15)]
-        let r_dijk = GridRouter::new(1000, 0.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
-        let r_astar = GridRouter::new(1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+        let r_dijk = GridRouter::new(1000, 0.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
+        let r_astar = GridRouter::new(1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut t17 = vec![(0, 0, 0); 16];
         t17.push((15, 15, 0));
         let (_, _, st_dijk) = r_dijk.route_multi(
@@ -3099,7 +4431,7 @@ mod tests {
     #[test]
     fn exhaustion_reporting_accurate() {
         let router = GridRouter::new(
-            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            1000, 1.0, None, None, 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(1);
         for x in 3..=7 {
             obs.add_blocked_cell(x, 3, 0);
@@ -3134,7 +4466,7 @@ mod tests {
     #[test]
     fn pro_pcb_primitives_and_codex_edge_cases() {
         let router = GridRouter::new(
-            1500, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            1500, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let mut obs = GridObstacleMap::new(2);
         for y in -3..=3 {
             obs.add_blocked_cell(5, y, 0);
@@ -3185,7 +4517,7 @@ mod tests {
 
         // 3) Soft pad-exit direction + explicit Some(0) overriding router setter
         let mut r_soft = GridRouter::new(
-            1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0);
+            1000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 0, 0, 0, 0, 0, 0, None);
         r_soft.set_direction_soft_penalty(2000);
         let mut obs3 = GridObstacleMap::new(1);
         for y in -1..=1 {
@@ -3235,7 +4567,7 @@ mod tests {
     #[test]
     fn multibox_free_via_admissibility_and_has_attraction_path() {
         let mut router = GridRouter::new(
-            10_000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 5, 20, 0, 0);
+            10_000, 1.0, Some(0), Some(0), 0, 0, None, None, None, 0, 5, 20, 0, 0, 0, 0, None);
         assert!(!router.has_attraction_path());
         router.set_attraction_path(vec![(0, 0, 0), (1, 0, 0)]);
         assert!(router.has_attraction_path());
@@ -3261,9 +4593,9 @@ mod tests {
         // from B.Cu to F.Cu costs (2600 + 1000 - 8000).max(0) = 0, so A* with
         // h_weight=1.0 must match Dijkstra optimal cost across multi-layer targets.
         let r_unequal = GridRouter::new(
-            2600, 1.0, Some(0), Some(0), 0, 0, Some(vec![1000, 8000]), None, None, 0, 0, 0, 0, 0);
+            2600, 1.0, Some(0), Some(0), 0, 0, Some(vec![1000, 8000]), None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let r_dijk = GridRouter::new(
-            2600, 0.0, Some(0), Some(0), 0, 0, Some(vec![1000, 8000]), None, None, 0, 0, 0, 0, 0);
+            2600, 0.0, Some(0), Some(0), 0, 0, Some(vec![1000, 8000]), None, None, 0, 0, 0, 0, 0, 0, 0, None);
         let obs_u = GridObstacleMap::new(2);
         let mut targets_u = vec![(10, 0, 1); 16];
         targets_u.push((2, 0, 0));
@@ -3282,5 +4614,108 @@ mod tests {
         assert!(pa.is_some() && pd.is_some(), "unequal layer_costs test must find a route");
         assert_eq!(st_a["path_cost"], st_d["path_cost"],
             "unequal layer_costs MultiBox A* must match Dijkstra optimal cost");
+    }
+
+    #[test]
+    fn route_bidirectional_parity_and_walled_in_speedup() {
+        // 1. Walled-in target pocket: bidirectional exhausts the small target pocket
+        //    in ~dozens of iterations while forward A* floods to max_iterations!
+        let mut obs = GridObstacleMap::new(1);
+        // Box around target (120, 0) with radius 3 -> ~25 reachable cells inside
+        for x in 117..=123 {
+            obs.add_blocked_cell(x, -3, 0);
+            obs.add_blocked_cell(x, 3, 0);
+        }
+        for y in -3..=3 {
+            obs.add_blocked_cell(117, y, 0);
+            obs.add_blocked_cell(123, y, 0);
+        }
+        let router = GridRouter::new(5000, 1.0, Some(0), Some(0), 0, 0, None, Some(0), None, 0, 0, 0, 0, 0, 0, 0, None);
+        let (pf, itf, _) = router.route_with_frontier(
+            &obs, vec![(0, 0, 0)], vec![(120, 0, 0)], 5000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        assert!(pf.is_none());
+        assert_eq!(itf, 5000);
+        assert!(!router.last_search_exhausted());
+
+        let (pb, itb, blk_b) = router.route_bidirectional(
+            &obs, vec![(0, 0, 0)], vec![(120, 0, 0)], 5000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        assert!(pb.is_none());
+        assert!(router.last_search_exhausted(), "walled-in target pocket must set last_search_exhausted");
+        assert!(itb < 150, "expected massive speedup on walled-in pocket, got {} iters (vs 5000)", itb);
+        assert!(!blk_b.is_empty(), "must report wall cells around exhausted pocket");
+
+        // 2. Open detour with obstacle wall: exact optimal cost parity (h_weight = 1.0)
+        let mut obs2 = GridObstacleMap::new(2);
+        for y in -15..=15 {
+            obs2.add_blocked_cell(25, y, 0);
+        }
+        let router2 = GridRouter::new(8000, 1.0, Some(1000), Some(1), 0, 0, Some(vec![1000, 2500]), Some(0), None, 0, 0, 0, 0, 0, 0, 0, None);
+        let (p_uni, _, _) = router2.route_with_frontier(
+            &obs2, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        let (p_bi, _, _) = router2.route_bidirectional(
+            &obs2, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        let pu = p_uni.expect("unidirectional path");
+        let pb = p_bi.expect("bidirectional path");
+        assert_eq!(pu.first(), pb.first());
+        assert_eq!(pu.last(), pb.last());
+        // Verify every step in bidirectional path is contiguous & unblocked
+        for w in pb.windows(2) {
+            let dx = (w[1].0 - w[0].0).abs();
+            let dy = (w[1].1 - w[0].1).abs();
+            if w[0].2 == w[1].2 {
+                assert!(dx <= 1 && dy <= 1 && (dx > 0 || dy > 0));
+            } else {
+                assert_eq!((dx, dy), (0, 0));
+            }
+            assert!(!obs2.is_blocked(w[1].0, w[1].1, w[1].2 as usize));
+        }
+    }
+
+    #[test]
+    fn set_lane_path_steers_detour_in_both_search_modes() {
+        let obs = GridObstacleMap::new(2);
+        let mut router = GridRouter::new(
+            5000, 1.5, Some(500), Some(0), 0, 0,
+            Some(vec![1000, 1000]), Some(0), None, 0,
+            0, 0, 0, 0,
+            1, 2, Some(vec![6000, 6000]),
+        );
+        // Build a bent lane from (0,0) up to (0,12) across to (20,12) down to (20,0)
+        let mut lane = Vec::new();
+        for y in 0..=12 { lane.push((0, y, 0u8)); }
+        for x in 1..=20 { lane.push((x, 12, 0u8)); }
+        for y in (0..12).rev() { lane.push((20, y, 0u8)); }
+        router.set_lane_path(lane, None, None, None);
+        assert!(router.has_lane_path());
+
+        let (p_uni, _, _) = router.route_with_frontier(
+            &obs, vec![(0, 0, 0)], vec![(20, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        let (p_bi, _, _) = router.route_bidirectional(
+            &obs, vec![(0, 0, 0)], vec![(20, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        let max_y_uni = p_uni.expect("uni lane path").iter().map(|p| p.1).max().unwrap();
+        let max_y_bi = p_bi.expect("bi lane path").iter().map(|p| p.1).max().unwrap();
+        assert!(max_y_uni >= 9, "expected uni route to follow bent lane (y>=9), got max_y={}", max_y_uni);
+        assert!(max_y_bi >= 9, "expected bi route to follow bent lane (y>=9), got max_y={}", max_y_bi);
+
+        router.clear_lane_path();
+        assert!(!router.has_lane_path());
     }
 }

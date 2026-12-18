@@ -56,6 +56,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -302,6 +303,8 @@ def _rule_floor_relaxed(input_floors, out_board):
     malformed, or zeroed output floors), else 0."""
     if not input_floors:
         return 0
+    if input_floors.get("__parse_error__"):
+        return 1
     out_floors = _read_rule_floors(out_board)
     if out_floors.get("__parse_error__"):
         return 1
@@ -334,18 +337,91 @@ def _rule_floor_relaxed(input_floors, out_board):
     return 0
 
 
-def _count_board_cycles(board):
-    """Authoritative independent copper loop count from check_cycles.py."""
+def _is_slow_variant(variant):
+    """Return True if this arm requests a fine search grid (e.g. grid_step=0.05),
+    placing it in Tier 2 of 2-tier parallel scheduling."""
+    if not variant or variant == "default" or "=" not in variant:
+        return False
+    for part in variant.split("+"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        if k.strip().replace("-", "_") == "grid_step":
+            try:
+                if float(v.strip()) < 0.08:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+_PARSE_LOCK = threading.Lock()
+
+
+def _score_pcb_metrics(board, power_targets=None):
+    """Single-parse output audit: parses `board` ONCE via parse_kicad_pcb
+    (serialized under _PARSE_LOCK for thread-safe _PARSE_MEMO access, Codex #21)
+    and returns `(cycles, skinny_power_mm, mounting_hole_violations)`, or None
+    on audit failure so a broken audit can never earn a perfect score (Codex #7)."""
     try:
-        r = subprocess.run([sys.executable, CYCLES, board],
-                           capture_output=True, text=True, timeout=300)
-    except Exception:
-        return 0
-    for line in r.stdout.splitlines():
-        m = re.search(r"total independent loops:\s*(\d+)", line)
-        if m:
-            return int(m.group(1))
-    return 0
+        pr = os.path.join(ROOT, "py_router")
+        with _PARSE_LOCK:
+            if pr not in sys.path:
+                sys.path.insert(0, pr)
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            from collections import defaultdict
+            from kicad_parser import parse_kicad_pcb, is_immutable_copper, pour_zones
+            from check_cycles import net_cyclomatic
+            from mounting_holes import hole_copper
+            pcb = parse_kicad_pcb(board)
+
+        # 1. Independent copper loops (same semantics as check_cycles.py)
+        zoned = {z.net_id for z in pour_zones(getattr(pcb, "zones", None))}
+        segs_by_net = defaultdict(list)
+        vias_by_net = defaultdict(list)
+        for s in pcb.segments:
+            if s.net_id == 0 or getattr(s, "graphic", False):
+                continue
+            segs_by_net[s.net_id].append(s)
+        for v in pcb.vias:
+            if v.net_id != 0:
+                vias_by_net[v.net_id].append(v)
+        cycles = 0
+        for net_id, segs in segs_by_net.items():
+            if net_id in zoned:
+                continue
+            cyc, _comps, _E, _V = net_cyclomatic(
+                segs, vias_by_net.get(net_id, []), pcb.pads_by_net.get(net_id, []))
+            if cyc > 0:
+                cycles += int(cyc)
+
+        # 2. Skinny power-net length (mm)
+        skinny = 0.0
+        if power_targets:
+            id2n = {nid: n.name for nid, n in pcb.nets.items()}
+            for s in pcb.segments:
+                if getattr(s, "graphic", False) or is_immutable_copper(s):
+                    continue
+                tw = power_targets.get(id2n.get(s.net_id, ""))
+                if tw and s.width < tw - 0.02:
+                    skinny += math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+        skinny = round(skinny, 1)
+
+        # 3. Mounting-hole screw-head copper violations (#1442)
+        mh_rows = hole_copper(pcb)
+        mh_bad = sum(1 for _hole, hits in mh_rows if hits)
+        return (int(cycles), float(skinny), int(mh_bad))
+    except Exception as exc:
+        print(f"    WARNING: single-parse audit failed for {board}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
+def _count_board_cycles(board):
+    """Independent copper loop count (uses single-parse helper)."""
+    res = _score_pcb_metrics(board, power_targets=None)
+    return 0 if res is None else res[0]
 
 
 def _extract_power_targets(board, route_args):
@@ -421,16 +497,16 @@ def _skinny_power_mm(board, power_targets):
 
 
 def _score(board, input_floors=None, power_targets=None):
-    """Quality-aware composite score tuple from board_score + cycle/power/floor
-    audits, or None when board_score cannot grade:
+    """Quality-aware composite score tuple from board_score + single-parse
+    cycles / skinny-power / mounting-hole + rule-floor audits, or None when
+    board_score cannot grade:
 
-        (blocking, rule_relaxed, cycles, skinny_power_mm, vias, copper_mm, segments)
+        (blocking, rule_relaxed, mounting_holes, cycles, skinny_power_mm,
+         vias, copper_mm, segments)
 
-    Blocking always leads (correctness first). Next, arms that preserve the
-    input board's declared DRC floors beat arms that relaxed them (e.g. a
-    0.15mm arm rewriting a 0.20mm board's .kicad_pro). Remaining ties break by
-    closed copper cycles, skinny power-net length, vias, total copper length,
-    and segment count.
+    Blocking and rule_relaxed lead (strict rule_relaxed == 0 preference in
+    winner selection). Single-parse output scoring folds cycles, skinny power,
+    and mounting-hole screw-head violations in one parse_kicad_pcb pass.
     """
     try:
         out = subprocess.run([sys.executable, SCORE, board],
@@ -448,14 +524,35 @@ def _score(board, input_floors=None, power_targets=None):
             if blocking is None:
                 return None
             relaxed = _rule_floor_relaxed(input_floors or {}, board)
-            cycles = _count_board_cycles(board)
-            skinny = _skinny_power_mm(board, power_targets or {})
+            metrics = _score_pcb_metrics(board, power_targets or {})
+            if metrics is None:
+                return None
+            cycles, skinny, mh_bad = metrics
             vias = int(q.get("vias", 0) or 0)
             copper_mm = round(float(q.get("copper_mm", 0.0) or 0.0), 1)
             segments = int(q.get("segments", 0) or 0)
-            return (int(blocking), int(relaxed), int(cycles), float(skinny),
-                    vias, copper_mm, segments)
+            return (int(blocking), int(relaxed), int(mh_bad), int(cycles),
+                    float(skinny), vias, copper_mm, segments)
     return None
+
+
+def _select_winner(graded, variants, strict_rules=True):
+    """Select the winning graded `(score, variant, path, why)` entry, or None
+    when `strict_rules=True` and every graded arm relaxed declared rule floors
+    (Codex #6: never silently publish a rule-relaxed board unless the caller
+    passes `--allow-relaxed-rules`).
+
+    Within the winning pool, lowest composite score wins; ties keep the earlier
+    variant in `variants`.
+    """
+    if not graded:
+        return None
+    pool = graded
+    if strict_rules:
+        pool = [r for r in graded if r[0][1] == 0]
+        if not pool:
+            return None
+    return min(pool, key=lambda r: (r[0], variants.index(r[1])))
 
 
 def _board_layer_count(board):
@@ -663,6 +760,10 @@ def main(argv=None):
                     help="extra route.py flags forwarded to every arm (quoted string; repeatable)")
     ap.add_argument("--keep", metavar="DIR",
                     help="keep every variant's board + siblings here for inspection")
+    ap.add_argument("--no-tiered", action="store_true",
+                    help="run all arms together instead of 2-tier fast-first scheduling")
+    ap.add_argument("--allow-relaxed-rules", action="store_true",
+                    help="allow rule-relaxed arms to beat non-relaxed arms when blocking is lower")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.board):
@@ -677,28 +778,51 @@ def main(argv=None):
     input_floors = _read_rule_floors(args.board)
     power_targets = _extract_power_targets(args.board, route_args)
 
+    def _run_batch(batch_items, total_count):
+        if not batch_items:
+            return []
+        if args.jobs == 1 or len(batch_items) <= 1:
+            return [
+                _run_arm(i, total_count, v, args.board, tmp, args.timeout,
+                         route_args, input_floors, power_targets)
+                for i, v in batch_items
+            ]
+        out_rows = []
+        workers = min(args.jobs, len(batch_items))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [
+                ex.submit(_run_arm, i, total_count, v, args.board, tmp,
+                          args.timeout, route_args, input_floors,
+                          power_targets)
+                for i, v in batch_items
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                out_rows.append(fut.result())
+        out_rows.sort(key=lambda r: r[0])
+        return out_rows
+
     tmp = tempfile.mkdtemp(prefix="best_of_")
     results = []
     try:
         total = len(args.variants)
-        if args.jobs == 1 or total <= 1:
-            raw_results = [
-                _run_arm(i, total, v, args.board, tmp, args.timeout,
-                         route_args, input_floors, power_targets)
-                for i, v in enumerate(args.variants)
-            ]
+        indexed = list(enumerate(args.variants))
+        tier1 = [(i, v) for i, v in indexed if not _is_slow_variant(v)]
+        tier2 = [(i, v) for i, v in indexed if _is_slow_variant(v)]
+
+        if args.no_tiered or not tier1 or not tier2:
+            raw_results = _run_batch(indexed, total)
         else:
-            raw_results = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-                futs = [
-                    ex.submit(_run_arm, i, total, v, args.board, tmp,
-                              args.timeout, route_args, input_floors,
-                              power_targets)
-                    for i, v in enumerate(args.variants)
-                ]
-                for fut in concurrent.futures.as_completed(futs):
-                    raw_results.append(fut.result())
-            raw_results.sort(key=lambda r: r[0])
+            raw_results = _run_batch(tier1, total)
+            tier1_clean = any(
+                r[1] is not None and r[1][0] == 0 and r[1][1] == 0 and r[1][2] == 0
+                for r in raw_results
+            )
+            if tier1_clean:
+                print(f"Tier 1 achieved blocking=0 (rule_relaxed=0, mounting_holes=0); "
+                      f"skipping {len(tier2)} slow fine-grid arm(s)", flush=True)
+            else:
+                raw_results.extend(_run_batch(tier2, total))
+                raw_results.sort(key=lambda r: r[0])
 
         results = [(r[1], r[2], r[3], r[4]) for r in raw_results]
         graded = [r for r in results if r[0] is not None]
@@ -706,10 +830,15 @@ def main(argv=None):
             print("no variant produced a gradeable board", file=sys.stderr)
             return 1
 
-        # Lowest composite score wins; ties keep the EARLIER variant, so the
-        # default arm (listed first) is the tie-breaker and a run whose
-        # variants are equal reproduces the plain route exactly.
-        best = min(graded, key=lambda r: (r[0], args.variants.index(r[1])))
+        # Strict rule_relaxed == 0 preference (unless --allow-relaxed-rules),
+        # then lowest composite score, ties broken by earlier variant index.
+        best = _select_winner(
+            graded, args.variants, strict_rules=not args.allow_relaxed_rules)
+        if best is None:
+            print("no variant satisfied strict rule floors "
+                  "(pass --allow-relaxed-rules to accept relaxed arms)",
+                  file=sys.stderr)
+            return 1
         # Write ATOMICALLY: copy to a temp name beside the destination, then
         # rename. A plain copyfile leaves a partially-written .kicad_pcb at
         # the destination if the process is killed mid-copy.
