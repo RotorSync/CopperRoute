@@ -603,6 +603,11 @@ def route_single_ended_nets(
     remaining_net_ids = state.remaining_net_ids
     results = state.results
     base_obstacles = state.base_obstacles
+    try:
+        from si_enforce import register_mounting_hole_keepouts
+        register_mounting_hole_keepouts(pcb_data, config)
+    except Exception:
+        pass
     gnd_net_id = state.gnd_net_id
     all_unrouted_net_ids = state.all_unrouted_net_ids
     # The builders keep pending multipoint nets' tap pads as stub-proximity
@@ -1099,6 +1104,11 @@ def route_single_ended_nets(
                     )
                     # Blocker-selection algorithm (#424 audit; --ripup-blocker-select).
                     _bsel = getattr(config, 'ripup_blocker_select', 'count')
+                    _hyb_env = os.environ.get('KICAD_RIPUP_HYBRID', '').strip().lower()
+                    if _hyb_env in ('1', 'cost', 'true', 'on'):
+                        _bsel = 'hybrid'
+                    elif _hyb_env in ('near', 'near-target', 'hybrid-near'):
+                        _bsel = 'hybrid-near'
                     if _bsel == 'mincut' and rippable_blockers and \
                             state.working_obstacles is not None and \
                             state.net_obstacles_cache is not None:
@@ -1141,6 +1151,12 @@ def route_single_ended_nets(
                             rank_blockers(rippable_blockers, 'bidir',
                                           bidir_both_sets=_f_ids & _b_ids,
                                           config=config)
+                    elif _bsel in ('hybrid', 'hybrid-near') and rippable_blockers:
+                        from blocking_analysis import select_hybrid_blockers
+                        _d1_algo = 'near-target' if _bsel == 'hybrid-near' else 'cost'
+                        rippable_blockers, _ = select_hybrid_blockers(
+                            rippable_blockers, depth=1, pcb_data=pcb_data,
+                            config=config, depth1_algo=_d1_algo)
 
                     # #331 item 3: a via-in-pad unblock that DECLINED during
                     # this net's attempts recorded WHICH net's copper boxes
@@ -1214,12 +1230,62 @@ def route_single_ended_nets(
                     # while-form so the slot-0 guard can re-run N=1 once with
                     # a promoted pick (audit, structural fix).
                     slot0_guard_used = False
+                    hybrid_mincut_done = False
+                    hybrid_mincut_queue = []
                     N = 0
                     while N < config.max_rip_up_count:
                         N += 1
+                        # Hybrid depth >= 2 escalation: singleton cheap rip failed,
+                        # run mincut probe once to find exact minimal cut set.
+                        if (N >= 2 and not hybrid_mincut_done
+                                and _bsel in ('hybrid', 'hybrid-near')
+                                and rippable_blockers
+                                and state.working_obstacles is not None
+                                and state.net_obstacles_cache is not None):
+                            hybrid_mincut_done = True
+                            from blocking_analysis import select_hybrid_blockers
+                            _d1_algo = 'near-target' if _bsel == 'hybrid-near' else 'cost'
+                            _rem_cands = [b for b in rippable_blockers
+                                          if get_canonical_net_id(b.net_id, diff_pair_by_net_id) not in ripped_canonical_ids]
+                            if _rem_cands:
+                                _hyb_cut, _hyb_mode = select_hybrid_blockers(
+                                    _rem_cands, depth=N, pcb_data=pcb_data,
+                                    config=config,
+                                    working_obstacles=state.working_obstacles,
+                                    net_id=net_id,
+                                    net_obstacles_cache=state.net_obstacles_cache,
+                                    depth1_algo=_d1_algo,
+                                    cut_only=True)
+                                if _hyb_mode == 'mincut' and _hyb_cut:
+                                    _cut_ids = {b.net_id for b in _hyb_cut}
+                                    _rest_cands = [b for b in _rem_cands if b.net_id not in _cut_ids]
+                                    _already = [b for b in rippable_blockers
+                                                if get_canonical_net_id(b.net_id, diff_pair_by_net_id) in ripped_canonical_ids]
+                                    rippable_blockers = _already + _hyb_cut + _rest_cands
+                                    # Queue ONLY the measured cut nets (never bystanders!)
+                                    hybrid_mincut_queue = list(_hyb_cut)
+                                    print(f"  HYBRID depth-{N} mincut cut = {[b.net_name for b in _hyb_cut[:4]]}")
+                        # Consume feasible hybrid mincut pick BEFORE ordinary frontier
+                        # re-ranking so the measured cut is not immediately superseded!
+                        _consumed_hyb = False
+                        while hybrid_mincut_queue:
+                            _mc_cand = hybrid_mincut_queue.pop(0)
+                            _mc_can = get_canonical_net_id(_mc_cand.net_id, diff_pair_by_net_id)
+                            if (_mc_can not in ripped_canonical_ids
+                                    and _mc_cand.net_id in routed_results
+                                    and not rip_refusal(pcb_data, _mc_cand.net_id,
+                                                        "SE rip ladder", diff_pair_by_net_id)):
+                                for _idx_h, _bh in enumerate(rippable_blockers):
+                                    if get_canonical_net_id(_bh.net_id, diff_pair_by_net_id) == _mc_can:
+                                        if _idx_h != N - 1 and N - 1 < len(rippable_blockers):
+                                            rippable_blockers[_idx_h], rippable_blockers[N - 1] = (
+                                                rippable_blockers[N - 1], rippable_blockers[_idx_h])
+                                        break
+                                _consumed_hyb = True
+                                break
                         # For N > 1, re-analyze from the last retry's blocked cells
                         # to find the most blocking net from that specific failure
-                        if N > 1 and last_retry_blocked_cells:
+                        if N > 1 and not _consumed_hyb and last_retry_blocked_cells:
                             print(f"  Re-analyzing {len(last_retry_blocked_cells)} blocked cells from N={N-1} retry:")
                             fresh_blockers = analyze_frontier_blocking(
                                 last_retry_blocked_cells, pcb_data, config, routed_net_paths,
@@ -1275,6 +1341,8 @@ def route_single_ended_nets(
                                     rippable_blockers = ([next_blocker] +
                                         [b for b in rippable_blockers
                                          if get_canonical_net_id(b.net_id, diff_pair_by_net_id) != _c_next])
+                                    hybrid_mincut_done = False
+                                    hybrid_mincut_queue = []
                                     N = 0
                                     continue
                             # Replace the Nth blocker with the one from retry analysis

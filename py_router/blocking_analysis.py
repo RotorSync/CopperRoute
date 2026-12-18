@@ -585,7 +585,7 @@ def rank_blockers(results, algo: str = 'count',
             # scale the score component of the count key
             return (base[0], base[1], base[2] * boost / _r(x), base[3] / _r(x))
         results.sort(key=key, reverse=True)
-    elif algo == 'cost' and pcb_data is not None:
+    elif algo in ('cost', 'hybrid') and pcb_data is not None:
         from net_cost import net_cost
         def key(x):
             base = _count_sort_key(x)
@@ -594,6 +594,14 @@ def rank_blockers(results, algo: str = 'count',
             # get a divide-by-~0 boost to the top of the rip order.
             c = max(net_cost(pcb_data, x.net_id), 1.0)
             return (base[0], base[1], base[2] / (_r(x) * c), base[3] / (_r(x) * c))
+        results.sort(key=key, reverse=True)
+    elif algo == 'hybrid-near':
+        def key(x):
+            near = x.near_target_cells + x.near_source_cells
+            named = 1 if getattr(x, 'validator_named', False) else 0
+            r = _r(x)
+            return (named, min(near, x.unique_cells) / r, near / r,
+                    x.unique_cells / r, x.blocked_count / r)
         results.sort(key=key, reverse=True)
     else:
         def key(x):
@@ -968,3 +976,50 @@ def filter_rippable_blockers(
 if __name__ == "__main__":
     print("Blocking analysis module")
     print("Use analyze_frontier_blocking() with data from route_with_frontier()")
+
+
+def select_hybrid_blockers(
+    rippable_blockers: List[BlockingInfo],
+    depth: int,
+    pcb_data,
+    config,
+    working_obstacles=None,
+    net_id: Optional[int] = None,
+    net_obstacles_cache=None,
+    depth1_algo: str = 'cost',
+    cut_only: bool = False,
+) -> Tuple[List[BlockingInfo], str]:
+    """Hybrid blocker selection: fast depth-1 ranking -> mincut probe at depth >= 2.
+
+    * Depth <= 1: rank by `depth1_algo` ('cost' or 'near-target') with zero extra
+      A* probe overhead.
+    * Depth >= 2: when a single-rip retry failed, invoke `mincut_probe_order` on
+      a throwaway clone of `working_obstacles` to find the exact minimal
+      separating cut and place those nets first.
+
+    Returns `(ordered_blockers, mode_used)`.
+    """
+    ordered = list(rippable_blockers or [])
+    if not ordered:
+        return ordered, 'empty'
+
+    if depth <= 1 or working_obstacles is None or net_obstacles_cache is None or net_id is None:
+        rank_blockers(ordered, depth1_algo, config=config, pcb_data=pcb_data)
+        return ordered, depth1_algo
+
+    mc_order, mc_feasible = mincut_probe_order(
+        pcb_data, config, working_obstacles, net_id,
+        ordered, net_obstacles_cache,
+    )
+    if mc_feasible and mc_order:
+        by_id = {b.net_id: b for b in ordered}
+        mc_set = set(mc_order)
+        front = [by_id[n] for n in mc_order if n in by_id]
+        rest = [b for b in ordered if b.net_id not in mc_set]
+        if cut_only:
+            return front, 'mincut'
+        rank_blockers(rest, depth1_algo, config=config, pcb_data=pcb_data)
+        return front + rest, 'mincut'
+
+    rank_blockers(ordered, depth1_algo, config=config, pcb_data=pcb_data)
+    return ordered, f'{depth1_algo}-fallback'

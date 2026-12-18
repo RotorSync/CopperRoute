@@ -187,3 +187,104 @@ def plan_bus_corridors(pcb_data, config, bus_groups: List[BusGroup],
               f"{_changes} layer change(s), layers {lay}, "
               f"{len(corridors[g.name])} pts")
     return corridors, demoted
+
+
+def compute_lane_terms(config, net_id: int, lane_path,
+                       cost: Optional[float] = None,
+                       free_mm: Optional[float] = None,
+                       ramp_mm: Optional[float] = None
+                       ) -> Tuple[int, int, Optional[List[int]]]:
+    """Compute `(lane_free_grid, lane_ramp_grid, lane_prices)` for Track 4A's
+    `GridRouter.set_lane_path` (upstream 1bc3c0803 off-lane pricing contract).
+
+    Returns `(0, 0, None)` when `lane_path` is empty.
+    """
+    if not lane_path:
+        return 0, 0, None
+    import routing_defaults as _defaults
+    gplan = getattr(env_knobs, 'GLOBAL_PLAN', None) or {}
+    price = (gplan.get('lane_cost', 0) or _defaults.LANE_COST) if cost is None else float(cost)
+    g = float(config.grid_step or 0.1)
+    if free_mm is None:
+        free_mm = max(
+            float(gplan.get('lane_free', _defaults.LANE_FREE)),
+            float((getattr(config, '_lane_free_mm', None) or {}).get(net_id, 0.0)),
+        )
+    if ramp_mm is None:
+        ramp_mm = float(gplan.get('lane_ramp', _defaults.LANE_RAMP))
+    costs = [c / 1000.0 for c in config.get_layer_costs()]
+    on = {p[2] for p in lane_path}
+    c_way = max([costs[li] for li in on if 0 <= li < len(costs) and costs[li] > 0] or [1.0])
+    prices = [
+        int(round(1000.0 * max((1.0 + price) * c_way - c, 0.0))) if c > 0 else 0
+        for c in costs
+    ]
+    return max(0, int(round(free_mm / g))), max(1, int(round(ramp_mm / g))), prices
+
+
+def lane_router_init_kwargs(router_cls, config, net_id: int, lane_path) -> dict:
+    """Return `{'lane_free': ..., 'lane_ramp': ..., 'lane_prices': ...}` if `lane_path`
+    is non-empty and `router_cls` exposes `set_lane_path` with off-lane pricing enabled;
+    empty dict otherwise. Safely handles routers whose `__init__` predates lane kwargs."""
+    if not lane_path:
+        return {}
+    import os as _bc_os
+    if (_bc_os.environ.get('KICAD_OFF_LANE_PRICING', '1').strip().lower()
+            in ('0', 'false', 'off', 'no')):
+        return {}
+    if not hasattr(router_cls, 'set_lane_path'):
+        return {}
+    lf, lr, lp = compute_lane_terms(config, net_id, lane_path)
+    return {'lane_free': lf, 'lane_ramp': lr, 'lane_prices': lp}
+
+
+def apply_router_lane_or_attraction(router, config, net_id: int,
+                                    lane_path,
+                                    verbose: bool = False,
+                                    lane_terms_configured: bool = False) -> Optional[str]:
+    """Attach a bus corridor / lane guide to `router`, feature-detecting Track 4A's
+    `set_lane_path` (off-lane pricing) and falling back cleanly to `set_attraction_path`.
+
+    For 1-arg upstream `set_lane_path(path)` bindings, only uses `'lane'` when
+    `lane_terms_configured=True` (i.e. lane terms were passed to `GridRouter.__init__`),
+    otherwise falls back to `set_attraction_path` so unpriced lanes are never silently used.
+
+    Returns `'lane'`, `'attraction'`, or None if `lane_path` is empty.
+    """
+    if not lane_path:
+        return None
+    import os as _bc_os
+    use_lane = (
+        hasattr(router, 'set_lane_path')
+        and _bc_os.environ.get('KICAD_OFF_LANE_PRICING', '1').strip().lower()
+        not in ('0', 'false', 'off', 'no')
+    )
+    if use_lane:
+        lane_free_g, lane_ramp_g, lane_prices = compute_lane_terms(config, net_id, lane_path)
+        try:
+            router.set_lane_path(
+                lane_path,
+                lane_free=lane_free_g,
+                lane_ramp=lane_ramp_g,
+                lane_prices=lane_prices,
+            )
+            if verbose:
+                layers_in_path = set(p[2] for p in lane_path)
+                print(f"    Lane pricing: {len(lane_path)} pts, layers={layers_in_path}, "
+                      f"free={lane_free_g}, ramp={lane_ramp_g}, prices={lane_prices}")
+            return 'lane'
+        except TypeError:
+            if lane_terms_configured:
+                router.set_lane_path(lane_path)
+                if verbose:
+                    layers_in_path = set(p[2] for p in lane_path)
+                    print(f"    Lane pricing (ctor): {len(lane_path)} pts, layers={layers_in_path}")
+                return 'lane'
+            # 1-arg binding without constructor lane terms -> fall back to attraction
+    if hasattr(router, 'set_attraction_path'):
+        router.set_attraction_path(lane_path)
+        if verbose:
+            layers_in_path = set(p[2] for p in lane_path)
+            print(f"    Bus attraction: {len(lane_path)} path points, layers={layers_in_path}")
+        return 'attraction'
+    return None

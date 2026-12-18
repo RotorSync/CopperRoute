@@ -181,7 +181,7 @@ class GridRouteConfig:
     ripup_abandon_metric: str = 'stranded'
     # Blocker SELECTION algorithm for the rip-up ladders (#424 audit;
     # blocking_analysis.rank_blockers / mincut_probe_order):
-    # count | near-target | bidir | mincut
+    # count | near-target | bidir | mincut | cost | hybrid | hybrid-near
     ripup_blocker_select: str = 'count'
     # Bus rip resistance: >1.0 divides bus-group members' blocker scores so
     # the rip ladder prefers bystanders over tearing up a settled bus river;

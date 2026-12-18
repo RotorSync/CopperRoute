@@ -1449,6 +1449,29 @@ def compute_pad_exit_direction(pad, pcb_data=None) -> Optional[Tuple[int, int]]:
     return _OCT_DIRS[octant]
 
 
+def _create_grid_router(config, net_id, attraction_path=None, **kwargs):
+    """Instantiate GridRouter, forwarding off-lane pricing kwargs when supported,
+    and return `(router, lane_terms_configured)`."""
+    lane_configured = False
+    if attraction_path:
+        from bus_corridor import lane_router_init_kwargs
+        lane_kw = lane_router_init_kwargs(GridRouter, config, net_id, attraction_path)
+        if lane_kw:
+            try:
+                return GridRouter(**kwargs, **lane_kw), True
+            except TypeError:
+                pass
+    return GridRouter(**kwargs), lane_configured
+
+
+def _effective_layer_costs(pcb_data, config, net_id):
+    try:
+        from si_enforce import effective_ref_plane_layer_costs
+        return effective_ref_plane_layer_costs(pcb_data, config, net_id)
+    except Exception:
+        return config.get_layer_costs()
+
+
 def _configure_pro_router_features(router, config: GridRouteConfig,
                                    pcb_data=None, net_id: int = -1,
                                    track_margin=0.0) -> None:
@@ -1624,6 +1647,61 @@ def _exact_seg_clear_pro(pcb_data, net_id: int, x1: float, y1: float,
                             or point_to_segment_distance(x1, y1, px1, py1, px2, py2) < ko_req
                             or point_to_segment_distance(x2, y2, px1, py1, px2, py2) < ko_req):
                         return False
+
+    # Mechanical mounting-hole screw-head keepout rings (Deliverable 1)
+    try:
+        from si_enforce import mounting_hole_keepouts_enabled, _cached_mounting_holes
+        if mounting_hole_keepouts_enabled():
+            _mholes = _cached_mounting_holes(pcb_data)
+            if _mholes:
+                from mounting_holes import reach as _mh_reach
+                from geometry_utils import point_to_segment_distance as _p2s_mh
+                for _mh in _mholes:
+                    if net_id in _mh.nets:
+                        continue
+                    _mh_far = _mh_reach(_mh.drill)
+                    _mh_req = _mh_far + w / 2.0 + 1e-4
+                    if _p2s_mh(_mh.x, _mh.y, x1, y1, x2, y2) < _mh_req:
+                        # Only exempt a segment escaping from a PRE-EXISTING own-net pad
+                        # already situated inside the screw ring, and NEVER allow the other
+                        # (newly proposed) endpoint to step inward into the ring!
+                        _d1 = math.hypot(x1 - _mh.x, y1 - _mh.y)
+                        _d2 = math.hypot(x2 - _mh.x, y2 - _mh.y)
+                        from check_drc import pad_copper_layers as _pcl_mh
+                        _cu_lays = list(getattr(getattr(pcb_data, "board_info", None), "copper_layers", None)
+                                        or getattr(config, "layers", None) or (layer,))
+                        _own_pads_in_ring = [
+                            _op for _op in pcb_data.pads_by_net.get(net_id, [])
+                            if layer in _pcl_mh(_op, _cu_lays)
+                               and math.hypot(_op.global_x - _mh.x, _op.global_y - _mh.y) < _mh_req
+                               + max(float(getattr(_op, "size_x", 0.0) or 0.0),
+                                     float(getattr(_op, "size_y", 0.0) or 0.0)) / 2.0
+                        ]
+                        if not _own_pads_in_ring:
+                            return False
+                        from check_drc import point_to_pad_distance as _p2p_mh
+                        def _ring_pad_hit(qx, qy):
+                            for _op in _own_pads_in_ring:
+                                if _p2p_mh(qx, qy, _op) <= 0.05:
+                                    return _op
+                            return None
+                        _p1_op = _ring_pad_hit(x1, y1)
+                        _p2_op = _ring_pad_hit(x2, y2)
+                        if _p1_op is not None and _p2_op is None:
+                            # Monotonically outward: segment must never dip closer to hole center than (x1, y1)
+                            if (x2 - x1) * (x1 - _mh.x) + (y2 - y1) * (y1 - _mh.y) < -1e-6 or _d2 < _d1 - 1e-4:
+                                return False
+                        elif _p2_op is not None and _p1_op is None:
+                            if (x1 - x2) * (x2 - _mh.x) + (y1 - y2) * (y2 - _mh.y) < -1e-6 or _d1 < _d2 - 1e-4:
+                                return False
+                        elif _p1_op is not None and _p2_op is not None:
+                            # Only exempt two-pad segment inside ring if BOTH endpoints are on the SAME pad!
+                            if _p1_op is not _p2_op:
+                                return False
+                        else:
+                            return False
+    except Exception:
+        pass
     return True
 
 
@@ -2444,7 +2522,7 @@ def _probe_route_with_frontier_once(
             and forward_sources and forward_targets
             and not (set(forward_sources) & set(forward_targets))
             and os.environ.get('KICAD_PLANAR_FIRST', '1') != '0'):
-        _lc_all = config.get_layer_costs()
+        _lc_all = _effective_layer_costs(pcb_data, config, current_net_id)
         _routable_cnt = sum(1 for _c in _lc_all if _c >= 0)
         if (_routable_cnt >= 2
                 and len(forward_sources) <= 16
@@ -2600,6 +2678,44 @@ def _probe_route_with_frontier_once(
 
     _dyn_base, _dyn_kw = _dynamic_iterations(config)
     full_iters = 0
+    # Track 4A feature-detected hook: deterministic meet-in-the-middle bidirectional A*
+    # activates automatically when Rust GridRouter exposes `route_bidirectional` on
+    # symmetric hard searches where both probes hit max_probe_iterations.
+    _use_bidir = (
+        hasattr(router, 'route_bidirectional')
+        and _symmetric_search
+        and first_reached_max
+        and second_reached_max
+        and not single_direction
+        and os.environ.get('KICAD_BIDIR_SEARCH', '1').strip().lower()
+        not in ('0', 'false', 'off', 'no')
+    )
+    if _use_bidir:
+        _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying bidirectional search...")
+        path, full_iters, full_blocked = router.route_bidirectional(
+            obstacles, forward_sources, forward_targets, _dyn_base,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw, **_dyn_kw)
+        _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
+        first_total_iters += full_iters
+        total_iterations += full_iters
+        if path is not None:
+            forward_blocked = []
+            backward_blocked = []
+            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+            return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+        forward_blocked = full_blocked
+        _bidir_exhausted = (
+            bool(router.last_search_exhausted())
+            if hasattr(router, 'last_search_exhausted')
+            else (full_iters < _dyn_base)
+        )
+        if _bidir_exhausted:
+            _diag(f"{print_prefix}Bidirectional search exhausted open set ({full_iters} < {_dyn_base}); skipping redundant fallback")
+            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+        _diag(f"{print_prefix}Bidirectional search hit budget ({full_iters} >= {_dyn_base}); continuing with directional fallback...")
+
     if first_reached_max:
         _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying {first_label} with full iterations...")
         path, full_iters, full_blocked = router.route_with_frontier(
@@ -2617,8 +2733,9 @@ def _probe_route_with_frontier_once(
 
         forward_blocked = full_blocked
         _fwd_exhausted = (
-            (hasattr(router, 'last_search_exhausted') and bool(router.last_search_exhausted()))
-            or (full_iters < _dyn_base)
+            bool(router.last_search_exhausted())
+            if hasattr(router, 'last_search_exhausted')
+            else (full_iters < _dyn_base)
         )
         if _symmetric_search and _fwd_exhausted:
             _diag(f"{print_prefix}Forward search exhausted open set ({full_iters} < {_dyn_base}); skipping symmetric {second_label} search")
@@ -2854,9 +2971,11 @@ def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     Net-filtered keep-outs binding this net are stamped for the
     duration of the route and removed afterwards (`net_keepouts.stamp`)."""
     from net_keepouts import stamp as _nk_stamp
+    from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     with _nk_stamp(obstacles, pcb_data, (net_id,), config):
-        return _route_net_with_obstacles_impl(pcb_data, net_id, config, obstacles,
-                                              *args, **kwargs)
+        with _mh_stamp(obstacles, pcb_data, net_id, config):
+            return _route_net_with_obstacles_impl(pcb_data, net_id, config, obstacles,
+                                                  *args, **kwargs)
 
 
 def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
@@ -3059,26 +3178,28 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
         except ValueError:
             bus_xlayer_pct = 35
 
-    router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
-                        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
-                        vertical_attraction_radius=attraction_radius_grid,
-                        vertical_attraction_bonus=attraction_bonus,
-                        layer_costs=config.get_layer_costs(),
-                        proximity_heuristic_cost=prox_h_cost,
-                        layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.effective_direction_preference_cost(),
-                        attraction_radius=bus_attraction_radius_grid,
-                        attraction_bonus=bus_attraction_bonus,
-                        attraction_cross_layer_pct=bus_xlayer_pct,
-                        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+    router, _lane_ctor_ok = _create_grid_router(
+        config, net_id, attraction_path=attraction_path,
+        via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
+        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
+        vertical_attraction_radius=attraction_radius_grid,
+        vertical_attraction_bonus=attraction_bonus,
+        layer_costs=_effective_layer_costs(pcb_data, config, net_id),
+        proximity_heuristic_cost=prox_h_cost,
+        layer_direction_preferences=config.get_layer_direction_preferences(),
+        direction_preference_cost=config.effective_direction_preference_cost(),
+        attraction_radius=bus_attraction_radius_grid,
+        attraction_bonus=bus_attraction_bonus,
+        attraction_cross_layer_pct=bus_xlayer_pct,
+        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
     _configure_pro_router_features(router, config, pcb_data=pcb_data, net_id=net_id)
 
-    # Set attraction path for bus routing (if provided)
+    # Set attraction / lane path for bus routing (if provided)
     if attraction_path:
-        router.set_attraction_path(attraction_path)
-        if config.verbose:
-            layers_in_path = set(p[2] for p in attraction_path)
-            print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
+        from bus_corridor import apply_router_lane_or_attraction
+        apply_router_lane_or_attraction(
+            router, config, net_id, attraction_path,
+            verbose=config.verbose, lane_terms_configured=_lane_ctor_ok)
 
     # Per-layer fractional track margins (#156): the net's extra half-width --
     # power override OR impedance layer width -- over what the obstacle stamps
@@ -5277,9 +5398,11 @@ def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfi
     Net-filtered keep-outs binding this net are stamped for the
     duration of the route and removed afterwards (`net_keepouts.stamp`)."""
     from net_keepouts import stamp as _nk_stamp
+    from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     with _nk_stamp(obstacles, pcb_data, (net_id,), config):
-        return _route_multipoint_main_impl(pcb_data, net_id, config, obstacles,
-                                           *args, **kwargs)
+        with _mh_stamp(obstacles, pcb_data, net_id, config):
+            return _route_multipoint_main_impl(pcb_data, net_id, config, obstacles,
+                                               *args, **kwargs)
 
 
 def _route_multipoint_main_impl(
@@ -5569,25 +5692,28 @@ def _route_multipoint_main_impl(
             bus_xlayer_pct = 35
 
     # Route farthest pair with probe routing (same as single-ended)
-    router = GridRouter(via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
-                        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
-                        vertical_attraction_radius=attraction_radius_grid,
-                        vertical_attraction_bonus=attraction_bonus,
-                        layer_costs=config.get_layer_costs(),
-                        proximity_heuristic_cost=prox_h_cost,
-                        layer_direction_preferences=config.get_layer_direction_preferences(),
-                        direction_preference_cost=config.effective_direction_preference_cost(),
-                        attraction_radius=bus_attraction_radius_grid,
-                        attraction_bonus=bus_attraction_bonus,
-                        attraction_cross_layer_pct=bus_xlayer_pct,
-                        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
+    router, _lane_ctor_ok = _create_grid_router(
+        config, net_id, attraction_path=attraction_path,
+        via_cost=config.via_cost_units(), h_weight=config.heuristic_weight,
+        turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
+        vertical_attraction_radius=attraction_radius_grid,
+        vertical_attraction_bonus=attraction_bonus,
+        layer_costs=_effective_layer_costs(pcb_data, config, net_id),
+        proximity_heuristic_cost=prox_h_cost,
+        layer_direction_preferences=config.get_layer_direction_preferences(),
+        direction_preference_cost=config.effective_direction_preference_cost(),
+        attraction_radius=bus_attraction_radius_grid,
+        attraction_bonus=bus_attraction_bonus,
+        attraction_cross_layer_pct=bus_xlayer_pct,
+        attraction_potential=env_knobs.GLOBAL_PLAN.get('attract_potential', 0))
     _configure_pro_router_features(router, config, pcb_data=pcb_data, net_id=net_id)
 
+    # Set attraction / lane path for bus routing (if provided)
     if attraction_path:
-        router.set_attraction_path(attraction_path)
-        if config.verbose:
-            layers_in_path = set(p[2] for p in attraction_path)
-            print(f"    Bus attraction: {len(attraction_path)} path points, layers={layers_in_path}, radius={bus_attraction_radius_grid} grid, bonus={bus_attraction_bonus}")
+        from bus_corridor import apply_router_lane_or_attraction
+        apply_router_lane_or_attraction(
+            router, config, net_id, attraction_path,
+            verbose=config.verbose, lane_terms_configured=_lane_ctor_ok)
 
     # Per-layer fractional track margins (#156): exact extra half-width over
     # the stamps' reserve, no ceil, no +1 (see track_margins_for_net).
@@ -6156,8 +6282,9 @@ def route_multipoint_taps(
     result = None
     # Net-filtered keep-outs binding this net, removed on every exit.
     from net_keepouts import stamp as _nk_stamp
+    from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     try:
-        with _nk_stamp(obstacles, pcb_data, (net_id,), config):
+        with _nk_stamp(obstacles, pcb_data, (net_id,), config), _mh_stamp(obstacles, pcb_data, net_id, config):
             # The scoped copy is taken AFTER the lift and the keep-outs: the
             # #977 lift registry is keyed by map, so a copy taken first would
             # be lifted a second time.
@@ -6383,7 +6510,7 @@ def _route_multipoint_taps_impl(
                         turn_cost=config.turn_cost_units(), via_proximity_cost=config.via_proximity_cost_int(),
                         vertical_attraction_radius=attraction_radius_grid,
                         vertical_attraction_bonus=attraction_bonus,
-                        layer_costs=config.get_layer_costs(),
+                        layer_costs=_effective_layer_costs(pcb_data, config, net_id),
                         proximity_heuristic_cost=0,  # Set per-route below
                         layer_direction_preferences=config.get_layer_direction_preferences(),
                         direction_preference_cost=config.effective_direction_preference_cost())

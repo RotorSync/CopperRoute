@@ -187,9 +187,39 @@ _escalation_warned = set()
 # vocabulary, only the keys the board declares > 0), set per run the same way.
 _ESCALATION = DEFAULT_ESCALATION
 _BOARD_FLOORS = {}
+_STRICT_BOARD_FLOOR = False
 
-# The per-run LEDGER: what went below a requested size, where, and by how much.
+# Map note_narrowing `kind` tokens onto FLOOR_KEYS for .kicad_pro relaxation tracking.
+_KIND_TO_FLOOR_KEY = {
+    'track_width': 'track_width',
+    'clearance': 'clearance',
+    'via_diameter': 'via_diameter',
+    'via_drill': 'via_drill',
+    'hole_size': 'via_drill',
+    'hole_to_hole': 'hole_to_hole',
+    'board_edge': 'board_edge',
+    'annular': 'annular',
+}
+
+# The per-run LEDGER: what went below a requested size, where, and by how much,
+# plus explicit .kicad_pro board-floor relaxation events.
 _LEDGER = {'narrowed': [], 'fab_tier': []}
+
+
+def strict_board_floor_active() -> bool:
+    """True when strict .kicad_pro board-floor enforcement is active (via
+    ``--escalation board``, :func:`set_strict_board_floor`, or env
+    ``KICAD_STRICT_BOARD_FLOOR=1``)."""
+    if _ESCALATION == 'board' or _STRICT_BOARD_FLOOR:
+        return True
+    return (os.environ.get('KICAD_STRICT_BOARD_FLOOR', '0').strip().lower()
+            in ('1', 'true', 'yes', 'on'))
+
+
+def set_strict_board_floor(enabled: bool) -> None:
+    """Programmatically enable/disable strict .kicad_pro board-floor mode."""
+    global _STRICT_BOARD_FLOOR
+    _STRICT_BOARD_FLOOR = bool(enabled)
 
 
 def set_default_fab_tier(tier, overrides=None):
@@ -559,6 +589,10 @@ def _apply_board_floors(rungs, floors=None):
         for k, v in floors.items():
             if k in rr and v is not None and rr[k] < v:
                 rr[k] = v
+        if ('annular' in floors and floors['annular'] is not None
+                and 'via_diameter' in rr and 'via_drill' in rr and 'annular' in rr
+                and rr['via_diameter'] < rr['via_drill'] + 2.0 * rr['annular'] - 1e-9):
+            rr['via_diameter'] = round(rr['via_drill'] + 2.0 * rr['annular'], 4)
         if not out or rr != out[-1]:
             out.append(rr)
     return out
@@ -584,7 +618,7 @@ def fab_floor_ladder(copper_layer_count, tier=None, overrides=None):
         if overrides is None:
             overrides = _DEFAULT_OVERRIDES
     rungs = _tier_rungs(copper_layer_count, tier, overrides)
-    if _ESCALATION == 'board':
+    if strict_board_floor_active():
         rungs = _apply_board_floors(rungs)
     return rungs
 
@@ -836,6 +870,7 @@ def note_narrowing(net_id, kind, requested, delivered, site, count=1, net_name=N
     })
 
 
+
 def replace_power_track_rows(power_net_ids, shipped):
     """#1033: make the ledger describe the power-net copper that SHIPS.
 
@@ -875,6 +910,44 @@ def replace_track_rows(net_ids, shipped, site):
         })
 
 
+def _derive_board_floor_relaxations(reconciled_rows):
+    """Derive board-floor relaxation records directly from the reconciled
+    ``narrowed`` ledger rows so ``replace_track_rows`` / ``replace_power_track_rows``
+    can never desync ``board_floor_relaxed`` from shipped copper."""
+    if not _BOARD_FLOORS or not reconciled_rows:
+        return []
+    merged = {}
+    out = []
+    for r in reconciled_rows:
+        kind = r.get('kind')
+        fk = _KIND_TO_FLOOR_KEY.get(kind)
+        bf = _BOARD_FLOORS.get(fk) if fk else None
+        delivered = r.get('delivered')
+        if bf is None or delivered is None:
+            continue
+        if float(delivered) >= float(bf) - 1e-9:
+            continue
+        rec = {
+            'net': r.get('net'),
+            'net_name': r.get('net_name'),
+            'kind': kind,
+            'floor_key': fk,
+            'board_floor': round(float(bf), 4),
+            'delivered': round(float(delivered), 4),
+            'site': r.get('site'),
+            'count': int(r.get('count', 1)),
+        }
+        key = (rec['net'], rec['net_name'], rec['kind'], rec['floor_key'],
+               rec['board_floor'], rec['delivered'], rec['site'])
+        prev = merged.get(key)
+        if prev is not None:
+            prev['count'] += rec['count']
+        else:
+            merged[key] = rec
+            out.append(rec)
+    return out
+
+
 def escalation_summary():
     """The per-run ledger as JSON-ready data (the JSON_SUMMARY ``design_rules``
     block). ``count`` is the number of recorded narrowings; ``fab_tier_escalations``
@@ -910,6 +983,9 @@ def escalation_summary():
         'min_delivered': by_kind,
         'fab_tier_escalations': len(_LEDGER['fab_tier']),
         'fab_tier_contexts': list(_LEDGER['fab_tier']),
+        'strict_board_floor': strict_board_floor_active(),
+        'board_floor_relaxed': bool(_derive_board_floor_relaxations(rows)),
+        'board_floor_relaxations': _derive_board_floor_relaxations(rows),
         # WHERE those escalations landed: 'advanced', or 'board_floors' when
         # --escalation board bounded them at the board's own declaration. A
         # consumer counting fab_tier_escalations needs this to know whether the
@@ -945,6 +1021,18 @@ def escalation_report_line():
         _where = ("the board's own declared floors"
                   if s['fab_tier_target'] == 'board_floors' else 'advanced')
         parts.append(f"{s['fab_tier_escalations']} fab-tier escalation(s) to {_where}")
+    if s.get('board_floor_relaxed'):
+        _bfr = {}
+        for r in s.get('board_floor_relaxations') or ():
+            fk = r['floor_key']
+            cur = _bfr.get(fk)
+            if cur is None or r['delivered'] < cur[0]:
+                _bfr[fk] = (r['delivered'], r['board_floor'])
+        _bfr_desc = ', '.join(
+            f"{fk.replace('_', ' ')} {deliv:g} < board floor {bf:g} mm"
+            for fk, (deliv, bf) in sorted(_bfr.items())
+        )
+        parts.append(f"board-floor relaxation(s): {_bfr_desc}")
     return (f"Design rules [--escalation {s['escalation_policy']}, --fab-tier "
             f"{s['fab_tier']}]: " + '; '.join(parts) +
             ". Details: JSON_SUMMARY design_rules.")
@@ -1170,16 +1258,22 @@ def set_fab_tier_from_config(config):
     requested = {k: config.get(k) for k in ('track_width', 'clearance', 'via_size',
                                             'via_drill', 'hole_to_hole_clearance',
                                             'board_edge_clearance')}
-    if policy == 'board':
+    _strict_bf = _STRICT_BOARD_FLOOR or (
+        os.environ.get('KICAD_STRICT_BOARD_FLOOR', '0').strip().lower()
+        in ('1', 'true', 'yes', 'on')
+    )
+    if policy == 'board' or _strict_bf:
         floors = board_policy_floors(
-            policy, declared, requested,
+            'board', declared, requested,
             # board_floors' clearance is min_clearance, else (unset) the
             # Default class already (swig_gui._board_floor_dict, #1160).
             graded_default_clearance(declared.get('clearance'),
                                      config.get('default_class_clearance')),
             writeback=bool(config.get('fix_drc_settings', True)))
     else:
-        floors = drop_stale_board_floors(declared, requested)
+        # Under 'fab' policy, _BOARD_FLOORS does not bound the descent ladder,
+        # so keep every declared board floor intact for accurate relaxation tracking.
+        floors = dict(declared or {})
     set_escalation_policy(policy, floors)
 
 
@@ -1270,7 +1364,7 @@ def set_policy_from_args(args, pcb_path=None):
         policy, floors, {k: getattr(args, k, None) for k in _REQUEST_FLOOR_KEY},
         graded, writeback=writeback,
         graded_floors=(graded_board_floors(rules, announce=True)
-                       if pcb_path and policy == 'board' and not writeback
+                       if pcb_path and (policy == 'board' or strict_board_floor_active()) and not writeback
                        else None))
     set_escalation_policy(policy, floors)
     return floors
@@ -1293,7 +1387,21 @@ def board_policy_floors(policy, floors, requested, graded_clearance,
     (:func:`floor_board_rules_at_graded`). The clearance floor is the
     clearance KiCad grades the project's Default nets at,
     ``graded_clearance`` (:func:`floor_board_clearance_at_class`, #1262)."""
-    if policy != 'board':
+    _explicit_strict = _STRICT_BOARD_FLOOR or (
+        os.environ.get('KICAD_STRICT_BOARD_FLOOR', '0').strip().lower()
+        in ('1', 'true', 'yes', 'on')
+    )
+    if policy != 'board' and not _explicit_strict:
+        return dict(floors or {})
+    if _explicit_strict and not writeback:
+        # Strict board-floor mode without project writeback: NEVER drop declared/graded
+        # board floors down to the fab floor even if a request was below them.
+        base_f = dict(floors if graded_floors is None else graded_floors)
+        if graded_clearance is not None and graded_clearance > 0:
+            if base_f.get('clearance', 0.0) < graded_clearance:
+                base_f['clearance'] = float(graded_clearance)
+        return base_f
+    if _explicit_strict and writeback:
         return dict(floors or {})
     if writeback:
         return drop_stale_board_floors(floors, requested)
