@@ -4244,8 +4244,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     rescue_summary = None if _ckpt_stop else rescue_failed_nets(
         state, single_ended_nets, net_clearances=net_clearances,
         progress_callback=progress_callback, cancel_check=cancel_check,
-        pass_budget_s=(150.0 if final_reconcile else 75.0),
-        per_net_budget_s=(25.0 if final_reconcile else 15.0))
+        pass_budget_s=(110.0 if final_reconcile else 40.0),
+        per_net_budget_s=(20.0 if final_reconcile else 10.0))
 
     # Terminal geometry escalation ("better than shipping opens",
     # 2026-08-05): whole-net retry with track width + via size marching down
@@ -4269,7 +4269,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     terminal_escalation_summary = None if _ckpt_stop else \
         terminal_geometry_escalation(
             state, _esc_scope, net_clearances=net_clearances,
-            progress_callback=progress_callback, cancel_check=cancel_check)
+            progress_callback=progress_callback, cancel_check=cancel_check,
+            pass_budget_s=(30.0 if final_reconcile else 15.0),
+            per_net_budget_s=(12.0 if final_reconcile else 8.0))
 
     # Transactional blocker-rip rescue (R2-1): runs ONLY when open/unrouted
     # nets still remain after rescue + terminal escalation. Identifies 1-2
@@ -4282,8 +4284,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         rescue_with_blocker_rip(
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check,
-            time_budget_s=(30.0 if final_reconcile else 20.0),
-            per_net_budget_s=(12.0 if final_reconcile else 10.0),
+            time_budget_s=(25.0 if final_reconcile else 15.0),
+            per_net_budget_s=(10.0 if final_reconcile else 8.0),
             transactional_rip_names=_tx_rip_names)
 
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
@@ -4850,7 +4852,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # and the reconciliation route around this copper, and collapsing it
         # first steered their rip/reroute (cparti_fpga 6 open nets -> 15).
         strict_collapse=False,
-        stitch_return=False)
+        stitch_return=False,
+        beautify=(final_reconcile or len(single_ended_nets) < 15))
     # The cleanup pipeline MOVES and STRIPS copper -- nudge_grazing_octolinear /
     # _microshift / _vias re-bend and shift it, the prunes, sweeps and the #536
     # smoother delete and replace it -- all by mutating pcb_data directly. None
@@ -7912,7 +7915,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rok = 0
                 _rfail = 0
                 _rt = 0.0
+                _rec_t0 = time.time()
+                _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
+                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 55.0
                 for _lap10 in range(3):
+                    if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
+                        print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
+                        break
                     # GUI-parity reconciliation (gap-closure): re-invoke against
                     # the SAME in-memory board (the copper this run just
                     # committed lives in pcb_data, not in any file) and merge
@@ -8036,7 +8045,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # grading, no snapshots, no temp board files.
                 _rok = 0
                 _rfail, _rt = 0, 0.0
+                _rec_t0 = time.time()
+                _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
+                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 55.0
                 for _lap10 in range(3):
+                    if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
+                        print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
+                        break
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _rec_names, **_rk)
                     _rok += _lrok
