@@ -1747,6 +1747,10 @@ def main():
                         help='Routing grid step in mm (default: 0.1). Fanned stub ends are '
                              'snapped to this grid so the router gets on-grid terminals (issue '
                              '#149); MATCH the --grid-step you pass to route.py.')
+    parser.add_argument('--method', choices=['legacy', 'lattice', 'auto'], default='legacy',
+                        help="Fanout solver selection: 'legacy' (default, uses --escape-method), "
+                             "'lattice' (radial QFN lattice solver on >=3L boards), or "
+                             "'auto' (dispatches to lattice on >=3L boards, legacy on 2L).")
     parser.add_argument('--escape-method', choices=['stub', 'underpad'], default='stub',
                         help="'stub' (default) = surface 45-degree fan; 'underpad' = drop a "
                              "through-via just past each pad and escape on an inner layer "
@@ -1898,28 +1902,109 @@ def main():
     if _layer_note:
         print(_layer_note)
 
-    # #621: the CLI passes no cancel_check. The engine's cooperative cancel is
-    # the GUI's (its Cancel button / the plan executor's Stop); a CLI-side
-    # wall-clock budget was removed deliberately -- no result this tool produces
-    # may depend on timing, or the same command stops producing the same board.
-    tracks, vias, _failed_nets = generate_qfn_fanout(
-        footprint,
-        pcb_data,
-        net_filter=args.nets,
-        layer=layer,
-        track_width=args.width,
-        extension=args.extension,
-        clearance=args.clearance,
-        grid_step=args.grid_step,
-        board_edge_clearance=args.board_edge_clearance,
-        escape_method=args.escape_method,
-        via_size=args.via_size,
-        via_drill=args.via_drill,
-        allow_via_in_pad=args.allow_via_in_pad,
-        same_net_pad_clearance=args.same_net_pad_clearance  # #581
-    )
+    # Optional radial lattice dispatch (--method lattice|auto on >=3L boards).
+    # Guards unsupported scope/rule flags (--nets, explicit board-edge override,
+    # positive same-net-pad-clearance) and routes through common CLI finalization
+    # (Codex R1 P1 #13, #14, P2 #4).
+    _cu_layers = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [])
+    _req_method = getattr(args, 'method', 'legacy') or 'legacy'
+    _use_lattice = (_req_method == 'lattice' or (_req_method == 'auto' and len(_cu_layers) >= 3))
+    _lattice_report = None
+    _lattice_wrote = False
+    _eff_tw = getattr(args, 'track_width', None) or args.width
+    if _use_lattice:
+        _unsup = []
+        if args.nets:
+            _unsup.append('--nets')
+        if getattr(args, 'add_teardrops', False):
+            _unsup.append('--add-teardrops')
+        if args.layer and args.layer != footprint.layer:
+            _unsup.append(f'--layer {args.layer}')
+        # Check BOTH explicit and persisted same-net pad clearance (Codex R2 P1 #11)
+        _eff_snpc = args.same_net_pad_clearance
+        if _eff_snpc is None:
+            try:
+                from protected_nets import resolve_same_net_pad_clearance, pro_path_for_board
+                _eff_snpc = resolve_same_net_pad_clearance(None, pro_path_for_board(args.pcb))
+            except Exception:
+                _eff_snpc = None
+        if _eff_snpc is not None and _eff_snpc > 0:
+            _unsup.append('--same-net-pad-clearance')
+        if any(a == '--board-edge-clearance' or a.startswith('--board-edge-clearance=') for a in sys.argv[1:]):
+            _unsup.append('--board-edge-clearance')
+        else:
+            # Also check if fab floor raised board_edge_clearance above the project's declared rule
+            try:
+                from qfn_fanout.lattice_method import _read_project as _lm_read_pro
+                _pro_l = _lm_read_pro(args.pcb)
+                _pro_bec = ((_pro_l.get('board') or {}).get('design_settings') or {}).get('rules', {}).get('min_copper_edge_clearance')
+                if _pro_bec is not None and (args.board_edge_clearance or 0.0) > float(_pro_bec) + 1e-6:
+                    _unsup.append('raised-board-edge-floor')
+            except Exception:
+                pass
+        if _unsup:
+            if _req_method == 'lattice':
+                print(f"Error: --method lattice does not support {', '.join(_unsup)}. Nothing was written.")
+                return 1
+            print(f"  Method: auto -> falling back to legacy ({', '.join(_unsup)} requested)")
+            _use_lattice = False
 
-    if tracks or vias:
+    if _use_lattice:
+        from qfn_fanout.lattice_method import fanout_qfn_lattice, FanoutSizes
+        _lsizes = FanoutSizes(
+            track_width=_eff_tw,
+            clearance=args.clearance,
+            via_size=args.via_size,
+            via_drill=args.via_drill,
+        )
+        print(f"  Method: {_req_method} -> radial QFN lattice ({len(_cu_layers)}L board)")
+        _lres = fanout_qfn_lattice(
+            args.pcb,
+            args.component,
+            destination=args.output,
+            sizes=_lsizes,
+            grid_mm=args.grid_step,
+        )
+        tracks = list(_lres.tracks)
+        vias = list(_lres.vias)
+        _lattice_report = dict(_lres.report or {})
+        # Reconcile failed nets from solver's report['no_way'] (Codex R2 P2 #2)
+        _failed_nets = []
+        for _nw in (_lattice_report.get('no_way') or ()):
+            if isinstance(_nw, dict):
+                _nm = _nw.get('net') or _nw.get('net_name') or str(_nw)
+            elif isinstance(_nw, (list, tuple)) and _nw:
+                _nm = str(_nw[0])
+            else:
+                _nm = str(_nw)
+            _failed_nets.append(_nm)
+        layer = footprint.layer  # actual stub mount layer (Codex R2 P2 #3)
+        _lattice_wrote = True
+    else:
+        # #621: the CLI passes no cancel_check. The engine's cooperative cancel is
+        # the GUI's (its Cancel button / the plan executor's Stop); a CLI-side
+        # wall-clock budget was removed deliberately -- no result this tool produces
+        # may depend on timing, or the same command stops producing the same board.
+        tracks, vias, _failed_nets = generate_qfn_fanout(
+            footprint,
+            pcb_data,
+            net_filter=args.nets,
+            layer=layer,
+            track_width=_eff_tw,
+            extension=args.extension,
+            clearance=args.clearance,
+            grid_step=args.grid_step,
+            board_edge_clearance=args.board_edge_clearance,
+            escape_method=args.escape_method,
+            via_size=args.via_size,
+            via_drill=args.via_drill,
+            allow_via_in_pad=args.allow_via_in_pad,
+            same_net_pad_clearance=args.same_net_pad_clearance  # #581
+        )
+
+    if _lattice_wrote:
+        pass  # fanout_qfn_lattice already wrote destination atomically
+    elif tracks or vias:
         # vias can be non-empty with zero tracks: a via-in-pad centred on its
         # pad emits no stub, so an underpad run can be vias-only.
         print(f"\nWriting {len(tracks)} tracks and {len(vias)} vias to {args.output}...")
@@ -2000,10 +2085,17 @@ def main():
     # its --via-size/--via-drill defaults lowered the declared via and hole
     # floors on every run). #439: fanout escapes route to --clearance, so the
     # classes are always clamped to it.
-    _fix_kw = fanout_fix_kwargs('qfn', tracks, vias, clearance=eff_clearance,
-                                track_width=args.width,
-                                via_size=getattr(args, 'via_size', None),
-                                via_drill=getattr(args, 'via_drill', None))
+    _wb_tw = (_lres.sizes.track_width if _lattice_wrote else _eff_tw)
+    _wb_clr = (_lres.sizes.clearance if _lattice_wrote else eff_clearance)
+    _wb_vs = (_lres.sizes.via_size if _lattice_wrote else getattr(args, 'via_size', None))
+    _wb_vd = (_lres.sizes.via_drill if _lattice_wrote else getattr(args, 'via_drill', None))
+    _fix_kw = fanout_fix_kwargs('qfn', tracks, vias, clearance=_wb_clr,
+                                track_width=_wb_tw,
+                                via_size=_wb_vs,
+                                via_drill=_wb_vd)
+    if _lattice_wrote and _fix_kw is not None:
+        # Lattice solver honors non-Default HV classes; never clamp them down in writeback (Codex R2 P1 #12)
+        _fix_kw['clamp_nondefault_netclasses'] = False
     if out_path and os.path.isfile(out_path) and _fix_kw is None:
         # #1195: a run that changed no copper writes no floors -- the board
         # went through unchanged, so its project does too (with every other
@@ -2045,7 +2137,8 @@ def main():
         'unescaped_nets': unescaped,
         'clearance': args.clearance,
         'track_width': args.width,
-        'escape_method': args.escape_method,
+        'escape_method': ('lattice' if _lattice_wrote else args.escape_method),
+        'method': ('lattice' if _lattice_wrote else _req_method),
         'via_size': args.via_size,
         'via_drill': args.via_drill,
         'layer': layer,
@@ -2079,6 +2172,8 @@ def main():
     _dr857 = narrowed_summary()
     if _dr857 is not None:
         summary['design_rules'] = _dr857
+    if _lattice_report is not None:
+        summary['report'] = _lattice_report
     print(f"JSON_SUMMARY: {_json.dumps(summary)}")
     return finish_design_rules(args, 0)
 
