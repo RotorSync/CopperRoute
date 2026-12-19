@@ -1496,12 +1496,94 @@ def fine_grid_rescue_search(enabled: bool = True):
         _FINE_GRID_RESCUE_SEARCH.reset(token)
 
 
+def _board_via_economy_meta(pcb_data):
+    """Cached (pour_nets_by_layer, th_pad_ratio, f_smd_cnt, b_smd_cnt) for via-economy."""
+    if pcb_data is None:
+        return {}, 0.0, 0, 0
+    zones = getattr(pcb_data, 'zones', None) or ()
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    sig = (len(zones), len(pads_by_net))
+    cached = getattr(pcb_data, '_wt7_via_econ_meta_cache', None)
+    if cached is not None and cached[0] == sig:
+        return cached[1], cached[2], cached[3], cached[4]
+    from kicad_parser import pour_zones, pad_is_plated_through
+    pour_nets_by_layer = {}
+    for z in pour_zones(zones):
+        zl = getattr(z, 'layer', None)
+        if zl:
+            pour_nets_by_layer.setdefault(zl, set()).add(getattr(z, 'net_id', 0))
+    total_pads = 0
+    th_pads = 0
+    f_smd = 0
+    b_smd = 0
+    for pads in pads_by_net.values():
+        for p in pads:
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            total_pads += 1
+            if pad_is_plated_through(p):
+                th_pads += 1
+            else:
+                pls = getattr(p, 'layers', None) or ()
+                if 'F.Cu' in pls:
+                    f_smd += 1
+                if 'B.Cu' in pls:
+                    b_smd += 1
+    th_ratio = (th_pads / total_pads) if total_pads > 0 else 0.0
+    pcb_data._wt7_via_econ_meta_cache = (sig, pour_nets_by_layer, th_ratio, f_smd, b_smd)
+    return pour_nets_by_layer, th_ratio, f_smd, b_smd
+
+
+def _layer_has_foreign_pour(pcb_data, layer_name: str, net_id: int) -> bool:
+    pour_nets_by_layer, _, _, _ = _board_via_economy_meta(pcb_data)
+    pnids = pour_nets_by_layer.get(layer_name)
+    if not pnids:
+        return False
+    return any(pn != net_id for pn in pnids)
+
+
 def _effective_layer_costs(pcb_data, config, net_id):
     try:
         from si_enforce import effective_ref_plane_layer_costs
-        return effective_ref_plane_layer_costs(pcb_data, config, net_id)
+        costs = list(effective_ref_plane_layer_costs(pcb_data, config, net_id))
     except Exception:
-        return config.get_layer_costs()
+        costs = list(config.get_layer_costs())
+    # Pro-PCB 2L unpoured calibration:
+    # On 2-layer boards with NO pour zones on B.Cu and default [1.0, 3.0]:
+    # 1. If the board is B.Cu-SMD-dominant (e.g. components placed on bottom side:
+    #    b_smd >= 20 and b_smd >= 2 * f_smd, and no pours on F.Cu either),
+    #    treat B.Cu as the primary layer (1.0x) and F.Cu as gentle secondary (1.5x).
+    # 2. Otherwise if the board has substantial TH pad ratio (>= 20%), soften B.Cu
+    #    from 3.0x to 1.5x (default KICAD_UNPOURED_2L_BCU_COST=1.5) so both layers
+    #    work as clean routing planes without 3.0x pop-up thrashing.
+    # Never touches poured 2L boards or explicit non-default caller layer_costs!
+    _binfo = getattr(pcb_data, 'board_info', None) if pcb_data is not None else None
+    _phys_cu = set(getattr(_binfo, 'copper_layers', None) or ()) if _binfo is not None else set()
+    _cfg_cu = set(config.layers or ())
+    if (pcb_data is not None
+            and len(costs) == 2
+            and len(config.layers) == 2
+            and _cfg_cu == {'F.Cu', 'B.Cu'}
+            and (not _phys_cu or _phys_cu == {'F.Cu', 'B.Cu'})):
+        _raw_bcu = os.environ.get('KICAD_UNPOURED_2L_BCU_COST', '1.5').strip()
+        try:
+            _target_bcu = float(_raw_bcu)
+        except ValueError:
+            _target_bcu = 1.5
+        if 1.0 <= _target_bcu < 2.99:
+            _f_idx = config.layers.index('F.Cu')
+            _b_idx = config.layers.index('B.Cu')
+            if costs[_f_idx] == 1000 and costs[_b_idx] == 3000:
+                pour_nets_by_layer, th_ratio, f_smd, b_smd = _board_via_economy_meta(pcb_data)
+                if not pour_nets_by_layer.get('B.Cu'):
+                    if (os.environ.get('KICAD_FLIP_BSMD_2L', '1') != '0'
+                            and not pour_nets_by_layer.get('F.Cu')
+                            and b_smd >= 20 and b_smd >= 2 * max(f_smd, 1)):
+                        costs[_b_idx] = 1000
+                        costs[_f_idx] = int(round(_target_bcu * 1000))
+                    elif th_ratio >= 0.20:
+                        costs[_b_idx] = int(round(_target_bcu * 1000))
+    return costs
 
 
 def _configure_pro_router_features(router, config: GridRouteConfig,
@@ -1514,10 +1596,21 @@ def _configure_pro_router_features(router, config: GridRouteConfig,
     """
     from routing_config import REFERENCE_GRID_STEP
     gs = float(getattr(config, 'grid_step', 0.1) or 0.1)
-    # 1. Soft short-dip via penalty (3.5 mm minimum span, half-via soft penalty)
+    # 1. Soft short-dip via penalty: 4.5 mm / 0.75x on unpoured 2L TH-rich or
+    #    B.Cu-SMD boards (curbs short TH-board hops), 3.5 mm / 0.50x elsewhere.
     if hasattr(router, 'set_via_short_dip_penalty'):
-        min_span_cells = max(1, int(round(3.5 / gs)))
-        dip_pen = max(0, int(config.via_cost_units() // 2))
+        _dip_mm, _dip_mult = 3.5, 0.50
+        if pcb_data is not None and set(getattr(config, 'layers', None) or ()) == {'F.Cu', 'B.Cu'}:
+            _bi_d = getattr(pcb_data, 'board_info', None)
+            _pcu_d = set(getattr(_bi_d, 'copper_layers', None) or ()) if _bi_d is not None else set()
+            if not _pcu_d or _pcu_d == {'F.Cu', 'B.Cu'}:
+                _dpours, _dth, _dfsmd, _dbsmd = _board_via_economy_meta(pcb_data)
+                if not _dpours.get('B.Cu') and (
+                    _dth >= 0.20 or (not _dpours.get('F.Cu') and _dbsmd >= 20 and _dbsmd >= 2 * max(_dfsmd, 1))
+                ):
+                    _dip_mm, _dip_mult = 4.5, 0.75
+        min_span_cells = max(1, int(round(_dip_mm / gs)))
+        dip_pen = max(0, int(round(config.via_cost_units() * _dip_mult)))
         try:
             router.set_via_short_dip_penalty(min_span_cells, dip_pen)
         except TypeError:
@@ -2593,25 +2686,85 @@ def _probe_route_with_frontier_once(
             and os.environ.get('KICAD_PLANAR_FIRST', '1') != '0'):
         _lc_all = _effective_layer_costs(pcb_data, config, current_net_id)
         _routable_cnt = sum(1 for _c in _lc_all if _c >= 0)
+        _pf_pours, _pf_th_r, _pf_fsmd, _pf_bsmd = _board_via_economy_meta(pcb_data)
+        _pf_2l_th_or_bsmd = (
+            _routable_cnt == 2
+            and not _pf_pours.get('B.Cu')
+            and (_pf_th_r >= 0.20 or (not _pf_pours.get('F.Cu') and _pf_bsmd >= 20 and _pf_bsmd >= 2 * max(_pf_fsmd, 1)))
+        )
+        _pf_allow_mp = (
+            os.environ.get('KICAD_PLANAR_MULTIPOINT', '1') != '0'
+            and (_routable_cnt >= 3 or _pf_2l_th_or_bsmd)
+        )
+        _pf_allow_ml = (
+            os.environ.get('KICAD_PLANAR_MULTI_LAYER', '1') != '0'
+            and (_routable_cnt >= 3 or _pf_2l_th_or_bsmd)
+        )
+        _pf_max_terms = 256 if _pf_allow_mp else 16
+        _pf_is_mp = (len(forward_sources) > 16 or len(forward_targets) > 16)
         if (_routable_cnt >= 2
-                and len(forward_sources) <= 16
-                and len(forward_targets) <= 16):
+                and len(forward_sources) <= _pf_max_terms
+                and len(forward_targets) <= _pf_max_terms):
             _src_layers = {s[2] for s in forward_sources if s[2] < len(_lc_all) and _lc_all[s[2]] >= 0}
             _tgt_layers = {t[2] for t in forward_targets if t[2] < len(_lc_all) and _lc_all[t[2]] >= 0}
             _common = sorted(_src_layers & _tgt_layers, key=lambda _i: (_lc_all[_i], _i))
-            _planar_eligible = bool(_common) and (
-                _routable_cnt == 2
-                or (len(_src_layers) == 1 and _src_layers == _tgt_layers)
-            )
-            if _planar_eligible:
-                _pl_idx = _common[0]
-                _pl_src = [s for s in forward_sources if s[2] == _pl_idx]
-                _pl_tgt = [t for t in forward_targets if t[2] == _pl_idx]
-                if _pl_src and _pl_tgt:
-                    _best_any_manh = min(
-                        (abs(t[0] - s[0]) + abs(t[1] - s[1])) * config.grid_step
-                        for s in forward_sources for t in forward_targets
+            if _common:
+                # Build ordered planar candidate layers:
+                # 1. Always try the cheapest common unpoured layer (or _common[0]).
+                # 2. On unpoured 2L boards (TH-to-TH or multipoint B.Cu taps),
+                #    if F.Cu planar fails, ALSO try 0-via planar on B.Cu before
+                #    opening vias! Never try a foreign-poured secondary layer.
+                _pl_candidates = []
+                _min_common_cost = _lc_all[_common[0]]
+                for _ci in _common:
+                    _lname = config.layers[_ci] if _ci < len(config.layers) else ''
+                    _fpour = _layer_has_foreign_pour(pcb_data, _lname, current_net_id)
+                    _is_cheapest = (_ci == _common[0] or _lc_all[_ci] <= _min_common_cost)
+                    _cost_ok = (
+                        _is_cheapest
+                        or (_routable_cnt == 2 and _lc_all[_ci] <= 3500)
+                        or (_routable_cnt >= 3 and _lc_all[_ci] <= 1500)
                     )
+                    if not _pl_candidates:
+                        if not _fpour and _cost_ok:
+                            _pl_candidates.append((_ci, True))
+                    elif (_pf_allow_ml
+                          and not _fpour
+                          and _cost_ok
+                          and len(_pl_candidates) < 2):
+                        _pl_candidates.append((_ci, False))
+                # If every common layer is foreign-poured, only probe _common[0] when
+                # it is the sole common layer; never promote a steep-cost layer (>3500)
+                # past a foreign-poured primary (fall through to weighted multilayer A*).
+                if not _pl_candidates and len(_common) == 1:
+                    _pl_candidates = [(_common[0], True)]
+
+                # Exact Manhattan lower bound over ALL eligible (source, target) pairs
+                # (never stride/drop pairs, which could overestimate min distance).
+                if _pl_candidates:
+                    _n_s, _n_t = len(forward_sources), len(forward_targets)
+                    if _n_s * _n_t <= 4096:
+                        _best_any_manh = min(
+                            (abs(t[0] - s[0]) + abs(t[1] - s[1])) * config.grid_step
+                            for s in forward_sources for t in forward_targets
+                        )
+                    else:
+                        import numpy as _np_pf
+                        _sa = _np_pf.asarray([(s[0], s[1]) for s in forward_sources], dtype=_np_pf.int32)
+                        _ta = _np_pf.asarray([(t[0], t[1]) for t in forward_targets], dtype=_np_pf.int32)
+                        _md = _np_pf.abs(_sa[:, None, 0] - _ta[None, :, 0]) + _np_pf.abs(_sa[:, None, 1] - _ta[None, :, 1])
+                        _best_any_manh = float(_md.min()) * config.grid_step
+                else:
+                    _best_any_manh = 0.0
+
+                _caller_cap = int(getattr(config, 'max_iterations', 200000) or 200000)
+                _base_pl_budget = min(12000, max(1, min(probe_iterations * 2, _caller_cap // 4)))
+
+                for _pl_idx, _is_primary in _pl_candidates:
+                    _pl_src = [s for s in forward_sources if s[2] == _pl_idx]
+                    _pl_tgt = [t for t in forward_targets if t[2] == _pl_idx]
+                    if not _pl_src or not _pl_tgt:
+                        continue
                     _pl_costs = [(_lc_all[_i] if _i == _pl_idx else -1)
                                  for _i in range(len(_lc_all))]
                     _pl_router = GridRouter(
@@ -2626,21 +2779,76 @@ def _probe_route_with_frontier_once(
                         from routing_config import REFERENCE_GRID_STEP
                         _pl_router.set_direction_soft_penalty(
                             int(400 * (REFERENCE_GRID_STEP / float(config.grid_step or 0.1))))
-                    _caller_cap = int(getattr(config, 'max_iterations', 200000) or 200000)
-                    _pl_budget = min(12000, max(1, min(probe_iterations * 2, _caller_cap // 4)))
+                    _pl_budget = _base_pl_budget if _is_primary else min(8000, _base_pl_budget)
                     _pl_path, _pl_iters, _ = _pl_router.route_with_frontier(
                         obstacles, _pl_src, _pl_tgt, _pl_budget,
                         track_margin=track_margin, via_exclusion_radius=0,
                         via_rung=_vrung, collinear_vias=False, **_fwd_dir_kw)
-                    _planar_iters_spent = int(_pl_iters)
+                    _planar_iters_spent += int(_pl_iters)
                     if _pl_path is not None and len(_pl_path) >= 2:
                         _pl_len = _path_length_mm(_pl_path, config.grid_step)
-                        _len_ok = ((_pl_len <= _best_any_manh * 1.65 + 8.0)
-                                   if _routable_cnt == 2
-                                   else (_pl_len <= _best_any_manh * 1.50 + 5.0))
+                        if _pf_is_mp:
+                            # Tight non-blocking detour bound for multi-point Phase 3 taps:
+                            # accept clean direct 0-via taps, never wide wrap-around walls!
+                            _len_ok = _pl_len <= _best_any_manh * 1.20 + 2.5
+                        elif _routable_cnt == 2:
+                            _len_ok = (_pl_len <= _best_any_manh * 1.65 + 8.0) if _is_primary else (_pl_len <= _best_any_manh * 1.50 + 6.0)
+                        else:
+                            _len_ok = _pl_len <= _best_any_manh * 1.50 + 5.0
                         if _len_ok:
                             total_iterations = _planar_iters_spent
                             return _pl_path, total_iterations, [], [], False, 0, 0
+            elif (not _common
+                  and _routable_cnt >= 3
+                  and len(_src_layers) == 1
+                  and len(_tgt_layers) == 1
+                  and not _pf_is_mp
+                  and os.environ.get('KICAD_ONE_VIA_TWO_LAYER', '1') != '0'):
+                # 4L+ 1-via direct probe: when an SMD net spans two distinct
+                # unpoured outer/routable layers (e.g. F.Cu -> B.Cu), try a fast
+                # bounded 2-layer search on ONLY {L_s, L_t} first and accept if
+                # it achieves the theoretical minimum of exactly 1 via cleanly
+                # (prevents 2-via F.Cu -> In1.Cu -> B.Cu detours on 4L boards).
+                _ls_idx = next(iter(_src_layers))
+                _lt_idx = next(iter(_tgt_layers))
+                _ls_name = config.layers[_ls_idx] if _ls_idx < len(config.layers) else ''
+                _lt_name = config.layers[_lt_idx] if _lt_idx < len(config.layers) else ''
+                if (_lc_all[_ls_idx] <= 1500
+                        and _lc_all[_lt_idx] <= 1500
+                        and not _layer_has_foreign_pour(pcb_data, _ls_name, current_net_id)
+                        and not _layer_has_foreign_pour(pcb_data, _lt_name, current_net_id)):
+                    _best_any_manh = min(
+                        (abs(t[0] - s[0]) + abs(t[1] - s[1])) * config.grid_step
+                        for s in forward_sources for t in forward_targets
+                    )
+                    _2l_costs = [(_lc_all[_i] if _i in (_ls_idx, _lt_idx) else -1)
+                                 for _i in range(len(_lc_all))]
+                    _2l_router = GridRouter(
+                        via_cost=config.via_cost_units(),
+                        h_weight=config.heuristic_weight,
+                        turn_cost=config.turn_cost_units(),
+                        via_proximity_cost=config.via_proximity_cost_int(),
+                        layer_costs=_2l_costs,
+                        direction_preference_cost=min(config.effective_direction_preference_cost(), 75),
+                    )
+                    _configure_pro_router_features(_2l_router, config, pcb_data=pcb_data, net_id=current_net_id)
+                    _caller_cap = int(getattr(config, 'max_iterations', 200000) or 200000)
+                    _2l_budget = min(10000, max(1, min(probe_iterations * 2, _caller_cap // 4)))
+                    _2l_path, _2l_iters, _ = _2l_router.route_with_frontier(
+                        obstacles, forward_sources, forward_targets, _2l_budget,
+                        track_margin=track_margin, via_exclusion_radius=_ver,
+                        via_rung=_vrung, collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw)
+                    _planar_iters_spent += int(_2l_iters)
+                    if _2l_path is not None and len(_2l_path) >= 2:
+                        _2l_vias = sum(
+                            1 for _k in range(len(_2l_path) - 1)
+                            if _2l_path[_k][2] != _2l_path[_k + 1][2]
+                        )
+                        if _2l_vias <= 1:
+                            _2l_len = _path_length_mm(_2l_path, config.grid_step)
+                            if _2l_len <= _best_any_manh * 1.45 + 6.0:
+                                total_iterations = _planar_iters_spent
+                                return _2l_path, total_iterations, [], [], False, 0, 0
 
     # Probe forward direction (keep first_probe_iters & first_total_iters strictly
     # multilayer-only so _route_with_via_unblock's boxed-pad detector is never
@@ -6313,10 +6521,21 @@ def _add_segment_tap_points_incremental(
                     changed = True
 
     if vias:
+        from geometry_utils import via_copper_layers as _tap_via_cu_layers
+        _idx_to_layer = [None] * num_layers
+        for _ln, _li in layer_map.items():
+            if 0 <= _li < num_layers:
+                _idx_to_layer[_li] = _ln
+        _ordered_cu = [L for L in _idx_to_layer if L is not None]
         for via in vias:
             gx, gy = to_grid(via.x, via.y)
             vx, vy = via.x, via.y
-            for layer_idx in range(num_layers):
+            if _ordered_cu and getattr(via, 'layers', None):
+                _vspan = _tap_via_cu_layers(via, _ordered_cu)
+                _v_idxs = [layer_map[L] for L in _vspan if L in layer_map]
+            else:
+                _v_idxs = list(range(num_layers))
+            for layer_idx in _v_idxs:
                 key = (gx, gy, layer_idx)
                 if key not in tap_points:
                     tap_points[key] = (vx, vy)
@@ -6860,21 +7079,71 @@ def _route_multipoint_taps_impl(
             sources = []
             tap_point_map = {}
 
-        # Add source pad position as a valid source (on all layers for
-        # through-hole pads and pads with a same-net via at their center)
-        if _pad_all_layer_reach(pcb_data, src_pad_obj):
-            # Reaches any copper layer
-            for layer_idx in range(len(layer_names)):
-                key = (src_gx, src_gy, layer_idx)
-                if key not in tap_point_map:
-                    sources.append(key)
-                    tap_point_map[key] = (src_x, src_y, layer_names[layer_idx])
-        else:
-            # SMD pad - use specific layer from pad_info
-            key = (src_gx, src_gy, src_pad[2])
+        # Compute exact reachable layer indices for any pad:
+        # plated pad copper layers + exact via_copper_layers of any contacting
+        # same-net via (so an F.Cu SMD pad with an F.Cu-In1.Cu blind via NEVER
+        # gets falsely exposed on B.Cu -- Codex R1 P1 #1).
+        _p3_lc = _effective_layer_costs(pcb_data, config, net_id)
+        _p3_board_cu = list(
+            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or layer_names
+        )
+        _p3_layer_to_idx = {L: i for i, L in enumerate(layer_names)}
+
+        def _exact_pad_layer_indices(pad_obj, fallback_idx):
+            from kicad_parser import pad_is_plated_through
+            from net_queries import expand_pad_layers
+            from geometry_utils import via_copper_layers
+            from check_drc import point_to_pad_distance
+            reach_names = set()
+            if pad_obj is not None:
+                if pad_is_plated_through(pad_obj):
+                    reach_names.update(expand_pad_layers(getattr(pad_obj, 'layers', None) or ('*.Cu',), _p3_board_cu))
+                else:
+                    reach_names.update(expand_pad_layers(getattr(pad_obj, 'layers', None) or (), _p3_board_cu))
+                # Add exact physical span ONLY for a same-net via centered at
+                # the pad center (<= 0.05mm, matching _pad_all_layer_reach).
+                # Off-center vias are already exposed at their own (vx, vy) via
+                # tap points; crediting them at pad_center would let a route
+                # terminate on bare copper away from the via barrel (Codex R2 P1 #1).
+                _p_vias = [v for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id == net_id] + list(all_vias)
+                for _pv in _p_vias:
+                    if math.hypot(_pv.x - pad_obj.global_x, _pv.y - pad_obj.global_y) <= 0.05:
+                        _vspan = set(via_copper_layers(_pv, _p3_board_cu))
+                        if _vspan & reach_names:
+                            reach_names.update(_vspan)
+            idxs = []
+            for _ln in reach_names:
+                _li = _p3_layer_to_idx.get(_ln)
+                if _li is not None and not (_li < len(_p3_lc) and _p3_lc[_li] < 0):
+                    idxs.append(_li)
+            if not idxs and fallback_idx is not None and 0 <= fallback_idx < len(layer_names):
+                if not (fallback_idx < len(_p3_lc) and _p3_lc[fallback_idx] < 0):
+                    idxs.append(fallback_idx)
+            return sorted(set(idxs))
+
+        # Add source pad position on its exact reachable routable layers
+        for layer_idx in _exact_pad_layer_indices(src_pad_obj, src_pad[2]):
+            key = (src_gx, src_gy, layer_idx)
             if key not in tap_point_map:
                 sources.append(key)
-                tap_point_map[key] = (src_x, src_y, layer_names[src_pad[2]])
+                tap_point_map[key] = (src_x, src_y, layer_names[layer_idx])
+
+        # Also expose EVERY already-routed multi-layer pad (plated TH or pad
+        # with contacting same-net via) on its EXACT reachable routable layers
+        # as a 0-via tap launch/landing point!
+        for _ridx in sorted(routed_indices):
+            if _ridx == src_idx:
+                continue
+            _rpad = pad_info[_ridx]
+            _r_idxs = _exact_pad_layer_indices(_rpad[5], _rpad[2])
+            if len(_r_idxs) < 2:
+                continue
+            _rgx, _rgy, _, _rx, _ry, _ = _rpad
+            for layer_idx in _r_idxs:
+                key = (_rgx, _rgy, layer_idx)
+                if key not in tap_point_map:
+                    sources.append(key)
+                    tap_point_map[key] = (_rx, _ry, layer_names[layer_idx])
 
         # #545 F1: every cell of every ROUTED component's existing island is
         # a legal launch (its stubs, trunks, vias on all layers), exactly
@@ -6905,14 +7174,14 @@ def _route_multipoint_taps_impl(
             print(f"      ERROR: No sources available for routing")
             continue
 
-        # Targets on ALL layers for through-hole pads AND pads with a
-        # same-net via at their center (the router can land on any layer)
+        # Targets on the pad's exact reachable routable layers (handles TH,
+        # SMD, and blind/micro vias accurately -- Codex R1 P1 #1)
         tgt_gx, tgt_gy = tgt_pad[0], tgt_pad[1]
         tgt_pad_obj = tgt_pad[5]
-        if _pad_all_layer_reach(pcb_data, tgt_pad_obj):
-            targets = [(tgt_gx, tgt_gy, layer_idx) for layer_idx in range(len(layer_names))]
+        _tgt_l_idxs = _exact_pad_layer_indices(tgt_pad_obj, tgt_pad[2])
+        if _tgt_l_idxs:
+            targets = [(tgt_gx, tgt_gy, layer_idx) for layer_idx in _tgt_l_idxs]
         else:
-            # SMD pad or specific layer - use the layer from pad_info
             targets = [(tgt_gx, tgt_gy, tgt_pad[2])]
 
         # #545 F2: the TARGET pad's whole island is a legal landing -- a tap
