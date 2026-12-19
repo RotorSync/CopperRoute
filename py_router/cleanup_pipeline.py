@@ -813,6 +813,25 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                     step_add = [s for s in step_add if s.net_id not in bad_nets]
                 if not step_rem and not step_add:
                     return
+            # Atomic per-net cycle-rank non-increase guard (all nets incl. GND/pour):
+            # no beautify sub-pass may ever raise check_cycles.net_cyclomatic().
+            from beautify_stub_repair import _fast_net_cyclomatic as _b_cyc_chk
+            _touched_cyc = {s.net_id for s in step_rem} | {s.net_id for s in step_add}
+            _cyc_bad = set()
+            for _cnid in _touched_cyc:
+                _b_segs = [s for s in pcb_data.segments if s.net_id == _cnid]
+                _c_rem_ids = {id(s) for s in step_rem if s.net_id == _cnid}
+                _c_add = [s for s in step_add if s.net_id == _cnid]
+                _a_segs = [s for s in _b_segs if id(s) not in _c_rem_ids] + _c_add
+                _c_vias = [v for v in pcb_data.vias if v.net_id == _cnid]
+                _c_pads = pcb_data.pads_by_net.get(_cnid, [])
+                if _b_cyc_chk(_a_segs, _c_vias, _c_pads) > _b_cyc_chk(_b_segs, _c_vias, _c_pads):
+                    _cyc_bad.add(_cnid)
+            if _cyc_bad:
+                step_rem = [s for s in step_rem if s.net_id not in _cyc_bad]
+                step_add = [s for s in step_add if s.net_id not in _cyc_bad]
+                if not step_rem and not step_add:
+                    return
             # Reconcile write-list removals ONE-TO-ONE (identity first, then at most
             # one 6dp signature match per unmatched removal; unmatched go to strip) (Codex #3).
             rem_ids = {id(s) for s in step_rem}
@@ -941,6 +960,14 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             spatial_adapter=_beautify_spatial)
         _apply_beautify_step(_r5b, _a5b)
 
+        # Second-pass jog polish: collapse any micro-jogs exposed by pad-entry
+        # or stub repair (preserving clean pad entries) before channel centering.
+        _r5c, _a5c = beautify_jog_consolidation(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+            spatial_adapter=_beautify_spatial)
+        _apply_beautify_step(_r5c, _a5c)
+
         _r6, _a6 = beautify_channel_center(
             pcb_data, config=config, scope_net_ids=_sub_scope,
             skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
@@ -980,6 +1007,26 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   f"({_rw_stats.get('widened_mm', 0.0):.1f} mm, "
                   f"{_rw_stats.get('full_mm', 0.0):.1f} mm at full width) "
                   f"across {_rw_nets} net(s)")
+        # Post-wide-restore shape polish: collapse any multi-bump jogs & center
+        # channels on the final widened track widths before via-nudge / soft-joint close.
+        if _beautify_on and _rw_segs:
+            if _beautify_spatial is not None and _beautify_spatial.available:
+                _beautify_spatial.sync_from_pcb(pcb_data, force=True)
+            _prev_rw_rem, _prev_rw_add = _total_b_removed, _total_b_added
+            _r_rwj, _a_rwj = beautify_jog_consolidation(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r_rwj, _a_rwj)
+            _r_rwc, _a_rwc = beautify_channel_center(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r_rwc, _a_rwc)
+            if _total_b_removed != _prev_rw_rem or _total_b_added != _prev_rw_add:
+                counts['beautify_removed'] = _total_b_removed
+                counts['beautify_added'] = _total_b_added
+                _trace('beautify_post_wide_restore')
 
     # Post-beautify / post-smooth via nudge (R2-2): smoothing, beautify, or
     # wide-net restoration can bring copper slightly inside a neighbouring

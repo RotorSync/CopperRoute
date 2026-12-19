@@ -399,10 +399,23 @@ def _build_via_support_cache(vias_nid, net_segs_cur, pads_nid, zones_nid, cu_lay
     """Precompute per-via (via, radius, span, fixed_layers, by_seg_id, before_sup)
     for O(1) exact incremental via-support preservation checks."""
     from check_weird import via_support_parts as _vsp
+    from copy import copy as _copy
+    _cu_set = set(cu_layers or ('F.Cu', 'B.Cu'))
+    # Strip non-copper wildcard layers (e.g. '*.Mask') from SMD pads so via_support_parts
+    # never credits fictitious copper-layer support (Codex R2 P1 #5).
+    _cu_pads = []
+    for _p in (pads_nid or ()):
+        _pls = getattr(_p, 'layers', None) or ()
+        if not pad_is_plated_through(_p) and any('*' in L and L != '*.Cu' for L in _pls):
+            _pc = _copy(_p)
+            _pc.layers = [L for L in _pls if L in _cu_set or L == '*.Cu']
+            _cu_pads.append(_pc)
+        else:
+            _cu_pads.append(_p)
     out = []
     zlist = zones_nid or []
     for v in vias_nid:
-        span, fixed, by_seg = _vsp(v, net_segs_cur, pads_nid, zlist, cu_layers)
+        span, fixed, by_seg = _vsp(v, net_segs_cur, _cu_pads, zlist, cu_layers)
         by_seg_id = {id(net_segs_cur[idx]): ly for idx, ly in by_seg.items()}
         before_sup = fixed | set(by_seg_id.values())
         r = (getattr(v, 'size', 0.6) or 0.6) / 2.0
@@ -474,19 +487,42 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         near_pairs.append((d, a, b))
     if near_pairs:
         near_pairs.sort()
-        nz_segs = [(i, 2 * i, 2 * i + 1) for i, L in enumerate(seg_lens) if L > 1e-6]
+        # O(N log N) exact component-adjacency check (replaces O(|near_pairs| * |nz_segs|))
+        comp_adj = defaultdict(set)
+        for si, L in enumerate(seg_lens):
+            if L <= 1e-6:
+                continue
+            ru, rv = find(2 * si), find(2 * si + 1)
+            if ru != rv:
+                comp_adj[ru].add(rv)
+                comp_adj[rv].add(ru)
         for _d, a, b in near_pairs:
             ra, rb = find(a), find(b)
             if ra == rb:
                 continue
-            collapses = False
-            for _si, u, v in nz_segs:
-                ru, rv = find(u), find(v)
-                if (ru == ra and rv == rb) or (ru == rb and rv == ra):
-                    collapses = True
-                    break
-            if not collapses:
-                union(ra, rb)
+            if rb in comp_adj.get(ra, ()):
+                continue
+            # Small-to-large merge of comp_adj while keeping parent[small] = big
+            adj_a = comp_adj.get(ra)
+            adj_b = comp_adj.get(rb)
+            if (len(adj_a) if adj_a else 0) < (len(adj_b) if adj_b else 0):
+                small, big = ra, rb
+            else:
+                small, big = rb, ra
+            parent[small] = big
+            s_nbrs = comp_adj.pop(small, None)
+            if s_nbrs:
+                b_nbrs = comp_adj[big]
+                for nb in s_nbrs:
+                    if nb == big:
+                        continue
+                    nb_set = comp_adj.get(nb)
+                    if nb_set is not None:
+                        nb_set.discard(small)
+                        nb_set.add(big)
+                    b_nbrs.add(nb)
+                b_nbrs.discard(small)
+                b_nbrs.discard(big)
 
     pcell = 2.0
     pt_grid = defaultdict(list)
@@ -666,13 +702,9 @@ def beautify_stub_repair(pcb_data,
                                  IncrementalForeignSegCache,
                                  make_fast_exact_segment_clearance_checker)
 
-    from pcb_modification import _resolve_descended_clearance
-    nom_clr = getattr(config, 'clearance', 0.1) if config else 0.1
-    eff_clr = _resolve_descended_clearance(nom_clr, config)
+    from beautify import _resolve_beautify_tiers as _bsr_resolve_tiers
+    nom_clr, eff_clr, has_descended_clr, _nc, _nc_eff, bec = _bsr_resolve_tiers(config)
     clr = nom_clr
-    has_descended_clr = (eff_clr < nom_clr - 1e-6)
-    bec = getattr(config, 'board_edge_clearance', 0.0) or 0.0
-    _nc = (getattr(config, 'net_clearances', None) or None) if config else None
     _tc = (getattr(config, 'track_clearances', None) or None) if config else None
     sense_nets = _sense_net_ids(pcb_data)
     cu_layers = list(
@@ -707,19 +739,14 @@ def beautify_stub_repair(pcb_data,
                 return True
         return False
 
+    from beautify import (_fg_degrades_any_shape as _bsr_fg_degrades,
+                          _clamp_config_layer_floor as _bsr_clamp_cfg)
+    config = _bsr_clamp_cfg(config, nom_clr)
     def _increases_unnetted_graphic_hits(layer, old_segs_list, new_segs_list, pad_margin):
         shapes = _unnetted_fg_by_layer.get(layer)
         if not shapes:
             return False
-        def _hit_count(slist):
-            cnt = 0
-            for _s in slist:
-                m = pad_margin + (_s.width or 0.2) / 2.0
-                for _sh in shapes:
-                    if _seg_hits_filled_shape(_s, _sh, m):
-                        cnt += 1
-            return cnt
-        return _hit_count(new_segs_list) > _hit_count(old_segs_list)
+        return _bsr_fg_degrades(shapes, old_segs_list, new_segs_list, pad_margin)
 
     import os as _os_bsr, sys as _sys_bsr
     _pt_dir_bsr = _os_bsr.path.join(
@@ -811,9 +838,10 @@ def beautify_stub_repair(pcb_data,
         try:
             idx_c = 1 if (use_descended and has_descended_clr) else 0
             c_val = eff_clr if idx_c == 1 else nom_clr
+            _nc_use = _nc_eff if idx_c == 1 else _nc
             if _clears_holder[idx_c] is None:
                 _clears_holder[idx_c] = make_fast_exact_segment_clearance_checker(
-                    pcb_data, clearance=c_val, net_clearances=_nc,
+                    pcb_data, clearance=c_val, net_clearances=_nc_use,
                     board_edge_clearance=bec, config=config,
                     spatial_adapter=spatial_adapter)
             if not _clears_holder[idx_c](x1, y1, x2, y2, layer, nid, w):
@@ -825,7 +853,7 @@ def beautify_stub_repair(pcb_data,
             if (_tc or not getattr(_ser_bsr, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
                 if not _clears_extra_foreign_exact(
                         extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
-                        net_clearances=_nc, config=config):
+                        net_clearances=_nc_use, config=config):
                     return False
             return True
         except Exception:
@@ -912,7 +940,12 @@ def beautify_stub_repair(pcb_data,
                       break
           return wiggles
 
-      _n_p1_passes = 2 if max_extend > 0.0 else 0
+      from kicad_parser import pour_zones as _bsr_pour_zones
+      from pcb_modification import (_soft_joint_pairs as _bsr_soft_joint_pairs,
+                                    _seg_seg_min_dist as _bsr_ss_min_d)
+      from check_weird import StrictRemovalModel as _BSRStrictModel
+      _ro_set_p1 = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
+      _n_p1_passes = 3 if max_extend > 0.0 else 0
       for _p1_pass in range(_n_p1_passes):
        dang_p1 = [(x, y, o, nid, layer, None) for (x, y, o, nid, layer) in _dangling_endpoints_layered(pcb_data)]
        if _p1_pass == 0:
@@ -949,7 +982,7 @@ def beautify_stub_repair(pcb_data,
             continue
 
         tx_, ty_ = (tgt_pad.global_x, tgt_pad.global_y) if tgt_pad is not None else (tgt_via.x, tgt_via.y)
-        if math.hypot(x - tx_, y - ty_) <= 0.015:
+        if math.hypot(x - tx_, y - ty_) <= 0.008:
             continue  # already centered within score.py's 0.02mm tolerance
 
         def _pt_outside_tgt(px, py):
@@ -1044,9 +1077,15 @@ def beautify_stub_repair(pcb_data,
             c_miny = min(b[1] - b[4] for b in rem_bboxes)
             c_maxx = max(b[2] + b[4] for b in rem_bboxes)
             c_maxy = max(b[3] + b[4] for b in rem_bboxes)
+            def _in_tgt_copper(px_, py_):
+                if tgt_pad is not None:
+                    return point_to_pad_distance(px_, py_, tgt_pad) <= 0.02
+                return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) <= (tgt_via.size or 0.6) / 2.0 + 0.02
+
             has_t = False
             _branches_at_A = []
             _body_contacts = []
+            _intra_tgt_segs = set()
             for osg in other_layer_segs:
                 ow_h = (osg.width or w) / 2.0
                 ox0 = osg.start_x if osg.start_x < osg.end_x else osg.end_x
@@ -1057,6 +1096,8 @@ def beautify_stub_repair(pcb_data,
                     continue
                 _touched_chain = False
                 _touched_body = False
+                _osg_has_t = False
+                _osg_intra_tgt = False
                 for _idx_r, rs in enumerate(rem_list):
                     rx0, ry0, rx1, ry1, rpad = rem_bboxes[_idx_r]
                     if ox1 + ow_h < rx0 - rpad or ox0 - ow_h > rx1 + rpad or oy1 + ow_h < ry0 - rpad or oy0 - ow_h > ry1 + rpad:
@@ -1068,12 +1109,20 @@ def beautify_stub_repair(pcb_data,
                                     and _pt_seg_dist(ax, ay, osg.start_x, osg.start_y, osg.end_x, osg.end_y)
                                     <= ow_h + (rs.width or w) / 2.0 - 1e-4)
                         if not at_end_A:
-                            has_t = True
-                            if d_or <= ow_h + (rs.width or w) / 2.0 - 1e-4:
-                                _touched_body = True
+                            # Two same-net traces co-landing on the same target pad/via are already
+                            # electrically joined by that pad/via's copper (not an external T-branch).
+                            if _idx_r == 0 and _in_tgt_copper(_po[0], _po[1]) and _in_tgt_copper(_pr[0], _pr[1]):
+                                _osg_intra_tgt = True
+                            else:
+                                _osg_has_t = True
+                                has_t = True
+                                if d_or <= ow_h + (rs.width or w) / 2.0 - 1e-4:
+                                    _touched_body = True
+                if _osg_intra_tgt and not _osg_has_t:
+                    _intra_tgt_segs.add(id(osg))
                 if _touched_body:
                     _body_contacts.append(osg)
-                elif _touched_chain and not has_t:
+                elif _touched_chain and not _osg_has_t and not _osg_intra_tgt:
                     _branches_at_A.append(osg)
             _collinear_only = False
             if has_t:
@@ -1432,8 +1481,57 @@ def beautify_stub_repair(pcb_data,
                     if not _same_net_clean_segs([_tail_seg], other_layer_segs, (x, y), (tx_, ty_)):
                         continue
                 else:
-                    if not _same_net_clean_segs(nsegs, other_layer_segs, _eff_anchor_A, (tx_, ty_)):
+                    _check_other = ([s for s in other_layer_segs if id(s) not in _intra_tgt_segs]
+                                    if _intra_tgt_segs else other_layer_segs)
+                    if not _same_net_clean_segs(nsegs, _check_other, _eff_anchor_A, (tx_, ty_)):
                         continue
+                    if _intra_tgt_segs:
+                        # Clip candidate copper to the region strictly OUTSIDE tgt_pad/tgt_via and
+                        # reject ANY positive-width capsule overlap with co-landing segments (Codex R1 P1 #11).
+                        def _disk_inside_tgt(px_, py_, rad_):
+                            if tgt_pad is not None:
+                                for (ox_, oy_) in ((0.0, 0.0), (rad_, 0.0), (-rad_, 0.0), (0.0, rad_), (0.0, -rad_),
+                                                   (rad_ * 0.7071, rad_ * 0.7071), (-rad_ * 0.7071, rad_ * 0.7071),
+                                                   (rad_ * 0.7071, -rad_ * 0.7071), (-rad_ * 0.7071, -rad_ * 0.7071)):
+                                    if point_to_pad_distance(px_ + ox_, py_ + oy_, tgt_pad) > 0.0:
+                                        return False
+                                return True
+                            return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) + rad_ <= (tgt_via.size or 0.6) / 2.0
+
+                        _co_bad = False
+                        for _cs in nsegs:
+                            _csw = (_cs.width or w) / 2.0
+                            _cdx = _cs.end_x - _cs.start_x
+                            _cdy = _cs.end_y - _cs.start_y
+                            _clen = math.hypot(_cdx, _cdy)
+                            if _clen < 1e-6:
+                                continue
+                            _n_sub = max(12, int(_clen / 0.025) + 1)
+                            for _osg in other_layer_segs:
+                                if id(_osg) not in _intra_tgt_segs:
+                                    continue
+                                _osw = (_osg.width or w) / 2.0
+                                _r_ov_co = _csw + _osw
+                                # Quick bbox reject
+                                if _bsr_ss_min_d(_cs.start_x, _cs.start_y, _cs.end_x, _cs.end_y,
+                                                 _osg.start_x, _osg.start_y, _osg.end_x, _osg.end_y) >= _r_ov_co - 1e-5:
+                                    continue
+                                # Every capsule-overlapping sample on _cs must have its copper disk
+                                # fully contained inside tgt_pad/tgt_via (Codex R2 P1 #9).
+                                for _si in range(_n_sub + 1):
+                                    _t = _si / float(_n_sub)
+                                    _sx = _cs.start_x + _t * _cdx
+                                    _sy = _cs.start_y + _t * _cdy
+                                    if _pt_seg_dist(_sx, _sy, _osg.start_x, _osg.start_y, _osg.end_x, _osg.end_y) < _r_ov_co - 1e-5:
+                                        if not _disk_inside_tgt(_sx, _sy, _csw):
+                                            _co_bad = True
+                                            break
+                                if _co_bad:
+                                    break
+                            if _co_bad:
+                                break
+                        if _co_bad:
+                            continue
                 # Swept-anchor cycle guard: never sweep across an unrelated same-net via/pad,
                 # and preserve any existing endpoint-cap/barrel contact at anchor_A (Codex #4, #5).
                 _sw_hit = False
@@ -1569,6 +1667,90 @@ def beautify_stub_repair(pcb_data,
 
             if chosen_rem is not None:
                 break
+
+        # Fallback: pure in-pad/in-via dead-end spur strictly contained inside tgt_pad/tgt_via
+        # (Codex R1 P1 #4, #5, P2 #2). Never detach any touching external/readonly segment!
+        def _capsule_strictly_in_tgt(px_, py_, rad_):
+            if tgt_pad is not None:
+                for (ox_, oy_) in ((0.0, 0.0), (rad_, 0.0), (-rad_, 0.0), (0.0, rad_), (0.0, -rad_),
+                                   (rad_ * 0.7071, rad_ * 0.7071), (-rad_ * 0.7071, rad_ * 0.7071),
+                                   (rad_ * 0.7071, -rad_ * 0.7071), (-rad_ * 0.7071, -rad_ * 0.7071)):
+                    if point_to_pad_distance(px_ + ox_, py_ + oy_, tgt_pad) > 0.0:
+                        return False
+                return True
+            return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) + rad_ <= (tgt_via.size or 0.6) / 2.0
+
+        if (chosen_rem is None and _wiggle_seg is None
+                and _capsule_strictly_in_tgt(x, y, w / 2.0)
+                and _capsule_strictly_in_tgt(fx, fy, w / 2.0)):
+            _spur_rem = [o]
+            _spur_rem_ids = {id(o)}
+            _spur_ok = True
+            # Verify every same-layer segment physically touching `o` ALSO physically touches
+            # tgt_pad/tgt_via directly (so deleting `o` can never detach a bridging trace).
+            for _osg in layer_segs_cur:
+                if _osg is o:
+                    continue
+                _owh = (_osg.width or w) / 2.0
+                if _bsr_ss_min_d(_osg.start_x, _osg.start_y, _osg.end_x, _osg.end_y,
+                                 o.start_x, o.start_y, o.end_x, o.end_y) <= _owh + w / 2.0 + 0.01:
+                    if tgt_pad is not None:
+                        if _seg_pad_edge_dist_exact(_osg, tgt_pad) > _owh - 1e-4:
+                            _spur_ok = False
+                            break
+                    else:
+                        if _pt_seg_dist(tgt_via.x, tgt_via.y,
+                                        _osg.start_x, _osg.start_y, _osg.end_x, _osg.end_y) > (tgt_via.size or 0.6) / 2.0 + _owh - 1e-4:
+                            _spur_ok = False
+                            break
+            if _spur_ok and vias_nid:
+                _vsup_sp = _ncache.get('via_sup')
+                if _vsup_sp is None:
+                    _vsup_sp = _build_via_support_cache(
+                        vias_nid, net_segs_cur, pads_nid, zones_nid, cu_layers)
+                    _ncache['via_sup'] = _vsup_sp
+                if not _via_support_preserved(_vsup_sp, _spur_rem_ids, ()):
+                    _spur_ok = False
+            if _spur_ok:
+                _trial_sp = [s for s in net_segs_cur if id(s) not in _spur_rem_ids]
+                _has_pour_sp = bool(_bsr_pour_zones(zones_nid or ()))
+                _before_soft_sp = _ncache.get('soft')
+                if _before_soft_sp is None:
+                    _before_soft_sp = _bsr_soft_joint_pairs(net_segs_cur, vias_nid, pads_nid)
+                    _ncache['soft'] = _before_soft_sp
+                if _bsr_soft_joint_pairs(_trial_sp, vias_nid, pads_nid) - _before_soft_sp:
+                    _spur_ok = False
+                if _spur_ok and not _has_pour_sp:
+                    _before_cyc_sp = _ncache.get('cyc')
+                    if _before_cyc_sp is None:
+                        _before_cyc_sp = _net_cycle_rank(net_segs_cur, vias_nid, pads_nid, copper_layers=cu_layers)
+                        _ncache['cyc'] = _before_cyc_sp
+                    if _net_cycle_rank(_trial_sp, vias_nid, pads_nid, copper_layers=cu_layers) > _before_cyc_sp:
+                        _spur_ok = False
+                if _spur_ok:
+                    # Check BOTH pad components and strict-fragment copper components
+                    _bc_sp = _ncache.get('conn_sf')
+                    if _bc_sp is None:
+                        _bc_sp = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid,
+                                     pcb_data=pcb_data, strict_fragments=True)
+                        _ncache['conn_sf'] = _bc_sp
+                    _ac_sp = cnc(nid, _trial_sp, vias_nid, pads_nid, zones_nid,
+                                 pcb_data=pcb_data, strict_fragments=True)
+                    if (len(_ac_sp.get('disconnected_pads') or []) > len(_bc_sp.get('disconnected_pads') or [])
+                            or (_ac_sp.get('num_components') or 1) > (_bc_sp.get('num_components') or 1)
+                            or (_bc_sp.get('connected') and not _ac_sp.get('connected'))):
+                        _spur_ok = False
+                if _spur_ok and strict_check and len(pads_nid) >= 2 and not _has_pour_sp:
+                    _wf_sp = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
+                    _mb_sp = _BSRStrictModel(nid, net_segs_cur, vias_nid, pads_nid,
+                                             copper_layers=cu_layers,
+                                             readonly_ids=_ro_set_p1, web_floor=_wf_sp)
+                    _o_idx = next((ii for ii, ss in enumerate(net_segs_cur) if ss is o), None)
+                    if not _mb_sp.valid or _o_idx is None or not _mb_sp.trial(frozenset(), frozenset(), (_o_idx,))[0]:
+                        _spur_ok = False
+            if _spur_ok:
+                chosen_rem = _spur_rem
+                chosen_add = []
 
         if chosen_rem is not None and chosen_add is not None:
             rem_local_ids = {id(r) for r in chosen_rem}
@@ -2172,19 +2354,42 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                         near_pairs.append((d, a, b))
     if near_pairs:
         near_pairs.sort()
-        nz_segs = [(i, 2 * i, 2 * i + 1) for i, L in enumerate(seg_lens) if L > 1e-6]
+        # O(N log N) exact component-adjacency check (replaces O(|near_pairs| * |nz_segs|))
+        comp_adj = defaultdict(set)
+        for si, L in enumerate(seg_lens):
+            if L <= 1e-6:
+                continue
+            ru, rv = find(2 * si), find(2 * si + 1)
+            if ru != rv:
+                comp_adj[ru].add(rv)
+                comp_adj[rv].add(ru)
         for _d, a, b in near_pairs:
             ra, rb = find(a), find(b)
             if ra == rb:
                 continue
-            collapses = False
-            for _si, u, v in nz_segs:
-                ru, rv = find(u), find(v)
-                if (ru == ra and rv == rb) or (ru == rb and rv == ra):
-                    collapses = True
-                    break
-            if not collapses:
-                union(ra, rb)
+            if rb in comp_adj.get(ra, ()):
+                continue
+            # Small-to-large merge of comp_adj while keeping parent[small] = big
+            adj_a = comp_adj.get(ra)
+            adj_b = comp_adj.get(rb)
+            if (len(adj_a) if adj_a else 0) < (len(adj_b) if adj_b else 0):
+                small, big = ra, rb
+            else:
+                small, big = rb, ra
+            parent[small] = big
+            s_nbrs = comp_adj.pop(small, None)
+            if s_nbrs:
+                b_nbrs = comp_adj[big]
+                for nb in s_nbrs:
+                    if nb == big:
+                        continue
+                    nb_set = comp_adj.get(nb)
+                    if nb_set is not None:
+                        nb_set.discard(small)
+                        nb_set.add(big)
+                    b_nbrs.add(nb)
+                b_nbrs.discard(small)
+                b_nbrs.discard(big)
 
     # Spatial grid (2.0 mm cells) for exact via/pad endpoint & segment lookup
     pcell = 2.0
@@ -2508,12 +2713,10 @@ def beautify_t_junction_split(pcb_data,
     )
     from kicad_parser import pour_zones as _pour_zones
 
-    from pcb_modification import _resolve_descended_clearance
-    nom_clr = getattr(config, 'clearance', 0.1) if config else 0.1
-    eff_clr = _resolve_descended_clearance(nom_clr, config)
-    has_desc = (eff_clr < nom_clr - 1e-6)
-    bec = getattr(config, 'board_edge_clearance', 0.0) or 0.0
-    _nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    from beautify import (_resolve_beautify_tiers as _tj_resolve_tiers,
+                          _clamp_config_layer_floor as _tj_clamp_cfg)
+    nom_clr, eff_clr, has_desc, _nc, _nc_eff_tj, bec = _tj_resolve_tiers(config)
+    config = _tj_clamp_cfg(config, nom_clr)
     _tc = (getattr(config, 'track_clearances', None) or None) if config else None
     sense_nets = _sense_net_ids(pcb_data)
     cu_layers = list(
