@@ -1536,6 +1536,73 @@ def _late_orphan_sweep659(pcb_data, output_file, return_results, results_data,
 
 
 
+import contextvars as _contextvars
+_RECONCILE_TX_RIP_NAMES: _contextvars.ContextVar = _contextvars.ContextVar(
+    '_reconcile_tx_rip_names', default=None
+)
+
+_NESTED_CALL_LEDGERS = (
+    '_preexisting_rips',
+    '_rip_saved',
+    '_refused_saved_134',
+    '_via_unblock_blame',
+)
+
+
+def _isolate_nested_rip_ledgers(fn):
+    """Scope per-call rip ledgers to each nested in-memory batch_route call.
+
+    When plane finalize (or a reconciliation lap) runs sequential nested
+    batch_route(..., final_reconcile=False, pcb_data=pcb_data) sub-runs on the
+    same PCBData (e.g. VCC gate then GND gate on interf_u_plane), any
+    _preexisting_rips / _rip_saved entries recorded by the first sub-run must
+    NOT leak into the second sub-run. Otherwise the second sub-run pulls the
+    first sub-run's already-rerouted victim (e.g. /PC-RD) into its own
+    sweep_scope_ids, mutates its copper during cleanup without emitting it in
+    results, and strips its segments via _stale_input_segs.
+
+    On exit, the outer run's ledger attributes are restored verbatim so
+    outer-run ledgers (and test_run_ledgers_reset.py) are preserved.
+    """
+    import functools
+    import inspect
+    _sig = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        _pcb = None
+        _final_rec = True
+        try:
+            _bound = _sig.bind_partial(*args, **kwargs)
+            _pcb = _bound.arguments.get('pcb_data', None)
+            _final_rec = _bound.arguments.get('final_reconcile', True)
+        except Exception:
+            _pcb = kwargs.get('pcb_data', None)
+            _final_rec = kwargs.get('final_reconcile', True)
+        if _pcb is None or _final_rec:
+            return fn(*args, **kwargs)
+        _pcb_vars = vars(_pcb)
+        _saved = [
+            (_attr, _attr in _pcb_vars, _pcb_vars.get(_attr))
+            for _attr in _NESTED_CALL_LEDGERS
+        ]
+        for _attr, _had, _ in _saved:
+            if _had:
+                delattr(_pcb, _attr)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _pcb_vars_end = vars(_pcb)
+            for _attr, _had, _val in _saved:
+                if _had:
+                    setattr(_pcb, _attr, _val)
+                elif _attr in _pcb_vars_end:
+                    delattr(_pcb, _attr)
+
+    return _wrapped
+
+
+@_isolate_nested_rip_ledgers
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
                 # #530: cap every auto-read net class at this clearance (the
@@ -4176,7 +4243,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from net_rescue import rescue_failed_nets
     rescue_summary = None if _ckpt_stop else rescue_failed_nets(
         state, single_ended_nets, net_clearances=net_clearances,
-        progress_callback=progress_callback, cancel_check=cancel_check)
+        progress_callback=progress_callback, cancel_check=cancel_check,
+        pass_budget_s=(150.0 if final_reconcile else 75.0),
+        per_net_budget_s=(25.0 if final_reconcile else 15.0))
 
     # Terminal geometry escalation ("better than shipping opens",
     # 2026-08-05): whole-net retry with track width + via size marching down
@@ -4208,10 +4277,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # rescues the stranded net, and rescue-reroutes every ripped blocker --
     # committing strictly iff blocking nets drop and every blocker reconnects.
     from net_rescue import rescue_with_blocker_rip
+    _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
     blocker_rip_rescue_summary = None if _ckpt_stop else \
         rescue_with_blocker_rip(
             state, _esc_scope, net_clearances=net_clearances,
-            progress_callback=progress_callback, cancel_check=cancel_check)
+            progress_callback=progress_callback, cancel_check=cancel_check,
+            time_budget_s=(30.0 if final_reconcile else 20.0),
+            per_net_budget_s=(12.0 if final_reconcile else 10.0),
+            transactional_rip_names=_tx_rip_names)
 
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
     # tries bounded single-net rip-and-reroute on top high-via nets with
@@ -7584,6 +7657,24 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"\nFinal reconciliation: retrying {len(_rec_names)} "
               f"incomplete/custody net(s) against the finished board: "
               f"{', '.join(_rec_names)}")
+        _esc_on_tx = os.environ.get('KICAD_RECONCILE_RIP_ESCALATION', '1') != '0'
+        _zone_ids_tx = {
+            z.net_id for z in (getattr(pcb_data, 'zones', None) or [])
+            if getattr(z, 'net_id', 0)
+        }
+        _outer_tx_set = (
+            frozenset(
+                pcb_data.nets[_nid_tx].name
+                for _nid_tx, _res_tx in routed_results.items()
+                if (_nid_tx in pcb_data.nets
+                    and _nid_tx not in _zone_ids_tx
+                    and not (_res_tx or {}).get('is_existing_route')
+                    and not _orig_seg_by_net.get(_nid_tx)
+                    and not _orig_via_by_net.get(_nid_tx))
+            )
+            if _esc_on_tx else None
+        )
+        _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)
         try:
             _rk = dict(_reconcile_kwargs)
             # force_reroute must NOT forward: the strip already happened in
@@ -7869,15 +7960,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             _r['new_segments'] = [
                                 _s for _s in (_r.get('new_segments') or [])
                                 if id(_s) not in _strip_ours]
-                    results_data.setdefault('results', []).extend(
-                        _rdata.get('results', []))
-                    results_data.setdefault('segments_to_remove', []).extend(
-                        _s for _s in _inner_strips if id(_s) not in _strip_ours)
-                    # #484 H2: mirror the segment "ours" de-dup for vias -- an
-                    # inner strip naming a via THIS run emitted must drop it from
-                    # our write-lists, not ride vias_to_remove (the GUI applier
-                    # removes before adding, so a positional collision could
-                    # leave the emitted via shipped un-removed).
+                    # #484 H2: mirror the segment "ours" de-dup for vias BEFORE
+                    # appending inner results -- an inner partial-rip promotion
+                    # can re-emit a surviving via object while also listing it in
+                    # vias_to_remove; stripping AFTER extend would delete the
+                    # surviving via from BOTH outer and inner write-lists.
                     _our_new_vias = set()
                     for _r in results_data.get('results', []):
                         for _v in (_r.get('new_vias') or []):
@@ -7890,6 +7977,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             _r['new_vias'] = [
                                 _v for _v in (_r.get('new_vias') or [])
                                 if id(_v) not in _vstrip_ours]
+                    results_data.setdefault('results', []).extend(
+                        _rdata.get('results', []))
+                    results_data.setdefault('segments_to_remove', []).extend(
+                        _s for _s in _inner_strips if id(_s) not in _strip_ours)
                     if _inner_vstrips:
                         results_data.setdefault('vias_to_remove', []).extend(
                             _v for _v in _inner_vstrips
@@ -7973,6 +8064,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         except Exception as _e:
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
+        finally:
+            _RECONCILE_TX_RIP_NAMES.reset(_tx_tok)
 
     # POST-RECONCILIATION VIA NUDGE. run_post_route_cleanup (and with it
     # nudge_grazing_vias) runs BEFORE this block, so every via the
