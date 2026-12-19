@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import math
 import numpy as np
 
-from kicad_parser import PCBData
+from kicad_parser import PCBData, pad_copper_polygons
 from routing_config import GridRouteConfig, GridCoord
 import routing_defaults as defaults
 from routing_utils import build_layer_map, iter_pad_blocked_cells, \
@@ -1239,7 +1239,7 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
     # finger channels open, instead of the bounding box (issue #188). This is the
     # per-net obstacle CACHE the routing loop actually uses, so the fix must live
     # here as well as in _add_pad_obstacle.
-    pad_polys = getattr(pad, 'polygons', None)
+    pad_polys = pad_copper_polygons(pad)
     if pad_polys:
         from obstacle_map import (_rasterize_polygon_box, _box_masked_cells,
                                   polygon_pad_track_mask, polygon_pad_stamp_params)
@@ -1248,10 +1248,20 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
         on_copper = any(l.endswith('.Cu') for l in expanded_layers)
         poly_corner_buffer, via_margin = polygon_pad_stamp_params(
             config, _via_clr(expanded_layers), extra_clearance)
-        for poly in pad_polys:
-            if not vias_only:
-                for g_clr, g_idxs in clr_groups.items():
-                    margin = config.track_width / 2 + g_clr + extra_clearance
+        if not vias_only:
+            _track_groups = {}
+            for _ln in expanded_layers:
+                if _ln in layer_map:
+                    _lpolys = pad_copper_polygons(pad, layer=_ln) or ()
+                    _gkey = (_layer_clr(_ln), id(_lpolys))
+                    _entry = _track_groups.get(_gkey)
+                    if _entry is None:
+                        _track_groups[_gkey] = [_layer_clr(_ln), _lpolys, [layer_map[_ln]]]
+                    else:
+                        _entry[2].append(layer_map[_ln])
+            for g_clr, _lpolys, g_idxs in _track_groups.values():
+                margin = config.track_width / 2 + g_clr + extra_clearance
+                for poly in _lpolys:
                     _raster = polygon_pad_track_mask(poly, coord, margin, poly_corner_buffer)
                     if _raster is not None:
                         gx_lo, gy_lo, nx, m = _raster
@@ -1263,7 +1273,8 @@ def _collect_pad_obstacles(pad, coord: GridCoord, layer_map: Dict[str, int],
                                 rows[:, :2] = cells
                                 rows[:, 2] = li
                                 blocked_cells.append(rows)
-            if on_copper:
+        if on_copper:
+            for poly in pad_polys:
                 vgx_lo, vgy_lo, vnx, vny, vin, ved = _rasterize_polygon_box(
                     poly, coord, via_margin)
                 if vin is not None:

@@ -15,7 +15,7 @@ import os
 import numpy as np
 from collections import defaultdict
 from typing import List, Tuple, Set, Optional, Dict, Any
-from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData
+from kicad_parser import parse_kicad_pcb, Segment, Via, Pad, PCBData, pad_copper_polygons
 from geometry_utils import (
     point_to_segment_distance,
     closest_point_on_segment,
@@ -237,7 +237,7 @@ class SpatialIndex:
         # measure their extent from the pad centre. Treating them as pad-local
         # offsets gave ~board-sized half-extents and indexed every custom pad
         # into every cell (sofle_pico: 266 custom pads -> a 40-minute grade).
-        for poly in (getattr(pad, 'polygons', None) or []):
+        for poly in (pad_copper_polygons(pad) or []):
             for px, py in poly:
                 half_x = max(half_x, abs(px - pad.global_x))
                 half_y = max(half_y, abs(py - pad.global_y))
@@ -1450,7 +1450,7 @@ def footprint_graphic_pad_census(pcb_data, clearance: float,
         for pd in fp.pads or ():
             if _pad_has_no_copper(pd):
                 continue
-            polys = getattr(pd, 'polygons', None)
+            polys = pad_copper_polygons(pd)
             if polys:
                 pts = [p for poly in polys for p in poly]
                 bx = (min(p[0] for p in pts), min(p[1] for p in pts),
@@ -1864,7 +1864,7 @@ def point_to_pad_distance(px: float, py: float, pad: Pad) -> float:
     copper). Handles custom-polygon pads, rounded/rect/circle/oval shapes, and
     diagonal (rect_rotation) pads -- the same geometry the pad-segment and
     pad-via checks use, factored out for reuse by the pad-pad check (#234)."""
-    pad_polys = getattr(pad, 'polygons', None)
+    pad_polys = pad_copper_polygons(pad)
     if pad_polys:
         return _point_to_polys_distance(px, py, pad_polys)
 
@@ -1893,7 +1893,7 @@ def _pad_perimeter_points(pad: Pad, n_per_side: int = 8) -> List[Tuple[float, fl
     same phantom class as the #232 custom-pad bboxes). Used to measure pad-pad
     and pad-edge gaps by cross-sampling one pad's perimeter against the other
     shape's distance fn."""
-    pad_polys = getattr(pad, 'polygons', None)
+    pad_polys = pad_copper_polygons(pad)
     if pad_polys:
         pts = []
         for poly in pad_polys:
@@ -1939,13 +1939,13 @@ def _pad_perimeter_points(pad: Pad, n_per_side: int = 8) -> List[Tuple[float, fl
     return [(cx + lx, cy + ly) for lx, ly in local]
 
 
-def _pad_copper_core(pad: Pad):
+def _pad_copper_core(pad: Pad, layer: Optional[str] = None):
     """A pad's copper as ``(polygons, radius)``: every point within `radius`
     of the polygons. A rect/roundrect/circle/oval pad is its inner (rotated)
     rectangle -- a point for a circle, a segment for a stadium -- grown by its
-    corner radius, the shape point_to_pad_distance measures; a custom pad is
-    its real polygons with radius 0."""
-    pad_polys = getattr(pad, 'polygons', None)
+    corner radius, the shape point_to_pad_distance measures; a custom/trapezoid
+    pad is its real polygons (filtered to `layer` when given) with radius 0."""
+    pad_polys = pad_copper_polygons(pad, layer=layer)
     if pad_polys:
         return [list(p) for p in pad_polys if p], 0.0
     hx, hy = pad.size_x / 2, pad.size_y / 2
@@ -1996,6 +1996,42 @@ def pad_copper_gap(pad_a: Pad, pad_b: Pad) -> float:
     if best == float('inf'):
         return best
     return max(0.0, best - ra - rb)
+
+
+def _pad_copper_gap_with_point(pad_a: Pad, pad_b: Pad,
+                               layer: Optional[str] = None) -> Tuple[float, Optional[Tuple[float, float]]]:
+    """EXACT edge-to-edge gap between two pads' copper plus a witness point.
+
+    Uses the same `_pad_copper_core` geometry as `pad_copper_gap`, so two
+    thin crossing pads (e.g. a narrow trapezoid crossed by a thin rect)
+    never slip between perimeter samples.
+    """
+    core_a, ra = _pad_copper_core(pad_a, layer=layer)
+    core_b, rb = _pad_copper_core(pad_b, layer=layer)
+    best = float('inf')
+    best_pt: Optional[Tuple[float, float]] = None
+    for pa in core_a:
+        for pb in core_b:
+            if len(pa) >= 3 and _point_in_poly(pb[0][0], pb[0][1], pa):
+                return 0.0, pb[0]
+            if len(pb) >= 3 and _point_in_poly(pa[0][0], pa[0][1], pb):
+                return 0.0, pa[0]
+            na, nb = len(pa), len(pb)
+            for i in range(na):
+                ax1, ay1 = pa[i]
+                ax2, ay2 = pa[(i + 1) % na]
+                for j in range(nb):
+                    bx1, by1 = pb[j]
+                    bx2, by2 = pb[(j + 1) % nb]
+                    d, pt = _seg_nearest_to_edge(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
+                    if d < best:
+                        best = d
+                        best_pt = pt
+                        if best == 0.0:
+                            return 0.0, best_pt
+    if best == float('inf'):
+        return best, None
+    return max(0.0, best - ra - rb), best_pt
 
 
 def segment_pad_gap(x1: float, y1: float, x2: float, y2: float, pad: Pad) -> float:
@@ -2058,12 +2094,15 @@ def _pad_perimeter_fingerprint(pad) -> tuple:
     polygons list rides in by reference (callers reassign it, never edit it),
     so an unchanged pad compares it by identity, a reassigned one by its
     vertices."""
+    polys = pad_copper_polygons(pad)
+    poly_snap = (tuple(tuple((float(x), float(y)) for x, y in p) for p in polys)
+                 if polys else None)
     return (pad.pad_number, round(pad.global_x, 9), round(pad.global_y, 9),
             round(pad.size_x, 9), round(pad.size_y, 9),
             getattr(pad, 'shape', None),
             getattr(pad, 'roundrect_rratio', None),
             getattr(pad, 'rect_rotation', 0.0),
-            getattr(pad, 'polygons', None))
+            poly_snap)
 
 
 def _pad_perimeter_array(pad):
@@ -2088,7 +2127,7 @@ def _pad_dist_d2_proxy(xs, ys, pad):
     """Squared-distance PROXY from points to a pad's copper via multiply
     kernels -- monotone with the scalar point_to_pad_distance to within 1 ULP
     (used only to nominate candidates; verdicts recompute the scalar)."""
-    polys = getattr(pad, 'polygons', None)
+    polys = pad_copper_polygons(pad)
     if polys:
         arrays = _polys_edge_arrays(polys)
         if arrays is None:
@@ -2158,8 +2197,28 @@ def check_pad_pad_overlap(pad1: Pad, pad2: Pad, clearance: float,
     """
     l1 = _expand_cu(pad1.layers, routing_layers)
     l2 = _expand_cu(pad2.layers, routing_layers)
-    shared = any(l in l2 and l.endswith('.Cu') for l in l1)
-    if not shared:
+    shared_layers = [l for l in l1 if l in l2 and l.endswith('.Cu')]
+    if not shared_layers:
+        return False, 0.0, None
+
+    # Exact polygon-core gap when either pad is polygon-backed (custom or
+    # trapezoid): prevents thin crossing pads from slipping between the
+    # 8-per-side perimeter samples and honors per-layer padstack shapes.
+    if pad_copper_polygons(pad1) or pad_copper_polygons(pad2):
+        best = float('inf')
+        best_pt = None
+        seen_pairs = set()
+        for _sl in shared_layers:
+            _pk = (id(pad_copper_polygons(pad1, layer=_sl)), id(pad_copper_polygons(pad2, layer=_sl)))
+            if _pk in seen_pairs:
+                continue
+            seen_pairs.add(_pk)
+            _d, _pt = _pad_copper_gap_with_point(pad1, pad2, layer=_sl)
+            if _d < best:
+                best, best_pt = _d, _pt
+        overlap = clearance - best
+        if overlap > _grade_tol(clearance, clearance_margin):
+            return True, overlap, best_pt
         return False, 0.0, None
 
     # Nominate minimal samples with the broadcast proxy, then recompute the
@@ -2216,7 +2275,10 @@ def _net_tie_span_waived(pcb_data, seg, seg_net: int, partner_pad, clearance: fl
     # pad are accepted (the human cynthion escape), while a track ploughing
     # through the partner's heart has interior contact points far from the
     # own pad and stays flagged.
+    _partner_polys = pad_copper_polygons(partner_pad)
     def _cp_on_partner(px, py):
+        if _partner_polys:
+            return _nearest_point_on_polys(px, py, _partner_polys)
         rot = getattr(partner_pad, 'rect_rotation', 0.0) or 0.0
         dx, dy = px - partner_pad.global_x, py - partner_pad.global_y
         if rot:
@@ -2284,7 +2346,7 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
     # Custom comb/finger pads: measure against the real copper polygon(s), not the
     # bounding box, so a track legitimately threading a finger channel is not
     # flagged (issue #188).
-    pad_polys = getattr(pad, 'polygons', None)
+    pad_polys = pad_copper_polygons(pad, layer=seg.layer)
     if pad_polys:
         dist_to_pad, closest_pt = _segment_to_polys_distance(
             seg.start_x, seg.start_y, seg.end_x, seg.end_y, pad_polys)
@@ -5241,7 +5303,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             for _pd in (p for fp in pcb_data.footprints.values() for p in fp.pads):
                 if getattr(_pd, 'pad_type', '') == 'np_thru_hole' or not (_pd.size_x and _pd.size_y):
                     continue  # NPTH has no copper
-                _ext = max(_pd.size_x, _pd.size_y) / 2.0 + effective_board_edge_clearance + 0.05
+                _ext = math.hypot(*SpatialIndex._pad_half_extents(_pd)) + effective_board_edge_clearance + 0.05
                 if _point_to_rings_distance(_pd.global_x, _pd.global_y, edge_rings) <= _ext:
                     _edge_pads.append(_pd)
                     _ep_edge[id(_pd)] = min((_point_to_rings_distance(px, py, edge_rings)
