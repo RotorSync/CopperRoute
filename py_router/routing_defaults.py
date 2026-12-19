@@ -50,7 +50,7 @@ DIAGONAL_MARGIN = 0.25  # mm
 UNBLOCK_REFIT_MARGIN_MM = 0.05  # mm (absolute; NOT a fraction like check_drc's clearance_margin)
 
 # Cost parameters
-VIA_COST = 75  # 50 -> 75: #586 corpus (via75: -8 verdict, DRC -13, and composes with hw 2.3)
+VIA_COST = 225  # 75 -> 225: Wave 6A via economy (curbs <3.5mm dips & TH-board via thrashing under hw=2.3)
 VIA_PROXIMITY_COST = 10
 TURN_COST = 1800  # 1000 -> 1800: curbs sub-mm 45-deg staircase jitter
 STUB_PROXIMITY_COST = 0.2
