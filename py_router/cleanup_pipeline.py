@@ -145,6 +145,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                            merge_collinear: bool = True,
                            strict_collapse: bool = True,
                            stitch_return: bool = True,
+                           beautify: bool = True,
                            ) -> CleanupOutcome:
     """Run the post-route cleanup passes in their one canonical order.
 
@@ -664,8 +665,11 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # close_soft_joints (PASS A removes copper; close must stay the last copper
     # step per #319 ordering). Default-ON; KICAD_BEAUTIFY=0 disables for A/B.
     _beautify_env = (env_knobs.BEAUTIFY or '').strip().lower()
-    _beautify_on = _beautify_env in ('', '1', 'true', 'on')
+    _beautify_on = bool(beautify) and (_beautify_env in ('', '1', 'true', 'on'))
     if _beautify_on:
+        _b_t0 = _ct_time.monotonic()
+        _b_env_lim = os.environ.get('KICAD_BEAUTIFY_TOTAL_BUDGET_S')
+        _b_lim_s = float(_b_env_lim) if _b_env_lim is not None else 35.0
         _prog("beautify")
         from collections import Counter as _BCounter
         from beautify import (beautify_stub_cleanup, beautify_pad_entry,
@@ -948,31 +952,35 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             readonly_seg_ids=_current_readonly_ids())
         _apply_beautify_step(_r4, [])
 
-        _r5, _a5 = beautify_stub_repair(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
-            spatial_adapter=_beautify_spatial)
-        _apply_beautify_step(_r5, _a5)
+        if _b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s:
+            _r5, _a5 = beautify_stub_repair(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r5, _a5)
 
-        _r5b, _a5b = beautify_t_junction_split(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
-            spatial_adapter=_beautify_spatial)
-        _apply_beautify_step(_r5b, _a5b)
+        if _b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s:
+            _r5b, _a5b = beautify_t_junction_split(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r5b, _a5b)
 
-        # Second-pass jog polish: collapse any micro-jogs exposed by pad-entry
-        # or stub repair (preserving clean pad entries) before channel centering.
-        _r5c, _a5c = beautify_jog_consolidation(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
-            spatial_adapter=_beautify_spatial)
-        _apply_beautify_step(_r5c, _a5c)
+        # Second-pass jog polish & channel centering (skip if earlier beautify
+        # passes already consumed the total beautify budget on a giant board).
+        if _b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s:
+            _r5c, _a5c = beautify_jog_consolidation(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r5c, _a5c)
 
-        _r6, _a6 = beautify_channel_center(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
-            skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
-            spatial_adapter=_beautify_spatial)
-        _apply_beautify_step(_r6, _a6)
+        if _b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s:
+            _r6, _a6 = beautify_channel_center(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial)
+            _apply_beautify_step(_r6, _a6)
 
         if _total_b_removed or _total_b_added:
             counts['beautify_removed'] = _total_b_removed

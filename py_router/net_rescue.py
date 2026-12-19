@@ -562,6 +562,117 @@ def _rescue_gaps(points, pads):
         yield tuple(gap[1:]), gap, island_points, groups[0] | groups[1]
 
 
+def _scope_config_net_vias(cfg, net_id: int):
+    """Restrict cfg.net_via_sizes to only ``net_id`` for single-net rescue.
+
+    build_base_obstacle_map stamps a full recursive via-legality rung map for
+    every distinct entry in config.net_via_sizes (#530). During single-net
+    rescue, foreign nets' via sizes are never queried by ``net_id``, so
+    retaining them rebuilds unused obstacle maps on every rescue rung.
+    """
+    nvs = getattr(cfg, 'net_via_sizes', None)
+    if not nvs:
+        return cfg
+    scoped = {net_id: nvs[net_id]} if net_id in nvs else {}
+    if len(scoped) == len(nvs):
+        return cfg
+    return replace(cfg, net_via_sizes=scoped)
+
+
+def _point_in_ring(px: float, py: float, ring) -> bool:
+    """Standard even-odd point-in-polygon test for a 2D ring."""
+    inside = False
+    n = len(ring)
+    if n < 3:
+        return False
+    x1, y1 = ring[n - 1]
+    for i in range(n):
+        x2, y2 = ring[i]
+        if ((y1 > py) != (y2 > py)) and (px < (x2 - x1) * (py - y1) / (y2 - y1) + x1):
+            inside = not inside
+        x1, y1 = x2, y2
+    return inside
+
+
+def _window_is_strictly_interior(pcb_data, window, pad: float) -> bool:
+    """Exact sufficient test: True iff the expanded window [wx0-pad, wy0-pad,
+    wx1+pad, wy1+pad] lies strictly inside the board outline and disjoint from
+    every cutout and inner milled contour.
+
+    When True, zero real board-edge / cutout obstacle cells can exist inside
+    the fenced window [wx0, wy0, wx1, wy1], so build_base_obstacle_map can
+    skip polygon-outline edge rasterization and per-pad edge-band ray-casting.
+    """
+    wbi = getattr(window, 'board_info', None)
+    pbi = getattr(pcb_data, 'board_info', None)
+    wbb = getattr(wbi, 'board_bounds', None) if wbi is not None else None
+    if not wbb or pbi is None:
+        return False
+    wx0, wy0, wx1, wy1 = wbb
+    pad = max(float(pad), 0.0)
+    ex0, ey0, ex1, ey1 = wx0 - pad, wy0 - pad, wx1 + pad, wy1 + pad
+
+    def _ring_bbox_overlaps(ring) -> bool:
+        if not ring or len(ring) < 3:
+            return True  # conservative
+        rx0 = min(pt[0] for pt in ring)
+        rx1 = max(pt[0] for pt in ring)
+        ry0 = min(pt[1] for pt in ring)
+        ry1 = max(pt[1] for pt in ring)
+        return not (rx1 < ex0 or rx0 > ex1 or ry1 < ey0 or ry0 > ey1)
+
+    for cutout in (getattr(pbi, 'board_cutouts', None) or ()):
+        if _ring_bbox_overlaps(cutout):
+            return False
+    for contour in (getattr(pbi, 'board_edge_contours', None) or ()):
+        if _ring_bbox_overlaps(contour):
+            return False
+
+    outlines = [o for o in (getattr(pbi, 'board_outlines', None) or ()) if len(o) >= 3]
+    if not outlines:
+        bo = getattr(pbi, 'board_outline', None)
+        if bo and len(bo) >= 3:
+            outlines = [bo]
+
+    if outlines:
+        # Check no outline edge bbox intersects the expanded window rectangle.
+        # By Jordan Curve Theorem, if no boundary point lies in [ex0,ex1]x[ey0,ey1]
+        # and one corner lies strictly inside an outer ring, the entire expanded
+        # window lies strictly inside that ring at distance >= pad from all edges.
+        for ring in outlines:
+            n = len(ring)
+            x1, y1 = ring[n - 1]
+            for i in range(n):
+                x2, y2 = ring[i]
+                if not (max(x1, x2) < ex0 or min(x1, x2) > ex1
+                        or max(y1, y2) < ey0 or min(y1, y2) > ey1):
+                    return False
+                x1, y1 = x2, y2
+        return any(_point_in_ring(wx0, wy0, ring) for ring in outlines)
+
+    pbb = getattr(pbi, 'board_bounds', None)
+    if not pbb:
+        return False
+    return (ex0 > pbb[0] and ey0 > pbb[1] and ex1 < pbb[2] and ey1 < pbb[3])
+
+
+def _interior_map_board(window, pad: float):
+    """Shallow copy of ``window`` with outline polygons cleared and bounds
+    expanded by ``pad`` so ``add_board_edge_obstacles`` places its rectangular
+    border strictly outside the fenced window without polygon ray-casting."""
+    import copy as _nr_copy
+    mb = _nr_copy.copy(window)
+    bi = _nr_copy.copy(window.board_info)
+    wx0, wy0, wx1, wy1 = window.board_info.board_bounds
+    bi.board_bounds = (wx0 - pad, wy0 - pad, wx1 + pad, wy1 + pad)
+    bi.board_outlines = []
+    bi.board_outline = None
+    bi.board_cutouts = []
+    bi.board_edge_contours = []
+    mb.board_info = bi
+    return mb
+
+
 def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
                          scope_key):
     """Per-board LRU of PRISTINE rescue obstacle maps (2026-08-14 profiling:
@@ -600,6 +711,7 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
     from collections import OrderedDict
     from obstacle_map import build_base_obstacle_map
 
+    cfg = _scope_config_net_vias(cfg, net_id)
     cache = getattr(parent_pcb, '_rescue_map_cache', None)
     if cache is None:
         cache = parent_pcb._rescue_map_cache = OrderedDict()
@@ -807,9 +919,11 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size,
 _speculative_rescue = ContextVar('speculative_rescue', default=False)
 
 
-def _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=None):
+def _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=None, fast_ladder: bool = False):
     """The scoped retry ladder for one net (see module docstring)."""
     from plane_pad_tap import _clearance_ladder, fab_floor_clearance_track
+
+    config = _scope_config_net_vias(config, net_id)
 
     # Rescue runs at ITS OWN budget, not the step's: the windowed scope
     # bounds the search spatially, and min()-ing with a 200k step default
@@ -889,8 +1003,8 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=None):
             _rescue_layer_costs = [1.0 if c > 1.0 else c for c in config.layer_costs]
 
     floor_clearance = config.clearance
-    for clearance in _clearance_ladder(config.clearance, fab_clear,
-                                       defaults.RESCUE_CLEARANCE_STEPS):
+    _clr_steps = 1 if fast_ladder else defaults.RESCUE_CLEARANCE_STEPS
+    for clearance in _clearance_ladder(config.clearance, fab_clear, _clr_steps):
         floor_clearance = clearance
         rungs.append(replace(config, grid_step=fine_grid, clearance=clearance,
                              track_width=rescue_track, layer_widths={},
@@ -1046,7 +1160,7 @@ def _bound_rung_margin(cfg, net_id, run_grid):
     return cfg
 
 
-def _fence_window(obstacles, window, cfg):
+def _fence_window(obstacles, window, cfg, force: bool = False):
     """Wall the window edge so the A* cannot leave the stamped region.
 
     build_base_obstacle_map fences rectangular boards itself (the window's
@@ -1055,9 +1169,11 @@ def _fence_window(obstacles, window, cfg):
     and the polygon path blocks outside the OUTLINE, not outside the WINDOW -
     an interior window would leave the search open into space whose copper
     was never stamped. Stamp the rect band at the window bounds explicitly.
+    When ``force=True`` (e.g. ``_interior_map_board`` expanded the build
+    bounds), always stamp the fence at ``window.board_info.board_bounds``.
     """
     bi = window.board_info
-    if not (bi.board_outline or (getattr(bi, 'board_outlines', None) or [])):
+    if not force and not (bi.board_outline or (getattr(bi, 'board_outlines', None) or [])):
         return  # rectangular: already fenced by the base build
     from obstacle_map import _add_rectangular_edge_obstacles
     from routing_config import GridCoord
@@ -1136,7 +1252,7 @@ def _unrouted_pad_shadow_rows(cfg, pcb_data, net_id, pending_pad_nets, window_bo
 def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
                   pending_pad_nets=None, deadline=None, cancel_check=None,
-                  fit_gap=False):
+                  fit_gap=False, fast_ladder: bool = False):
     from si_enforce import relax_ref_plane_penalties
     from single_ended_routing import fine_grid_rescue_search
     with relax_ref_plane_penalties(), fine_grid_rescue_search():
@@ -1144,13 +1260,14 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
             pcb_data, net_id, gap, config, net_clearances,
             strict_endpoints=strict_endpoints, island_points=island_points,
             pending_pad_nets=pending_pad_nets, deadline=deadline,
-            cancel_check=cancel_check, fit_gap=fit_gap)
+            cancel_check=cancel_check, fit_gap=fit_gap,
+            fast_ladder=fast_ladder)
 
 
 def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                        strict_endpoints: bool = False, island_points=None,
                        pending_pad_nets=None, deadline=None, cancel_check=None,
-                       fit_gap=False):
+                       fit_gap=False, fast_ladder: bool = False):
     """Try to route one gap inside a scoped window. Returns (result, cfg_used)
     or (None, None). Routes through free space only - no rip-up.
 
@@ -1223,7 +1340,7 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                 _gp.append(_p)
         _gap_pads = _gp
     searched = None  # last rung whose search ran and kept nothing (78756b730)
-    for cfg in _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=_gap_pads):
+    for cfg in _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=_gap_pads, fast_ladder=fast_ladder):
         if cancel_check and cancel_check():
             return None, None
         if deadline is not None and time.time() > deadline:
@@ -1243,10 +1360,18 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
         rung_clearances = net_clearances
         if not at_nominal and net_clearances:
             rung_clearances = {k: v for k, v in net_clearances.items() if k != net_id}
-        obstacles = _pristine_rescue_map(window, pcb_data, cfg, net_id,
-                                         rung_clearances,
-                                         ('win', cx, cy, half, half_y))
-        _fence_window(obstacles, window, cfg)
+        _ec = cfg.board_edge_clearance if cfg.board_edge_clearance > 0 else cfg.clearance
+        _edge_pad = _ec + max(cfg.track_width, cfg.via_size) * 0.5 + 2.0 * cfg.grid_step + 0.05
+        _used_int_map = _window_is_strictly_interior(pcb_data, window, _edge_pad)
+        if _used_int_map:
+            _map_win = _interior_map_board(window, _edge_pad)
+            _win_scope = ('win_int', cx, cy, half, half_y, round(_edge_pad, 4))
+        else:
+            _map_win = window
+            _win_scope = ('win', cx, cy, half, half_y)
+        obstacles = _pristine_rescue_map(_map_win, pcb_data, cfg, net_id,
+                                         rung_clearances, _win_scope)
+        _fence_window(obstacles, window, cfg, force=_used_int_map)
         # #470: existing same-net vias/through-holes in the window are FREE
         # layer transitions. The rescue map never registered them (unlike the
         # main-loop working map), so a rescue route paid full via cost
@@ -1860,7 +1985,7 @@ def _trial_edges_ok(board, edges, config, net_clearances):
 
 
 def _exchange_gap(state, net_id, gap, island_points, net_clearances,
-                  pending_pad_nets=None, cancel_check=None):
+                  pending_pad_nets=None, cancel_check=None, fast_ladder: bool = False):
     """Leave a verified gap and donor repairs provisional on the outer board."""
     from types import SimpleNamespace
     board, config = state.pcb_data, state.config
@@ -1879,7 +2004,7 @@ def _exchange_gap(state, net_id, gap, island_points, net_clearances,
         result, used = _attempt_edge(board, net_id, gap, config, net_clearances,
                                      strict_endpoints=True, island_points=island_points,
                                      fit_gap=True, pending_pad_nets=pending_pad_nets,
-                                     cancel_check=cancel_check)
+                                     cancel_check=cancel_check, fast_ladder=fast_ladder)
     if result is None:
         return None
     # Price each lifted piece against just the proposed route, with the
@@ -2040,7 +2165,7 @@ def _note_far_edges(board, config, net_id, edges):
 
 
 def _far_rescue(state, net_id, misses, failed, tries_left, taps, local_edges,
-                net_clearances, pending, cancel_check):
+                net_clearances, pending, cancel_check, fast_ladder: bool = False):
     """Finish the target from its ordinary-pass checkpoint or restore it."""
     from plane_fill_model import CopperView
     board, config = state.pcb_data, state.config
@@ -2068,7 +2193,7 @@ def _far_rescue(state, net_id, misses, failed, tries_left, taps, local_edges,
                     result, used = _attempt_edge(
                         board, net_id, gap, config, net_clearances, island_points=island,
                         fit_gap=fit, strict_endpoints=True, pending_pad_nets=pending,
-                        cancel_check=cancel_check)
+                        cancel_check=cancel_check, fast_ladder=fast_ladder)
                     if result is None:
                         continue
                     _rescue_connect_net(board, net_id, config, net_clearances, trial_edge=result)
@@ -2082,7 +2207,8 @@ def _far_rescue(state, net_id, misses, failed, tries_left, taps, local_edges,
                 if cancel_check and cancel_check():
                     return None
                 exchange = _exchange_gap(state, net_id, gap, island, net_clearances,
-                                         pending_pad_nets=pending, cancel_check=cancel_check)
+                                         pending_pad_nets=pending, cancel_check=cancel_check,
+                                         fast_ladder=fast_ladder)
                 if exchange:
                     new_edges, displaced = exchange
                     edges.extend(new_edges)
@@ -2189,6 +2315,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
     _pass_deadline = (pass_start + _total_budget_s) if _total_budget_s > 0 else None
     _consec_unchanged_nets = 0
     pending_pad_nets = {nid for _, nid, _ in candidates}
+    _use_fast_ladder = len(candidates) >= 20
 
     for _cand_idx, (net_name, net_id, kind) in enumerate(candidates):
         pending_pad_nets.discard(net_id)
@@ -2582,7 +2709,8 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                              island_points=_isl,
                                              deadline=_net_deadline,
                                              cancel_check=cancel_check,
-                                             pending_pad_nets=pending_pad_nets)
+                                             pending_pad_nets=pending_pad_nets,
+                                             fast_ladder=_use_fast_ladder)
             if result is None:
                 ordinary_misses.add(key)
                 failed_gaps.add(key)
@@ -2628,11 +2756,30 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
 
         far = None
         prior_failed = len((routed_results.get(net_id) or {}).get('failed_pads_info') or ())
-        if num > 1 and ordinary_misses and not _net_stop():
+        _allow_far = True
+        _far_stop = _net_stop
+        if _use_fast_ladder:
+            # On mass-rescue boards (>=20 candidates), keep _far_rescue / _exchange_gap
+            # from starving later candidates of their ordinary rescue pass.
+            if (_total_budget_s > 0
+                    and (time.time() - pass_start) >= _total_budget_s * 0.50):
+                _allow_far = False
+            else:
+                _far_dl = time.time() + 3.5
+                if _net_deadline is not None:
+                    _far_dl = min(_far_dl, _net_deadline)
+                _far_stop = (
+                    lambda _fd=_far_dl: (
+                        bool(cancel_check and cancel_check())
+                        or time.time() > _fd
+                    )
+                )
+        if _allow_far and num > 1 and ordinary_misses and not _far_stop():
             far = _far_rescue(state, net_id, ordinary_misses, failed_gaps,
                               defaults.RESCUE_MAX_EDGES_PER_NET - attempts,
                               tap_results, edge_results, net_clearances,
-                              pending_pad_nets, _net_stop)
+                              pending_pad_nets, _far_stop,
+                              fast_ladder=_use_fast_ladder)
         if far is not None:
             tap_results, more, taken = far
             for result, used in more:
@@ -2913,6 +3060,7 @@ def _escalation_ladder(config, pcb_data, net_id):
     # (_rescue_rungs): when power_tap_neckdown is enabled, keep power_net_widths
     # so the router attempts full wide trunks and necks down only where pinched
     # instead of collapsing the entire net to w_floor.
+    config = _scope_config_net_vias(config, net_id)
     power_widths = dict(config.power_net_widths)
     if not getattr(config, 'power_tap_neckdown', True):
         power_widths.pop(net_id, None)
@@ -2985,6 +3133,7 @@ def _attempt_net_at_geometry_impl(pcb_data, net_id, cfg, net_clearances,
     from single_ended_routing import route_net_with_obstacles
     from connectivity import get_net_endpoints_anchor_split
 
+    cfg = _scope_config_net_vias(cfg, net_id)
     obstacles = _pristine_rescue_map(pcb_data, pcb_data, cfg, net_id,
                                      net_clearances, ('full',))
     # Same-net barrels are free transitions, at h2h distance (the rescue's
@@ -3073,7 +3222,9 @@ def _attempt_net_at_geometry_loop(pcb_data, net_id, cfg, obstacles,
 
 
 def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
-                                 progress_callback=None, cancel_check=None):
+                                 progress_callback=None, cancel_check=None,
+                                 pass_budget_s: Optional[float] = None,
+                                 per_net_budget_s: Optional[float] = None):
     """Post-rescue terminal geometry escalation ("better than shipping
     opens", Andy's design, 2026-08-05).
 
@@ -3108,10 +3259,21 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
     config = state.config
     routed_results = state.routed_results
 
+    pass_start = time.time()
+    _env_esc_total = os.environ.get('KICAD_TERMINAL_ESC_BUDGET_S')
+    _env_esc_net = os.environ.get('KICAD_TERMINAL_ESC_PER_NET_BUDGET_S')
+    _esc_total_s = float(_env_esc_total) if _env_esc_total is not None else float(
+        45.0 if pass_budget_s is None else pass_budget_s)
+    _esc_net_s = float(_env_esc_net) if _env_esc_net is not None else float(
+        15.0 if per_net_budget_s is None else per_net_budget_s)
+    _esc_pass_deadline = (pass_start + _esc_total_s) if _esc_total_s > 0 else None
+
     # Sweep this run's scope for nets still shipping disconnected pads.
     candidates = []
     for net_name, net_id in sorted(set(single_ended_nets)):
         if cancel_check and cancel_check():
+            break
+        if _esc_pass_deadline is not None and time.time() > _esc_pass_deadline:
             break
         if net_id not in pcb_data.nets:
             continue
@@ -3131,28 +3293,40 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
           f"{len(candidates)} candidate net(s)")
     outcomes: Dict[str, str] = {}
     summary = {'attempted': 0, 'nets': outcomes, 'time': 0.0}
-    pass_start = time.time()
 
     for _idx, (net_name, net_id, num0, rungs) in enumerate(candidates):
         if cancel_check and cancel_check():
             print("  Terminal escalation cancelled")
+            break
+        if _esc_pass_deadline is not None and time.time() > _esc_pass_deadline:
+            print(f"  Terminal escalation budget ({_esc_total_s:.0f}s) reached; stopping")
             break
         if progress_callback:
             progress_callback(_idx + 1, len(candidates),
                               f"Terminal escalation: {net_name}")
         summary['attempted'] += 1
         net_start = time.time()
+        _esc_net_deadline = (net_start + _esc_net_s) if _esc_net_s > 0 else None
+        if _esc_pass_deadline is not None:
+            _esc_net_deadline = (min(_esc_net_deadline, _esc_pass_deadline)
+                                 if _esc_net_deadline is not None else _esc_pass_deadline)
+        _esc_stop = (
+            lambda _nd=_esc_net_deadline: (
+                bool(cancel_check and cancel_check())
+                or (_nd is not None and time.time() > _nd)
+            )
+        )
         accepted_cfg = None
         edge_results = []
         n_rungs = len(rungs)
         for k, cfg in enumerate(rungs, 1):
-            if cancel_check and cancel_check():
+            if _esc_stop():
                 break
             print(f"  terminal escalation: {net_name} at track "
                   f"{cfg.track_width:.4g} via {cfg.via_size:.4g}/"
                   f"{cfg.via_drill:.4g} (rung {k}/{n_rungs})")
             edges, fully = _attempt_net_at_geometry(
-                pcb_data, net_id, cfg, net_clearances, cancel_check)
+                pcb_data, net_id, cfg, net_clearances, _esc_stop)
             if fully:
                 accepted_cfg = cfg
                 edge_results = edges
