@@ -387,7 +387,24 @@ def test_codex_r2_adversarial_regressions():
     r4, a4 = beautify_jog_consolidation(pcb4, scope_net_ids={1})
     assert len(a4) == 0, f"Bypassed 1.25mm segment-level deviation cap: {a4}"
 
-    print("  PASS: Codex Round 2 adversarial regressions (4/4)")
+    # 5. _resolve_beautify_tiers must NEVER overwrite named non-Default net_clearances
+    #    entries even when their declared clearance equals raw_nom (e.g. guide_W0.4 == 0.254mm
+    #    while Default descended to 0.127mm via clearance_ledger; #530 / Wave 6 integration).
+    import clearance_ledger
+    from beautify import _resolve_beautify_tiers
+    clearance_ledger.reset()
+    clearance_ledger.record(0.127)
+    try:
+        cfg5 = SimpleNamespace(clearance=0.254, board_edge_clearance=0.2,
+                               net_clearances={42: 0.254, 99: 0.30})
+        nom5, eff5, hd5, ncn5, nce5, _ = _resolve_beautify_tiers(cfg5)
+        assert abs(nom5 - 0.254) < 1e-6 and abs(eff5 - 0.127) < 1e-6 and hd5 is True
+        assert abs(nce5[42] - 0.254) < 1e-6, f"Non-Default net 42 wrongly descended to {nce5[42]}"
+        assert abs(nce5[99] - 0.30) < 1e-6, f"Non-Default net 99 wrongly changed to {nce5[99]}"
+    finally:
+        clearance_ledger.reset()
+
+    print("  PASS: Codex Round 2 adversarial regressions (5/5)")
 
 
 if __name__ == "__main__":

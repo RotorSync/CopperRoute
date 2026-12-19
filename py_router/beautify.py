@@ -210,15 +210,13 @@ def _resolve_beautify_tiers(config):
     has_desc = (eff_clr < nom_clr - 1e-6)
     nc_raw = (getattr(config, 'net_clearances', None) or None) if config else None
     nc_nom = ({k: max(float(v), bmin) for k, v in nc_raw.items()} if nc_raw else None)
-    if has_desc and nc_nom:
-        # Descend ONLY Default-class nets (whose raw class clearance == raw_nom);
-        # preserve explicitly assigned non-Default netclasses (Codex R2 P1 #6).
-        nc_eff = {
-            k: (eff_clr if abs(float(nc_raw[k]) - raw_nom) <= 1e-6 else nc_nom[k])
-            for k in nc_nom
-        }
-    else:
-        nc_eff = nc_nom
+    # #530 / Wave 6 integration fix: config.net_clearances contains ONLY nets
+    # assigned to NON-Default netclasses (Default-class nets are absent and fall
+    # back to clearance=eff_clr). fix_project_for_output lowers ONLY the Default
+    # netclass in .kicad_pro, so EVERY entry in nc_nom (even one whose clearance
+    # happens to equal raw_nom, e.g. guide_W0.4/guide_W0.254) MUST stay at its
+    # declared class clearance in nc_eff!
+    nc_eff = nc_nom
     return nom_clr, eff_clr, has_desc, nc_nom, nc_eff, bec
 
 
