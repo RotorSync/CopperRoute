@@ -723,10 +723,61 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
 _TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '96'))
 
 
+_SEG_FIELD_COUNT = 22
+_VIA_FIELD_COUNT = 13
+_PAD_FIELD_COUNT = 34
+
+
 def _window_value(value):
     """Immutable snapshot of map inputs, excluding derived object caches."""
     if value is None or isinstance(value, (int, float, str, bytes)) or callable(value):
         return value
+    t = type(value)
+    if t is Segment:
+        if len(value.__dict__) == _SEG_FIELD_COUNT:
+            gc = value.graphic_circle
+            return (Segment, (
+                value.start_x, value.start_y, value.end_x, value.end_y,
+                value.width, value.layer, value.net_id, value.uuid,
+                value.start_x_str, value.start_y_str, value.end_x_str, value.end_y_str,
+                value.graphic, value.owner_ref, value.locked, value.drawn_width,
+                value.graphic_kind,
+                gc if gc is None else _window_value(gc),
+                value.graphic_filled, value.graphic_ring,
+                value.sense, value.held_by,
+            ))
+    elif t is Via:
+        if len(value.__dict__) == _VIA_FIELD_COUNT:
+            ta = value.tenting_attrs
+            return (Via, (
+                value.x, value.y, value.size, value.drill,
+                tuple(value.layers) if value.layers is not None else None,
+                value.net_id, value.uuid, value.free, value.locked,
+                ta if ta is None else _window_value(ta),
+                value.sense, value.held_by, value.via_type,
+            ))
+    elif t is Pad:
+        if len(value.__dict__) == _PAD_FIELD_COUNT:
+            polys = value.polygons
+            gapprox = value.geometry_approximations
+            asize = value.anchor_size
+            return (Pad, (
+                value.component_ref, value.pad_number,
+                value.global_x, value.global_y, value.local_x, value.local_y,
+                value.size_x, value.size_y, value.shape,
+                tuple(value.layers) if value.layers is not None else None,
+                value.net_id, value.net_name, value.rotation, value.pinfunction,
+                value.drill, value.drill_w, value.hole_x, value.hole_y, value.drill_h,
+                value.pintype, value.pad_type, value.roundrect_rratio, value.rect_rotation,
+                value.local_clearance,
+                polys if polys is None else _window_value(polys),
+                value.castellated,
+                gapprox if gapprox is None else _window_value(gapprox),
+                value.paste_margin, value.paste_margin_ratio,
+                asize if asize is None else _window_value(asize),
+                value.unconnected_layer_mode, value.die_length, value.die_delay,
+                value.sense,
+            ))
     if isinstance(value, dict):
         return tuple((k, _window_value(v)) for k, v in value.items())
     if isinstance(value, (list, tuple)):
@@ -738,7 +789,7 @@ def _window_value(value):
         # tuple once instead of copying every vertex into every edge's key.
         fields = tuple((k, v if k == 'graphic_ring' else _window_value(v))
                        for k, v in vars(value).items() if not k.startswith('_'))
-        return type(value), fields
+        return t, fields
     return value
 
 

@@ -2082,18 +2082,30 @@ def seam_reask_one_net(net_id, pcb_data, config, state, base_obstacles,
            for p in pcb_data.pads_by_net.get(net_id, [])]
     if len(pts) < 2:
         return False
-    in_tree = [pts[0]]
-    rest = pts[1:]
+    n_pts = len(pts)
+    in_tree = [False] * n_pts
+    in_tree[0] = True
+    p0x, p0y = pts[0]
+    min_d = [math.hypot(pts[i][0] - p0x, pts[i][1] - p0y) for i in range(n_pts)]
+    min_d[0] = 0.0
     bound = 0.0
-    while rest:
-        best = None
-        for q in rest:
-            d = min(math.hypot(q[0] - t[0], q[1] - t[1]) for t in in_tree)
-            if best is None or d < best[0]:
-                best = (d, q)
-        bound += best[0]
-        in_tree.append(best[1])
-        rest.remove(best[1])
+    for _ in range(n_pts - 1):
+        best_i = -1
+        best_d = float('inf')
+        for i in range(1, n_pts):
+            if not in_tree[i] and min_d[i] < best_d:
+                best_d = min_d[i]
+                best_i = i
+        if best_i < 0:
+            break
+        in_tree[best_i] = True
+        bound += best_d
+        bx, by = pts[best_i]
+        for i in range(1, n_pts):
+            if not in_tree[i]:
+                d = math.hypot(pts[i][0] - bx, pts[i][1] - by)
+                if d < min_d[i]:
+                    min_d[i] = d
     if bound <= 0.5:
         return False
     old_len = _len_of(segs)
