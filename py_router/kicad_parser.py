@@ -10,6 +10,7 @@ KRT_TOOL = {'scope': [], 'kind': 'instrument'}
 import functools
 from array import array
 import os
+from collections import OrderedDict
 import re
 import math
 import json
@@ -462,6 +463,23 @@ class Pad:
     # Set by sense_branch.resolve_sense_branches on both parse paths; the
     # router may never attach new copper to it.
     sense: str = ""
+    # KiCad trapezoid pad `(rect_delta dx dy)` in mm (pad frame) and per-
+    # copper-layer pad-frame `(size_x, size_y, delta_x, delta_y)` specs.
+    # Global vertices are derived dynamically from `(global_x, global_y,
+    # rotation, size_x, size_y)` in `pad_copper_polygons()` (LRU-cached as
+    # immutable tuples), so `footprint_at_pose` shallow copies and
+    # `paste_apertures` inflated copies always get exact transformed/grown
+    # outlines, while `pad.polygons` stays None (`py_placer` contract) and
+    # `pad.size_x/size_y` encloses the trapezoid bbox so unowned fallback
+    # consumers (`beautify`, `single_ended_routing`) never under-block flares.
+    rect_delta: Tuple[float, float] = (0.0, 0.0)
+    # Each spec is `(layer_name, sx, sy, dx, dy, rel_ox, rel_oy)` in pad frame;
+    # `layer_name == ''` applies to all pad copper layers (single-shape case).
+    trapezoid_layer_specs: Tuple[Tuple[str, float, float, float, float, float, float], ...] = ()
+    trapezoid_polygons: Optional[List[List[Tuple[float, float]]]] = None
+    # Unrotated `(bbox_x, bbox_y)` in pad-frame orientation for paste-inflation
+    # detection across arbitrary `footprint_at_pose` rotations.
+    _trapezoid_unrot_bbox: Optional[Tuple[float, float]] = None
 
 
 _VIA_BIRTH_WATCH = None
@@ -1438,6 +1456,239 @@ def _adaptive_circle_n(r: float, eps: float = 0.001, lo: int = 16,
     return max(lo, min(hi, n))
 
 
+_TRAP_POLY_CACHE: "OrderedDict[tuple, Tuple[Tuple[Tuple[float, float], ...], ...]]" = OrderedDict()
+_TRAP_POLY_CACHE_CAP = 4096
+
+
+def _trapezoid_pad_global_polygon(size_x: float, size_y: float,
+                                  delta_x: float, delta_y: float,
+                                  global_x: float, global_y: float,
+                                  pad_abs_rotation_deg: float,
+                                  allow_zero_delta: bool = False,
+                                  rel_off_x: float = 0.0,
+                                  rel_off_y: float = 0.0) -> Optional[Tuple[Tuple[float, float], ...]]:
+    """Exact copper polygon of a KiCad trapezoid pad in GLOBAL board mm.
+
+    Matches KiCad 10 ``PAD::BuildPadPolygon`` / ``TransformShapeToPolygon``:
+    for pad-frame ``(size sx sy)`` and ``(rect_delta dx dy)``, local corners are
+    ``(-hx + ddy, -hy - ddx)``, ``(+hx - ddy, -hy + ddx)``,
+    ``(+hx + ddy, +hy - ddx)``, ``(-hx - ddy, +hy + ddx)`` where
+    ``hx, hy = sx/2, sy/2`` and ``ddx, ddy = dx/2, dy/2``, shifted by any
+    per-layer pad-frame copper offset ``(rel_off_x, rel_off_y)`` relative to
+    the pad's base copper center ``(global_x, global_y)`` and rotated by
+    ``-pad_abs_rotation_deg`` (screen-Y-down board convention).
+
+    Returns an immutable deduplicated ring (3 or 4 vertices) in global mm,
+    or None when delta is zero (unless ``allow_zero_delta=True``) or the
+    shape degenerates below 3 distinct vertices.
+    """
+    if not allow_zero_delta and abs(delta_x) <= 1e-9 and abs(delta_y) <= 1e-9:
+        return None
+    hx, hy = size_x / 2.0, size_y / 2.0
+    ddx, ddy = delta_x / 2.0, delta_y / 2.0
+    local = (
+        (-hx + ddy + rel_off_x, -hy - ddx + rel_off_y),
+        ( hx - ddy + rel_off_x, -hy + ddx + rel_off_y),
+        ( hx + ddy + rel_off_x,  hy - ddx + rel_off_y),
+        (-hx - ddy + rel_off_x,  hy + ddx + rel_off_y),
+    )
+    rad = math.radians(-pad_abs_rotation_deg)
+    cos_r, sin_r = math.cos(rad), math.sin(rad)
+    pts: List[Tuple[float, float]] = []
+    for vx, vy in local:
+        gx = global_x + (vx * cos_r - vy * sin_r)
+        gy = global_y + (vx * sin_r + vy * cos_r)
+        if not pts or math.hypot(gx - pts[-1][0], gy - pts[-1][1]) > 1e-9:
+            pts.append((gx, gy))
+    if len(pts) > 1 and math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]) <= 1e-9:
+        pts.pop()
+    return tuple(pts) if len(pts) >= 3 else None
+
+
+def _collapse_layer_specs(layer_rows):
+    """Convert per-layer ``(layer_name, shape, (sx, sy), (dx, dy), (rox, roy))``
+    rows into compact ``(layer_name, sx, sy, dx, dy, rox, roy)`` specs.
+
+    Returns ``()`` when no active layer is a non-zero-delta trapezoid.
+    When every active layer shares the identical geometry, emits a single
+    wildcard ``('', sx, sy, dx, dy, rox, roy)`` entry; when layers differ
+    (e.g. opposite F.Cu/B.Cu deltas or per-layer offsets), preserves each
+    layer's exact name so track stamping and DRC honor layer identity.
+    Layers whose shape is ``'custom'`` are omitted here because their real
+    primitives live in ``pad.polygons``.
+    """
+    has_trap = any(
+        sh == 'trapezoid' and (abs(dl[0]) > 1e-9 or abs(dl[1]) > 1e-9)
+        for _ln, sh, _sz, dl, _ro in layer_rows
+    )
+    if not has_trap:
+        return ()
+    geom_rows = []
+    for ln, sh, sz, dl, ro in layer_rows:
+        if sh == 'custom':
+            continue
+        g = ((sz[0], sz[1], dl[0], dl[1], ro[0], ro[1]) if sh == 'trapezoid'
+             else (sz[0], sz[1], 0.0, 0.0, ro[0], ro[1]))
+        geom_rows.append((ln, g))
+    if not geom_rows:
+        return ()
+    uniq_geoms = {g for _ln, g in geom_rows}
+    if len(uniq_geoms) == 1 and len(geom_rows) == len(layer_rows):
+        g = geom_rows[0][1]
+        return (('', g[0], g[1], g[2], g[3], g[4], g[5]),)
+    return tuple((ln, g[0], g[1], g[2], g[3], g[4], g[5]) for ln, g in geom_rows)
+
+
+def _padstack_trapezoid_specs(pad_text: str, base_shape: str,
+                              base_size: Tuple[float, float],
+                              base_delta: Tuple[float, float],
+                              base_offset: Tuple[float, float],
+                              pad_layers: Sequence[str],
+                              board_copper: Sequence[str],
+                              global_x: float = 0.0, global_y: float = 0.0,
+                              pad_rotation: float = 0.0):
+    """Return ``(trapezoid_layer_specs, extra_custom_polys)`` for a pad.
+
+    Handles KiCad 9/10 ``(padstack (mode ...) (layer ...))`` definitions:
+    preserves per-layer shape, size, ``rect_delta``, and ``(offset ...)``,
+    and collects primitives from any custom padstack layer so mixed
+    custom/trapezoid stacks never drop real copper.
+    """
+    on = [ln for ln in board_copper if '*.Cu' in pad_layers or ln in pad_layers]
+    m = re.search(r'\(padstack\b', pad_text)
+    if not m or not on:
+        if base_shape == 'trapezoid' and (abs(base_delta[0]) > 1e-9 or abs(base_delta[1]) > 1e-9):
+            return (('', base_size[0], base_size[1], base_delta[0], base_delta[1], 0.0, 0.0),), []
+        return (), []
+    blk = pad_text[m.start():find_matching_paren(pad_text, m.start())]
+    mm = re.search(r'\(mode\s+(\w+)\)', blk)
+    mode = mm.group(1) if mm else 'normal'
+    per = {}
+    per_blocks = {}
+    for lm in re.finditer(r'\(layer\s+"([^"]+)"', blk):
+        lb = blk[lm.start():find_matching_paren(blk, lm.start())]
+        shm = re.search(r'\(shape\s+(\w+)\)', lb)
+        sm = re.search(r'\(size\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), lb)
+        dm = RECT_DELTA_RE.search(lb)
+        om = re.search(r'\(offset\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), lb)
+        lname = lm.group(1)
+        per[lname] = (
+            shm.group(1) if shm else base_shape,
+            (float(sm.group(1)), float(sm.group(2))) if sm else base_size,
+            (float(dm.group(1)), float(dm.group(2))) if dm else (0.0, 0.0),
+            (float(om.group(1)), float(om.group(2))) if om else (0.0, 0.0),
+        )
+        per_blocks[lname] = lb
+
+    def entry_on(ln):
+        if ln == 'F.Cu' or mode not in ('front_inner_back', 'custom'):
+            return (base_shape, base_size, base_delta, base_offset), None
+        key = ('B.Cu' if ln == 'B.Cu' else 'Inner') if mode == 'front_inner_back' else ln
+        if key in per:
+            return per[key], per_blocks[key]
+        return (base_shape, base_size, base_delta, base_offset), None
+
+    layer_rows = []
+    extra_custom = []
+    seen_custom_keys = set()
+    for ln in on:
+        (sh, sz, dl, loff), lblk = entry_on(ln)
+        rel_off = (loff[0] - base_offset[0], loff[1] - base_offset[1])
+        layer_rows.append((ln, sh, sz, dl, rel_off))
+        if sh == 'custom' and lblk is not None and id(lblk) not in seen_custom_keys:
+            seen_custom_keys.add(id(lblk))
+            rad = math.radians(-pad_rotation)
+            lx = global_x + (rel_off[0] * math.cos(rad) - rel_off[1] * math.sin(rad))
+            ly = global_y + (rel_off[0] * math.sin(rad) + rel_off[1] * math.cos(rad))
+            cp = _custom_pad_global_polygons(lblk, lx, ly, pad_rotation)
+            if cp:
+                extra_custom.extend(cp)
+    specs = _collapse_layer_specs(layer_rows)
+    return specs, (extra_custom if specs else [])
+
+
+def pad_copper_polygons(pad, layer: Optional[str] = None) -> Optional[Sequence[Sequence[Tuple[float, float]]]]:
+    """Global copper polygon(s) for polygon-backed pads (custom pads via
+    ``pad.polygons`` and/or non-zero-delta trapezoid pads derived dynamically
+    from ``pad.trapezoid_layer_specs`` / ``pad.trapezoid_polygons``), or
+    None for analytic pad shapes.
+
+    When ``layer`` is given (e.g. ``'F.Cu'``), per-layer trapezoid specs are
+    filtered to that layer (plus wildcard ``''`` entries) so multilayer
+    padstacks with opposite F.Cu/B.Cu deltas preserve layer identity.
+    When ``layer`` is None, returns the union across all layers (for vias
+    and broadphase bounds).
+
+    Guards trapezoid attribute reads behind ``type(pad) is Pad`` or
+    ``pad.shape == 'trapezoid'`` so proxy objects with strict ``__slots__``
+    (e.g. ``py_placer``'s ``_PosedPad`` / ``Recorder``) never see an
+    unexpected attribute lookup on analytic/custom pads.
+    """
+    base_polys = getattr(pad, 'polygons', None)
+    trap_polys = None
+    if type(pad) is Pad or getattr(pad, 'shape', '') == 'trapezoid':
+        specs = getattr(pad, 'trapezoid_layer_specs', None)
+        if specs:
+            if layer is not None:
+                active_specs = tuple(s for s in specs if s[0] == '' or s[0] == layer)
+            else:
+                active_specs = specs
+            if active_specs:
+                gx = float(pad.global_x)
+                gy = float(pad.global_y)
+                rot = float(getattr(pad, 'rotation', 0.0) or 0.0) % 360.0
+                ix = iy = 0.0
+                ubox = getattr(pad, '_trapezoid_unrot_bbox', None)
+                exp_pad_sx = exp_pad_sy = 0.0
+                if ubox is not None:
+                    exp_sx, exp_sy, _ = _resolve_pad_rect(ubox[0], ubox[1], rot)
+                    ibx = (float(pad.size_x) - exp_sx) / 2.0
+                    iby = (float(pad.size_y) - exp_sy) / 2.0
+                    if abs(ibx) > 1e-9 or abs(iby) > 1e-9:
+                        if abs((rot % 180.0) - 90.0) <= _PAD_ORTHO_TOL:
+                            ix, iy = iby, ibx
+                            exp_pad_sx, exp_pad_sy = exp_sy, exp_sx
+                        else:
+                            ix, iy = ibx, iby
+                            exp_pad_sx, exp_pad_sy = exp_sx, exp_sy
+                key = (active_specs, round(gx, 9), round(gy, 9), round(rot, 9),
+                       round(ix, 9), round(iy, 9), round(exp_pad_sx, 9), round(exp_pad_sy, 9))
+                cached = _TRAP_POLY_CACHE.get(key)
+                if cached is not None:
+                    _TRAP_POLY_CACHE.move_to_end(key)
+                    trap_polys = cached
+                else:
+                    built = []
+                    for _ln, sx, sy, dx, dy, rox, roy in active_specs:
+                        # Negative paste-ratio margins computed against the enclosing
+                        # bbox would over-shrink the nominal trapezoid; scale negative
+                        # margins by nominal/bbox so paste apertures are exact or a
+                        # conservative superset (never clearing a via that hits paste).
+                        ex_ix = (ix * (sx / max(exp_pad_sx, sx)) if (ix < 0.0 and exp_pad_sx > sx) else ix)
+                        ex_iy = (iy * (sy / max(exp_pad_sy, sy)) if (iy < 0.0 and exp_pad_sy > sy) else iy)
+                        eff_sx = max(1e-6, sx + 2.0 * ex_ix)
+                        eff_sy = max(1e-6, sy + 2.0 * ex_iy)
+                        ring = _trapezoid_pad_global_polygon(
+                            eff_sx, eff_sy, dx, dy, gx, gy, rot,
+                            allow_zero_delta=True, rel_off_x=rox, rel_off_y=roy)
+                        if ring is not None and ring not in built:
+                            built.append(ring)
+                    if built:
+                        trap_polys = tuple(built)
+                        _TRAP_POLY_CACHE[key] = trap_polys
+                        if len(_TRAP_POLY_CACHE) > _TRAP_POLY_CACHE_CAP:
+                            _TRAP_POLY_CACHE.popitem(last=False)
+        else:
+            tpolys = getattr(pad, 'trapezoid_polygons', None)
+            if tpolys:
+                trap_polys = tuple(tuple((float(x), float(y)) for x, y in p) for p in tpolys)
+    if base_polys and trap_polys:
+        return tuple(tuple((float(x), float(y)) for x, y in p) for p in base_polys) + trap_polys
+    if base_polys:
+        return base_polys
+    return trap_polys
+
+
 def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
                                 pad_abs_rotation_deg: float):
     """Real copper outline(s) of a custom pad in GLOBAL board mm (issue #188).
@@ -2071,6 +2322,7 @@ _PAREN_OR_QUOTE = re.compile(r'["()]')
 AT_NUM = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
 AT_NODE_RE = re.compile(r'\(\s*at\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')'
                         r'(?:\s+(' + AT_NUM + r'))?\s*\)')
+RECT_DELTA_RE = re.compile(r'\(\s*rect_delta\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\s*\)')
 
 
 def _footprint_at_start(fp_text: str) -> int:
@@ -4668,9 +4920,11 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
             # mokya_lora_phone's SW1 pads are 0.65 mm on F.Cu, their only layer,
             # and were read as their 1.905 x 1.27 inner/back entries.
             sizes = re.findall(r'\(size\s+([\d.-]+)\s+([\d.-]+)\)', pad_text)
+            _base_pad_size = ((float(sizes[0][0]), float(sizes[0][1])) if sizes
+                              else (0.5, 0.5))
             size_x, size_y = _padstack_copper_size(
-                pad_text, (float(sizes[0][0]), float(sizes[0][1])) if sizes
-                else (0.5, 0.5), pad_layers, board_copper)
+                pad_text, _base_pad_size, pad_layers, board_copper)
+            raw_size_x, raw_size_y = size_x, size_y
             # #962: a custom pad's ANCHOR size (the base `(size ...)`), in the
             # pad frame. KiCad sizes the paste-ratio term from it.
             _anchor_size = ((float(sizes[0][0]), float(sizes[0][1]))
@@ -4749,7 +5003,10 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
             # Ignoring it modelled the copper up to its full offset away from
             # reality -- the router laid tracks THROUGH real pad copper and
             # check_drc graded the shorts clean (piantor).
-            offset_match = re.search(r'\(offset\s+([-\d.]+)\s+([-\d.]+)\)', pad_text)
+            _ps_off_m = re.search(r'\(padstack\b', pad_text)
+            _off_text = (pad_text[:_ps_off_m.start()] + pad_text[find_matching_paren(pad_text, _ps_off_m.start()):]
+                         if _ps_off_m else pad_text)
+            offset_match = re.search(r'\(offset\s+([-\d.]+)\s+([-\d.]+)\)', _off_text)
             pad_offset_x = float(offset_match.group(1)) if offset_match else 0.0
             pad_offset_y = float(offset_match.group(2)) if offset_match else 0.0
 
@@ -4805,6 +5062,37 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 pad_polygons = _custom_pad_global_polygons(
                     pad_text, global_x, global_y, pad_rotation)
 
+            pad_rect_delta = (0.0, 0.0)
+            _ps_m = re.search(r'\(padstack\b', pad_text)
+            _base_pad_text = (pad_text[:_ps_m.start()] + pad_text[find_matching_paren(pad_text, _ps_m.start()):]
+                              if _ps_m else pad_text)
+            if pad_shape == 'trapezoid':
+                _rd_m = RECT_DELTA_RE.search(_base_pad_text)
+                if _rd_m:
+                    pad_rect_delta = (float(_rd_m.group(1)), float(_rd_m.group(2)))
+            pad_trap_specs, _extra_trap_custom = _padstack_trapezoid_specs(
+                pad_text, pad_shape, _base_pad_size, pad_rect_delta,
+                (pad_offset_x, pad_offset_y), pad_layers, board_copper,
+                global_x=global_x, global_y=global_y, pad_rotation=pad_rotation)
+            if _extra_trap_custom:
+                pad_polygons = (list(pad_polygons) if pad_polygons else []) + _extra_trap_custom
+            _trap_unrot_bbox = None
+            if pad_trap_specs:
+                _t_pts = [pt for _ln, sx, sy, dx, dy, rox, roy in pad_trap_specs
+                          for pt in (_trapezoid_pad_global_polygon(
+                              sx, sy, dx, dy, global_x, global_y, pad_rotation,
+                              allow_zero_delta=True, rel_off_x=rox, rel_off_y=roy) or ())]
+                if pad_polygons:
+                    _t_pts.extend(pt for poly in pad_polygons for pt in poly)
+                if _t_pts:
+                    size_x = 2.0 * max(abs(x - global_x) for x, _ in _t_pts)
+                    size_y = 2.0 * max(abs(y - global_y) for _, y in _t_pts)
+                    rect_rotation = 0.0
+                    if abs((total_rotation % 180.0) - 90.0) <= _PAD_ORTHO_TOL:
+                        _trap_unrot_bbox = (size_y, size_x)
+                    else:
+                        _trap_unrot_bbox = (size_x, size_y)
+
             pad = Pad(
                 component_ref=reference,
                 pad_number=pad_num,
@@ -4842,6 +5130,9 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 unconnected_layer_mode=unconnected_layer_mode_from_text(pad_text),
                 die_length=_pad_die[0],
                 die_delay=_pad_die[1],
+                rect_delta=pad_rect_delta,
+                trapezoid_layer_specs=pad_trap_specs,
+                _trapezoid_unrot_bbox=_trap_unrot_bbox,
             )
 
             footprint.pads.append(pad)
@@ -8805,6 +9096,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
             # displacement in the pad frame, rotated by the pad's absolute
             # orientation.
             pcb_hole_x = pcb_hole_y = None
+            _base_off_x = _base_off_y = 0.0
             try:
                 _off = pad.GetOffset()
                 if _off.x or _off.y:
@@ -8812,6 +9104,7 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                         pcb_hole_x, pcb_hole_y = global_x, global_y
                     _oa = math.radians(-pad.GetOrientationDegrees())
                     _ox, _oy = to_mm(_off.x), to_mm(_off.y)
+                    _base_off_x, _base_off_y = _ox, _oy
                     global_x += _ox * math.cos(_oa) - _oy * math.sin(_oa)
                     global_y += _ox * math.sin(_oa) + _oy * math.cos(_oa)
             except Exception:
@@ -8883,7 +9176,11 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
             # against the anchor GetSize(), which is in the pad's UN-rotated local
             # frame - for a rotated pad the anchor's long side leaks into the wrong
             # board axis and over-widens the pad (e.g. U9 QFN: narrow 0.28 -> 0.71).
+            raw_size_x, raw_size_y = size_x, size_y
             pad_polygons = None
+            pad_rect_delta = (0.0, 0.0)
+            pad_trap_specs = ()
+            _trap_unrot_bbox = None
             if shape == 'custom':
                 # A pad whose copper IS its anchor is the anchor rect with its
                 # residual tilt, as on the text path (`_custom_copper_is_anchor`);
@@ -8944,6 +9241,80 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 # Resolve the pad rectangle into board space (keyed on the absolute
                 # total rotation, not pad_rotation alone — see the text-parser path).
                 size_x, size_y, rect_rotation = _resolve_pad_rect(size_x, size_y, pad_rotation)
+
+            # Per-layer trapezoid padstack extraction (runs for all pad shapes,
+            # including mixed custom+trapezoid stacks, preserving per-layer
+            # copper offsets and layer identity).
+            if shape == 'trapezoid':
+                try:
+                    _td = pad.GetDelta()
+                    pad_rect_delta = (to_mm(_td.x), to_mm(_td.y))
+                except Exception:
+                    pad_rect_delta = (0.0, 0.0)
+            _layer_rows = []
+            _extra_custom_polys = []
+            try:
+                _cu_lyrs = [_lyr for _lyr in pad.GetLayerSet().CuStack()
+                            if copper_id_to_name.get(_lyr) in _board_cu_names]
+            except Exception:
+                _cu_lyrs = []
+            if _cu_lyrs:
+                for _lyr in _cu_lyrs:
+                    _lname = copper_id_to_name.get(_lyr, '')
+                    try:
+                        _lsh = get_pad_shape_name(pad.GetShape(_lyr))
+                    except Exception:
+                        _lsh = shape
+                    try:
+                        _lsz_v = pad.GetSize(_lyr)
+                        _lsz = (to_mm(_lsz_v.x), to_mm(_lsz_v.y))
+                    except Exception:
+                        _lsz = (raw_size_x, raw_size_y)
+                    if _lsh == 'trapezoid':
+                        try:
+                            _ldl_v = pad.GetDelta(_lyr)
+                            _ldl = (to_mm(_ldl_v.x), to_mm(_ldl_v.y))
+                        except Exception:
+                            _ldl = pad_rect_delta
+                    else:
+                        _ldl = (0.0, 0.0)
+                    try:
+                        _loff_v = pad.GetOffset(_lyr)
+                        _lro = (to_mm(_loff_v.x) - _base_off_x, to_mm(_loff_v.y) - _base_off_y)
+                    except Exception:
+                        _lro = (0.0, 0.0)
+                    _layer_rows.append((_lname, _lsh, _lsz, _ldl, _lro))
+                    if _lsh == 'custom' and shape != 'custom':
+                        try:
+                            _ps_l = pad.GetEffectivePolygon(_lyr)
+                            for _oi in range(_ps_l.OutlineCount()):
+                                _ol = _ps_l.Outline(_oi)
+                                _pts = [(to_mm(_ol.CPoint(_i).x), to_mm(_ol.CPoint(_i).y))
+                                        for _i in range(_ol.PointCount())]
+                                if len(_pts) >= 3:
+                                    _extra_custom_polys.append(_pts)
+                        except Exception:
+                            pass
+            else:
+                _layer_rows.append(('', shape, (raw_size_x, raw_size_y), pad_rect_delta, (0.0, 0.0)))
+            pad_trap_specs = _collapse_layer_specs(_layer_rows)
+            if pad_trap_specs:
+                if _extra_custom_polys:
+                    pad_polygons = (list(pad_polygons) if pad_polygons else []) + _extra_custom_polys
+                _t_pts = [pt for _ln, sx, sy, dx, dy, rox, roy in pad_trap_specs
+                          for pt in (_trapezoid_pad_global_polygon(
+                              sx, sy, dx, dy, global_x, global_y, pad_rotation,
+                              allow_zero_delta=True, rel_off_x=rox, rel_off_y=roy) or ())]
+                if pad_polygons:
+                    _t_pts.extend(pt for poly in pad_polygons for pt in poly)
+                if _t_pts:
+                    size_x = max(size_x, 2.0 * max(abs(x - global_x) for x, _ in _t_pts))
+                    size_y = max(size_y, 2.0 * max(abs(y - global_y) for _, y in _t_pts))
+                    rect_rotation = 0.0
+                    if abs((total_rotation % 180.0) - 90.0) <= _PAD_ORTHO_TOL:
+                        _trap_unrot_bbox = (size_y, size_x)
+                    else:
+                        _trap_unrot_bbox = (size_x, size_y)
 
             # Pin metadata
             try:
@@ -9063,6 +9434,9 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 unconnected_layer_mode=unconnected_layer_mode_from_pcbnew(pad),
                 die_length=_pad_die[0],
                 die_delay=_pad_die[1],
+                rect_delta=pad_rect_delta,
+                trapezoid_layer_specs=pad_trap_specs,
+                _trapezoid_unrot_bbox=_trap_unrot_bbox,
             )
 
             footprint.pads.append(pad_obj)
@@ -10256,8 +10630,8 @@ def compare_pcb_data(from_board: 'PCBData', from_file: 'PCBData', tolerance: flo
                 # both ways (`_polygon_union_excess`), since pcbnew merges the
                 # primitives into one ring and the text parser keeps one per
                 # primitive.
-                bpp = getattr(bp, 'polygons', None) or []
-                fpp = getattr(fp, 'polygons', None) or []
+                bpp = pad_copper_polygons(bp) or []
+                fpp = pad_copper_polygons(fp) or []
                 if bool(bpp) != bool(fpp):
                     diffs.append(f"Pad {ref}:{bp.pad_number} polygons: board={len(bpp)} "
                                  f"ring(s) file={len(fpp)} ring(s)")

@@ -13,7 +13,7 @@ import numpy as np
 from collections import OrderedDict
 import math
 
-from kicad_parser import PCBData, Segment, Via, Pad, pad_drill_circles, pad_drill_capsule
+from kicad_parser import PCBData, Segment, Via, Pad, pad_drill_circles, pad_drill_capsule, pad_copper_polygons
 from routing_config import GridRouteConfig, GridCoord
 import routing_defaults as defaults
 from routing_utils import build_layer_map, iter_pad_blocked_cells, pad_blocked_cells_array, \
@@ -1211,7 +1211,7 @@ def _filled_graphic_interior_box(pcb_data, coord: GridCoord, shape, clip_bounds=
         for pad in fp.pads:
             if shape.layer not in expand_pad_layers(pad.layers or [], [shape.layer]):
                 continue
-            for poly in (getattr(pad, 'polygons', None) or [pad_outline_polygon(pad)]):
+            for poly in (pad_copper_polygons(pad) or [pad_outline_polygon(pad)]):
                 p_lo_x, p_lo_y, p_nx, _p_ny, p_in, _ = _rasterize_polygon_box(
                     poly, coord, 0.0, clip_bounds=clip_bounds)
                 if p_in is None or not p_in.any():
@@ -1748,6 +1748,11 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
                 continue
             hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
             half = max(hx, hy)
+            _ep_polys_pre = pad_copper_polygons(pad)
+            if _ep_polys_pre:
+                for _poly in _ep_polys_pre:
+                    for _px, _py in _poly:
+                        half = max(half, abs(_px - pad.global_x), abs(_py - pad.global_y))
             # Coarse pre-filter: only pads whose copper can reach the band matter.
             if not (pad.global_x - half < min_x + edge_clearance or
                     pad.global_x + half > max_x - edge_clearance or
@@ -1758,11 +1763,25 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
                           if L in layer_index]
             if not pad_layers:
                 continue
-            pgx, pgy = coord.to_grid(pad.global_x, pad.global_y)
-            cells = pad_blocked_cells_array(
-                pgx, pgy, hx, hy, 0.0, step,
-                off_x=pad.global_x - pgx * step, off_y=pad.global_y - pgy * step,
-                rotation_deg=getattr(pad, 'rect_rotation', 0.0) or 0.0)
+            _ep_polys = pad_copper_polygons(pad)
+            if _ep_polys:
+                _ep_chunks = []
+                for _ep_poly in _ep_polys:
+                    _gx0, _gy0, _nx, _ny, _ins, _ed = _rasterize_polygon_box(
+                        _ep_poly, coord, 0.0)
+                    if _ins is not None:
+                        _m = _ins | (_ed <= 1e-9)
+                        if _m.any():
+                            _gxs, _gys = _box_masked_cells(_gx0, _gy0, _nx, _m)
+                            _ep_chunks.append(np.column_stack([_gxs, _gys]))
+                cells = (np.concatenate(_ep_chunks) if _ep_chunks
+                         else np.empty((0, 2), dtype=np.int32))
+            else:
+                pgx, pgy = coord.to_grid(pad.global_x, pad.global_y)
+                cells = pad_blocked_cells_array(
+                    pgx, pgy, hx, hy, 0.0, step,
+                    off_x=pad.global_x - pgx * step, off_y=pad.global_y - pgy * step,
+                    rotation_deg=getattr(pad, 'rect_rotation', 0.0) or 0.0)
             if len(cells) == 0:
                 continue
             gx = cells[:, 0].astype(np.int64)
@@ -3691,6 +3710,20 @@ def _aperture_keepout_cells(ap, coord: "GridCoord", margin: float) -> "np.ndarra
     step = coord.grid_step
     sp = ap.shape_pad
     if sp is not None:
+        _sp_polys = pad_copper_polygons(sp)
+        if _sp_polys:
+            _ap_chunks = []
+            for _poly in _sp_polys:
+                _gx0, _gy0, _nx, _ny, _ins, _ed = _rasterize_polygon_box(
+                    _poly, coord, margin)
+                if _ins is not None:
+                    _m = _ins | (_ed <= margin - GRID_TIE_EPS)
+                    if _m.any():
+                        _gxs, _gys = _box_masked_cells(_gx0, _gy0, _nx, _m)
+                        _ap_chunks.append(np.column_stack([_gxs, _gys]))
+            if not _ap_chunks:
+                return np.empty((0, 2), dtype=np.int32)
+            return np.concatenate(_ap_chunks).astype(np.int32)
         gx, gy = coord.to_grid(sp.global_x, sp.global_y)
         hw, hh = sp.size_x / 2, sp.size_y / 2
         if sp.shape in ('circle', 'oval'):
@@ -3837,6 +3870,17 @@ def same_net_pad_via_keepout_cells(pcb_data: PCBData, net_id: int,
         chunks.append(_ap_cells)
     for pad in (pcb_data.pads_by_net.get(net_id, []) if pads is None else pads):
         if getattr(pad, 'drill', 0):
+            continue
+        _sn_polys = pad_copper_polygons(pad)
+        if _sn_polys:
+            for _poly in _sn_polys:
+                _gx0, _gy0, _nx, _ny, _ins, _ed = _rasterize_polygon_box(
+                    _poly, coord, margin)
+                if _ins is not None:
+                    _m = _ins | (_ed <= margin - GRID_TIE_EPS)
+                    if _m.any():
+                        _gxs, _gys = _box_masked_cells(_gx0, _gy0, _nx, _m)
+                        chunks.append(np.column_stack([_gxs, _gys]))
             continue
         gx, gy = coord.to_grid(pad.global_x, pad.global_y)
         hw, hh = pad.size_x / 2, pad.size_y / 2
@@ -4382,7 +4426,7 @@ _TIE_PAIR_SAMPLE_CACHE: Dict[tuple, object] = {}
 
 
 def _tie_pad_key(pad):
-    polygons = tuple(tuple(map(tuple, poly)) for poly in (getattr(pad, "polygons", None) or ()))
+    polygons = tuple(tuple(map(tuple, poly)) for poly in (pad_copper_polygons(pad) or ()))
     return (pad.global_x, pad.global_y, pad.size_x, pad.size_y, pad.shape,
             pad.rect_rotation, getattr(pad, "roundrect_rratio", 0.0), polygons)
 
@@ -4410,7 +4454,7 @@ def _pad_dist_le_batch(xs, ys, pad, tol):
     cold pass (134M segment distances) -- ~44 s that this brings to ~1 s."""
     xs = np.asarray(xs, dtype=np.float64)
     ys = np.asarray(ys, dtype=np.float64)
-    polys = getattr(pad, 'polygons', None)
+    polys = pad_copper_polygons(pad)
     if polys:
         out = np.zeros(xs.shape, dtype=bool)
         tol_sq = tol * tol
@@ -4590,6 +4634,9 @@ def _compute_net_tie_corridors_impl(pcb_data, config, coord):
                                  'partner_net_ids': set()})
                 for partner in partners:
                     pex = partner.size_x / 2 + partner.size_y / 2
+                    for _poly in (pad_copper_polygons(partner) or ()):
+                        for _px, _py in _poly:
+                            pex = max(pex, abs(_px - partner.global_x), abs(_py - partner.global_y))
                     x0, x1 = partner.global_x - pex, partner.global_x + pex
                     y0, y1 = partner.global_y - pex, partner.global_y + pex
                     # #625: the (bad_x, bad_y, bad_keys) sampling below is a
@@ -4783,7 +4830,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # expanded by margin, leaving the finger channels open, instead of the
     # size_x x size_y bounding box (which fills the notches and the empty side of
     # an off-anchor pad, walling in the pads that route through them).
-    pad_polys = getattr(pad, 'polygons', None)
+    pad_polys = pad_copper_polygons(pad)
     if pad_polys:
         expanded_layers = expand_pad_layers(pad.layers, config.layers)
         clr_groups = _clr_groups(expanded_layers)
@@ -4821,12 +4868,26 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
                         if li < len(blocked_cells):
                             blocked_cells[li].update(zip(gxs.tolist(), gys.tolist()))
 
-        for poly in pad_polys:
-            for g_clr, g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226
-                                  else clr_groups.items()):
-                _emit(poly, config.track_width / 2 + g_clr + extra_clearance,
-                      via_pass=False, layer_idxs=g_idxs)
-            if on_copper:
+        if not isinstance(obstacles, _RungViaSink):   # #1226
+            # Group copper layers by (resolved clearance, layer-specific polygons)
+            # so single-spec pads share one rasterization while multilayer
+            # trapezoid padstacks stamp each layer's own outline only on that layer.
+            _track_groups = {}
+            for _ln in expanded_layers:
+                if _ln in layer_map:
+                    _lpolys = pad_copper_polygons(pad, layer=_ln) or ()
+                    _gkey = (_layer_clr(_ln), id(_lpolys))
+                    _entry = _track_groups.get(_gkey)
+                    if _entry is None:
+                        _track_groups[_gkey] = [_layer_clr(_ln), _lpolys, [layer_map[_ln]]]
+                    else:
+                        _entry[2].append(layer_map[_ln])
+            for _g_clr, _lpolys, _g_idxs in _track_groups.values():
+                _tm = config.track_width / 2 + _g_clr + extra_clearance
+                for poly in _lpolys:
+                    _emit(poly, _tm, via_pass=False, layer_idxs=_g_idxs)
+        if on_copper:
+            for poly in pad_polys:
                 _emit(poly, via_margin, via_pass=True)
         return
 
@@ -4908,6 +4969,24 @@ def _pad_via_keepout_cells(pad, coord: GridCoord, config: GridRouteConfig,
     # A pad override REPLACES the resolved value (floored at the board
     # minimum), it is not a floor on top of it -- KiCad semantics, measured.
     clearance = config.pad_override_clearance(clearance, pad)
+    via_margin = config.via_size / 2 + clearance + extra_clearance
+    pad_polys = pad_copper_polygons(pad)
+    if pad_polys:
+        chunks = []
+        for poly in pad_polys:
+            gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(
+                poly, coord, via_margin)
+            if inside is None:
+                continue
+            mask = inside | (edist <= via_margin - GRID_TIE_EPS)
+            if mask.any():
+                gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)
+                chunks.append(np.column_stack([gxs, gys]))
+        if not chunks:
+            return np.empty((0, 2), dtype=np.int32)
+        if len(chunks) == 1:
+            return chunks[0]
+        return np.unique(np.concatenate(chunks), axis=0)
     if pad.shape in ('circle', 'oval'):
         corner_radius = min(half_width, half_height)
     elif pad.shape == 'roundrect':
@@ -4915,7 +4994,6 @@ def _pad_via_keepout_cells(pad, coord: GridCoord, config: GridRouteConfig,
     else:
         corner_radius = 0
     corner_buffer = coord.grid_step * 0.75 if extra_clearance > 0 else None
-    via_margin = config.via_size / 2 + clearance + extra_clearance
     return pad_blocked_cells_array(gx, gy, half_width, half_height, via_margin,
                                    config.grid_step, corner_radius, corner_buffer,
                                    off_x, off_y, rotation_deg=pad.rect_rotation)
