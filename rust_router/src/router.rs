@@ -4,7 +4,7 @@ use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
-use crate::obstacle_map::{DilatedObstacleView, GridObstacleMap};
+use crate::obstacle_map::{BitsetReachability, DilatedObstacleView, GridObstacleMap};
 use crate::types::{pack_xy, GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
 
 /// 4-ary max-heap specialized for `OpenEntry` (whose `Ord` is reversed so
@@ -621,9 +621,21 @@ struct TargetBox {
 /// box (1-Lipschitz), and the pointwise minimum over all boxes is guaranteed
 /// BOTH strictly admissible (`<= exact min_t`) AND strictly consistent
 /// (`|h(p) - h(q)| <= cost(p, q)`), preserving A* optimality with a closed set.
+#[derive(Clone, Copy)]
+struct LayerBoxSpan {
+    layer: u8,
+    start: u16,
+    end: u16,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+}
+
 #[derive(Clone)]
 struct MultiBoxTargetHint {
     boxes: Vec<TargetBox>,
+    layer_spans: Vec<LayerBoxSpan>,
 }
 
 /// Precomputed detour-aware, NON-TELEPORTING free-via lower bound for
@@ -842,13 +854,37 @@ impl MultiBoxTargetHint {
                 min_x, max_x, min_y, max_y, layer,
             })
             .collect();
-        // Deterministic ordering across runs
+        // Deterministic ordering across runs (grouped by layer)
         boxes.sort_unstable_by_key(|b| (b.layer, b.min_x, b.min_y, b.max_x, b.max_y));
-        Self { boxes }
+        let mut layer_spans: Vec<LayerBoxSpan> = Vec::new();
+        let mut idx = 0usize;
+        while idx < boxes.len() {
+            let l = boxes[idx].layer;
+            let start = idx;
+            let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+            while idx < boxes.len() && boxes[idx].layer == l {
+                let b = &boxes[idx];
+                x0 = x0.min(b.min_x);
+                x1 = x1.max(b.max_x);
+                y0 = y0.min(b.min_y);
+                y1 = y1.max(b.max_y);
+                idx += 1;
+            }
+            layer_spans.push(LayerBoxSpan {
+                layer: l,
+                start: start as u16,
+                end: idx as u16,
+                min_x: x0,
+                max_x: x1,
+                min_y: y0,
+                max_y: y1,
+            });
+        }
+        Self { boxes, layer_spans }
     }
 
     #[inline]
-    fn heuristic(
+    fn heuristic<const BACKWARD: bool>(
         &self,
         router: &GridRouter,
         state: &GridState,
@@ -867,64 +903,109 @@ impl MultiBoxTargetHint {
         let prox_h = proximity_heuristic_cost as i64;
         let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
         let mut d_s_ready = false;
-        // Pass 1: same-layer boxes first so `min_h` is tight before scanning
-        // cross-layer boxes (lets triangle-inequality pruning skip free-via loops).
-        for b in &self.boxes {
-            if state.layer != b.layer {
+
+        // Pass 1: same-layer boxes directly via layer_spans so `min_h` is tight
+        // before scanning cross-layer spans.
+        for sp in &self.layer_spans {
+            if sp.layer != state.layer {
                 continue;
             }
-            let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
-            let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
-            let dx = (gx - cx).abs();
-            let dy = (gy - cy).abs();
-            let diag = dx.min(dy);
-            let orth = (dx - dy).abs();
-            let mut h = diag.saturating_mul(unit_diag)
-                .saturating_add(orth.saturating_mul(unit_orth));
-            if prox_h > 0 {
-                h = h.saturating_add((diag.saturating_add(orth)).saturating_mul(prox_h));
-            }
-            if h < min_h {
-                min_h = h;
-            }
-        }
-        // Pass 2: cross-layer boxes with triangle-inequality pruning.
-        for (bi, b) in self.boxes.iter().enumerate() {
-            if state.layer == b.layer {
-                continue;
-            }
-            let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
-            let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
-            let dx = (gx - cx).abs();
-            let dy = (gy - cy).abs();
-            let diag = dx.min(dy);
-            let orth = (dx - dy).abs();
-            let base = diag.saturating_mul(unit_diag)
-                .saturating_add(orth.saturating_mul(unit_orth));
-            let prox_term = if prox_h > 0 {
-                (diag.saturating_add(orth)).saturating_mul(prox_h)
+            let init_g = if BACKWARD {
+                (cur_layer_cost - min_lc).max(0)
             } else {
                 0
             };
-            if base.saturating_add(prox_term) >= min_h {
+            for b in &self.boxes[sp.start as usize..sp.end as usize] {
+                let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
+                let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
+                let dx = (gx - cx).abs();
+                let dy = (gy - cy).abs();
+                let diag = dx.min(dy);
+                let orth = (dx - dy).abs();
+                let mut h = init_g
+                    .saturating_add(diag.saturating_mul(unit_diag))
+                    .saturating_add(orth.saturating_mul(unit_orth));
+                if prox_h > 0 {
+                    h = h.saturating_add((diag.saturating_add(orth)).saturating_mul(prox_h));
+                }
+                if h < min_h {
+                    min_h = h;
+                }
+            }
+            break;
+        }
+
+        // Pass 2: cross-layer spans with O(1) whole-layer bbox pruning + per-box pruning.
+        for sp in &self.layer_spans {
+            if sp.layer == state.layer {
                 continue;
             }
-            let dest_lc = router.layer_cost_or_default(b.layer as usize) as i64;
-            let paid_vh = paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0);
-            let paid_h = base.saturating_add(paid_vh);
-            let core_h = if free_via_hint.active {
-                let free_vh = (dest_lc - cur_layer_cost).max(0);
-                let detour = free_via_hint.best_detour_for_target(
-                    state.gx, state.gy, bi, base, unit_diag, unit_orth,
-                    &mut d_s_cache, &mut d_s_ready,
-                );
-                paid_h.min(detour.saturating_add(free_vh))
+            let dest_lc = router.layer_cost_or_default(sp.layer as usize) as i64;
+            let (init_g, paid_vh, free_vh) = if BACKWARD {
+                (
+                    (dest_lc - min_lc).max(0),
+                    paid_via_cost.saturating_add(cur_layer_cost - dest_lc).max(0),
+                    (cur_layer_cost - dest_lc).max(0),
+                )
             } else {
-                paid_h
+                (
+                    0,
+                    paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0),
+                    (dest_lc - cur_layer_cost).max(0),
+                )
             };
-            let h = core_h.saturating_add(prox_term);
-            if h < min_h {
-                min_h = h;
+            let min_vh = if free_via_hint.active { free_vh } else { paid_vh };
+
+            // Whole-layer bounding box O(1) lower bound check
+            let lcx = gx.clamp(sp.min_x as i64, sp.max_x as i64);
+            let lcy = gy.clamp(sp.min_y as i64, sp.max_y as i64);
+            let ldx = (gx - lcx).abs();
+            let ldy = (gy - lcy).abs();
+            let ldiag = ldx.min(ldy);
+            let lorth = (ldx - ldy).abs();
+            let lbase = ldiag.saturating_mul(unit_diag)
+                .saturating_add(lorth.saturating_mul(unit_orth));
+            let lprox = if prox_h > 0 {
+                (ldiag.saturating_add(lorth)).saturating_mul(prox_h)
+            } else {
+                0
+            };
+            if init_g.saturating_add(lbase).saturating_add(min_vh).saturating_add(lprox) >= min_h {
+                continue;
+            }
+
+            for bi in sp.start as usize..sp.end as usize {
+                let b = &self.boxes[bi];
+                let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
+                let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
+                let dx = (gx - cx).abs();
+                let dy = (gy - cy).abs();
+                let diag = dx.min(dy);
+                let orth = (dx - dy).abs();
+                let base = diag.saturating_mul(unit_diag)
+                    .saturating_add(orth.saturating_mul(unit_orth));
+                let prox_term = if prox_h > 0 {
+                    (diag.saturating_add(orth)).saturating_mul(prox_h)
+                } else {
+                    0
+                };
+                if init_g.saturating_add(base).saturating_add(min_vh).saturating_add(prox_term) >= min_h {
+                    continue;
+                }
+                let paid_h = base.saturating_add(paid_vh);
+                let core_h = if free_via_hint.active {
+                    let detour = free_via_hint.best_detour_for_target(
+                        state.gx, state.gy, bi, base, unit_diag, unit_orth,
+                        &mut d_s_cache, &mut d_s_ready,
+                    );
+                    paid_h.min(detour.saturating_add(free_vh))
+                } else {
+                    paid_h
+                };
+                let h = init_g.saturating_add(core_h).saturating_add(prox_term);
+                if h < min_h {
+                    min_h = h;
+                }
             }
         }
         if min_h == i64::MAX {
@@ -970,6 +1051,9 @@ pub(crate) struct GridSearch {
     /// Single-target fast path (`u64::MAX` when targets.len() != 1).
     single_target_key: u64,
     single_target: Option<GridState>,
+    source_coords: Vec<(i32, i32, u8)>,
+    target_coords: Vec<(i32, i32, u8)>,
+    reachability_checked: bool,
     target_set: FxHashSet<u64>,
     target_states: Vec<GridState>,
     target_hint: TargetHint,
@@ -1116,6 +1200,8 @@ impl GridSearch {
         }
         let mut initial_h = i32::MAX;
 
+        let source_coords = sources.clone();
+        let target_coords: Vec<(i32, i32, u8)> = target_states.iter().map(|s| (s.gx, s.gy, s.layer)).collect();
         for (gx, gy, layer) in sources {
             let state = GridState::new(gx, gy, layer);
             let key = state.as_key();
@@ -1165,6 +1251,9 @@ impl GridSearch {
             max_iterations,
             single_target_key,
             single_target,
+            source_coords,
+            target_coords,
+            reachability_checked: false,
             target_set,
             target_states,
             target_hint,
@@ -1363,6 +1452,32 @@ impl GridSearch {
             return SearchStep::IterationCap;
         }
         self.iterations += 1;
+        // Fast 64x64 word-parallel reachability check once at 8,000 iters on
+        // larger searches: provably detects disconnected islands/halves in <0.2ms
+        // instead of burning 100k-1.5M A* iterations.
+        if self.iterations == 8_000
+            && !self.reachability_checked
+            && self.base_iterations >= 30_000
+        {
+            self.reachability_checked = true;
+            let mut forb_mask = 0u64;
+            for l in 0..obstacles.num_layers.min(64) {
+                if router.layer_forbidden(l) {
+                    forb_mask |= 1u64 << l;
+                }
+            }
+            if let BitsetReachability::Unreachable(perim) = obstacles.check_bitset_reachability(
+                &self.source_coords,
+                &self.target_coords,
+                forb_mask,
+                self.opts.via_rung,
+            ) {
+                for (bx, by, bl) in perim {
+                    sink.on_blocked(bx, by, bl);
+                }
+                return SearchStep::Exhausted;
+            }
+        }
         // #529 first-tranche reference snapshot
         if self.iterations >= self.snapshot_at {
             self.tranche_ref_h = self.best_h;
@@ -2096,6 +2211,14 @@ impl GridRouter {
         self.neck_margin >= 0.0 && self.neck_radius_cells > 0
     }
 
+    /// True iff `route_bidirectional` implements the Wave 6 weighted stopping
+    /// bound, exact non-uniform layer-cost backward heuristic, and bounded
+    /// post-meet polish (enables bidir for weighted non-uniform & rescue searches).
+    #[getter]
+    pub fn supports_weighted_bidir(&self) -> bool {
+        true
+    }
+
     /// Set the proximity heuristic cost for subsequent routes.
     /// Call this before each route to adjust based on whether endpoints are in proximity zones.
     pub fn set_proximity_heuristic_cost(&mut self, cost: i32) {
@@ -2464,7 +2587,7 @@ impl GridRouter {
         opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
         opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
 
-        let (min_layer_cost, max_layer_cost) = {
+        let (min_layer_cost, non_uniform_layers) = {
             let mut mn = i32::MAX;
             let mut mx = i32::MIN;
             for l in 0..obstacles.num_layers {
@@ -2474,7 +2597,7 @@ impl GridRouter {
                     if c > mx { mx = c; }
                 }
             }
-            if mn == i32::MAX { (1000, 1000i64) } else { (mn, mx as i64) }
+            if mn == i32::MAX { (1000, false) } else { (mn, mx > mn) }
         };
         let paid_via_h_cost = if self.via_cost > 0 { self.via_cost as i64 } else { 0 };
         let track_last_via = opts.via_min_span_cells > 0 && opts.via_short_dip_penalty > 0;
@@ -2495,6 +2618,7 @@ impl GridRouter {
             .map(|&(gx, gy, l)| GridState::new(gx, gy, l))
             .collect();
         let source_set: FxHashSet<u64> = source_states.iter().map(|s| s.as_key()).collect();
+        let source_exact: FxHashSet<(i32, i32, u8)> = sources.iter().copied().collect();
         let target_states: Vec<GridState> = targets
             .iter()
             .map(|&(gx, gy, l)| GridState::new(gx, gy, l))
@@ -2506,7 +2630,13 @@ impl GridRouter {
         let fwd_single_target = if target_states.len() == 1 { Some(target_states[0]) } else { None };
         let bwd_single_target = if source_states.len() == 1 { Some(source_states[0]) } else { None };
 
-        let fwd_free_via_hint = if self.h_weight <= 1.0 {
+        // Always build exact free-via lower bound in admissible mode (h_weight <= 1.0),
+        // and also in weighted mode when free vias fit the exact table so weighted
+        // bidir stopping checks never overestimate across free-via layer hops.
+        let use_fv_hint = self.h_weight <= 1.0
+            || (!obstacles.free_via_positions.is_empty()
+                && obstacles.free_via_positions.len() <= MAX_EXACT_FREE_VIAS);
+        let fwd_free_via_hint = if use_fv_hint {
             FreeViaHint::build(
                 &obstacles.free_via_positions,
                 &target_states,
@@ -2516,7 +2646,7 @@ impl GridRouter {
         } else {
             FreeViaHint::empty()
         };
-        let bwd_free_via_hint = if self.h_weight <= 1.0 {
+        let bwd_free_via_hint = if use_fv_hint {
             FreeViaHint::build(
                 &obstacles.free_via_positions,
                 &source_states,
@@ -2584,13 +2714,14 @@ impl GridRouter {
         }
 
         for &st in &target_states {
-            let h = self.heuristic_to_targets_fast(
+            let cur_lc = self.layer_cost_or_default(st.layer as usize) as i64;
+            let h = self.heuristic_to_targets_dir::<true>(
                 &st,
                 &source_states,
                 &bwd_target_hint,
                 bwd_single_target,
                 min_layer_cost,
-                max_layer_cost,
+                cur_lc,
                 paid_via_h_cost,
                 &bwd_free_via_hint,
             );
@@ -2762,10 +2893,15 @@ impl GridRouter {
         let cell_h_unit = (((ORTHO_COST as i64 * min_layer_cost as i64 / 1000) as f32)
             * self.h_weight)
             .max(1.0) as i32;
-        let initial_h_combined = fwd_open
+        let fwd_init_h = fwd_open
             .peek()
             .map(|e| e.f_score.saturating_sub(e.g_score))
             .unwrap_or(i32::MAX);
+        let bwd_init_h = bwd_open
+            .peek()
+            .map(|e| e.f_score.saturating_sub(e.g_score))
+            .unwrap_or(i32::MAX);
+        let initial_h_combined = fwd_init_h.min(bwd_init_h);
         let mut best_h_combined = i32::MAX;
         let mut tranche_ref_h = initial_h_combined;
         let mut snapshot_at = if hard_ceiling > max_iterations {
@@ -2779,8 +2915,35 @@ impl GridRouter {
         let strict_admissible = self.h_weight <= 1.0
             && self.proximity_heuristic_cost <= 0
             && !has_vert_attr;
+        let weighted_mode = self.h_weight > 1.0;
+
+        let mut first_meet_iter: Option<u32> = if best_path.is_some() { Some(0) } else { None };
+        let mut post_meet_iters: u32 = 0;
+        let mut iters_since_improve: u32 = 0;
+        let mut last_sig_mu: i32 = best_mu;
+        let mut reachability_checked = false;
+        let mut forbidden_layers_mask = 0u64;
+        for l in 0..obstacles.num_layers.min(64) {
+            if self.layer_forbidden(l) {
+                forbidden_layers_mask |= 1u64 << l;
+            }
+        }
 
         loop {
+            // Track bounded post-meet polish state for weighted bidirectional A*
+            // (prevents 1.5M-iter stalls on non-uniform layer-cost detours where
+            // best_mu on a 3.5x layer exceeds min-layer-cost weighted f-bounds).
+            if best_path.is_some() {
+                if first_meet_iter.is_none() {
+                    first_meet_iter = Some(total_iters);
+                    last_sig_mu = best_mu;
+                    iters_since_improve = 0;
+                } else if (best_mu as i64) * 100 <= (last_sig_mu as i64) * 98 {
+                    last_sig_mu = best_mu;
+                    iters_since_improve = 0;
+                }
+            }
+
             // Drain stale closed entries at the top of both heaps.
             while let Some(e) = fwd_open.peek() {
                 if fwd_store.is_closed(e.node_idx) {
@@ -2814,25 +2977,102 @@ impl GridRouter {
                 return (None, total_iters, blocked);
             }
 
-            // Admissible / w-admissible meet-in-the-middle stopping bound (Codex #8).
+            // Provably sound admissible (h_weight <= 1.0) and w-admissible
+            // (h_weight > 1.0) meet-in-the-middle stopping bound:
+            // any undiscovered optimal path P* has open nodes on both sides with
+            // f_f <= w*C* and f_b <= w*C*, so best_mu <= max(top_f_f, top_f_b)
+            // guarantees best_mu <= w * C* (exact C* when w <= 1.0).
+            // In weighted greedy mode (h_weight > 1.0), also apply a bounded
+            // post-meet polish window so high-cost-layer detours never stall.
+            // Fast 64x64 word-parallel reachability check once at 6,000 iters if
+            // frontiers have not met yet: proves disconnected windows/islands in
+            // <0.2ms instead of flooding 200k-1.5M A* iterations!
+            if total_iters == 6_000
+                && !reachability_checked
+                && best_path.is_none()
+                && budget.max(hard_ceiling) > 8_000
+            {
+                reachability_checked = true;
+                if let BitsetReachability::Unreachable(perim) = obstacles.check_bitset_reachability(
+                    &sources,
+                    &targets,
+                    forbidden_layers_mask,
+                    opts.via_rung,
+                ) {
+                    self.last_exhausted.store(true, AtomicOrdering::Relaxed);
+                    let mut merged = fwd_sink.tracker.get_blocked();
+                    let mut seen: FxHashSet<(i32, i32, u8)> = merged.iter().copied().collect();
+                    for b in bwd_sink.tracker.get_blocked().into_iter().chain(perim.into_iter()) {
+                        if seen.insert(b) {
+                            merged.push(b);
+                        }
+                    }
+                    return (None, total_iters, merged);
+                }
+            }
+
             let top_f_f = fwd_open.peek().unwrap().f_score;
             let top_f_b = bwd_open.peek().unwrap().f_score;
             if best_path.is_some() {
-                let bound = if strict_admissible {
-                    top_f_f.max(top_f_b)
+                if strict_admissible {
+                    // Strictly admissible (h_weight <= 1, no proximity/attraction):
+                    // exact optimal meet-in-the-middle termination.
+                    if best_mu <= top_f_f.max(top_f_b) {
+                        self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                        return (best_path, total_iters, Vec::new());
+                    }
+                } else if !weighted_mode {
+                    // h_weight <= 1 with non-admissible proximity/attraction terms:
+                    // keep conservative Wave 4 min(top_f_f, top_f_b) bound.
+                    if best_mu <= top_f_f.min(top_f_b) {
+                        self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                        return (best_path, total_iters, Vec::new());
+                    }
                 } else {
-                    top_f_f.min(top_f_b)
-                };
-                if best_mu <= bound {
-                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
-                    return (best_path, total_iters, Vec::new());
+                    // Weighted greedy mode (h_weight > 1.0): preserve Wave 4/5's
+                    // min(top_f_f, top_f_b) stopping bound on uniform layers
+                    // (avoiding premature via jumps) while bounding post-meet
+                    // polish so non-uniform 3.5x-layer detours never stall for
+                    // 1.5M iterations.
+                    if best_mu <= top_f_f.min(top_f_b) {
+                        self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                        return (best_path, total_iters, Vec::new());
+                    }
+                    if non_uniform_layers {
+                        let meet_it = first_meet_iter.unwrap_or(0);
+                        let polish_cap = (meet_it / 2).clamp(256, 3072);
+                        if iters_since_improve >= polish_cap || post_meet_iters >= 6144 {
+                            self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                            return (best_path, total_iters, Vec::new());
+                        }
+                    } else if post_meet_iters >= 25_000 {
+                        // Safety ceiling on uniform layers so weighted bidir can never burn 1.5M after meeting.
+                        self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                        return (best_path, total_iters, Vec::new());
+                    }
                 }
             }
 
             // Iteration cap with full #529 tranche controller (Codex #12).
             if total_iters >= budget {
                 let mut extended = false;
-                if budget < hard_ceiling {
+                if weighted_mode && best_path.is_some() {
+                    // Grant only the remaining bounded polish window (never a full
+                    // 1.5M #529 extension) if the incumbent met right at tranche end.
+                    let rem_polish = if non_uniform_layers {
+                        let meet_it = first_meet_iter.unwrap_or(total_iters);
+                        let polish_cap = (meet_it / 2).clamp(256, 3072);
+                        polish_cap
+                            .saturating_sub(iters_since_improve)
+                            .min(6144u32.saturating_sub(post_meet_iters))
+                    } else {
+                        25_000u32.saturating_sub(post_meet_iters)
+                    };
+                    if rem_polish > 0 && budget < hard_ceiling {
+                        budget = budget.saturating_add(rem_polish).min(hard_ceiling);
+                        extended = true;
+                    }
+                } else if budget < hard_ceiling {
                     let mut allow = true;
                     // fruitless_pct gate after at least 1 granted tranche
                     if fruitless_pct > 0.0
@@ -2909,6 +3149,10 @@ impl GridRouter {
             // Deterministic cardinality criterion: expand the smaller frontier.
             let expand_fwd = fwd_open.len() <= bwd_open.len();
             total_iters += 1;
+            if weighted_mode && best_path.is_some() {
+                post_meet_iters = post_meet_iters.saturating_add(1);
+                iters_since_improve = iters_since_improve.saturating_add(1);
+            }
             if total_iters >= snapshot_at {
                 tranche_ref_h = best_h_combined;
                 snapshot_at = u32::MAX;
@@ -3270,6 +3514,11 @@ impl GridRouter {
                 if let Some((fg, fidx)) = fwd_store.find_g_idx(cgx, cgy, clayer) {
                     consider_meet(&fwd_store, &bwd_store, fidx, fg, cur_idx, g, &mut best_mu, &mut best_path);
                 }
+                if opts.norm_start_dir.is_none()
+                    && source_exact.contains(&(cgx, cgy, clayer))
+                {
+                    continue;
+                }
 
                 let cur_steps = bwd_store.steps_of(cur_idx);
                 let cur_last_via = bwd_store.last_via_of(cur_idx);
@@ -3451,13 +3700,13 @@ impl GridRouter {
                                 consider_meet(&fwd_store, &bwd_store, fidx, fg, nb_idx, new_g, &mut best_mu, &mut best_path);
                             }
                             let nb_state = GridState::new(ngx, ngy, clayer);
-                            let h = self.heuristic_to_targets_fast(
+                            let h = self.heuristic_to_targets_dir::<true>(
                                 &nb_state,
                                 &source_states,
                                 &bwd_target_hint,
                                 bwd_single_target,
                                 min_layer_cost,
-                                max_layer_cost,
+                                layer_mult as i64,
                                 paid_via_h_cost,
                                 &bwd_free_via_hint,
                             );
@@ -3548,13 +3797,13 @@ impl GridRouter {
                                 consider_meet(&fwd_store, &bwd_store, fidx, fg, nb_idx, new_g, &mut best_mu, &mut best_path);
                             }
                             let nb_state = GridState::new(cgx, cgy, pl);
-                            let h = self.heuristic_to_targets_fast(
+                            let h = self.heuristic_to_targets_dir::<true>(
                                 &nb_state,
                                 &source_states,
                                 &bwd_target_hint,
                                 bwd_single_target,
                                 min_layer_cost,
-                                max_layer_cost,
+                                prev_lc,
                                 paid_via_h_cost,
                                 &bwd_free_via_hint,
                             );
@@ -3673,6 +3922,23 @@ impl GridRouter {
         paid_via_cost: i64,
         free_via_hint: &FreeViaHint,
     ) -> i32 {
+        self.heuristic_to_targets_dir::<false>(
+            state, targets, hint, single_target, min_layer_cost,
+            cur_layer_cost, paid_via_cost, free_via_hint,
+        )
+    }
+
+    fn heuristic_to_targets_dir<const BACKWARD: bool>(
+        &self,
+        state: &GridState,
+        targets: &[GridState],
+        hint: &TargetHint,
+        single_target: Option<GridState>,
+        min_layer_cost: i32,
+        cur_layer_cost: i64,
+        paid_via_cost: i64,
+        free_via_hint: &FreeViaHint,
+    ) -> i32 {
         if targets.is_empty() {
             return 0;
         }
@@ -3688,12 +3954,22 @@ impl GridRouter {
             let orth = (dx - dy).abs();
             let base = diag.saturating_mul(unit_diag)
                 .saturating_add(orth.saturating_mul(unit_orth));
+            let dest_lc = self.layer_cost_or_default(t.layer as usize) as i64;
+            let init_g = if BACKWARD { (dest_lc - min_lc).max(0) } else { 0 };
             let mut h = if state.layer != t.layer {
-                let dest_lc = self.layer_cost_or_default(t.layer as usize) as i64;
-                let paid_vh = paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0);
+                let (paid_vh, free_vh) = if BACKWARD {
+                    (
+                        paid_via_cost.saturating_add(cur_layer_cost - dest_lc).max(0),
+                        (cur_layer_cost - dest_lc).max(0),
+                    )
+                } else {
+                    (
+                        paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0),
+                        (dest_lc - cur_layer_cost).max(0),
+                    )
+                };
                 let paid_h = base.saturating_add(paid_vh);
-                if free_via_hint.active {
-                    let free_vh = (dest_lc - cur_layer_cost).max(0);
+                let core = if free_via_hint.active {
                     let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
                     let mut d_s_ready = false;
                     let detour = free_via_hint.best_detour_for_target(
@@ -3703,9 +3979,10 @@ impl GridRouter {
                     paid_h.min(detour.saturating_add(free_vh))
                 } else {
                     paid_h
-                }
+                };
+                init_g.saturating_add(core)
             } else {
-                base
+                init_g.saturating_add(base)
             };
             if prox_h > 0 {
                 h = h.saturating_add((diag.saturating_add(orth)).saturating_mul(prox_h));
@@ -3713,7 +3990,7 @@ impl GridRouter {
             h.clamp(0, i32::MAX as i64) as i32
         } else if hint.count > BBOX_HEURISTIC_MIN_TARGETS {
             if let Some(ref mb) = hint.multi_box {
-                mb.heuristic(
+                mb.heuristic::<BACKWARD>(
                     self,
                     state,
                     min_layer_cost,
@@ -3731,6 +4008,7 @@ impl GridRouter {
             let sgy = state.gy as i64;
             let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
             let mut d_s_ready = false;
+            let same_init_g = if BACKWARD { (cur_layer_cost - min_lc).max(0) } else { 0 };
             // Same-layer targets first so triangle-inequality pruning skips
             // cross-layer free-via scans when a same-layer target is already closer.
             for target in targets {
@@ -3741,7 +4019,8 @@ impl GridRouter {
                 let dy = (sgy - target.gy as i64).abs();
                 let diag = dx.min(dy);
                 let orth = (dx - dy).abs();
-                let mut h = diag.saturating_mul(unit_diag)
+                let mut h = same_init_g
+                    .saturating_add(diag.saturating_mul(unit_diag))
                     .saturating_add(orth.saturating_mul(unit_orth));
                 if prox_h > 0 {
                     h = h.saturating_add((diag.saturating_add(orth)).saturating_mul(prox_h));
@@ -3765,14 +4044,26 @@ impl GridRouter {
                 } else {
                     0
                 };
-                if base.saturating_add(prox_term) >= min_h {
+                let dest_lc = self.layer_cost_or_default(target.layer as usize) as i64;
+                let (init_g, paid_vh, free_vh) = if BACKWARD {
+                    (
+                        (dest_lc - min_lc).max(0),
+                        paid_via_cost.saturating_add(cur_layer_cost - dest_lc).max(0),
+                        (cur_layer_cost - dest_lc).max(0),
+                    )
+                } else {
+                    (
+                        0,
+                        paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0),
+                        (dest_lc - cur_layer_cost).max(0),
+                    )
+                };
+                let min_vh = if free_via_hint.active { free_vh } else { paid_vh };
+                if init_g.saturating_add(base).saturating_add(min_vh).saturating_add(prox_term) >= min_h {
                     continue;
                 }
-                let dest_lc = self.layer_cost_or_default(target.layer as usize) as i64;
-                let paid_vh = paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0);
                 let paid_h = base.saturating_add(paid_vh);
                 let core_h = if free_via_hint.active {
-                    let free_vh = (dest_lc - cur_layer_cost).max(0);
                     let detour = free_via_hint.best_detour_for_target(
                         state.gx, state.gy, ti, base, unit_diag, unit_orth,
                         &mut d_s_cache, &mut d_s_ready,
@@ -3781,7 +4072,7 @@ impl GridRouter {
                 } else {
                     paid_h
                 };
-                let h = core_h.saturating_add(prox_term);
+                let h = init_g.saturating_add(core_h).saturating_add(prox_term);
                 if h < min_h {
                     min_h = h;
                 }
@@ -4717,5 +5008,82 @@ mod tests {
 
         router.clear_lane_path();
         assert!(!router.has_lane_path());
+    }
+
+    #[test]
+    fn bitset_reachability_sealed_and_multilayer_and_weighted_bidir() {
+        // 1) Sealed rescue-window box split in half -> Unreachable with perimeter cells
+        let mut obs = GridObstacleMap::new(2);
+        for i in 0..=200 {
+            for l in 0..2 {
+                obs.add_blocked_cell(i, 0, l);
+                obs.add_blocked_cell(i, 200, l);
+                obs.add_blocked_cell(0, i, l);
+                obs.add_blocked_cell(200, i, l);
+                obs.add_blocked_cell(100, i, l); // wall dividing box in half
+            }
+        }
+        match obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0) {
+            BitsetReachability::Unreachable(perim) => {
+                assert!(!perim.is_empty(), "perimeter wall must be reported");
+            }
+            _ => panic!("sealed split box must be proven Unreachable"),
+        }
+
+        // Open a 1-cell gap on layer 1 via source_target override -> Reachable via via bridge!
+        obs.add_source_target_cell(100, 100, 1);
+        assert!(matches!(
+            obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0),
+            BitsetReachability::Reachable
+        ));
+
+        // 2) Weighted bidirectional A* on non-uniform 4L costs stops well under 10k iters
+        let mut obs4 = GridObstacleMap::new(4);
+        for y in -50..=50 {
+            obs4.add_blocked_cell(25, y, 0);
+            obs4.add_blocked_cell(25, y, 3);
+        }
+        let r_w = GridRouter::new(
+            1500, 1.9, Some(0), Some(0), 0, 0,
+            Some(vec![1000, 3500, 3500, 1000]), None, None,
+            0, 0, 0, 0, 0, 0, 0, None,
+        );
+        let (pw, itw, _) = r_w.route_bidirectional(
+            &obs4, vec![(0, 0, 0)], vec![(50, 0, 0)], 100_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 1_500_000, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None,
+        );
+        assert!(pw.is_some());
+        assert!(itw < 10_000, "weighted non-uniform bidir took {} iters", itw);
+
+        // 3) Disconnected split rescue window exhausts at 6,000 iters via bitset reachability!
+        let mut obs_disc = GridObstacleMap::new(2);
+        for i in 0..=200 {
+            for l in 0..2 {
+                obs_disc.add_blocked_cell(i, 0, l);
+                obs_disc.add_blocked_cell(i, 200, l);
+                obs_disc.add_blocked_cell(0, i, l);
+                obs_disc.add_blocked_cell(200, i, l);
+                obs_disc.add_blocked_cell(100, i, l);
+            }
+        }
+        let r2 = GridRouter::new(
+            1000, 1.9, Some(0), Some(0), 0, 0,
+            Some(vec![1000, 1000]), None, None,
+            0, 0, 0, 0, 0, 0, 0, None,
+        );
+        let (pd, itd, bd) = r2.route_bidirectional(
+            &obs_disc, vec![(20, 100, 0)], vec![(180, 100, 0)], 200_000,
+            false, 0, None, None, 2,
+            TrackMarginArg::Scalar(0.0), 500_000, 2.0, 2.0, 0,
+            0.0, 0, 0.0, 0.0, 0,
+            None, None, None, None, None, None,
+        );
+        assert!(pd.is_none());
+        assert!(r2.last_search_exhausted());
+        assert!(itd <= 6_005, "bitset reachability should stop at 6k iters, got {}", itd);
+        assert!(!bd.is_empty());
     }
 }

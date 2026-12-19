@@ -272,6 +272,37 @@ impl TiledRefCount {
         self.count
     }
 
+    /// Extract a 64x64 bitmask for tile `(tx, ty)` covering
+    /// `x in [tx*64 .. tx*64+63], y in [ty*64 .. ty*64+63]`, where bit `lx` of
+    /// row `ly` is 1 iff the cell has refcount > 0.
+    pub(crate) fn extract_64x64_tile(&self, tx: i32, ty: i32) -> [u64; 64] {
+        let mut out = [0u64; 64];
+        if self.count == 0 {
+            return out;
+        }
+        let base_stx = tx.wrapping_mul(4);
+        let base_sty = ty.wrapping_mul(4);
+        for qy in 0..4i32 {
+            let sty = base_sty.wrapping_add(qy);
+            let row_off = (qy as usize) * 16;
+            for qx in 0..4i32 {
+                let stx = base_stx.wrapping_add(qx);
+                let tkey = pack_xy(stx, sty);
+                if let Some(&idx) = self.index.get(&tkey) {
+                    let mask = &self.tiles[idx as usize].mask;
+                    let shift = (qx as u32) * 16;
+                    for r in 0..16usize {
+                        let bits16 = (mask[r >> 2] >> ((r & 3) * 16)) & 0xFFFF;
+                        if bits16 != 0 {
+                            out[row_off + r] |= bits16 << shift;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
@@ -1300,6 +1331,41 @@ impl GridObstacleMap {
         for layer_set in &mut self.source_target_cells {
             layer_set.clear();
         }
+    }
+
+    /// Replace all source/target cells in one batch FFI call.
+    pub fn set_source_target_cells_batch(&mut self, cells: Vec<(i32, i32, usize)>) {
+        for layer_set in &mut self.source_target_cells {
+            layer_set.clear();
+        }
+        for (gx, gy, layer) in cells {
+            if layer < self.num_layers {
+                self.source_target_cells[layer].insert(pack_xy(gx, gy));
+            }
+        }
+    }
+
+    /// Check in one batch FFI call whether any cell lies in stub proximity or BGA proximity.
+    pub fn check_zones_batch(&self, cells: Vec<(i32, i32, usize)>) -> (bool, bool) {
+        let mut in_stub = false;
+        let mut in_bga = false;
+        let check_stub = !self.stub_proximity.is_empty();
+        let check_bga = self.bga_proximity_radius > 0 && !self.bga_zones.is_empty();
+        if !check_stub && !check_bga {
+            return (false, false);
+        }
+        for (gx, gy, _) in cells {
+            if check_stub && !in_stub && self.get_stub_proximity_cost(gx, gy) > 0 {
+                in_stub = true;
+            }
+            if check_bga && !in_bga && self.is_in_bga_proximity(gx, gy) {
+                in_bga = true;
+            }
+            if (!check_stub || in_stub) && (!check_bga || in_bga) {
+                break;
+            }
+        }
+        (in_stub, in_bga)
     }
 
     /// Create a deep copy of this obstacle map
@@ -2413,19 +2479,46 @@ impl GridObstacleMap {
         radius: i32,
         max_cost: i32,
     ) {
-        let radius_sq = radius * radius;
+        if stubs.is_empty() || radius <= 0 || max_cost <= 0 {
+            return;
+        }
+        let radius_sq = (radius as i64) * (radius as i64);
         let radius_f = radius as f32;
-
-        for (gcx, gcy) in stubs {
-            for dx in -radius..=radius {
-                for dy in -radius..=radius {
-                    let dist_sq = dx * dx + dy * dy;
+        if radius <= 64 && stubs.len() > 1 {
+            let side = (2i64 * (radius as i64) + 1) as usize;
+            let mut disk: Vec<(i32, i32, i32)> = Vec::with_capacity(side * side);
+            for dy in -radius..=radius {
+                let dy2 = (dy as i64) * (dy as i64);
+                for dx in -radius..=radius {
+                    let dist_sq = (dx as i64) * (dx as i64) + dy2;
                     if dist_sq <= radius_sq {
                         let dist = (dist_sq as f32).sqrt();
                         let proximity = 1.0 - (dist / radius_f);
                         let cost = (proximity * max_cost as f32) as i32;
                         if cost > 0 {
-                            self.stub_proximity.set_max(gcx + dx, gcy + dy, cost);
+                            disk.push((dx, dy, cost));
+                        }
+                    }
+                }
+            }
+            for (gcx, gcy) in stubs {
+                for &(dx, dy, cost) in &disk {
+                    self.stub_proximity.set_max(gcx.saturating_add(dx), gcy.saturating_add(dy), cost);
+                }
+            }
+        } else {
+            for (gcx, gcy) in stubs {
+                for dy in -radius..=radius {
+                    let dy2 = (dy as i64) * (dy as i64);
+                    for dx in -radius..=radius {
+                        let dist_sq = (dx as i64) * (dx as i64) + dy2;
+                        if dist_sq <= radius_sq {
+                            let dist = (dist_sq as f32).sqrt();
+                            let proximity = 1.0 - (dist / radius_f);
+                            let cost = (proximity * max_cost as f32) as i32;
+                            if cost > 0 {
+                                self.stub_proximity.set_max(gcx.saturating_add(dx), gcy.saturating_add(dy), cost);
+                            }
                         }
                     }
                 }
@@ -4071,5 +4164,558 @@ mod tests {
         assert_eq!(layered.get_layer_proximity_cost(3, 4, 0), 0);
         assert_eq!(layered.get_layer_proximity_cost(7, -8, 1), 0);
         assert_eq!(layered.get_stats(), empty.get_stats());
+    }
+}
+
+
+/// Result of a fast 64x64 word-parallel bidirectional bitset reachability check
+/// on hard `margin == 0` obstacles. Provably sound (zero false negatives):
+/// `Unreachable` is returned ONLY when one frontier exhausts completely with
+/// zero overlap with the opposite frontier.
+pub(crate) enum BitsetReachability {
+    Reachable,
+    Unreachable(Vec<(i32, i32, u8)>),
+    Unknown,
+}
+
+#[inline]
+fn dilate_64x64_8conn(src: &[u64; 64]) -> [u64; 64] {
+    let mut h = [0u64; 64];
+    for y in 0..64 {
+        let r = src[y];
+        h[y] = r | (r << 1) | (r >> 1);
+    }
+    let mut out = [0u64; 64];
+    out[0] = h[0] | h[1];
+    for y in 1..63 {
+        out[y] = h[y - 1] | h[y] | h[y + 1];
+    }
+    out[63] = h[62] | h[63];
+    out
+}
+
+#[inline]
+fn tiles_overlap(a: &[u64; 64], b: &[u64; 64]) -> bool {
+    for y in 0..64 {
+        if (a[y] & b[y]) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+impl GridObstacleMap {
+    /// Word-parallel 64x64-tile bidirectional reachability check on hard
+    /// `margin == 0` topology (`blocked_bitmap`, `static_blocked_bitmap`,
+    /// `bga_zones`, `allowed_cells`, `source_target_cells`, `blocked_vias`,
+    /// `static_via_bitmap`, `free_via_positions`, and `forbidden_layers`).
+    ///
+    /// Strictly conservative: never returns `Unreachable` unless one side's
+    /// reachable component is proven finite and disjoint from the opposite side.
+    pub(crate) fn check_bitset_reachability(
+        &self,
+        sources: &[(i32, i32, u8)],
+        targets: &[(i32, i32, u8)],
+        forbidden_layers_mask: u64,
+        via_rung: usize,
+    ) -> BitsetReachability {
+        use std::collections::VecDeque;
+
+        const MAX_TILES_PER_SIDE: usize = 1024;
+        const MAX_TILE_POPS: usize = 16_384;
+        const MAX_PERIM_BLOCKED: usize = 512;
+
+        if sources.is_empty() || targets.is_empty() || self.num_layers == 0 || self.num_layers > 64 {
+            return BitsetReachability::Unknown;
+        }
+
+        // Reject extreme coordinates where `tx << 6` or `tx + 1` could wrap i32.
+        const COORD_LIM: u32 = 1 << 25;
+        for &(x, y, l) in sources.iter().chain(targets.iter()) {
+            if x.unsigned_abs() > COORD_LIM || y.unsigned_abs() > COORD_LIM || (l as usize) >= self.num_layers {
+                return BitsetReachability::Unknown;
+            }
+        }
+
+        let mut view = DilatedObstacleView::new(self);
+        let bga_bbox = view.bga_bbox;
+        let mut via_cache: FxHashMap<u64, [u64; 64]> = FxHashMap::default();
+        let mut free_via_by_tile: FxHashMap<u64, Vec<(u8, u8)>> = FxHashMap::default();
+        for &fv in &self.free_via_positions {
+            let (vx, vy) = unpack_xy(fv);
+            let tk = pack_xy(vx >> 6, vy >> 6);
+            free_via_by_tile
+                .entry(tk)
+                .or_default()
+                .push(((vx & 63) as u8, (vy & 63) as u8));
+        }
+
+        let active_via_mask: &TiledRefCount = if via_rung >= 1 {
+            match self.blocked_vias_rungs.get(via_rung - 1) {
+                Some(m) if !m.is_empty() => m,
+                _ => &self.blocked_vias,
+            }
+        } else {
+            &self.blocked_vias
+        };
+
+        let static_via_ovf_bb: Option<(i32, i32, i32, i32)> = {
+            let mut ob: Option<(i32, i32, i32, i32)> = None;
+            if !self.static_via_bitmap.overflow.is_empty() {
+                for &okey in &self.static_via_bitmap.overflow[0] {
+                    let (x, y) = unpack_xy(okey);
+                    ob = Some(match ob {
+                        None => (x, y, x, y),
+                        Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                    });
+                }
+            }
+            ob
+        };
+
+        let get_via_allowed = |tx: i32, ty: i32, via_cache: &mut FxHashMap<u64, [u64; 64]>| -> [u64; 64] {
+            let tk = pack_xy(tx, ty);
+            if let Some(m) = via_cache.get(&tk) {
+                return *m;
+            }
+            let base_x = (tx as i64) << 6;
+            let base_y = (ty as i64) << 6;
+            let mut blocked = active_via_mask.extract_64x64_tile(tx, ty);
+            for ly in 0..64 {
+                blocked[ly] |= self.static_via_bitmap.extract_u64_row(0, base_y + ly as i64, base_x);
+            }
+            if DilatedObstacleView::bbox_overlaps_tile(static_via_ovf_bb, base_x, base_y) {
+                for &okey in &self.static_via_bitmap.overflow[0] {
+                    let (ox, oy) = unpack_xy(okey);
+                    let dx = ox as i64 - base_x;
+                    let dy = oy as i64 - base_y;
+                    if (0..64).contains(&dx) && (0..64).contains(&dy) {
+                        blocked[dy as usize] |= 1u64 << dx;
+                    }
+                }
+            }
+            if DilatedObstacleView::bbox_overlaps_tile(bga_bbox, base_x, base_y) {
+                for &(zx0, zy0, zx1, zy1) in &self.bga_zones {
+                    let ix0 = base_x.max(zx0 as i64);
+                    let ix1 = (base_x + 63).min(zx1 as i64);
+                    let iy0 = base_y.max(zy0 as i64);
+                    let iy1 = (base_y + 63).min(zy1 as i64);
+                    if ix0 <= ix1 && iy0 <= iy1 {
+                        let lx0 = (ix0 - base_x) as u32;
+                        let n = (ix1 - ix0 + 1) as u32;
+                        let row_mask = (if n == 64 { !0u64 } else { (1u64 << n) - 1 }) << lx0;
+                        for y in iy0..=iy1 {
+                            let ly = (y - base_y) as usize;
+                            let mut cand = row_mask & !blocked[ly];
+                            let mut bga_b = cand;
+                            while cand != 0 {
+                                let lx = cand.trailing_zeros();
+                                cand &= cand - 1;
+                                if self.allowed_cells.contains(&pack_xy((base_x + lx as i64) as i32, y as i32)) {
+                                    bga_b &= !(1u64 << lx);
+                                }
+                            }
+                            blocked[ly] |= bga_b;
+                        }
+                    }
+                }
+            }
+            if let Some(fvs) = free_via_by_tile.get(&tk) {
+                for &(lx, ly) in fvs {
+                    blocked[ly as usize] &= !(1u64 << lx);
+                }
+            }
+            let mut allowed = [0u64; 64];
+            for ly in 0..64 {
+                allowed[ly] = !blocked[ly];
+            }
+            via_cache.insert(tk, allowed);
+            allowed
+        };
+
+        #[inline]
+        fn key3(tx: i32, ty: i32, l: u8) -> u64 {
+            DilatedObstacleView::tile_key(tx, ty, l as usize)
+        }
+
+        let mut fwd_tiles: FxHashMap<u64, [u64; 64]> = FxHashMap::default();
+        let mut bwd_tiles: FxHashMap<u64, [u64; 64]> = FxHashMap::default();
+        let mut fwd_in_q: FxHashSet<u64> = FxHashSet::default();
+        let mut bwd_in_q: FxHashSet<u64> = FxHashSet::default();
+        let mut fwd_q: VecDeque<(i32, i32, u8)> = VecDeque::new();
+        let mut bwd_q: VecDeque<(i32, i32, u8)> = VecDeque::new();
+        let mut fwd_border_wall: Vec<(i32, i32, u8)> = Vec::new();
+        let mut bwd_border_wall: Vec<(i32, i32, u8)> = Vec::new();
+        let mut fwd_border_seen: FxHashSet<(i32, i32, u8)> = FxHashSet::default();
+        let mut bwd_border_seen: FxHashSet<(i32, i32, u8)> = FxHashSet::default();
+
+        // Seed forward with all sources (leaving a blocked or forbidden-layer source is allowed).
+        for &(gx, gy, l) in sources {
+            let tx = gx >> 6;
+            let ty = gy >> 6;
+            let k = key3(tx, ty, l);
+            let entry = fwd_tiles.entry(k).or_insert([0u64; 64]);
+            entry[(gy & 63) as usize] |= 1u64 << (gx & 63);
+            if fwd_in_q.insert(k) {
+                fwd_q.push_back((tx, ty, l));
+            }
+        }
+
+        // Seed backward with all UNBLOCKED non-forbidden targets (plus any source == target).
+        for &(gx, gy, l) in targets {
+            let tx = gx >> 6;
+            let ty = gy >> 6;
+            let k = key3(tx, ty, l);
+            let bit = 1u64 << (gx & 63);
+            let ly = (gy & 63) as usize;
+            if let Some(ft) = fwd_tiles.get(&k) {
+                if (ft[ly] & bit) != 0 {
+                    return BitsetReachability::Reachable;
+                }
+            }
+            if ((forbidden_layers_mask >> l) & 1) != 0 {
+                continue;
+            }
+            if view.is_raw_blocked(self, gx, gy, l as usize) {
+                continue;
+            }
+            let entry = bwd_tiles.entry(k).or_insert([0u64; 64]);
+            entry[ly] |= bit;
+            if bwd_in_q.insert(k) {
+                bwd_q.push_back((tx, ty, l));
+            }
+        }
+
+        if bwd_q.is_empty() {
+            let blocked: Vec<(i32, i32, u8)> = targets.iter().copied().take(MAX_PERIM_BLOCKED).collect();
+            return BitsetReachability::Unreachable(blocked);
+        }
+
+        let mut pops = 0usize;
+        let routable_layers: Vec<u8> = (0..self.num_layers as u8)
+            .filter(|&l| ((forbidden_layers_mask >> l) & 1) == 0)
+            .collect();
+
+        while !fwd_q.is_empty() && !bwd_q.is_empty() {
+            if pops >= MAX_TILE_POPS
+                || fwd_tiles.len() > MAX_TILES_PER_SIDE
+                || bwd_tiles.len() > MAX_TILES_PER_SIDE
+            {
+                return BitsetReachability::Unknown;
+            }
+            pops += 1;
+
+            let expand_fwd = fwd_q.len() <= bwd_q.len();
+            let (tx, ty, l) = if expand_fwd {
+                let item = fwd_q.pop_front().unwrap();
+                fwd_in_q.remove(&key3(item.0, item.1, item.2));
+                item
+            } else {
+                let item = bwd_q.pop_front().unwrap();
+                bwd_in_q.remove(&key3(item.0, item.1, item.2));
+                item
+            };
+
+            let k = key3(tx, ty, l);
+            let layer_forb = ((forbidden_layers_mask >> l) & 1) != 0;
+            let passable = if layer_forb {
+                [0u64; 64]
+            } else {
+                let ridx = view.get_or_build_raw_tile(self, tx, ty, l as usize) as usize;
+                let mut p = [0u64; 64];
+                for y in 0..64 {
+                    p[y] = !view.raw_tiles[ridx][y];
+                }
+                p
+            };
+
+            let mut cur = if expand_fwd {
+                *fwd_tiles.get(&k).unwrap()
+            } else {
+                *bwd_tiles.get(&k).unwrap()
+            };
+
+            // 1. Intra-tile 8-connected fixpoint flood.
+            if !layer_forb {
+                loop {
+                    let dil = dilate_64x64_8conn(&cur);
+                    let mut changed = false;
+                    for y in 0..64 {
+                        let next = cur[y] | (dil[y] & passable[y]);
+                        if next != cur[y] {
+                            cur[y] = next;
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                if expand_fwd {
+                    fwd_tiles.insert(k, cur);
+                    if let Some(other) = bwd_tiles.get(&k) {
+                        if tiles_overlap(&cur, other) {
+                            return BitsetReachability::Reachable;
+                        }
+                    }
+                } else {
+                    bwd_tiles.insert(k, cur);
+                    if let Some(other) = fwd_tiles.get(&k) {
+                        let dil = dilate_64x64_8conn(&cur);
+                        if tiles_overlap(&cur, other) || tiles_overlap(&dil, other) {
+                            return BitsetReachability::Reachable;
+                        }
+                    }
+                }
+            }
+
+            let mut push_neighbor = |ntx: i32, nty: i32, nl: u8, inject: [u64; 64],
+                                     view: &mut DilatedObstacleView,
+                                     fwd_tiles: &mut FxHashMap<u64, [u64; 64]>,
+                                     bwd_tiles: &mut FxHashMap<u64, [u64; 64]>,
+                                     fwd_in_q: &mut FxHashSet<u64>,
+                                     bwd_in_q: &mut FxHashSet<u64>,
+                                     fwd_q: &mut VecDeque<(i32, i32, u8)>,
+                                     bwd_q: &mut VecDeque<(i32, i32, u8)>| -> bool {
+                if ((forbidden_layers_mask >> nl) & 1) != 0 {
+                    return false;
+                }
+                let nk = key3(ntx, nty, nl);
+                if !expand_fwd {
+                    if let Some(ft) = fwd_tiles.get(&nk) {
+                        if tiles_overlap(&inject, ft) {
+                            return true;
+                        }
+                    }
+                }
+                let ridx = view.get_or_build_raw_tile(self, ntx, nty, nl as usize) as usize;
+                let mut masked = [0u64; 64];
+                let mut any = false;
+                let (border_buf, border_seen) = if expand_fwd {
+                    (&mut fwd_border_wall, &mut fwd_border_seen)
+                } else {
+                    (&mut bwd_border_wall, &mut bwd_border_seen)
+                };
+                let base_nx = ntx << 6;
+                let base_ny = nty << 6;
+                for y in 0..64 {
+                    let raw = view.raw_tiles[ridx][y];
+                    let m = inject[y] & !raw;
+                    masked[y] = m;
+                    if m != 0 {
+                        any = true;
+                    }
+                    if border_buf.len() < MAX_PERIM_BLOCKED {
+                        let mut wall = inject[y] & raw;
+                        while wall != 0 && border_buf.len() < MAX_PERIM_BLOCKED {
+                            let lx = wall.trailing_zeros() as i32;
+                            wall &= wall - 1;
+                            let cell = (base_nx + lx, base_ny + y as i32, nl);
+                            if border_seen.insert(cell) {
+                                border_buf.push(cell);
+                            }
+                        }
+                    }
+                }
+                if !any {
+                    return false;
+                }
+                if expand_fwd {
+                    if let Some(bt) = bwd_tiles.get(&nk) {
+                        if tiles_overlap(&masked, bt) {
+                            return true;
+                        }
+                    }
+                    let dest = fwd_tiles.entry(nk).or_insert([0u64; 64]);
+                    let mut grew = false;
+                    for y in 0..64 {
+                        let next = dest[y] | masked[y];
+                        if next != dest[y] {
+                            dest[y] = next;
+                            grew = true;
+                        }
+                    }
+                    if grew && fwd_in_q.insert(nk) {
+                        fwd_q.push_back((ntx, nty, nl));
+                    }
+                } else {
+                    if let Some(ft) = fwd_tiles.get(&nk) {
+                        if tiles_overlap(&masked, ft) {
+                            return true;
+                        }
+                    }
+                    let dest = bwd_tiles.entry(nk).or_insert([0u64; 64]);
+                    let mut grew = false;
+                    for y in 0..64 {
+                        let next = dest[y] | masked[y];
+                        if next != dest[y] {
+                            dest[y] = next;
+                            grew = true;
+                        }
+                    }
+                    if grew && bwd_in_q.insert(nk) {
+                        bwd_q.push_back((ntx, nty, nl));
+                    }
+                }
+                false
+            };
+
+            // 2. Planar border propagation to the 8 adjacent tiles on the same layer.
+            if !layer_forb {
+                if cur[0] != 0 {
+                    let mut inj = [0u64; 64];
+                    inj[63] = cur[0] | (cur[0] << 1) | (cur[0] >> 1);
+                    if push_neighbor(tx, ty - 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+                if cur[63] != 0 {
+                    let mut inj = [0u64; 64];
+                    inj[0] = cur[63] | (cur[63] << 1) | (cur[63] >> 1);
+                    if push_neighbor(tx, ty + 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+                let mut west = [0u64; 64];
+                let mut east = [0u64; 64];
+                let mut any_w = false;
+                let mut any_e = false;
+                for y in 0..64 {
+                    if (cur[y] & 1) != 0 {
+                        any_w = true;
+                        let bit63 = 1u64 << 63;
+                        if y > 0 { west[y - 1] |= bit63; }
+                        west[y] |= bit63;
+                        if y < 63 { west[y + 1] |= bit63; }
+                    }
+                    if (cur[y] >> 63) != 0 {
+                        any_e = true;
+                        if y > 0 { east[y - 1] |= 1; }
+                        east[y] |= 1;
+                        if y < 63 { east[y + 1] |= 1; }
+                    }
+                }
+                if any_w && push_neighbor(tx - 1, ty, l, west, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                    return BitsetReachability::Reachable;
+                }
+                if any_e && push_neighbor(tx + 1, ty, l, east, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                    return BitsetReachability::Reachable;
+                }
+                if (cur[0] & 1) != 0 {
+                    let mut inj = [0u64; 64]; inj[63] = 1u64 << 63;
+                    if push_neighbor(tx - 1, ty - 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+                if (cur[0] >> 63) != 0 {
+                    let mut inj = [0u64; 64]; inj[63] = 1;
+                    if push_neighbor(tx + 1, ty - 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+                if (cur[63] & 1) != 0 {
+                    let mut inj = [0u64; 64]; inj[0] = 1u64 << 63;
+                    if push_neighbor(tx - 1, ty + 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+                if (cur[63] >> 63) != 0 {
+                    let mut inj = [0u64; 64]; inj[0] = 1;
+                    if push_neighbor(tx + 1, ty + 1, l, inj, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                        return BitsetReachability::Reachable;
+                    }
+                }
+            }
+
+            // 3. Cross-layer via propagation.
+            if self.num_layers > 1 {
+                let via_ok = get_via_allowed(tx, ty, &mut via_cache);
+                let mut via_bits = [0u64; 64];
+                let mut any_via = false;
+                for y in 0..64 {
+                    let v = cur[y] & via_ok[y];
+                    via_bits[y] = v;
+                    if v != 0 {
+                        any_via = true;
+                    }
+                }
+                if any_via {
+                    for &ol in &routable_layers {
+                        if ol == l {
+                            continue;
+                        }
+                        if push_neighbor(tx, ty, ol, via_bits, &mut view, &mut fwd_tiles, &mut bwd_tiles, &mut fwd_in_q, &mut bwd_in_q, &mut fwd_q, &mut bwd_q) {
+                            return BitsetReachability::Reachable;
+                        }
+                    }
+                    if !expand_fwd {
+                        for ol in 0..self.num_layers as u8 {
+                            if ol != l && ((forbidden_layers_mask >> ol) & 1) != 0 {
+                                if let Some(ft) = fwd_tiles.get(&key3(tx, ty, ol)) {
+                                    if tiles_overlap(&via_bits, ft) {
+                                        return BitsetReachability::Reachable;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // One frontier exhausted with zero intersection -> provably unreachable!
+        let fwd_exh = fwd_q.is_empty();
+        let exhausted_tiles = if fwd_exh { &fwd_tiles } else { &bwd_tiles };
+        let mut perim: Vec<(i32, i32, u8)> = Vec::new();
+        let mut perim_seen: FxHashSet<(i32, i32, u8)> = FxHashSet::default();
+        let border_wall = if fwd_exh { &fwd_border_wall } else { &bwd_border_wall };
+        for &cell in border_wall {
+            if perim_seen.insert(cell) {
+                perim.push(cell);
+                if perim.len() >= MAX_PERIM_BLOCKED {
+                    break;
+                }
+            }
+        }
+        let mut keys: Vec<u64> = exhausted_tiles.keys().copied().collect();
+        keys.sort_unstable();
+        let mut done_perim = false;
+        for tk in keys {
+            if done_perim {
+                break;
+            }
+            let l = (tk & 0xFF) as u8;
+            if ((forbidden_layers_mask >> l) & 1) != 0 {
+                continue;
+            }
+            let raw_tx = ((tk >> 36) & 0x0FFF_FFFF) as i32;
+            let tx = (raw_tx << 4) >> 4;
+            let raw_ty = ((tk >> 8) & 0x0FFF_FFFF) as i32;
+            let ty = (raw_ty << 4) >> 4;
+            let cur = &exhausted_tiles[&tk];
+            let dil = dilate_64x64_8conn(cur);
+            let ridx = view.get_or_build_raw_tile(self, tx, ty, l as usize) as usize;
+            let base_x = tx << 6;
+            let base_y = ty << 6;
+            for y in 0..64 {
+                let mut wall = dil[y] & view.raw_tiles[ridx][y];
+                while wall != 0 {
+                    let lx = wall.trailing_zeros() as i32;
+                    wall &= wall - 1;
+                    let c = (base_x + lx, base_y + y as i32, l);
+                    if perim_seen.insert(c) {
+                        perim.push(c);
+                        if perim.len() >= MAX_PERIM_BLOCKED {
+                            done_perim = true;
+                            break;
+                        }
+                    }
+                }
+                if done_perim {
+                    break;
+                }
+            }
+        }
+        BitsetReachability::Unreachable(perim)
     }
 }

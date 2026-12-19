@@ -669,7 +669,15 @@ def _foreign_seg_arrays(pcb_data, layer):
         sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
                      hash(tuple(map(_LAYER_OF, segs))))
     cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
-    if cache is None or cache[0] != sig:
+    _trust_fsa = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _sig_hit = (
+        cache is not None
+        and (
+            cache[0] == sig
+            or (_trust_fsa and len(cache[0]) >= len(sig) and cache[0][:len(sig)] == sig)
+        )
+    )
+    if not _sig_hit:
         cache = (sig, {})
         pcb_data._foreign_seg_arr_cache = cache
     per_layer = cache[1]
@@ -1789,8 +1797,28 @@ def _snap_terminal_octolinear_entry(
     # Skip snapping if exact endpoint already touches an existing same-net segment
     # (e.g. a multipoint tap starting mid-trunk -- shifting/kneeing it creates micro-loops).
     from geometry_utils import point_to_segment_distance as _pt_seg_d_pro
-    for _es in pcb_data.segments:
-        if _es.net_id == net_id and _es.layer == layer_name:
+    # Cached (net_id, layer) -> list[Segment] index keyed on the validated
+    # _foreign_seg_arr_cache signature (eliminates O(total_board_segs) scans on
+    # 8k-segment boards like oskirby_logicbone).
+    _foreign_seg_arrays(pcb_data, layer_name)
+    _fsa_cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    if _fsa_cache is not None:
+        _per_layer = _fsa_cache[1]
+        _by_nl = _per_layer.get('__snap_net_seg_idx__')
+        if _by_nl is None:
+            _by_nl = {}
+            for _es in pcb_data.segments:
+                _by_nl.setdefault((_es.net_id, _es.layer), []).append(_es)
+            _per_layer['__snap_net_seg_idx__'] = _by_nl
+        _net_segs = _by_nl.get((net_id, layer_name), ())
+    else:
+        _net_segs = (_es for _es in pcb_data.segments
+                     if _es.net_id == net_id and _es.layer == layer_name)
+    for _es in _net_segs:
+        if (ox >= min(_es.start_x, _es.end_x) - 0.03
+                and ox <= max(_es.start_x, _es.end_x) + 0.03
+                and oy >= min(_es.start_y, _es.end_y) - 0.03
+                and oy <= max(_es.start_y, _es.end_y) + 0.03):
             if _pt_seg_d_pro(ox, oy, _es.start_x, _es.start_y, _es.end_x, _es.end_y) <= 0.025:
                 return False, None
 
@@ -2026,29 +2054,46 @@ def _identify_blocking_obstacles(
         vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
                     else np.empty((0, 3), dtype=np.int64))
 
-        pad_rows = []
-        for ref, footprint in pcb_data.footprints.items():
-            for pad in footprint.pads:
-                if pad.net_id == 0:
-                    continue
-                gx, gy = coord.to_grid(pad.global_x, pad.global_y)
-                if hasattr(pad, 'size_x'):
-                    pad_half_x, pad_half_y = pad_rect_halfspan(pad)
-                else:
-                    pad_half_x = pad_half_y = 0.5
-                ex_x = max(1, coord.to_grid_dist(pad_half_x + config.clearance + config.track_width / 2))
-                ex_y = max(1, coord.to_grid_dist(pad_half_y + config.clearance + config.track_width / 2))
-                if pad.drill and pad.drill > 0:
-                    mask = (1 << num_layers) - 1  # through-hole: all layers
-                else:
-                    mask = 0
-                    for layer_name in pad.layers:
-                        if layer_name in layer_map:
-                            mask |= 1 << layer_map[layer_name]
-                if mask:
-                    pad_rows.append((gx, gy, ex_x, ex_y, pad.net_id, mask))
-        pads_all = (np.asarray(pad_rows, dtype=np.int64) if pad_rows
-                    else np.empty((0, 6), dtype=np.int64))
+        _pad_digest = tuple(
+            (id(pad), pad.net_id, pad.global_x, pad.global_y,
+             getattr(pad, 'size_x', 0.0), getattr(pad, 'size_y', 0.0),
+             getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
+             getattr(pad, 'drill', 0.0),
+             tuple(pad.layers))
+            for fp in pcb_data.footprints.values()
+            for pad in fp.pads
+            if pad.net_id != 0
+        )
+        _pkey = (config.grid_step, tuple(config.layers), config.track_width,
+                 config.clearance, hash(_pad_digest), len(_pad_digest))
+        _pmemo = getattr(pcb_data, '_blockid_pads_memo', None)
+        if _pmemo is not None and _pmemo[0] == _pkey:
+            pads_all = _pmemo[1]
+        else:
+            pad_rows = []
+            for ref, footprint in pcb_data.footprints.items():
+                for pad in footprint.pads:
+                    if pad.net_id == 0:
+                        continue
+                    gx, gy = coord.to_grid(pad.global_x, pad.global_y)
+                    if hasattr(pad, 'size_x'):
+                        pad_half_x, pad_half_y = pad_rect_halfspan(pad)
+                    else:
+                        pad_half_x = pad_half_y = 0.5
+                    ex_x = max(1, coord.to_grid_dist(pad_half_x + config.clearance + config.track_width / 2))
+                    ex_y = max(1, coord.to_grid_dist(pad_half_y + config.clearance + config.track_width / 2))
+                    if pad.drill and pad.drill > 0:
+                        mask = (1 << num_layers) - 1  # through-hole: all layers
+                    else:
+                        mask = 0
+                        for layer_name in pad.layers:
+                            if layer_name in layer_map:
+                                mask |= 1 << layer_map[layer_name]
+                    if mask:
+                        pad_rows.append((gx, gy, ex_x, ex_y, pad.net_id, mask))
+            pads_all = (np.asarray(pad_rows, dtype=np.int64) if pad_rows
+                        else np.empty((0, 6), dtype=np.int64))
+            pcb_data._blockid_pads_memo = (_pkey, pads_all)
         pcb_data._blockid_geom_memo = (_gkey, segs_all, vias_all, pads_all)
 
     segs = segs_all[segs_all[:, 5] != current_net_id] if len(segs_all) \
@@ -2711,14 +2756,28 @@ def _probe_route_with_frontier_once(
     # min_layer_cost), burning the full 1.5M iteration budget. Similarly,
     # fine-grid local rescue windows carry dense proximity/fragility fields
     # where greedy directional A* is much faster and cleaner.
+    _supports_w_bidir = bool(getattr(router, 'supports_weighted_bidir', False))
     _bidir_eff_lc = (
         _effective_layer_costs(pcb_data, config, current_net_id)
         if pcb_data is not None else list(config.get_layer_costs())
     )
     _bidir_pos_lc = [c for c in _bidir_eff_lc if c >= 0]
+    _bidir_pos_min = min(_bidir_pos_lc) if _bidir_pos_lc else 1000
+    _bidir_pos_max = max(_bidir_pos_lc) if _bidir_pos_lc else 1000
     _bidir_weighted_nonuniform = (
         float(getattr(config, 'heuristic_weight', 1.0) or 1.0) > 1.0
         and len(set(_bidir_pos_lc)) > 1
+    )
+    # Strong ref-plane layer-cost ratio (>1.5x, e.g. 3.5x poured GND plane) in
+    # weighted greedy mode can cause bidirectional search to meet early on the
+    # 3.5x plane before a 0-via 1.0x detour finishes, adding vias/splitting pours.
+    # Directional A* (now accelerated by Rust 64x64 BitsetReachability at 8k iters)
+    # preserves 0-via planar routing there; mild non-uniformity (<=1.5x), uniform,
+    # and admissible (h_weight <= 1.0) searches use fixed weighted route_bidirectional.
+    _bidir_steep_plane_weighted = (
+        float(getattr(config, 'heuristic_weight', 1.0) or 1.0) > 1.0
+        and _bidir_pos_min > 0
+        and _bidir_pos_max > _bidir_pos_min * 1.5
     )
     _use_bidir = (
         hasattr(router, 'route_bidirectional')
@@ -2752,7 +2811,20 @@ def _probe_route_with_frontier_once(
             else (full_iters < _dyn_base)
         )
         if _bidir_exhausted:
-            _diag(f"{print_prefix}Bidirectional search exhausted open set ({full_iters} < {_dyn_base}); skipping redundant fallback")
+            if _symmetric_search or not second_reached_max:
+                _diag(f"{print_prefix}Bidirectional search exhausted open set ({full_iters} < {_dyn_base}); skipping redundant fallback")
+                fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+            # Asymmetric graph (e.g. blocked target where forward cannot enter
+            # target, but reverse search seeded at target can leave it): skip
+            # redundant forward search and fall straight to reverse retry.
+            _diag(f"{print_prefix}Bidirectional search exhausted forward-legal graph ({full_iters}); trying asymmetric {second_label} fallback...")
+            first_reached_max = False
+        # When the requested budget + ceiling does not exceed the probe cap
+        # already spent in both directions, re-running directional probes is
+        # an exact duplicate of the failed probes above.
+        _dyn_ceil = int(_dyn_kw.get('max_iterations_ceiling', 0) or 0)
+        if max(_dyn_base, _dyn_ceil) <= probe_iterations:
             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
         _diag(f"{print_prefix}Bidirectional search hit budget ({full_iters} >= {_dyn_base}); continuing with directional fallback...")
@@ -3828,11 +3900,34 @@ def _rung_search_pair(config, pcb_data):
 
 def _edge_span_mm(sources, targets, grid_step):
     """Min source->target span (mm): a cheap 'is this a short escape vs a trunk' proxy."""
-    best = float('inf')
+    if len(sources) == 0 or len(targets) == 0:
+        return float('inf')
+    if len(sources) * len(targets) > 256:
+        # Keep larger array on outer chunked axis (256 rows at a time -> <= 512 KB temp)
+        a, b = (sources, targets) if len(sources) >= len(targets) else (targets, sources)
+        ba = np.asarray([(p[0], p[1]) for p in b], dtype=np.float64)
+        best_sq = float('inf')
+        _BCHUNK = 256
+        for _i in range(0, len(a), _BCHUNK):
+            aa = np.asarray([(p[0], p[1]) for p in a[_i:_i + _BCHUNK]], dtype=np.float64)
+            for _j in range(0, len(ba), _BCHUNK):
+                bb = ba[_j:_j + _BCHUNK]
+                dx = aa[:, 0:1] - bb[None, :, 0]
+                dy = aa[:, 1:2] - bb[None, :, 1]
+                cur = float(np.min(dx * dx + dy * dy))
+                if cur < best_sq:
+                    best_sq = cur
+        return math.sqrt(best_sq) * grid_step
+    best_sq = float('inf')
     for s in sources:
+        sx, sy = float(s[0]), float(s[1])
         for t in targets:
-            best = min(best, math.hypot(s[0] - t[0], s[1] - t[1]))
-    return best * grid_step
+            dx = sx - float(t[0])
+            dy = sy - float(t[1])
+            d2 = dx * dx + dy * dy
+            if d2 < best_sq:
+                best_sq = d2
+    return math.sqrt(best_sq) * grid_step
 
 
 def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
@@ -6164,6 +6259,71 @@ def _route_multipoint_main_impl(
     }
 
 
+def _add_segment_tap_points_incremental(
+    tap_points: dict,
+    segments: List[Segment],
+    coord: GridCoord,
+    layer_map: dict,
+    num_layers: int,
+    vias: List = None,
+) -> bool:
+    """Incrementally add grid tap points for `segments` and `vias` into `tap_points`.
+
+    Returns True iff any new key was inserted into `tap_points`.
+    """
+    changed = False
+    to_grid = coord.to_grid
+    to_float = coord.to_float
+    grid_step = coord.grid_step
+    for seg in segments:
+        layer_idx = layer_map.get(seg.layer, 0)
+        sx = seg.start_x
+        sy = seg.start_y
+        dx = seg.end_x - sx
+        dy = seg.end_y - sy
+        length = (dx*dx + dy*dy) ** 0.5
+
+        if length < 0.001:
+            gx, gy = to_grid(sx, sy)
+            key = (gx, gy, layer_idx)
+            if key not in tap_points:
+                tap_points[key] = (sx, sy)
+                changed = True
+        else:
+            g0 = to_grid(sx, sy)
+            g1 = to_grid(seg.end_x, seg.end_y)
+            gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
+            f0, f1 = to_float(*g0), to_float(*g1)
+            if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
+                    and abs(sx - f0[0]) <= 1e-6
+                    and abs(sy - f0[1]) <= 1e-6
+                    and abs(seg.end_x - f1[0]) <= 1e-6
+                    and abs(seg.end_y - f1[1]) <= 1e-6):
+                num_steps = max(1, abs(gdx), abs(gdy))
+            else:
+                num_steps = max(1, int(length / grid_step))
+            for i in range(num_steps + 1):
+                t = i / num_steps
+                x = sx + t * dx
+                y = sy + t * dy
+                gx, gy = to_grid(x, y)
+                key = (gx, gy, layer_idx)
+                if key not in tap_points:
+                    tap_points[key] = (x, y)
+                    changed = True
+
+    if vias:
+        for via in vias:
+            gx, gy = to_grid(via.x, via.y)
+            vx, vy = via.x, via.y
+            for layer_idx in range(num_layers):
+                key = (gx, gy, layer_idx)
+                if key not in tap_points:
+                    tap_points[key] = (vx, vy)
+                    changed = True
+    return changed
+
+
 def get_all_segment_tap_points(
     segments: List[Segment],
     coord: GridCoord,
@@ -6180,63 +6340,10 @@ def get_all_segment_tap_points(
     Vias are added on ALL layers (they connect all copper layers).
     Sorted by grid coordinates for deterministic iteration.
     """
-    # Use dict keyed by (gx, gy, layer_idx) to deduplicate while keeping original coords
-    tap_points = {}  # (gx, gy, layer_idx) -> (orig_x, orig_y)
+    tap_points = {}
     layer_map = build_layer_map(layer_names)
-
-    for seg in segments:
-        layer_idx = layer_map.get(seg.layer, 0)
-
-        # Sample points along the segment at grid resolution
-        dx = seg.end_x - seg.start_x
-        dy = seg.end_y - seg.start_y
-        length = (dx*dx + dy*dy) ** 0.5
-
-        if length < 0.001:
-            # Point segment
-            gx, gy = coord.to_grid(seg.start_x, seg.start_y)
-            key = (gx, gy, layer_idx)
-            if key not in tap_points:
-                tap_points[key] = (seg.start_x, seg.start_y)
-        else:
-            # #1291: an axial or 45-degree segment between grid points is
-            # sampled once per cell it crosses, each sample on its cell's grid
-            # point. The length-based count below spaced its samples off grid
-            # (every diagonal; an axial span whose float length fell just
-            # under a whole number of steps), and a route tapping one welded
-            # in through a 35-71 um T stub KiCad reports as track_dangling.
-            # Other copper (off grid, any angle) keeps that count unchanged.
-            g0 = coord.to_grid(seg.start_x, seg.start_y)
-            g1 = coord.to_grid(seg.end_x, seg.end_y)
-            gdx, gdy = g1[0] - g0[0], g1[1] - g0[1]
-            f0, f1 = coord.to_float(*g0), coord.to_float(*g1)
-            if ((gdx == 0 or gdy == 0 or abs(gdx) == abs(gdy))
-                    and abs(seg.start_x - f0[0]) <= 1e-6
-                    and abs(seg.start_y - f0[1]) <= 1e-6
-                    and abs(seg.end_x - f1[0]) <= 1e-6
-                    and abs(seg.end_y - f1[1]) <= 1e-6):
-                num_steps = max(1, abs(gdx), abs(gdy))
-            else:
-                num_steps = max(1, int(length / coord.grid_step))
-            for i in range(num_steps + 1):
-                t = i / num_steps
-                x = seg.start_x + t * dx
-                y = seg.start_y + t * dy
-                gx, gy = coord.to_grid(x, y)
-                key = (gx, gy, layer_idx)
-                if key not in tap_points:
-                    tap_points[key] = (x, y)
-
-    # Add vias on ALL layers (vias connect all copper layers)
-    if vias:
-        for via in vias:
-            gx, gy = coord.to_grid(via.x, via.y)
-            for layer_idx in range(len(layer_names)):
-                key = (gx, gy, layer_idx)
-                if key not in tap_points:
-                    tap_points[key] = (via.x, via.y)
-
-    # Return sorted list for deterministic iteration
+    _add_segment_tap_points_incremental(
+        tap_points, segments, coord, layer_map, len(layer_names), vias=vias)
     return sorted([(gx, gy, layer_idx, ox, oy)
                    for (gx, gy, layer_idx), (ox, oy) in tap_points.items()])
 
@@ -6467,6 +6574,14 @@ def _route_multipoint_taps_impl(
     # Get the current segments (which may have meanders from length matching)
     all_segments = list(main_result['new_segments'])
     all_vias = list(main_result.get('new_vias', []))
+    _tap_layer_map = build_layer_map(config.layers)
+    _incr_seg_taps = {}
+    _incr_via_taps = {}
+    _incr_seg_n = 0
+    _incr_via_n = 0
+    _incr_sorted_taps = []
+    _incr_base_sources = []
+    _incr_base_map = {}
 
     coord = GridCoord(config.grid_step)
     layer_names = config.layers
@@ -6683,11 +6798,53 @@ def _route_multipoint_taps_impl(
         # Get target pad coordinates
         tgt_x, tgt_y = tgt_pad[3], tgt_pad[4]
 
-        # Get ALL points along existing segments and vias as potential tap sources
-        # The router will find the shortest path from ANY of these points
-        # Vias are included on ALL layers since they connect all copper layers
-        all_tap_points = get_all_segment_tap_points(
-            all_segments, coord, layer_names, vias=all_vias)
+        # Incrementally update tap points along newly added segments/vias
+        # (bit-identical to get_all_segment_tap_points, avoiding O(N^2) rescanning
+        # on 100+ pad nets).
+        if len(all_segments) < _incr_seg_n or len(all_vias) < _incr_via_n:
+            _incr_seg_taps.clear()
+            _incr_via_taps.clear()
+            _incr_seg_n = 0
+            _incr_via_n = 0
+            _incr_sorted_taps = []
+            _incr_base_sources = []
+            _incr_base_map = {}
+        if len(all_segments) > _incr_seg_n or len(all_vias) > _incr_via_n:
+            _seg_dirty = _add_segment_tap_points_incremental(
+                _incr_seg_taps,
+                all_segments[_incr_seg_n:],
+                coord,
+                _tap_layer_map,
+                len(layer_names),
+                vias=None,
+            ) if len(all_segments) > _incr_seg_n else False
+            _via_dirty = _add_segment_tap_points_incremental(
+                _incr_via_taps,
+                [],
+                coord,
+                _tap_layer_map,
+                len(layer_names),
+                vias=all_vias[_incr_via_n:],
+            ) if len(all_vias) > _incr_via_n else False
+            _incr_seg_n = len(all_segments)
+            _incr_via_n = len(all_vias)
+            if _seg_dirty or _via_dirty:
+                # Segment tap points strictly take precedence over vias (exact
+                # parity with get_all_segment_tap_points which scans all segments
+                # before any vias).
+                _merged_taps = dict(_incr_via_taps)
+                _merged_taps.update(_incr_seg_taps)
+                _incr_sorted_taps = sorted(
+                    [(gx, gy, layer_idx, ox, oy)
+                     for (gx, gy, layer_idx), (ox, oy) in _merged_taps.items()]
+                )
+                _incr_base_sources = [
+                    (gx, gy, layer_idx) for gx, gy, layer_idx, _, _ in _incr_sorted_taps
+                ]
+                _incr_base_map = {
+                    (gx, gy, layer_idx): (ox, oy, layer_names[layer_idx])
+                    for gx, gy, layer_idx, ox, oy in _incr_sorted_taps
+                }
 
         # Always include the designated source pad position as a potential source
         # This is critical for zone-connected pads that have no segments to them yet
@@ -6696,10 +6853,9 @@ def _route_multipoint_taps_impl(
         src_pad_obj = src_pad[5]
 
         # Build initial tap point map from segment/via tap points
-        if all_tap_points:
-            sources = [(gx, gy, layer_idx) for gx, gy, layer_idx, _, _ in all_tap_points]
-            tap_point_map = {(gx, gy, layer_idx): (ox, oy, layer_names[layer_idx])
-                            for gx, gy, layer_idx, ox, oy in all_tap_points}
+        if _incr_base_sources:
+            sources = list(_incr_base_sources)
+            tap_point_map = dict(_incr_base_map)
         else:
             sources = []
             tap_point_map = {}
@@ -6781,9 +6937,12 @@ def _route_multipoint_taps_impl(
                         _tset.add(_cell)
 
         # Mark source/target cells -- THIS edge's only (_SCOPE_OVERRIDES_NOTE).
-        obstacles.clear_source_target_cells()
-        for gx, gy, layer in sources + targets:
-            obstacles.add_source_target_cell(gx, gy, layer)
+        if hasattr(obstacles, 'set_source_target_cells_batch'):
+            obstacles.set_source_target_cells_batch(sources + targets)
+        else:
+            obstacles.clear_source_target_cells()
+            for gx, gy, layer in sources + targets:
+                obstacles.add_source_target_cell(gx, gy, layer)
 
         # Add allowed cells around target to escape blocked areas
         allow_radius = 5
@@ -6792,10 +6951,14 @@ def _route_multipoint_taps_impl(
                                    tgt_gx + allow_radius, tgt_gy + allow_radius)  # #800
 
         # Check which proximity zones the endpoints are in for precise heuristic estimate
-        src_in_stub = any(obstacles.get_stub_proximity_cost(gx, gy) > 0 for gx, gy, _ in sources)
-        src_in_bga = any(obstacles.is_in_bga_proximity(gx, gy) for gx, gy, _ in sources)
-        tgt_in_stub = any(obstacles.get_stub_proximity_cost(gx, gy) > 0 for gx, gy, _ in targets)
-        tgt_in_bga = any(obstacles.is_in_bga_proximity(gx, gy) for gx, gy, _ in targets)
+        if hasattr(obstacles, 'check_zones_batch'):
+            src_in_stub, src_in_bga = obstacles.check_zones_batch(sources)
+            tgt_in_stub, tgt_in_bga = obstacles.check_zones_batch(targets)
+        else:
+            src_in_stub = any(obstacles.get_stub_proximity_cost(gx, gy) > 0 for gx, gy, _ in sources)
+            src_in_bga = any(obstacles.is_in_bga_proximity(gx, gy) for gx, gy, _ in sources)
+            tgt_in_stub = any(obstacles.get_stub_proximity_cost(gx, gy) > 0 for gx, gy, _ in targets)
+            tgt_in_bga = any(obstacles.is_in_bga_proximity(gx, gy) for gx, gy, _ in targets)
         prox_h_cost = config.get_proximity_heuristic_for_zones(src_in_stub, src_in_bga, tgt_in_stub, tgt_in_bga)
         router.set_proximity_heuristic_cost(prox_h_cost)
         if config.verbose:
@@ -7396,10 +7559,17 @@ def _path_to_segments_vias(
     merge_start = merge_end = False
     start_knee = end_knee = None
     if pcb_data is not None and not getattr(config, 'plan_probe', False):
-        merge_start, start_knee = _snap_terminal_octolinear_entry(
-            path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
-        merge_end, end_knee = _snap_terminal_octolinear_entry(
-            path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
+        _prev_fsa_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+        try:
+            if not _prev_fsa_trust:
+                _foreign_seg_arrays(pcb_data, layer_names[path_start[2]])
+                pcb_data._foreign_seg_arr_trust = True
+            merge_start, start_knee = _snap_terminal_octolinear_entry(
+                path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
+            merge_end, end_knee = _snap_terminal_octolinear_entry(
+                path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
+        finally:
+            pcb_data._foreign_seg_arr_trust = _prev_fsa_trust
 
     # Add connecting segment from original start to first path point if needed
     # (skipped when merged; if a 45-deg knee was solved, emit orig -> knee)
