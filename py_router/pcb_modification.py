@@ -6408,6 +6408,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         route_multiterminal_hop as _route_mt_hop,
         absorb_th_pad_via_leaves as _absorb_th_leaves,
         consolidate_close_same_net_vias as _consolidate_close_vias,
+        flatten_via_branches as _flatten_via_branches,
     )
 
     tol = COINCIDENCE_TOL
@@ -6512,9 +6513,20 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         # (e.g. F.Cu -> B.Cu GND pour), which slices return paths and can starve TH thermals.
         if dst_poured:
             return False
-        # Strictly obey layer_costs: never push copper onto a higher-cost layer.
+        # Moving to a higher-cost layer (e.g. F.Cu -> B.Cu under default 2L [1.0, 3.0]):
+        # - Strictly veto if L_dst carries any pour polygon on the board OR has an
+        #   explicit steep user penalty (> 3.5x, e.g. --layer-costs 1 10 / 1 10000).
+        # - On unpoured boards with mild default cost (<= 3.5x), accept whenever
+        #   eliminating n_vias_saved vias strictly beats the weighted length delta!
         if c_dst > c_src + 1e-9:
-            return False
+            if c_dst > 3.5 + 1e-9 or bool(pour_polys_by_layer.get(L_dst)):
+                return False
+            cost_delta = c_dst * cand_len - c_src * old_len
+            if cost_delta > n_vias_saved * max(0.0, via_cost_mm) * 0.90 + 1e-6:
+                return False
+            if n_vias_saved >= 2:
+                return cand_len <= max(old_len * 1.65 + 6.5, 11.0)
+            return cand_len <= old_len * 1.45 + 5.0
         if c_dst < c_src - 1e-9 or (src_poured and not dst_poured):
             # Moving OFF a higher-cost or poured plane region (e.g. B.Cu -> F.Cu):
             # double win (fewer vias + cleaner ground plane); allow wider detour
@@ -6523,16 +6535,14 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                 return cand_len <= max(old_len * 1.85 + 7.5, 11.0)
             return cand_len <= old_len * 1.65 + 4.0
         # Equal-cost layers with no pour-plane violation:
-        # On 2-layer boards without explicit pours/costs, still keep B.Cu clean:
-        # never push a 1-via F.Cu->B.Cu TH-pad run onto B.Cu, and cap 2-via
-        # B.Cu->F.Cu->B.Cu hop collapses to short local spans (<= 6.5mm).
-        if len(copper_layers) == 2 and L_src == 'F.Cu' and L_dst == 'B.Cu':
+        # Only restrict 2L F.Cu -> B.Cu when B.Cu actually carries a pour plane.
+        if len(copper_layers) == 2 and L_src == 'F.Cu' and L_dst == 'B.Cu' and bool(pour_polys_by_layer.get('B.Cu')):
             if n_vias_saved < 2:
                 return False
             return cand_len <= min(6.5, old_len * 1.25 + 1.0)
         if n_vias_saved >= 2 and old_len <= 5.0 and not dst_poured:
             return cand_len <= old_len * 1.65 + 5.0
-        return cand_len <= old_len * 1.45 + 3.0
+        return cand_len <= old_len * 1.45 + 4.0
 
     def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len,
                                   src_poured=None, dst_poured=None):
@@ -6541,7 +6551,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         exact clears() kernel afterward."""
         import heapq
         span = math.hypot(ptB[0] - ptA[0], ptB[1] - ptA[1])
-        if span < 0.15 or span > 32.0:
+        if span < 0.15 or span > 45.0:
             return None
         c_src = layer_cost_map.get(L_src, 1.0)
         c_dst = layer_cost_map.get(L_dst, 1.0)
@@ -6698,7 +6708,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
              else min(old_len * 1.65 + 5.0 if old_len <= 5.0 else old_len * 1.45 + 3.0,
                       old_len + 12.0)) / step
         )
-        max_exp = 2500 if down_cost else 1200
+        max_exp = 4500 if down_cost else 3500
         pq = [(oct_h(sg, gg), 0.0, sg, -1)]
         best_g = {sg: 0.0}
         came = {}
@@ -6915,6 +6925,33 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                    width=w, layer=layer, net_id=net_id))
             return out
 
+        def _resolve_dst_layer_width(_nid, _l_dst, _fallback_w):
+            """Resolve legal destination-layer track width (Codex R2 P1 #4):
+            respects config.get_net_track_width (netclass/power/coplanar/layer_widths)
+            and board_info.min_track_width so uphill/cross-layer moves never emit
+            undersized tracks on wider-floor layers."""
+            _w = float(_fallback_w or 0.0)
+            if config is not None:
+                if hasattr(config, 'get_net_track_width'):
+                    try:
+                        _ntw = float(config.get_net_track_width(_nid, _l_dst) or 0.0)
+                        if _ntw > _w:
+                            _w = _ntw
+                    except Exception:
+                        pass
+                _lw_map = getattr(config, 'layer_widths', None) or {}
+                _nlw_map = (getattr(config, 'net_layer_widths', None) or {}).get(_nid) or {}
+                _cpw_map = getattr(config, 'coplanar_layer_widths', None) or {}
+                _cpw_nets = getattr(config, 'coplanar_net_ids', None) or ()
+                for _cand_w in (_nlw_map.get(_l_dst), _lw_map.get(_l_dst),
+                                _cpw_map.get(_l_dst) if _nid in _cpw_nets else None):
+                    if _cand_w and float(_cand_w) > _w:
+                        _w = float(_cand_w)
+            _b_min_tw = float(getattr(board_info, 'min_track_width', 0.0) or 0.0) if board_info is not None else 0.0
+            if _b_min_tw > _w:
+                _w = _b_min_tw
+            return _w
+
         def _same_net_clean(cand_segs, dst_segs, anchor_pts):
             """Ensure new segments on L_dst don't cross or overlap non-incident
             same-net copper on L_dst (avoids creating closed loops)."""
@@ -6967,7 +7004,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         def _via_support_ok(trial_segs, trial_vias, net_pads, before_sup):
             for v in trial_vias:
                 b = before_sup.get(id(v), 0)
-                if b < 2:
+                if b < 1:
                     continue
                 span, fixed, by_seg = via_support_parts(v, trial_segs, net_pads, [], copper_layers)
                 if len(span) < 2:
@@ -7246,9 +7283,12 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 via_stitches.append((v.x, v.y, near_eps[0][1][0], near_eps[0][1][1],
                                                      near_eps[0][2]))
 
-                        # Build candidate segment lists on L_dst
+                        # Build candidate segment lists on L_dst (Codex R2 P1 #4:
+                        # enforce legal destination-layer width incl. power/netclass/layer_widths)
                         candidates = []
-                        max_w = max((s.width for s in comp), default=0.2)
+                        max_w = _resolve_dst_layer_width(
+                            net_id, L_dst, max((s.width for s in comp), default=0.2)
+                        )
                         anchor_pts = [via_anchor[id(v)] for v in v_touch] + [
                             (p.global_x, p.global_y) for p in p_touch
                         ]
@@ -7274,7 +7314,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             exact_segs = [
                                 Segment(start_x=s.start_x, start_y=s.start_y,
                                         end_x=s.end_x, end_y=s.end_y,
-                                        width=s.width, layer=L_dst, net_id=net_id)
+                                        width=max(s.width, max_w), layer=L_dst, net_id=net_id)
                                 for s in comp
                             ]
                             for sx0, sy0, sx1, sy1, sw in via_stitches:
@@ -7292,7 +7332,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             exact_segs = [
                                 Segment(start_x=s.start_x, start_y=s.start_y,
                                         end_x=s.end_x, end_y=s.end_y,
-                                        width=s.width, layer=L_dst, net_id=net_id)
+                                        width=max(s.width, max_w), layer=L_dst, net_id=net_id)
                                 for s in comp
                             ]
                             for sx0, sy0, sx1, sy1, sw in via_stitches:
@@ -7455,6 +7495,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         _th_h, _th_v, _th_nets, _th_bcu = _absorb_th_leaves(
             pcb_data,
             scope_net_ids=scope_net_ids,
+            layer_width_fn=_resolve_dst_layer_width,
             max_passes=max_rounds,
             zoned_nets=zoned_nets,
             skip_set=skip_set,
@@ -7496,6 +7537,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             pcb_data,
             scope_net_ids=scope_net_ids,
             layer_cost_map=layer_cost_map,
+            pour_polys_by_layer=pour_polys_by_layer,
             via_cost_mm=via_cost_mm,
             max_passes=max_rounds,
             zoned_nets=zoned_nets,
@@ -7529,6 +7571,91 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         vias_total += _cv_v
         nets_changed.update(_cv_nets)
         saved_bcu_mm += _cv_bcu
+
+        # Post-hop via-economy Pass C: flatten multi-segment via-bearing branches
+        # directly onto a single compatible unpoured layer, bypassing intermediate vias
+        _fb_h, _fb_v, _fb_nets, _fb_bcu = _flatten_via_branches(
+            pcb_data,
+            scope_net_ids=scope_net_ids,
+            layer_cost_map=layer_cost_map,
+            layer_width_fn=_resolve_dst_layer_width,
+            via_cost_mm=via_cost_mm,
+            max_passes=min(max_rounds, 6),
+            zoned_nets=zoned_nets,
+            skip_set=skip_set,
+            copper_layers=copper_layers,
+            allowed_set=allowed_set,
+            keep_input_copper=keep_input_copper,
+            routed_seg_ids=routed_seg_ids,
+            routed_via_ids=routed_via_ids,
+            board_seg_to_wl=board_seg_to_wl,
+            board_via_to_wl=board_via_to_wl,
+            removed_routed_seg_ids=removed_routed_seg_ids,
+            removed_routed_via_ids=removed_routed_via_ids,
+            orig_segs_to_remove=orig_segs_to_remove,
+            orig_vias_to_remove=orig_vias_to_remove,
+            added_all=added_all,
+            tol=tol,
+            locked_fn=_locked,
+            clears_fn=clears,
+            same_net_clean_fn=_same_net_clean,
+            segs_overlap_pour_fn=_segs_overlap_pour,
+            pt_in_pour_fn=_pt_in_pour,
+            pour_polys_by_layer=pour_polys_by_layer,
+            local_route_fn=_local_single_layer_route,
+            octolinear_bends_fn=_octolinear_bends,
+            pts_to_segs_fn=_pts_to_segs,
+            soft_joint_pairs_fn=_soft_joint_pairs,
+            dangling_end_count_fn=_dangling_end_count,
+            via_support_ok_fn=_via_support_ok,
+            invalidate_caches_fn=_invalidate_caches,
+        )
+        hops_total += _fb_h
+        vias_total += _fb_v
+        nets_changed.update(_fb_nets)
+        saved_bcu_mm += _fb_bcu
+
+        # Follow-up pass: if Pass B or C freed vias, run one more TH-leaf cleanup
+        if (_cv_v + _fb_v) > 0 and max_rounds > 1:
+            _th2_h, _th2_v, _th2_nets, _th2_bcu = _absorb_th_leaves(
+                pcb_data,
+                scope_net_ids=scope_net_ids,
+                layer_width_fn=_resolve_dst_layer_width,
+                max_passes=min(max_rounds, 4),
+                zoned_nets=zoned_nets,
+                skip_set=skip_set,
+                copper_layers=copper_layers,
+                allowed_set=allowed_set,
+                keep_input_copper=keep_input_copper,
+                routed_seg_ids=routed_seg_ids,
+                routed_via_ids=routed_via_ids,
+                board_seg_to_wl=board_seg_to_wl,
+                board_via_to_wl=board_via_to_wl,
+                removed_routed_seg_ids=removed_routed_seg_ids,
+                removed_routed_via_ids=removed_routed_via_ids,
+                orig_segs_to_remove=orig_segs_to_remove,
+                orig_vias_to_remove=orig_vias_to_remove,
+                added_all=added_all,
+                tol=tol,
+                locked_fn=_locked,
+                clears_fn=clears,
+                same_net_clean_fn=_same_net_clean,
+                cost_accepts_fn=_cost_accepts,
+                segs_overlap_pour_fn=_segs_overlap_pour,
+                pt_in_pour_fn=_pt_in_pour,
+                pour_polys_by_layer=pour_polys_by_layer,
+                local_route_fn=_local_single_layer_route,
+                octolinear_bends_fn=_octolinear_bends,
+                pts_to_segs_fn=_pts_to_segs,
+                soft_joint_pairs_fn=_soft_joint_pairs,
+                dangling_end_count_fn=_dangling_end_count,
+                via_support_ok_fn=_via_support_ok,
+                invalidate_caches_fn=_invalidate_caches,
+            )
+            hops_total += _th2_h
+            vias_total += _th2_v
+            nets_changed.update(_th2_nets)
+            saved_bcu_mm += _th2_bcu
 
         # Cancel transient segments added in an earlier hop and removed in a later hop (Codex #2)
         if removed_routed_seg_ids and added_all:
