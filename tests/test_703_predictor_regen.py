@@ -438,7 +438,8 @@ EXPECTED = {
                # 2026-10-07 (#1159 at-rule neck): 32/303.46/201 -> 36/318.64/182
                # 2026-10-07 (#1186 T by distance): copper 318.64 -> 318.69
                # 2026-10-16 (unblock via taken back): 36/318.69/182 -> 32/311.88/188
-               'quality': {'vias': 38, 'copper_mm': 345.07, 'segments': 231}},
+               # 2026-12-19 (Wave 6 via-economy + shape): 38/345.07/231 -> 30/387.28/237
+               'quality': {'vias': 30, 'copper_mm': 387.28, 'segments': 237}},
         predictors={
             'crossings': 53, 'hpwl': 253.98092000000003,
             'halo': 127.48707486477095, 'overlap_area': 1.1400451712000104,
@@ -458,7 +459,8 @@ EXPECTED = {
                # 2026-09-15 (#908 Phase 3 lift): 37/363.0/292 -> 38/361.26/296
                # 2026-09-16 (#958 fine-pitch tie guard): segs 296 -> 302
                # 2026-10-20 (#1291 tap grid): copper 348.89 -> 348.91
-               'quality': {'vias': 35, 'copper_mm': 339.43, 'segments': 223}},
+               # 2026-12-19 (Wave 6 via-economy + shape): 35/339.43/223 -> 28/360.36/218
+               'quality': {'vias': 28, 'copper_mm': 360.36, 'segments': 218}},
         predictors={
             'crossings': 50, 'hpwl': 252.34828000000005,
             'halo': 130.46454030971682, 'overlap_area': 1.1400451712000104,
@@ -521,7 +523,8 @@ EXPECTED = {
                #   35/362.65/293 (the only row whose copper moved, -0.10mm)
                # 2026-10-07 (#1181 filled interior): 33/347.97/225 -> 28/335.22/207
                # 2026-10-16 (#1266 graphic copper gated): -> 29/343.2/178
-               'quality': {'vias': 33, 'copper_mm': 355.68, 'segments': 214}},
+               # 2026-12-19 (Wave 6 via-economy + shape): 33/355.68/214 -> 28/342.71/226
+               'quality': {'vias': 28, 'copper_mm': 342.71, 'segments': 226}},
         predictors={
             'crossings': 27, 'hpwl': 258.97183999999993,
             'halo': 110.30795292456104, 'overlap_area': 1.0,
@@ -548,8 +551,9 @@ EXPECTED = {
                # the same change leave this row alone.
                # 2026-10-07 (#1161 web polygon): copper 2864.97 -> 2866.22
                # 2026-10-20 (#1291 tap grid): 2866.22/845 -> 2866.21/844
-               'quality': {'vias': 163, 'copper_mm': 2883.98,
-                           'segments': 1000}},
+               # 2026-12-19 (Wave 6 via-economy + shape): 163/2883.98/1000 -> 134/3283.37/1002
+               'quality': {'vias': 134, 'copper_mm': 3283.37,
+                           'segments': 1002}},
         predictors={
             'crossings': 300, 'hpwl': 2504.4400000000014,
             'halo': 297.4273114820511, 'overlap_area': 1.7621459846850488e-13,

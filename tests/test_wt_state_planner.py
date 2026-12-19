@@ -751,9 +751,10 @@ def test_blocker_rip_protects_state_diff_pairs_and_auto_length_matched():
     p6a = _mk_pad('U11', '1', 10.0, 5.0, 6)
     p6b = _mk_pad('U12', '1', 14.0, 5.0, 6)
     # Unprotected net 7 (DQ0) — must NOT be matched by 'DQ[^0]' or 'DQ?'
-    p7a = _mk_pad('U13', '1', 10.0, 4.0, 7)
-    p7b = _mk_pad('U14', '1', 10.0, 6.0, 7)
-    s7 = Segment(10.0, 4.0, 10.0, 6.0, 0.2, 'F.Cu', 7)
+    # Placed clear of net 1's (5,5)-(15,5) gap so gap-crossing blocker-rip does not rip it.
+    p7a = _mk_pad('U13', '1', 10.0, 14.0, 7)
+    p7b = _mk_pad('U14', '1', 10.0, 16.0, 7)
+    s7 = Segment(10.0, 14.0, 10.0, 16.0, 0.2, 'F.Cu', 7)
 
     pcb = PCBData(
         board_info=bi,

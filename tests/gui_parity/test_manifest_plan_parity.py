@@ -885,9 +885,13 @@ BGA_CLI_ONLY = {f: ROUTE_CLI_ONLY[f] for f in ('--enable-used-layers',
 # _set_control learned to set a RadioBox by label and the reset restored it.
 BGA_KNOWN_GAPS = {}
 
-QFN_CLI_ONLY = {f: ROUTE_CLI_ONLY[f] for f in ('--enable-used-layers',
-                                               '--keep-thermal', '--output',
-                                               '--strict-sizes')}
+QFN_CLI_ONLY = dict(
+    {f: ROUTE_CLI_ONLY[f] for f in ('--enable-used-layers',
+                                    '--keep-thermal', '--output',
+                                    '--strict-sizes')},
+    **{'--method': "selects the CLI radial QFN lattice solver (legacy|lattice|auto) "
+                   "for multi-layer boards; the GUI fanout panel invokes "
+                   "generate_qfn_fanout directly. CLI-only by design."})
 # (--layer left this list when the QFN panel got its escape-layer choice: item
 # 0 is the part's mounted layer, the CLI's omitted flag, which is all the
 # panel could route on before.)

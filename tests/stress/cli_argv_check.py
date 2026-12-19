@@ -356,6 +356,8 @@ REFUSAL_SITES = {
         'if args.component not in pcb_data.footprints':
             ('board', "the board's footprint references"),
         'if _single': ('board', "the part's pads (#1195: not a QFN/QFP)"),
+        "if _req_method == 'lattice'": (
+            'board', "depends on the board's copper layer count and project rules for --method lattice"),
         'call:finish_design_rules': ('after the run', '--strict-sizes: exit 3 after routing'),
     },
     'place_fanout_clearance.py': {
