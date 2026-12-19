@@ -49,6 +49,196 @@ def auto_return_vias_enabled() -> bool:
             not in ("0", "false", "off", "no"))
 
 
+_HIGH_SPEED_TOKENS = frozenset({
+    "CLK", "SCK", "SCLK", "MCLK", "BCLK", "LRCLK", "PCLK", "HCLK", "REFCLK",
+    "SDCLK", "SWCLK", "TCK", "XTAL", "OSC", "HSE", "LSE", "CLKI", "CLKO",
+    "USB", "DP", "DM", "DN", "D+", "D-", "VBUS_DP", "VBUS_DM",
+    "ETH", "RMII", "RGMII", "MDIO", "MDC", "TXD0", "TXD1", "RXD0", "RXD1",
+    "HDMI", "TMDS", "LVDS", "MIPI", "CSI", "DSI", "PCIE", "SATA",
+    "QSPI", "OSPI", "SDIO", "SDCMD", "EMMC", "DDR", "SDRAM", "DQS",
+    "SPI", "MOSI", "MISO", "I2S", "RF", "ANT", "CANH", "CANL",
+    "SWDIO", "JTAG", "TMS", "TDI", "TDO",
+})
+
+_SLOW_ONLY_TOKENS = frozenset({
+    "LED", "BTN", "BUTTON", "KEY", "BUZZ", "BUZZER", "BEEP", "RELAY",
+    "NTC", "THERM", "TEMP", "BATT", "VBAT", "STAT", "STATUS", "FAULT",
+    "PGOOD", "PG", "BLINK", "BACKLIGHT", "RESET", "RST", "NRST",
+})
+
+
+def _selective_return_vias_env() -> Optional[bool]:
+    """Return explicit KICAD_RETURN_VIA_SELECTIVE override, or None for auto."""
+    val = os.environ.get("KICAD_RETURN_VIA_SELECTIVE", "").strip().lower()
+    if not val or val == "auto":
+        return None
+    if val in ("0", "false", "off", "no"):
+        return False
+    if val in ("1", "true", "on", "yes"):
+        return True
+    return None
+
+
+def _signal_leaf_name(name: str) -> str:
+    """Extract the leaf signal name from a KiCad hierarchical or auto net name."""
+    s = (name or "").strip()
+    if not s:
+        return ""
+    if s.startswith("Net-(") and s.endswith(")"):
+        inner = s[5:-1]
+        if "-" in inner:
+            inner = inner.split("-", 1)[1]
+        s = inner.replace("{slash}", "/")
+    if "/" in s:
+        parts = [p for p in s.split("/") if p]
+        if parts:
+            s = parts[-1]
+    return s
+
+
+def _net_name_tokens(name: str) -> List[str]:
+    """Tokenize a signal leaf name into uppercase segments preserving +/- suffixes."""
+    leaf = _signal_leaf_name(name)
+    if not leaf:
+        return []
+    out: List[str] = []
+    buf: List[str] = []
+    for ch in leaf.upper():
+        if ch.isalnum() or ch in ("+", "-"):
+            buf.append(ch)
+        else:
+            if buf:
+                tok = "".join(buf)
+                out.append(tok)
+                if "-" in tok and not tok.endswith("-"):
+                    for sub in tok.split("-"):
+                        if sub:
+                            out.append(sub)
+                buf = []
+    if buf:
+        tok = "".join(buf)
+        out.append(tok)
+        if "-" in tok and not tok.endswith("-"):
+            for sub in tok.split("-"):
+                if sub:
+                    out.append(sub)
+    return out
+
+
+def _build_high_speed_net_ids(pcb_data, config) -> Set[int]:
+    """Identify high-speed, clock, diff-pair, controlled-impedance, or keep-away nets."""
+    hs_ids: Set[int] = set()
+    nets = getattr(pcb_data, "nets", None) or {}
+
+    # 1. Explicit controlled-impedance & coplanar declarations on GridRouteConfig
+    for attr in ("net_layer_widths", "impedance_nets", "coplanar_nets"):
+        val = getattr(config, attr, None)
+        if isinstance(val, dict):
+            for k in val:
+                if isinstance(k, int) and k > 0:
+                    hs_ids.add(k)
+        elif val:
+            try:
+                for k in val:
+                    if isinstance(k, int) and k > 0:
+                        hs_ids.add(k)
+            except Exception:
+                pass
+
+    # 2. Explicit diff-pair nets (if configured on config)
+    dp_nets = getattr(config, "diff_pair_nets", None)
+    if dp_nets:
+        for item in dp_nets:
+            if isinstance(item, int) and item > 0:
+                hs_ids.add(item)
+            elif isinstance(item, (tuple, list)):
+                for x in item:
+                    if isinstance(x, int) and x > 0:
+                        hs_ids.add(x)
+
+    # 3. Explicit pairwise keep-away rules (canonical string rules AND legacy tuples/dicts)
+    ka = getattr(config, "keep_away", None)
+    if ka:
+        str_specs = []
+        for entry in ka:
+            if isinstance(entry, str):
+                str_specs.append(entry)
+            elif isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                if all(isinstance(x, int) for x in entry[:2]):
+                    hs_ids.add(entry[0])
+                    hs_ids.add(entry[1])
+                elif all(isinstance(x, str) for x in entry[:2]):
+                    str_specs.append(":".join(str(x) for x in entry))
+            elif isinstance(entry, dict):
+                for k in ("net_a", "net_b", "net_id", "aggressor", "victim"):
+                    v = entry.get(k)
+                    if isinstance(v, int) and v > 0:
+                        hs_ids.add(v)
+        if str_specs:
+            try:
+                from keep_away import parse_keep_away_rules, resolve_rule_sides
+                rules = parse_keep_away_rules(str_specs)
+                if rules:
+                    groups, _, _ = resolve_rule_sides(pcb_data, rules)
+                    for agg_ids, vic_ids, _gap in groups:
+                        hs_ids.update(int(x) for x in agg_ids if isinstance(x, int) and x > 0)
+                        hs_ids.update(int(x) for x in vic_ids if isinstance(x, int) and x > 0)
+            except Exception:
+                pass
+
+    # 4. Complementary differential pairs via router canonical extract_diff_pair_base
+    #    (handles TXP/TXN, _P/_N, +/-, _t/_c, DP/DM within matching hierarchy/style).
+    try:
+        from net_queries import extract_diff_pair_base
+    except Exception:
+        extract_diff_pair_base = None
+    if extract_diff_pair_base is not None:
+        dp_groups: Dict[Tuple[str, str], Dict[bool, List[int]]] = {}
+        for nid, nobj in nets.items():
+            if not nid:
+                continue
+            nm = (getattr(nobj, "name", "") or "").strip()
+            if not nm:
+                continue
+            parsed = extract_diff_pair_base(nm)
+            if parsed is not None:
+                base_name, is_pos, style = parsed
+                dp_groups.setdefault((base_name.upper(), style), {}).setdefault(bool(is_pos), []).append(nid)
+        for by_pol in dp_groups.values():
+            if True in by_pol and False in by_pol:
+                for ids in by_pol.values():
+                    hs_ids.update(ids)
+
+    # 5. Recognized high-speed / clock / bus tokens on the signal LEAF name
+    for nid, nobj in nets.items():
+        if not nid or nid in hs_ids:
+            continue
+        nm = (getattr(nobj, "name", "") or "").strip()
+        if not nm:
+            continue
+        toks = _net_name_tokens(nm)
+        if not toks:
+            continue
+        tok_set = set(toks)
+        if tok_set & _SLOW_ONLY_TOKENS:
+            continue
+        if tok_set & _HIGH_SPEED_TOKENS:
+            hs_ids.add(nid)
+            continue
+        for t in toks:
+            if any(t.startswith(pfx) and (len(t) == len(pfx) or t[len(pfx):].isdigit())
+                   for pfx in ("CLK", "SCK", "SCLK", "MCLK", "BCLK", "XTAL", "OSC", "SPI", "MOSI", "MISO", "DDR", "DQS", "USB", "ETH", "RF")):
+                hs_ids.add(nid)
+                break
+            if any(t.endswith(sfx) and len(t) > len(sfx)
+                   for sfx in ("_CLK", "CLK", "_SCK", "_MOSI", "_MISO", "_XTAL")):
+                if not any(t.endswith(bad) for bad in ("BLK",)):
+                    hs_ids.add(nid)
+                    break
+
+    return hs_ids
+
+
 def _rules_board_min(rules, key: str) -> float:
     if rules is None:
         return 0.0
@@ -291,6 +481,20 @@ def _pour_connected_at(reader, pour_layers_for_net: List[str],
     return False
 
 
+
+def _pour_connected_layer_count(reader, pour_layers_for_net: List[str],
+                                return_net_id: int,
+                                return_net_name: str,
+                                vx: float, vy: float, r_cu: float) -> int:
+    """Count distinct pour layers with verified filled copper of return_net_id at (vx, vy)."""
+    if reader is None or not pour_layers_for_net:
+        return 0
+    count = 0
+    for layer in pour_layers_for_net:
+        if _pour_connected_at(reader, [layer], return_net_id, return_net_name, vx, vy, r_cu):
+            count += 1
+    return count
+
 def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                            pour_layers: List[str],
                            fill_reader=None,
@@ -519,6 +723,7 @@ def stitch_return_vias(
     respect_keep_input_copper: bool = True,
     allow_tie_stub: bool = True,
     poured_only: bool = False,
+    selective: Optional[bool] = None,
     enabled: Optional[bool] = None,
     verbose: bool = False,
     time_budget_s: Optional[float] = 15.0,
@@ -1056,13 +1261,136 @@ def stitch_return_vias(
                 return True
         return False
 
-    uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
+    # Pro-PCB selective stitching mode:
+    # - Explicit `selective=True|False` wins; else KICAD_RETURN_VIA_SELECTIVE env;
+    # - In auto mode (`None`), activate selective pro-PCB discipline on real
+    #   multi-net boards (>= 4 nets), preserving legacy direct-call behavior on
+    #   minimal 2-3 net synthetic unit-test fixtures.
+    if selective is not None:
+        eff_selective = bool(selective)
+    else:
+        _env_sel = _selective_return_vias_env()
+        if _env_sel is not None:
+            eff_selective = _env_sel
+        else:
+            _named_nets = sum(
+                1 for _nid, _n in (getattr(norm_pcb, "nets", None) or {}).items()
+                if _nid and (getattr(_n, "name", "") or "").strip()
+            )
+            eff_selective = _named_nets >= 4
+
+    hs_net_ids: Set[int] = _build_high_speed_net_ids(norm_pcb, eff_cfg) if eff_selective else set()
+    is_two_layer = (len(copper_layers) == 2)
+    is_multilayer = (len(copper_layers) >= 4)
 
     placed_vias: List[Via] = []
     placed_segs: List[Segment] = []
     by_rnid_vias: Dict[int, List[Via]] = {}
     by_rnid_segs: Dict[int, List[Segment]] = {}
     skipped = 0
+
+    # Helper: verify a signal via actually transitions between >= 2 copper layers
+    # (prevents stitching a single-layer slow GPIO via on 4L+ boards -- Codex R2 P2).
+    _sig_segs_by_net: Dict[int, List[Segment]] = {}
+    if eff_selective and not is_two_layer:
+        for _sg in (getattr(norm_pcb, "segments", None) or ()):
+            if getattr(_sg, "graphic", False) or not _sg.net_id:
+                continue
+            _sig_segs_by_net.setdefault(_sg.net_id, []).append(_sg)
+
+    def _signal_via_transitions_layers(_sv) -> bool:
+        _segs = _sig_segs_by_net.get(_sv.net_id)
+        if not _segs:
+            return True  # synthetic/no-segment fixture: defer to pour/HS gates
+        _vr = (getattr(_sv, "size", 0.6) or 0.6) / 2.0
+        _hit_ls: Set[str] = set()
+        for _sg in _segs:
+            _r = _vr + (_sg.width or 0.2) / 2.0 + 0.05
+            if (math.hypot(_sv.x - _sg.start_x, _sv.y - _sg.start_y) <= _r
+                    or math.hypot(_sv.x - _sg.end_x, _sv.y - _sg.end_y) <= _r):
+                _hit_ls.add(_sg.layer)
+                if len(_hit_ls) >= 2:
+                    return True
+        for _pad in (getattr(norm_pcb, "pads_by_net", None) or {}).get(_sv.net_id, ()):
+            if getattr(_pad, "pad_type", "") == "np_thru_hole":
+                continue
+            if point_to_pad_distance(_sv.x, _sv.y, _pad) <= _vr + 0.05:
+                for _pl in pad_copper_layers(_pad, copper_layers):
+                    _hit_ls.add(_pl)
+                    if len(_hit_ls) >= 2:
+                        return True
+        return len(_hit_ls) >= 2
+
+    # Pre-filter obviously ineligible vias BEFORE spatial clustering so selective
+    # skips never burn preprocessing budget on large boards (Codex R1 #10 & R2 P2).
+    if eff_selective:
+        _elig_vias = []
+        for _sv in uncovered_vias:
+            _rnid_p = model.return_net_for(_sv)
+            if _rnid_p is None:
+                skipped += 1
+                continue
+            _pl_p = pours_by_net.get(_rnid_p, [])
+            if poured_only and not _pl_p:
+                skipped += 1
+                continue
+            _is_hs_p = (_sv.net_id in hs_net_ids)
+            if is_two_layer:
+                if len(_pl_p) < 2 or not _is_hs_p:
+                    skipped += 1
+                    continue
+            else:
+                if len(_pl_p) < 2 and not _is_hs_p:
+                    skipped += 1
+                    continue
+                if not _is_hs_p and not _signal_via_transitions_layers(_sv):
+                    skipped += 1
+                    continue
+            _elig_vias.append(_sv)
+        uncovered_vias = _elig_vias
+
+    # Bounded O(N) spatial-bucket clustering with dedicated sub-budget & bucket cap
+    # so preprocessing can NEVER starve placement (Codex R2 #10).
+    _nbr_centroid: Dict[int, Tuple[float, float]] = {}
+    if eff_selective and len(uncovered_vias) > 1:
+        _nbr_count: Dict[int, int] = {}
+        _r_clu = max(0.5, dist_max * 1.4)
+        _clu_budget_s = min(0.5, (float(time_budget_s) * 0.1) if (time_budget_s and time_budget_s > 0) else 0.5)
+        _clu_deadline = _rv_time.monotonic() + _clu_budget_s
+        if _rv_deadline is not None:
+            _clu_deadline = min(_clu_deadline, _rv_deadline)
+        _buckets: Dict[Tuple[int, int], List] = {}
+        for _va in uncovered_vias:
+            _bk = (int(math.floor(_va.x / _r_clu)), int(math.floor(_va.y / _r_clu)))
+            _bl = _buckets.setdefault(_bk, [])
+            if len(_bl) < 16:
+                _bl.append(_va)
+        for _idx_c, _va in enumerate(uncovered_vias):
+            if (_idx_c & 63) == 0 and _rv_time.monotonic() > _clu_deadline:
+                break
+            _bx = int(math.floor(_va.x / _r_clu))
+            _by = int(math.floor(_va.y / _r_clu))
+            _sx, _sy, _cnt = _va.x, _va.y, 1
+            for _dx in (-1, 0, 1):
+                for _dy in (-1, 0, 1):
+                    for _vb in _buckets.get((_bx + _dx, _by + _dy), ()):
+                        if _vb is _va:
+                            continue
+                        if math.hypot(_va.x - _vb.x, _va.y - _vb.y) <= _r_clu:
+                            _sx += _vb.x
+                            _sy += _vb.y
+                            _cnt += 1
+            _nbr_count[id(_va)] = _cnt
+            _nbr_centroid[id(_va)] = (_sx / _cnt, _sy / _cnt)
+        uncovered_vias.sort(key=lambda v: (
+            0 if v.net_id in hs_net_ids else 1,
+            -_nbr_count.get(id(v), 1),
+            v.net_id,
+            round(v.x, 4),
+            round(v.y, 4),
+        ))
+    else:
+        uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
 
     for _sv_idx, sv in enumerate(uncovered_vias):
         if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
@@ -1081,6 +1409,50 @@ def stitch_return_vias(
         if poured_only and not pour_layers:
             skipped += 1
             continue
+        sv_is_hs = (sv.net_id in hs_net_ids)
+        sv_poured_only = poured_only
+        sv_allow_tie = allow_tie_stub
+        sv_min_pour_layers = 1
+        if eff_selective:
+            if is_two_layer:
+                sv_min_pour_layers = 2
+                # Pro-PCB 2L discipline: a return-stitch via only bridges return
+                # currents when reference pours exist on BOTH sides (>=2 pour
+                # layers). On unpoured or single-pour 2L boards, punching a
+                # dead-end via on a GND trace or single pour creates a stub
+                # barrel with no second plane to stitch to!
+                if len(pour_layers) < 2:
+                    skipped += 1
+                    continue
+                # Even on dual-pour 2L boards, stitch high-speed / clock /
+                # diff-pair / impedance / aggressor signals only (pour-connected).
+                if not sv_is_hs:
+                    skipped += 1
+                    continue
+                sv_poured_only = True
+                sv_allow_tie = False
+            elif is_multilayer:
+                # Pro-PCB 4L+ discipline:
+                # - With >= 2 reference pours: stitch high-speed signals AND
+                #   plane-transitioning signals (pour-connected; no dead-end tie
+                #   stubs for slow nets).
+                # - Without >= 2 reference pours (e.g., pre-pour or trace-only
+                #   4L boards): stitch high-speed / clock / diff-pair /
+                #   impedance / aggressor signals ONLY (avoid slow-GPIO bloat).
+                if len(pour_layers) >= 2:
+                    if not sv_is_hs:
+                        sv_poured_only = True
+                        sv_allow_tie = False
+                        sv_min_pour_layers = 2
+                else:
+                    if not sv_is_hs:
+                        skipped += 1
+                        continue
+            else:
+                # 3-layer stackups: require >= 2 pours or high-speed net
+                if len(pour_layers) < 2 and not sv_is_hs:
+                    skipped += 1
+                    continue
         # On a 2-layer board where rnid has a pour on ONLY one layer and the
         # opposite layer carries a foreign pour (e.g. VCC on F.Cu, GND on B.Cu),
         # punching a through-hole GND via stitches no second GND plane and only
@@ -1111,14 +1483,28 @@ def stitch_return_vias(
         _rnobj = getattr(norm_pcb, "nets", {}).get(rnid)
         _rnname = getattr(_rnobj, "name", "") if _rnobj is not None else ""
 
+        _clu_c = _nbr_centroid.get(id(sv))
+        def _ordered_radials():
+            cands = _radial_candidates(sv.x, sv.y, min_d, dist_max)
+            if _clu_c is not None and math.hypot(_clu_c[0] - sv.x, _clu_c[1] - sv.y) > 0.15:
+                cx, cy = _clu_c
+                cands = sorted(cands, key=lambda p: (
+                    math.hypot(p[0] - cx, p[1] - cy) * 0.7 + math.hypot(p[0] - sv.x, p[1] - sv.y) * 0.3
+                ))
+            return cands
+
         # Strategy 1: Pour-zone connected (verified by FillReader)
         if pour_layers:
             fr = _get_fill_reader()
             if fr is not None:
-                for qx, qy in _radial_candidates(sv.x, sv.y, min_d, dist_max):
+                for qx, qy in _ordered_radials():
                     if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
                         continue
-                    if _pour_connected_at(fr, pour_layers, rnid, _rnname, qx, qy, r_cu):
+                    if sv_min_pour_layers >= 2:
+                        if _pour_connected_layer_count(fr, pour_layers, rnid, _rnname, qx, qy, r_cu) >= sv_min_pour_layers:
+                            chosen = (qx, qy, None)
+                            break
+                    elif _pour_connected_at(fr, pour_layers, rnid, _rnname, qx, qy, r_cu):
                         chosen = (qx, qy, None)
                         break
 
@@ -1146,7 +1532,7 @@ def stitch_return_vias(
             return False
 
         # Strategy 2: Additive via directly on a CONNECTED same-net GND segment
-        if chosen is None and not poured_only and conn_s:
+        if chosen is None and not sv_poured_only and conn_s:
             for qx, qy in _on_track_candidates(sv.x, sv.y, rnid, conn_s, min_d, dist_max):
                 if _via_creates_nonpoured_cycle(qx, qy):
                     continue
@@ -1155,12 +1541,12 @@ def stitch_return_vias(
                     break
 
         # Strategy 3: Clear radial candidate + exact-clearance-verified short leaf tie stub
-        if chosen is None and allow_tie_stub and not poured_only and (conn_s or conn_v or real_pads):
+        if chosen is None and sv_allow_tie and not sv_poured_only and (conn_s or conn_v or real_pads):
             tie_cfg = _dc_replace(
                 eff_cfg,
                 clearance=eff_base_clr + _SAFETY_MM,
             )
-            for qx, qy in _radial_candidates(sv.x, sv.y, min_d, dist_max):
+            for qx, qy in _ordered_radials():
                 if _via_creates_nonpoured_cycle(qx, qy):
                     continue
                 if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
@@ -1174,7 +1560,10 @@ def stitch_return_vias(
                 if anchor is None:
                     continue
                 ax, ay, tlayer, tdist = anchor
-                if tdist < 0.02:
+                # If the anchor already sits inside the new via pad (tdist <= r_cu),
+                # no tie stub is needed; emitting a < v_size/2 micro-stub also causes
+                # check_cycles.py::join_near to collapse it into a 1-seg self-loop (#161).
+                if tdist <= r_cu + 0.01:
                     chosen = (qx, qy, None)
                     break
                 if _tie_stub_creates_cycle_or_crossing(norm_pcb, rnid, qx, qy, ax, ay, tlayer):

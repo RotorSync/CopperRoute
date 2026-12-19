@@ -120,7 +120,7 @@ class GridRouteConfig:
     via_size: float = 0.3  # mm via outer diameter
     via_drill: float = 0.2  # mm via drill
     grid_step: float = 0.1  # mm grid resolution
-    via_cost: int = 75  # grid steps equivalent penalty for via (#586: 50 -> 75)
+    via_cost: int = 225  # grid steps equivalent penalty for via (matches routing_defaults.VIA_COST)
     layers: List[str] = field(default_factory=lambda: ['F.Cu', 'B.Cu'])
     max_iterations: int = 200000
     allow_dynamic_iterations: bool = True  # Permit #529 dynamic iteration extensions beyond max_iterations
