@@ -1513,6 +1513,7 @@ def refresh_net_obstacles(working_obstacles, net_obstacles_cache, pcb_data,
     """
     if working_obstacles is None or net_obstacles_cache is None:
         return
+    net_ids = list(net_ids)
     _idx = _cached_net_items_index(pcb_data) if len(net_ids) > 1 else None
     for nid in net_ids:
         if nid in net_obstacles_cache:

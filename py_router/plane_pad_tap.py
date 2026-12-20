@@ -804,6 +804,7 @@ def _window_value(value):
                 rdelta if rdelta is None else _window_value(rdelta),
                 tls if tls is None else _window_value(tls),
                 tpolys if tpolys is None else _window_value(tpolys),
+                _window_value(d.get('_trapezoid_unrot_bbox')) if tls else None,
             ))
     if isinstance(value, dict):
         return tuple((k, _window_value(v)) for k, v in value.items())

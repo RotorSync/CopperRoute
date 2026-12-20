@@ -282,10 +282,16 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         p1.global_x = 4.0
         idx4 = ppt._tap_spatial_index(pcb)
         self.assertIsNot(idx3, idx4)
-        # 37-field Pad fast path in _window_value matches generic vars() snapshot
+        # 37-field (+ optional _trapezoid_unrot_bbox) Pad fast path in _window_value
         wv = ppt._window_value(p1)
         self.assertIs(wv[0], Pad)
-        self.assertEqual(len(wv[1]), 37)
+        self.assertEqual(len(wv[1]), 38)
+        p1.trapezoid_layer_specs = (('F.Cu', 1.0, 1.0, 0.1, 0.0, 0.0, 0.0),)
+        p1._trapezoid_unrot_bbox = (1.0, 1.0)
+        wv_t1 = ppt._window_value(p1)
+        p1._trapezoid_unrot_bbox = (1.2, 1.0)
+        wv_t2 = ppt._window_value(p1)
+        self.assertNotEqual(wv_t1, wv_t2)
 
     def test_fast_tap_window_items_digest_and_fallback(self):
         s1 = Segment(start_x=1.0, start_y=2.0, end_x=5.0, end_y=2.0, width=0.15, layer='F.Cu', net_id=1)
@@ -301,8 +307,8 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         self.assertNotEqual(ds0, grid_router.fast_tap_window_items_digest([s1], Segment, 0))
         s1.width = 0.15
         s1.clearance_override = 0.3
-        self.assertNotEqual(ds0, grid_router.fast_tap_window_items_digest([s1], Segment, 0))
-        s1.clearance_override = None
+        self.assertIsNone(grid_router.fast_tap_window_items_digest([s1], Segment, 0))
+        del s1.clearance_override
         # Exotic non-None field triggers clean None fallback
         s1.graphic_circle = (1.0, 2.0, 0.5)
         self.assertIsNone(grid_router.fast_tap_window_items_digest([s1], Segment, 0))
@@ -335,6 +341,105 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         # Custom polygons triggers clean None fallback
         p1.polygons = [[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]]
         self.assertIsNone(grid_router.fast_tap_window_items_digest([p1], Pad, 2))
+        p1.polygons = None
+
+        # Blocker 4: CPython hash(-1.0) == hash(-2.0) == -2 must NOT collide!
+        p1.hole_x = -1.0
+        d_m1 = grid_router.fast_tap_window_items_digest([p1], Pad, 2)
+        p1.hole_x = -2.0
+        d_m2 = grid_router.fast_tap_window_items_digest([p1], Pad, 2)
+        self.assertIsNotNone(d_m1)
+        self.assertIsNotNone(d_m2)
+        self.assertNotEqual(d_m1, d_m2)
+
+        s1.graphic_ring = ((-1.0, 0.0), (1.0, 0.0), (0.0, 1.0))
+        dg1 = grid_router.fast_tap_window_items_digest([s1], Segment, 0)
+        s1.graphic_ring = ((-2.0, 0.0), (1.0, 0.0), (0.0, 1.0))
+        dg2 = grid_router.fast_tap_window_items_digest([s1], Segment, 0)
+        self.assertIsNotNone(dg1)
+        self.assertIsNotNone(dg2)
+        self.assertNotEqual(dg1, dg2)
+        s1.graphic_ring = None
+
+        # Blocker 4: fast_copper_geom_digest generic-iterable via path includes layers
+        v_a = Via(x=1.0, y=1.0, size=0.4, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+        v_b = Via(x=1.0, y=1.0, size=0.4, drill=0.2, layers=['F.Cu', 'In1.Cu'], net_id=1)
+        self.assertNotEqual(
+            grid_router.fast_copper_geom_digest((), (v_a,)),
+            grid_router.fast_copper_geom_digest((), (v_b,)),
+        )
+
+    def test_codex_blockers_overflow_frontier_keepout_and_crossing(self):
+        import obstacle_map as om
+        import check_connected as cc
+
+        # Blocker 1: layer batch exceeding BITMAP_MAX_CELLS must NOT panic or drop cells
+        m_ov = grid_router.GridObstacleMap(4)
+        huge_xy = np.array([[0, 0], [500_000, 500_000]], dtype=np.int32)
+        m_ov.add_blocked_cells_layer_batch(huge_xy, 1)
+        self.assertTrue(m_ov.is_blocked(0, 0, 1))
+        self.assertTrue(m_ov.is_blocked(500_000, 500_000, 1))
+        m_ov_st = grid_router.GridObstacleMap(4)
+        m_ov_st.add_static_blocked_cells_layer_batch(huge_xy, 2)
+        self.assertTrue(m_ov_st.is_blocked(0, 0, 2))
+        self.assertTrue(m_ov_st.is_blocked(500_000, 500_000, 2))
+
+        # Blocker 2: FrontierSearch.run rejects mutated obs and mutated router
+        obs = grid_router.GridObstacleMap(2)
+        router = grid_router.GridRouter(via_cost=1000, h_weight=1.0, turn_cost=200)
+        h = router.start_frontier_search(obs, [(0, 0, 0)], [(30, 0, 0)], 5000)
+        h.run(router, obs, 5, collect_blocked=False)
+        obs.add_blocked_cell(10, 10, 0)
+        with self.assertRaises(ValueError):
+            h.run(router, obs, 5000, collect_blocked=True)
+        h2 = router.start_frontier_search(obs, [(0, 0, 0)], [(30, 0, 0)], 5000)
+        h2.run(router, obs, 5, collect_blocked=False)
+        router.set_proximity_heuristic_cost(50)
+        with self.assertRaises(ValueError):
+            h2.run(router, obs, 5000, collect_blocked=True)
+
+        # Blocker 3: X-crossing edge preserved for analyze_conn_excluding even with bypass track
+        pA = Pad(component_ref='U1', pad_number='1', global_x=0.0, global_y=0.0,
+                 local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6, shape='rect',
+                 layers=['F.Cu'], net_id=1, net_name='N1')
+        pB = Pad(component_ref='U2', pad_number='1', global_x=4.0, global_y=4.0,
+                 local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6, shape='rect',
+                 layers=['F.Cu'], net_id=1, net_name='N1')
+        segs_x = [
+            Segment(start_x=0.0, start_y=0.0, end_x=4.0, end_y=0.0, width=0.2, layer='F.Cu', net_id=1),  # bypass 0
+            Segment(start_x=4.0, start_y=0.0, end_x=4.0, end_y=4.0, width=0.2, layer='F.Cu', net_id=1),  # bypass 1
+            Segment(start_x=0.0, start_y=0.0, end_x=3.0, end_y=3.0, width=0.2, layer='F.Cu', net_id=1),  # X-arm 2
+            Segment(start_x=1.0, start_y=3.0, end_x=4.0, end_y=4.0, width=0.2, layer='F.Cu', net_id=1),  # X-arm 3 (crosses 2 at (2,2)? Wait: (1,3)-(3,1)!)
+        ]
+        segs_x[2] = Segment(start_x=0.0, start_y=0.0, end_x=3.0, end_y=3.0, width=0.2, layer='F.Cu', net_id=1)
+        segs_x[3] = Segment(start_x=1.0, start_y=3.0, end_x=3.0, end_y=1.0, width=0.2, layer='F.Cu', net_id=1)
+        segs_x.append(Segment(start_x=3.0, start_y=1.0, end_x=4.0, end_y=4.0, width=0.2, layer='F.Cu', net_id=1))
+        g_res = cc.check_net_connectivity(1, segs_x, [], [pA, pB], return_graph=True)
+        ex_res = cc.analyze_conn_excluding(g_res['graph'], excluded_seg_indices=[0, 1])
+        self.assertTrue(ex_res['connected'])
+
+        # Blocker 5: user keepout replay cache keys config.keepout_enabled & zone.points
+        bi = BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu'],
+                       board_bounds=(0.0, 0.0, 20.0, 20.0))
+        kz = SimpleNamespace(points=[(5.0, 5.0), (10.0, 5.0), (10.0, 10.0), (5.0, 10.0)])
+        pcb_k = PCBData(board_info=bi, segments=[], vias=[], pads_by_net={}, nets={}, footprints={},
+                        keepout_zones=[kz])
+        cfg_off = GridRouteConfig(grid_step=0.2, track_width=0.2, clearance=0.2,
+                                  via_size=0.4, via_drill=0.2, layers=['F.Cu', 'B.Cu'],
+                                  keepout_enabled=False)
+        cfg_on = GridRouteConfig(grid_step=0.2, track_width=0.2, clearance=0.2,
+                                 via_size=0.4, via_drill=0.2, layers=['F.Cu', 'B.Cu'],
+                                 keepout_enabled=True)
+        m_off = om.build_base_obstacle_map(pcb_k, cfg_off, [])
+        m_on = om.build_base_obstacle_map(pcb_k, cfg_on, [])
+        gx, gy = int(round(7.5 / 0.2)), int(round(7.5 / 0.2))
+        self.assertFalse(m_off.is_blocked(gx, gy, 0))
+        self.assertTrue(m_on.is_blocked(gx, gy, 0))
+        # Moving zone.points must invalidate replay cache
+        kz.points = [(11.0, 11.0), (15.0, 11.0), (15.0, 15.0), (11.0, 15.0)]
+        m_moved = om.build_base_obstacle_map(pcb_k, cfg_on, [])
+        self.assertFalse(m_moved.is_blocked(gx, gy, 0))
+        self.assertTrue(m_moved.is_blocked(int(round(13.0 / 0.2)), int(round(13.0 / 0.2)), 0))
 
     def test_layer_batch_parity_dynamic_and_static(self):
         rng = random.Random(20260809)

@@ -1,5 +1,6 @@
 //! Grid-based A* router implementation.
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -1571,10 +1572,10 @@ impl GridSearch {
         }
         self.open_set.pop();
         self.iterations += 1;
-        // Fast 64x64 word-parallel reachability check once at 8,000 iters on
+        // Fast 64x64 word-parallel reachability check once at >= 8,000 iters on
         // larger searches: provably detects disconnected islands/halves in <0.2ms
         // instead of burning 100k-1.5M A* iterations.
-        if self.iterations == 8_000
+        if self.iterations >= 8_000
             && !self.reachability_checked
             && self.base_iterations >= 30_000
         {
@@ -2262,6 +2263,63 @@ pub struct GridRouter {
     lane_buckets: FxHashMap<u64, Vec<u32>>,
 }
 
+impl GridRouter {
+    /// Deterministic fingerprint of all routing-relevant `GridRouter` fields,
+    /// used by `FrontierSearch::run` to reject resuming against a mutated or
+    /// mismatched router instance.
+    pub(crate) fn param_sig(&self) -> u64 {
+        let mut h: u64 = 0x517C_C1B7_2722_0A95;
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            *h ^= *h >> 30;
+        }
+        mix(&mut h, self.via_cost as u64);
+        mix(&mut h, self.h_weight.to_bits() as u64);
+        mix(&mut h, self.turn_cost as u64);
+        mix(&mut h, self.via_proximity_cost as u64);
+        mix(&mut h, self.vertical_attraction_radius as u64);
+        mix(&mut h, self.vertical_attraction_bonus as u64);
+        mix(&mut h, self.layer_costs.len() as u64);
+        for &c in &self.layer_costs {
+            mix(&mut h, c as u64);
+        }
+        mix(&mut h, self.proximity_heuristic_cost as u64);
+        mix(&mut h, self.layer_direction_preferences.len() as u64);
+        for &d in &self.layer_direction_preferences {
+            mix(&mut h, d as u64);
+        }
+        mix(&mut h, self.direction_preference_cost as u64);
+        mix(&mut h, self.attraction_radius as u64);
+        mix(&mut h, self.attraction_bonus as u64);
+        mix(&mut h, self.attraction_cross_layer_pct as u64);
+        mix(&mut h, self.attraction_potential as u64);
+        mix(&mut h, self.attraction_path.len() as u64);
+        for &(gx, gy, l, dx, dy) in &self.attraction_path {
+            mix(&mut h, (gx as u32 as u64) | ((gy as u32 as u64) << 32));
+            mix(&mut h, (l as u64) | (((dx as u8) as u64) << 8) | (((dy as u8) as u64) << 16));
+        }
+        mix(&mut h, self.via_min_span_cells as u64);
+        mix(&mut h, self.via_short_dip_penalty as u64);
+        mix(&mut h, self.neck_margin.to_bits());
+        mix(&mut h, self.neck_radius_cells as u64);
+        mix(&mut h, self.direction_soft_penalty as u64);
+        mix(&mut h, self.lane_free as u64);
+        mix(&mut h, self.lane_ramp as u64);
+        mix(&mut h, self.lane_prices.len() as u64);
+        for &p in &self.lane_prices {
+            mix(&mut h, p as u64);
+        }
+        mix(&mut h, self.lane_path.len() as u64);
+        for &(gx, gy, l) in &self.lane_path {
+            mix(&mut h, (gx as u32 as u64) | ((gy as u32 as u64) << 32));
+            mix(&mut h, l as u64);
+        }
+        h
+    }
+}
+
 /// Resumable stateful frontier search handle (Wave 8B): lets probe-then-full
 /// routing run a 5k probe, pause without discarding the top open-set entry or
 /// NodeStore/DilatedObstacleView state, and resume to full budget with
@@ -2272,17 +2330,14 @@ pub struct FrontierSearch {
     sink: FrontierSink,
     exhausted: bool,
     found: bool,
+    obs_id: u64,
+    obs_rev: u64,
+    router_sig: u64,
 }
 
-#[pymethods]
 impl FrontierSearch {
-    /// Run (or resume) the search up to `max_iterations` (with optional #529
-    /// dynamic tranche ceiling). Returns `(path, delta_iters, total_iters, blocked, exhausted)`.
-    /// When `collect_blocked` is false and the search hits `IterationCap`, skips
-    /// sorting/materializing blocked cells (call `get_blocked()` later if needed).
-    #[pyo3(signature = (router, obstacles, max_iterations, max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, collect_blocked=true))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn run(
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn run_inner(
         &mut self,
         router: &GridRouter,
         obstacles: &GridObstacleMap,
@@ -2296,27 +2351,38 @@ impl FrontierSearch {
         rate_cells: f64,
         rate_pct: f64,
         collect_blocked: bool,
-    ) -> (Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool) {
+    ) -> Result<(Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool), &'static str> {
+        if obstacles.obs_id != self.obs_id || obstacles.mutation_rev != self.obs_rev {
+            return Err("FrontierSearch.run: obstacle map was mutated or replaced since start_frontier_search");
+        }
+        if router.param_sig() != self.router_sig {
+            return Err("FrontierSearch.run: router parameters changed since start_frontier_search");
+        }
         if self.found {
-            return (None, 0, self.search.iterations, Vec::new(), false);
+            return Ok((None, 0, self.search.iterations, Vec::new(), false));
         }
         if self.exhausted {
             router.last_exhausted.store(true, AtomicOrdering::Relaxed);
             let blocked = if collect_blocked { self.sink.tracker.get_blocked() } else { Vec::new() };
-            return (None, 0, self.search.iterations, blocked, true);
+            return Ok((None, 0, self.search.iterations, blocked, true));
         }
         let prev_iters = self.search.iterations;
-        self.search.base_iterations = max_iterations;
         self.search.max_iterations = max_iterations.max(prev_iters);
-        // Reset #529 tranche snapshot schedule to match a fresh search at `max_iterations`
-        let half = max_iterations / 2;
-        if prev_iters < half {
-            self.search.snapshot_at = half;
-            self.search.tranche_ref_h = i32::MAX;
-        } else {
-            self.search.snapshot_at = u32::MAX;
-            if self.search.tranche_ref_h == i32::MAX {
-                self.search.tranche_ref_h = self.search.best_h;
+        // Preserve a pre-established full-budget tranche midpoint from
+        // start_frontier_search (e.g. probe running under a larger full budget),
+        // and only reschedule snapshot_at when raising base_iterations before
+        // the new midpoint has been crossed.
+        if max_iterations > self.search.base_iterations {
+            self.search.base_iterations = max_iterations;
+            let half = max_iterations / 2;
+            if prev_iters < half {
+                self.search.snapshot_at = half;
+                self.search.tranche_ref_h = i32::MAX;
+            } else {
+                self.search.snapshot_at = u32::MAX;
+                if self.search.tranche_ref_h == i32::MAX {
+                    self.search.tranche_ref_h = self.search.best_h;
+                }
             }
         }
         self.search.grace_used = 0;
@@ -2340,7 +2406,7 @@ impl FrontierSearch {
                     router.last_exhausted.store(false, AtomicOrdering::Relaxed);
                     let path = self.search.store.reconstruct_path(goal_idx);
                     let tot = self.search.iterations;
-                    return (Some(path), tot.saturating_sub(prev_iters), tot, Vec::new(), false);
+                    return Ok((Some(path), tot.saturating_sub(prev_iters), tot, Vec::new(), false));
                 }
                 SearchStep::Exhausted => {
                     exhausted = true;
@@ -2358,7 +2424,39 @@ impl FrontierSearch {
         } else {
             Vec::new()
         };
-        (None, tot.saturating_sub(prev_iters), tot, blocked, exhausted)
+        Ok((None, tot.saturating_sub(prev_iters), tot, blocked, exhausted))
+    }
+}
+
+#[pymethods]
+impl FrontierSearch {
+    /// Run (or resume) the search up to `max_iterations` (with optional #529
+    /// dynamic tranche ceiling). Returns `(path, delta_iters, total_iters, blocked, exhausted)`.
+    /// Rejects resuming against a mutated/different `obstacles` map or modified `router`.
+    /// When `collect_blocked` is false and the search hits `IterationCap`, skips
+    /// sorting/materializing blocked cells (call `get_blocked()` later if needed).
+    #[pyo3(signature = (router, obstacles, max_iterations, max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, collect_blocked=true))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+        max_iterations: u32,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        collect_blocked: bool,
+    ) -> PyResult<(Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool)> {
+        self.run_inner(
+            router, obstacles, max_iterations, max_iterations_ceiling,
+            quantum_cells, quantum_pct, grace_tranches, fruitless_pct,
+            rate_window, rate_cells, rate_pct, collect_blocked,
+        ).map_err(PyValueError::new_err)
     }
 
     /// Materialize the accumulated blocked frontier cells on demand.
@@ -2802,6 +2900,9 @@ impl GridRouter {
             sink,
             exhausted: false,
             found: false,
+            obs_id: obstacles.obs_id,
+            obs_rev: obstacles.mutation_rev,
+            router_sig: self.param_sig(),
         }
     }
 
@@ -5472,21 +5573,32 @@ mod tests {
 
         // Pause at 40 iterations, then resume to 50_000: must match bit-for-bit!
         let mut handle = router.start_frontier_search(
-            &obs, vec![(0, 0, 0)], vec![(50, 0, 0)], 40,
+            &obs, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
             false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
             0, None, None, None, None, None, None,
         );
-        let (p1, d1, t1, _b1, ex1) = handle.run(&router, &obs, 40, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false);
+        let (p1, d1, t1, _b1, ex1) = handle.run_inner(&router, &obs, 40, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false).unwrap();
         assert!(p1.is_none());
         assert!(!ex1);
         assert_eq!(d1, 40);
         assert_eq!(t1, 40);
 
-        let (p2, d2, t2, blk2, ex2) = handle.run(&router, &obs, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true);
+        let (p2, d2, t2, blk2, ex2) = handle.run_inner(&router, &obs, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true).unwrap();
         assert_eq!(p2, p_direct);
         assert_eq!(t2, it_direct);
         assert_eq!(d1 + d2, it_direct);
         assert_eq!(blk2, blk_direct);
         assert!(!ex2);
+
+        // Mutating obs between pause and resume must fail loudly!
+        let mut obs_mut = obs.py_clone();
+        let mut h_mut = router.start_frontier_search(
+            &obs_mut, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, None, None, None, None, None, None,
+        );
+        let _ = h_mut.run_inner(&router, &obs_mut, 10, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false).unwrap();
+        obs_mut.add_blocked_cell(5, 5, 0);
+        assert!(h_mut.run_inner(&router, &obs_mut, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true).is_err());
     }
 }

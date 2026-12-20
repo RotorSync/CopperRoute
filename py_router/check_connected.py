@@ -1509,6 +1509,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     if (_rust_fast_net_connectivity is not None
             and not verbose
             and len(all_copper_layers) <= 64
+            and not any((not getattr(s, 'graphic', False)) and s.layer not in copper_layer_set
+                        for s in segments)
             and os.environ.get('KICAD_RUST_CONNECTIVITY', '1') != '0'):
         return _check_net_connectivity_rust(
             net_id, segments, vias, pads, zones, all_copper_layers,

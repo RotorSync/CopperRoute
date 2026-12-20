@@ -267,6 +267,7 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
          bool(getattr(z, 'no_tracks', False)),
          bool(getattr(z, 'no_vias', False)),
          bool(getattr(z, 'no_copperpour', False)),
+         _poly_sig(getattr(z, 'points', None)),
          _poly_sig(getattr(z, 'polygon', None)))
         for z in kz_raw
     )
@@ -281,7 +282,7 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
             for pad in fp.pads:
                 if getattr(pad, 'pad_type', '') == 'np_thru_hole':
                     continue
-                half = max(pad.size_x, pad.size_y) * 0.5
+                half = math.hypot(pad.size_x * 0.5, pad.size_y * 0.5)
                 polys = pad_copper_polygons(pad)
                 if polys:
                     for poly in polys:
@@ -299,8 +300,13 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
                         pad.roundrect_rratio, psig,
                     ))
     layers = tuple(config.layers)
+    _rules = getattr(config, 'rules', None)
+    _rules_bm_min_clr = float(
+        (getattr(_rules, 'board_min', None) or {}).get('min_clearance', 0.0) or 0.0
+    )
     return (
         bounds, outline, outlines, cutouts, contours, keepouts, kz_sig,
+        bool(getattr(config, 'keepout_enabled', True)),
         tuple(edge_pads),
         config.grid_step, layers,
         tuple(config.route_reserve_width(L) for L in layers),
@@ -308,6 +314,7 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
         config.board_edge_clearance, extra_clearance, config.clearance,
         tuple(config.layer_clearance(L, config.clearance) for L in layers),
         getattr(config, 'min_clearance', None),
+        _rules_bm_min_clr,
         id(getattr(config, 'design_rules', None)),
     )
 
@@ -365,10 +372,13 @@ def _build_or_clone_single_net_template(
     if (excluded_nid == 0
             or getattr(pcb_data, '_isolated_fill', False)
             or _rust_copper_geom_digest is None
+            or _rust_tap_window_items_digest is None
             or len(pcb_data.pads_by_net) < 12
             or getattr(pcb_data, 'sense_branches', None)
             or getattr(config, 'pour_barriers', None)
             or getattr(config, 'net_via_sizes', None)
+            or any(getattr(s, 'graphic', False) and getattr(s, 'owner_ref', '')
+                   for s in pcb_data.segments)
             or os.environ.get('KICAD_BASE_MAP_TEMPLATE', '1') == '0'):
         return None
 
@@ -384,30 +394,18 @@ def _build_or_clone_single_net_template(
 
     edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
     copper_sig = _rust_copper_geom_digest(pcb_data.segments, pcb_data.vias)
-    if _rust_tap_window_items_digest is not None:
-        _ps_parts = []
-        for _nid, _ps in sorted(pcb_data.pads_by_net.items()):
-            if not _ps:
-                _ps_parts.append((_nid, 0))
-            else:
-                _d = _rust_tap_window_items_digest(_ps, Pad, 2)
-                if _d is None:
-                    _d = tuple(
-                        (id(p), p.global_x, p.global_y, p.size_x, p.size_y,
-                         p.shape, tuple(p.layers), p.drill, p.drill_w, p.drill_h,
-                         p.rotation, p.rect_rotation, p.roundrect_rratio,
-                         p.local_clearance, _poly_sig(pad_copper_polygons(p)))
-                        for p in _ps
-                    )
-                _ps_parts.append((_nid, _d))
-        pads_sig = tuple(_ps_parts)
-    else:
-        pads_sig = (
-            _rust_tap_spatial_digest((), (), pcb_data.pads_by_net)
-            if _rust_tap_spatial_digest is not None
-            else (id(pcb_data.pads_by_net), len(pcb_data.pads_by_net),
-                  sum(len(ps) for ps in pcb_data.pads_by_net.values()))
-        )
+    _ps_parts = []
+    for _nid, _ps in sorted(pcb_data.pads_by_net.items()):
+        if not _ps:
+            _ps_parts.append((_nid, 0))
+        else:
+            _d = _rust_tap_window_items_digest(_ps, Pad, 2)
+            if _d is None:
+                # Exotic/custom/trapezoid pad declined by exact 37-field Rust
+                # digest: bypass template cache cleanly so full build runs.
+                return None
+            _ps_parts.append((_nid, _d))
+    pads_sig = tuple(_ps_parts)
     bga_zones_sig = tuple(tuple(z[:4]) for z in (config.bga_exclusion_zones or ()))
     nc_sig = _safe_dict_sig(net_clearances)
     hole_clr = resolve_hole_clearance(pcb_data, config)
@@ -681,8 +679,8 @@ def _build_or_clone_single_net_template(
 
     pcb_data._net_tie_lift = {}
     pcb_data._net_tie_price = {}
-    pcb_data._graphic_own_pad_lift = dict(own_pad_lift)
-    pcb_data._graphic_own_pad_via_lift = dict(own_pad_via_lift)
+    pcb_data._graphic_own_pad_lift = {k: v.copy() for k, v in own_pad_lift.items()}
+    pcb_data._graphic_own_pad_via_lift = {k: v.copy() for k, v in own_pad_via_lift.items()}
     return out
 
 
@@ -716,7 +714,13 @@ class _StaticStampProxy:
         self._real.add_static_blocked_cells_batch(cells)
 
     def add_blocked_cells_layer_batch(self, cells_xy, layer):
-        self._real.add_static_blocked_cells_layer_batch(cells_xy, layer)
+        if hasattr(self._real, "add_static_blocked_cells_layer_batch"):
+            self._real.add_static_blocked_cells_layer_batch(cells_xy, layer)
+        elif len(cells_xy):
+            rows = np.empty((len(cells_xy), 3), dtype=np.int32)
+            rows[:, :2] = cells_xy
+            rows[:, 2] = layer
+            self._real.add_static_blocked_cells_batch(rows)
 
     def add_blocked_vias_batch(self, vias):
         self._real.add_static_blocked_vias_batch(vias)
@@ -2396,31 +2400,22 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
     gmnx, gmny = coord.to_grid(min_x, min_y)
     gmxx, gmxy = coord.to_grid(max_x, max_y)
     exempt: Dict[int, set] = {}
-    fps = pcb_data.footprints
-    fp_sig = (id(fps), len(fps))
-    fp_cache = getattr(pcb_data, '_edge_band_pad_list_cache', None)
-    if fp_cache is None or fp_cache[0] != fp_sig:
-        pad_entries = []
-        for fp in fps.values():
-            for pad in fp.pads:
-                if getattr(pad, 'pad_type', '') == 'np_thru_hole':
-                    continue
-                hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
-                half = max(hx, hy)
-                _ep_polys_pre = pad_copper_polygons(pad)
-                if _ep_polys_pre:
-                    for _poly in _ep_polys_pre:
-                        for _px, _py in _poly:
-                            half = max(half, abs(_px - pad.global_x), abs(_py - pad.global_y))
-                pad_entries.append((pad, hx, hy, half, _ep_polys_pre))
-        pcb_data._edge_band_pad_list_cache = (fp_sig, pad_entries)
-    else:
-        pad_entries = fp_cache[1]
-    for pad, hx, hy, half, _ep_polys in pad_entries:
+    for fp in pcb_data.footprints.values():
+        for pad in fp.pads:
+            if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                continue
             px, py = pad.global_x, pad.global_y
+            hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
+            # Rotation-aware circumradius so 45-degree pads are never missed.
+            half = math.hypot(hx, hy)
+            _ep_polys = pad_copper_polygons(pad)
+            if _ep_polys:
+                for _poly in _ep_polys:
+                    for _px, _py in _poly:
+                        half = max(half, abs(_px - px), abs(_py - py))
             # Reject pads completely outside the board/window bbox (common on
             # rescue local windows where footprints still holds the whole board).
-            outer_half = half * 1.45 + step
+            outer_half = half + step
             if (px + outer_half < min_x or px - outer_half > max_x or
                     py + outer_half < min_y or py - outer_half > max_y):
                 continue

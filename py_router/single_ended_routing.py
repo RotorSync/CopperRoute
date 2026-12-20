@@ -2892,7 +2892,7 @@ def _probe_route_with_frontier_once(
     _bwd_handle = None
     if _can_resume:
         _fwd_handle = router.start_frontier_search(
-            obstacles, forward_sources, forward_targets, probe_iterations,
+            obstacles, forward_sources, forward_targets, max_iterations,
             track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
             collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw)
         path, _d_fwd, iterations, blocked_cells, _fwd_probe_ex = _fwd_handle.run(
@@ -2960,7 +2960,7 @@ def _probe_route_with_frontier_once(
     # Probe backward direction (bidirectional mode)
     if _can_resume:
         _bwd_handle = router.start_frontier_search(
-            obstacles, forward_targets, forward_sources, probe_iterations,
+            obstacles, forward_targets, forward_sources, max_iterations,
             track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
             collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw)
         path, _d_bwd, iterations, blocked_cells, _bwd_probe_ex = _bwd_handle.run(
@@ -4400,23 +4400,37 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # under board). The advanced rung is the more-costly small via 'auto'
     # escalates to (#237/#857).
     from fab_tiers import escalation_rungs, note_narrowing
-    from bga_fanout.geometry import clamp_via_to_pad
     ladder = escalation_rungs(ncu, extra_floors=config.rule_floors(net_id))
     candidates = [(config.via_size, config.via_drill, False)]
     candidates += [(f['via_diameter'], f['via_drill'], i > 0)
                    for i, f in enumerate(ladder)]
-    # Deduplicate rungs after clamp_via_to_pad: tap_pad_with_escalation(try_default=False,
-    # fine_for_all=True) clamps (vd, dr) to pad_obj unconditionally, so multiple larger
-    # rungs collapse to the exact same effective via size on fine-pitch/BGA pads.
+    # Pure side-effect-free deduplication of rungs that collapse to the exact
+    # same clamped via size on fine-pitch/BGA pads (mirrors clamp_via_to_pad
+    # without calling note_narrowing during candidate filtering).
     _pad_cu_layers = len(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ()) or ncu
     _pad_ladder = escalation_rungs(_pad_cu_layers, extra_floors=config.rule_floors(getattr(pad_obj, 'net_id', 0) or 0))
+    _pad_min = min(pad_obj.size_x, pad_obj.size_y)
+
+    def _pure_clamped_via(vs, vr):
+        if vs <= _pad_min + 1e-9 or not _pad_ladder:
+            return (round(vs, 3), round(vr, 3))
+        for _fab in _pad_ladder:
+            _fd = _fab['via_diameter']
+            _fdr = _fab['via_drill']
+            if _pad_min < _fd - 1e-9:
+                continue
+            _ns = round(_pad_min, 4)
+            _nd = max(min(vr, _ns - (_fd - _fdr)), _fdr)
+            return (round(_ns, 3), round(_nd, 3))
+        return (round(_pad_ladder[-1]['via_diameter'], 3),
+                round(_pad_ladder[-1]['via_drill'], 3))
+
     via_pairs, seen_dia, seen_eff, escalated_pair = [], set(), set(), set()
     for vd, dr, is_esc in candidates:
         vd, dr = round(vd, 3), round(dr, 3)
         if dr < vd <= config.via_size + 1e-9 and vd not in seen_dia:
             seen_dia.add(vd)
-            cvs, cvd, _, _ = clamp_via_to_pad(vd, dr, pad_obj, _pad_ladder)
-            eff_pair = (round(cvs, 3), round(cvd, 3)) if cvs < vd - 1e-9 else (vd, dr)
+            eff_pair = _pure_clamped_via(vd, dr)
             if eff_pair in seen_eff:
                 continue
             seen_eff.add(eff_pair)

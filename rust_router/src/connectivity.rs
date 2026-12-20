@@ -154,7 +154,7 @@ fn point_to_seg_dist_sq(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) ->
     let dx = x2 - x1;
     let dy = y2 - y1;
     let l2 = dx * dx + dy * dy;
-    if l2 < 1e-12 {
+    if l2 < 1e-10 {
         let ddx = px - x1;
         let ddy = py - y1;
         return ddx * ddx + ddy * ddy;
@@ -254,9 +254,15 @@ fn point_in_standard_pad(px: f64, py: f64, pad: &PadRec, margin: f64) -> bool {
 
 #[inline]
 fn copper_reaches_pad_hole(px: f64, py: f64, margin: f64, pad: &PadRec) -> bool {
-    let d2 = point_to_seg_dist_sq(px, py, pad.drill_ax, pad.drill_ay, pad.drill_bx, pad.drill_by);
-    let lim = pad.drill_r + margin;
-    d2 <= lim * lim
+    let dx = pad.drill_bx - pad.drill_ax;
+    let dy = pad.drill_by - pad.drill_ay;
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 < 1e-12 {
+        0.0
+    } else {
+        (((px - pad.drill_ax) * dx + (py - pad.drill_ay) * dy) / l2).clamp(0.0, 1.0)
+    };
+    (px - (pad.drill_ax + t * dx)).hypot(py - (pad.drill_ay + t * dy)) <= pad.drill_r + margin
 }
 
 #[inline]
@@ -744,31 +750,66 @@ fn run_connectivity_impl(
     }
 
     // 8. Crossing segments (X-crossings within shared SegmentIndex cells)
-    for bucket in seg_grid.values() {
-        let len = bucket.len();
-        if len < 2 {
-            continue;
-        }
-        let first_root = uf.find(segs[bucket[0] as usize].start_id);
-        let mut all_same = true;
-        for &si_u in &bucket[1..] {
-            if uf.find(segs[si_u as usize].start_id) != first_root {
-                all_same = false;
-                break;
+    if emit_edges {
+        // Deterministic full physical crossing enumeration: emit every
+        // intersecting same-layer segment pair regardless of UF root or
+        // FxHashMap bucket order so `analyze_conn_excluding` never drops
+        // a load-bearing crossing edge when another shared track is excluded.
+        let mut crossing_pairs: Vec<(u32, u32)> = Vec::new();
+        for bucket in seg_grid.values() {
+            let len = bucket.len();
+            if len < 2 {
+                continue;
+            }
+            for i in 0..(len - 1) {
+                let sa = &segs[bucket[i] as usize];
+                for j in (i + 1)..len {
+                    let sb = &segs[bucket[j] as usize];
+                    if segments_intersect(sa.x1, sa.y1, sa.x2, sa.y2, sb.x1, sb.y1, sb.x2, sb.y2) {
+                        let (a, b) = if sa.start_id <= sb.start_id {
+                            (sa.start_id, sb.start_id)
+                        } else {
+                            (sb.start_id, sa.start_id)
+                        };
+                        crossing_pairs.push((a, b));
+                    }
+                }
             }
         }
-        if all_same {
-            continue;
+        if !crossing_pairs.is_empty() {
+            crossing_pairs.sort_unstable();
+            crossing_pairs.dedup();
+            for (a, b) in crossing_pairs {
+                do_union!(a, b);
+            }
         }
-        for i in 0..(len - 1) {
-            let sa = &segs[bucket[i] as usize];
-            for j in (i + 1)..len {
-                let sb = &segs[bucket[j] as usize];
-                if uf.find(sa.start_id) == uf.find(sb.start_id) {
-                    continue;
+    } else {
+        for bucket in seg_grid.values() {
+            let len = bucket.len();
+            if len < 2 {
+                continue;
+            }
+            let first_root = uf.find(segs[bucket[0] as usize].start_id);
+            let mut all_same = true;
+            for &si_u in &bucket[1..] {
+                if uf.find(segs[si_u as usize].start_id) != first_root {
+                    all_same = false;
+                    break;
                 }
-                if segments_intersect(sa.x1, sa.y1, sa.x2, sa.y2, sb.x1, sb.y1, sb.x2, sb.y2) {
-                    do_union!(sa.start_id, sb.start_id);
+            }
+            if all_same {
+                continue;
+            }
+            for i in 0..(len - 1) {
+                let sa = &segs[bucket[i] as usize];
+                for j in (i + 1)..len {
+                    let sb = &segs[bucket[j] as usize];
+                    if uf.find(sa.start_id) == uf.find(sb.start_id) {
+                        continue;
+                    }
+                    if segments_intersect(sa.x1, sa.y1, sa.x2, sa.y2, sb.x1, sb.y1, sb.x2, sb.y2) {
+                        do_union!(sa.start_id, sb.start_id);
+                    }
                 }
             }
         }
@@ -896,39 +937,35 @@ pub fn fast_net_connectivity(
 
         for i in 0..n_segs {
             let item = ffi::PyList_GetItem(list_ptr, i as ffi::Py_ssize_t);
+            if item.is_null() {
+                extract_err = Some(PyErr::fetch(py));
+                break;
+            }
+            ffi::Py_INCREF(item);
             if get_bool_attr_default(item, k_g) {
+                ffi::Py_DECREF(item);
                 continue;
             }
             let l_obj = ffi::PyObject_GetAttr(item, k_l);
             if l_obj.is_null() {
+                ffi::Py_DECREF(item);
                 extract_err = Some(PyErr::fetch(py));
                 break;
             }
             let l_val = ffi::PyDict_GetItem(dict_ptr, l_obj);
             ffi::Py_DECREF(l_obj);
             if l_val.is_null() {
-                // Non-copper layer segment (rare) - still emits endpoints in Python?
-                // Wait: in Python check_net_connectivity, segments on non-.Cu layers
-                // still allocate endpoints (their layer simply never matches .Cu pads).
-                // Map unknown layer to 255.
-                let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-                let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-                let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-                let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-                let w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-                let start_id = (i * 2) as u32;
-                all_points.push(PtRec { x: sx, y: sy, layer: 255, pid: start_id, size: w, ptype: PTYPE_SEG_END });
-                all_points.push(PtRec { x: ex, y: ey, layer: 255, pid: start_id + 1, size: w, ptype: PTYPE_SEG_END });
-                initial_edges.push((start_id, start_id + 1));
-                segs.push(SegRec { x1: sx, y1: sy, x2: ex, y2: ey, width: w, layer: 255, start_id });
-                continue;
+                ffi::Py_DECREF(item);
+                extract_err = Some(pyo3::exceptions::PyKeyError::new_err("segment layer absent from layer_to_idx"));
+                break;
             }
             let layer = ffi::PyLong_AsLong(l_val) as u8;
-            let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-            let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-            let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-            let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
-            let w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+            let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            let w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            ffi::Py_DECREF(item);
             let start_id = (i * 2) as u32;
             all_points.push(PtRec { x: sx, y: sy, layer, pid: start_id, size: w, ptype: PTYPE_SEG_END });
             all_points.push(PtRec { x: ex, y: ey, layer, pid: start_id + 1, size: w, ptype: PTYPE_SEG_END });
