@@ -2003,6 +2003,7 @@ def _in_forced_pad_window(g, other_seg, other_net, contact_pt, via_radius=0.0):
     sh = _GRAPHIC_FILLED_BY_SEG.get(id(g))
     # Via check: via center must lie on the forced pad (NOT via_radius outside it),
     # and no point of the via disk inside `sh` may extend outside the forced pad.
+    ghw = (getattr(g, 'width', 0.0) or 0.0) / 2.0
     if other_seg is None and via_radius and via_radius > 0.0:
         matched_pads = [
             pd for pd in fpads
@@ -2010,26 +2011,30 @@ def _in_forced_pad_window(g, other_seg, other_net, contact_pt, via_radius=0.0):
         ]
         if not matched_pads:
             return False
-        if sh is not None:
-            vr = float(via_radius)
-            for k in range(16):
-                ang = (2.0 * math.pi * k) / 16.0
-                vx = cx + vr * math.cos(ang)
-                vy = cy + vr * math.sin(ang)
-                if sh.contains(vx, vy):
-                    if not any(point_to_pad_distance(vx, vy, pd) <= 0.02 for pd in matched_pads):
-                        return False
+        vr = float(via_radius)
+        for k in range(16):
+            ang = (2.0 * math.pi * k) / 16.0
+            vx = cx + vr * math.cos(ang)
+            vy = cy + vr * math.sin(ang)
+            _hits_g = (
+                sh.contains(vx, vy)
+                if sh is not None
+                else (point_to_segment_distance(vx, vy, g.start_x, g.start_y, g.end_x, g.end_y) <= ghw + 0.02)
+            )
+            if _hits_g:
+                if not any(point_to_pad_distance(vx, vy, pd) <= 0.02 for pd in matched_pads):
+                    return False
         return True
     # Track check: closest point ON the graphic edge must lie on a forced pad,
-    # and dense centerline + track-edge samples inside `sh` must stay within
-    # the forced pad (prevents tracks from running deeper onto the antenna arm).
+    # and dense centerline + track-edge samples hitting `sh` or `g` must stay
+    # within the forced pad (handles both filled shapes and unfilled strokes).
     matched_pads = [
         pd for pd in fpads
         if point_to_pad_distance(cx, cy, pd) <= 0.02
     ]
     if not matched_pads:
         return False
-    if other_seg is not None and sh is not None:
+    if other_seg is not None:
         sx0, sy0 = other_seg.start_x, other_seg.start_y
         sx1, sy1 = other_seg.end_x, other_seg.end_y
         dx, dy = sx1 - sx0, sy1 - sy0
@@ -2047,7 +2052,12 @@ def _in_forced_pad_window(g, other_seg, other_net, contact_pt, via_radius=0.0):
             for (qx, qy) in ((px, py),
                              (px + nx * tw, py + ny * tw),
                              (px - nx * tw, py - ny * tw)):
-                if sh.contains(qx, qy):
+                _hits_g = (
+                    sh.contains(qx, qy)
+                    if sh is not None
+                    else (point_to_segment_distance(qx, qy, g.start_x, g.start_y, g.end_x, g.end_y) <= ghw + 1e-4)
+                )
+                if _hits_g:
                     if not any(point_to_pad_distance(qx, qy, pd) <= 0.02 for pd in matched_pads):
                         return False
     return True

@@ -2196,7 +2196,7 @@ def beautify_stub_repair(pcb_data,
                   _ma_j = _BSRStrictModel(_jnid, _trial_n, _v_n, _p_n,
                                           copper_layers=cu_layers,
                                           readonly_ids=_ro_set_jp, web_floor=_wf_jp)
-                  if _mb_j.valid and not _ma_j.valid:
+                  if not _ma_j.valid:
                       return False
                   if _ma_j.valid:
                       _new_j_ids = {id(ns) for ns in _na}

@@ -228,10 +228,12 @@ def test_jog_eliminates_135_hook_and_preserves_foldback():
     pf2 = Pad(component_ref="U2", pad_number="1", local_x=0.0, local_y=0.0,
               global_x=19.0, global_y=10.0, size_x=0.6, size_y=0.6,
               shape="rect", layers=["F.Cu"], net_id=1, net_name="FB", pad_type="smd")
-    # Put a pad at (20.0, 10.0) on another net? No: put a same-net via NOT at vertex key to test pure fold-back
-    # Even without a via, collinear merger itself must NOT silently shorten (10,10)->(20,10)->(19,10)
-    # when both segments have width 0.2 and the fold-back peak reaches x=20.0!
-    v_peak = Via(x=20.0, y=10.0, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=1)
+    # Place a pad whose CENTER is at (20.25, 10.0) (NOT at vertex (20.0, 10.0) so not in pad_pts/via_pts),
+    # with left copper edge at x=20.05 (shallow positive overlap with width=0.20 at x=20.0).
+    # Only the forward-dot check + shallow pad-contact guard prevent merging (10,10)->(20,10)->(19,10).
+    pf_peak = Pad(component_ref="U3", pad_number="1", local_x=0.0, local_y=0.0,
+                  global_x=20.25, global_y=10.0, size_x=0.4, size_y=0.4,
+                  shape="rect", layers=["F.Cu"], net_id=1, net_name="FB", pad_type="smd")
     segs_fb = [
         Segment(start_x=10.0, start_y=10.0, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=20.0, start_y=10.0, end_x=19.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
@@ -240,13 +242,13 @@ def test_jog_eliminates_135_hook_and_preserves_foldback():
         board_info=BoardInfo(layers=["F.Cu", "B.Cu"], board_bounds=(0.0, 0.0, 30.0, 30.0),
                              copper_layers=["F.Cu", "B.Cu"]),
         nets={1: Net(1, "FB")},
-        pads_by_net={1: [pf1, pf2]},
-        segments=segs_fb, vias=[v_peak], zones=[], footprints={},
+        pads_by_net={1: [pf1, pf2, pf_peak]},
+        segments=segs_fb, vias=[], zones=[], footprints={},
     )
     rem_fb, add_fb = beautify_jog_consolidation(pcb_fb)
     final_fb = [s for s in segs_fb if id(s) not in {id(x) for x in rem_fb}] + list(add_fb)
     assert any(abs(max(s.start_x, s.end_x) - 20.0) < 1e-3 for s in final_fb), (
-        "Collinear merger must NOT delete copper reaching via at x=20.0"
+        "Collinear merger must NOT delete 180-deg fold-back copper reaching x=20.0 (off via_pts/pad_pts)"
     )
     print("  PASS: beautify_jog_consolidation eliminates 135-deg hook and preserves fold-back copper")
 
@@ -419,11 +421,14 @@ def test_try_rebend_local_split_and_same_net_halfwidth():
     rem_m, add_m = beautify_pad_entry(pcb_m)
     assert not rem_m and not add_m, "Non-copper *.Mask pad must be ignored"
 
-    # 3) _same_net_segments_clean rejects two 0.20mm traces with 0.10mm centerline gap (copper overlap!)
+    # 3) _same_net_segments_clean rejects two 0.20mm parallel traces 0.10mm apart BOTH away
+    #    from anchors AND even when they start right beside an authorized anchor!
     cand = Segment(start_x=10.0, start_y=10.0, end_x=15.0, end_y=10.0, width=0.20, layer="F.Cu", net_id=1)
-    other = Segment(start_x=11.0, start_y=10.10, end_x=14.0, end_y=10.10, width=0.20, layer="F.Cu", net_id=1)
-    assert not _same_net_segments_clean([cand], [other], ((10.0, 10.0), (15.0, 10.0))), (
-        "0.20mm traces 0.10mm apart physically overlap and must be rejected away from anchors"
+    other_mid = Segment(start_x=11.0, start_y=10.10, end_x=14.0, end_y=10.10, width=0.20, layer="F.Cu", net_id=1)
+    other_anc = Segment(start_x=10.0, start_y=10.10, end_x=14.0, end_y=10.10, width=0.20, layer="F.Cu", net_id=1)
+    assert not _same_net_segments_clean([cand], [other_mid], ((10.0, 10.0), (15.0, 10.0)))
+    assert not _same_net_segments_clean([cand], [other_anc], ((10.0, 10.0), (15.0, 10.0))), (
+        "Parallel 0.20mm traces 0.10mm apart starting near an anchor must STILL be rejected"
     )
     print("  PASS: _try_rebend local-split, *.Mask ignore, and same-net half-width overlap guard")
 

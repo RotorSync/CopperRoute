@@ -1486,7 +1486,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         for _p, (_px0, _py0, _px1, _py1) in pads_on_layer_bb:
                             if _px1 < _cm_x0 or _px0 > _cm_x1 or _py1 < _cm_y0 or _py0 > _cm_y1:
                                 continue
-                            _old_t = any(_seg_pad_edge_dist_exact(_rs, _p) <= (_rs.width or _w0) / 2.0 - 1e-4 for _rs in _cm_r_list)
+                            _old_t = any(_seg_pad_edge_dist_exact(_rs, _p) <= (_rs.width or _w0) / 2.0 + 1e-6 for _rs in _cm_r_list)
                             _new_t = _seg_pad_edge_dist_exact(_cm_ns, _p) <= _w0 / 2.0 - 1e-4
                             if _old_t and not _new_t:
                                 _cm_ok = False

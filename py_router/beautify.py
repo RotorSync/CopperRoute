@@ -319,18 +319,12 @@ def _fg_degrades_foreign_shapes(shapes, nid, old_segs, new_segs, base_clr,
     if config is not None and layer is not None and hasattr(config, 'layer_clearance'):
         c_nid = max(c_nid, float(config.layer_clearance(layer, c_nid) or c_nid))
     max_hw = max(((s.width or 0.2) / 2.0 for s in new_segs), default=0.1)
-    max_nc = max((float(nc.get(sh.net_id, c_nid) or c_nid) for sh in shapes if sh.net_id != nid), default=c_nid)
-    max_sh_hw = max((_fg_shape_stroke_half(sh) for sh in shapes if sh.net_id != nid), default=0.0)
-    pad_m = max(c_nid, max_nc) + max_hw + max_sh_hw + 0.05
-    nx0 = min(min(s.start_x, s.end_x) for s in new_segs) - pad_m
-    nx1 = max(max(s.start_x, s.end_x) for s in new_segs) + pad_m
-    ny0 = min(min(s.start_y, s.end_y) for s in new_segs) - pad_m
-    ny1 = max(max(s.start_y, s.end_y) for s in new_segs) + pad_m
+    seg_x0 = min(min(s.start_x, s.end_x) for s in new_segs)
+    seg_x1 = max(max(s.start_x, s.end_x) for s in new_segs)
+    seg_y0 = min(min(s.start_y, s.end_y) for s in new_segs)
+    seg_y1 = max(max(s.start_y, s.end_y) for s in new_segs)
     for sh in shapes:
         if sh.net_id == nid:
-            continue
-        gx0, gy0, gx1, gy1 = sh._bbox
-        if nx0 > gx1 or nx1 < gx0 or ny0 > gy1 or ny1 < gy0:
             continue
         req = max(c_nid, float(nc.get(sh.net_id, c_nid) or c_nid))
         if config is not None and hasattr(config, 'pair_clearance'):
@@ -342,6 +336,10 @@ def _fg_degrades_foreign_shapes(shapes, nid, old_segs, new_segs, base_clr,
                 pass
         if config is not None and layer is not None and hasattr(config, 'layer_clearance'):
             req = max(req, float(config.layer_clearance(layer, req) or req))
+        sh_pad = req + max_hw + _fg_shape_stroke_half(sh) + 0.05
+        gx0, gy0, gx1, gy1 = sh._bbox
+        if seg_x0 - sh_pad > gx1 or seg_x1 + sh_pad < gx0 or seg_y0 - sh_pad > gy1 or seg_y1 + sh_pad < gy0:
+            continue
         d_new = min(_fg_seg_shape_dist(s, sh) for s in new_segs)
         if d_new >= req - 1e-6:
             continue
@@ -569,7 +567,8 @@ def _same_net_segments_clean(cand_segs, other_layer_segs, allowed_anchors, tol=0
                 continue
             if d > tol:
                 # Centerlines > tol apart, yet physical copper widths overlap/graze:
-                # allow ONLY near an authorized shared anchor where segments meet cleanly.
+                # allow ONLY near an authorized shared anchor where segments diverge
+                # cleanly without overlapping along their run away from the anchor.
                 _near_auth = any(
                     math.hypot(_p_cs[0] - px, _p_cs[1] - py) <= _hw_sum + tol
                     and math.hypot(_p_osg[0] - px, _p_osg[1] - py) <= _hw_sum + tol
@@ -577,6 +576,14 @@ def _same_net_segments_clean(cand_segs, other_layer_segs, allowed_anchors, tol=0
                 )
                 if not _near_auth:
                     return False
+                _ox1, _oy1, _ox2, _oy2 = osg.start_x, osg.start_y, osg.end_x, osg.end_y
+                for _tf in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    _qx = ax + _tf * cdx
+                    _qy = ay + _tf * cdy
+                    if any(math.hypot(_qx - px, _qy - py) <= _hw_sum + tol for (px, py) in allowed_anchors):
+                        continue
+                    if _pt_seg(_qx, _qy, _ox1, _oy1, _ox2, _oy2) <= _hw_sum + 0.005:
+                        return False
                 continue
             ox1, oy1, ox2, oy2 = osg.start_x, osg.start_y, osg.end_x, osg.end_y
             odx, ody = ox2 - ox1, oy2 - oy1
