@@ -1,5 +1,6 @@
 //! Grid-based A* router implementation.
 
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -7,12 +8,44 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::obstacle_map::{BitsetReachability, DilatedObstacleView, GridObstacleMap};
 use crate::types::{pack_xy, GridState, OpenEntry, RouteStats, SearchSink, StatsSink, FrontierSink, DIRECTIONS, ORTHO_COST, DIAG_COST, DEFAULT_TURN_COST};
 
-/// 4-ary max-heap specialized for `OpenEntry` (whose `Ord` is reversed so
-/// pop() returns the minimum `(f_score, counter)`). Halves tree depth and
-/// improves cache locality over std::collections::BinaryHeap while popping in
-/// the exact same deterministic order.
+/// Packed 16-byte heap element: packs `(f_score ^ sign_bit, counter)` into one
+/// `u64` key so every 4-ary heap sift step is a single unsigned integer compare
+/// while preserving the exact deterministic `(lowest f_score, lowest counter)` order.
+#[derive(Clone, Copy)]
+struct PackedOpenEntry {
+    key: u64,
+    g_score: i32,
+    node_idx: u32,
+}
+
+impl PackedOpenEntry {
+    #[inline]
+    fn from_open(e: OpenEntry) -> Self {
+        let f_ord = (e.f_score as u32) ^ 0x8000_0000;
+        Self {
+            key: ((f_ord as u64) << 32) | (e.counter as u64),
+            g_score: e.g_score,
+            node_idx: e.node_idx,
+        }
+    }
+
+    #[inline]
+    fn to_open(self) -> OpenEntry {
+        let f_score = (((self.key >> 32) as u32) ^ 0x8000_0000) as i32;
+        OpenEntry {
+            f_score,
+            g_score: self.g_score,
+            node_idx: self.node_idx,
+            counter: self.key as u32,
+        }
+    }
+}
+
+/// 4-ary min-heap on packed `(f_score, counter)` u64 keys. Halves tree depth
+/// and uses one integer compare per sift step while popping in the exact same
+/// deterministic order as `BinaryHeap<OpenEntry>`.
 pub(crate) struct QuaternaryHeap {
-    data: Vec<OpenEntry>,
+    data: Vec<PackedOpenEntry>,
 }
 
 impl QuaternaryHeap {
@@ -27,24 +60,25 @@ impl QuaternaryHeap {
     }
 
     #[inline]
-    pub(crate) fn peek(&self) -> Option<&OpenEntry> {
-        self.data.first()
+    pub(crate) fn peek(&self) -> Option<OpenEntry> {
+        self.data.first().map(|e| e.to_open())
     }
 
     #[inline]
     pub(crate) fn push(&mut self, item: OpenEntry) {
+        let packed = PackedOpenEntry::from_open(item);
         let mut idx = self.data.len();
-        self.data.push(item);
+        self.data.push(packed);
         while idx > 0 {
             let parent = (idx - 1) >> 2;
-            if self.data[parent] < item {
+            if packed.key < self.data[parent].key {
                 self.data[idx] = self.data[parent];
                 idx = parent;
             } else {
                 break;
             }
         }
-        self.data[idx] = item;
+        self.data[idx] = packed;
     }
 
     #[inline]
@@ -66,11 +100,11 @@ impl QuaternaryHeap {
                 let mut best = c0;
                 let end = (c0 + 4).min(rem);
                 for c in (c0 + 1)..end {
-                    if self.data[c] > self.data[best] {
+                    if self.data[c].key < self.data[best].key {
                         best = c;
                     }
                 }
-                if self.data[best] > last {
+                if self.data[best].key < last.key {
                     self.data[idx] = self.data[best];
                     idx = best;
                 } else {
@@ -79,7 +113,7 @@ impl QuaternaryHeap {
             }
             self.data[idx] = last;
         }
-        Some(top)
+        Some(top.to_open())
     }
 }
 
@@ -149,6 +183,14 @@ pub(crate) struct NodeStore {
     index: FxHashMap<u64, u32>, // tile key -> index into tiles
     closed_count: u32,
     track_last_via: bool,
+    /// 1-entry last-tile cache for `ensure_index` / `g_closed_at` / `find_g_idx`.
+    last_key: u64,
+    last_tile: u32,
+    /// Per-(tx, ty) 8-layer tile column cache: eliminates 7x FxHashMap probes
+    /// on every via fan-out in 4L/8L searches while tile indices are append-only.
+    col_tx: i32,
+    col_ty: i32,
+    col_tiles: [u32; 8],
 }
 
 impl NodeStore {
@@ -158,6 +200,11 @@ impl NodeStore {
             index: FxHashMap::default(),
             closed_count: 0,
             track_last_via,
+            last_key: u64::MAX,
+            last_tile: u32::MAX,
+            col_tx: i32::MIN,
+            col_ty: i32::MIN,
+            col_tiles: [u32::MAX; 8],
         }
     }
 
@@ -175,30 +222,90 @@ impl NodeStore {
         (((gy & TILE_MASK) << TILE_BITS) | (gx & TILE_MASK)) as u32
     }
 
+    /// Populate the 8-layer column tile cache for tile `(tx, ty)` once when
+    /// moving into a new 64x64 tile; subsequent via fan-outs at any of the
+    /// 4,096 cells in `(tx, ty)` read/write `col_tiles[l]` with zero hashing.
+    #[inline]
+    fn prepare_col(&mut self, tx: i32, ty: i32, num_layers: usize) {
+        if tx == self.col_tx && ty == self.col_ty {
+            return;
+        }
+        self.col_tx = tx;
+        self.col_ty = ty;
+        let lim = num_layers.min(8);
+        for l in 0..lim {
+            let k = GridState::new(tx, ty, l as u8).as_key();
+            self.col_tiles[l] = self.index.get(&k).copied().unwrap_or(u32::MAX);
+        }
+        for l in lim..8 {
+            self.col_tiles[l] = u32::MAX;
+        }
+    }
+
+    /// Fast `(g, closed)` read for a layer in the currently prepared `(col_tx, col_ty)` column.
+    #[inline]
+    fn g_closed_in_col(&self, gx: i32, gy: i32, layer: u8) -> (i32, bool) {
+        let lu = layer as usize;
+        if lu < 8 {
+            let t = self.col_tiles[lu];
+            if t != u32::MAX {
+                let s = &self.tiles[t as usize].slots[Self::slot_of(gx, gy) as usize];
+                return (s.g, s.parent & CLOSED_BIT32 != 0);
+            }
+            return (i32::MAX, false);
+        }
+        self.g_closed_at(gx, gy, layer)
+    }
+
+    /// Fast relax for a layer in the currently prepared `(col_tx, col_ty)` column.
+    #[inline]
+    fn relax_in_col(&mut self, gx: i32, gy: i32, layer: u8, g: i32, parent_idx: u32, steps: i32) -> u32 {
+        let lu = layer as usize;
+        if lu < 8 {
+            let t = self.col_tiles[lu];
+            if t != u32::MAX {
+                return self.relax_in_tile(t as usize, gx, gy, g, parent_idx, steps);
+            }
+        }
+        self.relax(gx, gy, layer, g, parent_idx, steps)
+    }
+
     /// Node index for a position, allocating (and default-filling) its tile on
     /// first touch.
     #[inline]
     fn ensure_index(&mut self, gx: i32, gy: i32, layer: u8) -> u32 {
-        let key = Self::tile_key(gx, gy, layer);
-        let tile_idx = match self.index.get(&key) {
-            Some(&t) => t,
-            None => {
-                let t = self.tiles.len() as u32;
-                let last_via = if self.track_last_via {
-                    vec![NO_LAST_VIA; TILE_CELLS as usize].into_boxed_slice()
-                } else {
-                    Vec::new().into_boxed_slice()
-                };
-                self.tiles.push(Tile {
-                    base_x: (gx >> TILE_BITS) << TILE_BITS,
-                    base_y: (gy >> TILE_BITS) << TILE_BITS,
-                    layer,
-                    slots: vec![EMPTY_SLOT; TILE_CELLS as usize].into_boxed_slice(),
-                    last_via,
-                });
-                self.index.insert(key, t);
-                t
-            }
+        let tx = gx >> TILE_BITS;
+        let ty = gy >> TILE_BITS;
+        let key = GridState::new(tx, ty, layer).as_key();
+        let tile_idx = if key == self.last_key && self.last_tile != u32::MAX {
+            self.last_tile
+        } else {
+            let t = match self.index.get(&key) {
+                Some(&t) => t,
+                None => {
+                    let t = self.tiles.len() as u32;
+                    let last_via = if self.track_last_via {
+                        vec![NO_LAST_VIA; TILE_CELLS as usize].into_boxed_slice()
+                    } else {
+                        Vec::new().into_boxed_slice()
+                    };
+                    self.tiles.push(Tile {
+                        base_x: tx << TILE_BITS,
+                        base_y: ty << TILE_BITS,
+                        layer,
+                        slots: vec![EMPTY_SLOT; TILE_CELLS as usize].into_boxed_slice(),
+                        last_via,
+                    });
+                    self.index.insert(key, t);
+                    if (layer as usize) < 8 && tx == self.col_tx && ty == self.col_ty {
+                        self.col_tiles[layer as usize] = t;
+                    }
+                    t
+                }
+            };
+            self.last_key = key;
+            self.last_tile = t;
+            t
         };
         (tile_idx << 12) | Self::slot_of(gx, gy)
     }
@@ -214,19 +321,28 @@ impl NodeStore {
     /// combined read the neighbor loops need (old: closed.contains + g_costs.get).
     #[inline]
     fn g_closed_at(&self, gx: i32, gy: i32, layer: u8) -> (i32, bool) {
-        match self.index.get(&Self::tile_key(gx, gy, layer)) {
-            Some(&t) => {
-                let s = &self.tiles[t as usize].slots[Self::slot_of(gx, gy) as usize];
-                (s.g, s.parent & CLOSED_BIT32 != 0)
+        let key = Self::tile_key(gx, gy, layer);
+        let t = if key == self.last_key && self.last_tile != u32::MAX {
+            self.last_tile
+        } else {
+            match self.index.get(&key) {
+                Some(&t) => t,
+                None => return (i32::MAX, false),
             }
-            None => (i32::MAX, false),
-        }
+        };
+        let s = &self.tiles[t as usize].slots[Self::slot_of(gx, gy) as usize];
+        (s.g, s.parent & CLOSED_BIT32 != 0)
     }
 
     /// Look up `(g, node_idx)` if `(gx, gy, layer)` has been reached (g < i32::MAX).
     #[inline]
     fn find_g_idx(&self, gx: i32, gy: i32, layer: u8) -> Option<(i32, u32)> {
-        let &t = self.index.get(&Self::tile_key(gx, gy, layer))?;
+        let key = Self::tile_key(gx, gy, layer);
+        let t = if key == self.last_key && self.last_tile != u32::MAX {
+            self.last_tile
+        } else {
+            *self.index.get(&key)?
+        };
         let slot = Self::slot_of(gx, gy);
         let g = self.tiles[t as usize].slots[slot as usize].g;
         if g != i32::MAX {
@@ -1436,7 +1552,7 @@ impl GridSearch {
         obstacles: &GridObstacleMap,
         sink: &mut S,
     ) -> SearchStep {
-        let current_entry = match self.open_set.pop() {
+        let current_entry = match self.open_set.peek() {
             Some(e) => e,
             None => return SearchStep::Exhausted,
         };
@@ -1445,17 +1561,21 @@ impl GridSearch {
         // iteration counter measures real expansions and a stale-only heap
         // drains cleanly to Exhausted instead of falsely reporting IterationCap.
         if self.store.is_closed(current_idx) {
+            self.open_set.pop();
             sink.on_duplicate_skip();
             return SearchStep::Skipped;
         }
+        // Check iteration cap BEFORE popping the live entry so a paused probe
+        // search can resume cleanly without losing any frontier node.
         if self.iterations >= self.max_iterations && !self.extend_budget() {
             return SearchStep::IterationCap;
         }
+        self.open_set.pop();
         self.iterations += 1;
-        // Fast 64x64 word-parallel reachability check once at 8,000 iters on
+        // Fast 64x64 word-parallel reachability check once at >= 8,000 iters on
         // larger searches: provably detects disconnected islands/halves in <0.2ms
         // instead of burning 100k-1.5M A* iterations.
-        if self.iterations == 8_000
+        if self.iterations >= 8_000
             && !self.reachability_checked
             && self.base_iterations >= 30_000
         {
@@ -1957,22 +2077,25 @@ impl GridSearch {
             let stub_prox_here = obstacles.get_stub_proximity_cost(current.gx, current.gy);
             let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
             let via_cost = if free_here { 0 } else { router.via_cost };
+            let cell_probe = obstacles.cell_block_probe(current.gx, current.gy, self.has_bga);
+            self.store.prepare_col(cur_tx, cur_ty, obstacles.num_layers);
 
             for layer in 0..obstacles.num_layers as u8 {
                 if layer == current.layer {
                     continue;
                 }
-                if router.layer_forbidden(layer as usize) {
+                let layer_u = layer as usize;
+                if router.layer_forbidden(layer_u) {
                     continue; // FORBIDDEN LAYER: never end a via here
                 }
 
                 // Check closed set BEFORE destination-layer obstacle check (Codex #3.2)
-                let (existing_g, neighbor_closed) = self.store.g_closed_at(current.gx, current.gy, layer);
+                let (existing_g, neighbor_closed) = self.store.g_closed_in_col(current.gx, current.gy, layer);
                 if neighbor_closed {
                     continue;
                 }
 
-                let raw_base_m = self.opts.track_margin.at(layer as usize);
+                let raw_base_m = self.opts.track_margin.at(layer_u);
                 let base_m = if raw_base_m > 0.0 { raw_base_m } else { 0.0 };
                 let eff_m = if in_neck_here {
                     base_m.min(self.opts.neck_margin)
@@ -1980,9 +2103,15 @@ impl GridSearch {
                     base_m
                 };
 
-                // Check if destination layer is blocked at this position
+                // Check if destination layer is blocked at this position (hoisted probe for eff_m <= 0)
                 let via_dest_blocked = if !(eff_m > 0.0) {
-                    obstacles.is_blocked(current.gx, current.gy, layer as usize)
+                    let has_st_dest = if layer_u < 64 {
+                        (self.st_cells_mask >> layer_u) & 1 != 0
+                    } else {
+                        layer_u < obstacles.source_target_cells.len()
+                            && !obstacles.source_target_cells[layer_u].is_empty()
+                    };
+                    cell_probe.is_blocked_at(obstacles, layer_u, has_st_dest)
                 } else {
                     self.obs_view
                         .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
@@ -1992,7 +2121,7 @@ impl GridSearch {
                             current.gy,
                             current.gx,
                             current.gy,
-                            layer as usize,
+                            layer_u,
                             eff_m,
                         )
                 };
@@ -2004,10 +2133,19 @@ impl GridSearch {
                 let neighbor = GridState::new(current.gx, current.gy, layer);
                 let neighbor_key = neighbor.as_key();
 
-                let prox_sum = (stub_prox_here as i64)
-                    .saturating_add(obstacles.get_layer_proximity_cost(current.gx, current.gy, layer as usize) as i64);
+                let has_lprox_dest = if layer_u < 64 {
+                    (self.layer_prox_mask >> layer_u) & 1 != 0
+                } else {
+                    obstacles.has_layer_proximity(layer_u)
+                };
+                let dest_lprox = if has_lprox_dest {
+                    obstacles.get_layer_proximity_cost(current.gx, current.gy, layer_u) as i64
+                } else {
+                    0i64
+                };
+                let prox_sum = (stub_prox_here as i64).saturating_add(dest_lprox);
                 let proximity_cost = prox_sum.saturating_mul(router.via_proximity_cost as i64);
-                let dest_layer_cost = router.layer_cost_or_default(layer as usize) as i64;
+                let dest_layer_cost = router.layer_cost_or_default(layer_u) as i64;
                 let layer_transition_cost = dest_layer_cost - (current_layer_cost as i64);
                 let combined_via_cost = ((via_cost as i64) + layer_transition_cost).max(0);
                 let via_shaping = if router.attraction_potential > 0 {
@@ -2025,7 +2163,7 @@ impl GridSearch {
                     if existing_g != i32::MAX {
                         sink.on_revisit();
                     }
-                    let neighbor_idx = self.store.relax(current.gx, current.gy, layer, new_g, current_idx, current_steps);
+                    let neighbor_idx = self.store.relax_in_col(current.gx, current.gy, layer, new_g, current_idx, current_steps);
                     if self.store.track_last_via {
                         let next_last_via = if free_here { cur_last_via } else { (current.gx, current.gy) };
                         self.store.set_last_via(neighbor_idx, next_last_via);
@@ -2123,6 +2261,208 @@ pub struct GridRouter {
     lane_ramp: i32,
     lane_prices: Vec<i32>,
     lane_buckets: FxHashMap<u64, Vec<u32>>,
+}
+
+impl GridRouter {
+    /// Deterministic fingerprint of all routing-relevant `GridRouter` fields,
+    /// used by `FrontierSearch::run` to reject resuming against a mutated or
+    /// mismatched router instance.
+    pub(crate) fn param_sig(&self) -> u64 {
+        let mut h: u64 = 0x517C_C1B7_2722_0A95;
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            *h ^= *h >> 30;
+        }
+        mix(&mut h, self.via_cost as u64);
+        mix(&mut h, self.h_weight.to_bits() as u64);
+        mix(&mut h, self.turn_cost as u64);
+        mix(&mut h, self.via_proximity_cost as u64);
+        mix(&mut h, self.vertical_attraction_radius as u64);
+        mix(&mut h, self.vertical_attraction_bonus as u64);
+        mix(&mut h, self.layer_costs.len() as u64);
+        for &c in &self.layer_costs {
+            mix(&mut h, c as u64);
+        }
+        mix(&mut h, self.proximity_heuristic_cost as u64);
+        mix(&mut h, self.layer_direction_preferences.len() as u64);
+        for &d in &self.layer_direction_preferences {
+            mix(&mut h, d as u64);
+        }
+        mix(&mut h, self.direction_preference_cost as u64);
+        mix(&mut h, self.attraction_radius as u64);
+        mix(&mut h, self.attraction_bonus as u64);
+        mix(&mut h, self.attraction_cross_layer_pct as u64);
+        mix(&mut h, self.attraction_potential as u64);
+        mix(&mut h, self.attraction_path.len() as u64);
+        for &(gx, gy, l, dx, dy) in &self.attraction_path {
+            mix(&mut h, (gx as u32 as u64) | ((gy as u32 as u64) << 32));
+            mix(&mut h, (l as u64) | (((dx as u8) as u64) << 8) | (((dy as u8) as u64) << 16));
+        }
+        mix(&mut h, self.via_min_span_cells as u64);
+        mix(&mut h, self.via_short_dip_penalty as u64);
+        mix(&mut h, self.neck_margin.to_bits());
+        mix(&mut h, self.neck_radius_cells as u64);
+        mix(&mut h, self.direction_soft_penalty as u64);
+        mix(&mut h, self.lane_free as u64);
+        mix(&mut h, self.lane_ramp as u64);
+        mix(&mut h, self.lane_prices.len() as u64);
+        for &p in &self.lane_prices {
+            mix(&mut h, p as u64);
+        }
+        mix(&mut h, self.lane_path.len() as u64);
+        for &(gx, gy, l) in &self.lane_path {
+            mix(&mut h, (gx as u32 as u64) | ((gy as u32 as u64) << 32));
+            mix(&mut h, l as u64);
+        }
+        h
+    }
+}
+
+/// Resumable stateful frontier search handle (Wave 8B): lets probe-then-full
+/// routing run a 5k probe, pause without discarding the top open-set entry or
+/// NodeStore/DilatedObstacleView state, and resume to full budget with
+/// bit-for-bit identical search order and zero repeated prefix expansions.
+#[pyclass]
+pub struct FrontierSearch {
+    search: GridSearch,
+    sink: FrontierSink,
+    exhausted: bool,
+    found: bool,
+    obs_id: u64,
+    obs_rev: u64,
+    router_sig: u64,
+}
+
+impl FrontierSearch {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn run_inner(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+        max_iterations: u32,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        collect_blocked: bool,
+    ) -> Result<(Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool), &'static str> {
+        if obstacles.obs_id != self.obs_id || obstacles.mutation_rev != self.obs_rev {
+            return Err("FrontierSearch.run: obstacle map was mutated or replaced since start_frontier_search");
+        }
+        if router.param_sig() != self.router_sig {
+            return Err("FrontierSearch.run: router parameters changed since start_frontier_search");
+        }
+        if self.found {
+            return Ok((None, 0, self.search.iterations, Vec::new(), false));
+        }
+        if self.exhausted {
+            router.last_exhausted.store(true, AtomicOrdering::Relaxed);
+            let blocked = if collect_blocked { self.sink.tracker.get_blocked() } else { Vec::new() };
+            return Ok((None, 0, self.search.iterations, blocked, true));
+        }
+        let prev_iters = self.search.iterations;
+        self.search.max_iterations = max_iterations.max(prev_iters);
+        // Preserve a pre-established full-budget tranche midpoint from
+        // start_frontier_search (e.g. probe running under a larger full budget),
+        // and only reschedule snapshot_at when raising base_iterations before
+        // the new midpoint has been crossed.
+        if max_iterations > self.search.base_iterations {
+            self.search.base_iterations = max_iterations;
+            let half = max_iterations / 2;
+            if prev_iters < half {
+                self.search.snapshot_at = half;
+                self.search.tranche_ref_h = i32::MAX;
+            } else {
+                self.search.snapshot_at = u32::MAX;
+                if self.search.tranche_ref_h == i32::MAX {
+                    self.search.tranche_ref_h = self.search.best_h;
+                }
+            }
+        }
+        self.search.grace_used = 0;
+        self.search.tranches_granted = 0;
+        self.search.set_iteration_ceiling(
+            max_iterations_ceiling,
+            quantum_cells,
+            quantum_pct,
+            grace_tranches,
+            fruitless_pct,
+            rate_window,
+            rate_cells,
+            rate_pct,
+        );
+
+        let mut exhausted = false;
+        loop {
+            match self.search.step(router, obstacles, &mut self.sink) {
+                SearchStep::Found(goal_idx, _g) => {
+                    self.found = true;
+                    router.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    let path = self.search.store.reconstruct_path(goal_idx);
+                    let tot = self.search.iterations;
+                    return Ok((Some(path), tot.saturating_sub(prev_iters), tot, Vec::new(), false));
+                }
+                SearchStep::Exhausted => {
+                    exhausted = true;
+                    self.exhausted = true;
+                    break;
+                }
+                SearchStep::IterationCap => break,
+                SearchStep::Progress | SearchStep::Skipped => {}
+            }
+        }
+        router.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
+        let tot = self.search.iterations;
+        let blocked = if collect_blocked || exhausted {
+            self.sink.tracker.get_blocked()
+        } else {
+            Vec::new()
+        };
+        Ok((None, tot.saturating_sub(prev_iters), tot, blocked, exhausted))
+    }
+}
+
+#[pymethods]
+impl FrontierSearch {
+    /// Run (or resume) the search up to `max_iterations` (with optional #529
+    /// dynamic tranche ceiling). Returns `(path, delta_iters, total_iters, blocked, exhausted)`.
+    /// Rejects resuming against a mutated/different `obstacles` map or modified `router`.
+    /// When `collect_blocked` is false and the search hits `IterationCap`, skips
+    /// sorting/materializing blocked cells (call `get_blocked()` later if needed).
+    #[pyo3(signature = (router, obstacles, max_iterations, max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, collect_blocked=true))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+        max_iterations: u32,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        collect_blocked: bool,
+    ) -> PyResult<(Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool)> {
+        self.run_inner(
+            router, obstacles, max_iterations, max_iterations_ceiling,
+            quantum_cells, quantum_pct, grace_tranches, fruitless_pct,
+            rate_window, rate_cells, rate_pct, collect_blocked,
+        ).map_err(PyValueError::new_err)
+    }
+
+    /// Materialize the accumulated blocked frontier cells on demand.
+    pub fn get_blocked(&self) -> Vec<(i32, i32, u8)> {
+        self.sink.tracker.get_blocked()
+    }
 }
 
 #[pymethods]
@@ -2510,6 +2850,60 @@ impl GridRouter {
         self.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
 
         (None, search.iterations, sink.tracker.get_blocked())
+    }
+
+    /// Create a resumable `FrontierSearch` handle without expanding any nodes yet.
+    /// Call `.run(router, obstacles, probe_budget, ...)` for the initial probe and
+    /// `.run(router, obstacles, full_budget, ...)` to resume seamlessly from where
+    /// the probe paused.
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), via_rung=0, via_min_span_cells=None, via_short_dip_penalty=None, neck_margin=None, neck_radius_cells=None, direction_soft_penalty=None, neck_anchors=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_frontier_search(
+        &self,
+        obstacles: &GridObstacleMap,
+        sources: Vec<(i32, i32, u8)>,
+        targets: Vec<(i32, i32, u8)>,
+        max_iterations: u32,
+        collinear_vias: bool,
+        via_exclusion_radius: i32,
+        start_direction: Option<(i32, i32)>,
+        end_direction: Option<(f64, f64)>,
+        direction_steps: i32,
+        track_margin: TrackMarginArg,
+        via_rung: usize,
+        via_min_span_cells: Option<i32>,
+        via_short_dip_penalty: Option<i32>,
+        neck_margin: Option<f64>,
+        neck_radius_cells: Option<i32>,
+        direction_soft_penalty: Option<i32>,
+        neck_anchors: Option<Vec<(i32, i32)>>,
+    ) -> FrontierSearch {
+        let mut opts = SearchOptions::new(
+            collinear_vias,
+            via_exclusion_radius,
+            start_direction,
+            end_direction,
+            direction_steps,
+            track_margin,
+        );
+        opts.via_rung = via_rung;
+        opts.via_min_span_cells = via_min_span_cells.unwrap_or(self.via_min_span_cells);
+        opts.via_short_dip_penalty = via_short_dip_penalty.unwrap_or(self.via_short_dip_penalty);
+        opts.neck_margin = neck_margin.unwrap_or(self.neck_margin);
+        opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
+        opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
+
+        let mut sink = FrontierSink::new();
+        let search = GridSearch::new(self, obstacles, sources, targets, max_iterations, opts, neck_anchors, &mut sink);
+        FrontierSearch {
+            search,
+            sink,
+            exhausted: false,
+            found: false,
+            obs_id: obstacles.obs_id,
+            obs_rev: obstacles.mutation_rev,
+            router_sig: self.param_sig(),
+        }
     }
 
     /// True deterministic meet-in-the-middle Bidirectional A* matching
@@ -3428,33 +3822,51 @@ impl GridRouter {
                     let cur_phi_v = if has_attr_pot {
                         self.path_attraction_potential(cgx, cgy, clayer) as i64
                     } else { 0 };
+                    let cell_probe = obstacles.cell_block_probe(cgx, cgy, has_bga);
+                    fwd_store.prepare_col(cur_tx, cur_ty, obstacles.num_layers);
 
                     for dl in 0..(obstacles.num_layers as u8) {
-                        if dl == clayer || self.layer_forbidden(dl as usize) {
+                        let dl_u = dl as usize;
+                        if dl == clayer || self.layer_forbidden(dl_u) {
                             continue;
                         }
-                        let (existing_g, nb_closed) = fwd_store.g_closed_at(cgx, cgy, dl);
+                        let (existing_g, nb_closed) = fwd_store.g_closed_in_col(cgx, cgy, dl);
                         if nb_closed {
                             continue;
                         }
-                        let raw_bm = opts.track_margin.at(dl as usize);
+                        let raw_bm = opts.track_margin.at(dl_u);
                         let bm = if raw_bm > 0.0 { raw_bm } else { 0.0 };
                         let eff_m = if in_neck_here { bm.min(opts.neck_margin) } else { bm };
                         let blocked = if !(eff_m > 0.0) {
-                            obstacles.is_blocked(cgx, cgy, dl as usize)
+                            let has_st_dest = if dl_u < 64 {
+                                (st_cells_mask >> dl_u) & 1 != 0
+                            } else {
+                                dl_u < obstacles.source_target_cells.len()
+                                    && !obstacles.source_target_cells[dl_u].is_empty()
+                            };
+                            cell_probe.is_blocked_at(obstacles, dl_u, has_st_dest)
                         } else {
                             obs_view
                                 .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
-                                .segment_blocked(obstacles, cgx, cgy, cgx, cgy, dl as usize, eff_m)
+                                .segment_blocked(obstacles, cgx, cgy, cgx, cgy, dl_u, eff_m)
                         };
                         if blocked {
                             fwd_sink.on_blocked(cgx, cgy, dl);
                             continue;
                         }
-                        let prox_sum = (stub_prox_here as i64)
-                            .saturating_add(obstacles.get_layer_proximity_cost(cgx, cgy, dl as usize) as i64);
+                        let has_lprox_dest = if dl_u < 64 {
+                            (layer_prox_mask >> dl_u) & 1 != 0
+                        } else {
+                            obstacles.has_layer_proximity(dl_u)
+                        };
+                        let dest_lprox = if has_lprox_dest {
+                            obstacles.get_layer_proximity_cost(cgx, cgy, dl_u) as i64
+                        } else {
+                            0i64
+                        };
+                        let prox_sum = (stub_prox_here as i64).saturating_add(dest_lprox);
                         let prox_cost = prox_sum.saturating_mul(self.via_proximity_cost as i64);
-                        let dest_lc = self.layer_cost_or_default(dl as usize) as i64;
+                        let dest_lc = self.layer_cost_or_default(dl_u) as i64;
                         let combined_via = ((via_cost as i64) + (dest_lc - cur_lc)).max(0);
                         let via_shaping = if has_attr_pot {
                             self.path_attraction_potential(cgx, cgy, dl) as i64 - cur_phi_v
@@ -3466,7 +3878,7 @@ impl GridRouter {
                             .clamp(0, i32::MAX as i64) as i32;
                         let new_g = g.saturating_add(via_edge);
                         if new_g < existing_g {
-                            let nb_idx = fwd_store.relax(cgx, cgy, dl, new_g, cur_idx, cur_steps);
+                            let nb_idx = fwd_store.relax_in_col(cgx, cgy, dl, new_g, cur_idx, cur_steps);
                             if track_last_via {
                                 fwd_store.set_last_via(nb_idx, if free_here { cur_last_via } else { (cgx, cgy) });
                             }
@@ -3760,24 +4172,33 @@ impl GridRouter {
                     if dest_blocked {
                         bwd_sink.on_blocked(cgx, cgy, clayer);
                     } else {
+                    let cell_probe = obstacles.cell_block_probe(cgx, cgy, has_bga);
+                    bwd_store.prepare_col(cur_tx, cur_ty, obstacles.num_layers);
                     for pl in 0..(obstacles.num_layers as u8) {
                         if pl == clayer {
                             continue;
                         }
+                        let pl_u = pl as usize;
                         let is_src_seed = source_set.contains(&GridState::new(cgx, cgy, pl).as_key());
-                        if self.layer_forbidden(pl as usize) && !is_src_seed {
+                        if self.layer_forbidden(pl_u) && !is_src_seed {
                             continue;
                         }
-                        let (existing_g, nb_closed) = bwd_store.g_closed_at(cgx, cgy, pl);
+                        let (existing_g, nb_closed) = bwd_store.g_closed_in_col(cgx, cgy, pl);
                         if nb_closed {
                             continue;
                         }
-                        let pl_blocked = obstacles.is_blocked(cgx, cgy, pl as usize);
+                        let has_st_pl = if pl_u < 64 {
+                            (st_cells_mask >> pl_u) & 1 != 0
+                        } else {
+                            pl_u < obstacles.source_target_cells.len()
+                                && !obstacles.source_target_cells[pl_u].is_empty()
+                        };
+                        let pl_blocked = cell_probe.is_blocked_at(obstacles, pl_u, has_st_pl);
                         if pl_blocked && !is_src_seed {
                             bwd_sink.on_blocked(cgx, cgy, pl);
                             continue;
                         }
-                        let prev_lc = self.layer_cost_or_default(pl as usize) as i64;
+                        let prev_lc = self.layer_cost_or_default(pl_u) as i64;
                         let combined_via = ((via_cost as i64) + (dest_lc - prev_lc)).max(0);
                         let via_shaping = if has_attr_pot {
                             cur_phi_v - self.path_attraction_potential(cgx, cgy, pl) as i64
@@ -3789,7 +4210,7 @@ impl GridRouter {
                             .clamp(0, i32::MAX as i64) as i32;
                         let new_g = g.saturating_add(via_edge);
                         if new_g < existing_g {
-                            let nb_idx = bwd_store.relax(cgx, cgy, pl, new_g, cur_idx, cur_steps);
+                            let nb_idx = bwd_store.relax_in_col(cgx, cgy, pl, new_g, cur_idx, cur_steps);
                             if track_last_via {
                                 bwd_store.set_last_via(nb_idx, if free_here { cur_last_via } else { (cgx, cgy) });
                             }
@@ -5085,5 +5506,99 @@ mod tests {
         assert!(r2.last_search_exhausted());
         assert!(itd <= 6_005, "bitset reachability should stop at 6k iters, got {}", itd);
         assert!(!bd.is_empty());
+    }
+
+    #[test]
+    fn packed_quaternary_heap_matches_binary_heap_extremes_and_ties() {
+        use std::collections::BinaryHeap;
+        let mut qh = QuaternaryHeap::new();
+        let mut bh = BinaryHeap::new();
+        let mut s = 0x517C_C1B7_2722_0A95u64;
+        let mut next_u64 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let extremes = [i32::MIN, i32::MIN + 1, -100, -1, 0, 1, 100, i32::MAX - 1, i32::MAX];
+        let mut ctr = 0u32;
+        for &f in &extremes {
+            for _ in 0..3 {
+                let e = OpenEntry { f_score: f, g_score: f / 2, node_idx: ctr, counter: ctr };
+                qh.push(e);
+                bh.push(e);
+                ctr = ctr.wrapping_add(1);
+            }
+        }
+        for _ in 0..2_000 {
+            if (next_u64() & 3) != 0 || qh.len() == 0 {
+                let f = (next_u64() as i32) % 256;
+                let e = OpenEntry { f_score: f, g_score: f.abs(), node_idx: ctr, counter: ctr };
+                qh.push(e);
+                bh.push(e);
+                ctr = ctr.wrapping_add(1);
+            } else {
+                assert_eq!(qh.peek(), bh.peek().copied());
+                assert_eq!(qh.pop(), bh.pop());
+                assert_eq!(qh.len(), bh.len());
+            }
+        }
+        while let Some(b) = bh.pop() {
+            assert_eq!(qh.pop(), Some(b));
+        }
+        assert_eq!(qh.pop(), None);
+    }
+
+    #[test]
+    fn resumable_frontier_search_matches_uninterrupted_on_8l() {
+        let mut obs = GridObstacleMap::new(8);
+        // Wall blocking layers 0..=5 at x=25, leaving layer 6 & 7 open
+        for y in -30..=30 {
+            for l in 0..6 {
+                obs.add_blocked_cell(25, y, l);
+            }
+        }
+        let router = GridRouter::new(
+            1200, 1.5, Some(500), Some(1), 0, 0,
+            Some(vec![1000, 1200, 1500, 1200, 1500, 1200, 1100, 1000]),
+            None, None, 0, 0, 0, 0, 0, 0, 0, None,
+        );
+        let (p_direct, it_direct, blk_direct) = router.route_with_frontier(
+            &obs, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, 0, None, None, None, None, None, None,
+        );
+        assert!(p_direct.is_some());
+        assert!(it_direct > 50, "expected nontrivial 8L detour, got {} iters", it_direct);
+
+        // Pause at 40 iterations, then resume to 50_000: must match bit-for-bit!
+        let mut handle = router.start_frontier_search(
+            &obs, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, None, None, None, None, None, None,
+        );
+        let (p1, d1, t1, _b1, ex1) = handle.run_inner(&router, &obs, 40, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false).unwrap();
+        assert!(p1.is_none());
+        assert!(!ex1);
+        assert_eq!(d1, 40);
+        assert_eq!(t1, 40);
+
+        let (p2, d2, t2, blk2, ex2) = handle.run_inner(&router, &obs, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true).unwrap();
+        assert_eq!(p2, p_direct);
+        assert_eq!(t2, it_direct);
+        assert_eq!(d1 + d2, it_direct);
+        assert_eq!(blk2, blk_direct);
+        assert!(!ex2);
+
+        // Mutating obs between pause and resume must fail loudly!
+        let mut obs_mut = obs.py_clone();
+        let mut h_mut = router.start_frontier_search(
+            &obs_mut, vec![(0, 0, 0)], vec![(50, 0, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, None, None, None, None, None, None,
+        );
+        let _ = h_mut.run_inner(&router, &obs_mut, 10, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false).unwrap();
+        obs_mut.add_blocked_cell(5, 5, 0);
+        assert!(h_mut.run_inner(&router, &obs_mut, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true).is_err());
     }
 }

@@ -41,6 +41,15 @@ except ImportError:
     GridObstacleMap = None
     GridRouter = None
 
+try:
+    from grid_router import (
+        fast_copper_list_digest as _fast_copper_list_digest,
+        seg_foreign_seg_min_dist as _seg_foreign_seg_min_dist,
+    )
+except ImportError:
+    _fast_copper_list_digest = None
+    _seg_foreign_seg_min_dist = None
+
 def _unblock_debug() -> bool:
     """KICAD_UNBLOCK_DEBUG, from the read-once env_knobs cache.
 
@@ -663,11 +672,14 @@ def _foreign_seg_arrays(pcb_data, layer):
     # length and its tail are still checked. Unset (the default), every
     # call pays the #803 digest as before.
     if not getattr(pcb_data, '_foreign_seg_arr_trust', False):
-        # attrgetter builds the same tuple as a generator over sg.layer at C
-        # speed -- this digest runs on every call (2026-10-08: 227 us of a
-        # 746 us query on an 8.9k-segment board).
-        sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
-                     hash(tuple(map(_LAYER_OF, segs))))
+        if _fast_copper_list_digest is not None:
+            sig = sig + _fast_copper_list_digest(segs, vias)
+        else:
+            # attrgetter builds the same tuple as a generator over sg.layer at C
+            # speed -- this digest runs on every call (2026-10-08: 227 us of a
+            # 746 us query on an 8.9k-segment board).
+            sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
+                         hash(tuple(map(_LAYER_OF, segs))))
     cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
     _trust_fsa = getattr(pcb_data, '_foreign_seg_arr_trust', False)
     _sig_hit = (
@@ -820,6 +832,18 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     # The arrays were validated just above; the helpers would each pay the
     # cache signature again (two thirds of a query's time, 2026-10-08).
     fminx, fmaxx, fminy, fmaxy = _foreign_seg_bboxes(pcb_data, layer, validated=True)
+    _use_exact = (_SEG_DIST_EXACT if exact is None else bool(exact))
+    if _use_exact and _seg_foreign_seg_min_dist is not None:
+        _exempt = _foreign_seg_exempt(pcb_data, layer, net_id, nid.size, validated=True)
+        return _seg_foreign_seg_min_dist(
+            float(x1), float(y1), float(x2), float(y2),
+            int(net_id), float(R),
+            nid, fax, fay, fbx, fby, fhw,
+            fminx, fmaxx, fminy, fmaxy, _exempt,
+            float(base_clearance),
+            net_clearances if net_clearances else None,
+            track_clearances if track_clearances else None,
+        )
     near = ((fmaxx >= min(x1, x2) - R) & (fminx <= max(x1, x2) + R) &
             (fmaxy >= min(y1, y2) - R) & (fminy <= max(y1, y2) + R) & (nid != net_id))
     near &= ~_foreign_seg_exempt(pcb_data, layer, net_id, nid.size, validated=True)
@@ -1118,46 +1142,56 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     _stack = (config.stack_clearance(_own)
               if hasattr(config, 'stack_clearance') else _own)
     _per_layer = {layer: _pair_floor(config, net_id, layer) for layer in layers}
-    for vs, dr in cands:
-        ok = True
-        for layer in layers:
-            _base, _lncl = _per_layer[layer]
-            need = vs / 2.0 + _base - eps
-            if _seg_foreign_seg_dist(pcb_data, net_id, x, y, x, y, layer,
-                                     net_clearances=_lncl,
-                                     base_clearance=_base) < need:
+    # Validate _foreign_seg_arrays ONCE across this read-only multi-layer loop
+    # (saves up to 24x repeated cache-digest checks per refit on 8L boards).
+    _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    if layers and not _prev_trust:
+        _foreign_seg_arrays(pcb_data, layers[0])
+        pcb_data._foreign_seg_arr_trust = True
+    try:
+        for vs, dr in cands:
+            ok = True
+            for layer in layers:
+                _base, _lncl = _per_layer[layer]
+                need = vs / 2.0 + _base - eps
+                if _seg_foreign_seg_dist(pcb_data, net_id, x, y, x, y, layer,
+                                         net_clearances=_lncl,
+                                         base_clearance=_base) < need:
+                    ok = False
+                    break
+                if _pt_foreign_pad_dist(pcb_data, net_id, x, y, layer,
+                                        base_clearance=_base,
+                                        net_clearances=_lncl) < need:
+                    ok = False
+                    break
+            if ok and _seg_foreign_via_dist(
+                    pcb_data, net_id, x, y, x, y,
+                    layers[0] if layers else 'F.Cu', net_clearances=_ncl,
+                    base_clearance=_stack) < vs / 2.0 + _stack - eps:
                 ok = False
-                break
-            if _pt_foreign_pad_dist(pcb_data, net_id, x, y, layer,
-                                    base_clearance=_base,
-                                    net_clearances=_lncl) < need:
-                ok = False
-                break
-        if ok and _seg_foreign_via_dist(
-                pcb_data, net_id, x, y, x, y,
-                layers[0] if layers else 'F.Cu', net_clearances=_ncl,
-                base_clearance=_stack) < vs / 2.0 + _stack - eps:
-            ok = False
-        # #671: _seg_foreign_via_dist is FOREIGN-only, and copper clearance
-        # should be -- two same-net barrels may touch. The DRILL hole-to-hole
-        # minimum may not: it is a mechanical fab rule that applies to every
-        # pair of holes regardless of net (_via_drill_exclusion_radius:
-        # "same-net vias may touch copper but not drills"). Without this a
-        # shrunk via-in-pad could be approved inside hole-to-hole of its own
-        # net's via -- the class #671 reports.
-        if ok:
-            _h2h = getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
-            if _h2h > 0:
-                for _v in (pcb_data.vias or ()):
-                    if _v.net_id != net_id:
-                        continue          # foreign handled above, at clearance
-                    if math.hypot(_v.x - x, _v.y - y) < \
-                            dr / 2.0 + (_v.drill or 0.0) / 2.0 + _h2h:
-                        ok = False
-                        break
-        if ok:
-            return (vs, dr)
-    return None
+            # #671: _seg_foreign_via_dist is FOREIGN-only, and copper clearance
+            # should be -- two same-net barrels may touch. The DRILL hole-to-hole
+            # minimum may not: it is a mechanical fab rule that applies to every
+            # pair of holes regardless of net (_via_drill_exclusion_radius:
+            # "same-net vias may touch copper but not drills"). Without this a
+            # shrunk via-in-pad could be approved inside hole-to-hole of its own
+            # net's via -- the class #671 reports.
+            if ok:
+                _h2h = getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
+                if _h2h > 0:
+                    for _v in (pcb_data.vias or ()):
+                        if _v.net_id != net_id:
+                            continue          # foreign handled above, at clearance
+                        if math.hypot(_v.x - x, _v.y - y) < \
+                                dr / 2.0 + (_v.drill or 0.0) / 2.0 + _h2h:
+                            ok = False
+                            break
+            if ok:
+                return (vs, dr)
+        return None
+    finally:
+        if not _prev_trust:
+            pcb_data._foreign_seg_arr_trust = False
 
 
 def _emit_via_size(pcb_data, gx, gy, config, net_id=None, x=None, y=None):
@@ -2853,10 +2887,22 @@ def _probe_route_with_frontier_once(
     # Probe forward direction (keep first_probe_iters & first_total_iters strictly
     # multilayer-only so _route_with_via_unblock's boxed-pad detector is never
     # masked by _planar_iters_spent; total_iterations still accounts for both!)
-    path, iterations, blocked_cells = router.route_with_frontier(
-        obstacles, forward_sources, forward_targets, probe_iterations,
-        track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-        collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw)
+    _can_resume = hasattr(router, 'start_frontier_search')
+    _dyn_base, _dyn_kw = _dynamic_iterations(config)
+    _fwd_handle = None
+    _bwd_handle = None
+    if _can_resume:
+        _fwd_handle = router.start_frontier_search(
+            obstacles, forward_sources, forward_targets, _dyn_base,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw)
+        path, _d_fwd, iterations, blocked_cells, _fwd_probe_ex = _fwd_handle.run(
+            router, obstacles, probe_iterations, collect_blocked=False)
+    else:
+        path, iterations, blocked_cells = router.route_with_frontier(
+            obstacles, forward_sources, forward_targets, probe_iterations,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw)
     first_probe_iters = iterations
     first_total_iters = first_probe_iters
     first_blocked = blocked_cells
@@ -2880,6 +2926,8 @@ def _probe_route_with_frontier_once(
     if single_direction:
         first_reached_max = first_probe_iters >= probe_iterations
         if not first_reached_max:
+            if _fwd_handle is not None and not forward_blocked:
+                forward_blocked = _fwd_handle.get_blocked()
             _diag(f"{print_prefix}{first_label} stuck ({first_probe_iters} < {probe_iterations}) [single-direction bus mode]")
             _diagnose_blocked_start(obstacles, forward_sources, first_label, print_prefix, track_margin,
                                     pcb_data=pcb_data, config=config, current_net_id=current_net_id)
@@ -2888,13 +2936,20 @@ def _probe_route_with_frontier_once(
 
         _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters} iters [single-direction bus mode], trying full iterations...")
         _dyn_base, _dyn_kw = _dynamic_iterations(config)
-        path, full_iters, full_blocked = router.route_with_frontier(
-            obstacles, forward_sources, forward_targets, _dyn_base,
-            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-            collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw, **_dyn_kw)
-        _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
-        first_total_iters += full_iters
-        total_iterations += full_iters
+        if _fwd_handle is not None:
+            path, _delta_f, _tot_f, full_blocked, _ = _fwd_handle.run(
+                router, obstacles, _dyn_base, **_dyn_kw, collect_blocked=True)
+            _note_dynamic_extension(_tot_f, _dyn_base, print_prefix)
+            first_total_iters += _delta_f
+            total_iterations += _delta_f
+        else:
+            path, full_iters, full_blocked = router.route_with_frontier(
+                obstacles, forward_sources, forward_targets, _dyn_base,
+                track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+                collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw, **_dyn_kw)
+            _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
+            first_total_iters += full_iters
+            total_iterations += full_iters
 
         if path is not None:
             forward_blocked = []
@@ -2904,10 +2959,18 @@ def _probe_route_with_frontier_once(
         return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
     # Probe backward direction (bidirectional mode)
-    path, iterations, blocked_cells = router.route_with_frontier(
-        obstacles, forward_targets, forward_sources, probe_iterations,
-        track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-        collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw)
+    if _can_resume:
+        _bwd_handle = router.start_frontier_search(
+            obstacles, forward_targets, forward_sources, _dyn_base,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw)
+        path, _d_bwd, iterations, blocked_cells, _bwd_probe_ex = _bwd_handle.run(
+            router, obstacles, probe_iterations, collect_blocked=False)
+    else:
+        path, iterations, blocked_cells = router.route_with_frontier(
+            obstacles, forward_targets, forward_sources, probe_iterations,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw)
     second_probe_iters = iterations
     second_total_iters = second_probe_iters
     second_blocked = blocked_cells
@@ -2930,6 +2993,10 @@ def _probe_route_with_frontier_once(
     # shortcut when the graph is certified symmetric (asymmetry like NeckZone or
     # blocked target cells can let the open direction reach the other end!).
     if not first_reached_max and not second_reached_max:
+        if _fwd_handle is not None and not forward_blocked:
+            forward_blocked = _fwd_handle.get_blocked()
+        if _bwd_handle is not None and not backward_blocked:
+            backward_blocked = _bwd_handle.get_blocked()
         _diag(f"{print_prefix}Both directions stuck ({first_label}={first_probe_iters}, {second_label}={second_probe_iters} < {probe_iterations})")
         _diagnose_blocked_start(obstacles, forward_sources, first_label, print_prefix, track_margin,
                                 pcb_data=pcb_data, config=config, current_net_id=current_net_id)
@@ -2939,6 +3006,10 @@ def _probe_route_with_frontier_once(
         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
     if _symmetric_search and not (first_reached_max and second_reached_max):
+        if _fwd_handle is not None and not forward_blocked:
+            forward_blocked = _fwd_handle.get_blocked()
+        if _bwd_handle is not None and not backward_blocked:
+            backward_blocked = _bwd_handle.get_blocked()
         if not first_reached_max:
             _diag(f"{print_prefix}{first_label} stuck ({first_probe_iters} < {probe_iterations}), {second_label}={second_probe_iters}")
             _diagnose_blocked_start(obstacles, forward_sources, first_label, print_prefix, track_margin,
@@ -2987,12 +3058,24 @@ def _probe_route_with_frontier_once(
         and _bidir_pos_min > 0
         and _bidir_pos_max > _bidir_pos_min * 1.5
     )
+    # Avoid invoking route_bidirectional when Rust would delegate straight to
+    # forward search (collinear_vias, via_exclusion_radius > 0, or attraction
+    # path) -- otherwise a budget hit falls through and repeats the exact same
+    # full forward search a second time (Codex Audit 2 #1).
+    _has_attr = getattr(router, 'has_attraction_path', False)
+    _has_attr = bool(_has_attr()) if callable(_has_attr) else bool(_has_attr)
+    _bidir_delegates_fwd = (
+        bool(env_knobs.COLLINEAR_VIAS)
+        or _ver > 0
+        or _has_attr
+    )
     _use_bidir = (
         hasattr(router, 'route_bidirectional')
         and _symmetric_search
         and first_reached_max
         and second_reached_max
         and not single_direction
+        and not _bidir_delegates_fwd
         and not _FINE_GRID_RESCUE_SEARCH.get()
         and not _bidir_weighted_nonuniform
         and os.environ.get('KICAD_BIDIR_SEARCH', '1').strip().lower()
@@ -3020,6 +3103,8 @@ def _probe_route_with_frontier_once(
         )
         if _bidir_exhausted:
             if _symmetric_search or not second_reached_max:
+                if _bwd_handle is not None and not backward_blocked:
+                    backward_blocked = _bwd_handle.get_blocked()
                 _diag(f"{print_prefix}Bidirectional search exhausted open set ({full_iters} < {_dyn_base}); skipping redundant fallback")
                 fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
                 return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
@@ -3033,19 +3118,33 @@ def _probe_route_with_frontier_once(
         # an exact duplicate of the failed probes above.
         _dyn_ceil = int(_dyn_kw.get('max_iterations_ceiling', 0) or 0)
         if max(_dyn_base, _dyn_ceil) <= probe_iterations:
+            if _bwd_handle is not None and not backward_blocked:
+                backward_blocked = _bwd_handle.get_blocked()
             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
         _diag(f"{print_prefix}Bidirectional search hit budget ({full_iters} >= {_dyn_base}); continuing with directional fallback...")
 
     if first_reached_max:
         _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying {first_label} with full iterations...")
-        path, full_iters, full_blocked = router.route_with_frontier(
-            obstacles, forward_sources, forward_targets, _dyn_base,
-            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-            collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw, **_dyn_kw)
-        _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
-        first_total_iters += full_iters
-        total_iterations += full_iters
+        if _fwd_handle is not None:
+            path, _delta_f, full_iters, full_blocked, _fwd_exhausted = _fwd_handle.run(
+                router, obstacles, _dyn_base, **_dyn_kw, collect_blocked=True)
+            _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
+            first_total_iters += _delta_f
+            total_iterations += _delta_f
+        else:
+            path, full_iters, full_blocked = router.route_with_frontier(
+                obstacles, forward_sources, forward_targets, _dyn_base,
+                track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+                collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw, **_dyn_kw)
+            _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
+            first_total_iters += full_iters
+            total_iterations += full_iters
+            _fwd_exhausted = (
+                bool(router.last_search_exhausted())
+                if hasattr(router, 'last_search_exhausted')
+                else (full_iters < _dyn_base)
+            )
 
         if path is not None:
             forward_blocked = []
@@ -3053,17 +3152,18 @@ def _probe_route_with_frontier_once(
             return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
         forward_blocked = full_blocked
-        _fwd_exhausted = (
-            bool(router.last_search_exhausted())
-            if hasattr(router, 'last_search_exhausted')
-            else (full_iters < _dyn_base)
-        )
         if _symmetric_search and _fwd_exhausted:
+            if _bwd_handle is not None and not backward_blocked:
+                backward_blocked = _bwd_handle.get_blocked()
             _diag(f"{print_prefix}Forward search exhausted open set ({full_iters} < {_dyn_base}); skipping symmetric {second_label} search")
             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
     if not second_reached_max:
+        if _fwd_handle is not None and not forward_blocked:
+            forward_blocked = _fwd_handle.get_blocked()
+        if _bwd_handle is not None and not backward_blocked:
+            backward_blocked = _bwd_handle.get_blocked()
         fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
@@ -3074,13 +3174,20 @@ def _probe_route_with_frontier_once(
 
     _diag(f"{print_prefix}No route found after {full_iters} iterations ({first_label}), trying {second_label}...")
 
-    path, backward_full_iters, backward_full_blocked = router.route_with_frontier(
-        obstacles, forward_targets, forward_sources, _dyn_base,
-        track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
-        collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw, **_bwd_dyn_kw)
-    _note_dynamic_extension(backward_full_iters, _dyn_base, print_prefix)
-    second_total_iters += backward_full_iters
-    total_iterations += backward_full_iters
+    if _bwd_handle is not None:
+        path, _delta_b, backward_full_iters, backward_full_blocked, _ = _bwd_handle.run(
+            router, obstacles, _dyn_base, **_bwd_dyn_kw, collect_blocked=True)
+        _note_dynamic_extension(backward_full_iters, _dyn_base, print_prefix)
+        second_total_iters += _delta_b
+        total_iterations += _delta_b
+    else:
+        path, backward_full_iters, backward_full_blocked = router.route_with_frontier(
+            obstacles, forward_targets, forward_sources, _dyn_base,
+            track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
+            collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw, **_bwd_dyn_kw)
+        _note_dynamic_extension(backward_full_iters, _dyn_base, print_prefix)
+        second_total_iters += backward_full_iters
+        total_iterations += backward_full_iters
 
     if path is not None:
         backward_blocked = []
@@ -3088,6 +3195,8 @@ def _probe_route_with_frontier_once(
         return path, total_iterations, fb_out, bb_out, True, fwd_iters, bwd_iters
 
     backward_blocked = backward_full_blocked
+    if _fwd_handle is not None and not forward_blocked:
+        forward_blocked = _fwd_handle.get_blocked()
     fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
     return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
@@ -4296,11 +4405,39 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     candidates = [(config.via_size, config.via_drill, False)]
     candidates += [(f['via_diameter'], f['via_drill'], i > 0)
                    for i, f in enumerate(ladder)]
-    via_pairs, seen_dia, escalated_pair = [], set(), set()
+    # Pure side-effect-free deduplication of rungs that collapse to the exact
+    # same clamped via size on fine-pitch/BGA pads (mirrors clamp_via_to_pad
+    # without calling note_narrowing during candidate filtering).
+    _pad_cu_layers = len(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ()) or ncu
+    _pad_ladder = escalation_rungs(_pad_cu_layers, extra_floors=config.rule_floors(getattr(pad_obj, 'net_id', 0) or 0))
+    _pad_min = min(pad_obj.size_x, pad_obj.size_y)
+
+    def _pure_clamped_via(vs, vr):
+        if vs <= _pad_min + 1e-9 or not _pad_ladder:
+            return (round(vs, 3), round(vr, 3))
+        for _fab in _pad_ladder:
+            _fd = _fab['via_diameter']
+            _fdr = _fab['via_drill']
+            if _pad_min < _fd - 1e-9:
+                continue
+            _ns = round(_pad_min, 4)
+            _nd = max(min(vr, _ns - (_fd - _fdr)), _fdr)
+            return (round(_ns, 3), round(_nd, 3)) if _ns < vs - 1e-9 else (round(vs, 3), round(vr, 3))
+        _fd_deep = _pad_ladder[-1]['via_diameter']
+        _fdr_deep = _pad_ladder[-1]['via_drill']
+        if _fd_deep < vs - 1e-9:
+            return (round(_fd_deep, 3), round(_fdr_deep, 3))
+        return (round(vs, 3), round(vr, 3))
+
+    via_pairs, seen_dia, seen_eff, escalated_pair = [], set(), set(), set()
     for vd, dr, is_esc in candidates:
         vd, dr = round(vd, 3), round(dr, 3)
         if dr < vd <= config.via_size + 1e-9 and vd not in seen_dia:
             seen_dia.add(vd)
+            eff_pair = _pure_clamped_via(vd, dr)
+            if eff_pair in seen_eff:
+                continue
+            seen_eff.add(eff_pair)
             via_pairs.append((vd, dr))
             if is_esc:
                 escalated_pair.add((vd, dr))
@@ -4313,6 +4450,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     tap_res = None
     _used_radius = 0.0
     for _radius in _radii:
+        _post_tap_rejected = False
         for vd, dr in via_pairs:
             # try_default=False: skip the default-parameter pass and go straight to
             # the fine (grid 0.05 / capped clearance) placement. Each pass builds via
@@ -4338,6 +4476,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 from si_enforce import via_violates_mounting_hole, segment_violates_mounting_hole
                 if via_violates_mounting_hole(pcb_data, net_id, _tv['x'], _tv['y'], _tv['size'], config):
                     tap_res = None
+                    _post_tap_rejected = True
                     continue
                 _esc_mh_bad = False
                 for _es in (getattr(tap_res, 'segments', None) or ()):
@@ -4352,10 +4491,12 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                         break
                 if _esc_mh_bad:
                     tap_res = None
+                    _post_tap_rejected = True
                     continue
                 if _unblock_via_refit(pcb_data, net_id, _tv['x'], _tv['y'],
                                       (_tv['size'], _tv['drill']), config) != (_tv['size'], _tv['drill']):
                     tap_res = None
+                    _post_tap_rejected = True
                     continue
                 if (vd, dr) in escalated_pair:
                     warn_fab_escalation(f"last-resort via for net {net_id} ({vd}/{dr}mm)")
@@ -4364,6 +4505,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 _used_radius = _radius
                 break
         if tap_res is not None and tap_res.success and tap_res.via is not None:
+            break
+        if _radius > 0.0 and not _prefer_off_pad and not _post_tap_rejected:
             break
     # "Keep vias out of pads where it can EASILY": when the off-pad rungs found
     # nothing, ask whether this flag's own keep-out is what sealed the pad. If
@@ -6944,6 +7087,65 @@ def _route_multipoint_taps_impl(
     fallback_attempted = set()  # Pads attempted directly after their MST edge chain failed
     max_passes = len(remaining_edges) * 2 + len(pad_info)  # Safety limit
 
+    # Precompute loop-invariant Phase-3 layer lookup structures & cached per-pad
+    # layer indices (avoids O(E * P * V) rescanning of pcb_data.vias on 100-300 pad nets).
+    from net_queries import expand_pad_layers as _p3_expand_pad_layers
+    from geometry_utils import via_copper_layers as _p3_via_copper_layers
+    _p3_lc = _effective_layer_costs(pcb_data, config, net_id)
+    _p3_board_cu = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or layer_names
+    )
+    _p3_layer_to_idx = {L: i for i, L in enumerate(layer_names)}
+    _p3_pad_base_names = {}
+    _p3_via_sig = None
+    _p3_net_vias = []
+    _p3_pad_idx_cache = {}
+
+    def _p3_refresh_net_vias():
+        nonlocal _p3_via_sig, _p3_net_vias
+        _pv_list = getattr(pcb_data, 'vias', None) or ()
+        _sig = (len(_pv_list), len(all_vias), getattr(pcb_data, '_copper_epoch', 0))
+        if _sig != _p3_via_sig:
+            _p3_via_sig = _sig
+            _p3_net_vias = [v for v in _pv_list if v.net_id == net_id] + list(all_vias)
+            _p3_pad_idx_cache.clear()
+
+    def _exact_pad_layer_indices(pad_obj, fallback_idx):
+        _ckey = (id(pad_obj), fallback_idx)
+        _hit = _p3_pad_idx_cache.get(_ckey)
+        if _hit is not None:
+            return _hit
+        reach_names = set()
+        if pad_obj is not None:
+            _base = _p3_pad_base_names.get(id(pad_obj))
+            if _base is None:
+                if pad_is_plated_through(pad_obj):
+                    _base = frozenset(_p3_expand_pad_layers(getattr(pad_obj, 'layers', None) or ('*.Cu',), _p3_board_cu))
+                else:
+                    _base = frozenset(_p3_expand_pad_layers(getattr(pad_obj, 'layers', None) or (), _p3_board_cu))
+                _p3_pad_base_names[id(pad_obj)] = _base
+            reach_names.update(_base)
+            # Add exact physical span ONLY for a same-net via centered at
+            # the pad center (<= 0.05mm, matching _pad_all_layer_reach).
+            _px, _py = pad_obj.global_x, pad_obj.global_y
+            for _pv in _p3_net_vias:
+                if abs(_pv.x - _px) <= 0.05 and abs(_pv.y - _py) <= 0.05:
+                    if math.hypot(_pv.x - _px, _pv.y - _py) <= 0.05:
+                        _vspan = set(_p3_via_copper_layers(_pv, _p3_board_cu))
+                        if _vspan & reach_names:
+                            reach_names.update(_vspan)
+        idxs = []
+        for _ln in reach_names:
+            _li = _p3_layer_to_idx.get(_ln)
+            if _li is not None and not (_li < len(_p3_lc) and _p3_lc[_li] < 0):
+                idxs.append(_li)
+        if not idxs and fallback_idx is not None and 0 <= fallback_idx < len(layer_names):
+            if not (fallback_idx < len(_p3_lc) and _p3_lc[fallback_idx] < 0):
+                idxs.append(fallback_idx)
+        res = sorted(set(idxs))
+        _p3_pad_idx_cache[_ckey] = res
+        return res
+
     for pass_num in range(max_passes):
         if len(routed_indices) == len(pad_info):
             break  # All pads connected
@@ -7079,47 +7281,8 @@ def _route_multipoint_taps_impl(
             sources = []
             tap_point_map = {}
 
-        # Compute exact reachable layer indices for any pad:
-        # plated pad copper layers + exact via_copper_layers of any contacting
-        # same-net via (so an F.Cu SMD pad with an F.Cu-In1.Cu blind via NEVER
-        # gets falsely exposed on B.Cu -- Codex R1 P1 #1).
-        _p3_lc = _effective_layer_costs(pcb_data, config, net_id)
-        _p3_board_cu = list(
-            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or layer_names
-        )
-        _p3_layer_to_idx = {L: i for i, L in enumerate(layer_names)}
-
-        def _exact_pad_layer_indices(pad_obj, fallback_idx):
-            from kicad_parser import pad_is_plated_through
-            from net_queries import expand_pad_layers
-            from geometry_utils import via_copper_layers
-            from check_drc import point_to_pad_distance
-            reach_names = set()
-            if pad_obj is not None:
-                if pad_is_plated_through(pad_obj):
-                    reach_names.update(expand_pad_layers(getattr(pad_obj, 'layers', None) or ('*.Cu',), _p3_board_cu))
-                else:
-                    reach_names.update(expand_pad_layers(getattr(pad_obj, 'layers', None) or (), _p3_board_cu))
-                # Add exact physical span ONLY for a same-net via centered at
-                # the pad center (<= 0.05mm, matching _pad_all_layer_reach).
-                # Off-center vias are already exposed at their own (vx, vy) via
-                # tap points; crediting them at pad_center would let a route
-                # terminate on bare copper away from the via barrel (Codex R2 P1 #1).
-                _p_vias = [v for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id == net_id] + list(all_vias)
-                for _pv in _p_vias:
-                    if math.hypot(_pv.x - pad_obj.global_x, _pv.y - pad_obj.global_y) <= 0.05:
-                        _vspan = set(via_copper_layers(_pv, _p3_board_cu))
-                        if _vspan & reach_names:
-                            reach_names.update(_vspan)
-            idxs = []
-            for _ln in reach_names:
-                _li = _p3_layer_to_idx.get(_ln)
-                if _li is not None and not (_li < len(_p3_lc) and _p3_lc[_li] < 0):
-                    idxs.append(_li)
-            if not idxs and fallback_idx is not None and 0 <= fallback_idx < len(layer_names):
-                if not (fallback_idx < len(_p3_lc) and _p3_lc[fallback_idx] < 0):
-                    idxs.append(fallback_idx)
-            return sorted(set(idxs))
+        # Refresh cached per-net via list only when board/tap vias changed
+        _p3_refresh_net_vias()
 
         # Add source pad position on its exact reachable routable layers
         for layer_idx in _exact_pad_layer_indices(src_pad_obj, src_pad[2]):

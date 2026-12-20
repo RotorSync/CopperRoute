@@ -37,6 +37,11 @@ try:
 except ImportError:
     GridObstacleMap = None
 
+try:
+    from grid_router import fast_copper_list_digest as _fast_copper_list_digest
+except ImportError:
+    _fast_copper_list_digest = None
+
 
 _PACK_OFFSET = 1 << 20  # grid coords stay well within +/-2^20 at any allowed grid step
 
@@ -803,6 +808,28 @@ def _index_net_items(pcb_data: PCBData) -> Dict[int, _NetItems]:
     return index
 
 
+def _cached_net_items_index(pcb_data: PCBData) -> Dict[int, _NetItems]:
+    """Signature-validated per-net item index cached on `pcb_data`.
+
+    Avoids O(board) rescans of segments, vias, and filled graphic shapes on
+    every single-net cache update / rip / restore (Codex Audit 2 #3).
+    """
+    segs = pcb_data.segments
+    vias = pcb_data.vias
+    if _fast_copper_list_digest is not None:
+        digest = _fast_copper_list_digest(segs, vias)
+    else:
+        digest = (sum(map(id, segs)), sum(map(id, vias)))
+    sig = (len(segs), len(vias), id(segs), id(vias),
+           getattr(pcb_data, '_copper_epoch', 0), digest)
+    hit = getattr(pcb_data, '_obs_net_items_cache', None)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    idx = _index_net_items(pcb_data)
+    pcb_data._obs_net_items_cache = (sig, idx)
+    return idx
+
+
 def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                               extra_clearance: float = 0.0,
                               diagonal_margin: float = defaults.DIAGONAL_MARGIN,
@@ -891,15 +918,18 @@ def precompute_net_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     # this keeps the cache at parity. Normal tracks (seg.width == configured)
     # are unaffected - no blanket margin.
     if _items is None:
-        from check_drc import filled_graphic_shapes
-        _items = _NetItems()
-        _items.segments = (_seg_by_net.get(net_id, []) if _seg_by_net is not None else
-                           [s for s in pcb_data.segments if s.net_id == net_id])
-        _items.vias = (_via_by_net.get(net_id, []) if _via_by_net is not None else
-                       [v for v in pcb_data.vias if v.net_id == net_id])
-        if net_id:
-            _items.filled = [sh for sh in filled_graphic_shapes(pcb_data)
-                             if sh.net_id == net_id]
+        if _seg_by_net is None and _via_by_net is None:
+            _items = _cached_net_items_index(pcb_data).get(net_id, _NO_ITEMS)
+        else:
+            from check_drc import filled_graphic_shapes
+            _items = _NetItems()
+            _items.segments = (_seg_by_net.get(net_id, []) if _seg_by_net is not None else
+                               [s for s in pcb_data.segments if s.net_id == net_id])
+            _items.vias = (_via_by_net.get(net_id, []) if _via_by_net is not None else
+                           [v for v in pcb_data.vias if v.net_id == net_id])
+            if net_id:
+                _items.filled = [sh for sh in filled_graphic_shapes(pcb_data)
+                                 if sh.net_id == net_id]
     for seg in _items.segments:
         layer_idx = layer_map.get(seg.layer)
         if layer_idx is None:
@@ -1483,10 +1513,14 @@ def refresh_net_obstacles(working_obstacles, net_obstacles_cache, pcb_data,
     """
     if working_obstacles is None or net_obstacles_cache is None:
         return
+    net_ids = list(net_ids)
+    _idx = _cached_net_items_index(pcb_data) if len(net_ids) > 1 else None
     for nid in net_ids:
         if nid in net_obstacles_cache:
             remove_net_obstacles_from_cache(working_obstacles, net_obstacles_cache[nid])
-        net_obstacles_cache[nid] = precompute_net_obstacles(pcb_data, nid, config)
+        net_obstacles_cache[nid] = precompute_net_obstacles(
+            pcb_data, nid, config,
+            _items=_idx.get(nid, _NO_ITEMS) if _idx is not None else None)
         add_net_obstacles_from_cache(working_obstacles, net_obstacles_cache[nid])
 
 

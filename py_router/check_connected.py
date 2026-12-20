@@ -1008,6 +1008,370 @@ def reconcile_status_line(recon: dict) -> str:
             f"({recon.get('detail', 'board has no zones')})")
 
 
+try:
+    _rr_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rust_router'))
+    if _rr_dir not in sys.path:
+        sys.path.insert(0, _rr_dir)
+    from grid_router import fast_net_connectivity as _rust_fast_net_connectivity
+except ImportError:
+    _rust_fast_net_connectivity = None
+
+
+def _check_net_connectivity_rust(
+    net_id, segments, vias, pads, zones, all_copper_layers,
+    tolerance, return_graph, zone_credit_validator, pcb_data,
+    strict_fragments, via_in_pad_margin, unflashed_hole_only,
+):
+    """Rust-accelerated exact implementation of check_net_connectivity
+    (non-verbose, <= 64 copper layers)."""
+    from geometry_utils import via_copper_layers as _via_cu
+    from kicad_parser import pad_copper_polygons, pad_drill_capsule
+
+    layer_to_idx = {l: i for i, l in enumerate(all_copper_layers)}
+    copper_layers = set(all_copper_layers)
+
+    point_id = len(segments) * 2
+
+    # Prepare vias
+    via_repr_id = {}
+    via_point_ids = {}
+    vias_data = []
+    for via_idx, via in enumerate(vias):
+        via_layers = _via_cu(via, all_copper_layers) or all_copper_layers
+        vsize = getattr(via, 'size', 0.6)
+        l_idxs = [layer_to_idx[l] for l in via_layers if l in layer_to_idx]
+        if l_idxs:
+            first_pid = point_id
+            via_repr_id[via_idx] = first_pid
+            via_point_ids[via_idx] = list(range(first_pid, first_pid + len(l_idxs)))
+            vias_data.append((float(via.x), float(via.y), float(vsize), l_idxs, first_pid, via_idx))
+            point_id += len(l_idxs)
+
+    # Prepare pads
+    pad_ids = []
+    pad_locations = []
+    pad_repr_id = {}
+    pad_copper_layers = {}
+    pad_id_to_pidx = []
+    pad_hole_only = {}
+    if unflashed_hole_only:
+        from connectivity import pad_unflashed_layers, copper_reaches_pad_hole
+    else:
+        pad_unflashed_layers = None
+        copper_reaches_pad_hole = None
+
+    pads_data = []
+    has_any_custom = False
+    for pad_idx, pad in enumerate(pads):
+        expanded_layers = expand_pad_layers(pad.layers, all_copper_layers)
+        l_idxs = []
+        this_pad_layers = set()
+        first_pid = point_id
+        for layer in expanded_layers:
+            if layer not in copper_layers:
+                continue
+            l_idxs.append(layer_to_idx[layer])
+            pad_ids.append(point_id)
+            pad_locations.append((pad.global_x, pad.global_y, layer, pad.component_ref))
+            pad_id_to_pidx.append(pad_idx)
+            this_pad_layers.add(layer)
+            point_id += 1
+        if not l_idxs:
+            continue
+        pad_repr_id[pad_idx] = first_pid
+        pad_copper_layers[pad_idx] = this_pad_layers
+        ho_mask = 0
+        drill_ax = drill_ay = drill_bx = drill_by = drill_r = 0.0
+        if unflashed_hole_only:
+            _h = pad_unflashed_layers(pad, this_pad_layers)
+            if _h:
+                pad_hole_only[pad_idx] = _h
+                for hl in _h:
+                    if hl in layer_to_idx:
+                        ho_mask |= (1 << layer_to_idx[hl])
+                (drill_ax, drill_ay), (drill_bx, drill_by), drill_r = pad_drill_capsule(pad)
+
+        pad_polys = pad_copper_polygons(pad)
+        shape = getattr(pad, 'shape', 'rect')
+        has_custom = bool(pad_polys) or (shape not in ('rect', 'roundrect', 'circle', 'oval', '', None))
+        if has_custom:
+            has_any_custom = True
+        hx = float(pad.size_x) * 0.5
+        hy = float(pad.size_y) * 0.5
+        if shape in ('circle', 'oval'):
+            corner_r = min(hx, hy)
+        elif shape == 'roundrect':
+            corner_r = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) * min(pad.size_x, pad.size_y)
+        else:
+            corner_r = 0.0
+        rot = getattr(pad, 'rect_rotation', 0.0) or 0.0
+        if rot:
+            rad = math.radians(rot)
+            cos_r, sin_r = math.cos(rad), math.sin(rad)
+        else:
+            cos_r, sin_r = 1.0, 0.0
+        is_drilled = bool((getattr(pad, 'drill', 0.0) or 0.0) > 0)
+        pads_data.append((
+            (float(pad.global_x), float(pad.global_y), hx, hy, float(corner_r), cos_r, sin_r),
+            (l_idxs, ho_mask, has_custom, is_drilled, first_pid, pad_idx),
+            (float(drill_ax), float(drill_ay), float(drill_bx), float(drill_by), float(drill_r)),
+        ))
+
+    # Check if we need the full edge list back from Rust
+    emit_edges = bool(return_graph or zones or has_any_custom)
+    (
+        rust_pad_roots,
+        edges,
+        pad_pad_cands,
+        custom_pad_via_cands,
+        custom_pad_ep_cands,
+        custom_pad_seg_cands,
+    ) = _rust_fast_net_connectivity(
+        segments,
+        layer_to_idx,
+        vias_data,
+        pads_data,
+        point_id,
+        float(tolerance),
+        bool(strict_fragments),
+        None if via_in_pad_margin is None else float(via_in_pad_margin),
+        float(STRICT_JOINT_OVERLAP),
+        emit_edges,
+    )
+
+    _zone_blob_fallback = False
+    zone_repr_id = {}
+
+    if not emit_edges:
+        # Fast path: no zones, no custom pads, no return_graph!
+        # Map pad_idx -> rust root, and apply any pad-pad overlaps directly on the small root map.
+        root_by_pidx = {}
+        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
+            root_by_pidx[pidx] = r
+        if pad_pad_cands:
+            uf_p = UnionFind()
+            for r in root_by_pidx.values():
+                uf_p.find(r)
+            for pi, pj in pad_pad_cands:
+                if _pads_join(pads[pi], pads[pj], tolerance):
+                    uf_p.union(root_by_pidx[pi], root_by_pidx[pj])
+            for pidx, r in list(root_by_pidx.items()):
+                root_by_pidx[pidx] = uf_p.find(r)
+        if not pad_ids:
+            return {
+                'connected': True,
+                'num_components': 0,
+                'pad_components': {},
+                'disconnected_pads': [],
+                'message': 'No pads found for this net',
+                'debug_info': None,
+                'graph': None,
+            }
+        pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
+        unique_roots = set(pad_roots)
+        root_counts = defaultdict(int)
+        for r in pad_roots:
+            root_counts[r] += 1
+        main_root = max(root_counts.keys(), key=lambda r: root_counts[r])
+        disconnected = []
+        seen_pads = set()
+        for r, loc in zip(pad_roots, pad_locations):
+            if r != main_root:
+                pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+                if pad_key not in seen_pads:
+                    seen_pads.add(pad_key)
+                    disconnected.append(loc)
+        return {
+            'connected': len(unique_roots) == 1,
+            'num_components': len(unique_roots),
+            'pad_components': {loc: r for r, loc in zip(pad_roots, pad_locations)},
+            'disconnected_pads': disconnected,
+            'message': None,
+            'debug_info': None,
+            'graph': None,
+        }
+
+    # Full-edges path (return_graph=True, zones non-empty, or custom/trapezoid pads present)
+    extra_edges = []
+
+    if pad_pad_cands:
+        for pi, pj in pad_pad_cands:
+            if _pads_join(pads[pi], pads[pj], tolerance):
+                extra_edges.append((pad_repr_id[pi], pad_repr_id[pj]))
+
+    if custom_pad_via_cands:
+        for pidx, vidx, m in custom_pad_via_cands:
+            v = vias[vidx]
+            if _point_in_pad(v.x, v.y, pads[pidx], margin=m):
+                extra_edges.append((pad_repr_id[pidx], via_repr_id[vidx]))
+
+    if custom_pad_ep_cands:
+        for pidx, eid, m in custom_pad_ep_cands:
+            seg = segments[eid >> 1]
+            ex, ey = (seg.start_x, seg.start_y) if (eid & 1) == 0 else (seg.end_x, seg.end_y)
+            if _point_in_pad(ex, ey, pads[pidx], margin=m):
+                extra_edges.append((pad_repr_id[pidx], eid))
+
+    if custom_pad_seg_cands:
+        for pidx, sidx in custom_pad_seg_cands:
+            if track_reaches_pad(segments[sidx], pads[pidx], tolerance):
+                extra_edges.append((pad_repr_id[pidx], sidx * 2))
+
+    if zones:
+        # Build per-layer points only for layers that actually have zones
+        zone_layers_needed = {z.layer for z in zones}
+        pts_by_layer = {zl: [] for zl in zone_layers_needed}
+        for seg_idx, seg in enumerate(segments):
+            if getattr(seg, 'graphic', False):
+                continue
+            lst = pts_by_layer.get(seg.layer)
+            if lst is not None:
+                sid = seg_idx * 2
+                lst.append((seg.start_x, seg.start_y, sid, seg.width))
+                lst.append((seg.end_x, seg.end_y, sid + 1, seg.width))
+        for vx, vy, vsize, l_idxs, first_pid, _ in vias_data:
+            for k, li in enumerate(l_idxs):
+                lname = all_copper_layers[li]
+                lst = pts_by_layer.get(lname)
+                if lst is not None:
+                    lst.append((vx, vy, first_pid + k, vsize))
+        pad_pt_size = 0.0 if strict_fragments else 0.4
+        for (gx, gy, _, _, _, _, _), (l_idxs, _, _, _, first_pid, _), _ in pads_data:
+            for k, li in enumerate(l_idxs):
+                lname = all_copper_layers[li]
+                lst = pts_by_layer.get(lname)
+                if lst is not None:
+                    lst.append((gx, gy, first_pid + k, pad_pt_size))
+
+        for zone_idx, zone in enumerate(zones):
+            zone_layer = zone.layer
+            _zm = None
+            try:
+                if pcb_data is not None:
+                    from plane_fill_model import get_zone_model
+                    _zm = get_zone_model(pcb_data, zone)
+                else:
+                    from plane_fill_model import lookup_zone_model
+                    _zm = lookup_zone_model(zone)
+            except Exception:
+                _zm = None
+            points_on_layer = pts_by_layer.get(zone_layer, ())
+            points_in_zone = []
+            points_by_comp = {}
+            _pxs = [p[0] for p in points_on_layer]
+            _pys = [p[1] for p in points_on_layer]
+            _mask = points_in_polygon_mask(_pxs, _pys, zone.polygon)
+            for _hole in (getattr(zone, 'holes', None) or ()):
+                if _mask.any():
+                    _mask &= ~points_in_polygon_mask(_pxs, _pys, _hole)
+            for _in_poly, (x, y, pid, size) in zip(_mask, points_on_layer):
+                if _in_poly:
+                    if zone_credit_validator is not None and \
+                            not zone_credit_validator(x, y, zone.layer):
+                        continue
+                    _c = _zm.query_component(x, y, size=size) if _zm is not None else None
+                    if _c is None:
+                        if strict_fragments and _zm is not None:
+                            continue
+                        if strict_fragments:
+                            _zone_blob_fallback = True
+                        points_in_zone.append(pid)
+                    elif _c > 0:
+                        points_by_comp.setdefault(_c, []).append(pid)
+            for _pids in points_by_comp.values():
+                for pid in _pids[1:]:
+                    extra_edges.append((_pids[0], pid))
+            _main = _zm.largest_component() if _zm is not None else 0
+            if points_in_zone:
+                for pid in points_in_zone[1:]:
+                    extra_edges.append((points_in_zone[0], pid))
+                if _main in points_by_comp:
+                    extra_edges.append((points_by_comp[_main][0], points_in_zone[0]))
+            if _main in points_by_comp:
+                zone_repr_id[zone_idx] = points_by_comp[_main][0]
+            elif points_in_zone:
+                zone_repr_id[zone_idx] = points_in_zone[0]
+            elif points_by_comp:
+                zone_repr_id[zone_idx] = next(iter(points_by_comp.values()))[0]
+
+    if extra_edges:
+        edges.extend(extra_edges)
+
+    graph = ({'num_points': point_id, 'pad_ids': list(pad_ids),
+              'pad_locations': list(pad_locations), 'edges': edges,
+              'pad_index_repr': dict(pad_repr_id),
+              'via_index_repr': dict(via_repr_id),
+              'via_point_ids': dict(via_point_ids),
+              'zone_index_repr': dict(zone_repr_id),
+              'num_segments': len(segments),
+              'strict_fragments': strict_fragments,
+              'zone_blob_fallback': _zone_blob_fallback}
+             if return_graph else None)
+
+    if not pad_ids:
+        return {
+            'connected': True,
+            'num_components': 0,
+            'pad_components': {},
+            'disconnected_pads': [],
+            'message': 'No pads found for this net',
+            'debug_info': None,
+            'graph': graph,
+        }
+
+    if not extra_edges:
+        root_by_pidx = {}
+        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
+            root_by_pidx[pidx] = r
+        pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
+    else:
+        # Replay extra_edges via Rust component_labels (or Python UF fallback)
+        pad_roots = None
+        try:
+            import numpy as _np
+            from grid_router import component_labels as _cl
+            if point_id <= max(65536, 4 * (len(edges) + len(pad_ids) + 1)):
+                _earr = _edges_array(edges, _np)
+                pad_roots = _cl(
+                    point_id,
+                    _earr,
+                    _np.empty(0, dtype=_np.int64),
+                    _np.asarray(pad_ids, dtype=_np.int64),
+                ).tolist()
+        except Exception:
+            pad_roots = None
+        if pad_roots is None:
+            uf2 = UnionFind()
+            for a, b in edges:
+                uf2.union(a, b)
+            pad_roots = [uf2.find(pid) for pid in pad_ids]
+
+    unique_roots = set(pad_roots)
+    root_counts = defaultdict(int)
+    for r in pad_roots:
+        root_counts[r] += 1
+    main_root = max(root_counts.keys(), key=lambda r: root_counts[r])
+
+    disconnected = []
+    seen_pads = set()
+    for r, loc in zip(pad_roots, pad_locations):
+        if r != main_root:
+            pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+            if pad_key not in seen_pads:
+                seen_pads.add(pad_key)
+                disconnected.append(loc)
+
+    return {
+        'connected': len(unique_roots) == 1,
+        'num_components': len(unique_roots),
+        'pad_components': {loc: r for r, loc in zip(pad_roots, pad_locations)},
+        'disconnected_pads': disconnected,
+        'message': None,
+        'debug_info': None,
+        'graph': graph,
+    }
+
+
 def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via],
                            pads: List[Pad], zones: List[Zone] = None,
                            tolerance: float = 0.02,
@@ -1141,6 +1505,18 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     all_copper_layers = sorted(copper_layer_set, key=layer_sort_key)
     if not all_copper_layers:
         all_copper_layers = ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu']  # Fallback
+
+    if (_rust_fast_net_connectivity is not None
+            and not verbose
+            and len(all_copper_layers) <= 64
+            and not any((not getattr(s, 'graphic', False)) and s.layer not in copper_layer_set
+                        for s in segments)
+            and os.environ.get('KICAD_RUST_CONNECTIVITY', '1') != '0'):
+        return _check_net_connectivity_rust(
+            net_id, segments, vias, pads, zones, all_copper_layers,
+            tolerance, return_graph, zone_credit_validator, pcb_data,
+            strict_fragments, via_in_pad_margin, unflashed_hole_only,
+        )
 
     # Collect all points with their actual coordinates and size info
     # Each point: (x, y, layer, point_id, size, type, extra_info)

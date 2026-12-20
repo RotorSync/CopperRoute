@@ -556,14 +556,26 @@ def _build_tap_spatial_index(pcb_data: PCBData):
     return seg_b, via_b, pad_b
 
 
+try:
+    from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
+    from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+except ImportError:
+    _rust_tap_spatial_digest = None
+    _rust_tap_window_items_digest = None
+
+
 def _tap_spatial_index(pcb_data: PCBData):
     # #803: equal counts after a rip/restore can hide different copper.
     # In-place moves also change bucket membership. Only fields used to
     # locate the item belong here; the map key covers the stamping rules.
-    sig = (tuple(map(_seg_index_key, pcb_data.segments)),
-           tuple((id(v), v.x, v.y, v.size) for v in pcb_data.vias),
-           tuple((nid, id(p), p.global_x, p.global_y, p.size_x, p.size_y)
-                 for nid, pads in pcb_data.pads_by_net.items() for p in pads))
+    if _rust_tap_spatial_digest is not None:
+        sig = _rust_tap_spatial_digest(
+            pcb_data.segments, pcb_data.vias, pcb_data.pads_by_net)
+    else:
+        sig = (tuple(map(_seg_index_key, pcb_data.segments)),
+               tuple((id(v), v.x, v.y, v.size) for v in pcb_data.vias),
+               tuple((nid, id(p), p.global_x, p.global_y, p.size_x, p.size_y)
+                     for nid, pads in pcb_data.pads_by_net.items() for p in pads))
     cached = getattr(pcb_data, '_tap_spatial_index_cache', None)
     if cached is not None and cached[0] == sig:
         return cached[1]
@@ -628,7 +640,13 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
     _ring_hit: Dict[tuple, bool] = {}
 
     def _keep(s):
-        if _segment_overlaps_window(s, wmin_x, wmin_y, wmax_x, wmax_y):
+        r = s.width * 0.5
+        sx, ex = s.start_x, s.end_x
+        sy, ey = s.start_y, s.end_y
+        if not ((sx if sx > ex else ex) + r < wmin_x or
+                (sx if sx < ex else ex) - r > wmax_x or
+                (sy if sy > ey else ey) + r < wmin_y or
+                (sy if sy < ey else ey) - r > wmax_y):
             return True
         ring = getattr(s, 'graphic_ring', None)
         if not ring or len(ring) < 3:
@@ -725,7 +743,7 @@ _TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '96'))
 
 _SEG_FIELD_COUNT = 22
 _VIA_FIELD_COUNT = 13
-_PAD_FIELD_COUNT = 34
+_PAD_PUBLIC_FIELD_COUNT = 37
 
 
 def _window_value(value):
@@ -757,10 +775,16 @@ def _window_value(value):
                 value.sense, value.held_by, value.via_type,
             ))
     elif t is Pad:
-        if len(value.__dict__) == _PAD_FIELD_COUNT:
+        d = value.__dict__
+        n = len(d)
+        if (n == _PAD_PUBLIC_FIELD_COUNT + 1 and '_trapezoid_unrot_bbox' in d) or (
+                n == _PAD_PUBLIC_FIELD_COUNT and '_trapezoid_unrot_bbox' not in d):
             polys = value.polygons
             gapprox = value.geometry_approximations
             asize = value.anchor_size
+            rdelta = value.rect_delta
+            tls = value.trapezoid_layer_specs
+            tpolys = value.trapezoid_polygons
             return (Pad, (
                 value.component_ref, value.pad_number,
                 value.global_x, value.global_y, value.local_x, value.local_y,
@@ -777,6 +801,10 @@ def _window_value(value):
                 asize if asize is None else _window_value(asize),
                 value.unconnected_layer_mode, value.die_length, value.die_delay,
                 value.sense,
+                rdelta if rdelta is None else _window_value(rdelta),
+                tls if tls is None else _window_value(tls),
+                tpolys if tpolys is None else _window_value(tpolys),
+                _window_value(d.get('_trapezoid_unrot_bbox')) if tls else None,
             ))
     if isinstance(value, dict):
         return tuple((k, _window_value(v)) for k, v in value.items())
@@ -800,18 +828,23 @@ def _tap_window_key(local: PCBData, parent: PCBData):
     outside the window. Pin the objects used as identity keys until eviction.
     """
     refs = []
+    _fast_items = _rust_tap_window_items_digest
 
-    def copper(items):
+    def copper(items, exp_type=None, kind=255):
         refs.extend(items)
+        if _fast_items is not None and exp_type is not None and items:
+            d = _fast_items(items, exp_type, kind)
+            if d is not None:
+                return d
         return tuple((id(item), _window_value(item)) for item in items)
 
     owners = {s.owner_ref for s in local.segments if getattr(s, 'owner_ref', None)}
     footprints = getattr(local, 'footprints', None) or {}
-    owned = tuple((ref, copper(footprints[ref].pads),
+    owned = tuple((ref, copper(footprints[ref].pads, Pad, 2),
                    _window_value(getattr(footprints[ref], 'net_tie_groups', None)))
                   for ref in sorted(owners) if ref in footprints)
-    pads = tuple((net, copper(items)) for net, items in local.pads_by_net.items())
-    key = (copper(local.segments), copper(local.vias), pads, owned,
+    pads = tuple((net, copper(items, Pad, 2)) for net, items in local.pads_by_net.items())
+    key = (copper(local.segments, Segment, 0), copper(local.vias, Via, 1), pads, owned,
            _window_value(local.board_info), _window_value(getattr(local, 'keepout_zones', None)),
            _window_value(getattr(local, 'sense_branches', None)))
     return key, refs
