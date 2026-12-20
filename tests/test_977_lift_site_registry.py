@@ -67,6 +67,10 @@ REGISTRY = {
         LIFTS, 'the rescue reaches neither prepare nor build_single_ended_'
                'obstacles, so the clone it hands out arrives lifted (#977; '
                'the base build used to do this for it)'),
+    ('py_router/via_reduce.py', '_get_obs'): (
+        LIFTS, 'builds a single-net obstacle map for via-reduction single-layer '
+               'rerouting and applies the #908 own-pad lift directly on the '
+               'built map before returning it'),
 
     # --- hands the map to a lifter ----------------------------------------
     ('py_router/route.py', 'batch_route'): (

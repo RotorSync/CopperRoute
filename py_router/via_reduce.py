@@ -2671,7 +2671,22 @@ def _steiner_zero_via_bridge_cut(
     from check_connected import check_net_connectivity
     from check_weird import via_support_parts
 
-    deadline = _time.monotonic() + float(time_budget_s)
+    # Deterministic virtual clock (solo-equivalent seconds from Rust A* iters +
+    # obstacle-map builds) so parallel runs (-j 8) produce identical copper
+    # instead of truncating mid-net under CPU contention. Wall-clock fuse still
+    # guards pathological boards.
+    _WORK_UNITS_PER_S = 2_200_000.0
+    _work_units = [0.0]
+    _wall_fuse = _time.monotonic() + (
+        max(25.0, float(time_budget_s) * 5.0) if float(time_budget_s) > 0.0 else 0.0
+    )
+
+    def _vnow() -> float:
+        if _time.monotonic() >= _wall_fuse:
+            return float(time_budget_s) + 1.0
+        return _work_units[0] / _WORK_UNITS_PER_S
+
+    deadline = float(time_budget_s)
     lc_map = layer_cost_map or {}
     pours = pour_polys_by_layer or {}
     th_rich_2l = _is_th_rich_unpoured_2l(pcb_data, copper_layers, pours, lc_map)
@@ -2724,7 +2739,7 @@ def _steiner_zero_via_bridge_cut(
     saved_bcu_mm = 0.0
 
     for _outer in range(max_rounds):
-        if _time.monotonic() >= deadline:
+        if _vnow() >= deadline:
             break
         outer_changed = False
 
@@ -2744,7 +2759,7 @@ def _steiner_zero_via_bridge_cut(
 
         n_cand_nets = len(cand_nets)
         for _net_idx, (_init_nv, net_id) in enumerate(cand_nets):
-            now_t = _time.monotonic()
+            now_t = _vnow()
             if now_t >= deadline:
                 break
             rem_nets = max(1, n_cand_nets - _net_idx)
@@ -2800,6 +2815,13 @@ def _steiner_zero_via_bridge_cut(
                 pcb_data.vias = [v for v in saved_v if v.net_id != net_id]
                 try:
                     built = _om.build_base_obstacle_map(pcb_data, ncfg, [net_id])
+                    if built is not None:
+                        _op_cells = (getattr(pcb_data, "_graphic_own_pad_lift", None) or {}).get(net_id)
+                        _op_vias = (getattr(pcb_data, "_graphic_own_pad_via_lift", None) or {}).get(net_id)
+                        if _op_cells is not None and len(_op_cells):
+                            built.remove_blocked_cell_spans_batch(_op_cells)
+                        if _op_vias is not None and len(_op_vias):
+                            built.remove_blocked_via_spans_batch(_op_vias)
                 except Exception:
                     built = None
                 finally:
@@ -2814,11 +2836,12 @@ def _steiner_zero_via_bridge_cut(
                                     pass
                         else:
                             setattr(pcb_data, _ak, _av)
+                _work_units[0] += 25000.0
                 obs_by_tw[k_tw] = built
                 return built
 
             for _net_round in range(16):
-                if _time.monotonic() >= net_deadline:
+                if _vnow() >= net_deadline:
                     break
                 net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
                 net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
@@ -3158,7 +3181,7 @@ def _steiner_zero_via_bridge_cut(
                     max_iters: int = 12000,
                     avoid_same_net_segs: Optional[Sequence[Segment]] = None,
                 ) -> Optional[Tuple[List[Segment], Tuple[float, float], Tuple[float, float]]]:
-                    if not src_map or not dst_map or _time.monotonic() >= deadline:
+                    if not src_map or not dst_map or _vnow() >= deadline:
                         return None
                     li = layer_to_idx[L_dst]
                     obs = _get_obs(dst_w)
@@ -3170,7 +3193,7 @@ def _steiner_zero_via_bridge_cut(
                     d_set = set(d_list)
                     overlap = s_set & d_set
                     if overlap:
-                        ov_g = next(iter(overlap))
+                        ov_g = min(overlap)
                         pA = src_map[ov_g]
                         pB = dst_map[ov_g]
                         if math.hypot(pA[0] - pB[0], pA[1] - pB[1]) > 1e-4:
@@ -3214,6 +3237,7 @@ def _steiner_zero_via_bridge_cut(
                             direction_preference_cost=0,
                         )
                         path, _iters, _ = r0.route_with_frontier(obs, s_list, d_list, max_iters)
+                        _work_units[0] += 3000.0 + float(_iters)
                     finally:
                         obs.clear_source_target_cells()
                         if sn_block_arr is not None:
@@ -3292,12 +3316,12 @@ def _steiner_zero_via_bridge_cut(
                     old_net_len = sum(_seg_len(s) for s in net_segs)
                     old_net_wc = sum(_seg_len(s) * float(lc_map.get(s.layer, 1.0)) for s in net_segs)
                     for L_try in elig_ls:
-                        if changed_net or _time.monotonic() >= net_deadline:
+                        if changed_net or _vnow() >= net_deadline:
                             break
                         if pours.get(L_try) and any(pt_in_pour_fn(p.global_x, p.global_y, L_try) for p in net_pads):
                             continue
                         for dst_w in _resolve_cut_widths(L_try, net_segs, net_segs):
-                            if dst_w <= 0.0 or _time.monotonic() >= net_deadline:
+                            if dst_w <= 0.0 or _vnow() >= net_deadline:
                                 continue
                             li = layer_to_idx[L_try]
                             routed_p = {0}
@@ -3369,7 +3393,7 @@ def _steiner_zero_via_bridge_cut(
                         and 2 <= len(net_pads) <= 22
                         and all(_modifiable_seg(s) for s in net_segs)
                         and all(_droppable_via(v) for v in net_vias)
-                        and _time.monotonic() < net_deadline):
+                        and _vnow() < net_deadline):
                     min_src_c_d = min((float(lc_map.get(s.layer, 1.0)) for s in net_segs), default=1.0)
                     elig_all_d = sorted(
                         [L for L in allowed_set if _layer_eligible(L, min_src_c_d)],
@@ -3378,7 +3402,7 @@ def _steiner_zero_via_bridge_cut(
                     if elig_all_d:
                         old_net_len_d = sum(_seg_len(s) for s in net_segs)
                         old_net_wc_d = sum(_seg_len(s) * float(lc_map.get(s.layer, 1.0)) for s in net_segs)
-                        sd_deadline = min(net_deadline, _time.monotonic() + 0.85)
+                        sd_deadline = min(net_deadline, _vnow() + 0.85)
                         # Pick root pad with most compatible eligible layers (prefer TH pad)
                         root_i = max(
                             range(len(net_pads)),
@@ -3428,7 +3452,7 @@ def _steiner_zero_via_bridge_cut(
                                 s_map_e = {(gu_d[0], gu_d[1], li_e): (pu_d.global_x, pu_d.global_y)}
                                 existing_l = [sg for sg in t_segs_d if sg.layer == L_e]
                                 for dst_w in _resolve_cut_widths(L_e, net_segs, net_segs):
-                                    if dst_w <= 0.0 or _time.monotonic() >= sd_deadline:
+                                    if dst_w <= 0.0 or _vnow() >= sd_deadline:
                                         continue
                                     for av_segs in (None, existing_l):
                                         if av_segs is not None and not existing_l:
@@ -3469,14 +3493,14 @@ def _steiner_zero_via_bridge_cut(
                                 )
                             )
                             for vv in unused_vs[:6]:
-                                if _time.monotonic() >= sd_deadline:
+                                if _vnow() >= sd_deadline:
                                     break
                                 v_ls = set(via_copper_layers(vv, copper_layers)) & set(elig_all_d)
                                 if len(v_ls) < 2:
                                     continue
                                 gvk = coord.to_grid(vv.x, vv.y)
                                 for L0 in elig_all_d:
-                                    if L0 not in u_ls_d or L0 not in v_ls or _time.monotonic() >= sd_deadline:
+                                    if L0 not in u_ls_d or L0 not in v_ls or _vnow() >= sd_deadline:
                                         continue
                                     ws0 = _resolve_cut_widths(L0, net_segs, net_segs)
                                     if not ws0:
@@ -3497,7 +3521,7 @@ def _steiner_zero_via_bridge_cut(
                                     if r0_v is None:
                                         continue
                                     for L1 in elig_all_d:
-                                        if L1 == L0 or L1 not in v_ls or not t_map_d.get(L1) or _time.monotonic() >= sd_deadline:
+                                        if L1 == L0 or L1 not in v_ls or not t_map_d.get(L1) or _vnow() >= sd_deadline:
                                             continue
                                         ws1 = _resolve_cut_widths(L1, net_segs, net_segs)
                                         if not ws1:
@@ -3534,7 +3558,7 @@ def _steiner_zero_via_bridge_cut(
                             return False
 
                         ok_d = True
-                        while unrouted_d and _time.monotonic() < sd_deadline:
+                        while unrouted_d and _vnow() < sd_deadline:
                             u_d = min(
                                 unrouted_d,
                                 key=lambda x: min(
@@ -3712,7 +3736,7 @@ def _steiner_zero_via_bridge_cut(
                 seen_partitions: Set[Tuple] = set()
                 strat_c_tries = 0
                 for n_lv, lift_s, lift_v in cuts[:40]:
-                    if _time.monotonic() >= net_deadline:
+                    if _vnow() >= net_deadline:
                         break
                     rem_segs = [s for s in net_segs if id(s) not in lift_s]
                     rem_vias = [v for v in net_vias if id(v) not in lift_v]
@@ -3757,7 +3781,7 @@ def _steiner_zero_via_bridge_cut(
                         m_segs: List[Segment] = []
                         m_ancs: Dict[str, List[Tuple[float, float]]] = defaultdict(list)
                         ok_m = True
-                        while rem_idx and ok_m and _time.monotonic() < net_deadline:
+                        while rem_idx and ok_m and _vnow() < net_deadline:
                             step_ok = False
                             for ri in list(rem_idx):
                                 ct = comp_taps[ri]
@@ -3767,7 +3791,7 @@ def _steiner_zero_via_bridge_cut(
                                 )
                                 for L_dst in c_ls:
                                     for dst_w in _resolve_cut_widths(L_dst, lifted_segs, net_segs):
-                                        if dst_w <= 0.0 or _time.monotonic() >= net_deadline:
+                                        if dst_w <= 0.0 or _vnow() >= net_deadline:
                                             continue
                                         r_m = _route_single_layer_taps(
                                             L_dst, dst_w, merged_taps[L_dst], ct[L_dst], max_iters=14000,
@@ -3812,7 +3836,7 @@ def _steiner_zero_via_bridge_cut(
                     # Strategy B: 0-via single-layer Steiner reconnect (with same-net obstacle retry)
                     for L_dst in common_ls:
                         for dst_w in _resolve_cut_widths(L_dst, lifted_segs, net_segs):
-                            if dst_w <= 0.0 or _time.monotonic() >= net_deadline:
+                            if dst_w <= 0.0 or _vnow() >= net_deadline:
                                 continue
                             res0 = _route_single_layer_taps(
                                 L_dst, dst_w, taps0[L_dst], taps1[L_dst], max_iters=22000,
@@ -3826,7 +3850,7 @@ def _steiner_zero_via_bridge_cut(
                                     changed_net = True
                                     break
                                 # If rejected (e.g. grazed same-net copper on L_dst), retry once avoiding rem_segs
-                                if _time.monotonic() < net_deadline:
+                                if _vnow() < net_deadline:
                                     res1 = _route_single_layer_taps(
                                         L_dst, dst_w, taps0[L_dst], taps1[L_dst], max_iters=14000,
                                         avoid_same_net_segs=rem_segs,
@@ -3845,7 +3869,7 @@ def _steiner_zero_via_bridge_cut(
                         break
 
                     # Strategy C: Keep-1-existing-via reduction (m >= 2 -> 1 existing via, 0 new vias!)
-                    if n_lv >= 2 and strat_c_tries < 14 and _time.monotonic() < net_deadline:
+                    if n_lv >= 2 and strat_c_tries < 14 and _vnow() < net_deadline:
                         strat_c_tries += 1
                         elig_0 = sorted(
                             [L for L in taps0 if _layer_eligible(L, min_src_c)],
@@ -3857,12 +3881,12 @@ def _steiner_zero_via_bridge_cut(
                         )
                         keep_cands = list(lifted_vias[:4])
                         for v_keep in keep_cands:
-                            if changed_net or _time.monotonic() >= net_deadline:
+                            if changed_net or _vnow() >= net_deadline:
                                 break
                             vk_ls = set(via_copper_layers(v_keep, copper_layers)) & allowed_set
                             gvk = coord.to_grid(v_keep.x, v_keep.y)
                             for L0 in elig_0:
-                                if L0 not in vk_ls or changed_net or _time.monotonic() >= net_deadline:
+                                if L0 not in vk_ls or changed_net or _vnow() >= net_deadline:
                                     continue
                                 ws0 = _resolve_cut_widths(L0, lifted_segs, net_segs)
                                 if not ws0:
@@ -3879,7 +3903,7 @@ def _steiner_zero_via_bridge_cut(
                                     continue
                                 segs_a, ep_a0, ep_a1 = r_a
                                 for L1 in elig_1:
-                                    if L1 == L0 or L1 not in vk_ls or _time.monotonic() >= net_deadline:
+                                    if L1 == L0 or L1 not in vk_ls or _vnow() >= net_deadline:
                                         continue
                                     ws1 = _resolve_cut_widths(L1, lifted_segs, net_segs)
                                     if not ws1:
