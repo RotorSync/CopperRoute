@@ -34,6 +34,657 @@ except ImportError:
     # Will fail at runtime if not available
     GridObstacleMap = None
 
+try:
+    from grid_router import fast_copper_geom_digest as _rust_copper_geom_digest
+    from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
+    from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+except ImportError:
+    _rust_copper_geom_digest = None
+    _rust_tap_spatial_digest = None
+    _rust_tap_window_items_digest = None
+
+
+def _safe_dict_sig(d):
+    if not d:
+        return ()
+    out = []
+    for k, v in sorted(d.items(), key=lambda kv: str(kv[0])):
+        if isinstance(v, dict):
+            v = _safe_dict_sig(v)
+        elif isinstance(v, list):
+            v = tuple(v)
+        elif isinstance(v, set):
+            v = frozenset(v)
+        out.append((k, v))
+    return tuple(out)
+
+
+class _ReplayStampProxy:
+    """Records exact obstacle-map add calls so static board-edge/keepout
+    stamps can be replayed verbatim onto future builds with identical geometry."""
+    __slots__ = ('_real', 'ops')
+
+    def __init__(self, real):
+        self._real = real
+        self.ops = []
+
+    def add_blocked_cells_batch(self, cells):
+        arr = np.ascontiguousarray(cells, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('cb', arr.copy()))
+        self._real.add_blocked_cells_batch(cells)
+
+    def add_blocked_cells_layer_batch(self, cells_xy, layer):
+        arr = np.ascontiguousarray(cells_xy, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('clb', (arr.copy(), int(layer))))
+        self._real.add_blocked_cells_layer_batch(cells_xy, layer)
+
+    def add_blocked_cell_spans_batch(self, spans):
+        arr = np.ascontiguousarray(spans, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('cs', arr.copy()))
+        self._real.add_blocked_cell_spans_batch(spans)
+
+    def add_blocked_vias_batch(self, vias):
+        arr = np.ascontiguousarray(vias, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('vb', arr.copy()))
+        self._real.add_blocked_vias_batch(vias)
+
+    def add_blocked_via_spans_batch(self, spans):
+        arr = np.ascontiguousarray(spans, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('vs', arr.copy()))
+        self._real.add_blocked_via_spans_batch(spans)
+
+    def add_blocked_cell(self, gx, gy, layer):
+        self.ops.append(('c1', (int(gx), int(gy), int(layer))))
+        self._real.add_blocked_cell(gx, gy, layer)
+
+    def add_blocked_via(self, gx, gy):
+        self.ops.append(('v1', (int(gx), int(gy))))
+        self._real.add_blocked_via(gx, gy)
+
+    def add_static_blocked_cells_batch(self, cells):
+        arr = np.ascontiguousarray(cells, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('scb', arr.copy()))
+        self._real.add_static_blocked_cells_batch(cells)
+
+    def add_static_blocked_cells_layer_batch(self, cells_xy, layer):
+        arr = np.ascontiguousarray(cells_xy, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('sclb', (arr.copy(), int(layer))))
+        self._real.add_static_blocked_cells_layer_batch(cells_xy, layer)
+
+    def add_static_blocked_cell_spans_batch(self, spans):
+        arr = np.ascontiguousarray(spans, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('scs', arr.copy()))
+        self._real.add_static_blocked_cell_spans_batch(spans)
+
+    def add_static_blocked_vias_batch(self, vias):
+        arr = np.ascontiguousarray(vias, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('svb', arr.copy()))
+        self._real.add_static_blocked_vias_batch(vias)
+
+    def add_static_blocked_via_spans_batch(self, spans):
+        arr = np.ascontiguousarray(spans, dtype=np.int32)
+        if len(arr):
+            self.ops.append(('svs', arr.copy()))
+        self._real.add_static_blocked_via_spans_batch(spans)
+
+    def add_static_blocked_cell(self, gx, gy, layer):
+        self.ops.append(('sc1', (int(gx), int(gy), int(layer))))
+        self._real.add_static_blocked_cell(gx, gy, layer)
+
+    def add_static_blocked_via(self, gx, gy):
+        self.ops.append(('sv1', (int(gx), int(gy))))
+        self._real.add_static_blocked_via(gx, gy)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _replay_ops(obstacles, ops):
+    for kind, data in ops:
+        if kind == 'cb':
+            obstacles.add_blocked_cells_batch(data)
+        elif kind == 'clb':
+            obstacles.add_blocked_cells_layer_batch(data[0], data[1])
+        elif kind == 'cs':
+            obstacles.add_blocked_cell_spans_batch(data)
+        elif kind == 'vb':
+            obstacles.add_blocked_vias_batch(data)
+        elif kind == 'vs':
+            obstacles.add_blocked_via_spans_batch(data)
+        elif kind == 'c1':
+            obstacles.add_blocked_cell(data[0], data[1], data[2])
+        elif kind == 'v1':
+            obstacles.add_blocked_via(data[0], data[1])
+        elif kind == 'scb':
+            obstacles.add_static_blocked_cells_batch(data)
+        elif kind == 'sclb':
+            obstacles.add_static_blocked_cells_layer_batch(data[0], data[1])
+        elif kind == 'scs':
+            obstacles.add_static_blocked_cell_spans_batch(data)
+        elif kind == 'svb':
+            obstacles.add_static_blocked_vias_batch(data)
+        elif kind == 'svs':
+            obstacles.add_static_blocked_via_spans_batch(data)
+        elif kind == 'sc1':
+            obstacles.add_static_blocked_cell(data[0], data[1], data[2])
+        elif kind == 'sv1':
+            obstacles.add_static_blocked_via(data[0], data[1])
+
+
+def _remove_recorded_ops(obstacles, ops):
+    for kind, data in ops:
+        if kind == 'cb':
+            obstacles.remove_blocked_cells_batch(data)
+        elif kind == 'clb':
+            cells_xy, layer = data
+            rows = np.empty((len(cells_xy), 3), dtype=np.int32)
+            rows[:, :2] = cells_xy
+            rows[:, 2] = layer
+            obstacles.remove_blocked_cells_batch(rows)
+        elif kind == 'cs':
+            obstacles.remove_blocked_cell_spans_batch(data)
+        elif kind == 'vb':
+            obstacles.remove_blocked_vias_batch(data)
+        elif kind == 'vs':
+            obstacles.remove_blocked_via_spans_batch(data)
+        elif kind == 'c1':
+            obstacles.remove_blocked_cell(data[0], data[1], data[2])
+        elif kind == 'v1':
+            obstacles.remove_blocked_via(data[0], data[1])
+
+
+_EDGE_KEEPOUT_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
+_EDGE_KEEPOUT_CACHE_CAP = 16
+
+_PAD_CELLS_CACHE: Dict[tuple, "np.ndarray"] = {}
+_PAD_CELLS_CACHE_CAP = 65536
+
+
+def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
+                              grid_step, corner_radius, corner_buffer,
+                              off_x, off_y, rotation_deg):
+    key = (gx, gy, half_width, half_height, margin, grid_step,
+           corner_radius, corner_buffer, off_x, off_y, rotation_deg)
+    arr = _PAD_CELLS_CACHE.get(key)
+    if arr is not None:
+        return arr
+    arr = pad_blocked_cells_array(
+        gx, gy, half_width, half_height, margin, grid_step,
+        corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
+    if len(_PAD_CELLS_CACHE) >= _PAD_CELLS_CACHE_CAP:
+        _PAD_CELLS_CACHE.clear()
+    _PAD_CELLS_CACHE[key] = arr
+    return arr
+
+
+def _poly_sig(poly):
+    if not poly:
+        return ()
+    if isinstance(poly, dict):
+        return _safe_dict_sig({k: _poly_sig(v) if isinstance(v, (list, tuple, dict, set)) else v
+                               for k, v in poly.items()})
+    if isinstance(poly, set):
+        return frozenset(_poly_sig(p) if isinstance(p, (list, tuple, dict, set)) else p for p in poly)
+    if isinstance(poly, (list, tuple)):
+        out = []
+        for p in poly:
+            if isinstance(p, (list, tuple)) and len(p) == 2 and isinstance(p[0], (int, float)) and isinstance(p[1], (int, float)):
+                out.append((round(float(p[0]), 6), round(float(p[1]), 6)))
+            elif isinstance(p, (list, tuple, dict, set)):
+                out.append(_poly_sig(p))
+            elif isinstance(p, float):
+                out.append(round(p, 6))
+            else:
+                out.append(p)
+        return tuple(out)
+    return poly
+
+
+def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
+                            extra_clearance: float):
+    """Exact signature of every board-geometry, keepout, edge-band pad, and
+    config parameter consulted by add_board_edge_obstacles,
+    add_user_keepout_obstacles, and add_rule_area_keepout_obstacles."""
+    bi = pcb_data.board_info
+    bounds = tuple(bi.board_bounds) if bi.board_bounds else None
+    outline = _poly_sig(getattr(bi, 'board_outline', None))
+    outlines = tuple(_poly_sig(o) for o in (getattr(bi, 'board_outlines', None) or ()))
+    cutouts = tuple(_poly_sig(c) for c in (getattr(bi, 'board_cutouts', None) or ()))
+    contours = tuple(_poly_sig(c) for c in (getattr(bi, 'board_edge_contours', None) or ()))
+    keepouts = tuple(_poly_sig(k) for k in (getattr(bi, 'keepouts', None) or ()))
+    kz_raw = getattr(pcb_data, 'keepout_zones', None) or ()
+    kz_sig = tuple(
+        (tuple(getattr(z, 'layers', ()) or ()),
+         bool(getattr(z, 'no_tracks', False)),
+         bool(getattr(z, 'no_vias', False)),
+         bool(getattr(z, 'no_copperpour', False)),
+         _poly_sig(getattr(z, 'polygon', None)))
+        for z in kz_raw
+    )
+    edge_clr = (config.board_edge_clearance
+                if config.board_edge_clearance > 0 else config.clearance)
+    # Exact edge-band footprint pad signature for _edge_band_pad_layer_exemption
+    edge_pads = []
+    if bounds is not None:
+        min_x, min_y, max_x, max_y = bounds
+        has_non_rect = bool(outline or outlines or cutouts or contours)
+        for fp in (getattr(pcb_data, 'footprints', None) or {}).values():
+            for pad in fp.pads:
+                if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                half = max(pad.size_x, pad.size_y) * 0.5
+                polys = pad_copper_polygons(pad)
+                if polys:
+                    for poly in polys:
+                        for px, py in poly:
+                            half = max(half, abs(px - pad.global_x), abs(py - pad.global_y))
+                if (has_non_rect
+                        or pad.global_x - half < min_x + edge_clr
+                        or pad.global_x + half > max_x - edge_clr
+                        or pad.global_y - half < min_y + edge_clr
+                        or pad.global_y + half > max_y - edge_clr):
+                    psig = tuple(_poly_sig(p) for p in polys) if polys else ()
+                    edge_pads.append((
+                        pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+                        pad.shape, tuple(pad.layers), pad.rect_rotation,
+                        pad.roundrect_rratio, psig,
+                    ))
+    layers = tuple(config.layers)
+    return (
+        bounds, outline, outlines, cutouts, contours, keepouts, kz_sig,
+        tuple(edge_pads),
+        config.grid_step, layers,
+        tuple(config.route_reserve_width(L) for L in layers),
+        config.track_width, config.via_size,
+        config.board_edge_clearance, extra_clearance, config.clearance,
+        tuple(config.layer_clearance(L, config.clearance) for L in layers),
+        getattr(config, 'min_clearance', None),
+        id(getattr(config, 'design_rules', None)),
+    )
+
+
+def _stamp_edges_and_keepouts_cached(obstacles, pcb_data: PCBData,
+                                     config: GridRouteConfig, coord: GridCoord,
+                                     num_layers: int, extra_clearance: float,
+                                     report, edge_key=None):
+    """Run add_board_edge_obstacles + add_user_keepout_obstacles +
+    add_rule_area_keepout_obstacles with an exact recorded-op replay cache."""
+    if isinstance(obstacles, _RungViaSink) or getattr(pcb_data, '_isolated_fill', False):
+        report("board edge", 0, 0, force=True)
+        add_board_edge_obstacles(obstacles, pcb_data, config, extra_clearance,
+                                 progress=report)
+        report("keepouts", 0, 0, force=True)
+        add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers,
+                                   extra_clearance)
+        add_rule_area_keepout_obstacles(obstacles, pcb_data, config,
+                                        extra_clearance=extra_clearance)
+        return
+    if edge_key is None:
+        edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
+    ops = _EDGE_KEEPOUT_CACHE.get(edge_key)
+    if ops is not None:
+        _EDGE_KEEPOUT_CACHE.move_to_end(edge_key)
+        _replay_ops(obstacles, ops)
+        return
+    rec = _ReplayStampProxy(obstacles)
+    report("board edge", 0, 0, force=True)
+    add_board_edge_obstacles(rec, pcb_data, config, extra_clearance,
+                             progress=report)
+    report("keepouts", 0, 0, force=True)
+    add_user_keepout_obstacles(rec, pcb_data, config, coord, num_layers,
+                               extra_clearance)
+    add_rule_area_keepout_obstacles(rec, pcb_data, config,
+                                    extra_clearance=extra_clearance)
+    if len(_EDGE_KEEPOUT_CACHE) >= _EDGE_KEEPOUT_CACHE_CAP:
+        _EDGE_KEEPOUT_CACHE.popitem(last=False)
+    _EDGE_KEEPOUT_CACHE[edge_key] = rec.ops
+
+
+def _build_or_clone_single_net_template(
+    pcb_data: PCBData, config: GridRouteConfig, excluded_nid: int,
+    extra_clearance: float, net_clearances: dict, effective_clearance: float,
+    coord: GridCoord, num_layers: int, layer_map: Dict[str, int],
+    _obstacle_clearance,
+):
+    """Build or reuse an ALL-NETS dynamic GridObstacleMap template on pcb_data
+    for single-net builds (`len(nets_to_route) == 1`, `excluded_nid != 0`,
+    `static_base=False`, `_rung_pass=False`).
+
+    Returns a fresh independent `.clone()` with ONLY `excluded_nid`'s exact
+    recorded stamps removed, or None to fall back to the normal build path.
+    """
+    if (excluded_nid == 0
+            or getattr(pcb_data, '_isolated_fill', False)
+            or _rust_copper_geom_digest is None
+            or len(pcb_data.pads_by_net) < 12
+            or getattr(pcb_data, 'sense_branches', None)
+            or getattr(config, 'pour_barriers', None)
+            or getattr(config, 'net_via_sizes', None)
+            or os.environ.get('KICAD_BASE_MAP_TEMPLATE', '1') == '0'):
+        return None
+
+    # Bail out on boards with net-tie corridors or #441 plated-under-drill pads
+    _tie_corridors = _compute_net_tie_corridors(pcb_data, config, coord)
+    if _tie_corridors:
+        return None
+    for _ps in pcb_data.pads_by_net.values():
+        for _p in _ps:
+            if (_p.drill > 0 and _pad_has_copper(_p)
+                    and max(_p.size_x, _p.size_y) < _p.drill):
+                return None
+
+    edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
+    copper_sig = _rust_copper_geom_digest(pcb_data.segments, pcb_data.vias)
+    if _rust_tap_window_items_digest is not None:
+        _ps_parts = []
+        for _nid, _ps in sorted(pcb_data.pads_by_net.items()):
+            if not _ps:
+                _ps_parts.append((_nid, 0))
+            else:
+                _d = _rust_tap_window_items_digest(_ps, Pad, 2)
+                if _d is None:
+                    _d = tuple(
+                        (id(p), p.global_x, p.global_y, p.size_x, p.size_y,
+                         p.shape, tuple(p.layers), p.drill, p.drill_w, p.drill_h,
+                         p.rotation, p.rect_rotation, p.roundrect_rratio,
+                         p.local_clearance, _poly_sig(pad_copper_polygons(p)))
+                        for p in _ps
+                    )
+                _ps_parts.append((_nid, _d))
+        pads_sig = tuple(_ps_parts)
+    else:
+        pads_sig = (
+            _rust_tap_spatial_digest((), (), pcb_data.pads_by_net)
+            if _rust_tap_spatial_digest is not None
+            else (id(pcb_data.pads_by_net), len(pcb_data.pads_by_net),
+                  sum(len(ps) for ps in pcb_data.pads_by_net.values()))
+        )
+    bga_zones_sig = tuple(tuple(z[:4]) for z in (config.bga_exclusion_zones or ()))
+    nc_sig = _safe_dict_sig(net_clearances)
+    hole_clr = resolve_hole_clearance(pcb_data, config)
+    tpl_key = (
+        copper_sig, pads_sig, edge_key, effective_clearance,
+        config.via_drill, config.hole_to_hole_clearance, hole_clr,
+        config.bga_proximity_radius, config.bga_proximity_cost,
+        bga_zones_sig, nc_sig,
+        defaults.DIAGONAL_MARGIN, defaults.NPTH_TO_TRACK_CLEARANCE,
+        _safe_dict_sig(getattr(config, 'layer_widths', None)),
+        _safe_dict_sig(getattr(config, 'layer_clearances', None)),
+        bool(getattr(config, 'reserve_layer_widths', False)),
+        _safe_dict_sig(getattr(config, 'track_clearances', None)),
+    )
+
+    cache = getattr(pcb_data, '_base_map_template_cache', None)
+    if cache is None:
+        cache = pcb_data._base_map_template_cache = OrderedDict()
+
+    entry = cache.get(tpl_key)
+    if entry is None:
+        # Build ALL-NETS dynamic obstacle map once, recording exact per-net stamps
+        tpl_map = GridObstacleMap(num_layers)
+        bga_prox_radius_grid = (coord.to_grid_dist(config.bga_proximity_radius)
+                                if config.bga_proximity_cost > 0 else 0)
+        tpl_map.set_bga_proximity_radius(bga_prox_radius_grid)
+        for zone in config.bga_exclusion_zones:
+            min_x, min_y, max_x, max_y = zone[:4]
+            gmin_x, gmin_y = coord.to_grid(min_x, min_y)
+            gmax_x, gmax_y = coord.to_grid(max_x, max_y)
+            tpl_map.set_bga_zone(gmin_x, gmin_y, gmax_x, gmax_y)
+
+        _own_pad_nets = {}
+        if any(getattr(s, 'graphic', False) and getattr(s, 'owner_ref', '')
+               for s in pcb_data.segments):
+            from check_drc import graphic_own_pad_nets
+            _own_pad_nets = graphic_own_pad_nets(pcb_data)
+        _own_pad_rows: Dict[int, list] = {}
+        _own_pad_via_rows: Dict[int, list] = {}
+
+        # Per-net exact removal buckets (only for nid != 0)
+        net_cell_spans: Dict[int, list] = {}
+        net_via_spans: Dict[int, list] = {}
+        net_cell_pts: Dict[int, Dict[int, list]] = {}
+        net_via_pts: Dict[int, list] = {}
+        net_extra_ops: Dict[int, list] = {}
+
+        _seg_cell_batch: Dict[int, list] = {}
+        _seg_via_batch: list = []
+
+        for seg in pcb_data.segments:
+            snid = seg.net_id
+            _lift_nets = _own_pad_nets.get(id(seg)) if _own_pad_nets else None
+            layer_idx = layer_map.get(seg.layer)
+            if layer_idx is None:
+                if seg.layer.endswith('.Cu'):
+                    seg_width = seg.width if getattr(seg, 'width', 0) > 0 else config.track_width
+                    seg_clearance = config.layer_clearance(seg.layer, _obstacle_clearance(snid))
+                    via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance + extra_clearance
+                    vias_arr = segment_blocked_spans(
+                        seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                        via_block_mm, coord.grid_step)
+                    if len(vias_arr):
+                        _seg_via_batch.append(vias_arr)
+                        if snid != 0:
+                            net_via_spans.setdefault(snid, []).append(vias_arr)
+                continue
+            reserve_width = config.route_reserve_width(seg.layer)
+            seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+            seg_clearance = config.layer_clearance(seg.layer, _obstacle_clearance(snid))
+            trk_clearance = config.track_obstacle_clearance(snid, seg_clearance)
+            expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+            via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance + extra_clearance
+            cells_arr = segment_blocked_spans(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                expansion_mm, coord.grid_step)
+            if len(cells_arr):
+                _seg_cell_batch.setdefault(layer_idx, []).append(cells_arr)
+                if _lift_nets or snid != 0:
+                    _rows = np.empty((len(cells_arr), 4), dtype=np.int32)
+                    _rows[:, :3] = cells_arr
+                    _rows[:, 3] = layer_idx
+                    if _lift_nets:
+                        for _ln in _lift_nets:
+                            _own_pad_rows.setdefault(_ln, []).append(_rows)
+                    if snid != 0:
+                        net_cell_spans.setdefault(snid, []).append(_rows)
+            vias_arr = segment_blocked_spans(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                via_block_mm, coord.grid_step)
+            if len(vias_arr):
+                _seg_via_batch.append(vias_arr)
+                if _lift_nets:
+                    for _ln in _lift_nets:
+                        _own_pad_via_rows.setdefault(_ln, []).append(vias_arr)
+                if snid != 0:
+                    net_via_spans.setdefault(snid, []).append(vias_arr)
+
+        for _li, _arrs in sorted(_seg_cell_batch.items()):
+            _sp = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
+            _rows = np.empty((len(_sp), 4), dtype=np.int32)
+            _rows[:, :3] = _sp
+            _rows[:, 3] = _li
+            tpl_map.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
+        if _seg_via_batch:
+            _vall = np.concatenate(_seg_via_batch) if len(_seg_via_batch) > 1 else _seg_via_batch[0]
+            tpl_map.add_blocked_via_spans_batch(np.ascontiguousarray(_vall.astype(np.int32)))
+
+        # Filled graphic shapes
+        from check_drc import filled_graphic_shapes, filled_graphic_lift_nets
+        _filled = filled_graphic_shapes(pcb_data)
+        if _filled:
+            _clip = getattr(pcb_data.board_info, 'board_bounds', None)
+            _fps = getattr(pcb_data, 'footprints', None) or {}
+            fg_cells = []
+            fg_vias = []
+            for _sh in _filled:
+                _vrows = filled_graphic_interior_runs(pcb_data, coord, _sh, _clip)
+                if not len(_vrows):
+                    continue
+                _lift = (filled_graphic_lift_nets(_sh, _own_pad_nets, _fps)
+                         if _own_pad_nets else frozenset())
+                _li = layer_map.get(_sh.layer)
+                if _li is not None:
+                    _rows = _interior_run_rows(_vrows, _li)
+                    fg_cells.append(_rows)
+                    for _ln in _lift:
+                        _own_pad_rows.setdefault(_ln, []).append(_rows)
+                    if _sh.net_id != 0:
+                        net_cell_spans.setdefault(_sh.net_id, []).append(_rows)
+                fg_vias.append(_vrows)
+                for _ln in _lift:
+                    _own_pad_via_rows.setdefault(_ln, []).append(_vrows)
+                if _sh.net_id != 0:
+                    net_via_spans.setdefault(_sh.net_id, []).append(_vrows)
+            if fg_cells:
+                tpl_map.add_blocked_cell_spans_batch(np.concatenate(fg_cells))
+            if fg_vias:
+                tpl_map.add_blocked_via_spans_batch(np.concatenate(fg_vias))
+
+        # Vias (batched + recorded per net)
+        _via_cell_sink: Dict[int, list] = {}
+        _via_via_sink: list = []
+        _via_exp_cache: Dict[tuple, list] = {}
+        for via in pcb_data.vias:
+            vnid = via.net_id
+            via_size = via.size if hasattr(via, 'size') and via.size > 0 else config.via_size
+            via_clearance = _obstacle_clearance(vnid)
+            ekey = (via_size, via_clearance)
+            via_track_expansion_grid = _via_exp_cache.get(ekey)
+            if via_track_expansion_grid is None:
+                via_track_expansion_grid = _via_track_expansion_per_layer(
+                    via_size, config, coord, via_clearance, extra_clearance)
+                _via_exp_cache[ekey] = via_track_expansion_grid
+            via_via_mm = via_size / 2 + config.via_size / 2 + config.stack_clearance(via_clearance)
+            via_via_expansion_grid = max(1.0, via_via_mm * coord.inv_step)
+            if vnid != 0:
+                nc_sink = net_cell_pts.setdefault(vnid, {})
+                nv_sink = net_via_pts.setdefault(vnid, [])
+                _add_via_obstacle(
+                    tpl_map, via, coord, num_layers, via_track_expansion_grid,
+                    via_via_expansion_grid, diagonal_margin=defaults.DIAGONAL_MARGIN,
+                    routing_layers=config.layers, cell_sink=nc_sink, via_sink=nv_sink)
+            else:
+                _add_via_obstacle(
+                    tpl_map, via, coord, num_layers, via_track_expansion_grid,
+                    via_via_expansion_grid, diagonal_margin=defaults.DIAGONAL_MARGIN,
+                    routing_layers=config.layers, cell_sink=_via_cell_sink, via_sink=_via_via_sink)
+        _flush_cell_sink(tpl_map, _via_cell_sink)
+        _flush_via_sink(tpl_map, _via_via_sink)
+
+        # Pads (batched + recorded per net)
+        _pad_cell_sink: Dict[int, list] = {}
+        _pad_via_sink: list = []
+        for nid, pads in pcb_data.pads_by_net.items():
+            clr_ov = _obstacle_clearance(nid)
+            if nid != 0:
+                nc_sink = net_cell_pts.setdefault(nid, {})
+                nv_sink = net_via_pts.setdefault(nid, [])
+                for pad in pads:
+                    if pad_copper_polygons(pad):
+                        rec = _ReplayStampProxy(tpl_map)
+                        _add_pad_obstacle(rec, pad, coord, layer_map, config,
+                                          extra_clearance, clearance_override=clr_ov)
+                        if rec.ops:
+                            net_extra_ops.setdefault(nid, []).extend(rec.ops)
+                    else:
+                        _add_pad_obstacle(tpl_map, pad, coord, layer_map, config,
+                                          extra_clearance, clearance_override=clr_ov,
+                                          cell_sink=nc_sink, via_sink=nv_sink)
+            else:
+                for pad in pads:
+                    _add_pad_obstacle(tpl_map, pad, coord, layer_map, config,
+                                      extra_clearance, clearance_override=clr_ov,
+                                      cell_sink=_pad_cell_sink, via_sink=_pad_via_sink)
+        _flush_cell_sink(tpl_map, _pad_cell_sink)
+        _flush_via_sink(tpl_map, _pad_via_sink)
+
+        # Flush & compact all per-net dynamic stamps into tpl_map AND build compact removal arrays
+        per_net_remove: Dict[int, tuple] = {}
+        all_nids = set(net_cell_spans) | set(net_via_spans) | set(net_cell_pts) | set(net_via_pts) | set(net_extra_ops)
+        all_cpts_by_layer: Dict[int, list] = {}
+        all_vpts: list = []
+        for nid in all_nids:
+            cs_list = net_cell_spans.get(nid)
+            cs_arr = (np.ascontiguousarray(np.concatenate(cs_list) if len(cs_list) > 1 else cs_list[0])
+                      if cs_list else None)
+            vs_list = net_via_spans.get(nid)
+            vs_arr = (np.ascontiguousarray((np.concatenate(vs_list) if len(vs_list) > 1 else vs_list[0]).astype(np.int32))
+                      if vs_list else None)
+            cpts_dict = net_cell_pts.get(nid)
+            cp_rows_list = []
+            if cpts_dict:
+                for li, arrs in sorted(cpts_dict.items()):
+                    cells = np.concatenate(arrs) if len(arrs) > 1 else arrs[0]
+                    all_cpts_by_layer.setdefault(li, []).append(cells)
+                    rows = np.empty((len(cells), 3), dtype=np.int32)
+                    rows[:, :2] = cells
+                    rows[:, 2] = li
+                    cp_rows_list.append(rows)
+            cp_arr = (np.ascontiguousarray(np.concatenate(cp_rows_list) if len(cp_rows_list) > 1 else cp_rows_list[0])
+                      if cp_rows_list else None)
+            vp_list = net_via_pts.get(nid)
+            if vp_list:
+                vcat = np.concatenate(vp_list) if len(vp_list) > 1 else vp_list[0]
+                vp_arr = np.ascontiguousarray(vcat.astype(np.int32))
+                all_vpts.append(vp_arr)
+            else:
+                vp_arr = None
+            ex_ops = net_extra_ops.get(nid)
+            per_net_remove[nid] = (cs_arr, vs_arr, cp_arr, vp_arr, ex_ops)
+        _flush_cell_sink(tpl_map, all_cpts_by_layer)
+        _flush_via_sink(tpl_map, all_vpts)
+
+        # Board edges, keepouts (replay cached!), and net-independent drill holes
+        _noop_report = _obstacle_progress_reporter(None)
+        _stamp_edges_and_keepouts_cached(
+            tpl_map, pcb_data, config, coord, num_layers, extra_clearance,
+            _noop_report, edge_key=edge_key)
+        add_drill_hole_obstacles(tpl_map, pcb_data, config, set(), extra_clearance)
+
+        own_pad_lift = {
+            _nid: np.ascontiguousarray(np.concatenate(_rws))
+            for _nid, _rws in _own_pad_rows.items() if _rws}
+        own_pad_via_lift = {
+            _nid: np.ascontiguousarray(np.concatenate(_rws))
+            for _nid, _rws in _own_pad_via_rows.items() if _rws}
+
+        entry = (tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift)
+        while len(cache) >= 3:
+            cache.popitem(last=False)
+        cache[tpl_key] = entry
+    else:
+        cache.move_to_end(tpl_key)
+
+    tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift = entry
+    out = tpl_map.clone()
+    rem = per_net_remove.get(excluded_nid)
+    if rem is not None:
+        cs_arr, vs_arr, cp_arr, vp_arr, ex_ops = rem
+        if cs_arr is not None and len(cs_arr):
+            out.remove_blocked_cell_spans_batch(cs_arr)
+        if vs_arr is not None and len(vs_arr):
+            out.remove_blocked_via_spans_batch(vs_arr)
+        if cp_arr is not None and len(cp_arr):
+            out.remove_blocked_cells_batch(cp_arr)
+        if vp_arr is not None and len(vp_arr):
+            out.remove_blocked_vias_batch(vp_arr)
+        if ex_ops:
+            _remove_recorded_ops(out, ex_ops)
+
+    pcb_data._net_tie_lift = {}
+    pcb_data._net_tie_price = {}
+    pcb_data._graphic_own_pad_lift = dict(own_pad_lift)
+    pcb_data._graphic_own_pad_via_lift = dict(own_pad_via_lift)
+    return out
+
 
 class _StaticStampProxy:
     """#422: transparent wrapper that redirects every blocked-cell/via ADD to the
@@ -63,6 +714,9 @@ class _StaticStampProxy:
 
     def add_blocked_cells_batch(self, cells):
         self._real.add_static_blocked_cells_batch(cells)
+
+    def add_blocked_cells_layer_batch(self, cells_xy, layer):
+        self._real.add_static_blocked_cells_layer_batch(cells_xy, layer)
 
     def add_blocked_vias_batch(self, vias):
         self._real.add_static_blocked_vias_batch(vias)
@@ -178,6 +832,19 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         # reproduces the prior behaviour exactly (inert until a per-net clearance map is supplied).
         return max(effective_clearance, net_clearances.get(net_id, config.clearance))
 
+    # Fast All-Nets Template Clone for single-net builds (e.g. net_rescue._pristine_rescue_map):
+    # builds the all-nets dynamic map once per (copper_digest, board_geom, rung_config) and
+    # serves every net via a ~1ms Rust clone() minus that net's exact recorded stamps.
+    if (not static_base and not _rung_pass and progress_callback is None
+            and len(nets_to_route_set) == 1):
+        _tpl_out = _build_or_clone_single_net_template(
+            pcb_data, config, next(iter(nets_to_route_set)),
+            extra_clearance, net_clearances, effective_clearance,
+            coord, num_layers, layer_map, _obstacle_clearance,
+        )
+        if _tpl_out is not None:
+            return _tpl_out
+
     _real_obstacles = GridObstacleMap(num_layers)
     # #422: when static_base, stamp every base blocked cell/via into the permanent
     # static bitmap (they are all immutable for the run) via a transparent proxy,
@@ -242,19 +909,6 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
 
     # Add segments as obstacles (excluding nets we'll route - their stubs added per-net)
     # Use actual segment width for obstacle, and layer-specific width for routing track
-    # #908: the nets each piece of FOOTPRINT copper is lifted for. A
-    # footprint own copper is net-0 foreign copper to every net, so stamping
-    # it whole SEALS the pad it was drawn around (esp_prog U2 tab notches
-    # around pad 2). `graphic_own_pad_nets` answers, per segment, which nets
-    # that copper is the pad own copper FOR; the rows are recorded below so
-    # the per-net lift can remove exactly them.
-    try:
-        from check_drc import graphic_own_pad_nets
-        _own_pad_nets = graphic_own_pad_nets(pcb_data)
-    except Exception:
-        _own_pad_nets = {}      # never let a diagnosis break a build
-    _own_pad_rows: Dict[int, list] = {}
-    _own_pad_via_rows: Dict[int, list] = {}
     _seg_cell_batch: Dict[int, list] = {}
     _seg_via_batch: list = []
     # #908: rows that the own-pad lift may later REMOVE must be stamped into
@@ -452,8 +1106,11 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         for target, rows in via_batches.items():
             target.add_blocked_via_spans_batch(np.concatenate(rows))
 
-    # Add vias as obstacles (excluding nets we'll route)
+    # Add vias as obstacles (excluding nets we'll route) - batched per layer
     _n_vias = len(pcb_data.vias)
+    _via_cell_sink: Dict[int, list] = {}
+    _via_via_sink: list = []
+    _via_exp_cache: Dict[tuple, list] = {}
     for _via_i, via in enumerate(pcb_data.vias):
         if (_via_i & 255) == 0:
             _report("vias", _via_i, _n_vias)
@@ -467,7 +1124,12 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         # via-to-via cross-class clearance under-model).
         via_clearance = _obstacle_clearance(via.net_id)
         # For track blocking by vias: via half-size + max routing track half-width + clearance
-        via_track_expansion_grid = _via_track_expansion_per_layer(via_size, config, coord, via_clearance, extra_clearance)
+        _ve_key = (via_size, via_clearance)
+        via_track_expansion_grid = _via_exp_cache.get(_ve_key)
+        if via_track_expansion_grid is None:
+            via_track_expansion_grid = _via_track_expansion_per_layer(
+                via_size, config, coord, via_clearance, extra_clearance)
+            _via_exp_cache[_ve_key] = via_track_expansion_grid
         # For via-to-via: via size + routing via size + clearance. #498: two via
         # barrels meet on EVERY stack layer, so the requirement is the stack max.
         via_via_mm = via_size / 2 + config.via_size / 2 + config.stack_clearance(via_clearance)
@@ -481,7 +1143,11 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         # the base map holds the excluded nets' (GND/P3.3V) fanout vias, and without
         # the diagonal margin a 45deg track grazes them a sub-cell under clearance.
         _add_via_obstacle(obstacles, via, coord, num_layers, via_track_expansion_grid,
-                          via_via_expansion_grid, diagonal_margin=defaults.DIAGONAL_MARGIN, routing_layers=config.layers)
+                          via_via_expansion_grid, diagonal_margin=defaults.DIAGONAL_MARGIN,
+                          routing_layers=config.layers,
+                          cell_sink=_via_cell_sink, via_sink=_via_via_sink)
+    _flush_cell_sink(obstacles, _via_cell_sink)
+    _flush_via_sink(obstacles, _via_via_sink)
 
     # Add pads as obstacles (excluding nets we'll route - their pads added per-net)
     # Priced per obstacle: max(routing-side clearance, the pad net's own class clearance)
@@ -579,22 +1245,10 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     pcb_data._graphic_own_pad_via_lift = {
         _nid: np.ascontiguousarray(np.concatenate(_rws))
         for _nid, _rws in _own_pad_via_rows.items() if _rws}
-    # Add board edge clearance
-    _report("board edge", 0, 0, force=True)
-    add_board_edge_obstacles(obstacles, pcb_data, config, extra_clearance,
-                             progress=_report)
-
-    # Add user-drawn User-layer keepout polygons (issue #27) - block all copper layers.
-    # Both keep-out passes take the map's extra clearance like every other
-    # obstacle here: on a diff-pair CENTRELINE map (extra = the member offset)
-    # the members, not just the centreline, must stay out (found reviewing #1278).
-    _report("keepouts", 0, 0, force=True)
-    add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers,
-                               extra_clearance)
-
-    # Block KiCad native keep-out rule areas (zone (keepout ...)), per-layer (PR #25)
-    add_rule_area_keepout_obstacles(obstacles, pcb_data, config,
-                                    extra_clearance=extra_clearance)
+    # Add board edge clearance, user-drawn keepouts, and KiCad native rule-area keepouts
+    # (cached by exact geometry + edge-band pad + config signature for instant replay).
+    _stamp_edges_and_keepouts_cached(
+        obstacles, pcb_data, config, coord, num_layers, extra_clearance, _report)
 
     # Pour islands of out-of-scope nets that this run could only cut (#1260)
     add_pour_barrier_obstacles(obstacles, pcb_data, config, extra_clearance,
@@ -1742,28 +2396,44 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
     gmnx, gmny = coord.to_grid(min_x, min_y)
     gmxx, gmxy = coord.to_grid(max_x, max_y)
     exempt: Dict[int, set] = {}
-    for fp in pcb_data.footprints.values():
-        for pad in fp.pads:
-            if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+    fps = pcb_data.footprints
+    fp_sig = (id(fps), len(fps))
+    fp_cache = getattr(pcb_data, '_edge_band_pad_list_cache', None)
+    if fp_cache is None or fp_cache[0] != fp_sig:
+        pad_entries = []
+        for fp in fps.values():
+            for pad in fp.pads:
+                if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
+                half = max(hx, hy)
+                _ep_polys_pre = pad_copper_polygons(pad)
+                if _ep_polys_pre:
+                    for _poly in _ep_polys_pre:
+                        for _px, _py in _poly:
+                            half = max(half, abs(_px - pad.global_x), abs(_py - pad.global_y))
+                pad_entries.append((pad, hx, hy, half, _ep_polys_pre))
+        pcb_data._edge_band_pad_list_cache = (fp_sig, pad_entries)
+    else:
+        pad_entries = fp_cache[1]
+    for pad, hx, hy, half, _ep_polys in pad_entries:
+            px, py = pad.global_x, pad.global_y
+            # Reject pads completely outside the board/window bbox (common on
+            # rescue local windows where footprints still holds the whole board).
+            outer_half = half * 1.45 + step
+            if (px + outer_half < min_x or px - outer_half > max_x or
+                    py + outer_half < min_y or py - outer_half > max_y):
                 continue
-            hx, hy = pad.size_x / 2.0, pad.size_y / 2.0
-            half = max(hx, hy)
-            _ep_polys_pre = pad_copper_polygons(pad)
-            if _ep_polys_pre:
-                for _poly in _ep_polys_pre:
-                    for _px, _py in _poly:
-                        half = max(half, abs(_px - pad.global_x), abs(_py - pad.global_y))
             # Coarse pre-filter: only pads whose copper can reach the band matter.
-            if not (pad.global_x - half < min_x + edge_clearance or
-                    pad.global_x + half > max_x - edge_clearance or
-                    pad.global_y - half < min_y + edge_clearance or
-                    pad.global_y + half > max_y - edge_clearance):
+            if not (px - half < min_x + edge_clearance or
+                    px + half > max_x - edge_clearance or
+                    py - half < min_y + edge_clearance or
+                    py + half > max_y - edge_clearance):
                 continue
             pad_layers = [layer_index[L] for L in expand_pad_layers(pad.layers, layer_list)
                           if L in layer_index]
             if not pad_layers:
                 continue
-            _ep_polys = pad_copper_polygons(pad)
             if _ep_polys:
                 _ep_chunks = []
                 for _ep_poly in _ep_polys:
@@ -1778,10 +2448,10 @@ def _edge_band_pad_layer_exemption(pcb_data, coord: GridCoord, edge_clearance: f
                          else np.empty((0, 2), dtype=np.int32))
             else:
                 pgx, pgy = coord.to_grid(pad.global_x, pad.global_y)
-                cells = pad_blocked_cells_array(
-                    pgx, pgy, hx, hy, 0.0, step,
-                    off_x=pad.global_x - pgx * step, off_y=pad.global_y - pgy * step,
-                    rotation_deg=getattr(pad, 'rect_rotation', 0.0) or 0.0)
+                cells = _pad_blocked_cells_cached(
+                    pgx, pgy, hx, hy, 0.0, step, 0.0, None,
+                    pad.global_x - pgx * step, pad.global_y - pgy * step,
+                    getattr(pad, 'rect_rotation', 0.0) or 0.0)
             if len(cells) == 0:
                 continue
             gx = cells[:, 0].astype(np.int64)
@@ -4241,12 +4911,20 @@ def _batch_cells_one_layer(obstacles, cells_xy: "np.ndarray", layer_idx: int,
 
 def _flush_cell_sink(obstacles, sink):
     """Stamp everything a ``sink`` accumulated: one Rust call per layer."""
+    use_layer_fast = (
+        (type(obstacles) is GridObstacleMap or isinstance(obstacles, _StaticStampProxy))
+        and hasattr(obstacles, 'add_blocked_cells_layer_batch')
+    )
     for layer_idx, arrs in sorted(sink.items()):
         cells = np.concatenate(arrs) if len(arrs) > 1 else arrs[0]
-        rows = np.empty((len(cells), 3), dtype=np.int32)
-        rows[:, :2] = cells
-        rows[:, 2] = layer_idx
-        obstacles.add_blocked_cells_batch(np.ascontiguousarray(rows))
+        if use_layer_fast:
+            obstacles.add_blocked_cells_layer_batch(
+                np.ascontiguousarray(cells, dtype=np.int32), layer_idx)
+        else:
+            rows = np.empty((len(cells), 3), dtype=np.int32)
+            rows[:, :2] = cells
+            rows[:, 2] = layer_idx
+            obstacles.add_blocked_cells_batch(np.ascontiguousarray(rows))
     sink.clear()
 
 
@@ -4330,7 +5008,8 @@ def _add_via_obstacle(obstacles: GridObstacleMap, via, coord: GridCoord,
                       diagonal_margin: float = 0.0,
                       blocked_cells: List[Set[Tuple[int, int]]] = None,
                       blocked_vias: Set[Tuple[int, int]] = None,
-                      routing_layers=None):
+                      routing_layers=None,
+                      cell_sink=None, via_sink=None):
     """Add a via as obstacle to the map.
 
     Args:
@@ -4360,14 +5039,21 @@ def _add_via_obstacle(obstacles: GridObstacleMap, via, coord: GridCoord,
     if isinstance(obstacles, _RungViaSink):
         pass   # #1226 rung re-run: via cells only (track cells do not depend on the via)
     elif isinstance(via_track_expansion_grid, list):
-        # Per-layer blocking (impedance-controlled routing)
+        # Per-layer blocking (impedance-controlled routing); reuse shifted cell
+        # array across layers that share the same expansion (common 8L case).
+        _cells_by_exp = {}
         for layer_idx in span:
             layer_expansion = via_track_expansion_grid[layer_idx]
-            radius = layer_expansion + diagonal_margin + off_cells
-            effective_track_block_sq = radius ** 2
-            track_block_range = int(math.ceil(radius))
-            offs = circle_offsets(track_block_range, effective_track_block_sq)
-            _batch_cells_one_layer(obstacles, center + offs, layer_idx, blocked_cells)
+            cells = _cells_by_exp.get(layer_expansion)
+            if cells is None:
+                radius = layer_expansion + diagonal_margin + off_cells
+                effective_track_block_sq = radius ** 2
+                track_block_range = int(math.ceil(radius))
+                offs = circle_offsets(track_block_range, effective_track_block_sq)
+                cells = center + offs
+                _cells_by_exp[layer_expansion] = cells
+            _batch_cells_one_layer(obstacles, cells, layer_idx, blocked_cells,
+                                   sink=cell_sink)
     else:
         # Single value for all layers (legacy behavior)
         radius = via_track_expansion_grid + diagonal_margin + off_cells
@@ -4376,12 +5062,13 @@ def _add_via_obstacle(obstacles: GridObstacleMap, via, coord: GridCoord,
         offs = circle_offsets(track_block_range, effective_track_block_sq)
         cells = center + offs
         for layer_idx in span:
-            _batch_cells_one_layer(obstacles, cells, layer_idx, blocked_cells)
+            _batch_cells_one_layer(obstacles, cells, layer_idx, blocked_cells,
+                                   sink=cell_sink)
 
     # Block cells for via placement (also grown by the sub-grid offset).
     via_radius = via_via_expansion_grid + off_cells
     via_offs = circle_offsets(int(math.ceil(via_radius)), via_radius * via_radius)
-    _batch_vias(obstacles, center + via_offs, blocked_vias)
+    _batch_vias(obstacles, center + via_offs, blocked_vias, sink=via_sink)
 
 
 class _RecordingObstacles:
@@ -4917,10 +5604,11 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # exemptions) filters the array with the same predicate.
     for g_clr, g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226: vias only
                           else _clr_groups(expanded_layers).items()):
-        cells = pad_blocked_cells_array(gx, gy, half_width, half_height,
-                                        config.track_width / 2 + g_clr + extra_clearance,
-                                        config.grid_step, corner_radius, corner_buffer,
-                                        off_x, off_y, rotation_deg=pad.rect_rotation)
+        cells = _pad_blocked_cells_cached(
+            gx, gy, half_width, half_height,
+            config.track_width / 2 + g_clr + extra_clearance,
+            config.grid_step, corner_radius, corner_buffer,
+            off_x, off_y, pad.rect_rotation)
         if skip_cell is not None and len(cells):
             keep = np.fromiter((not skip_cell(int(cx), int(cy)) for cx, cy in cells),
                                dtype=bool, count=len(cells))
@@ -4932,9 +5620,10 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # Via blocking near pads - block vias if pad is on any copper layer
     if any(layer.endswith('.Cu') for layer in expanded_layers):
         via_margin = config.via_size / 2 + _via_clr(expanded_layers) + extra_clearance
-        via_cells = pad_blocked_cells_array(gx, gy, half_width, half_height, via_margin,
-                                            config.grid_step, corner_radius, corner_buffer,
-                                            off_x, off_y, rotation_deg=pad.rect_rotation)
+        via_cells = _pad_blocked_cells_cached(
+            gx, gy, half_width, half_height, via_margin,
+            config.grid_step, corner_radius, corner_buffer,
+            off_x, off_y, pad.rect_rotation)
         if skip_cell is not None and len(via_cells):
             keep = np.fromiter((not skip_cell(int(cx), int(cy)) for cx, cy in via_cells),
                                dtype=bool, count=len(via_cells))

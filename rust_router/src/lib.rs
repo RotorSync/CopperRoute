@@ -4,7 +4,8 @@
 //! It's designed to be called from Python via PyO3 bindings.
 
 use pyo3::prelude::*;
-use numpy::PyReadonlyArray2;
+use pyo3::types::{PyDict, PyList};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 use rustc_hash::FxHashSet;
 use std::collections::HashMap;
 
@@ -26,10 +27,11 @@ mod lattice_route;
 mod ends_kernel;
 mod ends_nbhd;
 mod cage;
+mod connectivity;
 
 pub use clearance_index::SpatialClearanceIndex;
 pub use obstacle_map::{GridObstacleMap, ProximityField};
-pub use router::GridRouter;
+pub use router::{FrontierSearch, GridRouter};
 pub use pose_router::PoseRouter;
 
 /// Word-level rectangle occupancy test on a row-padded bitset covering
@@ -444,6 +446,978 @@ fn identify_blocking_obstacles(
     )
 }
 
+/// Fast single-pass C-speed digest of `(pcb_data.segments, pcb_data.vias)` for
+/// `_foreign_seg_arrays` cache validation (#803). Computes order-sensitive
+/// digests of segment object pointers, segment `.layer` string hashes, and via
+/// object pointers with zero Python tuple/iterator allocations (~25x faster than
+/// `sum(map(id, segs)) + hash(tuple(map(attrgetter('layer'), segs)))`).
+#[pyfunction]
+fn fast_copper_list_digest(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+) -> PyResult<(u64, u64, u64)> {
+    const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+    let layer_attr = pyo3::intern!(py, "layer");
+    let layer_attr_ptr = layer_attr.as_ptr();
+
+    let mut seg_ptr_hash: u64 = 0;
+    let mut seg_layer_hash: u64 = 0;
+    let mut via_ptr_hash: u64 = 0;
+
+    if let Ok(seg_list) = segs.downcast::<PyList>() {
+        let lp = seg_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                seg_ptr_hash = seg_ptr_hash.wrapping_mul(MUL).wrapping_add(item as usize as u64);
+                let lobj = pyo3::ffi::PyObject_GetAttr(item, layer_attr_ptr);
+                if lobj.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let lh = pyo3::ffi::PyObject_Hash(lobj);
+                pyo3::ffi::Py_DECREF(lobj);
+                if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                seg_layer_hash = seg_layer_hash.wrapping_mul(MUL).wrapping_add(lh as u64);
+            }
+        }
+    } else {
+        for item_res in segs.try_iter()? {
+            let item = item_res?;
+            seg_ptr_hash = seg_ptr_hash.wrapping_mul(MUL).wrapping_add(item.as_ptr() as usize as u64);
+            let lobj = item.getattr(layer_attr)?;
+            let lh = lobj.hash()?;
+            seg_layer_hash = seg_layer_hash.wrapping_mul(MUL).wrapping_add(lh as u64);
+        }
+    }
+
+    if let Ok(via_list) = vias.downcast::<PyList>() {
+        let lp = via_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                via_ptr_hash = via_ptr_hash.wrapping_mul(MUL).wrapping_add(item as usize as u64);
+            }
+        }
+    } else {
+        for item_res in vias.try_iter()? {
+            let item = item_res?;
+            via_ptr_hash = via_ptr_hash.wrapping_mul(MUL).wrapping_add(item.as_ptr() as usize as u64);
+        }
+    }
+
+    Ok((seg_ptr_hash, via_ptr_hash, seg_layer_hash))
+}
+
+#[inline]
+fn mix128(h1: &mut u64, h2: &mut u64, v: u64) {
+    const M1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const M2: u64 = 0xBF58_476D_1CE4_E5B9;
+    *h1 = h1.wrapping_mul(M1).wrapping_add(v ^ (*h1 >> 29));
+    *h2 = h2.wrapping_mul(M2).wrapping_add(v.rotate_left(17) ^ (*h2 >> 31));
+}
+
+#[inline]
+unsafe fn mix_f64_attr(
+    py: Python<'_>,
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<()> {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    let f = pyo3::ffi::PyFloat_AsDouble(v);
+    pyo3::ffi::Py_DECREF(v);
+    if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // Canonicalize -0.0 to +0.0 so hash matches Python equality
+    let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+    mix128(h1, h2, bits);
+    Ok(())
+}
+
+#[inline]
+unsafe fn mix_opt_hash_attr(
+    py: Python<'_>,
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<()> {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        pyo3::ffi::PyErr_Clear();
+        mix128(h1, h2, 0xDEAD_BEEF_0000_0001);
+        return Ok(());
+    }
+    let hv = pyo3::ffi::PyObject_Hash(v);
+    pyo3::ffi::Py_DECREF(v);
+    if hv == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    mix128(h1, h2, hv as u64);
+    Ok(())
+}
+
+/// Fast 128-bit single-pass spatial-index digest for `plane_pad_tap._tap_spatial_index`.
+///
+/// Captures the exact same fields as `_seg_index_key` + via/pad location tuples
+/// (`id`, coords, widths/sizes, `graphic`, `graphic_ring`) with zero Python tuple
+/// allocations (~100x faster than building 10k-element tuples per tap call).
+#[pyfunction]
+fn fast_tap_spatial_digest(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+    pads_by_net: &Bound<'_, PyAny>,
+) -> PyResult<(u64, u64, usize, usize, usize)> {
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+    let k_sz = pyo3::intern!(py, "size").as_ptr();
+    let k_gx = pyo3::intern!(py, "global_x").as_ptr();
+    let k_gy = pyo3::intern!(py, "global_y").as_ptr();
+    let k_psx = pyo3::intern!(py, "size_x").as_ptr();
+    let k_psy = pyo3::intern!(py, "size_y").as_ptr();
+
+    let mut h1: u64 = 0x243F_6A88_85A3_08D3;
+    let mut h2: u64 = 0x1319_8A2E_0370_7344;
+    let mut n_segs: usize = 0;
+    let mut n_vias: usize = 0;
+    let mut n_pads: usize = 0;
+
+    if let Ok(seg_list) = segs.downcast::<PyList>() {
+        let lp = seg_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_segs = n as usize;
+            mix128(&mut h1, &mut h2, n as u64);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                mix128(&mut h1, &mut h2, item as usize as u64);
+                mix_f64_attr(py, item, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_sy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_ex, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_ey, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_w, &mut h1, &mut h2)?;
+                let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
+                let g_val = if g_obj.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    0u64
+                } else {
+                    let t = (pyo3::ffi::PyObject_IsTrue(g_obj) == 1) as u64;
+                    pyo3::ffi::Py_DECREF(g_obj);
+                    t
+                };
+                mix128(&mut h1, &mut h2, g_val);
+                mix_opt_hash_attr(py, item, k_gr, &mut h1, &mut h2)?;
+            }
+        }
+    } else {
+        for item_res in segs.try_iter()? {
+            let item = item_res?;
+            n_segs += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut h1, &mut h2, p as usize as u64);
+                mix_f64_attr(py, p, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_sy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_ex, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_ey, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_w, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_g, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_gr, &mut h1, &mut h2)?;
+            }
+        }
+    }
+
+    mix128(&mut h1, &mut h2, 0xAAAA_5555_1111_2222);
+
+    if let Ok(via_list) = vias.downcast::<PyList>() {
+        let lp = via_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_vias = n as usize;
+            mix128(&mut h1, &mut h2, n as u64);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                mix128(&mut h1, &mut h2, item as usize as u64);
+                mix_f64_attr(py, item, k_x, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_y, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_sz, &mut h1, &mut h2)?;
+            }
+        }
+    } else {
+        for item_res in vias.try_iter()? {
+            let item = item_res?;
+            n_vias += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut h1, &mut h2, p as usize as u64);
+                mix_f64_attr(py, p, k_x, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_y, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_sz, &mut h1, &mut h2)?;
+            }
+        }
+    }
+
+    mix128(&mut h1, &mut h2, 0x5555_AAAA_3333_4444);
+
+    if let Ok(pdict) = pads_by_net.downcast::<pyo3::types::PyDict>() {
+        for (k_obj, v_obj) in pdict.iter() {
+            let nid = k_obj.extract::<i64>().unwrap_or(0) as u64;
+            mix128(&mut h1, &mut h2, nid);
+            if let Ok(plist) = v_obj.downcast::<PyList>() {
+                let lp = plist.as_ptr();
+                unsafe {
+                    let n = pyo3::ffi::PyList_Size(lp);
+                    n_pads += n as usize;
+                    mix128(&mut h1, &mut h2, n as u64);
+                    for i in 0..n {
+                        let p = pyo3::ffi::PyList_GetItem(lp, i);
+                        mix128(&mut h1, &mut h2, p as usize as u64);
+                        mix_f64_attr(py, p, k_gx, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_gy, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_psx, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_psy, &mut h1, &mut h2)?;
+                    }
+                }
+            } else {
+                for p_res in v_obj.try_iter()? {
+                    let p_obj = p_res?;
+                    n_pads += 1;
+                    let p = p_obj.as_ptr();
+                    unsafe {
+                        mix128(&mut h1, &mut h2, p as usize as u64);
+                        mix_f64_attr(py, p, k_gx, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_gy, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_psx, &mut h1, &mut h2)?;
+                        mix_f64_attr(py, p, k_psy, &mut h1, &mut h2)?;
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "pads_by_net must be a dict",
+        ));
+    }
+
+    Ok((h1, h2, n_segs, n_vias, n_pads))
+}
+
+/// Fast 128-bit full copper-geometry digest for `obstacle_map.py::build_base_obstacle_map`
+/// template cache validation. Captures every segment & via field that affects obstacle
+/// stamping (net_id, endpoints/position, width/size/drill, layers, graphic flags/ring/owner).
+#[pyfunction]
+fn fast_copper_geom_digest(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+) -> PyResult<(u64, u64, usize, usize)> {
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_gf = pyo3::intern!(py, "graphic_filled").as_ptr();
+    let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+    let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+    let k_sz = pyo3::intern!(py, "size").as_ptr();
+    let k_dr = pyo3::intern!(py, "drill").as_ptr();
+    let k_ls = pyo3::intern!(py, "layers").as_ptr();
+    let k_vt = pyo3::intern!(py, "via_type").as_ptr();
+
+    let mut h1: u64 = 0xA409_3822_299F_31D0;
+    let mut h2: u64 = 0x082E_FA98_EC4E_6C89;
+    let mut n_segs: usize = 0;
+    let mut n_vias: usize = 0;
+
+    if let Ok(seg_list) = segs.downcast::<PyList>() {
+        let lp = seg_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_segs = n as usize;
+            mix128(&mut h1, &mut h2, n as u64);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                mix128(&mut h1, &mut h2, item as usize as u64);
+                mix_opt_hash_attr(py, item, k_nid, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_sy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_ex, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_ey, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_w, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_l, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_g, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_gf, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_gr, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_or, &mut h1, &mut h2)?;
+            }
+        }
+    } else {
+        for item_res in segs.try_iter()? {
+            let item = item_res?;
+            n_segs += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut h1, &mut h2, p as usize as u64);
+                mix_opt_hash_attr(py, p, k_nid, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_sy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_ex, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_ey, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_w, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_l, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_g, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_gf, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_gr, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_or, &mut h1, &mut h2)?;
+            }
+        }
+    }
+
+    mix128(&mut h1, &mut h2, 0xCAFE_BABE_1234_5678);
+
+    if let Ok(via_list) = vias.downcast::<PyList>() {
+        let lp = via_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_vias = n as usize;
+            mix128(&mut h1, &mut h2, n as u64);
+            for i in 0..n {
+                let item = pyo3::ffi::PyList_GetItem(lp, i);
+                mix128(&mut h1, &mut h2, item as usize as u64);
+                mix_opt_hash_attr(py, item, k_nid, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_x, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_y, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_sz, &mut h1, &mut h2)?;
+                mix_f64_attr(py, item, k_dr, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, item, k_vt, &mut h1, &mut h2)?;
+                let ls_obj = pyo3::ffi::PyObject_GetAttr(item, k_ls);
+                if ls_obj.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    mix128(&mut h1, &mut h2, 0);
+                } else {
+                    if pyo3::ffi::PyList_Check(ls_obj) != 0 {
+                        let ln = pyo3::ffi::PyList_Size(ls_obj);
+                        mix128(&mut h1, &mut h2, ln as u64);
+                        for j in 0..ln {
+                            let el = pyo3::ffi::PyList_GetItem(ls_obj, j);
+                            let lh = pyo3::ffi::PyObject_Hash(el);
+                            if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                pyo3::ffi::Py_DECREF(ls_obj);
+                                return Err(PyErr::fetch(py));
+                            }
+                            mix128(&mut h1, &mut h2, lh as u64);
+                        }
+                    } else {
+                        let lh = pyo3::ffi::PyObject_Hash(ls_obj);
+                        if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                            pyo3::ffi::PyErr_Clear();
+                            mix128(&mut h1, &mut h2, ls_obj as usize as u64);
+                        } else {
+                            mix128(&mut h1, &mut h2, lh as u64);
+                        }
+                    }
+                    pyo3::ffi::Py_DECREF(ls_obj);
+                }
+            }
+        }
+    } else {
+        for item_res in vias.try_iter()? {
+            let item = item_res?;
+            n_vias += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut h1, &mut h2, p as usize as u64);
+                mix_opt_hash_attr(py, p, k_nid, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_x, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_y, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_sz, &mut h1, &mut h2)?;
+                mix_f64_attr(py, p, k_dr, &mut h1, &mut h2)?;
+                mix_opt_hash_attr(py, p, k_vt, &mut h1, &mut h2)?;
+            }
+        }
+    }
+
+    Ok((h1, h2, n_segs, n_vias))
+}
+
+#[inline]
+unsafe fn mix_exact_attr_hash(
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> bool {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    let tp = pyo3::ffi::Py_TYPE(v) as usize as u64;
+    let hv = pyo3::ffi::PyObject_Hash(v);
+    pyo3::ffi::Py_DECREF(v);
+    if hv == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    mix128(h1, h2, tp);
+    mix128(h1, h2, hv as u64);
+    true
+}
+
+#[inline]
+unsafe fn mix_none_or_empty_attr(
+    py: Python<'_>,
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<bool> {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    let tag: u64 = if v == pyo3::ffi::Py_None() {
+        0x7100_0001
+    } else if pyo3::ffi::PyDict_Check(v) != 0 && pyo3::ffi::PyDict_Size(v) == 0 {
+        0x7100_0002
+    } else if pyo3::ffi::PyTuple_Check(v) != 0 && pyo3::ffi::PyTuple_Size(v) == 0 {
+        0x7100_0003
+    } else if pyo3::ffi::PyList_Check(v) != 0 && pyo3::ffi::PyList_Size(v) == 0 {
+        0x7100_0004
+    } else {
+        0
+    };
+    pyo3::ffi::Py_DECREF(v);
+    if tag == 0 {
+        return Ok(false);
+    }
+    mix128(h1, h2, tag);
+    Ok(true)
+}
+
+#[inline]
+unsafe fn mix_opt_f64_pair_attr(
+    py: Python<'_>,
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<bool> {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    if v == pyo3::ffi::Py_None() {
+        pyo3::ffi::Py_DECREF(v);
+        mix128(h1, h2, 0x7200_0001);
+        return Ok(true);
+    }
+    if pyo3::ffi::PyTuple_Check(v) != 0 && pyo3::ffi::PyTuple_Size(v) == 2 {
+        let a = pyo3::ffi::PyFloat_AsDouble(pyo3::ffi::PyTuple_GetItem(v, 0));
+        if a == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            pyo3::ffi::Py_DECREF(v);
+            return Ok(false);
+        }
+        let b = pyo3::ffi::PyFloat_AsDouble(pyo3::ffi::PyTuple_GetItem(v, 1));
+        if b == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            pyo3::ffi::Py_DECREF(v);
+            return Ok(false);
+        }
+        pyo3::ffi::Py_DECREF(v);
+        mix128(h1, h2, 0x7200_0002);
+        mix128(h1, h2, a.to_bits());
+        mix128(h1, h2, b.to_bits());
+        return Ok(true);
+    }
+    pyo3::ffi::Py_DECREF(v);
+    Ok(false)
+}
+
+#[inline]
+unsafe fn mix_layers_seq(
+    py: Python<'_>,
+    obj: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<bool> {
+    let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+    if v.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    if v == pyo3::ffi::Py_None() {
+        pyo3::ffi::Py_DECREF(v);
+        mix128(h1, h2, 0x1111_0000_0000_0001);
+        return Ok(true);
+    }
+    if pyo3::ffi::PyList_Check(v) != 0 {
+        let n = pyo3::ffi::PyList_Size(v);
+        mix128(h1, h2, 0x1111_0000_0000_0002);
+        mix128(h1, h2, n as u64);
+        for i in 0..n {
+            let el = pyo3::ffi::PyList_GetItem(v, i);
+            let hv = pyo3::ffi::PyObject_Hash(el);
+            if hv == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                pyo3::ffi::Py_DECREF(v);
+                return Ok(false);
+            }
+            mix128(h1, h2, hv as u64);
+        }
+        pyo3::ffi::Py_DECREF(v);
+        return Ok(true);
+    }
+    if pyo3::ffi::PyTuple_Check(v) != 0 {
+        let hv = pyo3::ffi::PyObject_Hash(v);
+        pyo3::ffi::Py_DECREF(v);
+        if hv == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return Ok(false);
+        }
+        mix128(h1, h2, 0x1111_0000_0000_0003);
+        mix128(h1, h2, hv as u64);
+        return Ok(true);
+    }
+    pyo3::ffi::Py_DECREF(v);
+    Ok(false)
+}
+
+/// Fast 128-bit single-pass digest of a list of `Segment` (kind=0), `Via` (kind=1),
+/// or `Pad` (kind=2) objects for `plane_pad_tap._tap_window_key`.
+///
+/// Captures `id(item)` + EVERY public field matched by `_window_value` (22 for Segment,
+/// 13 for Via, 37 public for Pad). Returns `None` if any item has a non-standard type,
+/// unexpected `__dict__` size, or a non-None complex sub-object so Python seamlessly
+/// falls back to exact `_window_value`.
+#[pyfunction]
+fn fast_tap_window_items_digest(
+    py: Python<'_>,
+    items: &Bound<'_, PyAny>,
+    expected_type: &Bound<'_, PyAny>,
+    kind: u8,
+) -> PyResult<Option<(u64, u64, usize)>> {
+    let lst = match items.downcast::<PyList>() {
+        Ok(l) => l,
+        Err(_) => return Ok(None),
+    };
+    let lp = lst.as_ptr();
+    let exp_tp = expected_type.as_ptr();
+    let k_dict = pyo3::intern!(py, "__dict__").as_ptr();
+
+    let mut h1: u64 = 0x3C6E_F372_FE94_F82B ^ (kind as u64);
+    let mut h2: u64 = 0xA54F_F53A_5F1D_36F1 ^ ((kind as u64) << 32);
+
+    unsafe {
+        let n = pyo3::ffi::PyList_Size(lp);
+        mix128(&mut h1, &mut h2, n as u64);
+
+        if kind == 0 {
+            // Segment (22 fields)
+            let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+            let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+            let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+            let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+            let k_w = pyo3::intern!(py, "width").as_ptr();
+            let k_l = pyo3::intern!(py, "layer").as_ptr();
+            let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+            let k_uuid = pyo3::intern!(py, "uuid").as_ptr();
+            let k_sxs = pyo3::intern!(py, "start_x_str").as_ptr();
+            let k_sys = pyo3::intern!(py, "start_y_str").as_ptr();
+            let k_exs = pyo3::intern!(py, "end_x_str").as_ptr();
+            let k_eys = pyo3::intern!(py, "end_y_str").as_ptr();
+            let k_g = pyo3::intern!(py, "graphic").as_ptr();
+            let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
+            let k_lk = pyo3::intern!(py, "locked").as_ptr();
+            let k_dw = pyo3::intern!(py, "drawn_width").as_ptr();
+            let k_gk = pyo3::intern!(py, "graphic_kind").as_ptr();
+            let k_gc = pyo3::intern!(py, "graphic_circle").as_ptr();
+            let k_gf = pyo3::intern!(py, "graphic_filled").as_ptr();
+            let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+            let k_se = pyo3::intern!(py, "sense").as_ptr();
+            let k_hb = pyo3::intern!(py, "held_by").as_ptr();
+
+            for i in 0..n {
+                let obj = pyo3::ffi::PyList_GetItem(lp, i);
+                if pyo3::ffi::Py_TYPE(obj) as *mut pyo3::ffi::PyObject != exp_tp {
+                    return Ok(None);
+                }
+                let d = pyo3::ffi::PyObject_GetAttr(obj, k_dict);
+                if d.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                let dlen = pyo3::ffi::PyDict_Size(d);
+                pyo3::ffi::Py_DECREF(d);
+                if dlen != 22 || !mix_none_or_empty_attr(py, obj, k_gc, &mut h1, &mut h2)? {
+                    return Ok(None);
+                }
+                mix128(&mut h1, &mut h2, obj as usize as u64);
+                mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_ex, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_ey, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_w, &mut h1, &mut h2)?;
+                if !mix_exact_attr_hash(obj, k_l, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_nid, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_uuid, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_sxs, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_sys, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_exs, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_eys, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_g, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_or, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_lk, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_dw, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_gk, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_gf, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_gr, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_se, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_hb, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some((h1, h2, n as usize)));
+        } else if kind == 1 {
+            // Via (13 fields)
+            let k_x = pyo3::intern!(py, "x").as_ptr();
+            let k_y = pyo3::intern!(py, "y").as_ptr();
+            let k_sz = pyo3::intern!(py, "size").as_ptr();
+            let k_dr = pyo3::intern!(py, "drill").as_ptr();
+            let k_ls = pyo3::intern!(py, "layers").as_ptr();
+            let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+            let k_uuid = pyo3::intern!(py, "uuid").as_ptr();
+            let k_fr = pyo3::intern!(py, "free").as_ptr();
+            let k_lk = pyo3::intern!(py, "locked").as_ptr();
+            let k_ta = pyo3::intern!(py, "tenting_attrs").as_ptr();
+            let k_se = pyo3::intern!(py, "sense").as_ptr();
+            let k_hb = pyo3::intern!(py, "held_by").as_ptr();
+            let k_vt = pyo3::intern!(py, "via_type").as_ptr();
+
+            for i in 0..n {
+                let obj = pyo3::ffi::PyList_GetItem(lp, i);
+                if pyo3::ffi::Py_TYPE(obj) as *mut pyo3::ffi::PyObject != exp_tp {
+                    return Ok(None);
+                }
+                let d = pyo3::ffi::PyObject_GetAttr(obj, k_dict);
+                if d.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                let dlen = pyo3::ffi::PyDict_Size(d);
+                pyo3::ffi::Py_DECREF(d);
+                if dlen != 13 || !mix_none_or_empty_attr(py, obj, k_ta, &mut h1, &mut h2)? {
+                    return Ok(None);
+                }
+                mix128(&mut h1, &mut h2, obj as usize as u64);
+                mix_f64_attr(py, obj, k_x, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_y, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_sz, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)?;
+                if !mix_layers_seq(py, obj, k_ls, &mut h1, &mut h2)? {
+                    return Ok(None);
+                }
+                if !mix_exact_attr_hash(obj, k_nid, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_uuid, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_fr, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_lk, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_se, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_hb, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_vt, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some((h1, h2, n as usize)));
+        } else if kind == 2 {
+            // Pad (37 public fields, optionally + `_trapezoid_unrot_bbox` = 38)
+            let k_priv = pyo3::intern!(py, "_trapezoid_unrot_bbox").as_ptr();
+            let k_polys = pyo3::intern!(py, "polygons").as_ptr();
+            let k_ga = pyo3::intern!(py, "geometry_approximations").as_ptr();
+            let k_as = pyo3::intern!(py, "anchor_size").as_ptr();
+            let k_rd = pyo3::intern!(py, "rect_delta").as_ptr();
+            let k_tls = pyo3::intern!(py, "trapezoid_layer_specs").as_ptr();
+            let k_tp = pyo3::intern!(py, "trapezoid_polygons").as_ptr();
+
+            let k_cref = pyo3::intern!(py, "component_ref").as_ptr();
+            let k_pnum = pyo3::intern!(py, "pad_number").as_ptr();
+            let k_gx = pyo3::intern!(py, "global_x").as_ptr();
+            let k_gy = pyo3::intern!(py, "global_y").as_ptr();
+            let k_lx = pyo3::intern!(py, "local_x").as_ptr();
+            let k_ly = pyo3::intern!(py, "local_y").as_ptr();
+            let k_sx = pyo3::intern!(py, "size_x").as_ptr();
+            let k_sy = pyo3::intern!(py, "size_y").as_ptr();
+            let k_sh = pyo3::intern!(py, "shape").as_ptr();
+            let k_ls = pyo3::intern!(py, "layers").as_ptr();
+            let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+            let k_nn = pyo3::intern!(py, "net_name").as_ptr();
+            let k_rot = pyo3::intern!(py, "rotation").as_ptr();
+            let k_pf = pyo3::intern!(py, "pinfunction").as_ptr();
+            let k_dr = pyo3::intern!(py, "drill").as_ptr();
+            let k_dw = pyo3::intern!(py, "drill_w").as_ptr();
+            let k_hx = pyo3::intern!(py, "hole_x").as_ptr();
+            let k_hy = pyo3::intern!(py, "hole_y").as_ptr();
+            let k_dh = pyo3::intern!(py, "drill_h").as_ptr();
+            let k_pt = pyo3::intern!(py, "pintype").as_ptr();
+            let k_pdt = pyo3::intern!(py, "pad_type").as_ptr();
+            let k_rrr = pyo3::intern!(py, "roundrect_rratio").as_ptr();
+            let k_rrot = pyo3::intern!(py, "rect_rotation").as_ptr();
+            let k_lc = pyo3::intern!(py, "local_clearance").as_ptr();
+            let k_cast = pyo3::intern!(py, "castellated").as_ptr();
+            let k_pm = pyo3::intern!(py, "paste_margin").as_ptr();
+            let k_pmr = pyo3::intern!(py, "paste_margin_ratio").as_ptr();
+            let k_ulm = pyo3::intern!(py, "unconnected_layer_mode").as_ptr();
+            let k_dl = pyo3::intern!(py, "die_length").as_ptr();
+            let k_dd = pyo3::intern!(py, "die_delay").as_ptr();
+            let k_se = pyo3::intern!(py, "sense").as_ptr();
+
+            for i in 0..n {
+                let obj = pyo3::ffi::PyList_GetItem(lp, i);
+                if pyo3::ffi::Py_TYPE(obj) as *mut pyo3::ffi::PyObject != exp_tp {
+                    return Ok(None);
+                }
+                let d = pyo3::ffi::PyObject_GetAttr(obj, k_dict);
+                if d.is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                let dlen = pyo3::ffi::PyDict_Size(d);
+                let has_priv = !pyo3::ffi::PyDict_GetItem(d, k_priv).is_null();
+                pyo3::ffi::Py_DECREF(d);
+                if !((dlen == 38 && has_priv) || (dlen == 37 && !has_priv)) {
+                    return Ok(None);
+                }
+                if !mix_none_or_empty_attr(py, obj, k_polys, &mut h1, &mut h2)?
+                    || !mix_none_or_empty_attr(py, obj, k_ga, &mut h1, &mut h2)?
+                    || !mix_opt_f64_pair_attr(py, obj, k_as, &mut h1, &mut h2)?
+                    || !mix_opt_f64_pair_attr(py, obj, k_rd, &mut h1, &mut h2)?
+                    || !mix_none_or_empty_attr(py, obj, k_tls, &mut h1, &mut h2)?
+                    || !mix_none_or_empty_attr(py, obj, k_tp, &mut h1, &mut h2)?
+                {
+                    return Ok(None);
+                }
+                mix128(&mut h1, &mut h2, obj as usize as u64);
+                if !mix_exact_attr_hash(obj, k_cref, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_pnum, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+                mix_f64_attr(py, obj, k_gx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_gy, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_lx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_ly, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)?;
+                if !mix_exact_attr_hash(obj, k_sh, &mut h1, &mut h2)
+                    || !mix_layers_seq(py, obj, k_ls, &mut h1, &mut h2)?
+                    || !mix_exact_attr_hash(obj, k_nid, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_nn, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+                mix_f64_attr(py, obj, k_rot, &mut h1, &mut h2)?;
+                if !mix_exact_attr_hash(obj, k_pf, &mut h1, &mut h2) {
+                    return Ok(None);
+                }
+                mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)?;
+                if !mix_exact_attr_hash(obj, k_dw, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_hx, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_hy, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_dh, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_pt, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_pdt, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+                mix_f64_attr(py, obj, k_rrr, &mut h1, &mut h2)?;
+                mix_f64_attr(py, obj, k_rrot, &mut h1, &mut h2)?;
+                if !mix_exact_attr_hash(obj, k_lc, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_cast, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_pm, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_pmr, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_ulm, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_dl, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_dd, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_se, &mut h1, &mut h2)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some((h1, h2, n as usize)));
+        }
+    }
+    Ok(None)
+}
+
+#[inline]
+fn exact_seg_to_seg_axis_dist(
+    x1: f64, y1: f64, x2: f64, y2: f64,
+    ux: f64, uy: f64, ul2: f64,
+    ax: f64, ay: f64, bx: f64, by: f64,
+) -> f64 {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let l2 = abx * abx + aby * aby;
+    let mut d = if l2 > 0.0 {
+        let t1 = (((x1 - ax) * abx + (y1 - ay) * aby) / l2).clamp(0.0, 1.0);
+        let d1 = (x1 - (ax + t1 * abx)).hypot(y1 - (ay + t1 * aby));
+        let t2 = (((x2 - ax) * abx + (y2 - ay) * aby) / l2).clamp(0.0, 1.0);
+        let d2 = (x2 - (ax + t2 * abx)).hypot(y2 - (ay + t2 * aby));
+        d1.min(d2)
+    } else {
+        (x1 - ax).hypot(y1 - ay).min((x2 - ax).hypot(y2 - ay))
+    };
+    if ul2 > 0.0 {
+        let ta = (((ax - x1) * ux + (ay - y1) * uy) / ul2).clamp(0.0, 1.0);
+        let da = (ax - (x1 + ta * ux)).hypot(ay - (y1 + ta * uy));
+        if da < d { d = da; }
+        let tb = (((bx - x1) * ux + (by - y1) * uy) / ul2).clamp(0.0, 1.0);
+        let db = (bx - (x1 + tb * ux)).hypot(by - (y1 + tb * uy));
+        if db < d { d = db; }
+        let c1 = ux * (ay - y1) - uy * (ax - x1);
+        let c2 = ux * (by - y1) - uy * (bx - x1);
+        if c1 * c2 < 0.0 {
+            let c3 = abx * (y1 - ay) - aby * (x1 - ax);
+            let c4 = abx * (y2 - ay) - aby * (x2 - ax);
+            if c3 * c4 < 0.0 {
+                return 0.0;
+            }
+        }
+    }
+    d
+}
+
+/// Zero-allocation exact minimum edge distance from segment `(x1, y1)-(x2, y2)`
+/// to any foreign non-exempt segment/via in the cached per-layer numpy arrays.
+/// Equivalent to `_seg_foreign_seg_dist(..., exact=True)`.
+#[pyfunction]
+#[pyo3(signature = (x1, y1, x2, y2, net_id, window, nid, fax, fay, fbx, fby, fhw, fminx, fmaxx, fminy, fmaxy, exempt, base_clearance, net_clearances=None, track_clearances=None))]
+#[allow(clippy::too_many_arguments)]
+fn seg_foreign_seg_min_dist(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    net_id: i64,
+    window: f64,
+    nid: PyReadonlyArray1<i64>,
+    fax: PyReadonlyArray1<f64>,
+    fay: PyReadonlyArray1<f64>,
+    fbx: PyReadonlyArray1<f64>,
+    fby: PyReadonlyArray1<f64>,
+    fhw: PyReadonlyArray1<f64>,
+    fminx: PyReadonlyArray1<f64>,
+    fmaxx: PyReadonlyArray1<f64>,
+    fminy: PyReadonlyArray1<f64>,
+    fmaxy: PyReadonlyArray1<f64>,
+    exempt: PyReadonlyArray1<bool>,
+    base_clearance: f64,
+    net_clearances: Option<&Bound<'_, PyDict>>,
+    track_clearances: Option<&Bound<'_, PyDict>>,
+) -> PyResult<f64> {
+    let nid_s = nid.as_slice()?;
+    let n = nid_s.len();
+    if n == 0 {
+        return Ok(1e9);
+    }
+    let ax_s = fax.as_slice()?;
+    let ay_s = fay.as_slice()?;
+    let bx_s = fbx.as_slice()?;
+    let by_s = fby.as_slice()?;
+    let hw_s = fhw.as_slice()?;
+    let minx_s = fminx.as_slice()?;
+    let maxx_s = fmaxx.as_slice()?;
+    let miny_s = fminy.as_slice()?;
+    let maxy_s = fmaxy.as_slice()?;
+    let ex_s = exempt.as_slice()?;
+    if ax_s.len() < n || ay_s.len() < n || bx_s.len() < n || by_s.len() < n
+        || hw_s.len() < n || minx_s.len() < n || maxx_s.len() < n
+        || miny_s.len() < n || maxy_s.len() < n || ex_s.len() < n
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
+    }
+
+    let qmin_x = x1.min(x2) - window;
+    let qmax_x = x1.max(x2) + window;
+    let qmin_y = y1.min(y2) - window;
+    let qmax_y = y1.max(y2) + window;
+    let ux = x2 - x1;
+    let uy = y2 - y1;
+    let ul2 = ux * ux + uy * uy;
+    let has_clr = net_clearances.is_some() || track_clearances.is_some();
+
+    let mut best = f64::INFINITY;
+    let mut any_hit = false;
+
+    for i in 0..n {
+        if maxx_s[i] < qmin_x || minx_s[i] > qmax_x || maxy_s[i] < qmin_y || miny_s[i] > qmax_y {
+            continue;
+        }
+        let f_nid = nid_s[i];
+        if f_nid == net_id || ex_s[i] {
+            continue;
+        }
+        any_hit = true;
+        let d = exact_seg_to_seg_axis_dist(
+            x1, y1, x2, y2, ux, uy, ul2,
+            ax_s[i], ay_s[i], bx_s[i], by_s[i],
+        );
+        let mut dist = d - hw_s[i];
+        if has_clr {
+            let nc_val = match net_clearances {
+                Some(d) => match d.get_item(f_nid)? {
+                    Some(v) => v.extract::<f64>()?,
+                    None => base_clearance,
+                },
+                None => base_clearance,
+            };
+            let tc_val = match track_clearances {
+                Some(d) => match d.get_item(f_nid)? {
+                    Some(v) => v.extract::<f64>()?,
+                    None => 0.0,
+                },
+                None => 0.0,
+            };
+            let exc = (nc_val.max(tc_val) - base_clearance).max(0.0);
+            dist -= exc;
+        }
+        if dist < best {
+            best = dist;
+        }
+    }
+
+    if !any_hit {
+        Ok(1e9)
+    } else {
+        Ok(best)
+    }
+}
+
 /// Python module
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -452,7 +1426,14 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ProximityField>()?;
     m.add_class::<SpatialClearanceIndex>()?;
     m.add_class::<GridRouter>()?;
+    m.add_class::<FrontierSearch>()?;
     m.add_class::<PoseRouter>()?;
+    m.add_function(wrap_pyfunction!(fast_copper_list_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_tap_spatial_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
+    m.add_function(wrap_pyfunction!(seg_foreign_seg_min_dist, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;
