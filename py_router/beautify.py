@@ -306,6 +306,44 @@ def _fg_degrades_any_shape(shapes, old_segs, new_segs, req_clr):
     return False
 
 
+def _fg_degrades_foreign_shapes(shapes, nid, old_segs, new_segs, base_clr,
+                                net_clearances=None, config=None, layer=None):
+    """Unified pair-aware filled-copper guard for all beautify splices
+    (Wave 8D / Codex P1 #1): checks every filled graphic shape on `layer`
+    whose `sh.net_id != nid` (both unnetted art and other-net filled polygons)
+    using pair-aware required clearance."""
+    if not shapes or not new_segs:
+        return False
+    nc = net_clearances or {}
+    c_nid = max(base_clr, float(nc.get(nid, base_clr) or base_clr))
+    if config is not None and layer is not None and hasattr(config, 'layer_clearance'):
+        c_nid = max(c_nid, float(config.layer_clearance(layer, c_nid) or c_nid))
+    max_hw = max(((s.width or 0.2) / 2.0 for s in new_segs), default=0.1)
+    max_nc = max((float(nc.get(sh.net_id, c_nid) or c_nid) for sh in shapes if sh.net_id != nid), default=c_nid)
+    pad_m = max(c_nid, max_nc) + max_hw + 0.5
+    nx0 = min(min(s.start_x, s.end_x) for s in new_segs) - pad_m
+    nx1 = max(max(s.start_x, s.end_x) for s in new_segs) + pad_m
+    ny0 = min(min(s.start_y, s.end_y) for s in new_segs) - pad_m
+    ny1 = max(max(s.start_y, s.end_y) for s in new_segs) + pad_m
+    for sh in shapes:
+        if sh.net_id == nid:
+            continue
+        gx0, gy0, gx1, gy1 = sh._bbox
+        if nx0 > gx1 or nx1 < gx0 or ny0 > gy1 or ny1 < gy0:
+            continue
+        req = max(c_nid, float(nc.get(sh.net_id, c_nid) or c_nid))
+        if config is not None and layer is not None and hasattr(config, 'layer_clearance'):
+            req = max(req, float(config.layer_clearance(layer, req) or req))
+        d_new = min(_fg_seg_shape_dist(s, sh) for s in new_segs)
+        if d_new >= req - 1e-6:
+            continue
+        d_old = (min(_fg_seg_shape_dist(s, sh) for s in old_segs)
+                 if old_segs else float('inf'))
+        if d_new < d_old - 1e-5:
+            return True
+    return False
+
+
 def _sync_adapter_and_caches(pcb_data, spatial_adapter):
     """Always sync supplied adapter (even if Rust backend unavailable) and clear
     stale fallback caches on entry (Codex R2 P1 #1)."""
@@ -795,54 +833,55 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
                 if _c0_ok and _same_net_segments_clean(_c0, other_layer, anchors) and _clear_seg(fx, fy, ex, ey):
                     return rem_chain, _c0
 
+    _pres_ids = {id(p) for p in (preserved_pads or ())}
+    def _cand_anchors_ok(c_segs):
+        from pcb_modification import _pt_seg, _seg_seg_min_dist
+        # Target pad must keep physical copper contact with the replacement (Codex F)
+        if _seg_pad_edge_dist_exact(c_segs[-1], pad) > (c_segs[-1].width or 0.2) / 2.0 - 1e-4:
+            return False
+        if preserved_branches:
+            for pb in preserved_branches:
+                pw_h = (pb.width or 0.2) / 2.0
+                if not any(_seg_seg_min_dist(pb.start_x, pb.start_y, pb.end_x, pb.end_y,
+                                             cs.start_x, cs.start_y, cs.end_x, cs.end_y)
+                           <= pw_h + (cs.width or 0.2) / 2.0 - 1e-4 for cs in c_segs):
+                    return False
+        if other_pads:
+            for op in other_pads:
+                if id(op) in _pres_ids:
+                    if _seg_pad_edge_dist_exact(c_segs[0], op) > (c_segs[0].width or 0.2) / 2.0 - 1e-4:
+                        return False
+                    for cs in c_segs[1:]:
+                        d_b = point_to_pad_distance(cs.start_x, cs.start_y, op)
+                        d_cs = _seg_pad_edge_dist_exact(cs, op)
+                        if d_cs < d_b and d_cs <= (cs.width or 0.2) / 2.0 + 0.025:
+                            return False
+                else:
+                    if any(_seg_pad_edge_dist_exact(cs, op) <= (cs.width or 0.2) / 2.0 + 0.025
+                           for cs in c_segs):
+                        return False
+        if other_vias:
+            for ov in other_vias:
+                vr = (getattr(ov, 'size', 0.6) or 0.6) / 2.0
+                at_f = _m.hypot(ov.x - fx, ov.y - fy) <= vr + w / 2.0 + 0.01
+                at_e = _m.hypot(ov.x - ex, ov.y - ey) <= vr + w / 2.0 + 0.01
+                if at_f or at_e:
+                    non_inc = [cs for idx_c, cs in enumerate(c_segs)
+                               if not ((at_f and idx_c == 0) or (at_e and idx_c == len(c_segs) - 1))]
+                    if any(_pt_seg(ov.x, ov.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
+                           <= vr + (cs.width or 0.2) / 2.0 + 0.025 for cs in non_inc):
+                        return False
+                else:
+                    if any(_pt_seg(ov.x, ov.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
+                           <= vr + (cs.width or 0.2) / 2.0 + 0.025 for cs in c_segs):
+                        return False
+        return True
+
     for (_bout, _side, _tot, _at, bx, by) in candidates:
         seg1 = Segment(start_x=fx, start_y=fy, end_x=bx, end_y=by,
                        width=w, layer=layer, net_id=net_id)
         seg2 = Segment(start_x=bx, start_y=by, end_x=ex, end_y=ey,
                        width=w, layer=layer, net_id=net_id)
-        _pres_ids = {id(p) for p in (preserved_pads or ())}
-        def _cand_anchors_ok(c_segs):
-            from pcb_modification import _pt_seg, _seg_seg_min_dist
-            # Target pad must keep physical copper contact with the replacement (Codex F)
-            if _seg_pad_edge_dist_exact(c_segs[-1], pad) > (c_segs[-1].width or 0.2) / 2.0 - 1e-4:
-                return False
-            if preserved_branches:
-                for pb in preserved_branches:
-                    pw_h = (pb.width or 0.2) / 2.0
-                    if not any(_seg_seg_min_dist(pb.start_x, pb.start_y, pb.end_x, pb.end_y,
-                                                 cs.start_x, cs.start_y, cs.end_x, cs.end_y)
-                               <= pw_h + (cs.width or 0.2) / 2.0 - 1e-4 for cs in c_segs):
-                        return False
-            if other_pads:
-                for op in other_pads:
-                    if id(op) in _pres_ids:
-                        if _seg_pad_edge_dist_exact(c_segs[0], op) > (c_segs[0].width or 0.2) / 2.0 - 1e-4:
-                            return False
-                        for cs in c_segs[1:]:
-                            d_b = point_to_pad_distance(cs.start_x, cs.start_y, op)
-                            d_cs = _seg_pad_edge_dist_exact(cs, op)
-                            if d_cs < d_b and d_cs <= (cs.width or 0.2) / 2.0 + 0.025:
-                                return False
-                    else:
-                        if any(_seg_pad_edge_dist_exact(cs, op) <= (cs.width or 0.2) / 2.0 + 0.025
-                               for cs in c_segs):
-                            return False
-            if other_vias:
-                for ov in other_vias:
-                    vr = (getattr(ov, 'size', 0.6) or 0.6) / 2.0
-                    at_f = _m.hypot(ov.x - fx, ov.y - fy) <= vr + w / 2.0 + 0.01
-                    at_e = _m.hypot(ov.x - ex, ov.y - ey) <= vr + w / 2.0 + 0.01
-                    if at_f or at_e:
-                        non_inc = [cs for idx_c, cs in enumerate(c_segs)
-                                   if not ((at_f and idx_c == 0) or (at_e and idx_c == len(c_segs) - 1))]
-                        if any(_pt_seg(ov.x, ov.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
-                               <= vr + (cs.width or 0.2) / 2.0 + 0.025 for cs in non_inc):
-                            return False
-                    else:
-                        if any(_pt_seg(ov.x, ov.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
-                               <= vr + (cs.width or 0.2) / 2.0 + 0.025 for cs in c_segs):
-                            return False
-            return True
         if not _same_net_segments_clean([seg1, seg2], other_layer, anchors):
             continue
         if not _cand_anchors_ok([seg1, seg2]):
@@ -852,6 +891,86 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
         if not _clear_seg(bx, by, ex, ey):
             continue
         return rem_chain, [seg1, seg2]
+
+    # Local-split landing (F -> P -> B -> E) for long acute segments where
+    # a single-bend solution from F exceeds t_max (e.g. a long 45-deg trunk
+    # landing cleanly on an oblong/rectangular pad after jog consolidation).
+    _sx_p = getattr(pad, 'size_x', 0.0) or 0.0
+    _sy_p = getattr(pad, 'size_y', 0.0) or 0.0
+    if (len(rem_chain) == 1 and seg_len > 0.65
+            and getattr(pad, 'shape', '') != 'circle'
+            and min(_sx_p, _sy_p) > 0.0
+            and max(_sx_p, _sy_p) / min(_sx_p, _sy_p) >= 1.2):
+        _t_base = max(0.32, min(_sx_p, _sy_p) / 2.0 + 0.08)
+        _dux, _duy = ux / seg_len, uy / seg_len
+        _sgn_order = (1.0, -1.0) if proj_f >= 0.0 else (-1.0, 1.0)
+        _split_cands = []
+        for _t_st in (_t_base, _t_base + 0.25):
+            for _sgn in _sgn_order:
+                _bx = ex + _sgn * _t_st * nx
+                _by = ey + _sgn * _t_st * ny
+                if point_to_pad_distance(_bx, _by, pad) <= 0.02:
+                    continue
+                _vx = _bx - ex
+                _vy = _by - ey
+                _raw_s = []
+                if abs(_dux) > 1e-9:
+                    _raw_s.append(_vx / _dux)
+                if abs(_duy) > 1e-9:
+                    _raw_s.append(_vy / _duy)
+                if abs(_dux - _duy) > 1e-9:
+                    _raw_s.append((_vx - _vy) / (_dux - _duy))
+                if abs(_dux + _duy) > 1e-9:
+                    _raw_s.append((_vx + _vy) / (_dux + _duy))
+                _seen_s = []
+                for _sv in _raw_s:
+                    if _sv < 0.15 or _sv > min(seg_len - 0.15, 2.5):
+                        continue
+                    if any(abs(_sv - _os) < 1e-5 for _os in _seen_s):
+                        continue
+                    _seen_s.append(_sv)
+                    _px = ex + _sv * _dux
+                    _py = ey + _sv * _duy
+                    if point_to_pad_distance(_px, _py, pad) <= 0.02:
+                        continue
+                    _dx_pb = _bx - _px
+                    _dy_pb = _by - _py
+                    _l_pb = _m.hypot(_dx_pb, _dy_pb)
+                    if _l_pb < 0.05:
+                        continue
+                    if not (abs(_dx_pb) < 1e-5 or abs(_dy_pb) < 1e-5
+                            or abs(abs(_dx_pb) - abs(_dy_pb)) < 1e-5):
+                        continue
+                    _l_fp = _m.hypot(_px - fx, _py - fy)
+                    _l_be = _m.hypot(ex - _bx, ey - _by)
+                    if _l_fp < 0.05 or _l_be < 0.30:
+                        continue
+                    if _l_fp + _l_pb + _l_be > seg_len + 1.0:
+                        continue
+                    # Reject sharp >100 deg hooks at P or B
+                    _cos_p = ((_px - fx) * _dx_pb + (_py - fy) * _dy_pb) / (_l_fp * _l_pb)
+                    _cos_b = (_dx_pb * (ex - _bx) + _dy_pb * (ey - _by)) / (_l_pb * _l_be)
+                    if _cos_p < -0.17 or _cos_b < -0.17:
+                        continue
+                    _same_s = 0 if (_sgn * proj_f > 0.0) else 1
+                    _split_cands.append((_same_s, _l_fp + _l_pb + _l_be, _px, _py, _bx, _by))
+        _split_cands.sort(key=lambda c: (c[0], c[1]))
+        for (_ss_s, _tot_s, _px, _py, _bx, _by) in _split_cands:
+            _s1 = Segment(start_x=fx, start_y=fy, end_x=_px, end_y=_py,
+                          width=w, layer=layer, net_id=net_id)
+            _s2 = Segment(start_x=_px, start_y=_py, end_x=_bx, end_y=_by,
+                          width=w, layer=layer, net_id=net_id)
+            _s3 = Segment(start_x=_bx, start_y=_by, end_x=ex, end_y=ey,
+                          width=w, layer=layer, net_id=net_id)
+            if not _same_net_segments_clean([_s1, _s2, _s3], other_layer, anchors):
+                continue
+            if not _cand_anchors_ok([_s1, _s2, _s3]):
+                continue
+            if not (_clear_seg(fx, fy, _px, _py)
+                    and _clear_seg(_px, _py, _bx, _by)
+                    and _clear_seg(_bx, _by, ex, ey)):
+                continue
+            return rem_chain, [_s1, _s2, _s3]
     return None
 
 
@@ -878,8 +997,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
     clears_fn_eff_holder = [None]
     _bpe_fg_by_l = defaultdict(list)
     for _sh in _bpe_fg_shapes(pcb_data):
-        if _sh.net_id == 0:
-            _bpe_fg_by_l[_sh.layer].append(_sh)
+        _bpe_fg_by_l[_sh.layer].append(_sh)
     clears_fn = clears_fn_nom
     extra_foreign = defaultdict(list)
     orig_seg_ids = {id(s) for s in pcb_data.segments}
@@ -904,8 +1022,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             from kicad_parser import pad_is_plated_through
             p_layers = list(getattr(pad, 'layers', None) or ())
             p_any_cu = pad_is_plated_through(pad) or any('*' in L for L in p_layers)
-            # find entry segment on pad's copper layer (endpoint closest to pad center)
-            best=None; best_d=1e9
+            # find entry segment per copper layer on this pad (handles both F.Cu & B.Cu on THT pads)
+            best_by_layer = {}
             for s in segs:
                 if getattr(s, 'graphic', False) or is_immutable_copper(s):
                     continue
@@ -915,224 +1033,229 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                     continue
                 for (px,py) in ((s.start_x,s.start_y),(s.end_x,s.end_y)):
                     d=_m.hypot(px-pad.global_x,py-pad.global_y)
-                    if d<best_d: best_d=d; best=s
-            if best is None: continue
-            # compute entry endpoint E (on pad) and far endpoint F
-            d_start=_m.hypot(best.start_x-pad.global_x,best.start_y-pad.global_y)
-            d_end=_m.hypot(best.end_x-pad.global_x,best.end_y-pad.global_y)
-            if d_start<=d_end:
-                E=(best.start_x,best.start_y);F=(best.end_x,best.end_y)
-            else:
-                E=(best.end_x,best.end_y);F=(best.start_x,best.start_y)
-            # Endpoint E must physically contact this pad (Codex F -- prevents
-            # moving a grazing body away from the pad when E itself is outside copper).
-            if point_to_pad_distance(E[0], E[1], pad) > (best.width or 0.2) / 2.0 - 1e-4:
-                continue
-            # Walk past <0.15mm quantization micro-stubs at the pad so we grade
-            # and straighten the REAL entry leg (mirroring score.py::_pad_entry_direction)
-            # and eliminate off-angle quantization micro-stubs.
-            vias_nid = [v for v in pcb_data.vias if v.net_id == nid]
-            stub_chain = [best]
-            cur_F = F
-            cur_seg = best
-            for _step in range(2):
-                if _m.hypot(cur_seg.end_x - cur_seg.start_x,
-                            cur_seg.end_y - cur_seg.start_y) >= 0.28:
-                    break
-                # Stop if cur_F is anchored on a via or another pad
-                if any(_m.hypot(v.x - cur_F[0], v.y - cur_F[1]) <= 0.02 for v in vias_nid):
-                    break
-                if any(p2 is not pad and _m.hypot(p2.global_x - cur_F[0], p2.global_y - cur_F[1]) <= 0.02
-                       for p2 in pads):
-                    break
-                chain_ids = {id(x) for x in stub_chain}
-                nbrs = []
-                for osg in segs:
-                    if id(osg) in chain_ids or osg.layer != best.layer:
-                        continue
-                    if (_m.hypot(osg.start_x - cur_F[0], osg.start_y - cur_F[1]) <= 0.005
-                            or _m.hypot(osg.end_x - cur_F[0], osg.end_y - cur_F[1]) <= 0.005):
-                        nbrs.append(osg)
-                if len(nbrs) != 1:
-                    break
-                nxt = nbrs[0]
-                if (getattr(nxt, 'graphic', False) or is_immutable_copper(nxt)
-                        or (readonly_seg_ids and id(nxt) in readonly_seg_ids)
-                        or abs((nxt.width or 0.2) - (best.width or 0.2)) > 1e-4):
-                    break
-                stub_chain.append(nxt)
-                if _m.hypot(nxt.start_x - cur_F[0], nxt.start_y - cur_F[1]) <= 0.005:
-                    cur_F = (nxt.end_x, nxt.end_y)
+                    cur_b = best_by_layer.get(s.layer)
+                    if cur_b is None or d < cur_b[0]:
+                        best_by_layer[s.layer] = (d, s)
+            if not best_by_layer: continue
+            for _blyr in sorted(best_by_layer.keys()):
+                best = best_by_layer[_blyr][1]
+                if best not in segs:
+                    continue
+                # compute entry endpoint E (on pad) and far endpoint F
+                d_start=_m.hypot(best.start_x-pad.global_x,best.start_y-pad.global_y)
+                d_end=_m.hypot(best.end_x-pad.global_x,best.end_y-pad.global_y)
+                if d_start<=d_end:
+                    E=(best.start_x,best.start_y);F=(best.end_x,best.end_y)
                 else:
-                    cur_F = (nxt.start_x, nxt.start_y)
-                cur_seg = nxt
-
-            # Never re-bend a chain that carries an interior same-net branch contact;
-            # use full body-to-body copper overlap (Codex F) and verify preserved terminal contacts.
-            from pcb_modification import _pt_seg
-            from geometry_utils import (
-                point_to_segment_distance as _be_pt_seg_d,
-                segment_to_segment_closest_points as _be_seg_closest,
-                via_copper_layers as _pe_via_layers,
-            )
-            from net_queries import expand_pad_layers as _pe_expand_layers
-            _pe_cu_layers = list(getattr(getattr(pcb_data, 'board_info', None),
-                                         'copper_layers', None) or ['F.Cu', 'B.Cu'])
-            chain_id_set = {id(x) for x in stub_chain}
-            has_t = False
-            _preserved_branches = []
-            for osg in segs:
-                if id(osg) in chain_id_set or osg.layer != best.layer:
+                    E=(best.end_x,best.end_y);F=(best.start_x,best.start_y)
+                # Endpoint E must physically contact this pad (Codex F -- prevents
+                # moving a grazing body away from the pad when E itself is outside copper).
+                if point_to_pad_distance(E[0], E[1], pad) > (best.width or 0.2) / 2.0 - 1e-4:
                     continue
-                ow_h = (osg.width or 0.2) / 2.0
-                bw_h = (best.width or 0.2) / 2.0
-                rw_h = (stub_chain[-1].width or 0.2) / 2.0
-                touches_chain = False
-                for _idx_c, cs in enumerate(stub_chain):
-                    d_oc, _po, _pc = _be_seg_closest(osg, cs)
-                    if d_oc <= ow_h + (cs.width or 0.2) / 2.0 + 0.01:
-                        touches_chain = True
-                        # Allow ONLY physical contact at preserved terminals E (on stub_chain[0])
-                        # or cur_F (on stub_chain[-1]); any other contact is an interior branch.
-                        at_E = (_idx_c == 0 and _pt_seg(E[0], E[1], osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= ow_h + bw_h - 1e-4)
-                        at_F = (_idx_c == len(stub_chain) - 1 and _pt_seg(cur_F[0], cur_F[1], osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= ow_h + rw_h - 1e-4)
-                        if not (at_E or at_F):
-                            has_t = True
-                            break
-                if has_t:
-                    break
-                if touches_chain:
-                    _preserved_branches.append(osg)
-            if has_t:
-                continue
-            # Filter vias by actual copper layer BEFORE removed-path check (Codex P2 #15)
-            _layer_other_vias = [v for v in vias_nid
-                                 if best.layer in _pe_via_layers(v, _pe_cu_layers)]
-            _body_hit = False
-            for v in _layer_other_vias:
-                vr = (getattr(v, 'size', 0.6) or 0.6) / 2.0
-                if (_m.hypot(v.x - E[0], v.y - E[1]) <= 0.025
-                        or _m.hypot(v.x - cur_F[0], v.y - cur_F[1]) <= 0.025):
-                    continue
-                if any(_be_pt_seg_d(v.x, v.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
-                       <= vr + (cs.width or 0.2) / 2.0 + 0.02 for cs in stub_chain):
-                    _body_hit = True
-                    break
-            _layer_other_pads = []
-            _preserved_pads = []
-            if not _body_hit:
-                real_leg_w = (stub_chain[-1].width or 0.2)
-                for p2 in pads:
-                    if p2 is pad:
-                        continue
-                    if getattr(p2, 'pad_type', '') == 'np_thru_hole':
-                        continue
-                    if not pad_is_plated_through(p2):
-                        if best.layer not in _pe_expand_layers(getattr(p2, 'layers', None) or (), _pe_cu_layers):
+                # Walk past <0.15mm quantization micro-stubs at the pad so we grade
+                # and straighten the REAL entry leg (mirroring score.py::_pad_entry_direction)
+                # and eliminate off-angle quantization micro-stubs.
+                vias_nid = [v for v in pcb_data.vias if v.net_id == nid]
+                stub_chain = [best]
+                cur_F = F
+                cur_seg = best
+                for _step in range(2):
+                    if _m.hypot(cur_seg.end_x - cur_seg.start_x,
+                                cur_seg.end_y - cur_seg.start_y) >= 0.28:
+                        break
+                    # Stop if cur_F is anchored on a via or another pad
+                    if any(_m.hypot(v.x - cur_F[0], v.y - cur_F[1]) <= 0.02 for v in vias_nid):
+                        break
+                    if any(p2 is not pad and _m.hypot(p2.global_x - cur_F[0], p2.global_y - cur_F[1]) <= 0.02
+                           for p2 in pads):
+                        break
+                    chain_ids = {id(x) for x in stub_chain}
+                    nbrs = []
+                    for osg in segs:
+                        if id(osg) in chain_ids or osg.layer != best.layer:
                             continue
-                    _layer_other_pads.append(p2)
-                    # Allow p2 ONLY if the preserved outer endpoint cap physically overlaps p2
-                    # on this layer (no +0.02 slack) and no non-final segment touches p2 (Codex #3).
-                    if any(_seg_pad_edge_dist_exact(cs, p2) <= (cs.width or 0.2) / 2.0 + 0.02
-                           for cs in stub_chain):
-                        if point_to_pad_distance(cur_F[0], cur_F[1], p2) > real_leg_w / 2.0 - 1e-4:
-                            _body_hit = True
-                            break
+                        if (_m.hypot(osg.start_x - cur_F[0], osg.start_y - cur_F[1]) <= 0.005
+                                or _m.hypot(osg.end_x - cur_F[0], osg.end_y - cur_F[1]) <= 0.005):
+                            nbrs.append(osg)
+                    if len(nbrs) != 1:
+                        break
+                    nxt = nbrs[0]
+                    if (getattr(nxt, 'graphic', False) or is_immutable_copper(nxt)
+                            or (readonly_seg_ids and id(nxt) in readonly_seg_ids)
+                            or abs((nxt.width or 0.2) - (best.width or 0.2)) > 1e-4):
+                        break
+                    stub_chain.append(nxt)
+                    if _m.hypot(nxt.start_x - cur_F[0], nxt.start_y - cur_F[1]) <= 0.005:
+                        cur_F = (nxt.end_x, nxt.end_y)
+                    else:
+                        cur_F = (nxt.start_x, nxt.start_y)
+                    cur_seg = nxt
+
+                # Never re-bend a chain that carries an interior same-net branch contact;
+                # use full body-to-body copper overlap (Codex F) and verify preserved terminal contacts.
+                from pcb_modification import _pt_seg
+                from geometry_utils import (
+                    point_to_segment_distance as _be_pt_seg_d,
+                    segment_to_segment_closest_points as _be_seg_closest,
+                    via_copper_layers as _pe_via_layers,
+                )
+                from net_queries import expand_pad_layers as _pe_expand_layers
+                _pe_cu_layers = list(getattr(getattr(pcb_data, 'board_info', None),
+                                             'copper_layers', None) or ['F.Cu', 'B.Cu'])
+                chain_id_set = {id(x) for x in stub_chain}
+                has_t = False
+                _preserved_branches = []
+                for osg in segs:
+                    if id(osg) in chain_id_set or osg.layer != best.layer:
+                        continue
+                    ow_h = (osg.width or 0.2) / 2.0
+                    bw_h = (best.width or 0.2) / 2.0
+                    rw_h = (stub_chain[-1].width or 0.2) / 2.0
+                    touches_chain = False
+                    for _idx_c, cs in enumerate(stub_chain):
+                        d_oc, _po, _pc = _be_seg_closest(osg, cs)
+                        if d_oc <= ow_h + (cs.width or 0.2) / 2.0 + 0.01:
+                            touches_chain = True
+                            # Allow ONLY physical contact at preserved terminals E (on stub_chain[0])
+                            # or cur_F (on stub_chain[-1]); any other contact is an interior branch.
+                            at_E = (_idx_c == 0 and _pt_seg(E[0], E[1], osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= ow_h + bw_h - 1e-4)
+                            at_F = (_idx_c == len(stub_chain) - 1 and _pt_seg(cur_F[0], cur_F[1], osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= ow_h + rw_h - 1e-4)
+                            if not (at_E or at_F):
+                                has_t = True
+                                break
+                    if has_t:
+                        break
+                    if touches_chain:
+                        _preserved_branches.append(osg)
+                if has_t:
+                    continue
+                # Filter vias by actual copper layer BEFORE removed-path check (Codex P2 #15)
+                _layer_other_vias = [v for v in vias_nid
+                                     if best.layer in _pe_via_layers(v, _pe_cu_layers)]
+                _body_hit = False
+                for v in _layer_other_vias:
+                    vr = (getattr(v, 'size', 0.6) or 0.6) / 2.0
+                    if (_m.hypot(v.x - E[0], v.y - E[1]) <= 0.025
+                            or _m.hypot(v.x - cur_F[0], v.y - cur_F[1]) <= 0.025):
+                        continue
+                    if any(_be_pt_seg_d(v.x, v.y, cs.start_x, cs.start_y, cs.end_x, cs.end_y)
+                           <= vr + (cs.width or 0.2) / 2.0 + 0.02 for cs in stub_chain):
+                        _body_hit = True
+                        break
+                _layer_other_pads = []
+                _preserved_pads = []
+                if not _body_hit:
+                    real_leg_w = (stub_chain[-1].width or 0.2)
+                    for p2 in pads:
+                        if p2 is pad:
+                            continue
+                        if getattr(p2, 'pad_type', '') == 'np_thru_hole':
+                            continue
+                        if not pad_is_plated_through(p2):
+                            if best.layer not in _pe_expand_layers(getattr(p2, 'layers', None) or (), _pe_cu_layers):
+                                continue
+                        _layer_other_pads.append(p2)
+                        # Allow p2 ONLY if the preserved outer endpoint cap physically overlaps p2
+                        # on this layer (no +0.02 slack) and no non-final segment touches p2 (Codex #3).
                         if any(_seg_pad_edge_dist_exact(cs, p2) <= (cs.width or 0.2) / 2.0 + 0.02
-                               for cs in stub_chain[:-1]):
-                            _body_hit = True
-                            break
-                        _preserved_pads.append(p2)
-            if _body_hit:
-                continue
+                               for cs in stub_chain):
+                            if point_to_pad_distance(cur_F[0], cur_F[1], p2) > real_leg_w / 2.0 - 1e-4:
+                                _body_hit = True
+                                break
+                            if any(_seg_pad_edge_dist_exact(cs, p2) <= (cs.width or 0.2) / 2.0 + 0.02
+                                   for cs in stub_chain[:-1]):
+                                _body_hit = True
+                                break
+                            _preserved_pads.append(p2)
+                if _body_hit:
+                    continue
 
-            # Measure entry angle on the REAL entry leg (last segment in stub_chain)
-            real_leg = stub_chain[-1]
-            # Direction pointing from cur_F toward E along real_leg
-            if _m.hypot(real_leg.end_x - cur_F[0], real_leg.end_y - cur_F[1]) <= 0.005:
-                leg_near = (real_leg.start_x, real_leg.start_y)
-            else:
-                leg_near = (real_leg.end_x, real_leg.end_y)
-            entry_dir = _m.degrees(_m.atan2(leg_near[1] - cur_F[1],
-                                            leg_near[0] - cur_F[0])) % 180.0
-            long_axis, face_normal = _pad_entry_info(pad)
-            bad_angle = (_angle_between(entry_dir, face_normal) > 30.0
-                         and _angle_between(entry_dir, long_axis) > 15.0)
-            # Also fix off-angle <0.15mm quantization stubs even if real_leg is straight
-            has_off_angle_stub = False
-            if len(stub_chain) > 1:
-                stub_dir = _m.degrees(_m.atan2(E[1] - F[1], E[0] - F[0])) % 180.0
-                if min(abs((stub_dir % 45.0)), abs(45.0 - (stub_dir % 45.0))) > 1.0:
-                    has_off_angle_stub = True
-            if not bad_angle and not has_off_angle_stub:
-                continue  # already clean orthogonal/axial entry with no off-angle stub
+                # Measure entry angle on the REAL entry leg (last segment in stub_chain)
+                real_leg = stub_chain[-1]
+                # Direction pointing from cur_F toward E along real_leg
+                if _m.hypot(real_leg.end_x - cur_F[0], real_leg.end_y - cur_F[1]) <= 0.005:
+                    leg_near = (real_leg.start_x, real_leg.start_y)
+                else:
+                    leg_near = (real_leg.end_x, real_leg.end_y)
+                entry_dir = _m.degrees(_m.atan2(leg_near[1] - cur_F[1],
+                                                leg_near[0] - cur_F[0])) % 180.0
+                long_axis, face_normal = _pad_entry_info(pad)
+                bad_angle = (_angle_between(entry_dir, face_normal) > 30.0
+                             and _angle_between(entry_dir, long_axis) > 15.0)
+                # Also fix off-angle <0.15mm quantization stubs even if real_leg is straight
+                has_off_angle_stub = False
+                if len(stub_chain) > 1:
+                    stub_dir = _m.degrees(_m.atan2(E[1] - F[1], E[0] - F[0])) % 180.0
+                    if min(abs((stub_dir % 45.0)), abs(45.0 - (stub_dir % 45.0))) > 1.0:
+                        has_off_angle_stub = True
+                if not bad_angle and not has_off_angle_stub:
+                    continue  # already clean orthogonal/axial entry with no off-angle stub
 
-            _use_cfn = clears_fn_nom
-            _tier_c = clr
-            res = _try_rebend(pcb_data, nid, best, pad,
-                              clears_fn=_use_cfn, extra_foreign=extra_foreign,
-                              same_net_segs=segs,
-                              chain_segs=stub_chain, outer_F=cur_F, pad_E=E,
-                              config=config,
-                              other_pads=_layer_other_pads,
-                              preserved_pads=_preserved_pads,
-                              other_vias=_layer_other_vias,
-                              preserved_branches=_preserved_branches)
-            if res is None and has_desc:
-                if any(not clears_fn_nom(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
-                                         cs.layer, nid, cs.width or 0.2)
-                       for cs in stub_chain):
-                    if clears_fn_eff_holder[0] is None:
-                        clears_fn_eff_holder[0] = make_fast_exact_segment_clearance_checker(
-                            pcb_data, clearance=eff_clr, net_clearances=nc_eff,
-                            board_edge_clearance=bec, config=config,
-                            spatial_adapter=spatial_adapter)
-                    pcb_data._beautify_clr = eff_clr
-                    pcb_data._beautify_nc = nc_eff
-                    res = _try_rebend(pcb_data, nid, best, pad,
-                                      clears_fn=clears_fn_eff_holder[0],
-                                      extra_foreign=extra_foreign,
-                                      same_net_segs=segs,
-                                      chain_segs=stub_chain, outer_F=cur_F, pad_E=E,
-                                      config=config,
-                                      other_pads=_layer_other_pads,
-                                      preserved_pads=_preserved_pads,
-                                      other_vias=_layer_other_vias,
-                                      preserved_branches=_preserved_branches)
-                    pcb_data._beautify_clr = clr
-                    pcb_data._beautify_nc = nc
-                    _tier_c = eff_clr
-            if res is not None and _bpe_fg_by_l.get(best.layer):
-                _nc_t = nc_eff if _tier_c == eff_clr else nc
-                _req_fg = max(_tier_c, (_nc_t.get(nid, _tier_c) if _nc_t else _tier_c))
-                if config is not None and hasattr(config, 'layer_clearance'):
-                    _req_fg = max(_req_fg, config.layer_clearance(best.layer, _req_fg))
-                if _fg_degrades_any_shape(_bpe_fg_by_l[best.layer], res[0], res[1], _req_fg):
-                    res = None
-            if res is None: continue
-            r_segs,a_segs=res
-            # Connectivity is preserved BY CONSTRUCTION: the re-bend replaces
-            # segment F->E with F->B->E, keeping both endpoints F and E attached
-            # to exactly what they were attached to before. No connectivity gate
-            # needed (and it would dominate runtime on dense boards).
-            removed.extend(r_segs); added.extend(a_segs)
-            nets_changed.add(nid)
-            r_ids = {id(x) for x in r_segs}
-            segs = [x for x in segs if id(x) not in r_ids] + a_segs
-            # Live-splice accepted delta so subsequent legs/nets see exact live copper (Codex R2 P1 #7)
-            live_bpe_segs = [x for x in live_bpe_segs if id(x) not in r_ids] + a_segs
-            pcb_data.segments = live_bpe_segs
-            _bpe_mutated = True
-            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
-                pcb_data._foreign_seg_arr_cache = None
-            if spatial_adapter is not None and spatial_adapter.available:
-                spatial_adapter.apply_splice(r_segs, a_segs)
-            else:
-                clears_fn_nom = make_fast_exact_segment_clearance_checker(
-                    pcb_data, clearance=clr, net_clearances=nc,
-                    board_edge_clearance=bec, config=config_eff,
-                    spatial_adapter=spatial_adapter)
-                clears_fn_eff_holder[0] = None
+                _use_cfn = clears_fn_nom
+                _tier_c = clr
+                res = _try_rebend(pcb_data, nid, best, pad,
+                                  clears_fn=_use_cfn, extra_foreign=extra_foreign,
+                                  same_net_segs=segs,
+                                  chain_segs=stub_chain, outer_F=cur_F, pad_E=E,
+                                  config=config,
+                                  other_pads=_layer_other_pads,
+                                  preserved_pads=_preserved_pads,
+                                  other_vias=_layer_other_vias,
+                                  preserved_branches=_preserved_branches)
+                if res is None and has_desc:
+                    if any(not clears_fn_nom(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
+                                             cs.layer, nid, cs.width or 0.2)
+                           for cs in stub_chain):
+                        if clears_fn_eff_holder[0] is None:
+                            clears_fn_eff_holder[0] = make_fast_exact_segment_clearance_checker(
+                                pcb_data, clearance=eff_clr, net_clearances=nc_eff,
+                                board_edge_clearance=bec, config=config,
+                                spatial_adapter=spatial_adapter)
+                        pcb_data._beautify_clr = eff_clr
+                        pcb_data._beautify_nc = nc_eff
+                        res = _try_rebend(pcb_data, nid, best, pad,
+                                          clears_fn=clears_fn_eff_holder[0],
+                                          extra_foreign=extra_foreign,
+                                          same_net_segs=segs,
+                                          chain_segs=stub_chain, outer_F=cur_F, pad_E=E,
+                                          config=config,
+                                          other_pads=_layer_other_pads,
+                                          preserved_pads=_preserved_pads,
+                                          other_vias=_layer_other_vias,
+                                          preserved_branches=_preserved_branches)
+                        pcb_data._beautify_clr = clr
+                        pcb_data._beautify_nc = nc
+                        _tier_c = eff_clr
+                if res is not None and _bpe_fg_by_l.get(best.layer):
+                    _nc_t = nc_eff if _tier_c == eff_clr else nc
+                    if _fg_degrades_foreign_shapes(
+                            _bpe_fg_by_l[best.layer], nid, res[0], res[1],
+                            _tier_c, net_clearances=_nc_t, config=config, layer=best.layer):
+                        res = None
+                if res is None: continue
+                r_segs,a_segs=res
+                # Connectivity is preserved BY CONSTRUCTION: the re-bend replaces
+                # segment F->E with F->B->E, keeping both endpoints F and E attached
+                # to exactly what they were attached to before. No connectivity gate
+                # needed (and it would dominate runtime on dense boards).
+                removed.extend(r_segs); added.extend(a_segs)
+                nets_changed.add(nid)
+                r_ids = {id(x) for x in r_segs}
+                segs = [x for x in segs if id(x) not in r_ids] + a_segs
+                # Live-splice accepted delta so subsequent legs/nets see exact live copper (Codex R2 P1 #7)
+                live_bpe_segs = [x for x in live_bpe_segs if id(x) not in r_ids] + a_segs
+                pcb_data.segments = live_bpe_segs
+                _bpe_mutated = True
+                if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                    pcb_data._foreign_seg_arr_cache = None
+                if spatial_adapter is not None and spatial_adapter.available:
+                    spatial_adapter.apply_splice(r_segs, a_segs)
+                else:
+                    clears_fn_nom = make_fast_exact_segment_clearance_checker(
+                        pcb_data, clearance=clr, net_clearances=nc,
+                        board_edge_clearance=bec, config=config_eff,
+                        spatial_adapter=spatial_adapter)
+                    clears_fn_eff_holder[0] = None
     finally:
         if _bpe_mutated:
             pcb_data.segments = saved_bpe_segs
@@ -1234,8 +1357,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
 
     _cc_fg_by_l = defaultdict(list)
     for _sh in _cc_fg_shapes(pcb_data):
-        if _sh.net_id == 0:
-            _cc_fg_by_l[_sh.layer].append(_sh)
+        _cc_fg_by_l[_sh.layer].append(_sh)
 
     # Spatial obstacle grid per layer (segments + layer-accurate vias)
     _ocell = 2.0
@@ -1631,8 +1753,10 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 continue
                             np1 = (p1[0] + t1 * d_prev[0], p1[1] + t1 * d_prev[1])
                             np2 = (p2[0] + t2 * d_next[0], p2[1] + t2 * d_next[1])
-                            if (math.hypot(np1[0] - p0[0], np1[1] - p0[1]) < 0.12
-                                    or math.hypot(p3[0] - np2[0], p3[1] - np2[1]) < 0.12):
+                            _min_lp = min(0.24, lp)
+                            _min_ln = min(0.24, ln)
+                            if (math.hypot(np1[0] - p0[0], np1[1] - p0[1]) < max(0.12, _min_lp)
+                                    or math.hypot(p3[0] - np2[0], p3[1] - np2[1]) < max(0.12, _min_ln)):
                                 continue
                             n_dx, n_dy = np2[0] - np1[0], np2[1] - np1[1]
                             if n_dx * ux + n_dy * uy < 0.25:
@@ -1654,7 +1778,9 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                        for cs in cand_segs):
                                 continue
                             if _cc_fg_by_l.get(layer):
-                                if _fg_degrades_any_shape(_cc_fg_by_l[layer], orig_tri, cand_segs, _req_fg):
+                                if _fg_degrades_foreign_shapes(
+                                        _cc_fg_by_l[layer], nid, orig_tri, cand_segs,
+                                        _c_t, net_clearances=_nc_t, config=config, layer=layer):
                                     continue
                             if not _same_net_ok_3(cand_segs, other_layer_segs, p0, p3, w_prev, w_next):
                                 continue
