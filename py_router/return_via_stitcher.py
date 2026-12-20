@@ -1299,15 +1299,21 @@ def stitch_return_vias(
             _sig_segs_by_net.setdefault(_sg.net_id, []).append(_sg)
 
     def _signal_via_transitions_layers(_sv) -> bool:
-        _segs = _sig_segs_by_net.get(_sv.net_id)
-        if not _segs:
-            return True  # synthetic/no-segment fixture: defer to pour/HS gates
+        from geometry_utils import point_to_segment_distance as _pt_seg_d_rv, via_copper_layers as _via_cu_rv
+        _sv_ls = set(_via_cu_rv(_sv, copper_layers))
+        if len(_sv_ls) < 2:
+            return False
+        _segs = _sig_segs_by_net.get(_sv.net_id) or ()
+        _net_pads = (getattr(norm_pcb, "pads_by_net", None) or {}).get(_sv.net_id) or ()
+        if not _segs and not _net_pads:
+            return True  # synthetic bare-via fixture with neither segments nor pads on net
         _vr = (getattr(_sv, "size", 0.6) or 0.6) / 2.0
         _hit_ls: Set[str] = set()
         for _sg in _segs:
+            if _sg.layer not in _sv_ls:
+                continue
             _r = _vr + (_sg.width or 0.2) / 2.0 + 0.05
-            if (math.hypot(_sv.x - _sg.start_x, _sv.y - _sg.start_y) <= _r
-                    or math.hypot(_sv.x - _sg.end_x, _sv.y - _sg.end_y) <= _r):
+            if _pt_seg_d_rv(_sv.x, _sv.y, _sg.start_x, _sg.start_y, _sg.end_x, _sg.end_y) <= _r:
                 _hit_ls.add(_sg.layer)
                 if len(_hit_ls) >= 2:
                     return True
@@ -1316,9 +1322,10 @@ def stitch_return_vias(
                 continue
             if point_to_pad_distance(_sv.x, _sv.y, _pad) <= _vr + 0.05:
                 for _pl in pad_copper_layers(_pad, copper_layers):
-                    _hit_ls.add(_pl)
-                    if len(_hit_ls) >= 2:
-                        return True
+                    if _pl in _sv_ls:
+                        _hit_ls.add(_pl)
+                        if len(_hit_ls) >= 2:
+                            return True
         return len(_hit_ls) >= 2
 
     # Pre-filter obviously ineligible vias BEFORE spatial clustering so selective

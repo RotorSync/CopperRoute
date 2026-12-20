@@ -342,6 +342,152 @@ def test_return_via_stitcher_2l_selective_skips_non_transitioning_via():
     print("PASS test_return_via_stitcher_2l_selective_skips_non_transitioning_via")
 
 
+
+
+def test_codex_r1_blockers_and_majors():
+    from types import SimpleNamespace
+    from return_via_stitcher import stitch_return_vias
+
+    saved_min = getattr(clearance_ledger, "_min_clearance", None)
+    try:
+        clearance_ledger.reset()
+        clearance_ledger.record(0.127)
+
+        # 1. Blocker 1: board_edge_clearance==0 must preserve orig_clearance (0.25mm), NOT descended 0.127mm!
+        pcb_edge = _make_board(("F.Cu", "B.Cu"), bounds=(0.0, 0.0, 40.0, 20.0))
+        _add_net(pcb_edge, 1, "SIG_EDGE")
+        # Place hop at y=0.28 (track width=0.2 -> hw=0.1 -> edge gap = 0.18mm: passes 0.127, fails 0.25!)
+        _add_pad(pcb_edge, "U1", "1", 1, 5.0, 0.28, 0.4, 0.4, layers=("F.Cu",))
+        _add_pad(pcb_edge, "U2", "1", 1, 25.0, 0.28, 0.4, 0.4, layers=("F.Cu",))
+        se1 = Segment(5.0, 0.28, 10.0, 0.28, 0.2, "F.Cu", 1)
+        seb = Segment(10.0, 0.28, 20.0, 0.28, 0.2, "B.Cu", 1)
+        se2 = Segment(20.0, 0.28, 25.0, 0.28, 0.2, "F.Cu", 1)
+        ve1 = Via(x=10.0, y=0.28, size=0.4, drill=0.2, layers=["F.Cu", "B.Cu"], net_id=1)
+        ve2 = Via(x=20.0, y=0.28, size=0.4, drill=0.2, layers=["F.Cu", "B.Cu"], net_id=1)
+        # Wall off interior bypass above y=0.5 so only y=0.28 direct line could bridge on F.Cu
+        _add_net(pcb_edge, 9, "WALL")
+        pcb_edge.segments.extend([
+            se1, seb, se2,
+            Segment(15.0, 0.55, 15.0, 19.5, 0.2, "F.Cu", 9),
+        ])
+        pcb_edge.vias.extend([ve1, ve2])
+        wl_e = [{"net_id": 1, "new_segments": [se1, seb, se2], "new_vias": [ve1, ve2]}]
+        cfg_e = GridRouteConfig(
+            layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0],
+            clearance=0.25, via_cost=225, board_edge_clearance=0.0,
+        )
+        _, v_e, _, _, _, _ = eliminate_redundant_layer_hops(
+            wl_e, pcb_edge, {1}, clearance=0.25, board_edge_clearance=0.0, config=cfg_e
+        )
+        assert v_e == 0 and len(pcb_edge.vias) == 2, (
+            f"Blocker 1: board_edge_clearance==0 shrunk to descended 0.127mm! v_e={v_e}"
+        )
+
+        # 2. Blocker 2a: Custom DesignRules clearance rule prevents Default clearance descent
+        pcb_dr, wl_dr = _build_tight_hop_board(net_id=1, gap_mm=0.17)
+        cfg_dr = GridRouteConfig(
+            layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0],
+            clearance=0.25, via_cost=225, board_edge_clearance=0.2,
+        )
+        cfg_dr.rules = SimpleNamespace(
+            board_min={},
+            rules=[SimpleNamespace(constraints={"clearance": {"min": 0.25}})],
+            has_coupled_rules=lambda: False,
+        )
+        _, v_dr, _, _, _, _ = eliminate_redundant_layer_hops(
+            wl_dr, pcb_dr, {1}, clearance=0.25, board_edge_clearance=0.2, config=cfg_dr
+        )
+        assert v_dr == 0 and len(pcb_dr.vias) == 2, (
+            f"Blocker 2: custom DesignRules clearance rule must block Default descent! v_dr={v_dr}"
+        )
+
+        # 3. Blocker 2b: Named non-Default netclass enforced against foreign pour (_seg_overlaps_pour)
+        pcb_fp = _make_board(("F.Cu", "B.Cu"), bounds=(0.0, 0.0, 60.0, 40.0))
+        _add_net(pcb_fp, 1, "WIDE_NC")
+        _add_net(pcb_fp, 2, "GND")
+        _add_pad(pcb_fp, "U1", "1", 1, 10.0, 20.0, 0.8, 0.8, layers=("F.Cu",))
+        _add_pad(pcb_fp, "U2", "1", 1, 30.0, 20.0, 0.8, 0.8, layers=("F.Cu",))
+        # Foreign GND zone on F.Cu starting at y=20.30 (edge gap to y=20.0 w=0.2 trace is 0.20mm:
+        # passes zone.clearance=0.15 and descended 0.127, FAILS net 1 netclass=0.35mm!)
+        pcb_fp.zones.append(Zone(
+            net_id=2, net_name="GND", layer="F.Cu",
+            polygon=[(12.0, 20.30), (28.0, 20.30), (28.0, 35.0), (12.0, 35.0)],
+            clearance=0.15,
+        ))
+        pcb_fp.zones.append(Zone(
+            net_id=2, net_name="GND", layer="F.Cu",
+            polygon=[(12.0, 1.0), (28.0, 1.0), (28.0, 19.70), (12.0, 19.70)],
+            clearance=0.15,
+        ))
+        sp1 = Segment(10.0, 20.0, 16.0, 20.0, 0.2, "F.Cu", 1)
+        spb = Segment(16.0, 20.0, 24.0, 20.0, 0.2, "B.Cu", 1)
+        sp2 = Segment(24.0, 20.0, 30.0, 20.0, 0.2, "F.Cu", 1)
+        vp1 = Via(x=16.0, y=20.0, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=1)
+        vp2 = Via(x=24.0, y=20.0, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=1)
+        pcb_fp.segments.extend([sp1, spb, sp2])
+        pcb_fp.vias.extend([vp1, vp2])
+        wl_fp = [{"net_id": 1, "new_segments": [sp1, spb, sp2], "new_vias": [vp1, vp2]}]
+        cfg_fp = GridRouteConfig(
+            layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0],
+            clearance=0.20, via_cost=225, board_edge_clearance=0.2,
+            net_clearances={1: 0.35},
+        )
+        _, v_fp, _, _, _, _ = eliminate_redundant_layer_hops(
+            wl_fp, pcb_fp, {1}, clearance=0.20, net_clearances={1: 0.35},
+            board_edge_clearance=0.2, config=cfg_fp
+        )
+        assert v_fp == 0 and len(pcb_fp.vias) == 2, (
+            f"Blocker 2: named netclass 0.35mm must veto 0.20mm gap to foreign pour! v_fp={v_fp}"
+        )
+
+        # 4. Blocker 4: 0.03mm air gap from pad MUST NOT credit pad contact in _build_net_topology!
+        pad_g = Pad(
+            local_x=0, local_y=0, global_x=10.0, global_y=10.0,
+            size_x=1.0, size_y=1.0, drill=0.5, shape="circle", pad_type="thru_hole",
+            layers=["*.Cu"], net_id=1, net_name="S", component_ref="J1", pad_number="1",
+        )
+        # Pad radius=0.5, seg hw=0.1 -> seg at y=10.63 has 0.03mm air gap from pad edge!
+        seg_gap_f = Segment(5.0, 10.63, 15.0, 10.63, 0.2, "F.Cu", 1)
+        seg_pad_b = Segment(10.0, 10.0, 10.0, 20.0, 0.2, "B.Cu", 1)
+        _, comps_gap = _build_net_topology([seg_gap_f, seg_pad_b], [], [pad_g], ["F.Cu", "B.Cu"], 0.05)
+        assert comps_gap == 2, f"Blocker 4: 0.03mm air gap falsely credited as pad contact! comps={comps_gap}"
+
+        # 5. Major 4: Mid-segment body contact on F.Cu + B.Cu stub counts as transitioning;
+        #    single-layer SMD pad with no segments does NOT stitch.
+        pcb_rv = _make_board(("F.Cu", "B.Cu"), bounds=(0.0, 0.0, 60.0, 40.0))
+        _add_net(pcb_rv, 1, "GND")
+        _add_net(pcb_rv, 2, "SPI_CLK")
+        _add_net(pcb_rv, 3, "SPI_SCLK")
+        _add_net(pcb_rv, 4, "SIG3")
+        _add_pad(pcb_rv, "J1", "1", 1, 5.0, 5.0, 1.2, 1.2, drill=0.6, layers=("*.Cu",), pad_type="thru_hole")
+        _add_pad(pcb_rv, "U3", "1", 3, 40.0, 20.0, 0.8, 0.8, layers=("F.Cu",))
+        for L_z in ("F.Cu", "B.Cu"):
+            pcb_rv.zones.append(Zone(
+                net_id=1, net_name="GND", layer=L_z,
+                polygon=[(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)],
+                clearance=0.2,
+            ))
+        # SPI_CLK: F.Cu trace passes MID-SEGMENT across via at (20,20); B.Cu stub ends at (20,20)
+        pcb_rv.segments.append(Segment(10.0, 20.0, 30.0, 20.0, 0.2, "F.Cu", 2))
+        pcb_rv.segments.append(Segment(20.0, 20.0, 20.0, 30.0, 0.2, "B.Cu", 2))
+        pcb_rv.vias.append(Via(x=20.0, y=20.0, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=2))
+        # SPI_SCLK: NO segments, ONLY a single-layer F.Cu SMD pad at (40,20)
+        pcb_rv.vias.append(Via(x=40.0, y=20.0, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=3))
+        before_rv = {id(v) for v in pcb_rv.vias}
+        cfg_rv = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0], clearance=0.15)
+        stitch_return_vias(pcb_rv, cfg_rv, gnd_net_name="GND", selective=True, enabled=True)
+        added_rv = [v for v in pcb_rv.vias if id(v) not in before_rv]
+        assert any(abs(v.x - 20.0) <= 5.0 and abs(v.y - 20.0) <= 5.0 for v in added_rv), (
+            f"Major 4: mid-segment F.Cu + B.Cu stub should be recognized as transitioning! added={added_rv}"
+        )
+        assert not any(abs(v.x - 40.0) <= 5.0 and abs(v.y - 20.0) <= 5.0 for v in added_rv), (
+            f"Major 4: single-layer SMD pad with no segments must NOT be stitched! added={added_rv}"
+        )
+    finally:
+        clearance_ledger._min_clearance = saved_min
+    print("PASS test_codex_r1_blockers_and_majors")
+
+
 if __name__ == "__main__":
     test_descended_clearance_preserves_named_netclasses_and_board_min()
     test_build_net_topology_mid_segment_pad_and_wide_staircase()
@@ -349,4 +495,5 @@ if __name__ == "__main__":
     test_consolidate_close_vias_multihop_link()
     test_steiner_3comp_tjunction_and_board_edge_clearance()
     test_return_via_stitcher_2l_selective_skips_non_transitioning_via()
+    test_codex_r1_blockers_and_majors()
     print("ALL WT8 VIA SUB3500 TESTS PASSED!")

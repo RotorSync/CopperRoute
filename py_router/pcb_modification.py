@@ -6411,19 +6411,41 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         flatten_via_branches as _flatten_via_branches,
     )
 
+    from obstacle_map import resolve_hole_clearance as _hop_res_hole_clr
+    from routing_defaults import NPTH_TO_TRACK_CLEARANCE as _HOP_NPTH_CLR
     tol = COINCIDENCE_TOL
+    orig_clearance = float(clearance)
+    # Preserve pre-descent hole & board-edge clearance floors (Codex Blocker 1):
+    # board_edge_clearance==0 means "use nominal track clearance", never descended clearance.
+    _eff_edge_clr = max(
+        float(board_edge_clearance or 0.0),
+        float((getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config is not None else 0.0),
+    )
+    if _eff_edge_clr <= 0.0:
+        _eff_edge_clr = orig_clearance
+    _eff_npth_clr = max(orig_clearance, _HOP_NPTH_CLR, _hop_res_hole_clr(pcb_data, config))
+
     # Descend ONLY the Default netclass clearance via clearance_ledger when
-    # config is supplied, honoring binding board_min_clearance and preserving
-    # explicitly assigned non-Default net_clearances (mirrors beautify._resolve_beautify_tiers
-    # and prune_same_net_cycles; never shrinks named netclasses or DesignRules/hole floors).
+    # config is supplied and no custom .kicad_dru clearance rules exist, honoring
+    # binding board_min_clearance and preserving named non-Default net_clearances
+    # verbatim (mirrors beautify._resolve_beautify_tiers; Codex Blockers 1 & 2).
     if config is not None:
         _bmin_clr = 0.0
         _rules_h = getattr(config, 'rules', None)
+        _has_custom_clr_rules = False
         if _rules_h is not None:
             _bm_h = getattr(_rules_h, 'board_min', None) or {}
             _bmin_clr = max(_bmin_clr, float(_bm_h.get('min_clearance', 0.0) or 0.0))
+            for _dr in (getattr(_rules_h, 'rules', None) or ()):
+                _cons = getattr(_dr, 'constraints', None)
+                if isinstance(_cons, dict) and 'clearance' in _cons:
+                    _has_custom_clr_rules = True
+                    break
         _bmin_clr = max(_bmin_clr, float(getattr(config, 'board_min_clearance', 0.0) or 0.0))
-        clearance = max(_resolve_descended_clearance(float(clearance), config), _bmin_clr)
+        if _has_custom_clr_rules:
+            clearance = max(orig_clearance, _bmin_clr)
+        else:
+            clearance = max(_resolve_descended_clearance(orig_clearance, config), _bmin_clr)
         _nc_src = net_clearances if net_clearances is not None else getattr(config, 'net_clearances', None)
         if _nc_src:
             net_clearances = {k: max(float(v), _bmin_clr) for k, v in _nc_src.items()}
@@ -6461,7 +6483,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             ys = [pt[1] for pt in poly]
             holes = [h for h in (getattr(z, 'holes', None) or ()) if len(h) >= 3]
             z_clr = float(getattr(z, 'clearance', 0.0) or 0.0)
-            pour_polys_by_layer[zl].append((poly, holes, (min(xs), min(ys), max(xs), max(ys)), z_clr))
+            z_nid = getattr(z, 'net_id', None)
+            pour_polys_by_layer[zl].append((poly, holes, (min(xs), min(ys), max(xs), max(ys)), z_clr, z_nid))
 
     def _pt_in_filled_zone(x, y, poly, holes):
         if not _pip(x, y, poly):
@@ -6477,9 +6500,16 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return False
         sx0, sx1 = min(s.start_x, s.end_x), max(s.start_x, s.end_x)
         sy0, sy1 = min(s.start_y, s.end_y), max(s.start_y, s.end_y)
-        base_m = (s.width or 0.0) / 2.0 + clearance
-        for poly, holes, (px0, py0, px1, py1), z_clr in polys:
-            pad_m = max(base_m, (s.width or 0.0) / 2.0 + z_clr)
+        s_nc = float((net_clearances or {}).get(s.net_id, clearance) or clearance)
+        s_req = max(clearance, s_nc)
+        if config is not None and hasattr(config, 'layer_clearance'):
+            s_req = max(s_req, float(config.layer_clearance(layer, s_req) or s_req))
+        for poly, holes, (px0, py0, px1, py1), z_clr, z_nid in polys:
+            z_nc = (
+                float((net_clearances or {}).get(z_nid, clearance) or clearance)
+                if z_nid is not None else clearance
+            )
+            pad_m = (s.width or 0.0) / 2.0 + max(s_req, z_clr, z_nc)
             if sx1 + pad_m < px0 or sx0 - pad_m > px1 or sy1 + pad_m < py0 or sy0 - pad_m > py1:
                 continue
             if (_pt_in_filled_zone(s.start_x, s.start_y, poly, holes)
@@ -6509,7 +6539,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         polys = pour_polys_by_layer.get(layer)
         if not polys:
             return False
-        for poly, holes, (px0, py0, px1, py1), _zc in polys:
+        for poly, holes, (px0, py0, px1, py1), _zc, _zn in polys:
             if x < px0 or x > px1 or y < py0 or y > py1:
                 continue
             if _pt_in_filled_zone(x, y, poly, holes):
@@ -6781,7 +6811,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
 
     clears = _make_exact_segment_clearance_checker(
         pcb_data, clearance=clearance, net_clearances=net_clearances,
-        board_edge_clearance=board_edge_clearance, config=config)
+        board_edge_clearance=_eff_edge_clr, config=config,
+        npth_clearance_override=_eff_npth_clr)
     with _trust_foreign_seg_cache(pcb_data):
 
         # 1-to-1 mapping from board objects to writable result entries (Codex C):
@@ -7552,6 +7583,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             pcb_data,
             scope_net_ids=scope_net_ids,
             layer_cost_map=layer_cost_map,
+            layer_width_fn=_resolve_dst_layer_width,
             pour_polys_by_layer=pour_polys_by_layer,
             via_cost_mm=via_cost_mm,
             max_passes=max_rounds,
@@ -7626,7 +7658,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             invalidate_caches_fn=_invalidate_caches,
             search_clearance=clearance,
             net_clearances=net_clearances,
-            board_edge_clearance=board_edge_clearance,
+            board_edge_clearance=_eff_edge_clr,
+            obs_config=config,
         )
         hops_total += _fb_h
         vias_total += _fb_v
