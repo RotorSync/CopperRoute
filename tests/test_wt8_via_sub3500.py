@@ -483,6 +483,48 @@ def test_codex_r1_blockers_and_majors():
         assert not any(abs(v.x - 40.0) <= 5.0 and abs(v.y - 20.0) <= 5.0 for v in added_rv), (
             f"Major 4: single-layer SMD pad with no segments must NOT be stitched! added={added_rv}"
         )
+
+        # 6. Codex R2 B1: positive board_edge_clearance (0.15) < orig_clearance (0.25) keeps max(0.25, 0.15)=0.25!
+        pcb_e2 = _make_board(("F.Cu", "B.Cu"), bounds=(0.0, 0.0, 40.0, 20.0))
+        _add_net(pcb_e2, 1, "SIG_EDGE2")
+        _add_net(pcb_e2, 9, "WALL2")
+        _add_pad(pcb_e2, "U1", "1", 1, 5.0, 0.28, 0.4, 0.4, layers=("F.Cu",))
+        _add_pad(pcb_e2, "U2", "1", 1, 25.0, 0.28, 0.4, 0.4, layers=("F.Cu",))
+        se2a = Segment(5.0, 0.28, 10.0, 0.28, 0.2, "F.Cu", 1)
+        se2b = Segment(10.0, 0.28, 20.0, 0.28, 0.2, "B.Cu", 1)
+        se2c = Segment(20.0, 0.28, 25.0, 0.28, 0.2, "F.Cu", 1)
+        ve2a = Via(x=10.0, y=0.28, size=0.4, drill=0.2, layers=["F.Cu", "B.Cu"], net_id=1)
+        ve2b = Via(x=20.0, y=0.28, size=0.4, drill=0.2, layers=["F.Cu", "B.Cu"], net_id=1)
+        pcb_e2.segments.extend([se2a, se2b, se2c, Segment(15.0, 0.55, 15.0, 19.5, 0.2, "F.Cu", 9)])
+        pcb_e2.vias.extend([ve2a, ve2b])
+        wl_e2 = [{"net_id": 1, "new_segments": [se2a, se2b, se2c], "new_vias": [ve2a, ve2b]}]
+        cfg_e2 = GridRouteConfig(
+            layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0],
+            clearance=0.25, via_cost=225, board_edge_clearance=0.15,
+        )
+        _, v_e2, _, _, _, _ = eliminate_redundant_layer_hops(
+            wl_e2, pcb_e2, {1}, clearance=0.25, board_edge_clearance=0.15, config=cfg_e2
+        )
+        assert v_e2 == 0 and len(pcb_e2.vias) == 2, (
+            f"Codex R2 B1: bec=0.15 < orig=0.25 must keep edge floor 0.25! v_e2={v_e2}"
+        )
+
+        # 7. Codex R2 B4a: remove_except_start_end TH pad on inner layer In1.Cu requires drill contact, not annulus!
+        pad_unfl = Pad(
+            local_x=0, local_y=0, global_x=10.0, global_y=10.0,
+            size_x=1.6, size_y=1.6, drill=0.5, shape="circle", pad_type="thru_hole",
+            layers=["*.Cu"], net_id=1, net_name="S", component_ref="J1", pad_number="1",
+            unconnected_layer_mode="remove_except_start_end",
+        )
+        # Inner In1.Cu track at y=10.60 (annulus r=0.80, drill r=0.25, seg hw=0.10 -> touches annulus but 0.25mm short of drill!)
+        seg_in1 = Segment(5.0, 10.60, 15.0, 10.60, 0.2, "In1.Cu", 1)
+        seg_fcu = Segment(10.0, 10.0, 10.0, 20.0, 0.2, "F.Cu", 1)
+        _, comps_unfl = _build_net_topology(
+            [seg_in1, seg_fcu], [], [pad_unfl], ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], 0.05
+        )
+        assert comps_unfl == 2, (
+            f"Codex R2 B4a: unflashed In1.Cu annulus must NOT credit connection! comps={comps_unfl}"
+        )
     finally:
         clearance_ledger._min_clearance = saved_min
     print("PASS test_codex_r1_blockers_and_majors")

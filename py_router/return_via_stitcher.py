@@ -1312,7 +1312,7 @@ def stitch_return_vias(
         for _sg in _segs:
             if _sg.layer not in _sv_ls:
                 continue
-            _r = _vr + (_sg.width or 0.2) / 2.0 + 0.05
+            _r = _vr + (_sg.width or 0.2) / 2.0 + 1e-4
             if _pt_seg_d_rv(_sv.x, _sv.y, _sg.start_x, _sg.start_y, _sg.end_x, _sg.end_y) <= _r:
                 _hit_ls.add(_sg.layer)
                 if len(_hit_ls) >= 2:
@@ -1320,7 +1320,7 @@ def stitch_return_vias(
         for _pad in (getattr(norm_pcb, "pads_by_net", None) or {}).get(_sv.net_id, ()):
             if getattr(_pad, "pad_type", "") == "np_thru_hole":
                 continue
-            if point_to_pad_distance(_sv.x, _sv.y, _pad) <= _vr + 0.05:
+            if point_to_pad_distance(_sv.x, _sv.y, _pad) <= _vr + 1e-4:
                 for _pl in pad_copper_layers(_pad, copper_layers):
                     if _pl in _sv_ls:
                         _hit_ls.add(_pl)

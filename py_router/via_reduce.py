@@ -147,14 +147,16 @@ def _build_net_topology(
                     qx, qy = si.start_x + t * dxi, si.start_y + t * dyi
                     if math.hypot(v.x - qx, v.y - qy) <= vr + hi + tol:
                         splits[i].append(t)
-            # Split at any same-net pad landing on interior of si on this layer (Codex #2 / Blocker 4)
+            # Split at any same-net pad landing on interior of si on this layer (Codex #2 / B4a)
+            from connectivity import pad_unflashed_layers as _bnt_unfl, copper_reaches_pad_hole as _bnt_hole_ok
             for pad in pads:
                 if getattr(pad, "pad_type", "") == "np_thru_hole":
                     continue
-                _p_cu = pad_copper_layers(pad, copper_layers)
-                _on_flashed = layer in _p_cu
-                _is_unflashed_th = (not _on_flashed) and pad_is_plated_through(pad) and (getattr(pad, "drill", 0.0) or 0.0) > 0.0
-                if not _on_flashed and not _is_unflashed_th:
+                _p_unfl = _bnt_unfl(pad, copper_layers)
+                _p_fl = set(pad_copper_layers(pad, copper_layers)) - _p_unfl
+                _on_flashed = layer in _p_fl
+                _is_hole_only = (layer in _p_unfl) or ((not _on_flashed) and pad_is_plated_through(pad) and (getattr(pad, "drill", 0.0) or 0.0) > 0.0)
+                if not _on_flashed and not _is_hole_only:
                     continue
                 t = ((pad.global_x - si.start_x) * dxi + (pad.global_y - si.start_y) * dyi) / L2i
                 if 1e-4 < t < 1.0 - 1e-4:
@@ -162,9 +164,8 @@ def _build_net_topology(
                     if _on_flashed:
                         if point_to_pad_distance(qx, qy, pad) <= hi + 1e-4:
                             splits[i].append(t)
-                    else:
-                        if math.hypot(qx - pad.global_x, qy - pad.global_y) <= (getattr(pad, "drill", 0.0) or 0.0) / 2.0 + hi + 1e-4:
-                            splits[i].append(t)
+                    elif _bnt_hole_ok(qx, qy, hi + 1e-4, pad):
+                        splits[i].append(t)
 
         for i, si in enumerate(lsegs):
             ts = sorted(splits[i])
@@ -351,29 +352,34 @@ def _build_net_topology(
     for pad in pads:
         if getattr(pad, "pad_type", "") == "np_thru_hole":
             continue
-        p_layers = pad_copper_layers(pad, copper_layers)
+        from connectivity import pad_unflashed_layers as _pb_unfl, copper_reaches_pad_hole as _pb_hole_ok
+        from kicad_parser import pad_drill_capsule as _pb_drill_cap
+        from geometry_utils import segment_to_segment_distance as _pb_s2s
+        _unfl_ls = _pb_unfl(pad, copper_layers)
+        p_layers = set(pad_copper_layers(pad, copper_layers)) - _unfl_ls
         is_th = pad_is_plated_through(pad)
         _p_dr_r = (getattr(pad, "drill", 0.0) or 0.0) / 2.0
         if not p_layers and not (is_th and _p_dr_r > 0.0):
             continue
         if is_th:
             hit_all: Set[int] = set()
+            _cap_a, _cap_b, _cap_r = _pb_drill_cap(pad)
             for layer in copper_layers:
                 _is_fl = layer in p_layers
-                if not _is_fl and _p_dr_r <= 0.0:
+                if not _is_fl and _cap_r <= 0.0:
                     continue
                 for vid, px, py, hw in v_by_layer.get(layer, ()):
                     if _is_fl:
                         if point_to_pad_distance(px, py, pad) <= hw + 1e-4:
                             hit_all.add(vid)
-                    elif math.hypot(px - pad.global_x, py - pad.global_y) <= _p_dr_r + hw + 1e-4:
+                    elif _pb_hole_ok(px, py, hw + 1e-4, pad):
                         hit_all.add(vid)
                 for u_id, v_id, x0, y0, x1, y1, hw in sub_by_layer.get(layer, ()):
                     if u_id not in hit_all and v_id not in hit_all:
                         if _is_fl:
                             if segment_pad_gap(x0, y0, x1, y1, pad) <= hw + 1e-4:
                                 hit_all.add(u_id)
-                        elif point_to_segment_distance(pad.global_x, pad.global_y, x0, y0, x1, y1) <= _p_dr_r + hw + 1e-4:
+                        elif _pb_s2s(x0, y0, x1, y1, _cap_a[0], _cap_a[1], _cap_b[0], _cap_b[1]) <= _cap_r + hw + 1e-4:
                             hit_all.add(u_id)
             _star_bridge(hit_all)
         else:
@@ -2195,8 +2201,12 @@ def _fast_net_components(
                 ) <= r:
                     _union(np_ + i, np_ + j)
 
-    # 2. Via-segment and via-pad contacts restricted to via_copper_layers
-    pad_ls_cache = [set(pad_copper_layers(pd, copper_layers)) for pd in active_pads]
+    # 2. Via-segment and via-pad contacts restricted to via_copper_layers & flashed/hole-only pad layers (B4a)
+    from connectivity import pad_unflashed_layers as _fnc_unfl, copper_reaches_pad_hole as _fnc_hole_ok
+    from kicad_parser import pad_is_plated_through as _fnc_is_th, pad_drill_capsule as _fnc_drill_cap
+    from geometry_utils import segment_to_segment_distance as _fnc_s2s
+    pad_unfl_cache = [_fnc_unfl(pd, copper_layers) for pd in active_pads]
+    pad_ls_cache = [set(pad_copper_layers(pd, copper_layers)) - pad_unfl_cache[i] for i, pd in enumerate(active_pads)]
     for k, v in enumerate(vias):
         v_ls = set(via_copper_layers(v, copper_layers))
         vr = (getattr(v, "size", 0.6) or 0.6) / 2.0
@@ -2212,29 +2222,28 @@ def _fast_net_components(
                             v.x, v.y, s.start_x, s.start_y, s.end_x, s.end_y
                         ) <= vr + (s.width or 0.2) / 2.0 + tol:
                             _union(np_ + ns + k, np_ + i)
-        from kicad_parser import pad_is_plated_through as _fnc_is_th
         for p_i, pd in enumerate(active_pads):
             if v_ls & pad_ls_cache[p_i]:
                 if point_to_pad_distance(v.x, v.y, pd) <= vr + 1e-4:
                     _union(np_ + ns + k, p_i)
             elif _fnc_is_th(pd) and (getattr(pd, "drill", 0.0) or 0.0) > 0.0:
-                if math.hypot(v.x - pd.global_x, v.y - pd.global_y) <= vr + (getattr(pd, "drill", 0.0) or 0.0) / 2.0 + 1e-4:
+                if _fnc_hole_ok(v.x, v.y, vr + 1e-4, pd):
                     _union(np_ + ns + k, p_i)
 
-    # 3. Pad-segment physical copper contacts (<= hw + 1e-4 on flashed layers, hole on unflashed TH)
-    from kicad_parser import pad_is_plated_through as _fnc_is_th2
+    # 3. Pad-segment physical copper contacts (<= hw + 1e-4 flashed; drill capsule on unflashed TH)
     for p_i, pd in enumerate(active_pads):
         pls = pad_ls_cache[p_i]
-        is_th_p = _fnc_is_th2(pd)
+        is_th_p = _fnc_is_th(pd)
         dr_r = (getattr(pd, "drill", 0.0) or 0.0) / 2.0
         if not pls and not (is_th_p and dr_r > 0.0):
             continue
-        pr = max(getattr(pd, "size_x", 0.0) or 0.0, getattr(pd, "size_y", 0.0) or 0.0, dr_r * 2.0) / 2.0 + 0.35
+        _ca, _cb, _cr = _fnc_drill_cap(pd) if (is_th_p and dr_r > 0.0) else ((pd.global_x, pd.global_y), (pd.global_x, pd.global_y), 0.0)
+        pr = max(getattr(pd, "size_x", 0.0) or 0.0, getattr(pd, "size_y", 0.0) or 0.0, _cr * 2.0) / 2.0 + math.hypot(_cb[0] - _ca[0], _cb[1] - _ca[1]) / 2.0 + 0.35
         gx0 = int(math.floor((pd.global_x - pr) / cell))
         gx1 = int(math.floor((pd.global_x + pr) / cell))
         gy0 = int(math.floor((pd.global_y - pr) / cell))
         gy1 = int(math.floor((pd.global_y + pr) / cell))
-        scan_ls = copper_layers if (is_th_p and dr_r > 0.0) else pls
+        scan_ls = copper_layers if (is_th_p and _cr > 0.0) else pls
         for L in scan_ls:
             is_fl = L in pls
             for gx in range(gx0, gx1 + 1):
@@ -2249,9 +2258,10 @@ def _fast_net_components(
                                 s.start_x, s.start_y, s.end_x, s.end_y, pd
                             ) <= hw + 1e-4:
                                 _union(p_i, np_ + i)
-                        elif point_to_segment_distance(
-                            pd.global_x, pd.global_y, s.start_x, s.start_y, s.end_x, s.end_y
-                        ) <= dr_r + hw + 1e-4:
+                        elif _fnc_s2s(
+                            s.start_x, s.start_y, s.end_x, s.end_y,
+                            _ca[0], _ca[1], _cb[0], _cb[1],
+                        ) <= _cr + hw + 1e-4:
                             _union(p_i, np_ + i)
 
     comps: Dict[int, Tuple[List, List[Segment], List]] = {}
@@ -3085,7 +3095,11 @@ def _steiner_zero_via_bridge_cut(
                     # physical copper attachment in a single component (no 0.4mm nominal credit).
                     _b_pc, _b_pl = _fast_net_components(net_segs, net_vias, net_pads, copper_layers, tol)
                     _t_pc, _t_pl = _fast_net_components(trial_segs, trial_vias, net_pads, copper_layers, tol)
-                    if len(_b_pc) == 1 and (len(_t_pc) != 1 or len(_t_pc[0][0]) < len(_b_pc[0][0]) or _t_pl > _b_pl):
+                    if _t_pl > _b_pl:
+                        return False
+                    _b_sets = [frozenset(id(p) for p in pc[0]) for pc in _b_pc]
+                    _t_sets = [frozenset(id(p) for p in pc[0]) for pc in _t_pc]
+                    if not all(any(bs <= ts for ts in _t_sets) for bs in _b_sets):
                         return False
                     after_cyc, after_cu_comps = _build_net_topology(
                         trial_segs, trial_vias, net_pads, copper_layers, tol

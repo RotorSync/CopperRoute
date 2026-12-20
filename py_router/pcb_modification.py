@@ -6418,11 +6418,10 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
     # Preserve pre-descent hole & board-edge clearance floors (Codex Blocker 1):
     # board_edge_clearance==0 means "use nominal track clearance", never descended clearance.
     _eff_edge_clr = max(
+        orig_clearance,
         float(board_edge_clearance or 0.0),
         float((getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config is not None else 0.0),
     )
-    if _eff_edge_clr <= 0.0:
-        _eff_edge_clr = orig_clearance
     _eff_npth_clr = max(orig_clearance, _HOP_NPTH_CLR, _hop_res_hole_clr(pcb_data, config))
 
     # Descend ONLY the Default netclass clearance via clearance_ledger when
@@ -6504,12 +6503,27 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         s_req = max(clearance, s_nc)
         if config is not None and hasattr(config, 'layer_clearance'):
             s_req = max(s_req, float(config.layer_clearance(layer, s_req) or s_req))
+        _rules_pour = getattr(config, 'rules', None) if config is not None else None
         for poly, holes, (px0, py0, px1, py1), z_clr, z_nid in polys:
             z_nc = (
                 float((net_clearances or {}).get(z_nid, clearance) or clearance)
                 if z_nid is not None else clearance
             )
-            pad_m = (s.width or 0.0) / 2.0 + max(s_req, z_clr, z_nc)
+            _req_p = max(s_req, z_clr, z_nc)
+            if (_rules_pour is not None and z_nid is not None
+                    and hasattr(_rules_pour, 'resolve') and hasattr(_rules_pour, 'item_for_net')):
+                try:
+                    _zr_c = _rules_pour.resolve(
+                        'clearance',
+                        _rules_pour.item_for_net(s.net_id, 'track', layer),
+                        _rules_pour.item_for_net(z_nid, 'zone', layer),
+                        layer,
+                    )
+                    if _zr_c is not None and _zr_c.min is not None:
+                        _req_p = max(_req_p, float(_zr_c.min))
+                except Exception:
+                    return True
+            pad_m = (s.width or 0.0) / 2.0 + _req_p
             if sx1 + pad_m < px0 or sx0 - pad_m > px1 or sy1 + pad_m < py0 or sy0 - pad_m > py1:
                 continue
             if (_pt_in_filled_zone(s.start_x, s.start_y, poly, holes)
