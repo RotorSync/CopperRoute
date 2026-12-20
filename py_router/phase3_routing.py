@@ -1289,7 +1289,7 @@ def try_phase3_ripup(
             net_id not in _ripped_ids_now
             and _orig_failed_pads_n > 0
             and _prev_routed_pads is not None
-            and len(_prev_routed_pads) > 2
+            and len(_prev_routed_pads) >= 20
             and len(completed_result.get('new_segments') or ()) > len(lm_segments)
         )
         tap_input = dict(completed_result)

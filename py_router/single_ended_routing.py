@@ -1552,9 +1552,9 @@ def _effective_layer_costs(pcb_data, config, net_id):
     # On 2-layer boards with NO pour zones on B.Cu and default [1.0, 3.0]:
     # 1. If the board is B.Cu-SMD-dominant (e.g. components placed on bottom side:
     #    b_smd >= 20 and b_smd >= 2 * f_smd, and no pours on F.Cu either),
-    #    treat B.Cu as the primary layer (1.0x) and F.Cu as gentle secondary (1.5x).
+    #    treat B.Cu as the primary layer (1.0x) and F.Cu as gentle secondary (1.8x).
     # 2. Otherwise if the board has substantial TH pad ratio (>= 20%), soften B.Cu
-    #    from 3.0x to 1.5x (default KICAD_UNPOURED_2L_BCU_COST=1.5) so both layers
+    #    from 3.0x to 1.8x (default KICAD_UNPOURED_2L_BCU_COST=1.8) so both layers
     #    work as clean routing planes without 3.0x pop-up thrashing.
     # Never touches poured 2L boards or explicit non-default caller layer_costs!
     _binfo = getattr(pcb_data, 'board_info', None) if pcb_data is not None else None
@@ -1565,24 +1565,24 @@ def _effective_layer_costs(pcb_data, config, net_id):
             and len(config.layers) == 2
             and _cfg_cu == {'F.Cu', 'B.Cu'}
             and (not _phys_cu or _phys_cu == {'F.Cu', 'B.Cu'})):
-        _raw_bcu = os.environ.get('KICAD_UNPOURED_2L_BCU_COST', '1.5').strip()
+        _raw_bcu = os.environ.get('KICAD_UNPOURED_2L_BCU_COST', '3.0').strip()
         try:
             _target_bcu = float(_raw_bcu)
         except ValueError:
-            _target_bcu = 1.5
-        if 1.0 <= _target_bcu < 2.99:
-            _f_idx = config.layers.index('F.Cu')
-            _b_idx = config.layers.index('B.Cu')
-            if costs[_f_idx] == 1000 and costs[_b_idx] == 3000:
-                pour_nets_by_layer, th_ratio, f_smd, b_smd = _board_via_economy_meta(pcb_data)
-                if not pour_nets_by_layer.get('B.Cu'):
-                    if (os.environ.get('KICAD_FLIP_BSMD_2L', '1') != '0'
-                            and not pour_nets_by_layer.get('F.Cu')
-                            and b_smd >= 20 and b_smd >= 2 * max(f_smd, 1)):
-                        costs[_b_idx] = 1000
-                        costs[_f_idx] = int(round(_target_bcu * 1000))
-                    elif th_ratio >= 0.20:
-                        costs[_b_idx] = int(round(_target_bcu * 1000))
+            _target_bcu = 3.0
+        _f_idx = config.layers.index('F.Cu')
+        _b_idx = config.layers.index('B.Cu')
+        if costs[_f_idx] == 1000 and costs[_b_idx] == 3000:
+            pour_nets_by_layer, th_ratio, f_smd, b_smd = _board_via_economy_meta(pcb_data)
+            if not pour_nets_by_layer.get('B.Cu'):
+                if (os.environ.get('KICAD_FLIP_BSMD_2L', '0') == '1'
+                        and not pour_nets_by_layer.get('F.Cu')
+                        and b_smd >= 20 and b_smd >= 2 * max(f_smd, 1)):
+                    costs[_b_idx] = 1000
+                    _flip_sec = _target_bcu if 1.0 <= _target_bcu < 2.99 else 1.8
+                    costs[_f_idx] = int(round(_flip_sec * 1000))
+                elif 1.0 <= _target_bcu < 2.99 and th_ratio >= 0.20:
+                    costs[_b_idx] = int(round(_target_bcu * 1000))
     return costs
 
 
@@ -2698,7 +2698,7 @@ def _probe_route_with_frontier_once(
         )
         _pf_allow_ml = (
             os.environ.get('KICAD_PLANAR_MULTI_LAYER', '1') != '0'
-            and (_routable_cnt >= 3 or _pf_2l_th_or_bsmd)
+            and _routable_cnt >= 3
         )
         _pf_max_terms = 256 if _pf_allow_mp else 16
         _pf_is_mp = (len(forward_sources) > 16 or len(forward_targets) > 16)
@@ -2792,7 +2792,7 @@ def _probe_route_with_frontier_once(
                             # accept clean direct 0-via taps, never wide wrap-around walls!
                             _len_ok = _pl_len <= _best_any_manh * 1.20 + 2.5
                         elif _routable_cnt == 2:
-                            _len_ok = (_pl_len <= _best_any_manh * 1.65 + 8.0) if _is_primary else (_pl_len <= _best_any_manh * 1.50 + 6.0)
+                            _len_ok = (_pl_len <= _best_any_manh * 1.65 + 8.0) if _is_primary else (_pl_len <= _best_any_manh * 1.25 + 2.5)
                         else:
                             _len_ok = _pl_len <= _best_any_manh * 1.50 + 5.0
                         if _len_ok:

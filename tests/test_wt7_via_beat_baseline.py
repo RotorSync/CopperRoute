@@ -77,58 +77,66 @@ def test_unpoured_2l_adaptive_layer_costs_and_safety_gates():
         _add_pad(pcb_th, "J1", str(i + 1), 1, 10.0 + i * 2.54, 10.0, 1.4, 1.4,
                  drill=0.8, layers=("*.Cu",), pad_type="thru_hole")
     cfg_def = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0])
-    lc_th = _effective_layer_costs(pcb_th, cfg_def, 1)
-    assert lc_th[0] == 1000 and 1000 < lc_th[1] < 3000, f"Expected softened B.Cu on unpoured TH 2L: {lc_th}"
+    # Default keeps [1000, 3000] to prevent routing-time TH box-ins; opt-in env softens B.Cu
+    assert _effective_layer_costs(pcb_th, cfg_def, 1) == [1000, 3000]
+    os.environ["KICAD_UNPOURED_2L_BCU_COST"] = "1.8"
+    os.environ["KICAD_FLIP_BSMD_2L"] = "1"
+    try:
+        lc_th = _effective_layer_costs(pcb_th, cfg_def, 1)
+        assert lc_th[0] == 1000 and 1000 < lc_th[1] < 3000, f"Expected softened B.Cu on unpoured TH 2L: {lc_th}"
 
-    # 2. Poured 2L board (GND pour on B.Cu) -> MUST NOT soften B.Cu!
-    pcb_poured = _make_board(("F.Cu", "B.Cu"))
-    _add_net(pcb_poured, 1, "SIG1")
-    _add_net(pcb_poured, 2, "GND")
-    for i in range(6):
-        _add_pad(pcb_poured, "J1", str(i + 1), 1, 10.0 + i * 2.54, 10.0, 1.4, 1.4,
-                 drill=0.8, layers=("*.Cu",), pad_type="thru_hole")
-    pcb_poured.zones.append(Zone(
-        net_id=2, net_name="GND", layer="B.Cu",
-        polygon=[(0.0, 0.0), (80.0, 0.0), (80.0, 60.0), (0.0, 60.0)],
-        clearance=0.2,
-    ))
-    lc_poured = _effective_layer_costs(pcb_poured, cfg_def, 1)
-    assert lc_poured == [1000, 3000], f"Poured 2L board must keep [1000, 3000]: {lc_poured}"
+        # 2. Poured 2L board (GND pour on B.Cu) -> MUST NOT soften B.Cu!
+        pcb_poured = _make_board(("F.Cu", "B.Cu"))
+        _add_net(pcb_poured, 1, "SIG1")
+        _add_net(pcb_poured, 2, "GND")
+        for i in range(6):
+            _add_pad(pcb_poured, "J1", str(i + 1), 1, 10.0 + i * 2.54, 10.0, 1.4, 1.4,
+                     drill=0.8, layers=("*.Cu",), pad_type="thru_hole")
+        pcb_poured.zones.append(Zone(
+            net_id=2, net_name="GND", layer="B.Cu",
+            polygon=[(0.0, 0.0), (80.0, 0.0), (80.0, 60.0), (0.0, 60.0)],
+            clearance=0.2,
+        ))
+        lc_poured = _effective_layer_costs(pcb_poured, cfg_def, 1)
+        assert lc_poured == [1000, 3000], f"Poured 2L board must keep [1000, 3000]: {lc_poured}"
 
-    # 3. Explicit non-default caller layer_costs (e.g. [1.0, 8.0] or [1.0, -1]) -> untouched!
-    cfg_exp = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 8.0])
-    assert _effective_layer_costs(pcb_th, cfg_exp, 1) == [1000, 8000]
-    cfg_forb = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, -1.0])
-    assert _effective_layer_costs(pcb_th, cfg_forb, 1)[1] < 0
+        # 3. Explicit non-default caller layer_costs (e.g. [1.0, 8.0] or [1.0, -1]) -> untouched!
+        cfg_exp = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 8.0])
+        assert _effective_layer_costs(pcb_th, cfg_exp, 1) == [1000, 8000]
+        cfg_forb = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, -1.0])
+        assert _effective_layer_costs(pcb_th, cfg_forb, 1)[1] < 0
 
-    # 4. Unpoured 2L B.Cu-SMD-dominant board (>=20 B_SMD, 0 F_SMD) -> flips primary to B.Cu!
-    pcb_bsmd = _make_board(("F.Cu", "B.Cu"))
-    _add_net(pcb_bsmd, 1, "SIG1")
-    for i in range(24):
-        _add_pad(pcb_bsmd, "U1", str(i + 1), 1, 10.0 + (i % 8) * 2.0, 10.0 + (i // 8) * 4.0,
-                 0.8, 0.8, layers=("B.Cu",), pad_type="smd")
-    lc_bsmd = _effective_layer_costs(pcb_bsmd, cfg_def, 1)
-    assert lc_bsmd[1] == 1000 and 1000 < lc_bsmd[0] < 3000, f"Expected flipped B.Cu primary: {lc_bsmd}"
+        # 4. Unpoured 2L B.Cu-SMD-dominant board (>=20 B_SMD, 0 F_SMD) -> flips primary to B.Cu!
+        pcb_bsmd = _make_board(("F.Cu", "B.Cu"))
+        _add_net(pcb_bsmd, 1, "SIG1")
+        for i in range(24):
+            _add_pad(pcb_bsmd, "U1", str(i + 1), 1, 10.0 + (i % 8) * 2.0, 10.0 + (i // 8) * 4.0,
+                     0.8, 0.8, layers=("B.Cu",), pad_type="smd")
+        lc_bsmd = _effective_layer_costs(pcb_bsmd, cfg_def, 1)
+        assert lc_bsmd[1] == 1000 and 1000 < lc_bsmd[0] < 3000, f"Expected flipped B.Cu primary: {lc_bsmd}"
 
-    # 5. Pure F.Cu SMD board (0% TH, 0 B_SMD) -> stays [1000, 3000]!
-    pcb_fsmd = _make_board(("F.Cu", "B.Cu"))
-    _add_net(pcb_fsmd, 1, "SIG1")
-    for i in range(10):
-        _add_pad(pcb_fsmd, "U1", str(i + 1), 1, 10.0 + i * 2.0, 10.0,
-                 0.8, 0.8, layers=("F.Cu",), pad_type="smd")
-    lc_fsmd = _effective_layer_costs(pcb_fsmd, cfg_def, 1)
-    assert lc_fsmd == [1000, 3000], f"Pure F.Cu SMD board should keep [1000, 3000]: {lc_fsmd}"
+        # 5. Pure F.Cu SMD board (0% TH, 0 B_SMD) -> stays [1000, 3000]!
+        pcb_fsmd = _make_board(("F.Cu", "B.Cu"))
+        _add_net(pcb_fsmd, 1, "SIG1")
+        for i in range(10):
+            _add_pad(pcb_fsmd, "U1", str(i + 1), 1, 10.0 + i * 2.0, 10.0,
+                     0.8, 0.8, layers=("F.Cu",), pad_type="smd")
+        lc_fsmd = _effective_layer_costs(pcb_fsmd, cfg_def, 1)
+        assert lc_fsmd == [1000, 3000], f"Pure F.Cu SMD board should keep [1000, 3000]: {lc_fsmd}"
 
-    # 6. Codex R1 P2 #8: 4L physical stackup with 2 selected layers ['In1.Cu', 'B.Cu'] -> NEVER rewrite!
-    pcb_4l = _make_board(("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"))
-    _add_net(pcb_4l, 1, "SIG1")
-    for i in range(6):
-        _add_pad(pcb_4l, "J1", str(i + 1), 1, 10.0 + i * 2.54, 10.0, 1.4, 1.4,
-                 drill=0.8, layers=("*.Cu",), pad_type="thru_hole")
-    cfg_sub = GridRouteConfig(layers=["In1.Cu", "B.Cu"], layer_costs=[1.0, 3.0])
-    assert _effective_layer_costs(pcb_4l, cfg_sub, 1) == [1000, 3000], "Must not rewrite non-2L subset!"
-    cfg_sub_fb = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0])
-    assert _effective_layer_costs(pcb_4l, cfg_sub_fb, 1) == [1000, 3000], "Must not rewrite 4L physical board!"
+        # 6. Codex R1 P2 #8: 4L physical stackup with 2 selected layers ['In1.Cu', 'B.Cu'] -> NEVER rewrite!
+        pcb_4l = _make_board(("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"))
+        _add_net(pcb_4l, 1, "SIG1")
+        for i in range(6):
+            _add_pad(pcb_4l, "J1", str(i + 1), 1, 10.0 + i * 2.54, 10.0, 1.4, 1.4,
+                     drill=0.8, layers=("*.Cu",), pad_type="thru_hole")
+        cfg_sub = GridRouteConfig(layers=["In1.Cu", "B.Cu"], layer_costs=[1.0, 3.0])
+        assert _effective_layer_costs(pcb_4l, cfg_sub, 1) == [1000, 3000], "Must not rewrite non-2L subset!"
+        cfg_sub_fb = GridRouteConfig(layers=["F.Cu", "B.Cu"], layer_costs=[1.0, 3.0])
+        assert _effective_layer_costs(pcb_4l, cfg_sub_fb, 1) == [1000, 3000], "Must not rewrite 4L physical board!"
+    finally:
+        os.environ.pop("KICAD_UNPOURED_2L_BCU_COST", None)
+        os.environ.pop("KICAD_FLIP_BSMD_2L", None)
     print("PASS test_unpoured_2l_adaptive_layer_costs_and_safety_gates")
 
 

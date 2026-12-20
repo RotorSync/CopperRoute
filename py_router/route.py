@@ -7917,7 +7917,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rt = 0.0
                 _rec_t0 = time.time()
                 _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 55.0
+                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 90.0
                 for _lap10 in range(3):
                     if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
                         print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
@@ -8047,7 +8047,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rfail, _rt = 0, 0.0
                 _rec_t0 = time.time()
                 _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 55.0
+                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 90.0
                 for _lap10 in range(3):
                     if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
                         print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")

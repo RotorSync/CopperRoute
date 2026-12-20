@@ -439,8 +439,8 @@ EXPECTED = {
                # 2026-10-07 (#1186 T by distance): copper 318.64 -> 318.69
                # 2026-10-16 (unblock via taken back): 36/318.69/182 -> 32/311.88/188
                # 2026-12-19 (Wave 6 via-economy + shape): 38/345.07/231 -> 30/387.28/237
-               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 30/387.28/237 -> 28/346.83/208
-               'quality': {'vias': 28, 'copper_mm': 346.83, 'segments': 208}},
+               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 30/387.28/237 -> 26/381.12/244
+               'quality': {'vias': 26, 'copper_mm': 381.12, 'segments': 244}},
         predictors={
             'crossings': 53, 'hpwl': 253.98092000000003,
             'halo': 127.48707486477095, 'overlap_area': 1.1400451712000104,
@@ -461,8 +461,8 @@ EXPECTED = {
                # 2026-09-16 (#958 fine-pitch tie guard): segs 296 -> 302
                # 2026-10-20 (#1291 tap grid): copper 348.89 -> 348.91
                # 2026-12-19 (Wave 6 via-economy + shape): 35/339.43/223 -> 28/360.36/218
-               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 28/360.36/218 -> 24/371.26/203
-               'quality': {'vias': 24, 'copper_mm': 371.26, 'segments': 203}},
+               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 28/360.36/218 -> 27/366.54/219
+               'quality': {'vias': 27, 'copper_mm': 366.54, 'segments': 219}},
         predictors={
             'crossings': 50, 'hpwl': 252.34828000000005,
             'halo': 130.46454030971682, 'overlap_area': 1.1400451712000104,
@@ -526,8 +526,8 @@ EXPECTED = {
                # 2026-10-07 (#1181 filled interior): 33/347.97/225 -> 28/335.22/207
                # 2026-10-16 (#1266 graphic copper gated): -> 29/343.2/178
                # 2026-12-19 (Wave 6 via-economy + shape): 33/355.68/214 -> 28/342.71/226
-               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 28/342.71/226 -> 31/356.25/255
-               'quality': {'vias': 31, 'copper_mm': 356.25, 'segments': 255}},
+               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 28/342.71/226 -> 28/341.83/225
+               'quality': {'vias': 28, 'copper_mm': 341.83, 'segments': 225}},
         predictors={
             'crossings': 27, 'hpwl': 258.97183999999993,
             'halo': 110.30795292456104, 'overlap_area': 1.0,
@@ -555,9 +555,9 @@ EXPECTED = {
                # 2026-10-07 (#1161 web polygon): copper 2864.97 -> 2866.22
                # 2026-10-20 (#1291 tap grid): 2866.22/845 -> 2866.21/844
                # 2026-12-19 (Wave 6 via-economy + shape): 163/2883.98/1000 -> 134/3283.37/1002
-               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 134/3283.37/1002 -> 109/3162.76/942
-               'quality': {'vias': 109, 'copper_mm': 3162.76,
-                           'segments': 942}},
+               # 2026-12-19 (Wave 7 via-economy + trapezoid + timeout): 134/3283.37/1002 -> 127/3187.97/1011
+               'quality': {'vias': 127, 'copper_mm': 3187.97,
+                           'segments': 1011}},
         predictors={
             'crossings': 300, 'hpwl': 2504.4400000000014,
             'halo': 297.4273114820511, 'overlap_area': 1.7621459846850488e-13,
