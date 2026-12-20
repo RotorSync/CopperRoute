@@ -1352,6 +1352,41 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
         return 0
 
 
+def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
+    """Remap net-id-keyed dicts on `config` by net name for a re-parsed board
+    (KiCad 10 name-only files can assign synthetic net IDs in a different order)."""
+    import dataclasses as _dc_rm
+    if not _dc_rm.is_dataclass(_cfg):
+        return _cfg
+    _src_name = {nid: n.name for nid, n in (_src_pcb.nets or {}).items()}
+    _dst_by_name = {n.name: nid for nid, n in (_dst_pcb.nets or {}).items()}
+    _id_map = {
+        oid: _dst_by_name[nm]
+        for oid, nm in _src_name.items()
+        if nm in _dst_by_name
+    }
+    if all(oid == nid for oid, nid in _id_map.items()):
+        return _cfg
+    _updates = {}
+    for _attr in (
+        'net_layer_widths', 'power_net_widths', 'net_track_widths',
+        'netclass_width_floors', 'net_clearances', 'track_clearances',
+        'net_via_sizes',
+    ):
+        _d = getattr(_cfg, _attr, None)
+        if _d:
+            _updates[_attr] = {_id_map[k]: v for k, v in _d.items() if k in _id_map}
+    _cp = getattr(_cfg, 'coupled_pair_clearances', None)
+    if _cp:
+        _new_cp = {}
+        for _pair, _val in _cp.items():
+            _mapped = [_id_map[k] for k in _pair if k in _id_map]
+            if len(_mapped) == len(_pair):
+                _new_cp[frozenset(_mapped)] = _val
+        _updates['coupled_pair_clearances'] = _new_cp
+    return _dc_rm.replace(_cfg, **_updates) if _updates else _cfg
+
+
 def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
                              results_data, write_model, scope_names, config):
     """Bridge zero-overlap tangent same-net pad pairs AFTER late strict collapse.
@@ -1364,6 +1399,7 @@ def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
     """
     from cleanup_pipeline import _bridge_tangent_pad_pairs
     try:
+        board_cfg = config
         if return_results:
             rd = results_data if results_data is not None else {}
             board = _copy_for_write_model(pcb_data)
@@ -1379,6 +1415,15 @@ def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pktp
             board = _pktp(output_file)
+            board_cfg = _remap_config_for_reparsed_board(config, pcb_data, board)
+            # Re-attach per-net rule keepouts and mounting-hole keepouts onto
+            # the re-parsed CLI board (exact parity with _late_post_collapse_polish).
+            _nk = getattr(pcb_data, '_net_keepouts', None)
+            if _nk:
+                import net_keepouts as _nko_tp
+                _nko_tp.attach(board, list(_nk))
+            from si_enforce import register_mounting_hole_keepouts as _reg_mh_tp
+            _reg_mh_tp(board, board_cfg)
         else:
             return 0
         names = set(scope_names)
@@ -1386,7 +1431,7 @@ def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
         if not scope:
             return 0
         added = []
-        n = _bridge_tangent_pad_pairs(added, board, scope, config)
+        n = _bridge_tangent_pad_pairs(added, board, scope, board_cfg)
         conns = [c for r in added for c in (r.get('new_segments') or [])]
         if not conns:
             return 0
@@ -6892,6 +6937,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   f"KICAD_FINALIZE_ONLY=1 + --skip-routing)")
         except Exception as _e9c:
             print(f"  (pre-finalize checkpoint failed: {_e9c})")
+    _zpairs_all = []
     if (final_reconcile and (not skip_routing or _fin_only)
             and not _ckpt_stop
             and (output_file or return_results)
@@ -7680,19 +7726,29 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             and nid not in _zone_pre9 and len(net.pads) >= 2)
         if _zpairs_all:
             try:
-                from check_connected import check_net_connectivity as _cnc293_pre
-                _pd_pf9 = locals().get('_pd678')
-                if _pd_pf9 is None:
-                    if (not return_results and output_file
-                            and os.path.isfile(output_file)):
-                        from kicad_parser import parse_kicad_pcb as _pk293_pre
-                        _pd_pf9 = _pk293_pre(output_file)
-                    else:
-                        _pd_pf9 = pcb_data
+                from check_connected import (
+                    check_net_connectivity as _cnc293_pre,
+                    net_break_within_outlines as _nbwo293_pre,
+                )
+                # Always grade the freshest post-finalize, post-cap-move board:
+                # on CLI re-parse output_file (written after #666 cap moves);
+                # on GUI grade the live write model (pcb_data).
+                if (not return_results and output_file
+                        and os.path.isfile(output_file)):
+                    from kicad_parser import parse_kicad_pcb as _pk293_pre
+                    _pd_pf9 = _pk293_pre(output_file)
+                else:
+                    _pd_pf9 = pcb_data
+                # Include BOTH active net_ids AND nets skipped as already-routed
+                # at entry (so a previously-connected signal broken by plane
+                # finalize is also caught and enrolled).
                 _scope_names_pf9 = {
                     pcb_data.nets[nid].name for nid in _scope_pre9
                     if nid in pcb_data.nets
                 }
+                for _ar_name, _ar_reason in (locals().get('_already_routed') or ()):
+                    if _ar_name and not str(_ar_reason).startswith('Only'):
+                        _scope_names_pf9.add(_ar_name)
                 _zone_pf9 = {z.net_id for z in pour_zones(_pd_pf9.zones)}
                 _segs_pf9 = {}
                 for _s9 in _pd_pf9.segments:
@@ -7709,9 +7765,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         continue
                     _r9 = _cnc293_pre(
                         _nid9, _segs_pf9.get(_nid9, []),
-                        _vias_pf9.get(_nid9, []), _pads9, [])
+                        _vias_pf9.get(_nid9, []), _pads9, [],
+                        pcb_data=_pd_pf9)
                     if not _r9.get('connected'):
-                        _pf_disc_pre9.append(_net9.name)
+                        _broken293, _dp293 = _nbwo293_pre(_pd_pf9, _r9)
+                        if _broken293:
+                            _pf_disc_pre9.append(_net9.name)
                 _pf_disc_pre9 = sorted(set(_pf_disc_pre9))
             except Exception as _e293_pre:
                 print(f"  (plane-finalize connectivity backstop skipped: {_e293_pre})")
