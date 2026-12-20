@@ -378,6 +378,7 @@ def test_codex_r2_rules_remap_custom_keepout_and_strict_gap():
         memberships={1: frozenset({"HIGH_CLR"}), 2: frozenset({"Default"})},
         net_names={1: "SIG_A", 2: "SIG_B"},
         _cache={"stale": 1},
+        _effective={1: "HIGH_CLR", 2: "Default"},
     )
     cfg = GridRouteConfig(
         track_width=0.25, clearance=0.15, via_size=0.6, via_drill=0.3,
@@ -392,6 +393,7 @@ def test_codex_r2_rules_remap_custom_keepout_and_strict_gap():
     assert rm.rules.memberships == {20: frozenset({"HIGH_CLR"}), 10: frozenset({"Default"})}
     assert rm.rules.net_names == {10: "SIG_B", 20: "SIG_A"}
     assert rm.rules._cache == {} and dr._cache == {"stale": 1}, "Must not mutate caller's shared DesignRules cache"
+    assert rm.rules._effective == {} and dr._effective == {1: "HIGH_CLR", 2: "Default"}, "Must reset _effective without mutating caller"
     assert getattr(dst_pcb, "_protected_net_ids", None) == {20}
 
     # 2. Custom keepout_layer="User.3" preserved during CLI _late_tangent_pad_bridge!
@@ -471,6 +473,11 @@ def test_codex_r2_rules_remap_custom_keepout_and_strict_gap():
         pads_by_net={1: [pa, pb]},
     )
     assert _bridge_tangent_pad_pairs([], pcb_bad, {1}, cfg_bad) == 0
+    class _BrokenRulesObj:
+        def floor(self, *a, **kw):
+            raise RuntimeError("direct rules boom")
+    cfg_bad_rules = GridRouteConfig(track_width=0.25, clearance=0.15, via_size=0.6, via_drill=0.3, grid_step=0.1, layers=["F.Cu", "B.Cu"], rules=_BrokenRulesObj())
+    assert _bridge_tangent_pad_pairs([], pcb_bad, {1}, cfg_bad_rules) == 0
     print("  [ok] Codex R2 rules remap, custom keepout_layer, 0.005mm gap & rule_floors fail-closed verified")
 
 

@@ -1895,12 +1895,21 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                     except Exception:
                         nom_w = default_tw
                 rule_w_floor = 0.0
+                _cfg_rules = getattr(config, 'rules', None)
+                if _cfg_rules is not None:
+                    try:
+                        _direct_tw = _cfg_rules.floor('track_width', net_id, lyr)
+                        if _direct_tw:
+                            rule_w_floor = max(rule_w_floor, float(_direct_tw))
+                    except Exception:
+                        continue  # fail closed if DesignRules.floor raises
                 if hasattr(config, 'rule_floors'):
                     try:
-                        rule_w_floor = float(
+                        _rf_tw = float(
                             (config.rule_floors(net_id, lyr) or {}).get('track_width', 0.0)
                             or 0.0
                         )
+                        rule_w_floor = max(rule_w_floor, _rf_tw)
                     except Exception:
                         continue  # fail closed if rule floor cannot be resolved
 

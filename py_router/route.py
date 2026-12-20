@@ -1416,6 +1416,7 @@ def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
             memberships=_new_mem,
             net_names=_new_names,
             _cache={},
+            _effective={},
         )
     return _dc_rm.replace(_cfg, **_updates) if _updates else _cfg
 
