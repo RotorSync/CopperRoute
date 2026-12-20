@@ -361,13 +361,12 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         self.assertNotEqual(dg1, dg2)
         s1.graphic_ring = None
 
-        # Blocker 4: fast_copper_geom_digest generic-iterable via path includes layers
-        v_a = Via(x=1.0, y=1.0, size=0.4, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
-        v_b = Via(x=1.0, y=1.0, size=0.4, drill=0.2, layers=['F.Cu', 'In1.Cu'], net_id=1)
-        self.assertNotEqual(
-            grid_router.fast_copper_geom_digest((), (v_a,)),
-            grid_router.fast_copper_geom_digest((), (v_b,)),
-        )
+        # Blocker 4: fast_copper_geom_digest generic-iterable via path includes layers (same Via object!)
+        v_same = Via(x=1.0, y=1.0, size=0.4, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+        d_va1 = grid_router.fast_copper_geom_digest((), (v_same,))
+        v_same.layers = ['F.Cu', 'In1.Cu']
+        d_va2 = grid_router.fast_copper_geom_digest((), (v_same,))
+        self.assertNotEqual(d_va1, d_va2)
 
     def test_codex_blockers_overflow_frontier_keepout_and_crossing(self):
         import obstacle_map as om
@@ -440,6 +439,31 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         m_moved = om.build_base_obstacle_map(pcb_k, cfg_on, [])
         self.assertFalse(m_moved.is_blocked(gx, gy, 0))
         self.assertTrue(m_moved.is_blocked(int(round(13.0 / 0.2)), int(round(13.0 / 0.2)), 0))
+
+    def test_route_with_probe_resumable_direct(self):
+        # Exercises ser._probe_route_with_frontier_once directly (both
+        # single-direction _fwd_handle AND bidirectional _fwd_handle/_bwd_handle
+        # probe -> full resume) to guard against unbound locals & checkpoint regressions.
+        obs = grid_router.GridObstacleMap(4)
+        wall = np.array([[20, y, l] for y in range(-25, 26) for l in (0, 1, 2)], dtype=np.int32)
+        obs.add_blocked_cells_batch(wall)
+        router = grid_router.GridRouter(via_cost=1200, h_weight=1.5, turn_cost=400)
+        cfg = GridRouteConfig(
+            grid_step=0.1, track_width=0.15, clearance=0.15, via_size=0.4, via_drill=0.2,
+            layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+            max_iterations=50000, max_probe_iterations=30,
+        )
+        p_sd, it_sd, _, _, _, _, _ = ser._probe_route_with_frontier_once(
+            router, obs, [(0, 0, 0)], [(40, 0, 0)], cfg, single_direction=True,
+        )
+        self.assertIsNotNone(p_sd)
+        self.assertGreater(it_sd, 30)
+        p_bi, it_bi, _, _, _, _, _ = ser._probe_route_with_frontier_once(
+            router, obs, [(0, 0, 0)], [(40, 0, 0)], cfg,
+            single_direction=False, has_attraction=True,
+        )
+        self.assertIsNotNone(p_bi)
+        self.assertGreater(it_bi, 30)
 
     def test_layer_batch_parity_dynamic_and_static(self):
         rng = random.Random(20260809)

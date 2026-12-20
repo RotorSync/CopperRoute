@@ -2888,11 +2888,12 @@ def _probe_route_with_frontier_once(
     # multilayer-only so _route_with_via_unblock's boxed-pad detector is never
     # masked by _planar_iters_spent; total_iterations still accounts for both!)
     _can_resume = hasattr(router, 'start_frontier_search')
+    _dyn_base, _dyn_kw = _dynamic_iterations(config)
     _fwd_handle = None
     _bwd_handle = None
     if _can_resume:
         _fwd_handle = router.start_frontier_search(
-            obstacles, forward_sources, forward_targets, max_iterations,
+            obstacles, forward_sources, forward_targets, _dyn_base,
             track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
             collinear_vias=env_knobs.COLLINEAR_VIAS, **_fwd_dir_kw, **_neck_kw)
         path, _d_fwd, iterations, blocked_cells, _fwd_probe_ex = _fwd_handle.run(
@@ -2960,7 +2961,7 @@ def _probe_route_with_frontier_once(
     # Probe backward direction (bidirectional mode)
     if _can_resume:
         _bwd_handle = router.start_frontier_search(
-            obstacles, forward_targets, forward_sources, max_iterations,
+            obstacles, forward_targets, forward_sources, _dyn_base,
             track_margin=track_margin, via_exclusion_radius=_ver, via_rung=_vrung,
             collinear_vias=env_knobs.COLLINEAR_VIAS, **_bwd_dir_kw, **_neck_kw)
         path, _d_bwd, iterations, blocked_cells, _bwd_probe_ex = _bwd_handle.run(
@@ -4421,9 +4422,12 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 continue
             _ns = round(_pad_min, 4)
             _nd = max(min(vr, _ns - (_fd - _fdr)), _fdr)
-            return (round(_ns, 3), round(_nd, 3))
-        return (round(_pad_ladder[-1]['via_diameter'], 3),
-                round(_pad_ladder[-1]['via_drill'], 3))
+            return (round(_ns, 3), round(_nd, 3)) if _ns < vs - 1e-9 else (round(vs, 3), round(vr, 3))
+        _fd_deep = _pad_ladder[-1]['via_diameter']
+        _fdr_deep = _pad_ladder[-1]['via_drill']
+        if _fd_deep < vs - 1e-9:
+            return (round(_fd_deep, 3), round(_fdr_deep, 3))
+        return (round(vs, 3), round(vr, 3))
 
     via_pairs, seen_dia, seen_eff, escalated_pair = [], set(), set(), set()
     for vd, dr, is_esc in candidates:

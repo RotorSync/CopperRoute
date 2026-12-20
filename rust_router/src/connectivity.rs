@@ -953,13 +953,14 @@ pub fn fast_net_connectivity(
                 break;
             }
             let l_val = ffi::PyDict_GetItem(dict_ptr, l_obj);
-            ffi::Py_DECREF(l_obj);
             if l_val.is_null() {
+                ffi::Py_DECREF(l_obj);
                 ffi::Py_DECREF(item);
                 extract_err = Some(pyo3::exceptions::PyKeyError::new_err("segment layer absent from layer_to_idx"));
                 break;
             }
             let layer = ffi::PyLong_AsLong(l_val) as u8;
+            ffi::Py_DECREF(l_obj);
             let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
             let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
             let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
