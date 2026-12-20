@@ -355,6 +355,125 @@ def test_terminal_escalation_deadline_after_candidate_scan():
     print("  [ok] terminal_geometry_escalation tiny-budget scan returns cleanly")
 
 
+
+
+def test_codex_r2_rules_remap_custom_keepout_and_strict_gap():
+    from design_rules import DesignRules
+    from route import _late_tangent_pad_bridge, _remap_config_for_reparsed_board
+    from cleanup_pipeline import _bridge_tangent_pad_pairs
+
+    # 1. DesignRules + coplanar_net_ids + track_partner_clearances + _protected_net_ids remap
+    src_pcb = PCBData(
+        board_info=BoardInfo(layers={0: "F.Cu", 31: "B.Cu"}, copper_layers=["F.Cu", "B.Cu"], board_bounds=(0, 0, 100, 100)),
+        nets={1: Net(1, "SIG_A"), 2: Net(2, "SIG_B")},
+        footprints={}, segments=[], vias=[], zones=[], pads_by_net={},
+    )
+    src_pcb._protected_net_ids = {1}
+    dst_pcb = PCBData(
+        board_info=BoardInfo(layers={0: "F.Cu", 31: "B.Cu"}, copper_layers=["F.Cu", "B.Cu"], board_bounds=(0, 0, 100, 100)),
+        nets={10: Net(10, "SIG_B"), 20: Net(20, "SIG_A")},
+        footprints={}, segments=[], vias=[], zones=[], pads_by_net={},
+    )
+    dr = DesignRules(
+        memberships={1: frozenset({"HIGH_CLR"}), 2: frozenset({"Default"})},
+        net_names={1: "SIG_A", 2: "SIG_B"},
+        _cache={"stale": 1},
+    )
+    cfg = GridRouteConfig(
+        track_width=0.25, clearance=0.15, via_size=0.6, via_drill=0.3,
+        grid_step=0.1, layers=["F.Cu", "B.Cu"],
+        coplanar_net_ids={1},
+        track_partner_clearances={frozenset({1, 2}): 0.42},
+        rules=dr,
+    )
+    rm = _remap_config_for_reparsed_board(cfg, src_pcb, dst_pcb)
+    assert rm.coplanar_net_ids == {20}, rm.coplanar_net_ids
+    assert rm.track_partner_clearances == {frozenset({20, 10}): 0.42}, rm.track_partner_clearances
+    assert rm.rules.memberships == {20: frozenset({"HIGH_CLR"}), 10: frozenset({"Default"})}
+    assert rm.rules.net_names == {10: "SIG_B", 20: "SIG_A"}
+    assert rm.rules._cache == {} and dr._cache == {"stale": 1}, "Must not mutate caller's shared DesignRules cache"
+    assert getattr(dst_pcb, "_protected_net_ids", None) == {20}
+
+    # 2. Custom keepout_layer="User.3" preserved during CLI _late_tangent_pad_bridge!
+    board_user3 = """(kicad_pcb (version 20240108) (generator "test")
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+    (40 "User.3" user)
+  )
+  (net 0 "")
+  (net 1 "GND")
+  (gr_rect (start 0 0) (end 40 40) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+  (gr_poly (pts (xy 18 18) (xy 22 18) (xy 22 23) (xy 18 23)) (stroke (width 0.1) (type solid)) (fill yes) (layer "User.3"))
+  (footprint "FP1" (layer "F.Cu") (at 20 20)
+    (property "Reference" "U1")
+    (pad "1" smd rect (at 0 0) (size 0.6 0.8) (layers "F.Cu") (net 1 "GND"))
+  )
+  (footprint "FP2" (layer "F.Cu") (at 20 20.8)
+    (property "Reference" "U2")
+    (pad "1" smd rect (at 0 0) (size 0.6 0.8) (layers "F.Cu") (net 1 "GND"))
+  )
+)
+"""
+    with tempfile.TemporaryDirectory() as td:
+        out_f = os.path.join(td, "u3.kicad_pcb")
+        with open(out_f, "w", encoding="utf-8") as f:
+            f.write(board_user3)
+        from kicad_parser import parse_kicad_pcb
+        pcb_u3 = parse_kicad_pcb(out_f, keepout_layer="User.3")
+        cfg_u3 = GridRouteConfig(
+            track_width=0.25, clearance=0.15, via_size=0.6, via_drill=0.3,
+            grid_step=0.1, layers=["F.Cu", "B.Cu"],
+            keepout_enabled=True, keepout_layer="User.3",
+        )
+        # Keepout polygon on User.3 covers (18..22, 18..23): must parse via keepout_layer="User.3"
+        assert len(getattr(pcb_u3, "keepout_zones", ())) >= 1
+        # Verify _late_tangent_pad_bridge forwards keepout_layer="User.3" to parse_kicad_pcb
+        # (and returns 0 if keepout blocks it, or runs cleanly without dropping User.3)
+        _seen_kl = []
+        import kicad_parser as _kp_mod
+        _orig_parse = _kp_mod.parse_kicad_pcb
+        def _spy_parse(*a, **kw):
+            _seen_kl.append(kw.get("keepout_layer"))
+            return _orig_parse(*a, **kw)
+        _kp_mod.parse_kicad_pcb = _spy_parse
+        try:
+            _late_tangent_pad_bridge(pcb_u3, out_f, False, None, None, {"GND"}, cfg_u3)
+        finally:
+            _kp_mod.parse_kicad_pcb = _orig_parse
+        assert _seen_kl == ["User.3"], _seen_kl
+
+    # 3. 0.005mm air gap between track and pad must NOT be credited as connected
+    pa = _make_pad("G1", 1, 10.0, 10.0, 1, sx=0.6, sy=0.8, layers=["F.Cu"])
+    pb = _make_pad("G2", 1, 10.0, 10.8, 1, sx=0.6, sy=0.8, layers=["F.Cu"])
+    # Track touches pa (10.0, 10.0), stops at y=10.270 (cap edge = 10.270 + 0.125 = 10.395,
+    # 0.005mm short of pb's top edge at y=10.400!) -> MUST NOT union pa and pb!
+    gap_seg = Segment(start_x=10.0, start_y=10.0, end_x=10.0, end_y=10.270, width=0.25, layer="F.Cu", net_id=1)
+    pcb_gap = PCBData(
+        board_info=BoardInfo(layers={0: "F.Cu", 31: "B.Cu"}, copper_layers=["F.Cu", "B.Cu"], board_bounds=(0, 0, 50, 50)),
+        nets={1: Net(1, "GND")}, footprints={}, segments=[gap_seg], vias=[], zones=[],
+        pads_by_net={1: [pa, pb]},
+    )
+    res_gap = []
+    n_gap = _bridge_tangent_pad_pairs(res_gap, pcb_gap, {1}, cfg)
+    assert n_gap == 1, f"0.005mm air gap must NOT suppress tangent bridge, got {n_gap}"
+
+    # 4. rule_floors exception fails closed (skips layer instead of substituting 0.0)
+    class _BrokenRulesCfg(GridRouteConfig):
+        def rule_floors(self, nid, layer=None):
+            raise RuntimeError("boom")
+    cfg_bad = _BrokenRulesCfg(track_width=0.25, clearance=0.15, via_size=0.6, via_drill=0.3, grid_step=0.1, layers=["F.Cu", "B.Cu"])
+    pcb_bad = PCBData(
+        board_info=BoardInfo(layers={0: "F.Cu", 31: "B.Cu"}, copper_layers=["F.Cu", "B.Cu"], board_bounds=(0, 0, 50, 50)),
+        nets={1: Net(1, "GND")}, footprints={}, segments=[], vias=[], zones=[],
+        pads_by_net={1: [pa, pb]},
+    )
+    assert _bridge_tangent_pad_pairs([], pcb_bad, {1}, cfg_bad) == 0
+    print("  [ok] Codex R2 rules remap, custom keepout_layer, 0.005mm gap & rule_floors fail-closed verified")
+
+
 if __name__ == "__main__":
     test_fast_ladder_generous_first_wide_and_tight()
     test_tangent_bridge_core_and_cross_net_collision()
@@ -362,4 +481,5 @@ if __name__ == "__main__":
     test_late_tangent_bridge_cli_remap_and_keepout()
     test_batch_route_plane_finalize_disabled_no_unbound_local()
     test_terminal_escalation_deadline_after_candidate_scan()
+    test_codex_r2_rules_remap_custom_keepout_and_strict_gap()
     print("\nALL WT8 HARD COMPLETION BEHAVIORAL TESTS PASSED!")

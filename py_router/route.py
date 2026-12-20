@@ -1353,11 +1353,11 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
 
 
 def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
-    """Remap net-id-keyed dicts on `config` by net name for a re-parsed board
-    (KiCad 10 name-only files can assign synthetic net IDs in a different order)."""
+    """Remap net-id-keyed dicts, sets, pair maps, and DesignRules on `config`
+    by net name for a re-parsed board (KiCad 10 name-only files can assign
+    synthetic net IDs in a different order). Also mirrors any explicit
+    `_protected_net_ids` onto `_dst_pcb` in the reparsed ID space."""
     import dataclasses as _dc_rm
-    if not _dc_rm.is_dataclass(_cfg):
-        return _cfg
     _src_name = {nid: n.name for nid, n in (_src_pcb.nets or {}).items()}
     _dst_by_name = {n.name: nid for nid, n in (_dst_pcb.nets or {}).items()}
     _id_map = {
@@ -1365,7 +1365,18 @@ def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
         for oid, nm in _src_name.items()
         if nm in _dst_by_name
     }
-    if all(oid == nid for oid, nid in _id_map.items()):
+    _src_prot = getattr(_src_pcb, '_protected_net_ids', None)
+    if _src_prot:
+        _dst_pcb._protected_net_ids = {
+            _id_map[k] for k in _src_prot if k in _id_map
+        }
+    if not _dc_rm.is_dataclass(_cfg):
+        return _cfg
+    _ids_unchanged = (
+        len(_id_map) == len(_src_name)
+        and all(oid == nid for oid, nid in _id_map.items())
+    )
+    if _ids_unchanged:
         return _cfg
     _updates = {}
     for _attr in (
@@ -1376,14 +1387,36 @@ def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
         _d = getattr(_cfg, _attr, None)
         if _d:
             _updates[_attr] = {_id_map[k]: v for k, v in _d.items() if k in _id_map}
-    _cp = getattr(_cfg, 'coupled_pair_clearances', None)
-    if _cp:
-        _new_cp = {}
-        for _pair, _val in _cp.items():
-            _mapped = [_id_map[k] for k in _pair if k in _id_map]
-            if len(_mapped) == len(_pair):
-                _new_cp[frozenset(_mapped)] = _val
-        _updates['coupled_pair_clearances'] = _new_cp
+    for _set_attr in ('coplanar_net_ids', 'protected_net_ids'):
+        if hasattr(_cfg, _set_attr):
+            _s = getattr(_cfg, _set_attr, None)
+            if _s:
+                _updates[_set_attr] = type(_s)(_id_map[k] for k in _s if k in _id_map)
+    for _pair_attr in ('coupled_pair_clearances', 'track_partner_clearances'):
+        _pm = getattr(_cfg, _pair_attr, None)
+        if _pm:
+            _new_pm = {}
+            for _pair, _val in _pm.items():
+                _mapped = [_id_map[k] for k in _pair if k in _id_map]
+                if len(_mapped) == len(_pair):
+                    _new_pm[frozenset(_mapped)] = _val
+            _updates[_pair_attr] = _new_pm
+    _rules = getattr(_cfg, 'rules', None)
+    if _rules is not None and _dc_rm.is_dataclass(_rules):
+        _new_mem = {
+            _id_map[k]: v
+            for k, v in (getattr(_rules, 'memberships', None) or {}).items()
+            if k in _id_map
+        }
+        _new_names = {
+            nid: n.name for nid, n in (_dst_pcb.nets or {}).items()
+        }
+        _updates['rules'] = _dc_rm.replace(
+            _rules,
+            memberships=_new_mem,
+            net_names=_new_names,
+            _cache={},
+        )
     return _dc_rm.replace(_cfg, **_updates) if _updates else _cfg
 
 
@@ -1414,7 +1447,8 @@ def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
                               for v in (r.get('new_vias') or [])]
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pktp
-            board = _pktp(output_file)
+            _kl_tp = getattr(config, 'keepout_layer', None) or 'User.2'
+            board = _pktp(output_file, keepout_layer=_kl_tp)
             board_cfg = _remap_config_for_reparsed_board(config, pcb_data, board)
             # Re-attach per-net rule keepouts and mounting-hole keepouts onto
             # the re-parsed CLI board (exact parity with _late_post_collapse_polish).

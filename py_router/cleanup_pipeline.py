@@ -1819,7 +1819,7 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                     continue
                 if _find(n_pads + si) == _find(n_pads + sj):
                     continue
-                tol_ss = 0.5 * (s1.width + s2.width) + 0.01
+                tol_ss = 0.5 * (s1.width + s2.width) + 1e-4
                 if (max(s1.start_x, s1.end_x) + tol_ss < min(s2.start_x, s2.end_x)
                         or max(s2.start_x, s2.end_x) + tol_ss < min(s1.start_x, s1.end_x)
                         or max(s1.start_y, s1.end_y) + tol_ss < min(s2.start_y, s2.end_y)
@@ -1831,10 +1831,10 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                         or point_to_segment_distance(s2.end_x, s2.end_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss):
                     _union(n_pads + si, n_pads + sj)
 
-        # Segment-to-pad via exact segment_pad_gap
+        # Segment-to-pad via exact segment_pad_gap (physical copper contact)
         for si, s in enumerate(net_segs):
             node_s = n_pads + si
-            sr = 0.5 * s.width + 0.01
+            sr = 0.5 * s.width + 1e-4
             sx0 = min(s.start_x, s.end_x) - sr
             sx1 = max(s.start_x, s.end_x) + sr
             sy0 = min(s.start_y, s.end_y) - sr
@@ -1852,7 +1852,7 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
         # Via-to-pad and via-to-segment (strictly layer-aware via via_on_layer)
         for vi, v in enumerate(net_vias):
             node_v = n_pads + n_segs + vi
-            vr = 0.5 * (getattr(v, 'size', 0.4) or 0.4) + 0.01
+            vr = 0.5 * (getattr(v, 'size', 0.4) or 0.4) + 1e-4
             for pi_idx, p in enumerate(pads):
                 if (abs(v.x - p.global_x) <= pad_rad[pi_idx] + vr
                         and abs(v.y - p.global_y) <= pad_rad[pi_idx] + vr):
@@ -1902,13 +1902,11 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                             or 0.0
                         )
                     except Exception:
-                        rule_w_floor = 0.0
+                        continue  # fail closed if rule floor cannot be resolved
 
-                binding_floor = max(rule_w_floor, board_min_tw)
+                binding_floor = max(rule_w_floor, board_min_tw, _fab_track)
                 if not _can_narrow:
                     binding_floor = max(binding_floor, nom_w)
-                else:
-                    binding_floor = max(binding_floor, min(_fab_track, nom_w))
 
                 w_candidates = []
                 w_primary = min(nom_w, pad_cap_w)
