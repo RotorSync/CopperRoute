@@ -1292,7 +1292,7 @@ def stitch_return_vias(
     # Helper: verify a signal via actually transitions between >= 2 copper layers
     # (prevents stitching a single-layer slow GPIO via on 4L+ boards -- Codex R2 P2).
     _sig_segs_by_net: Dict[int, List[Segment]] = {}
-    if eff_selective and not is_two_layer:
+    if eff_selective:
         for _sg in (getattr(norm_pcb, "segments", None) or ()):
             if getattr(_sg, "graphic", False) or not _sg.net_id:
                 continue
@@ -1336,7 +1336,7 @@ def stitch_return_vias(
                 continue
             _is_hs_p = (_sv.net_id in hs_net_ids)
             if is_two_layer:
-                if len(_pl_p) < 2 or not _is_hs_p:
+                if len(_pl_p) < 2 or not _is_hs_p or not _signal_via_transitions_layers(_sv):
                     skipped += 1
                     continue
             else:

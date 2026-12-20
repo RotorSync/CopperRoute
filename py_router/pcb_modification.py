@@ -6412,6 +6412,21 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
     )
 
     tol = COINCIDENCE_TOL
+    # Descend ONLY the Default netclass clearance via clearance_ledger when
+    # config is supplied, honoring binding board_min_clearance and preserving
+    # explicitly assigned non-Default net_clearances (mirrors beautify._resolve_beautify_tiers
+    # and prune_same_net_cycles; never shrinks named netclasses or DesignRules/hole floors).
+    if config is not None:
+        _bmin_clr = 0.0
+        _rules_h = getattr(config, 'rules', None)
+        if _rules_h is not None:
+            _bm_h = getattr(_rules_h, 'board_min', None) or {}
+            _bmin_clr = max(_bmin_clr, float(_bm_h.get('min_clearance', 0.0) or 0.0))
+        _bmin_clr = max(_bmin_clr, float(getattr(config, 'board_min_clearance', 0.0) or 0.0))
+        clearance = max(_resolve_descended_clearance(float(clearance), config), _bmin_clr)
+        _nc_src = net_clearances if net_clearances is not None else getattr(config, 'net_clearances', None)
+        if _nc_src:
+            net_clearances = {k: max(float(v), _bmin_clr) for k, v in _nc_src.items()}
     board_info = getattr(pcb_data, 'board_info', None)
     copper_layers = list(
         getattr(board_info, 'copper_layers', None) or ['F.Cu', 'B.Cu']
@@ -7609,6 +7624,9 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             dangling_end_count_fn=_dangling_end_count,
             via_support_ok_fn=_via_support_ok,
             invalidate_caches_fn=_invalidate_caches,
+            search_clearance=clearance,
+            net_clearances=net_clearances,
+            board_edge_clearance=board_edge_clearance,
         )
         hops_total += _fb_h
         vias_total += _fb_v
