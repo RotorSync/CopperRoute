@@ -320,7 +320,8 @@ def _fg_degrades_foreign_shapes(shapes, nid, old_segs, new_segs, base_clr,
         c_nid = max(c_nid, float(config.layer_clearance(layer, c_nid) or c_nid))
     max_hw = max(((s.width or 0.2) / 2.0 for s in new_segs), default=0.1)
     max_nc = max((float(nc.get(sh.net_id, c_nid) or c_nid) for sh in shapes if sh.net_id != nid), default=c_nid)
-    pad_m = max(c_nid, max_nc) + max_hw + 0.5
+    max_sh_hw = max((_fg_shape_stroke_half(sh) for sh in shapes if sh.net_id != nid), default=0.0)
+    pad_m = max(c_nid, max_nc) + max_hw + max_sh_hw + 0.05
     nx0 = min(min(s.start_x, s.end_x) for s in new_segs) - pad_m
     nx1 = max(max(s.start_x, s.end_x) for s in new_segs) + pad_m
     ny0 = min(min(s.start_y, s.end_y) for s in new_segs) - pad_m
@@ -332,6 +333,13 @@ def _fg_degrades_foreign_shapes(shapes, nid, old_segs, new_segs, base_clr,
         if nx0 > gx1 or nx1 < gx0 or ny0 > gy1 or ny1 < gy0:
             continue
         req = max(c_nid, float(nc.get(sh.net_id, c_nid) or c_nid))
+        if config is not None and hasattr(config, 'pair_clearance'):
+            try:
+                _pc = config.pair_clearance(nid, sh.net_id, layer=layer)
+                if _pc is not None:
+                    req = max(req, float(_pc))
+            except Exception:
+                pass
         if config is not None and layer is not None and hasattr(config, 'layer_clearance'):
             req = max(req, float(config.layer_clearance(layer, req) or req))
         d_new = min(_fg_seg_shape_dist(s, sh) for s in new_segs)
@@ -552,9 +560,23 @@ def _same_net_segments_clean(cand_segs, other_layer_segs, allowed_anchors, tol=0
         cux, cuy = cdx / cs_len, cdy / cs_len
         cs_auth_a = any(math.hypot(ax - px, ay - py) <= tol for (px, py) in allowed_anchors)
         cs_auth_b = any(math.hypot(bx - px, by - py) <= tol for (px, py) in allowed_anchors)
+        _cs_hw = (getattr(cs, 'width', 0.2) or 0.2) / 2.0
         for osg in other_layer_segs:
             d, _p_cs, _p_osg = segment_to_segment_closest_points(cs, osg)
+            _osg_hw = (getattr(osg, 'width', 0.2) or 0.2) / 2.0
+            _hw_sum = _cs_hw + _osg_hw
+            if d > max(tol, _hw_sum + 0.005):
+                continue
             if d > tol:
+                # Centerlines > tol apart, yet physical copper widths overlap/graze:
+                # allow ONLY near an authorized shared anchor where segments meet cleanly.
+                _near_auth = any(
+                    math.hypot(_p_cs[0] - px, _p_cs[1] - py) <= _hw_sum + tol
+                    and math.hypot(_p_osg[0] - px, _p_osg[1] - py) <= _hw_sum + tol
+                    for (px, py) in allowed_anchors
+                )
+                if not _near_auth:
+                    return False
                 continue
             ox1, oy1, ox2, oy2 = osg.start_x, osg.start_y, osg.end_x, osg.end_y
             odx, ody = ox2 - ox1, oy2 - oy1
@@ -1020,8 +1042,15 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             if shape == 'circle': continue
             from check_drc import point_to_pad_distance
             from kicad_parser import pad_is_plated_through
-            p_layers = list(getattr(pad, 'layers', None) or ())
-            p_any_cu = pad_is_plated_through(pad) or any('*' in L for L in p_layers)
+            from net_queries import expand_pad_layers as _bpe_expand_layers
+            if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                continue
+            _bpe_cu_all = list(getattr(getattr(pcb_data, 'board_info', None),
+                                       'copper_layers', None) or ['F.Cu', 'B.Cu'])
+            p_layers_cu = (set(_bpe_cu_all) if pad_is_plated_through(pad)
+                           else set(_bpe_expand_layers(getattr(pad, 'layers', None) or (), _bpe_cu_all)))
+            if not p_layers_cu:
+                continue
             # find entry segment per copper layer on this pad (handles both F.Cu & B.Cu on THT pads)
             best_by_layer = {}
             for s in segs:
@@ -1029,7 +1058,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                     continue
                 if readonly_seg_ids and id(s) in readonly_seg_ids:
                     continue
-                if not p_any_cu and p_layers and s.layer not in p_layers:
+                if s.layer not in p_layers_cu:
                     continue
                 for (px,py) in ((s.start_x,s.start_y),(s.end_x,s.end_y)):
                     d=_m.hypot(px-pad.global_x,py-pad.global_y)
@@ -1234,18 +1263,29 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                         res = None
                 if res is None: continue
                 r_segs,a_segs=res
-                # Connectivity is preserved BY CONSTRUCTION: the re-bend replaces
-                # segment F->E with F->B->E, keeping both endpoints F and E attached
-                # to exactly what they were attached to before. No connectivity gate
-                # needed (and it would dominate runtime on dense boards).
+                r_ids = {id(x) for x in r_segs}
+                # When a same-net pour/zone exists on this layer, verify moving the
+                # body does not disconnect a pour island (Blocker 4).
+                _net_zones_l = [z for z in (pcb_data.zones or ()) if z.net_id == nid]
+                if any(z.layer == best.layer for z in _net_zones_l):
+                    from check_connected import check_net_connectivity as _bpe_cnc
+                    _v_nid_bpe = [v for v in pcb_data.vias if v.net_id == nid]
+                    _bc = _bpe_cnc(nid, segs, _v_nid_bpe, pads, _net_zones_l, pcb_data=pcb_data)
+                    _trial_bpe = [x for x in segs if id(x) not in r_ids] + a_segs
+                    _ac = _bpe_cnc(nid, _trial_bpe, _v_nid_bpe, pads, _net_zones_l, pcb_data=pcb_data)
+                    if (len(_ac.get('disconnected_pads') or []) > len(_bc.get('disconnected_pads') or [])
+                            or (_ac.get('num_components') or 1) > (_bc.get('num_components') or 1)
+                            or (_bc.get('connected') and not _ac.get('connected'))):
+                        continue
+                from pcb_modification import bump_copper_epoch as _bpe_bump_ep
                 removed.extend(r_segs); added.extend(a_segs)
                 nets_changed.add(nid)
-                r_ids = {id(x) for x in r_segs}
                 segs = [x for x in segs if id(x) not in r_ids] + a_segs
                 # Live-splice accepted delta so subsequent legs/nets see exact live copper (Codex R2 P1 #7)
                 live_bpe_segs = [x for x in live_bpe_segs if id(x) not in r_ids] + a_segs
                 pcb_data.segments = live_bpe_segs
                 _bpe_mutated = True
+                _bpe_bump_ep(pcb_data)
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
                 if spatial_adapter is not None and spatial_adapter.available:
@@ -1258,7 +1298,9 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                     clears_fn_eff_holder[0] = None
     finally:
         if _bpe_mutated:
+            from pcb_modification import bump_copper_epoch as _bpe_bump_ep
             pcb_data.segments = saved_bpe_segs
+            _bpe_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             if spatial_adapter is not None:
@@ -1552,8 +1594,10 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         r_ids = {id(s) for s in rem_list}
         live_pcb_segs = [s for s in live_pcb_segs if id(s) not in r_ids]
         live_pcb_segs.extend(add_list)
+        from pcb_modification import bump_copper_epoch as _cc_bump_ep
         pcb_data.segments = live_pcb_segs
         _mutated_pcb = True
+        _cc_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
         if spatial_adapter is not None and spatial_adapter.available:
@@ -1862,7 +1906,9 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
             break
     finally:
         if _mutated_pcb:
+            from pcb_modification import bump_copper_epoch as _cc_bump_ep
             pcb_data.segments = saved_pcb_segs
+            _cc_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             if spatial_adapter is not None:

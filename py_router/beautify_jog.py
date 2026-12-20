@@ -719,7 +719,7 @@ def _pad_exact_bbox(p):
 
 def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                skip_net_ids=None, readonly_seg_ids=None,
-                               spatial_adapter=None):
+                               spatial_adapter=None, max_time_s=None):
     from pcb_modification import _seg_seg_min_dist as _bj_ss_d
     from check_drc import (point_to_pad_distance as _bj_pt_pad_d,
                            filled_graphic_shapes as _bj_fg_shapes)
@@ -739,6 +739,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     pcb_data._beautify_clr = nom_clr
     pcb_data._beautify_nc = _nc_nom
 
+    import time as _bj_time
+    _bj_deadline = (_bj_time.monotonic() + float(max_time_s)) if (max_time_s is not None and max_time_s > 0.0) else None
     removed = []
     added = []
     nets_changed = set()
@@ -800,8 +802,10 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         r_ids = {id(s) for s in rem_list}
         live_pcb_segs = [s for s in live_pcb_segs if id(s) not in r_ids]
         live_pcb_segs.extend(add_list)
+        from pcb_modification import bump_copper_epoch as _bj_bump_ep
         pcb_data.segments = live_pcb_segs
         _mutated_pcb = True
+        _bj_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
         if spatial_adapter is not None and spatial_adapter.available:
@@ -816,6 +820,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
     try:
       for (nid, layer), segs in by_net_layer.items():
+        if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
+            break
         if (skip_net_ids and nid in skip_net_ids) or nid in _sense_nets:
             continue
         modifiable_segs = [s for s in segs if not _is_protected_seg(s, readonly_seg_ids)]
@@ -1384,7 +1390,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             any_pass_changed = True
             cur_mod = [s for s in cur_mod if id(s) not in pass_rem_ids] + pass_added
 
-        # Collinear same-width merge at degree-2 non-anchor vertices (cuts fragmentation)
+        # Collinear same-width merge at degree-2 non-anchor vertices (cuts fragmentation).
+        # Strictly forward (dot > 0, never collapses fold-back spurs), preserves pad
+        # contacts, and validates every merged chord through exact clearance & filled-shape checks.
         _cm_layer_all = prot_segs + cur_mod
         _cm_inc = defaultdict(int)
         for _s in _cm_layer_all:
@@ -1403,7 +1411,14 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _w0 = _s0.width
                 _pA = _cpoly[_ci]
                 _pB = _cpoly[_ci + 1]
-                _ang0 = math.degrees(math.atan2(_pB[1] - _pA[1], _pB[0] - _pA[0])) % 180.0
+                _dx0 = _pB[0] - _pA[0]
+                _dy0 = _pB[1] - _pA[1]
+                _l0 = math.hypot(_dx0, _dy0)
+                if _l0 < 1e-6:
+                    _ci += 1
+                    continue
+                _ux0, _uy0 = _dx0 / _l0, _dy0 / _l0
+                _ang0 = math.degrees(math.atan2(_dy0, _dx0)) % 180.0
                 while _cj < len(_csegs):
                     _vk = (round(_cpoly[_cj][0], 3), round(_cpoly[_cj][1], 3))
                     if _vk in via_pts or _vk in pad_pts or _vk in _cm_branch or _vk in protected_pts:
@@ -1412,7 +1427,15 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     if abs(_sj.width - _w0) > 1e-4:
                         break
                     _pC = _cpoly[_cj + 1]
-                    _angj = math.degrees(math.atan2(_pC[1] - _cpoly[_cj][1], _pC[0] - _cpoly[_cj][0])) % 180.0
+                    _dxj = _pC[0] - _cpoly[_cj][0]
+                    _dyj = _pC[1] - _cpoly[_cj][1]
+                    _lj = math.hypot(_dxj, _dyj)
+                    if _lj < 1e-6:
+                        break
+                    # Strictly forward progression: reject fold-backs / reversals!
+                    if (_dxj * _ux0 + _dyj * _uy0) <= 0.9999 * _lj:
+                        break
+                    _angj = math.degrees(math.atan2(_dyj, _dxj)) % 180.0
                     if _angle_between(_ang0, _angj) > 0.5:
                         break
                     # Check true collinearity (point-to-line distance <= 0.002mm)
@@ -1430,15 +1453,49 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     _cj += 1
                 if _cj - _ci >= 2:
                     _cm_r_list = [_csegs[_e] for _e in range(_ci, _cj)]
-                    for _es in _cm_r_list:
-                        _cm_rem.add(id(_es))
                     _cm_ns = Segment(
                         start_x=_cpoly[_ci][0], start_y=_cpoly[_ci][1],
                         end_x=_cpoly[_cj][0], end_y=_cpoly[_cj][1],
                         width=_w0, layer=layer, net_id=nid,
                     )
-                    _cm_add.append(_cm_ns)
-                    _edit_log.append((_cm_r_list, [_cm_ns], (_cpoly[_ci], _cpoly[_cj])))
+                    # Determine tier: use nominal if all original segments clear nominal
+                    _cm_use_desc = False
+                    if has_descended_clr and any(
+                        not _exact_clears(_rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y,
+                                          layer, nid, _rs.width or w, use_descended=False)
+                        for _rs in _cm_r_list
+                    ):
+                        _cm_use_desc = True
+                    _cm_ok = _exact_clears(
+                        _cm_ns.start_x, _cm_ns.start_y, _cm_ns.end_x, _cm_ns.end_y,
+                        layer, nid, _w0, use_descended=_cm_use_desc,
+                    )
+                    if _cm_ok and _unnetted_fg_by_layer.get(layer):
+                        _cm_c = eff_clr if _cm_use_desc else nom_clr
+                        _cm_nc = _nc_eff if _cm_use_desc else _nc_nom
+                        if _fg_degrades_foreign_shapes(
+                                _unnetted_fg_by_layer[layer], nid, _cm_r_list, [_cm_ns],
+                                _cm_c, net_clearances=_cm_nc, config=config, layer=layer):
+                            _cm_ok = False
+                    if _cm_ok:
+                        # Preserve physical contact with any same-layer same-net pad touched by _cm_r_list
+                        _cm_x0 = min(_cm_ns.start_x, _cm_ns.end_x) - _w0 - 0.1
+                        _cm_x1 = max(_cm_ns.start_x, _cm_ns.end_x) + _w0 + 0.1
+                        _cm_y0 = min(_cm_ns.start_y, _cm_ns.end_y) - _w0 - 0.1
+                        _cm_y1 = max(_cm_ns.start_y, _cm_ns.end_y) + _w0 + 0.1
+                        for _p, (_px0, _py0, _px1, _py1) in pads_on_layer_bb:
+                            if _px1 < _cm_x0 or _px0 > _cm_x1 or _py1 < _cm_y0 or _py0 > _cm_y1:
+                                continue
+                            _old_t = any(_seg_pad_edge_dist_exact(_rs, _p) <= (_rs.width or _w0) / 2.0 - 1e-4 for _rs in _cm_r_list)
+                            _new_t = _seg_pad_edge_dist_exact(_cm_ns, _p) <= _w0 / 2.0 - 1e-4
+                            if _old_t and not _new_t:
+                                _cm_ok = False
+                                break
+                    if _cm_ok:
+                        for _es in _cm_r_list:
+                            _cm_rem.add(id(_es))
+                        _cm_add.append(_cm_ns)
+                        _edit_log.append((_cm_r_list, [_cm_ns], (_cpoly[_ci], _cpoly[_cj])))
                 _ci = _cj
         if _cm_add:
             cur_mod = [s for s in cur_mod if id(s) not in _cm_rem] + _cm_add
@@ -1479,8 +1536,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _replayed = True
             if not _replayed:
                 continue
+            _orig_all_ids = {id(x) for x in net_segs_all}
             rem_segs = [s for s in net_segs_all if id(s) not in _work_ids]
-            net_added = [s for s in _work_all if id(s) not in {id(x) for x in net_segs_all}]
+            net_added = [s for s in _work_all if id(s) not in _orig_all_ids]
             if not rem_segs or not net_added:
                 continue
         removed.extend(rem_segs)
@@ -1489,7 +1547,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         nets_changed.add(nid)
     finally:
         if _mutated_pcb:
+            from pcb_modification import bump_copper_epoch as _bj_bump_ep
             pcb_data.segments = saved_pcb_segs
+            _bj_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             if spatial_adapter is not None:
@@ -1589,9 +1649,13 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             shape = getattr(pad,'shape','')
             if shape == 'circle':
                 continue
+            if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                continue
             _pad_is_th = _redo_pad_th(pad)
             _pad_lyrs = (set(_redo_cu_layers) if _pad_is_th
                          else set(_redo_expand_layers(getattr(pad, 'layers', None) or (), _redo_cu_layers)))
+            if not _pad_lyrs:
+                continue
             # Find entry endpoint on a shared copper layer actually contacting the pad
             reach = max(getattr(pad,'size_x',0), getattr(pad,'size_y',0))*1.5 + 0.5
             best_E = None; best_F = None; best_d = 1e9
@@ -1603,7 +1667,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             for _gx in range(_gx0, _gx1 + 1):
                 for _gy in range(_gy0, _gy1 + 1):
                     for (_px, _py, _ci, _si, _lyr_c) in _ep_grid.get((_gx, _gy), []):
-                        if _pad_lyrs and _lyr_c not in _pad_lyrs:
+                        if _lyr_c not in _pad_lyrs:
                             continue
                         _lyr_k, _poly, _csegs = chains[_ci]
                         _s = _csegs[_si]
@@ -1782,8 +1846,10 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
         removed.extend(rem_segs); added.extend(net_added); nets_changed.add(nid)
         _r_ids_rd = {id(s) for s in rem_segs}
         live_redo_segs = [s for s in live_redo_segs if id(s) not in _r_ids_rd] + net_added
+        from pcb_modification import bump_copper_epoch as _rd_bump_ep
         pcb_data.segments = live_redo_segs
         _redo_mutated = True
+        _rd_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
         if spatial_adapter is not None and spatial_adapter.available:
@@ -1795,7 +1861,9 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 spatial_adapter=spatial_adapter)
     finally:
         if _redo_mutated:
+            from pcb_modification import bump_copper_epoch as _rd_bump_ep
             pcb_data.segments = saved_redo_segs
+            _rd_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             if spatial_adapter is not None:

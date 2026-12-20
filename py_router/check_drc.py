@@ -1901,6 +1901,15 @@ def footprint_bridging_clusters(pcb_data):
         fp = fps.get(owner)
         if fp is None or not gsegs:
             continue
+        layer_cu = cu_all if cu_all else [layer]
+        own_pads_on_layer = [
+            pd for pd in fp.pads
+            if pd.net_id and layer in expand_pad_layers(pd.layers or [], layer_cu)
+        ]
+        # Fast-skip before O(N^2) clustering if footprint has <2 distinct pad nets on layer
+        if len({pd.net_id for pd in own_pads_on_layer}) < 2:
+            continue
+
         n = len(gsegs)
         parent = list(range(n))
 
@@ -1931,15 +1940,7 @@ def footprint_bridging_clusters(pcb_data):
         for i, g in enumerate(gsegs):
             clusters.setdefault(_find(i), []).append(g)
 
-        layer_cu = cu_all if cu_all else [layer]
-        own_pads_on_layer = [
-            pd for pd in fp.pads
-            if pd.net_id and layer in expand_pad_layers(pd.layers or [], layer_cu)
-        ]
-        if len(own_pads_on_layer) < 2:
-            continue
-
-        for members in clusters.values():
+        for cid, members in clusters.items():
             member_ids = {id(m) for m in members}
             cluster_shapes = [
                 sh for sh in fshapes_by_ol.get((owner, layer), ())
@@ -1949,9 +1950,9 @@ def footprint_bridging_clusters(pcb_data):
             for pd in own_pads_on_layer:
                 hit = False
                 for g in members:
-                    hw = g.width / 2.0
-                    if min(point_to_pad_distance(g.start_x, g.start_y, pd),
-                           point_to_pad_distance(g.end_x, g.end_y, pd)) <= hw + 1e-6:
+                    # Full stroke-to-pad contact (catches mid-segment crossings, not just endpoints)
+                    ov_hit, _, _ = check_pad_segment_overlap(pd, g, 0.0, layer_cu, 0.0)
+                    if ov_hit:
                         hit = True
                         break
                 if not hit and cluster_shapes:
@@ -1971,16 +1972,16 @@ def footprint_bridging_clusters(pcb_data):
 
             fnets = frozenset(touched_nets)
             for g in members:
-                bridging[id(g)] = (owner, layer, fnets)
+                bridging[id(g)] = (owner, layer, cid, fnets)
 
-            # Forced pad windows: own pads whose copper center lies inside a
-            # filled polygon of this bridging cluster (unavoidable landing).
+            # Forced pad windows keyed by cluster component (owner, layer, cid, net_id)
+            # so a forced pad on cluster A never waives a disjoint cluster B.
             if cluster_shapes:
                 for pd in own_pads_on_layer:
                     if pd.net_id not in touched_nets:
                         continue
                     if any(sh.contains(pd.global_x, pd.global_y) for sh in cluster_shapes):
-                        forced_windows.setdefault((owner, layer, pd.net_id), []).append(pd)
+                        forced_windows.setdefault((owner, layer, cid, pd.net_id), []).append(pd)
 
     return bridging, forced_windows, filled_by_seg
 
@@ -1988,48 +1989,73 @@ def footprint_bridging_clusters(pcb_data):
 def _in_forced_pad_window(g, other_seg, other_net, contact_pt, via_radius=0.0):
     """True iff a routed track or via touching/grazing a multi-net non-tie
     footprint bridging graphic `g` interacts with `g` ONLY at a forced pad
-    window (a pad of `other_net` whose center lies inside `g`'s own filled
-    polygon): the closest point ON the graphic edge lies on that pad's own
-    copper, and any portion of the track inside the filled shape stays within
-    that pad."""
+    window of `g`'s own cluster component (a pad of `other_net` whose center
+    lies inside that cluster's filled polygon), with no copper extent running
+    into the filled shape outside the pad."""
     info = _GRAPHIC_BRIDGING_CLUSTERS.get(id(g))
     if info is None:
         return True
-    owner, layer, _fnets = info
-    fpads = _FORCED_PAD_WINDOWS.get((owner, layer, other_net))
+    owner, layer, cid, _fnets = info
+    fpads = _FORCED_PAD_WINDOWS.get((owner, layer, cid, other_net))
     if not fpads or contact_pt is None:
         return False
     cx, cy = contact_pt[0], contact_pt[1]
     sh = _GRAPHIC_FILLED_BY_SEG.get(id(g))
-    # First: the closest point ON the graphic item (or via center for via checks)
-    # must lie on the forced pad's own copper (within 0.02mm; + via_radius for vias).
-    tol = float(via_radius or 0.0) + 0.02
+    # Via check: via center must lie on the forced pad (NOT via_radius outside it),
+    # and no point of the via disk inside `sh` may extend outside the forced pad.
+    if other_seg is None and via_radius and via_radius > 0.0:
+        matched_pads = [
+            pd for pd in fpads
+            if point_to_pad_distance(cx, cy, pd) <= 0.02
+        ]
+        if not matched_pads:
+            return False
+        if sh is not None:
+            vr = float(via_radius)
+            for k in range(16):
+                ang = (2.0 * math.pi * k) / 16.0
+                vx = cx + vr * math.cos(ang)
+                vy = cy + vr * math.sin(ang)
+                if sh.contains(vx, vy):
+                    if not any(point_to_pad_distance(vx, vy, pd) <= 0.02 for pd in matched_pads):
+                        return False
+        return True
+    # Track check: closest point ON the graphic edge must lie on a forced pad,
+    # and dense centerline + track-edge samples inside `sh` must stay within
+    # the forced pad (prevents tracks from running deeper onto the antenna arm).
     matched_pads = [
         pd for pd in fpads
-        if point_to_pad_distance(cx, cy, pd) <= tol
+        if point_to_pad_distance(cx, cy, pd) <= 0.02
     ]
     if not matched_pads:
         return False
-    # Second: if `other_seg` is a routed track and `g` belongs to a filled shape,
-    # ensure the track does not run deeper into the filled shape outside the pad.
     if other_seg is not None and sh is not None:
         sx0, sy0 = other_seg.start_x, other_seg.start_y
         sx1, sy1 = other_seg.end_x, other_seg.end_y
-        seg_len = math.hypot(sx1 - sx0, sy1 - sy0)
-        n_sub = max(2, min(16, int(seg_len / 0.15) + 1))
+        dx, dy = sx1 - sx0, sy1 - sy0
+        seg_len = math.hypot(dx, dy)
+        tw = (getattr(other_seg, 'width', 0.2) or 0.2) / 2.0
+        n_sub = max(16, min(128, int(seg_len / 0.05) + 1))
+        if seg_len > 1e-9:
+            nx, ny = -dy / seg_len, dx / seg_len
+        else:
+            nx, ny = 0.0, 0.0
         for k in range(n_sub + 1):
             t = k / float(n_sub)
-            px = sx0 + t * (sx1 - sx0)
-            py = sy0 + t * (sy1 - sy0)
-            if sh.contains(px, py):
-                if not any(point_to_pad_distance(px, py, pd) <= 0.02 for pd in matched_pads):
-                    return False
+            px = sx0 + t * dx
+            py = sy0 + t * dy
+            for (qx, qy) in ((px, py),
+                             (px + nx * tw, py + ny * tw),
+                             (px - nx * tw, py - ny * tw)):
+                if sh.contains(qx, qy):
+                    if not any(point_to_pad_distance(qx, qy, pd) <= 0.02 for pd in matched_pads):
+                        return False
     return True
 
 
 def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
                               contact_pt=None, is_pad_partner=False,
-                              via_radius=0.0):
+                              via_radius=0.0, partner_pad=None):
     """True when a pair involving copper GRAPHICS is the same electrical net
     under connectivity unification (see _build_graphic_unification). For a
     graphic-vs-graphic pair, two clusters sharing ANY effective net are one
@@ -2038,8 +2064,8 @@ def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
     For a routed track/via against a multi-net non-tie footprint copper cluster
     (e.g. a PCB antenna or undeclared solder jumper), cluster-wide unification
     does NOT waive arbitrary copper along the art: only a contact strictly on a
-    forced pad window (a pad of that net wholly covered by the part's polygon)
-    is accepted. Own-footprint pad pairs (`is_pad_partner=True`) stay waived.
+    forced pad window (a pad of that net wholly covered by that cluster's
+    polygon) is accepted. Only the owning footprint's OWN pads stay waived.
     """
     if _GRAPHIC_EFFECTIVE_NETS is None:
         return False
@@ -2054,7 +2080,16 @@ def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
         (seg_b, seg_a, gb, net_a),
     ):
         if flag:
-            if not is_pad_partner and id(g) in _GRAPHIC_BRIDGING_CLUSTERS:
+            if id(g) in _GRAPHIC_BRIDGING_CLUSTERS:
+                owner = _GRAPHIC_BRIDGING_CLUSTERS[id(g)][0]
+                if partner_pad is not None:
+                    if getattr(partner_pad, 'component_ref', None) != owner:
+                        return False
+                    eff = _GRAPHIC_EFFECTIVE_NETS.get(id(g))
+                    return eff is not None and other_net in eff
+                if is_pad_partner:
+                    # Backward-compat guard: without partner_pad, fail closed
+                    return False
                 return _in_forced_pad_window(
                     g, other_seg, other_net, contact_pt, via_radius=via_radius
                 )
@@ -4775,7 +4810,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         _p, _piece, _eff, routing_layers)
                     if not _in or _over <= _grade_tol(_eff, clearance_margin):
                         continue
-                    if _graphic_pair_is_same_net(_g0, None, _sh.net_id, _p.net_id, is_pad_partner=True):
+                    if _graphic_pair_is_same_net(_g0, None, _sh.net_id, _p.net_id, partner_pad=_p):
                         _own = _footprint_own_copper_owner(_g0, None, _sh.net_id,
                                                            _p.net_id)
                         if _own:
@@ -4959,7 +4994,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             has_violation, overlap, closest_pt = check_pad_segment_overlap(
                 pad, seg, _eff, routing_layers, clearance_margin
             )
-            if has_violation and _graphic_pair_is_same_net(seg, None, seg_net, pad_net, is_pad_partner=True):
+            if has_violation and _graphic_pair_is_same_net(seg, None, seg_net, pad_net, partner_pad=pad):
                 has_violation = False
                 _own = _footprint_own_copper_owner(seg, None, seg_net, pad_net)
                 if _own:    # #995: the part's own pad against its own copper

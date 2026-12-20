@@ -2165,95 +2165,130 @@ def beautify_stub_repair(pcb_data,
       # Runs when phase1_only=True (right after late strict collapse) across
       # in-scope nets to consolidate newly-exposed degree-2 staircases and
       # stub-repair transitions, with strict cycle/soft-joint/StrictRemovalModel
-      # verification and cross-net clearance re-validation if any net is rejected.
-      if (phase1_only and strict_check
+      # verification, cross-net clearance re-validation, and atomic rollback-safe commit.
+      if (phase1_only and strict_check and max_extend > 0.0
               and (_bsr_deadline is None or _bsr_time.monotonic() < _bsr_deadline)):
-          try:
-              from beautify_jog import beautify_jog_consolidation as _p1_jog_fn
-              _jp_scope = (set(scope_net_ids) if scope_net_ids is not None
-                           else set(pcb_data.pads_by_net.keys()))
-              if skip_net_ids:
-                  _jp_scope -= set(skip_net_ids)
-              _jp_scope -= set(sense_nets)
-              _ro_set_jp = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
-              _wf_jp = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
+          from beautify_jog import beautify_jog_consolidation as _p1_jog_fn
+          from pcb_modification import bump_copper_epoch as _bsr_bump_ep
+          _jp_scope = (set(scope_net_ids) if scope_net_ids is not None
+                       else set(pcb_data.pads_by_net.keys()))
+          if skip_net_ids:
+              _jp_scope -= set(skip_net_ids)
+          _jp_scope -= set(sense_nets)
+          _ro_set_jp = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
+          _wf_jp = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
 
-              def _jp_check_net(_jnid, _nr, _na):
-                  _nr_ids = {id(s) for s in _nr}
-                  _cur_n = _segs_by_net[_jnid]
-                  _v_n = _vias_by_net.get(_jnid, ())
-                  _p_n = pcb_data.pads_by_net.get(_jnid, [])
-                  _z_n = _zones_by_net.get(_jnid) or None
-                  _trial_n = [s for s in _cur_n if id(s) not in _nr_ids] + _na
-                  if _fast_net_cyclomatic(_trial_n, _v_n, _p_n) > _fast_net_cyclomatic(_cur_n, _v_n, _p_n):
+          def _jp_check_net(_jnid, _nr, _na):
+              _nr_ids = {id(s) for s in _nr}
+              _cur_n = _segs_by_net[_jnid]
+              _v_n = _vias_by_net.get(_jnid, ())
+              _p_n = pcb_data.pads_by_net.get(_jnid, [])
+              _z_n = _zones_by_net.get(_jnid) or None
+              _trial_n = [s for s in _cur_n if id(s) not in _nr_ids] + _na
+              if _fast_net_cyclomatic(_trial_n, _v_n, _p_n) > _fast_net_cyclomatic(_cur_n, _v_n, _p_n):
+                  return False
+              if len(_p_n) >= 2 and not _bsr_pour_zones(_z_n):
+                  if _bsr_soft_joint_pairs(_trial_n, _v_n, _p_n) - _bsr_soft_joint_pairs(_cur_n, _v_n, _p_n):
                       return False
-                  if len(_p_n) >= 2 and not _bsr_pour_zones(_z_n):
-                      if _bsr_soft_joint_pairs(_trial_n, _v_n, _p_n) - _bsr_soft_joint_pairs(_cur_n, _v_n, _p_n):
+                  _mb_j = _BSRStrictModel(_jnid, _cur_n, _v_n, _p_n,
+                                          copper_layers=cu_layers,
+                                          readonly_ids=_ro_set_jp, web_floor=_wf_jp)
+                  _ma_j = _BSRStrictModel(_jnid, _trial_n, _v_n, _p_n,
+                                          copper_layers=cu_layers,
+                                          readonly_ids=_ro_set_jp, web_floor=_wf_jp)
+                  if _mb_j.valid and not _ma_j.valid:
+                      return False
+                  if _ma_j.valid:
+                      _new_j_ids = {id(ns) for ns in _na}
+                      _new_j_idxs = [idx_s for idx_s, s_t in enumerate(_trial_n) if id(s_t) in _new_j_ids]
+                      if any(_ma_j.trial(frozenset(), frozenset(), (idx_s,))[0] for idx_s in _new_j_idxs):
                           return False
-                      _mb_j = _BSRStrictModel(_jnid, _cur_n, _v_n, _p_n,
-                                              copper_layers=cu_layers,
-                                              readonly_ids=_ro_set_jp, web_floor=_wf_jp)
-                      _ma_j = _BSRStrictModel(_jnid, _trial_n, _v_n, _p_n,
-                                              copper_layers=cu_layers,
-                                              readonly_ids=_ro_set_jp, web_floor=_wf_jp)
-                      if _mb_j.valid and _ma_j.valid:
-                          if len(_ma_j.greedy()[0]) > len(_mb_j.greedy()[0]):
-                              return False
-                  return True
+                      if _mb_j.valid and len(_ma_j.greedy()[0]) > len(_mb_j.greedy()[0]):
+                          return False
+              return True
 
-              for _jp_round in range(2):
-                  if not _jp_scope or (_bsr_deadline is not None and _bsr_time.monotonic() >= _bsr_deadline):
-                      break
-                  _j_rem, _j_add = _p1_jog_fn(
-                      pcb_data, config=config,
-                      scope_net_ids=_jp_scope,
-                      skip_net_ids=skip_net_ids,
-                      readonly_seg_ids=readonly_seg_ids,
-                      spatial_adapter=spatial_adapter,
-                  )
-                  if not (_j_rem and _j_add):
-                      break
-                  _j_rem_by_n = defaultdict(list)
-                  _j_add_by_n = defaultdict(list)
-                  for _s in _j_rem:
-                      _j_rem_by_n[_s.net_id].append(_s)
-                  for _s in _j_add:
-                      _j_add_by_n[_s.net_id].append(_s)
-                  _cand_nids = sorted(set(_j_rem_by_n.keys()) | set(_j_add_by_n.keys()))
-                  _ok_nids = []
-                  _bad_nids = []
-                  for _jnid in _cand_nids:
-                      _nr = _j_rem_by_n.get(_jnid, [])
-                      _na = _j_add_by_n.get(_jnid, [])
-                      if not _nr or not _na:
-                          continue
-                      if _jp_check_net(_jnid, _nr, _na):
-                          _ok_nids.append(_jnid)
-                      else:
-                          _bad_nids.append(_jnid)
-                  if _bad_nids and _jp_round == 0 and _ok_nids:
-                      # Re-run on accepted subset so clearances are verified
-                      # against the un-moved copper of rejected nets.
-                      _jp_scope = set(_ok_nids)
-                      continue
-                  if _bad_nids:
-                      break
-                  for _jnid in _ok_nids:
-                      _nr = _j_rem_by_n[_jnid]
-                      _na = _j_add_by_n[_jnid]
-                      _nr_ids = {id(s) for s in _nr}
-                      removed.extend(_nr)
-                      added.extend(_na)
-                      replaced_ids |= _nr_ids
-                      rem_ids |= _nr_ids
-                      for _ns in _na:
-                          added_ids.add(id(_ns))
-                      cur_segs = [s for s in cur_segs if id(s) not in _nr_ids] + _na
-                      pcb_data.segments = cur_segs
-                      _apply_live_splice(_nr, _na, affected_nid=_jnid)
+          for _jp_round in range(2):
+              if not _jp_scope:
                   break
-          except Exception:
-              pass
+              _rem_budget = None
+              if _bsr_deadline is not None:
+                  _rem_budget = _bsr_deadline - _bsr_time.monotonic()
+                  if _rem_budget <= 0.05:
+                      break
+              _j_rem, _j_add = _p1_jog_fn(
+                  pcb_data, config=config,
+                  scope_net_ids=_jp_scope,
+                  skip_net_ids=skip_net_ids,
+                  readonly_seg_ids=readonly_seg_ids,
+                  spatial_adapter=spatial_adapter,
+                  max_time_s=_rem_budget,
+              )
+              if not (_j_rem and _j_add):
+                  break
+              _j_rem_by_n = defaultdict(list)
+              _j_add_by_n = defaultdict(list)
+              for _s in _j_rem:
+                  _j_rem_by_n[_s.net_id].append(_s)
+              for _s in _j_add:
+                  _j_add_by_n[_s.net_id].append(_s)
+              _cand_nids = sorted(set(_j_rem_by_n.keys()) | set(_j_add_by_n.keys()))
+              _ok_nids = []
+              _bad_nids = []
+              for _jnid in _cand_nids:
+                  _nr = _j_rem_by_n.get(_jnid, [])
+                  _na = _j_add_by_n.get(_jnid, [])
+                  if not _nr or not _na:
+                      continue
+                  if _jp_check_net(_jnid, _nr, _na):
+                      _ok_nids.append(_jnid)
+                  else:
+                      _bad_nids.append(_jnid)
+              if _bad_nids and _jp_round == 0 and _ok_nids:
+                  # Re-run on accepted subset so clearances are verified
+                  # against the un-moved copper of rejected nets.
+                  _jp_scope = set(_ok_nids)
+                  continue
+              if _bad_nids or not _ok_nids:
+                  break
+              # Stage and commit the complete cross-net batch atomically;
+              # roll back all lists and caches if any splice fails.
+              _batch_rem = [s for _jnid in _ok_nids for s in _j_rem_by_n[_jnid]]
+              _batch_add = [s for _jnid in _ok_nids for s in _j_add_by_n[_jnid]]
+              _batch_rem_ids = {id(s) for s in _batch_rem}
+              _snap_cur = cur_segs
+              _snap_pcb = pcb_data.segments
+              _snap_by_n = {_jnid: list(_segs_by_net[_jnid]) for _jnid in _ok_nids}
+              _snap_rem_len = len(removed)
+              _snap_add_len = len(added)
+              _snap_repl = set(replaced_ids)
+              _snap_rids = set(rem_ids)
+              _snap_aids = set(added_ids)
+              try:
+                  cur_segs = [s for s in cur_segs if id(s) not in _batch_rem_ids] + _batch_add
+                  pcb_data.segments = cur_segs
+                  _bsr_bump_ep(pcb_data)
+                  for _jnid in _ok_nids:
+                      _apply_live_splice(_j_rem_by_n[_jnid], _j_add_by_n[_jnid], affected_nid=_jnid)
+                  removed.extend(_batch_rem)
+                  added.extend(_batch_add)
+                  replaced_ids |= _batch_rem_ids
+                  rem_ids |= _batch_rem_ids
+                  for _ns in _batch_add:
+                      added_ids.add(id(_ns))
+              except Exception:
+                  cur_segs = _snap_cur
+                  pcb_data.segments = _snap_pcb
+                  _bsr_bump_ep(pcb_data)
+                  for _jnid, _old_l in _snap_by_n.items():
+                      _segs_by_net[_jnid] = _old_l
+                  del removed[_snap_rem_len:]
+                  del added[_snap_add_len:]
+                  replaced_ids.clear(); replaced_ids.update(_snap_repl)
+                  rem_ids.clear(); rem_ids.update(_snap_rids)
+                  added_ids.clear(); added_ids.update(_snap_aids)
+                  if spatial_adapter is not None:
+                      spatial_adapter.sync_from_pcb(pcb_data, force=True)
+              break
 
       # ---- Phase 2: gap-pair completion (same-net+layer dangling pairs) ----
       if phase1_only or (_bsr_deadline is not None and _bsr_time.monotonic() > _bsr_deadline):
@@ -2731,7 +2766,9 @@ def beautify_stub_repair(pcb_data,
                 seen_r.add(id(s))
                 removed_dedup.append(s)
         added_dedup = [s for s in added if id(s) not in rem_ids]
+        from pcb_modification import bump_copper_epoch as _bsr_bump_ep_fin
         pcb_data.segments = saved_segs
+        _bsr_bump_ep_fin(pcb_data)
         pcb_data._foreign_seg_arr_trust = _trust_prev
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
