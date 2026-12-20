@@ -1065,6 +1065,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     if env_knobs.NO_SOFT_JOINT_BRIDGE:
         print(f"{label}soft-joint bridging DISABLED (KICAD_NO_SOFT_JOINT_BRIDGE)")
         counts['soft_joints_bridged'] = 0
+        counts['tangent_pads_bridged'] = 0
     else:
         _prog("soft-joint bridging")
         _bridged = close_soft_joints(results, pcb_data, scope_net_ids, config)
@@ -1072,6 +1073,12 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if _bridged:
             print(f"{label}Bridged {_bridged} same-net soft joint(s) with a tiny "
                   f"connector")
+        _tp_bridged = _bridge_tangent_pad_pairs(
+            results, pcb_data, scope_net_ids, config)
+        counts['tangent_pads_bridged'] = _tp_bridged
+        if _tp_bridged:
+            print(f"{label}Bridged {_tp_bridged} tangent same-net pad pair(s) "
+                  f"for strict KiCad copper overlap")
 
     # Final strict collapse (#1063). Two passes above ADD the copper
     # check_weird counts as removable, after the collapse has run: octolinear
@@ -1112,7 +1119,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # every elbow strictly outside all same-layer pads/vias and gating every
     # delta against StrictRemovalModel, _soft_joint_pairs, and via_support_parts
     # (Codex #6, #20).
-    if _beautify_on:
+    if _beautify_on and (_b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s):
         from beautify_stub_repair import beautify_stub_repair as _bsr_post
         _close_ids_post = {id(s) for r in results
                            if r.get('cleanup') in CLOSE_SOFT_JOINT_KINDS
@@ -1156,7 +1163,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # Final T-junction host split micro-pass: ensures any T-junctions exposed by
     # final strict collapse or collinear merge become proper 3-way nodes for KiCad
     # and quality/score.py while respecting keep_input_copper and soft-joint bridges.
-    if _beautify_on:
+    if _beautify_on and (_b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s):
         from beautify_stub_repair import beautify_t_junction_split as _btj_post
         _close_ids_tj = {id(s) for r in results
                          if r.get('cleanup') in CLOSE_SOFT_JOINT_KINDS
@@ -1531,3 +1538,423 @@ def verify_board_file_parity(pcb_data, scope_net_ids, orig_seg_by_net, results,
         print(f"[BOARD_LEDGER]{label} OK: pcb_data == write model for all "
               f"{len(scope)} in-scope net(s)")
     return bad == 0
+
+
+def _pad_copper_layers_set(pad, copper_layers):
+    """Expand a pad's layer list into concrete copper layer names via expand_pad_layers."""
+    from net_queries import expand_pad_layers
+    raw_layers = list(getattr(pad, 'layers', None) or ())
+    if not raw_layers:
+        return set()
+    return set(expand_pad_layers(raw_layers, list(copper_layers)))
+
+
+def _pads_strictly_overlap(p1, p2, inset: float = 0.015) -> bool:
+    """Return True iff p1 and p2 have strict positive interior copper overlap
+    (at least ``inset`` mm deep, not a zero-area tangent edge kiss).
+
+    KiCad 10 DRC rejects zero-area tangent touches (gap == 0.000mm) as
+    unconnected items even though check_connected._pads_join credits gap <= 1e-6.
+    """
+    import math
+    from check_drc import point_to_pad_distance, _pad_perimeter_points
+
+    if (point_to_pad_distance(p1.global_x, p1.global_y, p2) <= 1e-6
+            or point_to_pad_distance(p2.global_x, p2.global_y, p1) <= 1e-6):
+        return True
+    for a, b in ((p1, p2), (p2, p1)):
+        for x, y in _pad_perimeter_points(a):
+            dx = a.global_x - x
+            dy = a.global_y - y
+            dist = math.hypot(dx, dy)
+            if dist <= 1e-6:
+                continue
+            step = min(inset, dist * 0.5)
+            ix = x + dx * (step / dist)
+            iy = y + dy * (step / dist)
+            if point_to_pad_distance(ix, iy, b) <= 1e-6:
+                return True
+    return False
+
+
+def _permitted_routing_layers(copper_layers, config):
+    """Return ordered physical copper layers permitted by config.layers and layer_costs."""
+    cfg_layers = list(getattr(config, 'layers', None) or ())
+    if not cfg_layers:
+        return list(copper_layers)
+    layer_costs = getattr(config, 'layer_costs', None)
+    permitted = []
+    copper_set = set(copper_layers)
+    for idx, lyr in enumerate(cfg_layers):
+        if lyr not in copper_set:
+            continue
+        if layer_costs and idx < len(layer_costs) and layer_costs[idx] < 0:
+            continue
+        if lyr not in permitted:
+            permitted.append(lyr)
+    return permitted
+
+
+def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
+    """Bridge zero-overlap tangent same-net pad pairs with a DRC-clean segment.
+
+    check_connected._pads_join treats exact-tangent pads (pad_copper_gap == 0)
+    as a single terminal, so routing never lays a track between them, whereas
+    KiCad 10 DRC requires positive area overlap or a bridging copper segment
+    (e.g. opendous_Upconverter SMD GND pads kissing stitching PTH pads).
+
+    Safety guarantees:
+      1. Spatial grid bucketing avoids O(N^2) scans on large power/GND nets.
+      2. Respects permitted routing layers (config.layers & non-negative
+         layer_costs), per-layer track widths & binding rule/fab floors, and
+         board-declared hole clearances (via _make_exact_segment_clearance_checker
+         without weakening npth_clearance_override).
+      3. Skips protected/sense nets and pads.
+      4. Commits each accepted bridge to pcb_data.segments + bumps copper epoch
+         immediately so subsequent bridges (including across different nets)
+         are clearance-checked against already-committed bridges.
+      5. Uses exact segment_pad_gap and via_on_layer when building the
+         non-tangent connectivity graph.
+    """
+    import math
+    from collections import defaultdict
+    from kicad_parser import Segment
+    from check_drc import pad_copper_gap, point_to_pad_distance, segment_pad_gap
+    from geometry_utils import point_to_segment_distance, via_on_layer
+    from pcb_modification import (
+        _make_exact_segment_clearance_checker,
+        _resolve_descended_clearance,
+        _sense_copper,
+        bump_copper_epoch,
+    )
+
+    copper_layers = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or getattr(config, 'layers', None)
+        or ['F.Cu', 'B.Cu']
+    )
+    if not copper_layers:
+        return 0
+    allowed_layers = _permitted_routing_layers(copper_layers, config)
+    if not allowed_layers:
+        return 0
+
+    nom_clr = float(getattr(config, 'clearance', 0.15) or 0.15)
+    clr = _resolve_descended_clearance(nom_clr, config)
+    _nc = getattr(config, 'net_clearances', None) if config is not None else None
+    _bec = float(getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config is not None else 0.0
+    default_tw = float(getattr(config, 'track_width', 0.2) or 0.2)
+    board_min_tw = float(
+        getattr(getattr(pcb_data, 'board_info', None), 'min_track_width', 0.0)
+        or 0.0
+    )
+
+    try:
+        from fab_tiers import may_narrow
+        from plane_pad_tap import fab_floor_clearance_track
+        _can_narrow = may_narrow()
+        _, _fab_track = fab_floor_clearance_track(pcb_data)
+    except Exception:
+        _can_narrow = False
+        _fab_track = default_tw
+
+    protected_nets = set()
+    for _p_attr in (
+        getattr(config, 'protected_net_ids', None),
+        getattr(pcb_data, '_protected_net_ids', None),
+    ):
+        if _p_attr:
+            protected_nets.update(_p_attr)
+    try:
+        from protected_nets import cached_protection_map as _get_prot_map
+        _pmap = _get_prot_map(pcb_data)
+        if _pmap:
+            _pnames = set(_pmap.keys())
+            for _pnid, _pnet in (getattr(pcb_data, 'nets', None) or {}).items():
+                if _pnet.name in _pnames:
+                    protected_nets.add(_pnid)
+    except Exception:
+        pass
+
+    exact_clears = None
+    segs_by_net = None
+    vias_by_net = None
+    zones_by_net = None
+    bridges = []
+
+    target_nids = (
+        sorted(scope_net_ids) if scope_net_ids is not None
+        else sorted(pcb_data.pads_by_net.keys())
+    )
+
+    cell_size = 2.0
+
+    for net_id in target_nids:
+        if net_id == 0 or net_id in protected_nets:
+            continue
+        raw_pads = pcb_data.pads_by_net.get(net_id) or []
+        if len(raw_pads) < 2:
+            continue
+        pads = [
+            p for p in raw_pads
+            if getattr(p, 'size_x', 0) and getattr(p, 'size_y', 0)
+            and not _sense_copper(p)
+        ]
+        if len(pads) < 2:
+            continue
+
+        # Spatial grid bucketing over pad bounding boxes for O(N) pair lookup.
+        pad_layers = [_pad_copper_layers_set(p, copper_layers) for p in pads]
+        pad_rad = [0.5 * math.hypot(p.size_x, p.size_y) for p in pads]
+        grid_cells = defaultdict(list)
+        n_pads = len(pads)
+        for i in range(n_pads):
+            if not pad_layers[i]:
+                continue
+            p = pads[i]
+            r = pad_rad[i] + 0.05
+            cx0 = int(math.floor((p.global_x - r) / cell_size))
+            cx1 = int(math.floor((p.global_x + r) / cell_size))
+            cy0 = int(math.floor((p.global_y - r) / cell_size))
+            cy1 = int(math.floor((p.global_y + r) / cell_size))
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
+                    grid_cells[(cx, cy)].append(i)
+
+        seen_pairs = set()
+        tangent_pairs = []
+        strict_pairs = []
+        for bucket in grid_cells.values():
+            blen = len(bucket)
+            if blen < 2:
+                continue
+            for bi in range(blen):
+                i = bucket[bi]
+                li = pad_layers[i]
+                pi = pads[i]
+                ri = pad_rad[i]
+                for bj in range(bi + 1, blen):
+                    j = bucket[bj]
+                    pair_key = (i, j) if i < j else (j, i)
+                    if pair_key in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_key)
+                    shared = li & pad_layers[j]
+                    if not shared:
+                        continue
+                    pj = pads[j]
+                    rmax = ri + pad_rad[j] + 0.05
+                    if (abs(pi.global_x - pj.global_x) > rmax
+                            or abs(pi.global_y - pj.global_y) > rmax):
+                        continue
+                    if pad_copper_gap(pi, pj) > 0.01:
+                        continue
+                    if _pads_strictly_overlap(pi, pj):
+                        strict_pairs.append(pair_key)
+                    else:
+                        tangent_pairs.append((pair_key[0], pair_key[1], shared))
+
+        if not tangent_pairs:
+            continue
+        tangent_pairs.sort(key=lambda item: (item[0], item[1]))
+
+        # Lazy-build per-net copper tables and exact DRC checker only when a
+        # net actually has a tangent-only pad pair. Omit npth_clearance_override
+        # so resolve_hole_clearance(pcb_data, config) is strictly enforced.
+        if segs_by_net is None:
+            segs_by_net = {}
+            for s in pcb_data.segments:
+                if not getattr(s, 'graphic', False):
+                    segs_by_net.setdefault(s.net_id, []).append(s)
+            vias_by_net = {}
+            for v in pcb_data.vias:
+                vias_by_net.setdefault(v.net_id, []).append(v)
+            zones_by_net = {}
+            for z in (getattr(pcb_data, 'zones', None) or ()):
+                zones_by_net.setdefault(z.net_id, []).append(z)
+            exact_clears = _make_exact_segment_clearance_checker(
+                pcb_data, clearance=clr, net_clearances=_nc,
+                board_edge_clearance=_bec, config=config)
+
+        # Build pad connectivity WITHOUT tangent-only pad edges using exact
+        # segment_pad_gap and layer-aware via_on_layer checks.
+        net_segs = segs_by_net.get(net_id, [])
+        net_vias = vias_by_net.get(net_id, [])
+        n_segs = len(net_segs)
+        n_vias = len(net_vias)
+        parent = list(range(n_pads + n_segs + n_vias))
+
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a, b):
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        for i, j in strict_pairs:
+            _union(i, j)
+
+        # Segment-to-segment (same layer, quantized endpoint join)
+        ep_map = {}
+        for si, s in enumerate(net_segs):
+            node_s = n_pads + si
+            for ex, ey in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+                key = (s.layer, round(ex, 2), round(ey, 2))
+                prev_s = ep_map.get(key)
+                if prev_s is not None:
+                    _union(node_s, prev_s)
+                else:
+                    ep_map[key] = node_s
+
+        # Segment-to-segment exact touching via endpoint proximity / T-junction
+        for si in range(n_segs):
+            s1 = net_segs[si]
+            for sj in range(si + 1, n_segs):
+                s2 = net_segs[sj]
+                if s1.layer != s2.layer:
+                    continue
+                if _find(n_pads + si) == _find(n_pads + sj):
+                    continue
+                tol_ss = 0.5 * (s1.width + s2.width) + 1e-4
+                if (max(s1.start_x, s1.end_x) + tol_ss < min(s2.start_x, s2.end_x)
+                        or max(s2.start_x, s2.end_x) + tol_ss < min(s1.start_x, s1.end_x)
+                        or max(s1.start_y, s1.end_y) + tol_ss < min(s2.start_y, s2.end_y)
+                        or max(s2.start_y, s2.end_y) + tol_ss < min(s1.start_y, s1.end_y)):
+                    continue
+                if (point_to_segment_distance(s1.start_x, s1.start_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
+                        or point_to_segment_distance(s1.end_x, s1.end_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
+                        or point_to_segment_distance(s2.start_x, s2.start_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss
+                        or point_to_segment_distance(s2.end_x, s2.end_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss):
+                    _union(n_pads + si, n_pads + sj)
+
+        # Segment-to-pad via exact segment_pad_gap (physical copper contact)
+        for si, s in enumerate(net_segs):
+            node_s = n_pads + si
+            sr = 0.5 * s.width + 1e-4
+            sx0 = min(s.start_x, s.end_x) - sr
+            sx1 = max(s.start_x, s.end_x) + sr
+            sy0 = min(s.start_y, s.end_y) - sr
+            sy1 = max(s.start_y, s.end_y) + sr
+            for pi_idx, p in enumerate(pads):
+                if s.layer not in pad_layers[pi_idx]:
+                    continue
+                pr = pad_rad[pi_idx]
+                if (p.global_x + pr < sx0 or p.global_x - pr > sx1
+                        or p.global_y + pr < sy0 or p.global_y - pr > sy1):
+                    continue
+                if segment_pad_gap(s.start_x, s.start_y, s.end_x, s.end_y, p) <= sr:
+                    _union(node_s, pi_idx)
+
+        # Via-to-pad and via-to-segment (strictly layer-aware via via_on_layer)
+        for vi, v in enumerate(net_vias):
+            node_v = n_pads + n_segs + vi
+            vr = 0.5 * (getattr(v, 'size', 0.4) or 0.4) + 1e-4
+            for pi_idx, p in enumerate(pads):
+                if (abs(v.x - p.global_x) <= pad_rad[pi_idx] + vr
+                        and abs(v.y - p.global_y) <= pad_rad[pi_idx] + vr):
+                    if any(via_on_layer(v, lyr) for lyr in pad_layers[pi_idx]):
+                        if point_to_pad_distance(v.x, v.y, p) <= vr:
+                            _union(node_v, pi_idx)
+            for si, s in enumerate(net_segs):
+                if not via_on_layer(v, s.layer):
+                    continue
+                if point_to_segment_distance(v.x, v.y, s.start_x, s.start_y,
+                                             s.end_x, s.end_y) <= vr + 0.5 * s.width:
+                    _union(node_v, n_pads + si)
+
+        # Skip bridging tangent pairs on a layer already poured by a same-net zone.
+        zone_layers_for_net = {
+            getattr(z, 'layer', None) for z in zones_by_net.get(net_id, [])
+        }
+
+        for i, j, shared in tangent_pairs:
+            if _find(i) == _find(j):
+                continue
+            cand_layers = [
+                l for l in allowed_layers
+                if l in shared and l not in zone_layers_for_net
+            ]
+            if not cand_layers:
+                continue
+            p1, p2 = pads[i], pads[j]
+            if math.hypot(p1.global_x - p2.global_x, p1.global_y - p2.global_y) < 1e-4:
+                continue
+            pad_cap_w = min(p1.size_x, p1.size_y, p2.size_x, p2.size_y)
+
+            placed = False
+            for lyr in cand_layers:
+                # Resolve nominal width and binding floor FOR THIS LAYER.
+                nom_w = default_tw
+                if hasattr(config, 'get_net_track_width'):
+                    try:
+                        nom_w = float(config.get_net_track_width(net_id, lyr) or default_tw)
+                    except Exception:
+                        nom_w = default_tw
+                rule_w_floor = 0.0
+                _cfg_rules = getattr(config, 'rules', None)
+                if _cfg_rules is not None:
+                    try:
+                        _direct_tw = _cfg_rules.floor('track_width', net_id, lyr)
+                        if _direct_tw:
+                            rule_w_floor = max(rule_w_floor, float(_direct_tw))
+                    except Exception:
+                        continue  # fail closed if DesignRules.floor raises
+                if hasattr(config, 'rule_floors'):
+                    try:
+                        _rf_tw = float(
+                            (config.rule_floors(net_id, lyr) or {}).get('track_width', 0.0)
+                            or 0.0
+                        )
+                        rule_w_floor = max(rule_w_floor, _rf_tw)
+                    except Exception:
+                        continue  # fail closed if rule floor cannot be resolved
+
+                binding_floor = max(rule_w_floor, board_min_tw, _fab_track)
+                if not _can_narrow:
+                    binding_floor = max(binding_floor, nom_w)
+
+                w_candidates = []
+                w_primary = min(nom_w, pad_cap_w)
+                if w_primary >= binding_floor - 1e-6:
+                    w_candidates.append(w_primary)
+                elif nom_w >= binding_floor - 1e-6:
+                    w_candidates.append(binding_floor)
+                if _can_narrow:
+                    w_floor = max(min(_fab_track, pad_cap_w), binding_floor)
+                    if (w_floor >= binding_floor - 1e-6
+                            and all(abs(w_floor - wc) > 1e-6 for wc in w_candidates)):
+                        w_candidates.append(w_floor)
+                w_candidates = [w for w in w_candidates if w > 1e-4 and w >= binding_floor - 1e-6]
+
+                for w in w_candidates:
+                    if exact_clears(p1.global_x, p1.global_y,
+                                    p2.global_x, p2.global_y,
+                                    lyr, net_id, w):
+                        seg = Segment(
+                            start_x=p1.global_x, start_y=p1.global_y,
+                            end_x=p2.global_x, end_y=p2.global_y,
+                            width=w, layer=lyr, net_id=net_id,
+                        )
+                        # Commit immediately & bump epoch so subsequent bridges
+                        # (incl. other nets) clearance-check against this bridge!
+                        pcb_data.segments.append(seg)
+                        segs_by_net.setdefault(net_id, []).append(seg)
+                        bump_copper_epoch(pcb_data)
+                        bridges.append(seg)
+                        _union(i, j)
+                        placed = True
+                        break
+                if placed:
+                    break
+
+    if bridges:
+        results.append({
+            'new_segments': bridges,
+            'new_vias': [],
+            'cleanup': 'soft_joint_bridge',
+        })
+    return len(bridges)

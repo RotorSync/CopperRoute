@@ -1003,8 +1003,26 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=None, fast_ladde
             _rescue_layer_costs = [1.0 if c > 1.0 else c for c in config.layer_costs]
 
     floor_clearance = config.clearance
-    _clr_steps = 1 if fast_ladder else defaults.RESCUE_CLEARANCE_STEPS
-    for clearance in _clearance_ladder(config.clearance, fab_clear, _clr_steps):
+    if fast_ladder and config.clearance > fab_clear + 1e-6:
+        # 2-step generous-first fast ladder: try one polite clearance step
+        # (matching rung 1 of the full ladder, e.g. 0.2125mm for 0.25->0.10)
+        # before dropping straight to the fab floor. Jumping straight to
+        # fab_clear packs early rescued nets tight against unrouted neighbor
+        # SMD pads and seals them off on mass-rescue boards (coldfire_4L,
+        # wiggleport).
+        _full_steps = max(defaults.RESCUE_CLEARANCE_STEPS, 2)
+        _gentle_clr = round(
+            config.clearance - (config.clearance - fab_clear) / _full_steps, 4)
+        _floor_clr = round(min(config.clearance, fab_clear), 4)
+        # Only insert the intermediate gentle rung when it provides meaningful
+        # breathing room (>= 0.05mm, i.e. >= 2 fine-grid cells) above fab_clear;
+        # boards already near the floor (e.g. 0.127->0.10) stay 1-step.
+        _clr_seq = ([_gentle_clr, _floor_clr]
+                    if _gentle_clr >= _floor_clr + 0.05 - 1e-6 else [_floor_clr])
+    else:
+        _clr_seq = _clearance_ladder(config.clearance, fab_clear,
+                                     defaults.RESCUE_CLEARANCE_STEPS)
+    for clearance in _clr_seq:
         floor_clearance = clearance
         rungs.append(replace(config, grid_step=fine_grid, clearance=clearance,
                              track_width=rescue_track, layer_widths={},
@@ -2762,7 +2780,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # On mass-rescue boards (>=20 candidates), keep _far_rescue / _exchange_gap
             # from starving later candidates of their ordinary rescue pass.
             if (_total_budget_s > 0
-                    and (time.time() - pass_start) >= _total_budget_s * 0.50):
+                    and (time.time() - pass_start) >= _total_budget_s * 0.65):
                 _allow_far = False
             else:
                 _far_dl = time.time() + 3.5
@@ -3259,21 +3277,19 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
     config = state.config
     routed_results = state.routed_results
 
-    pass_start = time.time()
     _env_esc_total = os.environ.get('KICAD_TERMINAL_ESC_BUDGET_S')
     _env_esc_net = os.environ.get('KICAD_TERMINAL_ESC_PER_NET_BUDGET_S')
     _esc_total_s = float(_env_esc_total) if _env_esc_total is not None else float(
         45.0 if pass_budget_s is None else pass_budget_s)
     _esc_net_s = float(_env_esc_net) if _env_esc_net is not None else float(
         15.0 if per_net_budget_s is None else per_net_budget_s)
-    _esc_pass_deadline = (pass_start + _esc_total_s) if _esc_total_s > 0 else None
 
-    # Sweep this run's scope for nets still shipping disconnected pads.
+    # Sweep this run's scope for nets still shipping disconnected pads BEFORE
+    # starting the escalation routing deadline so candidate discovery does not
+    # consume escalation budget.
     candidates = []
     for net_name, net_id in sorted(set(single_ended_nets)):
         if cancel_check and cancel_check():
-            break
-        if _esc_pass_deadline is not None and time.time() > _esc_pass_deadline:
             break
         if net_id not in pcb_data.nets:
             continue
@@ -3288,6 +3304,8 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
         candidates.append((net_name, net_id, num0, rungs))
     if not candidates:
         return None
+    pass_start = time.time()
+    _esc_pass_deadline = (pass_start + _esc_total_s) if _esc_total_s > 0 else None
 
     print(f"\nTerminal geometry escalation (better than shipping opens): "
           f"{len(candidates)} candidate net(s)")

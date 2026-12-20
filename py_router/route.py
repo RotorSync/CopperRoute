@@ -1352,6 +1352,149 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
         return 0
 
 
+def _remap_config_for_reparsed_board(_cfg, _src_pcb, _dst_pcb):
+    """Remap net-id-keyed dicts, sets, pair maps, and DesignRules on `config`
+    by net name for a re-parsed board (KiCad 10 name-only files can assign
+    synthetic net IDs in a different order). Also mirrors any explicit
+    `_protected_net_ids` onto `_dst_pcb` in the reparsed ID space."""
+    import dataclasses as _dc_rm
+    _src_name = {nid: n.name for nid, n in (_src_pcb.nets or {}).items()}
+    _dst_by_name = {n.name: nid for nid, n in (_dst_pcb.nets or {}).items()}
+    _id_map = {
+        oid: _dst_by_name[nm]
+        for oid, nm in _src_name.items()
+        if nm in _dst_by_name
+    }
+    _src_prot = getattr(_src_pcb, '_protected_net_ids', None)
+    if _src_prot:
+        _dst_pcb._protected_net_ids = {
+            _id_map[k] for k in _src_prot if k in _id_map
+        }
+    if not _dc_rm.is_dataclass(_cfg):
+        return _cfg
+    _ids_unchanged = (
+        len(_id_map) == len(_src_name)
+        and all(oid == nid for oid, nid in _id_map.items())
+    )
+    if _ids_unchanged:
+        return _cfg
+    _updates = {}
+    for _attr in (
+        'net_layer_widths', 'power_net_widths', 'net_track_widths',
+        'netclass_width_floors', 'net_clearances', 'track_clearances',
+        'net_via_sizes',
+    ):
+        _d = getattr(_cfg, _attr, None)
+        if _d:
+            _updates[_attr] = {_id_map[k]: v for k, v in _d.items() if k in _id_map}
+    for _set_attr in ('coplanar_net_ids', 'protected_net_ids'):
+        if hasattr(_cfg, _set_attr):
+            _s = getattr(_cfg, _set_attr, None)
+            if _s:
+                _updates[_set_attr] = type(_s)(_id_map[k] for k in _s if k in _id_map)
+    for _pair_attr in ('coupled_pair_clearances', 'track_partner_clearances'):
+        _pm = getattr(_cfg, _pair_attr, None)
+        if _pm:
+            _new_pm = {}
+            for _pair, _val in _pm.items():
+                _mapped = [_id_map[k] for k in _pair if k in _id_map]
+                if len(_mapped) == len(_pair):
+                    _new_pm[frozenset(_mapped)] = _val
+            _updates[_pair_attr] = _new_pm
+    _rules = getattr(_cfg, 'rules', None)
+    if _rules is not None and _dc_rm.is_dataclass(_rules):
+        _new_mem = {
+            _id_map[k]: v
+            for k, v in (getattr(_rules, 'memberships', None) or {}).items()
+            if k in _id_map
+        }
+        _new_names = {
+            nid: n.name for nid, n in (_dst_pcb.nets or {}).items()
+        }
+        _updates['rules'] = _dc_rm.replace(
+            _rules,
+            memberships=_new_mem,
+            net_names=_new_names,
+            _cache={},
+            _effective={},
+        )
+    return _dc_rm.replace(_cfg, **_updates) if _updates else _cfg
+
+
+def _late_tangent_pad_bridge(pcb_data, output_file, return_results,
+                             results_data, write_model, scope_names, config):
+    """Bridge zero-overlap tangent same-net pad pairs AFTER late strict collapse.
+
+    StrictRemovalModel uses check_connected._pads_join (gap <= 1e-6), so
+    _late_strict_collapse1063 can treat a tangent-pad bridge as removable even
+    though KiCad 10 DRC requires positive area overlap. Running this fast
+    post-collapse pass on the final shipped board ensures every DRC-clean
+    tangent-pad bridge survives to disk / GUI apply (opendous_Upconverter).
+    """
+    from cleanup_pipeline import _bridge_tangent_pad_pairs
+    try:
+        board_cfg = config
+        if return_results:
+            rd = results_data if results_data is not None else {}
+            board = _copy_for_write_model(pcb_data)
+            if write_model is not None:
+                segs_by_net, vias_by_net = write_model(rd)
+                board.segments = [s for _l in segs_by_net.values() for s in _l]
+                board.vias = [v for _l in vias_by_net.values() for v in _l]
+            else:
+                board.segments = [s for r in (rd.get('results') or [])
+                                  for s in (r.get('new_segments') or [])]
+                board.vias = [v for r in (rd.get('results') or [])
+                              for v in (r.get('new_vias') or [])]
+        elif output_file and os.path.isfile(output_file):
+            from kicad_parser import parse_kicad_pcb as _pktp
+            _kl_tp = getattr(config, 'keepout_layer', None) or 'User.2'
+            board = _pktp(output_file, keepout_layer=_kl_tp)
+            board_cfg = _remap_config_for_reparsed_board(config, pcb_data, board)
+            # Re-attach per-net rule keepouts and mounting-hole keepouts onto
+            # the re-parsed CLI board (exact parity with _late_post_collapse_polish).
+            _nk = getattr(pcb_data, '_net_keepouts', None)
+            if _nk:
+                import net_keepouts as _nko_tp
+                _nko_tp.attach(board, list(_nk))
+            from si_enforce import register_mounting_hole_keepouts as _reg_mh_tp
+            _reg_mh_tp(board, board_cfg)
+        else:
+            return 0
+        names = set(scope_names)
+        scope = {nid for nid, n in board.nets.items() if n.name in names}
+        if not scope:
+            return 0
+        added = []
+        n = _bridge_tangent_pad_pairs(added, board, scope, board_cfg)
+        conns = [c for r in added for c in (r.get('new_segments') or [])]
+        if not conns:
+            return 0
+        if return_results:
+            rd.setdefault('results', []).extend(added)
+            pcb_data.segments.extend(conns)
+            bump_copper_epoch(pcb_data)
+        else:
+            from kicad_parser import board_uses_name_nets
+            from kicad_writer import generate_segment_sexpr
+            with open(output_file, 'r', encoding='utf-8') as _f:
+                _c = _f.read()
+            n2n = getattr(board, 'net_id_to_name', {}) or {}
+            v10 = board_uses_name_nets(_c)
+            sexprs = [generate_segment_sexpr(
+                (s.start_x, s.start_y), (s.end_x, s.end_y), s.width, s.layer,
+                s.net_id, n2n.get(s.net_id) if v10 else None) for s in conns]
+            lp = _c.rfind(')')
+            _c = _c[:lp] + '\n'.join(sexprs) + '\n' + _c[lp:]
+            with open(output_file, 'w', encoding='utf-8') as _f:
+                _f.write(_c)
+        print(f"  Late tangent-pad bridge: bridged {n} zero-overlap same-net pad pair(s)")
+        return n
+    except Exception as _etp:
+        print(f"  (late tangent-pad bridge skipped: {type(_etp).__name__}: {_etp})")
+        return 0
+
+
 def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                                  results_data, write_model, input_signature,
                                  scope_names, keep_input_copper):
@@ -6829,6 +6972,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   f"KICAD_FINALIZE_ONLY=1 + --skip-routing)")
         except Exception as _e9c:
             print(f"  (pre-finalize checkpoint failed: {_e9c})")
+    _zpairs_all = []
     if (final_reconcile and (not skip_routing or _fin_only)
             and not _ckpt_stop
             and (output_file or return_results)
@@ -7598,7 +7742,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # #655: the zero-copper scan must run BEFORE the reconcile gate --
     # when the only casualties are phase-3 victims outside every bucket,
     # the buckets alone would skip the reconcile entirely.
+    # #293 backstop: when plane finalize (#562) ran with rip authority, a
+    # previously-connected signal net can be left PARTIALLY connected (>0
+    # segments, >=2 components) after finalize's rip/restore/graze passes.
+    # Re-grade in-scope non-zone multi-pad nets on the post-finalize board
+    # so those disconnected casualties join final reconciliation instead of
+    # shipping open.
     _zero_pre9 = []
+    _pf_disc_pre9 = []
     if final_reconcile and not skip_routing and not _ckpt_stop:
         _copper_pre9 = ({s.net_id for s in pcb_data.segments}
                         | {v.net_id for v in pcb_data.vias})
@@ -7608,10 +7759,61 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             net.name for nid, net in pcb_data.nets.items()
             if nid in _scope_pre9 and nid not in _copper_pre9
             and nid not in _zone_pre9 and len(net.pads) >= 2)
+        if _zpairs_all:
+            try:
+                from check_connected import (
+                    check_net_connectivity as _cnc293_pre,
+                    net_break_within_outlines as _nbwo293_pre,
+                )
+                # Always grade the freshest post-finalize, post-cap-move board:
+                # on CLI re-parse output_file (written after #666 cap moves);
+                # on GUI grade the live write model (pcb_data).
+                if (not return_results and output_file
+                        and os.path.isfile(output_file)):
+                    from kicad_parser import parse_kicad_pcb as _pk293_pre
+                    _pd_pf9 = _pk293_pre(output_file)
+                else:
+                    _pd_pf9 = pcb_data
+                # Include BOTH active net_ids AND nets skipped as already-routed
+                # at entry (so a previously-connected signal broken by plane
+                # finalize is also caught and enrolled).
+                _scope_names_pf9 = {
+                    pcb_data.nets[nid].name for nid in _scope_pre9
+                    if nid in pcb_data.nets
+                }
+                for _ar_name, _ar_reason in (locals().get('_already_routed') or ()):
+                    if _ar_name and not str(_ar_reason).startswith('Only'):
+                        _scope_names_pf9.add(_ar_name)
+                _zone_pf9 = {z.net_id for z in pour_zones(_pd_pf9.zones)}
+                _segs_pf9 = {}
+                for _s9 in _pd_pf9.segments:
+                    _segs_pf9.setdefault(_s9.net_id, []).append(_s9)
+                _vias_pf9 = {}
+                for _v9 in _pd_pf9.vias:
+                    _vias_pf9.setdefault(_v9.net_id, []).append(_v9)
+                for _nid9, _net9 in _pd_pf9.nets.items():
+                    if (_net9.name not in _scope_names_pf9
+                            or _nid9 in _zone_pf9):
+                        continue
+                    _pads9 = _pd_pf9.pads_by_net.get(_nid9, [])
+                    if len(_pads9) < 2:
+                        continue
+                    _r9 = _cnc293_pre(
+                        _nid9, _segs_pf9.get(_nid9, []),
+                        _vias_pf9.get(_nid9, []), _pads9, [],
+                        pcb_data=_pd_pf9)
+                    if not _r9.get('connected'):
+                        _broken293, _dp293 = _nbwo293_pre(_pd_pf9, _r9)
+                        if _broken293:
+                            _pf_disc_pre9.append(_net9.name)
+                _pf_disc_pre9 = sorted(set(_pf_disc_pre9))
+            except Exception as _e293_pre:
+                print(f"  (plane-finalize connectivity backstop skipped: {_e293_pre})")
     if (final_reconcile and not skip_routing and not _ckpt_stop
             and (output_file or return_results)
             and (failed_single or failed_multipoint or _custody_nets9
-                 or _victim_retry_names or open_single or _zero_pre9)):
+                 or _victim_retry_names or open_single or _zero_pre9
+                 or _pf_disc_pre9)):
         # #562 order swap: stubborn-oracle-link plane nets (custody) merge
         # into THIS sub-run instead of a second self-invocation -- one
         # parse/base-build serves both, and signal retries now run against
@@ -7645,6 +7847,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                   f"with NO copper yet absent from every failure bucket "
                   f"-- enrolling: {', '.join(_zero9)}")
             _rec_names.extend(_zero9)
+        _known9_pf = set(_rec_names)
+        _pf_disc9 = [n for n in _pf_disc_pre9
+                     if n not in _known9_pf and n not in _zone_complete9]
+        if _pf_disc9:
+            print(f"  Plane-finalize connectivity backstop (#293): "
+                  f"{len(_pf_disc9)} signal net(s) disconnected after plane "
+                  f"finalize -- enrolling: {', '.join(_pf_disc9)}")
+            _rec_names.extend(_pf_disc9)
         if os.environ.get('KICAD_SCOPE_DEBUG'):
             print(f"  [scope-dbg] reconcile buckets: "
                   f"failed_single={len(failed_single)} "
@@ -8337,6 +8547,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             {pcb_data.nets[_n].name for _n in sweep_scope_ids
              if _n in pcb_data.nets},
             config, keep_input_copper, smoothing=smoothing)
+        if not env_knobs.NO_SOFT_JOINT_BRIDGE:
+            _late_tangent_pad_bridge(
+                pcb_data, output_file, return_results,
+                locals().get('results_data'), _gui_write_model,
+                {pcb_data.nets[_n].name for _n in sweep_scope_ids
+                 if _n in pcb_data.nets},
+                config)
 
     # #962: declare Type VII on every via this run put in a pad or a paste
     # opening. It runs HERE because this is after the last pass that adds or

@@ -1526,6 +1526,31 @@ def try_phase3_ripup(
                             reroute_items.append((cid, c_saved, c_ripped, c_was_in))
                             existing_ids.add(cid)
                             _sink_record(child_sinks, c_ripped, c_saved)
+                    # Also include any stranded nested cascade victims that were
+                    # dropped from routed_results when their inner re-route
+                    # failed: they caused the tap abandon, so once the rejected
+                    # tap is removed they must be re-routed into the freed space.
+                    for s_item, _s_lost in stranded:
+                        s_vid = s_item[0]
+                        if s_vid in existing_ids or s_vid in exclude_ids:
+                            continue
+                        if s_vid in routed_results:
+                            _s_sav, _s_rip, _s_wir = rip_up_net(
+                                s_vid, pcb_data, routed_net_ids, routed_net_paths,
+                                routed_results, diff_pair_by_net_id, remaining_net_ids,
+                                results, config, track_proximity_cache,
+                                state.working_obstacles, state.net_obstacles_cache,
+                                state.ripped_route_layer_costs, state.ripped_route_via_positions,
+                                layer_map
+                            )
+                            if _s_sav is not None:
+                                _sink_record(child_sinks, _s_rip, _s_sav)
+                        _s_name = (pcb_data.nets[s_vid].name
+                                   if s_vid in pcb_data.nets else f"net_{s_vid}")
+                        print(f"    {net_name}: re-routing stranded cascade victim "
+                              f"{_s_name} into freed space after tap abandon")
+                        reroute_items.append(s_item)
+                        existing_ids.add(s_vid)
                     # Issue #186: also re-route any OTHER routed net whose copper
                     # crosses the original tap we are keeping. The #354 rip-tree
                     # re-rip above subsumes this (only cascade-ripped nets can
