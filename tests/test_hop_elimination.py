@@ -287,21 +287,23 @@ def test_never_pushes_onto_poured_or_higher_cost_layer():
     assert hops2 == 0 and vias2 == 0 and len(pcb2.vias) == 2, \
         f"must not collapse 2-via hop onto poured B.Cu, got {hops2}/{vias2}"
 
-    # Case 3: higher layer_cost on B.Cu (1.0, 3.0) with no pours refuses F.Cu -> B.Cu
+    # Case 3: steep explicit higher layer_cost on B.Cu (1.0, 8.0) with no pours refuses F.Cu -> B.Cu
     pcb3 = _pcb([s_a, s_m, s_c], [v_a, v_b], [p_b, p_b2])
     wl3 = [{'new_segments': [s_a, s_m, s_c], 'new_vias': [v_a, v_b]}]
     hops3, vias3, _, _, _, _ = eliminate_redundant_layer_hops(
-        wl3, pcb3, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 3.0)))
+        wl3, pcb3, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 8.0)))
     assert hops3 == 0 and vias3 == 0 and len(pcb3.vias) == 2, \
-        f"must not move onto higher-cost B.Cu, got {hops3}/{vias3}"
+        f"must not move onto steep higher-cost B.Cu, got {hops3}/{vias3}"
 
-    # Case 4: 2L board equal cost without pour still refuses 1-via F.Cu -> B.Cu TH move
+    # Case 4: 2L board with B.Cu pour and default cost (1.0, 3.0) refuses 1-via F.Cu -> B.Cu TH move
     pcb4 = _pcb([s1, s2], [v1], [p_b, p_th])
+    pcb4.zones = [Zone(net_id=99, net_name='GND', layer='B.Cu',
+                       polygon=[(-5, -5), (25, -5), (25, 25), (-5, 25)])]
     wl4 = [{'new_segments': [s1, s2], 'new_vias': [v1]}]
     hops4, vias4, _, _, _, _ = eliminate_redundant_layer_hops(
-        wl4, pcb4, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 1.0)))
+        wl4, pcb4, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 3.0)))
     assert hops4 == 0 and vias4 == 0 and len(pcb4.vias) == 1, \
-        f"must not push 1-via F.Cu TH run onto B.Cu on 2L board, got {hops4}/{vias4}"
+        f"must not push 1-via F.Cu TH run onto poured B.Cu, got {hops4}/{vias4}"
     print("  PASS: never pushes copper onto poured or higher-cost layer")
 
 

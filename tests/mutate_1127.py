@@ -141,7 +141,7 @@ ROWS = [
      "            None,",
      (IN_PLACE,), 'KILLED'),
     ('perimeter-fingerprint-drops-polygons', 'drc',
-     "            getattr(pad, 'polygons', None))",
+     "            poly_snap)",
      "            None)",
      (IN_PLACE,), 'KILLED'),
 ]
