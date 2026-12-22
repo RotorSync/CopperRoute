@@ -1155,7 +1155,7 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
             # Index ONLY pre-stitch existing copper so candidates never match themselves
             _segs_by_n_rv = {}
             for _s in _pre_rv_segs:
-                if _s.net_id in _rv_nids:
+                if _s.net_id in _rv_nids and not getattr(_s, 'graphic', False):
                     _segs_by_n_rv.setdefault(_s.net_id, []).append(_s)
             _vias_by_n_rv = {}
             for _ev in _pre_rv_vias:
@@ -4187,6 +4187,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         cancel_check=cancel_check,
         progress_callback=progress_callback,
     )
+    state._base_map_exclusions = set(base_map_exclusions)
 
     # Create local aliases for frequently-used state fields
     routed_net_ids = state.routed_net_ids
@@ -8139,24 +8140,21 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         )
         _pe_reg_tx = set(getattr(state, 'preexisting_registered', None) or ())
         _outer_tx_ids = set()
-        for _nid_tx in (set(routed_results.keys()) | _pe_reg_tx):
+        for _nid_tx, _res_tx in routed_results.items():
             if (_nid_tx not in pcb_data.nets
                     or _nid_tx in _zone_ids_tx
                     or _nid_tx in _bus_ids_tx
                     or pcb_data.nets[_nid_tx].name in _prot_tx):
                 continue
-            _r = routed_results.get(_nid_tx) or {}
-            if (_r.get('is_diff_pair') or _r.get('hybrid_escape')
-                    or _r.get('failed')):
+            _r = _res_tx or {}
+            if (_r.get('is_existing_route') or _r.get('is_diff_pair')
+                    or _r.get('hybrid_escape') or _r.get('failed')):
                 continue
-            if _nid_tx not in _pe_reg_tx:
-                if _r.get('is_existing_route'):
-                    continue
-                if not (_r.get('new_segments') or _r.get('new_vias')):
-                    continue
-                if _orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx):
-                    continue
-            _outer_tx_ids.add(_nid_tx)
+            if not (_r.get('new_segments') or _r.get('new_vias')):
+                continue
+            _had_orig_tx = bool(_orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx))
+            if not _had_orig_tx or _nid_tx in _pe_reg_tx:
+                _outer_tx_ids.add(_nid_tx)
         _outer_tx_set = (
             frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
             if _esc_on_tx else None
@@ -9267,7 +9265,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             for _fnid in state.oracle_links_by_net:
                 _fnm = (pcb_data.nets[_fnid].name
                         if _fnid in pcb_data.nets else None)
-                if _fnid in (state.routed_results or {}):
+                _ol_res_f = getattr(state, 'oracle_links_resolved', ())
+                _ol_fail_f = getattr(state, 'oracle_links_failed', ())
+                _landed_ol = (
+                    _fnid in _ol_res_f
+                    or (_fnid in (state.routed_results or {})
+                        and _fnid not in _ol_fail_f
+                        and _fnid not in (state.remaining_net_ids or ()))
+                )
+                if _landed_ol:
                     # Landed: the caller prunes this net's links so the
                     # next lap neither re-bypasses the skip nor re-routes
                     # (duplicates) the strap.

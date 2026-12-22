@@ -218,6 +218,7 @@ def test_post_collapse_return_via_zone_fill_guard():
   (zone (net 1) (net_name "GND") (layer "In1.Cu")
     (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12)))
   )
+  (segment (start 7 8) (end 10 8) (width 1.0) (layer "In1.Cu") (net 2))
   (segment (start 25 5) (end 27 5) (width 0.25) (layer "F.Cu") (net 1))
 )
 """
@@ -227,7 +228,7 @@ def test_post_collapse_return_via_zone_fill_guard():
         # Verify real plane_fill_model returns comp>0 at (3,3) and comp==0/None at (20,20)
         mdl = pfm.get_zone_model(pcb, pcb.zones[0])
         assert mdl is not None and (mdl.query_component(3.0, 3.0) or 0) > 0
-        assert not (mdl.query_component(20.0, 20.0) or 0)
+        assert mdl.query_component(8.5, 8.0) == 0, f"Expected interior cutout comp==0, got {mdl.query_component(8.5, 8.0)}"
 
         cfg = GridRouteConfig(
             track_width=0.2, clearance=0.15, via_size=0.45, via_drill=0.25,
@@ -236,7 +237,7 @@ def test_post_collapse_return_via_zone_fill_guard():
 
         orig_stitch = rvs.stitch_return_vias
         via_in = Via(x=3.0, y=3.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
-        via_cutout = Via(x=20.0, y=20.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
+        via_cutout = Via(x=8.5, y=8.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
         via_track = Via(x=26.0, y=5.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
 
         def _prod_like_stitch(board, _cfg, **_kw):
@@ -267,7 +268,7 @@ def test_post_collapse_return_via_zone_fill_guard():
         coords = [(round(v.x, 1), round(v.y, 1)) for v in out_pcb.vias]
         assert (3.0, 3.0) in coords, f"In-fill return via (comp>0) should be kept; got {coords}"
         assert (26.0, 5.0) in coords, f"Track-touching return via should be kept; got {coords}"
-        assert (20.0, 20.0) not in coords, f"Out-of-fill/cutout return via must be dropped; got {coords}"
+        assert (8.5, 8.0) not in coords, f"Out-of-fill/cutout return via must be dropped; got {coords}"
     print("  [ok] post-collapse return-via zone-fill guard drops cutout/outside via, keeps in-fill & track-touching")
 
 

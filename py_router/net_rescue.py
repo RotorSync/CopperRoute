@@ -43,6 +43,7 @@ Design constraints (#331/#371 review):
 
 import env_knobs
 import contextlib
+import copy
 import math
 import os
 import collections as _c
@@ -1969,8 +1970,6 @@ def _copper_savepoint(board):
     with contextlib.ExitStack() as undo:
         for key in ('segments', 'vias', '_unblock_via_sizes', '_copper_epoch',
                     '_via_unblock_failed',
-                    '_net_tie_lift', '_net_tie_price',
-                    '_graphic_own_pad_lift', '_graphic_own_pad_via_lift',
                     '_rescue_map_cache', '_plane_fill_models',
                     '_nr_copper_buckets') + LIVE_COPPER_MEMOS:
             _save_attribute(undo, board, key)
@@ -1992,10 +1991,17 @@ def _copper_savepoint(board):
         # Isolate mutable derived caches from the checkpoint's objects.
         for key in ('_rescue_map_cache', '_plane_fill_models',
                     '_foreign_seg_arr_cache', '_foreign_via_arr_cache',
-                    '_nr_copper_buckets',
-                    '_net_tie_lift', '_net_tie_price',
-                    '_graphic_own_pad_lift', '_graphic_own_pad_via_lift'):
+                    '_nr_copper_buckets'):
             vars(board).pop(key, None)
+        # Working-map lift records are bound to the outer working_obstacles map;
+        # isolate them during speculative builds and restore UNCONDITIONALLY on
+        # exit (both commit AND rollback) so committing without rebuilding
+        # working_obstacles never leaves pcb_data missing its lift records.
+        _lift_attrs = ('_net_tie_lift', '_net_tie_price',
+                       '_graphic_own_pad_lift', '_graphic_own_pad_via_lift')
+        _saved_lifts = {k: vars(board)[k] for k in _lift_attrs if k in vars(board)}
+        for k in _lift_attrs:
+            vars(board).pop(k, None)
         _save_attribute(undo, board.board_info, 'min_clearance_used')
         _save_attribute(undo, clearance_ledger, '_min_clearance')
         for rows in fab_tiers._LEDGER.values():
@@ -2004,6 +2010,11 @@ def _copper_savepoint(board):
         try:
             yield undo
         finally:
+            for k in _lift_attrs:
+                if k in _saved_lifts:
+                    setattr(board, k, _saved_lifts[k])
+                else:
+                    vars(board).pop(k, None)
             _speculative_rescue.reset(token)
 
 
@@ -2505,20 +2516,29 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                 or da > 0.35 or db > 0.35):
             unresolved_links.append(link)
             continue
-        if ca == cb:
-            continue  # Exact pre-trial objects already physically united without zone credit
-
+        # Never shortcut an oracle-proven open link via permissive ca == cb:
+        # two close pads can satisfy default proximity tolerance while still
+        # open in KiCad. Route explicitly between the witness endpoints.
+        _same_pre_comp = (ca == cb)
         island_pts = {(round(wit_pt_a[0], 3), round(wit_pt_a[1], 3))}
-        for x, y, _, _ in pts_before.get(ca, ()):
-            if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0:
-                island_pts.add((round(x, 3), round(y, 3)))
-        la = [(x, y) for x, y, _, _ in pts_before.get(ca, ()) if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0]
-        lb = [(x, y) for x, y, _, _ in pts_before.get(cb, ()) if math.hypot(x - wit_pt_b[0], y - wit_pt_b[1]) <= 2.5]
+        if wit_obj_a[0] == 'seg':
+            for _sg_w, _ok_w in segs_before.get(ca, ()):
+                if _ok_w == wit_obj_a:
+                    island_pts.add((round(_sg_w.start_x, 3), round(_sg_w.start_y, 3)))
+                    island_pts.add((round(_sg_w.end_x, 3), round(_sg_w.end_y, 3)))
+                    break
+        if not _same_pre_comp:
+            for x, y, _, _ in pts_before.get(ca, ()):
+                if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0:
+                    island_pts.add((round(x, 3), round(y, 3)))
         gap = (math.hypot(wit_pt_a[0] - wit_pt_b[0], wit_pt_a[1] - wit_pt_b[1]),
                wit_pt_a[0], wit_pt_a[1], wit_pt_b[0], wit_pt_b[1])
-        cp = _closest_pair(la, lb) if (la and lb) else None
-        if cp is not None and cp[0] <= gap[0] + 0.5:
-            gap = cp
+        if not _same_pre_comp:
+            la = [(x, y) for x, y, _, _ in pts_before.get(ca, ()) if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0]
+            lb = [(x, y) for x, y, _, _ in pts_before.get(cb, ()) if math.hypot(x - wit_pt_b[0], y - wit_pt_b[1]) <= 2.5]
+            cp = _closest_pair(la, lb) if (la and lb) else None
+            if cp is not None and cp[0] <= gap[0] + 0.5:
+                gap = cp
 
         before_view = CopperView(pcb_data, list(pcb_data.segments), list(pcb_data.vias))
         link_ok = False
@@ -2536,10 +2556,26 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
             _invalidate_pcb_copper_caches(pcb_data)
 
             # Verify the EXACT SAME two pre-trial physical copper objects united
-            _, _, obj_cid_after = _nonzone_components()
-            ca2 = obj_cid_after.get(wit_obj_a)
-            cb2 = obj_cid_after.get(wit_obj_b)
-            joined_ok = (ca2 is not None and cb2 is not None and ca2 == cb2)
+            # (and when permissive proximity already had ca == cb, require the
+            # newly emitted segments to physically touch BOTH witness points).
+            if _same_pre_comp:
+                _new_segs_ol = result.get('new_segments') or ()
+                _hit_a = any(
+                    point_to_segment_distance(wit_pt_a[0], wit_pt_a[1], _ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y)
+                    <= 0.5 * (_ns.width or 0.0) + 0.15
+                    for _ns in _new_segs_ol
+                )
+                _hit_b = any(
+                    point_to_segment_distance(wit_pt_b[0], wit_pt_b[1], _ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y)
+                    <= 0.5 * (_ns.width or 0.0) + 0.15
+                    for _ns in _new_segs_ol
+                )
+                joined_ok = (_hit_a and _hit_b)
+            else:
+                _, _, obj_cid_after = _nonzone_components()
+                ca2 = obj_cid_after.get(wit_obj_a)
+                cb2 = obj_cid_after.get(wit_obj_b)
+                joined_ok = (ca2 is not None and cb2 is not None and ca2 == cb2)
 
             if joined_ok:
                 # Zero-tolerance DRC for BOTH segments and via barrels/holes/pads
@@ -2563,9 +2599,9 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                         break
                 if joined_ok:
                     for _evia in result.get('new_vias') or ():
-                        _vdfl = (_rules_ol.floor('via_diameter', net_id)
+                        _vdfl = (_rules_ol.floor('via_diameter', net_id, type='via')
                                  if _rules_ol is not None else None)
-                        _vdrfl = (_rules_ol.floor('via_drill', net_id)
+                        _vdrfl = (_rules_ol.floor('via_drill', net_id, type='via')
                                   if _rules_ol is not None else None)
                         _req_vd = max(float(_vdfl) if _vdfl is not None else 0.0, _min_vd_bi)
                         _req_vdr = max(float(_vdrfl) if _vdrfl is not None else 0.0, _min_vdr_bi)
@@ -2761,9 +2797,13 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                 routed_results[net_id] = merged_ol
                             else:
                                 _fold_into_result(state, _prev_ol, merged_ol)
-                        _ol_map = getattr(state, 'oracle_links_by_net', None)
-                        if isinstance(_ol_map, dict):
-                            _ol_map.pop(net_id, None)
+                        _ol_res_set = getattr(state, 'oracle_links_resolved', None)
+                        if _ol_res_set is None:
+                            _ol_res_set = state.oracle_links_resolved = set()
+                        _ol_res_set.add(net_id)
+                        _ol_fail_set = getattr(state, 'oracle_links_failed', None)
+                        if isinstance(_ol_fail_set, set):
+                            _ol_fail_set.discard(net_id)
                         if net_id in state.remaining_net_ids:
                             state.remaining_net_ids.remove(net_id)
                         if net_id not in state.routed_net_ids:
@@ -2772,6 +2812,10 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         _consec_unchanged_nets = 0
                         _ol_outer_undo.pop_all()
                     else:
+                        _ol_fail_set = getattr(state, 'oracle_links_failed', None)
+                        if _ol_fail_set is None:
+                            _ol_fail_set = state.oracle_links_failed = set()
+                        _ol_fail_set.add(net_id)
                         summary['unchanged'].append(net_name)
             # Checker says connected (zone credit etc.) - nothing else to rescue.
             continue
@@ -5199,10 +5243,13 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     _staged_prox = _stage_proximity_entries(
                         state, pcb_data, config, _touched_ids)
                     _noc_r21 = getattr(state, 'net_obstacles_cache', None)
+                    _bme_r21 = getattr(state, '_base_map_exclusions', None)
                     _has_uncached_donor = (
                         getattr(state, 'working_obstacles', None) is not None
-                        and isinstance(_noc_r21, dict)
-                        and any(_tid not in _noc_r21 for _tid in _touched_ids)
+                        and (
+                            (_bme_r21 is not None and any(_tid not in _bme_r21 for _tid in _touched_ids))
+                            or (isinstance(_noc_r21, dict) and any(_tid not in _noc_r21 for _tid in _touched_ids))
+                        )
                     )
                     if _has_uncached_donor:
                         _saved_wo_r21 = state.working_obstacles
