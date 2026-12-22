@@ -168,19 +168,23 @@ class _Occ:
             return
         ncells = self.nx * self.ny
         snap = self._rust.snapshot_grid()
-        self.grid = [bytearray(snap[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
         soft_flat, soft_owners = self._rust.export_soft()
+        new_grid = [bytearray(snap[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
         if soft_flat:
-            self.soft = [bytearray(soft_flat[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
-            self.soft_owner = {(L, idx): owner for L, idx, owner in soft_owners}
-            self.has_soft = True
+            new_soft = [bytearray(soft_flat[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
+            new_soft_owner = {(L, idx): owner for L, idx, owner in soft_owners}
+            new_has_soft = True
         else:
-            self.soft = [bytearray(ncells) for _ in range(self.nl)]
-            self.soft_owner = {}
-            self.has_soft = False
-        self._ones = b'\x01' * self.ny
-        # Permanently switch to Python backend so subsequent block/snapshot/restore
-        # operations never desync between Rust and Python grids.
+            new_soft = [bytearray(ncells) for _ in range(self.nl)]
+            new_soft_owner = {}
+            new_has_soft = False
+        new_ones = b'\x01' * self.ny
+        # Commit all fields atomically only after every allocation succeeded.
+        self.grid = new_grid
+        self.soft = new_soft
+        self.soft_owner = new_soft_owner
+        self.has_soft = new_has_soft
+        self._ones = new_ones
         self._rust = None
 
     # The lattice is a NODE lattice: cell (ix, iy) is the point

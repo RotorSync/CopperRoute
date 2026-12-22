@@ -666,7 +666,7 @@ fn fast_copper_list_digest(
     py: Python<'_>,
     segs: &Bound<'_, PyAny>,
     vias: &Bound<'_, PyAny>,
-) -> PyResult<(u64, u64, u64)> {
+) -> PyResult<Option<(u64, u64, u64)>> {
     const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
     let layer_attr = pyo3::intern!(py, "layer");
     let layer_attr_ptr = layer_attr.as_ptr();
@@ -678,18 +678,15 @@ fn fast_copper_list_digest(
     let mut layer_hash_cache: Vec<(OwnedPyRef, u64)> = Vec::with_capacity(16);
     let mut last_lobj: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
     let mut last_lh: u64 = 0;
-    let hash_layer_obj = |lobj: *mut pyo3::ffi::PyObject| -> PyResult<u64> {
+    let hash_layer_obj = |lobj: *mut pyo3::ffi::PyObject| -> Option<u64> {
         unsafe {
             let mut h1: u64 = 0x243F_6A88_85A3_08D3;
             let mut h2: u64 = 0x1319_8A2E_0370_7344;
             if mix_pyobj_exact(lobj, &mut h1, &mut h2, 0) {
-                return Ok(h1 ^ h2.rotate_left(31));
+                Some(h1 ^ h2.rotate_left(31))
+            } else {
+                None
             }
-            let lh = pyo3::ffi::PyObject_Hash(lobj);
-            if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                return Err(PyErr::fetch(py));
-            }
-            Ok(lh as u64)
         }
     };
     if let Ok(seg_list) = segs.downcast::<PyList>() {
@@ -723,12 +720,9 @@ fn fast_copper_list_digest(
                         last_lh = h;
                         h
                     } else {
-                        let h = match hash_layer_obj(lobj) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                pyo3::ffi::Py_DECREF(lobj);
-                                return Err(e);
-                            }
+                        let Some(h) = hash_layer_obj(lobj) else {
+                            pyo3::ffi::Py_DECREF(lobj);
+                            return Ok(None);
                         };
                         if layer_hash_cache.len() < 24 && pyo3::ffi::PyUnicode_CheckExact(lobj) != 0 {
                             last_lobj = lobj;
@@ -748,7 +742,9 @@ fn fast_copper_list_digest(
             let item = item_res?;
             seg_ptr_hash = seg_ptr_hash.wrapping_mul(MUL).wrapping_add(item.as_ptr() as usize as u64);
             let lobj = item.getattr(layer_attr)?;
-            let h = hash_layer_obj(lobj.as_ptr())?;
+            let Some(h) = hash_layer_obj(lobj.as_ptr()) else {
+                return Ok(None);
+            };
             seg_layer_hash = seg_layer_hash.wrapping_mul(MUL).wrapping_add(h);
         }
     }
@@ -769,7 +765,7 @@ fn fast_copper_list_digest(
         }
     }
 
-    Ok((seg_ptr_hash, via_ptr_hash, seg_layer_hash))
+    Ok(Some((seg_ptr_hash, via_ptr_hash, seg_layer_hash)))
 }
 
 #[inline]
@@ -780,6 +776,9 @@ fn mix128(h1: &mut u64, h2: &mut u64, v: u64) {
     *h2 = h2.wrapping_mul(M2).wrapping_add(v.rotate_left(23) ^ (*h1 >> 13));
 }
 
+/// Structurally mix an exact `float` or exact `i64` `int` attribute (no lossy
+/// int->f64 conversion and no custom `__float__` callbacks). Returns `Ok(false)`
+/// on oversized ints (`> i64`) or non-exact subclasses so callers fall back cleanly.
 #[inline]
 unsafe fn mix_f64_attr(
     py: Python<'_>,
@@ -787,18 +786,35 @@ unsafe fn mix_f64_attr(
     attr: *mut pyo3::ffi::PyObject,
     h1: &mut u64,
     h2: &mut u64,
-) -> PyResult<()> {
+) -> PyResult<bool> {
     let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
     if v.is_null() {
         return Err(PyErr::fetch(py));
     }
-    let f = pyo3::ffi::PyFloat_AsDouble(v);
-    pyo3::ffi::Py_DECREF(v);
-    if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-        return Err(PyErr::fetch(py));
+    if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+        let f = pyo3::ffi::PyFloat_AsDouble(v);
+        pyo3::ffi::Py_DECREF(v);
+        if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        mix128(h1, h2, 0x7002_0001);
+        mix128(h1, h2, canon_f64_bits(f));
+        return Ok(true);
     }
-    mix128(h1, h2, canon_f64_bits(f));
-    Ok(())
+    if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+        let mut overflow: std::os::raw::c_int = 0;
+        let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut overflow);
+        pyo3::ffi::Py_DECREF(v);
+        if overflow == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            mix128(h1, h2, 0x7002_0002);
+            mix128(h1, h2, iv as u64);
+            return Ok(true);
+        }
+        pyo3::ffi::PyErr_Clear();
+        return Ok(false);
+    }
+    pyo3::ffi::Py_DECREF(v);
+    Ok(false)
 }
 
 /// Structurally mix an optional attribute using `mix_pyobj_exact` ONLY (no `PyObject_Hash`).
@@ -900,11 +916,11 @@ fn fast_tap_spatial_digest_parts(
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut sh1, &mut sh2, item as usize as u64);
-                mix_f64_attr(py, item, k_sx, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, item, k_sy, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, item, k_ex, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, item, k_ey, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, item, k_w, &mut sh1, &mut sh2)?;
+                if !mix_f64_attr(py, item, k_sx, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_sy, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_ex, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_ey, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_w, &mut sh1, &mut sh2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, item, k_g, &mut sh1, &mut sh2)?
                     || !mix_opt_exact_attr(py, item, k_gr, &mut sh1, &mut sh2)?
                     || !mix_opt_exact_attr(py, item, k_or, &mut sh1, &mut sh2)?
@@ -921,11 +937,11 @@ fn fast_tap_spatial_digest_parts(
             let p = item.as_ptr();
             unsafe {
                 mix128(&mut sh1, &mut sh2, p as usize as u64);
-                mix_f64_attr(py, p, k_sx, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, p, k_sy, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, p, k_ex, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, p, k_ey, &mut sh1, &mut sh2)?;
-                mix_f64_attr(py, p, k_w, &mut sh1, &mut sh2)?;
+                if !mix_f64_attr(py, p, k_sx, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_sy, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_ex, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_ey, &mut sh1, &mut sh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_w, &mut sh1, &mut sh2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, p, k_g, &mut sh1, &mut sh2)?
                     || !mix_opt_exact_attr(py, p, k_gr, &mut sh1, &mut sh2)?
                     || !mix_opt_exact_attr(py, p, k_or, &mut sh1, &mut sh2)?
@@ -953,9 +969,9 @@ fn fast_tap_spatial_digest_parts(
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut vh1, &mut vh2, item as usize as u64);
-                mix_f64_attr(py, item, k_x, &mut vh1, &mut vh2)?;
-                mix_f64_attr(py, item, k_y, &mut vh1, &mut vh2)?;
-                mix_f64_attr(py, item, k_sz, &mut vh1, &mut vh2)?;
+                if !mix_f64_attr(py, item, k_x, &mut vh1, &mut vh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_y, &mut vh1, &mut vh2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_sz, &mut vh1, &mut vh2)? { return Ok(None); }
             }
         }
     } else {
@@ -965,9 +981,9 @@ fn fast_tap_spatial_digest_parts(
             let p = item.as_ptr();
             unsafe {
                 mix128(&mut vh1, &mut vh2, p as usize as u64);
-                mix_f64_attr(py, p, k_x, &mut vh1, &mut vh2)?;
-                mix_f64_attr(py, p, k_y, &mut vh1, &mut vh2)?;
-                mix_f64_attr(py, p, k_sz, &mut vh1, &mut vh2)?;
+                if !mix_f64_attr(py, p, k_x, &mut vh1, &mut vh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_y, &mut vh1, &mut vh2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_sz, &mut vh1, &mut vh2)? { return Ok(None); }
             }
         }
     }
@@ -995,10 +1011,10 @@ fn fast_tap_spatial_digest_parts(
                         };
                         let item = item_ref.as_ptr();
                         mix128(&mut ph1, &mut ph2, item as usize as u64);
-                        mix_f64_attr(py, item, k_gx, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, item, k_gy, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, item, k_psx, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, item, k_psy, &mut ph1, &mut ph2)?;
+                        if !mix_f64_attr(py, item, k_gx, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, item, k_gy, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, item, k_psx, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, item, k_psy, &mut ph1, &mut ph2)? { return Ok(None); }
                     }
                 }
             } else {
@@ -1008,10 +1024,10 @@ fn fast_tap_spatial_digest_parts(
                     let p = pad.as_ptr();
                     unsafe {
                         mix128(&mut ph1, &mut ph2, p as usize as u64);
-                        mix_f64_attr(py, p, k_gx, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, p, k_gy, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, p, k_psx, &mut ph1, &mut ph2)?;
-                        mix_f64_attr(py, p, k_psy, &mut ph1, &mut ph2)?;
+                        if !mix_f64_attr(py, p, k_gx, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, p, k_gy, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, p, k_psx, &mut ph1, &mut ph2)? { return Ok(None); }
+                        if !mix_f64_attr(py, p, k_psy, &mut ph1, &mut ph2)? { return Ok(None); }
                     }
                 }
             }
@@ -1057,10 +1073,10 @@ fn fast_pads_by_net_geom_digest(
     let mix_one = |p: *mut pyo3::ffi::PyObject, h1: &mut u64, h2: &mut u64| -> PyResult<bool> {
         unsafe {
             mix128(h1, h2, p as usize as u64);
-            mix_f64_attr(py, p, k_gx, h1, h2)?;
-            mix_f64_attr(py, p, k_gy, h1, h2)?;
-            mix_f64_attr(py, p, k_sx, h1, h2)?;
-            mix_f64_attr(py, p, k_sy, h1, h2)?;
+            if !mix_f64_attr(py, p, k_gx, h1, h2)? { return Ok(false); }
+            if !mix_f64_attr(py, p, k_gy, h1, h2)? { return Ok(false); }
+            if !mix_f64_attr(py, p, k_sx, h1, h2)? { return Ok(false); }
+            if !mix_f64_attr(py, p, k_sy, h1, h2)? { return Ok(false); }
             if !mix_opt_exact_attr(py, p, k_sh, h1, h2)?
                 || !mix_opt_exact_attr(py, p, k_ls, h1, h2)?
                 || !mix_opt_exact_attr(py, p, k_rot, h1, h2)?
@@ -1157,11 +1173,11 @@ fn fast_copper_geom_digest(
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut h1, &mut h2, item as usize as u64);
-                mix_f64_attr(py, item, k_sx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_sy, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_ex, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_ey, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_w, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, item, k_sx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_sy, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_ex, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_ey, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_w, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, item, k_nid, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_l, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_g, &mut h1, &mut h2)?
@@ -1180,11 +1196,11 @@ fn fast_copper_geom_digest(
             let p = item.as_ptr();
             unsafe {
                 mix128(&mut h1, &mut h2, p as usize as u64);
-                mix_f64_attr(py, p, k_sx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_sy, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_ex, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_ey, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_w, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, p, k_sx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_sy, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_ex, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_ey, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_w, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, p, k_nid, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_l, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_g, &mut h1, &mut h2)?
@@ -1212,10 +1228,10 @@ fn fast_copper_geom_digest(
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut h1, &mut h2, item as usize as u64);
-                mix_f64_attr(py, item, k_x, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_y, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_sz, &mut h1, &mut h2)?;
-                mix_f64_attr(py, item, k_dr, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, item, k_x, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_y, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_sz, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, item, k_dr, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, item, k_nid, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_vt, &mut h1, &mut h2)?
                     || !mix_via_layers_attr_exact(py, item, k_ls, &mut h1, &mut h2)?
@@ -1231,10 +1247,10 @@ fn fast_copper_geom_digest(
             let p = item.as_ptr();
             unsafe {
                 mix128(&mut h1, &mut h2, p as usize as u64);
-                mix_f64_attr(py, p, k_x, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_y, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_sz, &mut h1, &mut h2)?;
-                mix_f64_attr(py, p, k_dr, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, p, k_x, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_y, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_sz, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, p, k_dr, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_opt_exact_attr(py, p, k_nid, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_vt, &mut h1, &mut h2)?
                     || !mix_via_layers_attr_exact(py, p, k_ls, &mut h1, &mut h2)?
@@ -1464,11 +1480,11 @@ fn fast_tap_window_items_digest(
                     return Ok(None);
                 }
                 mix128(&mut h1, &mut h2, obj as usize as u64);
-                mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_ex, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_ey, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_w, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_ex, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_ey, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_w, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_exact_attr_hash(obj, k_l, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_nid, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_uuid, &mut h1, &mut h2)
@@ -1525,10 +1541,10 @@ fn fast_tap_window_items_digest(
                     return Ok(None);
                 }
                 mix128(&mut h1, &mut h2, obj as usize as u64);
-                mix_f64_attr(py, obj, k_x, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_y, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_sz, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_x, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_y, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_sz, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_layers_seq(py, obj, k_ls, &mut h1, &mut h2)? {
                     return Ok(None);
                 }
@@ -1628,12 +1644,12 @@ fn fast_tap_window_items_digest(
                 {
                     return Ok(None);
                 }
-                mix_f64_attr(py, obj, k_gx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_gy, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_lx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_ly, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_gx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_gy, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_lx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_ly, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_sx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_sy, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_exact_attr_hash(obj, k_sh, &mut h1, &mut h2)
                     || !mix_layers_seq(py, obj, k_ls, &mut h1, &mut h2)?
                     || !mix_exact_attr_hash(obj, k_nid, &mut h1, &mut h2)
@@ -1641,11 +1657,11 @@ fn fast_tap_window_items_digest(
                 {
                     return Ok(None);
                 }
-                mix_f64_attr(py, obj, k_rot, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_rot, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_exact_attr_hash(obj, k_pf, &mut h1, &mut h2) {
                     return Ok(None);
                 }
-                mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_dr, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_exact_attr_hash(obj, k_dw, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_hx, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_hy, &mut h1, &mut h2)
@@ -1655,8 +1671,8 @@ fn fast_tap_window_items_digest(
                 {
                     return Ok(None);
                 }
-                mix_f64_attr(py, obj, k_rrr, &mut h1, &mut h2)?;
-                mix_f64_attr(py, obj, k_rrot, &mut h1, &mut h2)?;
+                if !mix_f64_attr(py, obj, k_rrr, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_f64_attr(py, obj, k_rrot, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_exact_attr_hash(obj, k_lc, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_cast, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_pm, &mut h1, &mut h2)
@@ -1716,27 +1732,88 @@ fn exact_seg_to_seg_axis_dist(
 /// Zero-allocation exact minimum edge distance from segment `(x1, y1)-(x2, y2)`
 /// to any foreign non-exempt segment/via in the cached per-layer numpy arrays.
 /// Equivalent to `_seg_foreign_seg_dist(..., exact=True)`.
-/// Extract an optional Python `{net_id: float}` dict into Rust-owned storage
-/// BEFORE borrowing any NumPy array slices so no Python C-API call can run
-/// while `&[T]` slices are alive (prevents Rust aliasing UB).
-fn extract_i64_f64_dict(
+#[inline(always)]
+fn py_max_f64(a: f64, b: f64) -> f64 {
+    if b > a { b } else { a }
+}
+
+/// Callback-free exact extraction of an optional `{net_id: float}` dict BEFORE
+/// borrowing any NumPy array slices. Uses `PyDict_Next` + `Py*CheckExact` only
+/// (zero Python callbacks, zero risk of re-entrant NumPy mutation).
+/// Returns:
+/// - `Ok(Some(None))` when dict is None or empty
+/// - `Ok(Some(Some(map)))` when all entries are exact int/float
+/// - `Ok(None)` when dict contains a non-exact key/value subclass or oversized int
+///   so the Python caller can fall back cleanly without dropping any rule.
+fn extract_i64_f64_dict_exact(
     d: Option<&Bound<'_, PyDict>>,
-) -> PyResult<Option<rustc_hash::FxHashMap<i64, f64>>> {
+) -> PyResult<Option<Option<rustc_hash::FxHashMap<i64, f64>>>> {
     let Some(dict) = d else {
-        return Ok(None);
+        return Ok(Some(None));
     };
-    if dict.is_empty() {
-        return Ok(None);
+    let len = dict.len();
+    if len == 0 {
+        return Ok(Some(None));
     }
     let mut out: rustc_hash::FxHashMap<i64, f64> =
-        rustc_hash::FxHashMap::with_capacity_and_hasher(dict.len(), Default::default());
-    for (k, v) in dict.iter() {
-        if let Ok(ki) = k.extract::<i64>() {
-            let vf: f64 = v.extract()?;
+        rustc_hash::FxHashMap::with_capacity_and_hasher(len, Default::default());
+    unsafe {
+        let dp = dict.as_ptr();
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut k: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut v: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(dp, &mut pos, &mut k, &mut v) != 0 {
+            let ki: i64 = if pyo3::ffi::PyLong_CheckExact(k) != 0 || pyo3::ffi::PyBool_Check(k) != 0 {
+                let mut ov: std::os::raw::c_int = 0;
+                let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(k, &mut ov);
+                if ov != 0 || (iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                iv
+            } else if pyo3::ffi::PyFloat_CheckExact(k) != 0 {
+                let kf = pyo3::ffi::PyFloat_AsDouble(k);
+                if kf == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                if kf.is_finite()
+                    && kf.fract() == 0.0
+                    && kf >= (i64::MIN as f64)
+                    && kf < (i64::MAX as f64)
+                {
+                    kf as i64
+                } else {
+                    // Non-integer float cannot equal any i64 net_id.
+                    continue;
+                }
+            } else {
+                // Unknown/custom key type could equal an i64 via __eq__: fall back to Python.
+                return Ok(None);
+            };
+
+            let vf: f64 = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+                let fv = pyo3::ffi::PyFloat_AsDouble(v);
+                if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                fv
+            } else if pyo3::ffi::PyLong_CheckExact(v) != 0 || pyo3::ffi::PyBool_Check(v) != 0 {
+                let fv = pyo3::ffi::PyLong_AsDouble(v);
+                if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                fv
+            } else {
+                // Custom numeric/object value (e.g. __float__): fall back to Python.
+                return Ok(None);
+            };
             out.insert(ki, vf);
         }
     }
-    Ok(Some(out))
+    Ok(Some(Some(out)))
 }
 
 #[pyfunction]
@@ -1763,15 +1840,19 @@ fn seg_foreign_seg_min_dist(
     base_clearance: f64,
     net_clearances: Option<&Bound<'_, PyDict>>,
     track_clearances: Option<&Bound<'_, PyDict>>,
-) -> PyResult<f64> {
-    // Extract clearance dicts BEFORE borrowing any NumPy slices!
-    let nc_owned = extract_i64_f64_dict(net_clearances)?;
-    let tc_owned = extract_i64_f64_dict(track_clearances)?;
+) -> PyResult<Option<f64>> {
+    // Callback-free exact extraction BEFORE borrowing any NumPy slices!
+    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+        return Ok(None);
+    };
+    let Some(tc_owned) = extract_i64_f64_dict_exact(track_clearances)? else {
+        return Ok(None);
+    };
 
     let nid_s = nid.as_slice()?;
     let n = nid_s.len();
     if n == 0 {
-        return Ok(1e9);
+        return Ok(Some(1e9));
     }
     let ax_s = fax.as_slice()?;
     let ay_s = fay.as_slice()?;
@@ -1825,10 +1906,11 @@ fn seg_foreign_seg_min_dist(
                 .as_ref()
                 .and_then(|m| m.get(&f_nid).copied())
                 .unwrap_or(0.0);
-            dist -= (nc_val.max(tc_val) - base_clearance).max(0.0);
+            let eff_clr = py_max_f64(nc_val, tc_val);
+            dist -= py_max_f64(0.0, eff_clr - base_clearance);
         }
         if dist.is_nan() {
-            return Ok(f64::NAN);
+            return Ok(Some(f64::NAN));
         }
         if dist < best {
             best = dist;
@@ -1836,9 +1918,9 @@ fn seg_foreign_seg_min_dist(
     }
 
     if !any_hit {
-        Ok(1e9)
+        Ok(Some(1e9))
     } else {
-        Ok(best)
+        Ok(Some(best))
     }
 }
 
@@ -1869,15 +1951,18 @@ fn seg_foreign_seg_min_dist_pair(
     base_clearance: f64,
     net_clearances: Option<&Bound<'_, PyDict>>,
     track_clearances: Option<&Bound<'_, PyDict>>,
-) -> PyResult<(f64, f64)> {
-    // Extract clearance dicts BEFORE borrowing any NumPy slices!
-    let nc_owned = extract_i64_f64_dict(net_clearances)?;
-    let tc_owned = extract_i64_f64_dict(track_clearances)?;
+) -> PyResult<Option<(f64, f64)>> {
+    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+        return Ok(None);
+    };
+    let Some(tc_owned) = extract_i64_f64_dict_exact(track_clearances)? else {
+        return Ok(None);
+    };
 
     let nid_s = nid.as_slice()?;
     let n = nid_s.len();
     if n == 0 {
-        return Ok((1e9, 1e9));
+        return Ok(Some((1e9, 1e9)));
     }
     let ax_s = fax.as_slice()?;
     let ay_s = fay.as_slice()?;
@@ -1962,7 +2047,8 @@ fn seg_foreign_seg_min_dist_pair(
                     .as_ref()
                     .and_then(|m| m.get(&f_nid).copied())
                     .unwrap_or(0.0);
-                adj_d -= (nc_val.max(tc_val) - base_clearance).max(0.0);
+                let eff_clr = py_max_f64(nc_val, tc_val);
+                adj_d -= py_max_f64(0.0, eff_clr - base_clearance);
             }
             if adj_d.is_nan() {
                 best_adj = f64::NAN;
@@ -1972,10 +2058,10 @@ fn seg_foreign_seg_min_dist_pair(
         }
     }
 
-    Ok((
+    Ok(Some((
         if hit_adj { best_adj } else { 1e9 },
         if hit_raw { best_raw } else { 1e9 },
-    ))
+    )))
 }
 
 /// Exact analytical minimum edge distance from a segment to foreign rotated
@@ -2003,14 +2089,15 @@ fn seg_foreign_pad_min_dist(
     plc: PyReadonlyArray1<f64>,
     base_clearance: Option<f64>,
     net_clearances: Option<&Bound<'_, PyDict>>,
-) -> PyResult<f64> {
-    // Extract clearance dict BEFORE borrowing any NumPy slices!
-    let nc_owned = extract_i64_f64_dict(net_clearances)?;
+) -> PyResult<Option<f64>> {
+    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+        return Ok(None);
+    };
 
     let nid_s = nids.as_slice()?;
     let n = nid_s.len();
     if n == 0 {
-        return Ok(1e9);
+        return Ok(Some(1e9));
     }
     let cx_s = cx.as_slice()?;
     let cy_s = cy.as_slice()?;
@@ -2056,18 +2143,16 @@ fn seg_foreign_pad_min_dist(
             cx_s[i], cy_s[i], ihx, ihy, cr_s[i], rc_s[i], rs_s[i],
         );
         if let Some(bc) = base_clearance {
-            let mut ex_c = (plc_s[i] - bc).max(0.0);
+            let mut ex_c = py_max_f64(0.0, plc_s[i] - bc);
             if let Some(ref nc_map) = nc_owned {
                 let nv = nc_map.get(&f_nid).copied().unwrap_or(bc);
-                let nc_exc = (nv - bc).max(0.0);
-                if nc_exc > ex_c {
-                    ex_c = nc_exc;
-                }
+                let nc_exc = py_max_f64(0.0, nv - bc);
+                ex_c = py_max_f64(ex_c, nc_exc);
             }
             d -= ex_c;
         }
         if d.is_nan() {
-            return Ok(f64::NAN);
+            return Ok(Some(f64::NAN));
         }
         if d < best {
             best = d;
@@ -2075,9 +2160,9 @@ fn seg_foreign_pad_min_dist(
     }
 
     if !any_hit {
-        Ok(1e9)
+        Ok(Some(1e9))
     } else {
-        Ok(best)
+        Ok(Some(best))
     }
 }
 
@@ -2121,11 +2206,16 @@ fn drill_via_spans<'py>(
         if !(req_sq > 0.0) {
             continue;
         }
-        let gx_f = (hx / grid_step).round_ties_even();
-        let gy_f = (hy / grid_step).round_ties_even();
-        let expand_f = (required_dist / grid_step).ceil() + 1.0;
+        // Exact `* inv_step` matching `GridCoord.to_grid` and `to_grid_dist_safe`.
+        let gx_f = (hx * inv_step).round_ties_even();
+        let gy_f = (hy * inv_step).round_ties_even();
+        let expand_f = (required_dist * inv_step).ceil() + 1.0;
         if !(gx_f.is_finite()
             && gy_f.is_finite()
+            && gx_f >= (i32::MIN as f64)
+            && gx_f <= (i32::MAX as f64)
+            && gy_f >= (i32::MIN as f64)
+            && gy_f <= (i32::MAX as f64)
             && expand_f.is_finite()
             && expand_f >= 0.0
             && expand_f <= 100_000.0)

@@ -717,65 +717,67 @@ class TestCodexR2Regressions(unittest.TestCase):
     """Targeted regression tests for every Codex #332 blocker and edge case."""
 
     def test_underpad_round9_seg_clear_fallback_oom_and_dup_layers(self):
-        # Blocker 1: (15.0, 0.0), r=1.0 on x0=0, y0=0, res=1 MUST stamp col 14!
+        # Blocker 1 & 2 & 3-6: keep Rust underpad checks explicitly under KICAD_UNDERPAD_RUST='1'
         prev = os.environ.get('KICAD_UNDERPAD_RUST')
         try:
             os.environ['KICAD_UNDERPAD_RUST'] = '0'
             o_py = _Occ((0.0, 0.0, 20.0, 5.0), 1.0, ['F.Cu', 'B.Cu'])
             os.environ['KICAD_UNDERPAD_RUST'] = '1'
             o_rs = _Occ((0.0, 0.0, 20.0, 5.0), 1.0, ['F.Cu', 'B.Cu'])
+            o_py.block_layer(0, 15.0, 0.0, 1.0)
+            o_rs.block_layer(0, 15.0, 0.0, 1.0)
+            self.assertEqual(o_py.blocked(0, 14, 0), 1)
+            self.assertEqual(o_rs.blocked(0, 14, 0), 1)
+
+            # Blocker 2: 49 * (1/49) endpoint cell 24 in seg_clear & seg_soft_hits!
+            o_rs2 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
+            o_rs2._rust.set_cell(0, 24, 0, 1)
+            self.assertFalse(o_rs2.seg_clear(0, (0.0, 0.0), (24.0, 0.0)))
+            o_rs3 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
+            o_rs3.mark_soft_layer(0, 24.0, 0.0, 0.1, 7)
+            self.assertGreaterEqual(o_rs3.seg_soft_hits(0, (0.0, 0.0), (24.0, 0.0), 99), 1)
+
+            # Blockers 3, 4, 5 & #338 Item 1: OOM, huge coords/len2 overflow, negative/NaN via_cost
+            with self.assertRaises(MemoryError):
+                grid_router.UnderpadAstar(2048, 2048, 8, 0.0, 0.0, 0.025)
+            with self.assertRaises(ValueError):
+                grid_router.UnderpadAstar(10, 10, 2, 0.0, 0.0, 0.0)
+            with self.assertRaises(ValueError):
+                o_rs3._rust.block_segment_fast(0, -1e200, 2.0, 1e200, 2.0, 0.1)
+            with self.assertRaises(ValueError):
+                o_rs3._rust.block_disk_layer(0, 0.0, 0.0, float(2**54))
+            with self.assertRaises(ValueError):
+                o_rs3._rust.astar(
+                    2, 2, 0, 1, 1, 5, 3, [0, 1], True, -5.0, 1,
+                    {(2, 2)}, None, None, 0, None, False, None,
+                )
+            with self.assertRaises(ValueError):
+                o_rs3._rust.astar(
+                    2, 2, 0, 1, 1, 5, 3, [0, 1], True, float('nan'), 1,
+                    {(2, 2)}, None, None, 0, None, False, None,
+                )
+
+            # Blocker 6: _ensure_py_grid_for_fallback preserves soft state + switches backend
+            o_fb = _Occ((0.0, 0.0, 5.0, 5.0), 0.5, ['F.Cu', 'B.Cu'])
+            o_fb.block_layer(0, 2.0, 2.0, 0.5)
+            o_fb.mark_soft_layer(1, 3.0, 3.0, 0.5, 42)
+            snap_before = o_fb.snapshot_grid()
+            o_fb._ensure_py_grid_for_fallback()
+            self.assertIsNone(o_fb._rust)
+            self.assertTrue(o_fb.has_soft)
+            cx, cy = o_fb.cell(3.0, 3.0)
+            self.assertTrue(o_fb.soft_foreign(1, cx, cy, 99))
+            self.assertFalse(o_fb.soft_foreign(1, cx, cy, 42))
+            o_fb.block_layer(0, 0.5, 0.5, 0.2)
+            c0 = o_fb.cell(0.5, 0.5)
+            self.assertEqual(o_fb.blocked(0, *c0), 1)
+            o_fb.restore_grid(snap_before)
+            self.assertEqual(o_fb.blocked(0, *c0), 0)
         finally:
             if prev is None:
                 os.environ.pop('KICAD_UNDERPAD_RUST', None)
             else:
                 os.environ['KICAD_UNDERPAD_RUST'] = prev
-        o_py.block_layer(0, 15.0, 0.0, 1.0)
-        o_rs.block_layer(0, 15.0, 0.0, 1.0)
-        self.assertEqual(o_py.blocked(0, 14, 0), 1)
-        self.assertEqual(o_rs.blocked(0, 14, 0), 1)
-
-        # Blocker 2: 49 * (1/49) endpoint cell 24 in seg_clear & seg_soft_hits!
-        o_rs2 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
-        o_rs2.set_cell_val = o_rs2._rust.set_cell(0, 24, 0, 1)
-        # Length 24.0 at res=1.0 -> n = int(24.0 / 0.5) + 1 = 49
-        self.assertFalse(o_rs2.seg_clear(0, (0.0, 0.0), (24.0, 0.0)))
-        o_rs3 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
-        o_rs3.mark_soft_layer(0, 24.0, 0.0, 0.1, 7)
-        self.assertGreaterEqual(o_rs3.seg_soft_hits(0, (0.0, 0.0), (24.0, 0.0), 99), 1)
-
-        # Blockers 3, 4, 5: OOM guard, bad constructor, negative/NaN via_cost
-        with self.assertRaises(MemoryError):
-            grid_router.UnderpadAstar(2048, 2048, 8, 0.0, 0.0, 0.025)
-        with self.assertRaises(ValueError):
-            grid_router.UnderpadAstar(10, 10, 2, 0.0, 0.0, 0.0)
-        with self.assertRaises(ValueError):
-            o_rs3._rust.astar(
-                2, 2, 0, 1, 1, 5, 3, [0, 1], True, -5.0, 1,
-                {(2, 2)}, None, None, 0, None, False, None,
-            )
-        with self.assertRaises(ValueError):
-            o_rs3._rust.astar(
-                2, 2, 0, 1, 1, 5, 3, [0, 1], True, float('nan'), 1,
-                {(2, 2)}, None, None, 0, None, False, None,
-            )
-
-        # Blocker 6: _ensure_py_grid_for_fallback preserves soft state + switches backend
-        o_fb = _Occ((0.0, 0.0, 5.0, 5.0), 0.5, ['F.Cu', 'B.Cu'])
-        o_fb.block_layer(0, 2.0, 2.0, 0.5)
-        o_fb.mark_soft_layer(1, 3.0, 3.0, 0.5, 42)
-        snap_before = o_fb.snapshot_grid()
-        o_fb._ensure_py_grid_for_fallback()
-        self.assertIsNone(o_fb._rust)
-        self.assertTrue(o_fb.has_soft)
-        cx, cy = o_fb.cell(3.0, 3.0)
-        self.assertTrue(o_fb.soft_foreign(1, cx, cy, 99))
-        self.assertFalse(o_fb.soft_foreign(1, cx, cy, 42))
-        # Post-fallback mutations + restoring pre-fallback Rust flat snapshot work seamlessly
-        o_fb.block_layer(0, 0.5, 0.5, 0.2)
-        c0 = o_fb.cell(0.5, 0.5)
-        self.assertEqual(o_fb.blocked(0, *c0), 1)
-        o_fb.restore_grid(snap_before)
-        self.assertEqual(o_fb.blocked(0, *c0), 0)
 
     def test_reroute_foreign_pad_grid_invalidates_interior_mutation_and_id_reuse(self):
         # Blocker 8: interior pad mutation and list id reuse must invalidate cache
@@ -793,6 +795,15 @@ class TestCodexR2Regressions(unittest.TestCase):
         pads[10].global_x = 10.0
         pads[10].global_y = 2.0
         self.assertFalse(segments_clear_of_foreign_pads(seg, 'F.Cu', 999, pads, {}, margin=0.2))
+        # #338 Item 4: fresh list with original geometry must NOT see moved old Pad objects
+        pads_fresh = [
+            Pad(component_ref=f'R{i}', pad_number='1',
+                global_x=float(i * 2), global_y=20.0, local_x=0.0, local_y=0.0,
+                size_x=0.6, size_y=0.6, shape='rect', layers=['F.Cu'],
+                net_id=i + 1, net_name=f'N{i+1}')
+            for i in range(20)
+        ]
+        self.assertTrue(segments_clear_of_foreign_pads(seg, 'F.Cu', 999, pads_fresh, {}, margin=0.2))
 
     def test_digests_graphic_ring_trapezoid_and_no_hash_collisions(self):
         # Blocker 9: graphic_ring mutation changes fast_tap_spatial_digest_parts (list & iter)
@@ -842,12 +853,27 @@ class TestCodexR2Regressions(unittest.TestCase):
         self.assertIsNotNone(w_rs1)
         self.assertNotEqual(w_rs1, w_rs2)
         self.assertNotEqual(w_py1, w_py2)
-        # Extra per-instance attr forces generic _window_value branch -> still tracks _trapezoid_unrot_bbox!
+        # Extra per-instance attr AND Pad subclass both track _trapezoid_unrot_bbox!
         pt.extra_custom_attr = 123
         g1 = _window_value(pt)
         pt._trapezoid_unrot_bbox = (5.0, 6.0)
         g2 = _window_value(pt)
         self.assertNotEqual(g1, g2)
+
+        class _PadSub(Pad):
+            pass
+
+        psub = _PadSub(component_ref='U3', pad_number='1', global_x=2.0, global_y=2.0,
+                       local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6, shape='trapezoid',
+                       layers=['F.Cu'], net_id=3, net_name='N3')
+        psub._trapezoid_unrot_bbox = (1.0, 2.0)
+        gs1 = _window_value(psub)
+        psub._trapezoid_unrot_bbox = (7.0, 8.0)
+        gs2 = _window_value(psub)
+        self.assertNotEqual(gs1, gs2)
+
+        # #338 Item 5: fast_copper_list_digest declines custom str subclass (zero PyObject_Hash)
+        self.assertIsNone(grid_router.fast_copper_list_digest([s_evil], []))
 
     def test_geometry_and_obstacle_map_safety_atomicity_and_overflow(self):
         # Blocker 12: steep near-vertical capsule & tie_eps > margin
@@ -968,22 +994,44 @@ class TestCodexR2Regressions(unittest.TestCase):
         finally:
             pcb2._foreign_seg_arr_trust = False
 
-        # Blocker 17: re-entrant __float__ in net_clearances dict runs BEFORE slice borrow
+        # Blocker 17 & #338 Item 10: custom __float__ dict returns None from Rust
+        # (zero Python callbacks while Rust holds slices) and Python caller falls back cleanly!
         arr = ser._foreign_seg_arrays(pcb2, 'F.Cu')
         bbox = ser._foreign_seg_bboxes(pcb2, 'F.Cu', validated=True)
         exempt = ser._foreign_seg_exempt(pcb2, 'F.Cu', 1, arr[0].size, validated=True)
         mutated = []
 
-        class _MutFloat:
+        class _MutFloat(float):
             def __float__(self):
                 mutated.append(True)
                 return 0.25
 
-        res = grid_router.seg_foreign_seg_min_dist(
-            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: _MutFloat()}, None,
+        res_rs = grid_router.seg_foreign_seg_min_dist(
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: _MutFloat(0.25)}, None,
         )
-        self.assertTrue(mutated)
-        self.assertTrue(math.isfinite(res))
+        self.assertIsNone(res_rs)
+        self.assertFalse(mutated)
+        # High-level helper still succeeds via Python fallback!
+        res_hi = ser._seg_foreign_seg_dist(
+            pcb2, 1, 5.0, 6.0, 10.0, 12.0, 'F.Cu',
+            net_clearances={2: _MutFloat(0.25)}, base_clearance=0.1, window=5.0,
+        )
+        self.assertTrue(math.isfinite(res_hi))
+        # Exact float key 2.0 matches int key 2 in Rust without dropping rule
+        res_f2 = grid_router.seg_foreign_seg_min_dist(
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2.0: 0.25}, None,
+        )
+        res_i2 = grid_router.seg_foreign_seg_min_dist(
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: 0.25}, None,
+        )
+        self.assertEqual(res_f2, res_i2)
+
+        # #338 Item 12: _scan_window updates when pad local_clearance or size_x is edited
+        w0 = ser._scan_window(pcb2, 0.2)
+        pcb2.pads_by_net[2][0].local_clearance = 2.5
+        pcb2.pads_by_net[2][0].size_x = 6.0
+        w1 = ser._scan_window(pcb2, 0.2)
+        self.assertGreater(w1, w0 + 2.0)
 
 
 if __name__ == '__main__':

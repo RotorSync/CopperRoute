@@ -922,7 +922,7 @@ def _window_value(value):
         # tuple once instead of copying every vertex into every edge's key.
         fields = tuple((k, v if k == 'graphic_ring' else _window_value(v))
                        for k, v in vars(value).items() if not k.startswith('_'))
-        if t is Pad and '_trapezoid_unrot_bbox' in value.__dict__:
+        if '_trapezoid_unrot_bbox' in value.__dict__:
             fields = fields + (('_trapezoid_unrot_bbox',
                                 _window_value(value.__dict__['_trapezoid_unrot_bbox'])),)
         return t, fields

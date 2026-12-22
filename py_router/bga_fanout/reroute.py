@@ -194,12 +194,13 @@ def _get_foreign_pad_grid(foreign_pads, margin: float):
     if hit is not None:
         return hit
     inv = 1.0 / _FPAD_CELL_MM
-    # Per-layer dict of cell -> list[(minx, maxx, miny, maxy, net_id, pad)]
-    # plus a special key None for through-hole (drill > 0) pads blocking all layers.
+    # Per-layer dict of cell -> list[(minx, maxx, miny, maxy, net_id, pad_idx)]
+    # storing indices into `foreign_pads` (never raw Pad object refs, so later
+    # mutations to old Pad objects can never poison a structural-key cache hit).
     by_layer: Dict[Optional[str], Dict[Tuple[int, int], list]] = {}
-    for pad in foreign_pads:
+    for idx, pad in enumerate(foreign_pads):
         minx, maxx, miny, maxy = _pad_expanded_bbox(pad, margin)
-        rec = (minx, maxx, miny, maxy, pad.net_id, pad)
+        rec = (minx, maxx, miny, maxy, pad.net_id, idx)
         cx0 = int(math.floor(minx * inv))
         cx1 = int(math.floor(maxx * inv))
         cy0 = int(math.floor(miny * inv))
@@ -222,7 +223,7 @@ def _get_foreign_pad_grid(foreign_pads, margin: float):
 
 
 def _seg_clear_of_foreign_pads_indexed(x1: float, y1: float, x2: float, y2: float,
-                                       layer: str, net_id: int,
+                                       layer: str, net_id: int, foreign_pads,
                                        by_layer: dict, margin: float) -> bool:
     sminx = x1 if x1 < x2 else x2
     smaxx = x2 if x1 < x2 else x1
@@ -242,20 +243,19 @@ def _seg_clear_of_foreign_pads_indexed(x1: float, y1: float, x2: float, y2: floa
                 bucket = gmap.get((cx, cy))
                 if not bucket:
                     continue
-                for minx, maxx, miny, maxy, pnid, pad in bucket:
+                for minx, maxx, miny, maxy, pnid, pidx in bucket:
                     if pnid == net_id:
                         continue
                     if smaxx < minx or sminx > maxx or smaxy < miny or sminy > maxy:
                         continue
                     if cx0 != cx1 or cy0 != cy1:
-                        pid = id(pad)
                         if seen is None:
-                            seen = {pid}
-                        elif pid in seen:
+                            seen = {pidx}
+                        elif pidx in seen:
                             continue
                         else:
-                            seen.add(pid)
-                    if _seg_hits_pad(x1, y1, x2, y2, pad, margin=margin):
+                            seen.add(pidx)
+                    if _seg_hits_pad(x1, y1, x2, y2, foreign_pads[pidx], margin=margin):
                         return False
     return True
 
@@ -275,7 +275,8 @@ def segments_clear_of_foreign_pads(segments: List[Dict], layer: str, net_id: int
         for seg in segments:
             (x1, y1) = seg['start']
             (x2, y2) = seg['end']
-            if not _seg_clear_of_foreign_pads_indexed(x1, y1, x2, y2, layer, net_id, by_layer, margin):
+            if not _seg_clear_of_foreign_pads_indexed(
+                    x1, y1, x2, y2, layer, net_id, foreign_pads, by_layer, margin):
                 return False
         return True
     for seg in segments:

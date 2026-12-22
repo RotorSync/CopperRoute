@@ -283,22 +283,33 @@ impl UnderpadAstar {
                 "UnderpadAstar: disk radius^2 overflows f64",
             ));
         }
-        let nx_m1_f = (self.nx - 1) as f64;
-        let ny_m1_f = (self.ny - 1) as f64;
-        let cx_f = fx.trunc();
-        let cy_f = fy.trunc();
-        let rc_f = r_res.trunc() + 2.0;
-        let a0_f = (cx_f - rc_f).max(0.0);
-        let a1_f = (cx_f + rc_f).min(nx_m1_f);
-        let blo_f = (cy_f - rc_f).max(0.0);
-        let bhi_f = (cy_f + rc_f).min(ny_m1_f);
-        if a0_f > a1_f || blo_f > bhi_f {
+        const MAX_GRID_COORD: f64 = 1e15;
+        if fx.abs() > MAX_GRID_COORD || fy.abs() > MAX_GRID_COORD || r_res > MAX_GRID_COORD {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: disk coordinate or radius exceeds safe integer precision",
+            ));
+        }
+        let nx_m1 = (self.nx - 1) as i64;
+        let ny_m1 = (self.ny - 1) as i64;
+        let cx = fx.trunc() as i64;
+        let cy = fy.trunc() as i64;
+        let rc = (r_res.trunc() as i64).saturating_add(2);
+        let a0 = cx.saturating_sub(rc).max(0);
+        let a1 = cx.saturating_add(rc).min(nx_m1);
+        let blo_lim = cy.saturating_sub(rc).max(0);
+        let bhi_lim = cy.saturating_add(rc).min(ny_m1);
+        if a0 > a1 || blo_lim > bhi_lim {
             return Ok(());
         }
-        let a0 = a0_f as i64;
-        let a1 = a1_f as i64;
-        let blo_lim = blo_f as i64;
-        let bhi_lim = bhi_f as i64;
+        if self.span_buf.capacity() > 65536 {
+            self.span_buf = Vec::new();
+        }
+        let need_spans = (a1 - a0 + 1) as usize;
+        if self.span_buf.capacity() < need_spans {
+            self.span_buf
+                .try_reserve_exact(need_spans - self.span_buf.len())
+                .map_err(|_| PyMemoryError::new_err("UnderpadAstar: span_buf allocation failed"))?;
+        }
         for a in a0..=a1 {
             let ad = (a as f64) - fx;
             let adx2 = ad * ad;
@@ -371,25 +382,40 @@ impl UnderpadAstar {
                 "UnderpadAstar: capsule coordinate/radius overflows grid scale",
             ));
         }
-        let lo_x = fx0.min(fx1);
-        let hi_x = fx0.max(fx1);
-        let nx_m1_f = (self.nx - 1) as f64;
-        let ny_m1_f = (self.ny - 1) as f64;
-        let a0_f = ((lo_x - rr).trunc() - 1.0).max(0.0);
-        let a1_f = ((hi_x + rr).trunc() + 1.0).min(nx_m1_f);
-        if a0_f > a1_f {
-            return Ok(());
+        const MAX_GRID_COORD: f64 = 1e15;
+        if fx0.abs() > MAX_GRID_COORD
+            || fy0.abs() > MAX_GRID_COORD
+            || fx1.abs() > MAX_GRID_COORD
+            || fy1.abs() > MAX_GRID_COORD
+            || rr > MAX_GRID_COORD
+        {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: capsule coordinate or radius exceeds safe integer precision",
+            ));
         }
-        let a0 = a0_f as i64;
-        let a1 = a1_f as i64;
-
         let dx = fx1 - fx0;
         let dy = fy1 - fy0;
         let seg_len2 = dx * dx + dy * dy;
+        let seg_len = seg_len2.sqrt();
+        if !seg_len2.is_finite() || !seg_len.is_finite() {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: capsule segment length overflows f64",
+            ));
+        }
         let rect = if seg_len2 > 0.0 {
-            let inv_len = 1.0 / seg_len2.sqrt();
+            let inv_len = 1.0 / seg_len;
+            if !inv_len.is_finite() {
+                return Err(PyValueError::new_err(
+                    "UnderpadAstar: capsule segment inverse length overflows f64",
+                ));
+            }
             let nx_ = -dy * inv_len * rr;
             let ny_ = dx * inv_len * rr;
+            if !(nx_.is_finite() && ny_.is_finite()) {
+                return Err(PyValueError::new_err(
+                    "UnderpadAstar: capsule normal vector overflows f64",
+                ));
+            }
             Some([
                 (fx0 + nx_, fy0 + ny_),
                 (fx1 + nx_, fy1 + ny_),
@@ -399,6 +425,25 @@ impl UnderpadAstar {
         } else {
             None
         };
+
+        let nx_m1 = (self.nx - 1) as i64;
+        let ny_m1_f = (self.ny - 1) as f64;
+        let lo_x = fx0.min(fx1);
+        let hi_x = fx0.max(fx1);
+        let a0 = ((lo_x - rr).trunc() as i64).saturating_sub(1).max(0);
+        let a1 = ((hi_x + rr).trunc() as i64).saturating_add(1).min(nx_m1);
+        if a0 > a1 {
+            return Ok(());
+        }
+        if self.span_buf.capacity() > 65536 {
+            self.span_buf = Vec::new();
+        }
+        let need_spans = (a1 - a0 + 1) as usize;
+        if self.span_buf.capacity() < need_spans {
+            self.span_buf
+                .try_reserve_exact(need_spans - self.span_buf.len())
+                .map_err(|_| PyMemoryError::new_err("UnderpadAstar: span_buf allocation failed"))?;
+        }
 
         for a in a0..=a1 {
             let af = a as f64;
@@ -865,6 +910,8 @@ impl UnderpadAstar {
         &mut self,
         segs: Vec<(usize, f64, f64, f64, f64, f64)>,
     ) -> PyResult<()> {
+        let inv = 1.0 / self.res;
+        const MAX_GRID_COORD: f64 = 1e15;
         for &(li, x0, y0, x1, y1, r) in &segs {
             if li >= self.nl {
                 return Err(PyValueError::new_err("layer index out of bounds"));
@@ -872,6 +919,37 @@ impl UnderpadAstar {
             if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && r.is_finite()) {
                 return Err(PyValueError::new_err(
                     "UnderpadAstar: non-finite segment coordinate or radius",
+                ));
+            }
+            if r < 0.0 {
+                continue;
+            }
+            let fx0 = round9((x0 - self.x0) * inv);
+            let fy0 = round9((y0 - self.y0) * inv);
+            let fx1 = round9((x1 - self.x0) * inv);
+            let fy1 = round9((y1 - self.y0) * inv);
+            let rr = r * inv;
+            let thr = rr * rr;
+            let dx = fx1 - fx0;
+            let dy = fy1 - fy0;
+            let l2 = dx * dx + dy * dy;
+            if !(fx0.is_finite()
+                && fy0.is_finite()
+                && fx1.is_finite()
+                && fy1.is_finite()
+                && rr.is_finite()
+                && thr.is_finite()
+                && l2.is_finite()
+                && l2.sqrt().is_finite()
+                && fx0.abs() <= MAX_GRID_COORD
+                && fy0.abs() <= MAX_GRID_COORD
+                && fx1.abs() <= MAX_GRID_COORD
+                && fy1.abs() <= MAX_GRID_COORD
+                && rr <= MAX_GRID_COORD
+                && (l2 == 0.0 || (1.0 / l2.sqrt()).is_finite()))
+            {
+                return Err(PyValueError::new_err(
+                    "UnderpadAstar: batch segment coordinate/radius/length overflows safe range",
                 ));
             }
         }
@@ -988,13 +1066,32 @@ impl UnderpadAstar {
         Ok(())
     }
 
-    /// Export soft keep-out planes and owners so Python fallback inherits exact soft state.
-    pub fn export_soft(&self) -> (Vec<u8>, Vec<(usize, usize, i64)>) {
+    /// Export soft keep-out planes and owners with fallible allocation so
+    /// Python fallback inherits exact soft state without aborting on OOM.
+    pub fn export_soft(&self) -> PyResult<(Vec<u8>, Vec<(usize, usize, i64)>)> {
         if !self.has_soft || self.soft.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut soft_copy: Vec<u8> = Vec::new();
+        soft_copy
+            .try_reserve_exact(self.soft.len())
+            .map_err(|_| PyMemoryError::new_err("UnderpadAstar.export_soft: OOM allocating soft planes"))?;
+        soft_copy.extend_from_slice(&self.soft);
+
+        let ncells = self.ncells;
+        let mut count: usize = 0;
+        for li in 0..self.nl {
+            let base = li * ncells;
+            for idx in 0..ncells {
+                if self.soft[base + idx] != 0 && self.soft_owner[base + idx] != NO_OWNER {
+                    count += 1;
+                }
+            }
         }
         let mut owners: Vec<(usize, usize, i64)> = Vec::new();
-        let ncells = self.ncells;
+        owners
+            .try_reserve_exact(count)
+            .map_err(|_| PyMemoryError::new_err("UnderpadAstar.export_soft: OOM allocating soft owners"))?;
         for li in 0..self.nl {
             let base = li * ncells;
             for idx in 0..ncells {
@@ -1006,7 +1103,7 @@ impl UnderpadAstar {
                 }
             }
         }
-        (self.soft.clone(), owners)
+        Ok((soft_copy, owners))
     }
 
     #[allow(clippy::too_many_arguments)]

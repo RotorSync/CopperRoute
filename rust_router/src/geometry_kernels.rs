@@ -443,6 +443,24 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
         let hi_f = ((cy_hi * inv_step).ceil() + 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
         let mut lo = lo_f as i64;
         let mut hi = hi_f as i64;
+        if b.m_eff_sq < 1e-18 {
+            // Sub-ULP margin: FP rounding in `cx - (x1 + t*dx)` can leave interior
+            // cells false while endpoints pass, so emit exact passing runs directly.
+            let mut cur_lo: Option<i64> = None;
+            for gy in lo..=hi {
+                if capsule_contains(&b, x1, y1, cx, (gy as f64) * grid_step) {
+                    if cur_lo.is_none() {
+                        cur_lo = Some(gy);
+                    }
+                } else if let Some(run_lo) = cur_lo.take() {
+                    emit(gx as i32, run_lo as i32, (gy - 1) as i32);
+                }
+            }
+            if let Some(run_lo) = cur_lo {
+                emit(gx as i32, run_lo as i32, hi as i32);
+            }
+            continue;
+        }
         while lo <= hi && !capsule_contains(&b, x1, y1, cx, (lo as f64) * grid_step) {
             lo += 1;
         }
@@ -1088,6 +1106,9 @@ mod wt9_capsule_tests {
             // Steep tiny-dx diagonal just above 1e-9 and just below 1e-9
             (-5e-10, -2.0, 5e-10, 2.0, 0.05, 0.1, 1e-9),
             (-2e-9, -2.0, 2e-9, 2.0, 0.05, 0.1, 1e-9),
+            // Sub-ULP margin where interior FP noise can punch a hole
+            (0.0, 0.0, 0.0, 100.0, 1e-16, 1.0, 0.0),
+            (0.0, 0.0, 10.0, 10.0, 1e-15, 0.1, 0.0),
         ];
         for &(x1, y1, x2, y2, margin, grid_step, tie_eps) in &cases {
             let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps).unwrap();

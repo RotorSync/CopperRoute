@@ -2868,15 +2868,18 @@ impl GridObstacleMap {
         let bm_rw = bm.row_words;
         let bm_wpl = bm.words_per_layer;
 
+        const MAX_SINGLE_CACHE_SPANS: usize = 8192;
         struct SpanArenaCache {
             map: FxHashMap<[u64; 7], (u32, u32)>,
             arena: Vec<[i32; 3]>,
+            scratch: Vec<[i32; 3]>,
         }
         impl SpanArenaCache {
             fn new() -> Self {
                 Self {
                     map: FxHashMap::default(),
                     arena: Vec::with_capacity(65536),
+                    scratch: Vec::with_capacity(256),
                 }
             }
             #[inline]
@@ -2885,6 +2888,9 @@ impl GridObstacleMap {
                 x1: f64, y1: f64, x2: f64, y2: f64,
                 margin: f64, grid_step: f64, tie_eps: f64,
             ) -> PyResult<&[[i32; 3]]> {
+                if self.scratch.capacity() > 16384 {
+                    self.scratch = Vec::with_capacity(256);
+                }
                 let key = [
                     x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
                     margin.to_bits(), grid_step.to_bits(), tie_eps.to_bits(),
@@ -2892,7 +2898,18 @@ impl GridObstacleMap {
                 if let Some(&(s, e)) = self.map.get(&key) {
                     return Ok(&self.arena[s as usize..e as usize]);
                 }
-                if self.arena.len() >= 1_000_000
+                self.scratch.clear();
+                crate::geometry_kernels::for_each_capsule_span(
+                    x1, y1, x2, y2, margin, grid_step, tie_eps,
+                    |gx, lo, hi| {
+                        self.scratch.push([gx, lo, hi]);
+                    },
+                )?;
+                if self.scratch.len() > MAX_SINGLE_CACHE_SPANS {
+                    // Huge single miss: serve from scratch without poisoning TLS arena.
+                    return Ok(&self.scratch);
+                }
+                if self.arena.len().saturating_add(self.scratch.len()) >= 1_000_000
                     || self.arena.capacity() > 2_000_000
                     || self.map.len() >= 131_072
                 {
@@ -2900,15 +2917,15 @@ impl GridObstacleMap {
                     self.arena = Vec::with_capacity(65536);
                 }
                 let start = self.arena.len() as u32;
-                crate::geometry_kernels::for_each_capsule_span(
-                    x1, y1, x2, y2, margin, grid_step, tie_eps,
-                    |gx, lo, hi| {
-                        self.arena.push([gx, lo, hi]);
-                    },
-                )?;
+                self.arena.extend_from_slice(&self.scratch);
                 let end = self.arena.len() as u32;
                 self.map.insert(key, (start, end));
                 Ok(&self.arena[start as usize..end as usize])
+            }
+            fn trim_scratch(&mut self) {
+                if self.scratch.capacity() > 16384 {
+                    self.scratch = Vec::with_capacity(256);
+                }
             }
         }
         thread_local! {
@@ -2954,6 +2971,7 @@ impl GridObstacleMap {
                     bv.add_span(gx, lo, hi);
                 }
             }
+            cache.trim_scratch();
             Ok(())
         })?;
 
@@ -3001,10 +3019,11 @@ impl GridObstacleMap {
             && effective_clearance.is_finite()
             && extra_clearance.is_finite()
             && diagonal_margin.is_finite()
+            && diagonal_margin >= 0.0
             && max_layer_clearance.map_or(true, |v| v.is_finite()))
         {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "stamp_vias_direct: non-finite scalar parameter or grid_step <= 0",
+                "stamp_vias_direct: invalid scalar parameter (need finite, grid_step > 0, diagonal_margin >= 0)",
             ));
         }
         let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
@@ -3152,9 +3171,11 @@ impl GridObstacleMap {
                         "stamp_vias_direct: non-finite via coordinate or size",
                     ));
                 }
+                let inv_step = 1.0 / grid_step;
                 let via_size = if vs_raw > 0.0 { vs_raw } else { default_via_size };
-                let gx_f = (vx / grid_step).round_ties_even();
-                let gy_f = (vy / grid_step).round_ties_even();
+                // Exact `* inv_step` matching `GridCoord.to_grid` (`round(x * inv_step)`).
+                let gx_f = (vx * inv_step).round_ties_even();
+                let gy_f = (vy * inv_step).round_ties_even();
                 if !(gx_f.is_finite()
                     && gy_f.is_finite()
                     && gx_f >= (i32::MIN as f64)
@@ -3168,7 +3189,7 @@ impl GridObstacleMap {
                 }
                 let gx = gx_f as i64;
                 let gy = gy_f as i64;
-                // Exact `/ grid_step` matching `_add_via_obstacle` bit-for-bit.
+                // Exact `/ grid_step` matching `_add_via_obstacle` (`hypot(...) / coord.grid_step`).
                 let off_cells = (vx - (gx as f64) * grid_step)
                     .hypot(vy - (gy as f64) * grid_step)
                     / grid_step;
@@ -3177,7 +3198,8 @@ impl GridObstacleMap {
                 for li in 0..num_layers {
                     let lclr = lc_per_li[li].unwrap_or(obs_clr);
                     let dist = via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                    let e_f = (dist / grid_step).ceil().max(1.0);
+                    // Exact `* inv_step` matching `GridCoord.to_grid_dist_safe`.
+                    let e_f = (dist * inv_step).ceil().max(1.0);
                     if !e_f.is_finite() || e_f > MAX_VIA_RADIUS_CELLS {
                         return Err(pyo3::exceptions::PyValueError::new_err(
                             "stamp_vias_direct: via track expansion exceeds allowed radius",
@@ -3190,7 +3212,7 @@ impl GridObstacleMap {
                     Some(mlc) => obs_clr.max(mlc),
                     None => obs_clr,
                 };
-                let vvg = ((via_size * 0.5 + default_via_size * 0.5 + stack_clr) / grid_step).max(1.0);
+                let vvg = ((via_size * 0.5 + default_via_size * 0.5 + stack_clr) * inv_step).max(1.0);
                 let vr = vvg + off_cells;
                 let vr_r_f = vr.ceil();
                 if !(max_r_f.is_finite()
@@ -3242,6 +3264,9 @@ impl GridObstacleMap {
         let mut disk_spans: Vec<(i32, i32)> = Vec::with_capacity(64);
         let fill_disk = |r: f64, out: &mut Vec<(i32, i32)>| {
             out.clear();
+            if !r.is_finite() || r < 0.0 || r > MAX_VIA_RADIUS_CELLS {
+                return;
+            }
             let br = r.ceil() as i32;
             let r_sq = r * r;
             for ex in -br..=br {
@@ -3269,7 +3294,7 @@ impl GridObstacleMap {
             for li in 0..num_layers {
                 let lclr = lc_per_li[li].unwrap_or(w.obs_clr);
                 let dist = w.via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                let exp = ((dist / grid_step).ceil() as i64).max(1);
+                let exp = ((dist * (1.0 / grid_step)).ceil() as i64).max(1);
                 if exp != last_exp {
                     let r = (exp as f64) + diagonal_margin + w.off_cells;
                     fill_disk(r, &mut disk_spans);
@@ -3473,7 +3498,7 @@ impl GridObstacleMap {
                 "stamp_polygon_edge_band: non-finite scalar parameter or grid_step <= 0",
             ));
         }
-        let grid_margin = (track_expand.max(via_expand) as i64) + 5;
+        let grid_margin = (track_expand.max(via_expand) as i64).max(0) + 5;
         let gx_lo64 = (gmin_x as i64) - grid_margin;
         let gx_hi64 = (gmax_x as i64) + grid_margin;
         let gy_lo64 = (gmin_y as i64) - grid_margin;
@@ -3638,8 +3663,15 @@ impl GridObstacleMap {
                 }
                 let x_lo = e.min_x - dist_thr;
                 let x_hi = e.max_x + dist_thr;
-                let i0 = (((x_lo * inv_step).floor() as i64) - gx_lo64).clamp(0, nx64) as usize;
-                let i1 = ((((x_hi * inv_step).ceil() as i64) - gx_lo64) + 1).clamp(0, nx64) as usize;
+                let x0_f = (x_lo * inv_step).floor();
+                let x1_f = (x_hi * inv_step).ceil();
+                if !x0_f.is_finite() || !x1_f.is_finite() {
+                    continue;
+                }
+                let lo_c = x0_f.clamp(gx_lo64 as f64, (gx_hi64 + 1) as f64) as i64;
+                let hi_c = x1_f.clamp((gx_lo64 - 1) as f64, gx_hi64 as f64) as i64;
+                let i0 = (lo_c - gx_lo64).clamp(0, nx64) as usize;
+                let i1 = (hi_c - gx_lo64 + 1).clamp(0, nx64) as usize;
                 if i0 >= i1 {
                     continue;
                 }

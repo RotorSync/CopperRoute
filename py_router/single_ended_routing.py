@@ -96,47 +96,62 @@ _SEG_DIST_EXACT = os.environ.get('KICAD_SEG_DIST_EXACT', '1') != '0'
 _SWEEP_CHUNK = 65536
 
 
-def _board_pad_local_max(pcb_data):
-    """Cached board-wide maximum pad local/footprint clearance override (mm).
+def _pad_geom_sig(pbn):
+    """Exact structural signature over `pads_by_net` geometry (Rust fast path
+    with full Python fallback)."""
+    _d = _fast_pads_by_net_geom_digest(pbn) if _fast_pads_by_net_geom_digest is not None else None
+    if _d is not None:
+        return (id(pbn), 'rs', _d)
+    return (id(pbn), 'py', tuple(
+        (nid, tuple(
+            (id(pad), pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+             getattr(pad, 'shape', None), tuple(pad.layers or ()),
+             getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
+             getattr(pad, 'drill', 0.0), getattr(pad, 'roundrect_rratio', 0.0),
+             getattr(pad, 'local_clearance', 0.0),
+             tuple(tuple((pt[0], pt[1]) for pt in poly)
+                   for poly in (getattr(pad, 'polygons', None) or ())))
+            for pad in pads
+        ))
+        for nid, pads in pbn.items()
+    ))
 
-    A foreign pad's local_clearance above a moving net's base is SUBTRACTED
-    from its effective distance (see _pt_foreign_pad_dist), so a check against
-    `base + w/2` can still fail at a RAW distance up to `base + w/2 + local`.
-    Scan windows must therefore reach at least that far to never miss an
-    obstacle. Pads are static during a route, so this is computed once per
-    board and cached."""
-    cache = getattr(pcb_data, '_board_pad_local_max', None)
-    if cache is not None:
-        return cache
-    mx = 0.0
-    for pads in pcb_data.pads_by_net.values():
+
+def _ensure_pad_bounds_meta(pcb_data):
+    """Return `(local_max, extent_max)` validated against current pad geometry."""
+    pbn = pcb_data.pads_by_net
+    meta = getattr(pcb_data, '_board_pad_bounds_meta', None)
+    if (getattr(pcb_data, '_foreign_pad_arr_trust', False)
+            and isinstance(meta, tuple) and meta[0][0] == id(pbn)):
+        return meta[1], meta[2]
+    sig = _pad_geom_sig(pbn)
+    if isinstance(meta, tuple) and meta[0] == sig:
+        return meta[1], meta[2]
+    mx_lc = 0.0
+    mx_ext = 0.0
+    for pads in pbn.values():
         for p in pads:
             lc = getattr(p, 'local_clearance', 0.0) or 0.0
-            if lc > mx:
-                mx = lc
-    pcb_data._board_pad_local_max = mx
-    return mx
+            if lc > mx_lc:
+                mx_lc = lc
+            e = max(getattr(p, 'size_x', 0.0) or 0.0,
+                    getattr(p, 'size_y', 0.0) or 0.0) / 2.0
+            if e > mx_ext:
+                mx_ext = e
+    pcb_data._board_pad_bounds_meta = (sig, mx_lc, mx_ext)
+    pcb_data._board_pad_local_max = mx_lc
+    pcb_data._board_pad_extent_max = mx_ext
+    return mx_lc, mx_ext
+
+
+def _board_pad_local_max(pcb_data):
+    """Cached board-wide maximum pad local/footprint clearance override (mm)."""
+    return _ensure_pad_bounds_meta(pcb_data)[0]
 
 
 def _board_pad_extent_max(pcb_data):
-    """Cached board-wide maximum pad half-extent (mm).
-
-    The foreign-pad kernels window pads by their BBOX, so the scan window must
-    reach the largest pad half-extent beyond the clearance threshold or a wide
-    pad whose edge is close but whose centre is far is never examined. Pads are
-    static during a route, so this is computed once per board and cached."""
-    cache = getattr(pcb_data, '_board_pad_extent_max', None)
-    if cache is not None:
-        return cache
-    mx = 0.0
-    for pads in pcb_data.pads_by_net.values():
-        for p in pads:
-            e = max(getattr(p, 'size_x', 0.0) or 0.0,
-                    getattr(p, 'size_y', 0.0) or 0.0) / 2.0
-            if e > mx:
-                mx = e
-    pcb_data._board_pad_extent_max = mx
-    return mx
+    """Cached board-wide maximum pad half-extent (mm)."""
+    return _ensure_pad_bounds_meta(pcb_data)[1]
 
 
 def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None):
@@ -231,26 +246,11 @@ def _foreign_pad_arrays(pcb_data, layer):
             and isinstance(cache, tuple) and cache[0][0] == id(pbn)):
         pass
     else:
-        _d = _fast_pads_by_net_geom_digest(pbn) if _fast_pads_by_net_geom_digest is not None else None
-        if _d is not None:
-            _sig = (id(pbn), 'rs', _d)
-        else:
-            _sig = (id(pbn), 'py', tuple(
-                (nid, tuple(
-                    (id(pad), pad.global_x, pad.global_y, pad.size_x, pad.size_y,
-                     getattr(pad, 'shape', None), tuple(pad.layers or ()),
-                     getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
-                     getattr(pad, 'drill', 0.0), getattr(pad, 'roundrect_rratio', 0.0),
-                     getattr(pad, 'local_clearance', 0.0),
-                     tuple(tuple((pt[0], pt[1]) for pt in poly)
-                           for poly in (getattr(pad, 'polygons', None) or ())))
-                    for pad in pads
-                ))
-                for nid, pads in pbn.items()
-            ))
+        _sig = _pad_geom_sig(pbn)
         if cache is None or not isinstance(cache, tuple) or cache[0] != _sig:
             cache = (_sig, {})
             pcb_data._foreign_pad_arr_cache = cache
+            pcb_data._board_pad_bounds_meta = None
     cache = cache[1]
     arr = cache.get(layer)
     if arr is None:
@@ -593,7 +593,8 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
             float(base_clearance) if base_clearance is not None else None,
             net_clearances if net_clearances else None,
         )
-        return d_rs if d_rs < best_custom else best_custom
+        if d_rs is not None:
+            return d_rs if d_rs < best_custom else best_custom
     sminx = (x1 if x1 < x2 else x2) - R
     smaxx = (x2 if x1 < x2 else x1) + R
     sminy = (y1 if y1 < y2 else y2) - R
@@ -715,12 +716,10 @@ def _foreign_seg_arrays(pcb_data, layer):
     # length and its tail are still checked. Unset (the default), every
     # call pays the #803 digest as before.
     if not getattr(pcb_data, '_foreign_seg_arr_trust', False):
-        if _fast_copper_list_digest is not None:
-            sig = sig + _fast_copper_list_digest(segs, vias)
+        _cd = _fast_copper_list_digest(segs, vias) if _fast_copper_list_digest is not None else None
+        if _cd is not None:
+            sig = sig + _cd
         else:
-            # attrgetter builds the same tuple as a generator over sg.layer at C
-            # speed -- this digest runs on every call (2026-10-08: 227 us of a
-            # 746 us query on an 8.9k-segment board).
             sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
                          hash(tuple(map(_LAYER_OF, segs))))
     cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
@@ -878,7 +877,7 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     _use_exact = (_SEG_DIST_EXACT if exact is None else bool(exact))
     if _use_exact and _seg_foreign_seg_min_dist is not None:
         _exempt = _foreign_seg_exempt(pcb_data, layer, net_id, nid.size, validated=True)
-        return _seg_foreign_seg_min_dist(
+        d_rs = _seg_foreign_seg_min_dist(
             float(x1), float(y1), float(x2), float(y2),
             int(net_id), float(R),
             nid, fax, fay, fbx, fby, fhw,
@@ -887,6 +886,8 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
             net_clearances if net_clearances else None,
             track_clearances if track_clearances else None,
         )
+        if d_rs is not None:
+            return d_rs
     near = ((fmaxx >= min(x1, x2) - R) & (fminx <= max(x1, x2) + R) &
             (fmaxy >= min(y1, y2) - R) & (fminy <= max(y1, y2) + R) & (nid != net_id))
     near &= ~_foreign_seg_exempt(pcb_data, layer, net_id, nid.size, validated=True)
@@ -1189,13 +1190,14 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     # (saves up to 24x repeated cache-digest checks per refit on 8L boards).
     _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
     _prev_pad_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
-    if layers and not _prev_trust:
-        _foreign_seg_arrays(pcb_data, layers[0])
-        pcb_data._foreign_seg_arr_trust = True
-    if layers and not _prev_pad_trust:
-        _foreign_pad_arrays(pcb_data, layers[0])
-        pcb_data._foreign_pad_arr_trust = True
     try:
+        if layers and not _prev_trust:
+            _foreign_seg_arrays(pcb_data, layers[0])
+            pcb_data._foreign_seg_arr_trust = True
+        if layers and not _prev_pad_trust:
+            _foreign_pad_arrays(pcb_data, layers[0])
+            _ensure_pad_bounds_meta(pcb_data)
+            pcb_data._foreign_pad_arr_trust = True
         for vs, dr in cands:
             ok = True
             for layer in layers:
@@ -1361,13 +1363,14 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     from sense_branch import terminal_sense_dist
     _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
     _prev_pad_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
-    if not _prev_trust:
-        _foreign_seg_arrays(pcb_data, touching[0].layer)
-        pcb_data._foreign_seg_arr_trust = True
-    if not _prev_pad_trust:
-        _foreign_pad_arrays(pcb_data, touching[0].layer)
-        pcb_data._foreign_pad_arr_trust = True
     try:
+        if not _prev_trust:
+            _foreign_seg_arrays(pcb_data, touching[0].layer)
+            pcb_data._foreign_seg_arr_trust = True
+        if not _prev_pad_trust:
+            _foreign_pad_arrays(pcb_data, touching[0].layer)
+            _ensure_pad_bounds_meta(pcb_data)
+            pcb_data._foreign_pad_arr_trust = True
         for s in touching:
             # Nearest foreign EDGE on this layer -- pad or track/via, whichever is
             # closer. Pad distances are override-adjusted (#326): a pad's local/
@@ -1388,13 +1391,19 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
                 else:
                     _fminx, _fmaxx, _fminy, _fmaxy = _foreign_seg_bboxes(pcb_data, s.layer, validated=True)
                     _exempt = _foreign_seg_exempt(pcb_data, s.layer, net_id, _nid.size, validated=True)
-                    d_seg_adj, d_seg_raw = _seg_foreign_seg_min_dist_pair(
+                    _pair_res = _seg_foreign_seg_min_dist_pair(
                         float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y),
                         int(net_id), float(_FOREIGN_PAD_WINDOW), float(win),
                         _nid, _fax, _fay, _fbx, _fby, _fhw,
                         _fminx, _fmaxx, _fminy, _fmaxy, _exempt,
                         float(own_l), nc if nc else None, None,
                     )
+                    if _pair_res is not None:
+                        d_seg_adj, d_seg_raw = _pair_res
+                    else:
+                        d_seg_adj = _seg_foreign_seg_dist(
+                            pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y,
+                            s.layer, net_clearances=nc, base_clearance=own_l)
             else:
                 d_seg_adj = _seg_foreign_seg_dist(
                     pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
@@ -8117,6 +8126,7 @@ def _path_to_segments_vias(
                 pcb_data._foreign_seg_arr_trust = True
             if not _prev_fpa_trust:
                 _foreign_pad_arrays(pcb_data, layer_names[path_start[2]])
+                _ensure_pad_bounds_meta(pcb_data)
                 pcb_data._foreign_pad_arr_trust = True
             merge_start, start_knee = _snap_terminal_octolinear_entry(
                 path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
