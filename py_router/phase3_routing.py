@@ -1105,6 +1105,14 @@ def try_phase3_ripup(
     rank_blockers(blockers, getattr(config, 'ripup_blocker_select', 'count'),
                   config=config, pcb_data=pcb_data)
     record_frontier_blocking(state, net_id, blockers, "phase3")
+    if blockers:
+        _p3_hints = getattr(state, '_phase3_blocker_hints', None)
+        if _p3_hints is None:
+            _p3_hints = state._phase3_blocker_hints = {}
+        _hl = _p3_hints.setdefault(net_id, [])
+        for _hb in blockers[:8]:
+            if _hb.net_id not in _hl:
+                _hl.append(_hb.net_id)
 
     if not blockers:
         return None
@@ -1320,12 +1328,21 @@ def try_phase3_ripup(
             tap_input['tap_edges_routed'] = 1  # Phase 1 routed 1 edge
             tap_input['tap_edges_failed'] = 0  # Reset failures for retry
 
+        _vuf_p3 = getattr(pcb_data, '_via_unblock_failed', None)
+        _vuf_p3_snap = set(_vuf_p3) if _vuf_p3 else None
+        if _vuf_p3 is not None and _ripped_ids_now:
+            _vuf_p3_touched = {net_id} | _ripped_ids_now
+            pcb_data._via_unblock_failed = {
+                k for k in _vuf_p3 if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
+            }
         try:
             retry_result = route_multipoint_taps(
                 pcb_data, net_id, config, obstacles, tap_input,
                 global_offset=global_tap_offset, global_total=global_tap_total, global_failed=global_tap_failed
             )
         finally:
+            if _vuf_p3_snap is not None:
+                pcb_data._via_unblock_failed = _vuf_p3_snap
             if _retained_via_snap:
                 for _rv, _rsz, _rdr in _retained_via_snap:
                     _rv.size = _rsz
