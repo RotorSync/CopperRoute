@@ -183,29 +183,38 @@ def test_late_connectivity_regressed_nets_detects_split():
 
 
 def test_post_collapse_return_via_zone_fill_guard():
-    """Floating return vias outside filled_polygon are dropped; in-fill kept."""
+    """Return-via guard rejects cutout (comp==0) via while keeping in-fill (comp>0) & track-touching vias."""
     from kicad_parser import parse_kicad_pcb
     import route
     import return_via_stitcher as rvs
+    import plane_fill_model as pfm
 
     with tempfile.TemporaryDirectory() as td:
         pcb_path = os.path.join(td, "board.kicad_pcb")
+        # Add an existing GND segment at (25, 5)-(27, 5) on F.Cu so track-touching via is kept even outside fill
+        txt = _minimal_pcb_text_with_zone_and_nets()
+        txt = txt[:-2] + '  (segment (start 25 5) (end 27 5) (width 0.25) (layer "F.Cu") (net 1))\n)\n'
         with open(pcb_path, "w") as f:
-            f.write(_minimal_pcb_text_with_zone_and_nets())
+            f.write(txt)
         pcb = parse_kicad_pcb(pcb_path)
         cfg = GridRouteConfig(
             track_width=0.2, clearance=0.15, via_size=0.45, via_drill=0.25,
             grid_step=0.1, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
         )
 
+        class _FakeModel:
+            def query_component(self, x, y):
+                # (5,5) is in positive copper component 1; (20,20) is a cutout (0)!
+                return 1 if (0.0 <= x <= 10.0 and 0.0 <= y <= 10.0) else 0
+
         orig_stitch = rvs.stitch_return_vias
+        orig_gzm = pfm.get_zone_model
         via_in = Via(x=5.0, y=5.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
-        via_out = Via(x=20.0, y=20.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
+        via_cutout = Via(x=20.0, y=20.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
+        via_track = Via(x=26.0, y=5.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
 
-        def _fake_stitch(board, _cfg, **_kw):
-            return {"vias": [via_in, via_out], "segments": []}
-
-        rvs.stitch_return_vias = _fake_stitch
+        rvs.stitch_return_vias = lambda board, _cfg, **_kw: {"vias": [via_in, via_cutout, via_track], "segments": []}
+        pfm.get_zone_model = lambda board, z: _FakeModel()
         try:
             old_env = os.environ.get("KICAD_POST_COLLAPSE_POLISH")
             os.environ["KICAD_POST_COLLAPSE_POLISH"] = "1"
@@ -223,12 +232,14 @@ def test_post_collapse_return_via_zone_fill_guard():
                     os.environ["KICAD_POST_COLLAPSE_POLISH"] = old_env
         finally:
             rvs.stitch_return_vias = orig_stitch
+            pfm.get_zone_model = orig_gzm
 
         out_pcb = parse_kicad_pcb(pcb_path)
         coords = [(round(v.x, 1), round(v.y, 1)) for v in out_pcb.vias]
-        assert (5.0, 5.0) in coords, f"In-fill return via should be kept; got {coords}"
-        assert (20.0, 20.0) not in coords, f"Floating out-of-fill via should be dropped; got {coords}"
-    print("  [ok] post-collapse return-via zone-fill guard drops floating via, keeps in-fill")
+        assert (5.0, 5.0) in coords, f"In-fill return via (comp>0) should be kept; got {coords}"
+        assert (26.0, 5.0) in coords, f"Track-touching return via should be kept; got {coords}"
+        assert (20.0, 20.0) not in coords, f"Cutout return via (comp==0) must be dropped; got {coords}"
+    print("  [ok] post-collapse return-via zone-fill guard drops comp==0 cutout, keeps comp>0 & track-touching")
 
 
 def test_rescue_gaps_closest_island_pair_and_bga_guard():
@@ -281,6 +292,7 @@ def test_copper_savepoint_clears_and_restores_via_unblock_caches():
         assert len(board._via_unblock_failed) == 0, "Expected _via_unblock_failed cleared during lifted trial"
         assert len(board._via_unblock_blame) == 0, "Expected _via_unblock_blame cleared during lifted trial"
         board._via_unblock_failed.add((99, 1.0, 1.0))
+        board._via_unblock_blame[1] = {99}
 
     assert board._via_unblock_failed == {(1, 10.0, 10.0), (2, 12.0, 12.0)}, board._via_unblock_failed
     assert board._via_unblock_blame == {1: {2}}, board._via_unblock_blame
@@ -400,6 +412,85 @@ def test_tangent_bridge_respects_inner_layer_existing_connectivity():
     print("  [ok] _bridge_tangent_pad_pairs recognizes existing connectivity across all copper_layers")
 
 
+
+
+def test_cli_rejects_blank_nets_instead_of_widening():
+    """Blank --nets must fail with exit code 2 rather than silently defaulting to '*'."""
+    with tempfile.TemporaryDirectory() as td:
+        in_pcb = os.path.join(td, "in.kicad_pcb")
+        out_pcb = os.path.join(td, "out.kicad_pcb")
+        with open(in_pcb, "w") as f:
+            f.write(_minimal_pcb_text_with_zone_and_nets())
+        cmd = [
+            sys.executable,
+            os.path.join(ROOT, "py_router", "route.py"),
+            in_pcb, out_pcb,
+            "--nets", "   ",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 2, f"Expected rc=2 for blank --nets, got {proc.returncode}"
+    print("  [ok] CLI rejects blank --nets instead of widening to wildcard")
+
+
+def test_terminal_escalation_partial_keeps_open_bookkeeping():
+    """Partial escalation (3->2 parts) must not crash on comp_pads0 and must keep net in remaining_net_ids."""
+    from types import SimpleNamespace
+    import net_rescue as nr
+
+    p1 = _make_pad("U1", 1, 5.0, 5.0, 1)
+    p2 = _make_pad("U1", 2, 10.0, 5.0, 1)
+    p3 = _make_pad("U1", 3, 20.0, 5.0, 1)
+    board = PCBData(
+        board_info=BoardInfo(layers={0: "F.Cu", 31: "B.Cu"}, copper_layers=["F.Cu", "B.Cu"], board_bounds=(0, 0, 30, 30)),
+        nets={1: Net(1, "SIG1")},
+        footprints={},
+        segments=[],
+        vias=[],
+        zones=[],
+        pads_by_net={1: [p1, p2, p3]},
+    )
+    cfg = GridRouteConfig(track_width=0.2, clearance=0.15, via_size=0.45, via_drill=0.25, grid_step=0.1, layers=["F.Cu", "B.Cu"])
+    state = SimpleNamespace(
+        pcb_data=board,
+        config=cfg,
+        results=[],
+        routed_results={},
+        routed_net_ids=[],
+        remaining_net_ids=[1],
+        working_obstacles=None,
+        net_obstacles_cache=None,
+        net_history={},
+        route_index=0,
+    )
+    seg_join = Segment(start_x=5.0, start_y=5.0, end_x=10.0, end_y=5.0, width=0.15, layer="F.Cu", net_id=1)
+
+    orig_att = nr._attempt_net_at_geometry
+    orig_lad = nr._escalation_ladder
+
+    def _fake_lad(_cfg, _pcb, _nid):
+        return [cfg]
+
+    def _fake_att(_pcb, _nid, _cfg, _nc, _stop):
+        _pcb.segments.append(seg_join)
+        return ([{"net_id": 1, "new_segments": [seg_join], "new_vias": [], "iterations": 10}], False)
+
+    nr._attempt_net_at_geometry = _fake_att
+    nr._escalation_ladder = _fake_lad
+    try:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            res = nr.terminal_geometry_escalation(state, [("SIG1", 1)], {})
+    finally:
+        nr._attempt_net_at_geometry = orig_att
+        nr._escalation_ladder = orig_lad
+
+    assert res is not None and "improved" in res["nets"].get("SIG1", ""), res
+    assert 1 in state.remaining_net_ids, f"Partial net must stay in remaining_net_ids: {state.remaining_net_ids}"
+    assert 1 not in state.routed_net_ids, f"Partial net must NOT enter routed_net_ids: {state.routed_net_ids}"
+    assert state.routed_results[1].get("failed_pads_info"), "Partial net must retain failed_pads_info"
+    print("  [ok] terminal_geometry_escalation partial (3->2) retains open bookkeeping cleanly")
+
+
 if __name__ == "__main__":
     print("Running Wave 9 Track 9C edge-completion tests...")
     test_cli_repeated_nets_and_rip_existing_nets_accumulate()
@@ -410,4 +501,6 @@ if __name__ == "__main__":
     test_net_copper_buckets_tracks_mutations_and_epoch()
     test_cleanup_skips_second_hop_pass_when_smooth_zero()
     test_tangent_bridge_respects_inner_layer_existing_connectivity()
-    print("ALL 8 WT9 EDGE-COMPLETION TESTS PASSED!")
+    test_cli_rejects_blank_nets_instead_of_widening()
+    test_terminal_escalation_partial_keeps_open_bookkeeping()
+    print("ALL 10 WT9 EDGE-COMPLETION TESTS PASSED!")

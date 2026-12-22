@@ -729,7 +729,11 @@ def _late_connectivity_regressed_nets(board, before_segs, before_vias,
     if not check_net_ids:
         return set()
     from net_rescue import _net_component_info, _pad_groups, _groups_preserved
-    nids = [nid for nid in sorted(check_net_ids)
+    _zone_nids_lcr = {
+        z.net_id for z in (getattr(board, 'zones', None) or ())
+        if getattr(z, 'net_id', 0)
+    }
+    nids = [nid for nid in sorted(set(check_net_ids) | _zone_nids_lcr)
             if len(board.pads_by_net.get(nid, ())) >= 2]
     if not nids:
         return set()
@@ -872,11 +876,9 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
                 board, before_s, before_v, board.segments, board.vias, _touched1063)
             if _bad1063:
                 _bad_names = sorted(name_of.get(n, str(n)) for n in _bad1063)
-                print(f"  Strict collapse custody guard: reverted {len(_bad1063)} "
-                      f"net(s) whose connectivity would split: {', '.join(_bad_names)}")
-                removed = [s for s in removed if s.net_id not in _bad1063]
-                added = [s for s in added if s.net_id not in _bad1063]
-                dropped = [v for v in dropped if v.net_id not in _bad1063]
+                print(f"  Strict collapse custody guard: rolled back batch after "
+                      f"{len(_bad1063)} net(s) regressed: {', '.join(_bad_names)}")
+                return 0, 0
         if not (removed or dropped or added):
             return 0, 0
         if return_results:
@@ -990,39 +992,6 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
         except Exception:                                       # noqa: BLE001
             pass
 
-    def _remap_config_for_board(_cfg, _src_pcb, _dst_pcb):
-        """Remap net-id-keyed dicts on `config` by net name for re-parsed boards
-        (KiCad 10 name-only files can assign synthetic net IDs in a different order)."""
-        if not _dc_pcp.is_dataclass(_cfg):
-            return _cfg
-        _src_name = {nid: n.name for nid, n in (_src_pcb.nets or {}).items()}
-        _dst_by_name = {n.name: nid for nid, n in (_dst_pcb.nets or {}).items()}
-        _id_map = {
-            oid: _dst_by_name[nm]
-            for oid, nm in _src_name.items()
-            if nm in _dst_by_name
-        }
-        if all(oid == nid for oid, nid in _id_map.items()):
-            return _cfg
-        _updates = {}
-        for _attr in (
-            'net_layer_widths', 'power_net_widths', 'net_track_widths',
-            'netclass_width_floors', 'net_clearances', 'track_clearances',
-            'net_via_sizes',
-        ):
-            _d = getattr(_cfg, _attr, None)
-            if _d:
-                _updates[_attr] = {_id_map[k]: v for k, v in _d.items() if k in _id_map}
-        _cp = getattr(_cfg, 'coupled_pair_clearances', None)
-        if _cp:
-            _new_cp = {}
-            for _pair, _val in _cp.items():
-                _mapped = [_id_map[k] for k in _pair if k in _id_map]
-                if len(_mapped) == len(_pair):
-                    _new_cp[frozenset(_mapped)] = _val
-            _updates['coupled_pair_clearances'] = _new_cp
-        return _dc_pcp.replace(_cfg, **_updates) if _updates else _cfg
-
     try:
         rd = None
         board_cfg = config
@@ -1036,8 +1005,9 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
             board.vias = [x for _l in vias_by_net.values() for x in _l]
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk_pcp
-            board = _pk_pcp(output_file)
-            board_cfg = _remap_config_for_board(config, pcb_data, board)
+            _kl_pcp = getattr(config, 'keepout_layer', None) or 'User.2'
+            board = _pk_pcp(output_file, keepout_layer=_kl_pcp)
+            board_cfg = _remap_config_for_reparsed_board(config, pcb_data, board)
             # Re-attach per-net rule keepouts and mounting-hole keepouts onto
             # the re-parsed CLI board; do NOT swallow failures so polish never
             # runs unprotected.
@@ -1135,10 +1105,9 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                     board, _before_s_pcp, board.vias, _cand_s_pcp, board.vias, _touched_pcp)
                 if _bad_pcp:
                     _bad_names = sorted(name_of.get(n, str(n)) for n in _bad_pcp)
-                    print(f"  Post-collapse polish custody guard: reverted {len(_bad_pcp)} "
-                          f"net(s) whose connectivity would split: {', '.join(_bad_names)}")
-                    _raw_rem = [s for s in _raw_rem if s.net_id not in _bad_pcp]
-                    _raw_add = [s for s in _raw_add if s.net_id not in _bad_pcp]
+                    print(f"  Post-collapse polish custody guard: rolled back stub-repair batch "
+                          f"after {len(_bad_pcp)} net(s) regressed: {', '.join(_bad_names)}")
+                    _raw_rem, _raw_add = [], []
                 if _raw_rem or _raw_add:
                     b_rem, b_add = _raw_rem, _raw_add
                     _rem_ids = {id(s) for s in b_rem}
@@ -1158,107 +1127,96 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                 rv_vias = list((_rv_res or {}).get('vias') or ())
                 rv_segs = list((_rv_res or {}).get('segments') or ())
         if rv_vias:
-            # Guard against orphaned return vias landing outside their own zone's
-            # actual filled copper (which KiCad 10 LoadBoard silently reassigns to
-            # an overlapping foreign plane, creating a brand-new unconnected item!).
+            # Guard against orphaned return vias landing outside their own
+            # zone's live filled copper (comp == 0 is a cutout/hole; KiCad 10
+            # LoadBoard reassigns floating vias to overlapping foreign planes).
+            # Grade uniformly against the live candidate board (CLI and GUI).
+            from geometry_utils import (
+                via_on_layer as _vol_rv,
+                point_to_segment_distance as _pt_seg_rv,
+            )
+            from check_drc import point_to_pad_distance as _pt_pad_rv
+            from plane_fill_model import get_zone_model as _gzm_rv
+
             _z_by_net_rv = {}
             for _z in (getattr(board, 'zones', None) or ()):
                 if getattr(_z, 'net_id', 0):
                     _z_by_net_rv.setdefault(_z.net_id, []).append(_z)
-            # Parse actual KiCad (filled_polygon ...) rings from output_file when available
-            _file_fills_by_ln = {}
-            if not return_results and output_file and os.path.isfile(output_file) and _z_by_net_rv:
-                try:
-                    import re as _re_rv
-                    _raw_txt = open(output_file, 'r', encoding='utf-8').read()
-                    _z_starts = [m.start() for m in _re_rv.finditer(r'(?m)^[ \t]*\(zone\b', _raw_txt)]
-                    for _zi, _zs in enumerate(_z_starts):
-                        _ze = _z_starts[_zi + 1] if _zi + 1 < len(_z_starts) else len(_raw_txt)
-                        _zblk = _raw_txt[_zs:_ze]
-                        _nm_m = _re_rv.search(r'\(net_name\s+"([^"]+)"\)|\(net\s+\d+\s+"([^"]+)"\)|\(net\s+"([^"]+)"\)', _zblk[:400])
-                        _ly_m = _re_rv.search(r'\(layer\s+"([^"]+)"\)', _zblk[:400])
-                        if not _nm_m:
-                            continue
-                        _znm = _nm_m.group(1) or _nm_m.group(2) or _nm_m.group(3)
-                        _zly_def = _ly_m.group(1) if _ly_m else None
-                        _fpos = 0
-                        _zlen = len(_zblk)
-                        while True:
-                            _fp_i = _zblk.find('(filled_polygon', _fpos)
-                            if _fp_i < 0:
-                                break
-                            _pts_i = _zblk.find('(pts', _fp_i)
-                            if _pts_i < 0:
-                                break
-                            _fply_m = _re_rv.search(r'\(layer\s+"([^"]+)"\)', _zblk[_fp_i:_pts_i])
-                            _zly = _fply_m.group(1) if _fply_m else _zly_def
-                            _depth = 0
-                            _k = _pts_i
-                            while _k < _zlen:
-                                _ch = _zblk[_k]
-                                if _ch == '(':
-                                    _depth += 1
-                                elif _ch == ')':
-                                    _depth -= 1
-                                    if _depth == 0:
-                                        break
-                                _k += 1
-                            _fpos = _k + 1
-                            if not _zly:
-                                continue
-                            _pts_sub = _zblk[_pts_i:_k + 1]
-                            _pts_fp = [(float(_x), float(_y))
-                                       for _x, _y in _re_rv.findall(r'\(xy\s+([-\d.]+)\s+([-\d.]+)\)', _pts_sub)]
-                            if len(_pts_fp) >= 3:
-                                _xs = [p[0] for p in _pts_fp]
-                                _ys = [p[1] for p in _pts_fp]
-                                _file_fills_by_ln.setdefault((_znm, _zly), []).append(
-                                    (min(_xs), max(_xs), min(_ys), max(_ys), _pts_fp))
-                except Exception:
-                    _file_fills_by_ln = {}
+            _rv_nids = {v.net_id for v in rv_vias}
+            _segs_by_n_rv = {}
+            for _s in board.segments:
+                if _s.net_id in _rv_nids:
+                    _segs_by_n_rv.setdefault(_s.net_id, []).append(_s)
+            _vias_by_n_rv = {}
+            for _ev in board.vias:
+                if _ev.net_id in _rv_nids:
+                    _vias_by_n_rv.setdefault(_ev.net_id, []).append(_ev)
+            _copper_lyrs_rv = list(
+                getattr(getattr(board, 'board_info', None), 'copper_layers', None)
+                or getattr(board_cfg, 'layers', None) or ('F.Cu', 'B.Cu')
+            )
+            from check_drc import expand_pad_layers as _epl_rv
+
+            def _seg_hits_via(_s, _v):
+                if _s.net_id != _v.net_id or not _vol_rv(_v, _s.layer):
+                    return False
+                _tol = 0.5 * (getattr(_v, 'size', 0.4) or 0.4) + 0.5 * _s.width + 1e-4
+                return _pt_seg_rv(_v.x, _v.y, _s.start_x, _s.start_y, _s.end_x, _s.end_y) <= _tol
 
             def _rv_in_fill(_v):
-                _zn_name = name_of.get(_v.net_id)
+                _vr = 0.5 * (getattr(_v, 'size', 0.4) or 0.4)
+                # 1. Direct physical contact with existing same-net track/pad/via on via span
+                for _es in _segs_by_n_rv.get(_v.net_id, ()):
+                    if _seg_hits_via(_es, _v):
+                        return True
+                for _ep in (board.pads_by_net.get(_v.net_id) or ()):
+                    _plys = _epl_rv(getattr(_ep, 'layers', ()), _copper_lyrs_rv)
+                    if any(_vol_rv(_v, _pl) for _pl in _plys):
+                        if _pt_pad_rv(_v.x, _v.y, _ep) <= _vr + 1e-4:
+                            return True
+                for _ev in _vias_by_n_rv.get(_v.net_id, ()):
+                    _er = 0.5 * (getattr(_ev, 'size', 0.4) or 0.4)
+                    if math.hypot(_ev.x - _v.x, _ev.y - _v.y) <= _vr + _er + 1e-4:
+                        if any(_vol_rv(_v, _cl) and _vol_rv(_ev, _cl) for _cl in _copper_lyrs_rv):
+                            return True
+                # 2. Accompanied by a tie segment in rv_segs that connects to existing net copper
+                for _rs in rv_segs:
+                    if _seg_hits_via(_rs, _v):
+                        return True
+                # 3. Pour-only return via: require positive component (> 0; 0 is cutout!) on a spanned zone
                 _nz = _z_by_net_rv.get(_v.net_id)
                 if not _nz:
-                    return True  # Non-zone net: checked via connectivity below
-                # If a tie segment in rv_segs connects this via, keep
-                for _rs in rv_segs:
-                    if _rs.net_id == _v.net_id and (
-                        ((_rs.start_x - _v.x) ** 2 + (_rs.start_y - _v.y) ** 2) <= 0.04
-                        or ((_rs.end_x - _v.x) ** 2 + (_rs.end_y - _v.y) ** 2) <= 0.04
-                    ):
-                        return True
-                # Check against actual KiCad filled_polygons if present for this net
-                _has_file_fills = any((_zn_name, getattr(_z, 'layer', None)) in _file_fills_by_ln for _z in _nz)
-                if _has_file_fills:
-                    from net_rescue import _point_in_ring as _pir_rv
-                    from geometry_utils import via_on_layer as _vol_rv
-                    _hits = 0
-                    for _z in _nz:
-                        _zly = getattr(_z, 'layer', None)
-                        if _zly and not _vol_rv(_v, _zly):
-                            continue
-                        for _x0, _x1, _y0, _y1, _ring in _file_fills_by_ln.get((_zn_name, _zly), ()):
-                            if _x0 <= _v.x <= _x1 and _y0 <= _v.y <= _y1 and _pir_rv(_v.x, _v.y, _ring):
-                                _hits += 1
-                                break
-                    return _hits > 0
-                # Fallback: check plane_fill_model
-                try:
-                    from plane_fill_model import get_zone_model as _gzm_rv
-                    for _z in _nz:
+                    return False  # Non-zone net with zero copper/tie contact would be floating
+                _any_model = False
+                for _z in _nz:
+                    _zly = getattr(_z, 'layer', None)
+                    if _zly and not _vol_rv(_v, _zly):
+                        continue
+                    try:
                         _mdl = _gzm_rv(board, _z)
-                        if _mdl is not None and _mdl.query_component(_v.x, _v.y) is not None:
-                            return True
-                    return False
-                except Exception:
-                    return True
+                    except Exception:
+                        _mdl = None
+                    if _mdl is None:
+                        continue
+                    _any_model = True
+                    _comp = _mdl.query_component(_v.x, _v.y)
+                    if _comp is not None and _comp > 0:
+                        return True
+                # If fill model was unavailable for every spanned zone, treat as unknown
+                # (fail closed: do not inject an unverified floating via).
+                return False
 
             _kept_rv = [v for v in rv_vias if _rv_in_fill(v)]
-            _dropped_rv = len(rv_vias) - len(_kept_rv)
-            if _dropped_rv:
-                print(f"  Post-collapse return-via fill guard: dropped {_dropped_rv} "
+            _dropped_vias = [v for v in rv_vias if v not in _kept_rv]
+            if _dropped_vias:
+                # Drop any rv_segs whose only purpose was tying a dropped via
+                if rv_segs:
+                    rv_segs = [
+                        _rs for _rs in rv_segs
+                        if not (any(_seg_hits_via(_rs, _dv) for _dv in _dropped_vias)
+                                and not any(_seg_hits_via(_rs, _kv) for _kv in _kept_rv))
+                    ]
+                print(f"  Post-collapse return-via fill guard: dropped {len(_dropped_vias)} "
                       f"floating return via(s) outside their zone fill")
                 rv_vias = _kept_rv
 
@@ -1745,10 +1703,9 @@ def _late_dangling_via_sweep1166(pcb_data, output_file, return_results,
                 board.segments, board.vias, _touched1166)
             if _bad1166:
                 _bad_names = sorted(name_of.get(n, str(n)) for n in _bad1166)
-                print(f"  Dangling-via custody guard: reverted {len(_bad1166)} "
-                      f"net(s) whose connectivity would split: {', '.join(_bad_names)}")
-                removed = [s for s in removed if s.net_id not in _bad1166]
-                dropped = [v for v in dropped if v.net_id not in _bad1166]
+                print(f"  Dangling-via custody guard: rolled back batch after "
+                      f"{len(_bad1166)} net(s) regressed: {', '.join(_bad_names)}")
+                return 0, 0
         if not (removed or dropped):
             return 0, 0
         gone = {id(x) for x in removed + dropped}
@@ -3974,7 +3931,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     pcb_data._rip_authority_ids = (
         set(getattr(pcb_data, '_rip_authority_ids', None) or ())
         | set(existing_rippable))
-    base_map_exclusions = all_net_ids_to_route + existing_rippable + relocatable_plane_ids
+    _tx_donor_ids = []
+    _tx_names_env = _RECONCILE_TX_RIP_NAMES.get()
+    if _tx_names_env:
+        _already_excl = set(all_net_ids_to_route) | set(existing_rippable) | set(relocatable_plane_ids)
+        _zone_ids_bme = {z.net_id for z in (getattr(pcb_data, 'zones', None) or ()) if getattr(z, 'net_id', 0)}
+        for _tnid, _tnet in pcb_data.nets.items():
+            if _tnet.name in _tx_names_env and _tnid not in _already_excl and _tnid not in _zone_ids_bme:
+                _tx_donor_ids.append(_tnid)
+    base_map_exclusions = all_net_ids_to_route + existing_rippable + relocatable_plane_ids + _tx_donor_ids
     # Cross-class clearance: install the per-net class map + routing-side floor on
     # config so BOTH the base map and every incremental in-run obstacle stamper
     # price foreign copper at KiCad's pairwise max(classA, classB). The floor is
@@ -4104,9 +4069,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     )
     # Rippable pre-existing nets need cache entries too: the working obstacle
     # map is base + cache, and their copper was excluded from base (issue #103).
-    if existing_rippable or relocatable_plane_ids:
+    if existing_rippable or relocatable_plane_ids or _tx_donor_ids:
         from obstacle_cache import precompute_net_obstacles
-        for nid in existing_rippable + relocatable_plane_ids:
+        for nid in existing_rippable + relocatable_plane_ids + _tx_donor_ids:
             net_obstacles_cache[nid] = precompute_net_obstacles(
                 pcb_data, nid, config, extra_clearance=0.0, diagonal_margin=defaults.DIAGONAL_MARGIN)
 
@@ -8113,19 +8078,37 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             z.net_id for z in (getattr(pcb_data, 'zones', None) or [])
             if getattr(z, 'net_id', 0)
         }
-        _outer_tx_ids = {
-            _nid_tx
-            for _nid_tx, _res_tx in routed_results.items()
-            if (_nid_tx in pcb_data.nets
-                and _nid_tx not in _zone_ids_tx
-                and not (_res_tx or {}).get('is_existing_route')
-                and (bool((_res_tx or {}).get('new_segments'))
-                     or bool((_res_tx or {}).get('new_vias'))))
-        }
-        # Also carry forward unprotected, non-zone small pre-existing nets
-        # already authorized for rip by the outer run (state.preexisting_registered).
-        for _nid_pe in (getattr(state, 'preexisting_registered', None) or ()):
-            if _nid_pe in pcb_data.nets and _nid_pe not in _zone_ids_tx:
+        from protected_nets import protection_map as _pm_tx
+        _prot_tx = _pm_tx(pcb_data, input_file)
+        _bus_ids_tx = (
+            set(getattr(config, 'bus_member_net_ids', None) or ())
+            | set(getattr(state, 'bus_net_to_group', None) or ())
+        )
+        _pe_reg_tx = set(getattr(state, 'preexisting_registered', None) or ())
+        _outer_tx_ids = set()
+        for _nid_tx, _res_tx in routed_results.items():
+            if (_nid_tx not in pcb_data.nets
+                    or _nid_tx in _zone_ids_tx
+                    or _nid_tx in _bus_ids_tx
+                    or pcb_data.nets[_nid_tx].name in _prot_tx):
+                continue
+            _r = _res_tx or {}
+            if (_r.get('is_existing_route') or _r.get('is_diff_pair')
+                    or _r.get('hybrid_escape') or _r.get('failed')):
+                continue
+            if not (_r.get('new_segments') or _r.get('new_vias')):
+                continue
+            # Preserve untouched pre-existing copper on mixed nets: only grant
+            # name-only transactional rip authority when the net had no original
+            # copper OR was explicitly authorized in preexisting_registered.
+            _had_orig_tx = bool(_orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx))
+            if not _had_orig_tx or _nid_tx in _pe_reg_tx:
+                _outer_tx_ids.add(_nid_tx)
+        for _nid_pe in _pe_reg_tx:
+            if (_nid_pe in pcb_data.nets
+                    and _nid_pe not in _zone_ids_tx
+                    and _nid_pe not in _bus_ids_tx
+                    and pcb_data.nets[_nid_pe].name not in _prot_tx):
                 _outer_tx_ids.add(_nid_pe)
         _outer_tx_set = (
             frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
@@ -8671,9 +8654,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print(f"  (pour-served ball ship audit skipped: {_pe678b})")
 
     _reaudit_env10 = os.environ.get('KICAD_FINALIZE_REAUDIT')
-    _reconcile_touched10 = bool(locals().get('_rec_names')) and (
-        bool(locals().get('_rok', 0)) or bool(locals().get('_rfail', 0))
-    )
+    _reconcile_touched10 = bool(locals().get('_rec_names')) and bool(locals().get('_rok', 0))
     _run_reaudit10 = (
         _reaudit_env10 == '1'
         or (_reaudit_env10 is None and _reconcile_touched10)
@@ -10247,10 +10228,14 @@ For differential pair routing, use route_diff.py:
     # read from a CRLF file hands every name a trailing '\r', which matches
     # nothing and (before the guard in batch_route) reported success over an
     # untouched board. Names are never meaningfully whitespace-padded.
-    all_patterns = list(args.net_patterns) if args.net_patterns else []
+    _raw_patterns = list(args.net_patterns) if args.net_patterns else []
     if args.nets:
-        all_patterns.extend(args.nets)
-    all_patterns = list(dict.fromkeys(p.strip() for p in all_patterns if p.strip()))
+        _raw_patterns.extend(args.nets)
+    if _raw_patterns and not any(p and p.strip() for p in _raw_patterns):
+        print("route.py: error: --nets / net patterns contained only blank strings.",
+              file=sys.stderr)
+        sys.exit(2)
+    all_patterns = list(dict.fromkeys(p.strip() for p in _raw_patterns if p and p.strip()))
     if args.rip_existing_nets:
         args.rip_existing_nets = list(dict.fromkeys(
             p.strip() for p in args.rip_existing_nets if p and p.strip()))

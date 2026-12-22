@@ -608,14 +608,18 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _sm_on = smooth and not getattr(config, 'guide_corridor_enabled', False)
     else:
         _sm_on = _sm_env in ('1', 'true', 'on')
+    _sm_removed_all = []
     if _sm_on:
         _prog("octolinear smoothing")
+        _sm_before_segs = list(pcb_data.segments)
         _sm_n, _sm_nets, _sm_strip, _sm_added, _sm_stats = smooth_octolinear_chains(
             results, pcb_data, _sub_scope, clearance=config.clearance,
             keep_input_copper=keep_input_copper,
             net_clearances=_nc, board_edge_clearance=_bec,
             config=config,
             skip_net_ids=_smooth_skip_net_ids(pcb_data))
+        _sm_after_ids = {id(_s) for _s in pcb_data.segments}
+        _sm_removed_all = [_s for _s in _sm_before_segs if id(_s) not in _sm_after_ids]
         counts['smoothed_spans'] = _sm_stats.get('spans', 0)
         counts['smoothed_saved_mm'] = _sm_stats.get('saved_mm', 0.0)
         _trace('smooth')
@@ -634,12 +638,13 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _sm_changed_n = counts.get('smoothed_spans', 0) if _sm_on else 0
     if _hop_on and _sm_on and _sm_changed_n > 0:
         _hl2_scope = _sub_scope
-        if _sub_scope and len(_sub_scope) > 12 and (_sm_added or _sm_strip):
+        _sm_dirty_segs = list(_sm_added or ()) + list(_sm_strip or ()) + list(_sm_removed_all)
+        if _sub_scope is not None and len(_sub_scope) > 12 and _sm_dirty_segs:
             _pad_m = 2.0
             _cell_sz = 4.0
             _dirty_cells = set()
             _hl2_dirty = set()
-            for _s_ch in list(_sm_added or ()) + list(_sm_strip or ()):
+            for _s_ch in _sm_dirty_segs:
                 _hl2_dirty.add(_s_ch.net_id)
                 _gx0 = int(math.floor((min(_s_ch.start_x, _s_ch.end_x) - _pad_m) / _cell_sz))
                 _gx1 = int(math.floor((max(_s_ch.start_x, _s_ch.end_x) + _pad_m) / _cell_sz))
@@ -655,7 +660,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             _hl2_scope = _sub_scope & _hl2_dirty
         _hl2_hops = _hl2_vias = 0
         _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = [], [], [], {}
-        if _hl2_scope:
+        if _hl2_scope is None or _hl2_scope:
             _hl2_hops, _hl2_vias, _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = (
                 eliminate_redundant_layer_hops(
                     results, pcb_data, _hl2_scope, clearance=config.clearance,
