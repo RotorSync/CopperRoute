@@ -623,6 +623,18 @@ def _pad_bbox_pad_repair(p):
                         miny = py
                     if py > maxy:
                         maxy = py
+    if pad_is_plated_through(p):
+        from kicad_parser import pad_drill_capsule as _bsr_pdc_bb
+        _dp1, _dp2, _dr = _bsr_pdc_bb(p)
+        if _dr > 0.0:
+            _cx0 = min(_dp1[0], _dp2[0]) - _dr
+            _cx1 = max(_dp1[0], _dp2[0]) + _dr
+            _cy0 = min(_dp1[1], _dp2[1]) - _dr
+            _cy1 = max(_dp1[1], _dp2[1]) + _dr
+            if _cx0 < minx: minx = _cx0
+            if _cx1 > maxx: maxx = _cx1
+            if _cy0 < miny: miny = _cy0
+            if _cy1 > maxy: maxy = _cy1
     return (minx, miny, maxx, maxy)
 
 
@@ -887,10 +899,7 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         dy = -dy
                     if dy >= tol:
                         continue
-                    d2 = dx * dx + dy * dy
-                    if d2 >= tol_sq:
-                        continue
-                    d = math.sqrt(d2)
+                    d = math.sqrt(dx * dx + dy * dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -917,10 +926,7 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         dy = -dy
                     if dy >= tol:
                         continue
-                    d2 = dx * dx + dy * dy
-                    if d2 >= tol_sq:
-                        continue
-                    d = math.sqrt(d2)
+                    d = math.sqrt(dx * dx + dy * dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -972,7 +978,7 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
     has_th = False
     if pads:
         for _p in pads:
-            if getattr(_p, 'drill', 0) and _p.drill > 0:
+            if getattr(_p, 'pad_type', '') != 'np_thru_hole' and getattr(_p, 'drill', 0) and _p.drill > 0:
                 has_th = True
                 break
     if vias or has_th:
@@ -1015,6 +1021,8 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
             join_near(v.x, v.y, vr if vr > tol else tol)
         if has_th:
             for p in pads:
+                if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                    continue
                 if getattr(p, 'drill', 0) and p.drill > 0:
                     pr = (p.size_x if p.size_x > p.size_y else p.size_y) * 0.25
                     join_near(p.global_x, p.global_y, pr if pr > tol else tol)
@@ -1090,10 +1098,10 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                 if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
                     continue
                 dsx = cx - sx; dsy = cy - sy
-                if dsx * dsx + dsy * dsy <= end_tol_sq:
+                if (-end_tol < dsx < end_tol) and (-end_tol < dsy < end_tol):
                     continue
                 dex = cx - ex; dey = cy - ey
-                if dex * dex + dey * dey <= end_tol_sq:
+                if (-end_tol < dex < end_tol) and (-end_tol < dey < end_tol):
                     continue
                 t = (dsx * dx + dsy * dy) * inv_l2
                 if t <= 0.0:
@@ -1121,10 +1129,10 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
                             continue
                         dsx = cx - sx; dsy = cy - sy
-                        if dsx * dsx + dsy * dsy <= end_tol_sq:
+                        if (-end_tol < dsx < end_tol) and (-end_tol < dsy < end_tol):
                             continue
                         dex = cx - ex; dey = cy - ey
-                        if dex * dex + dey * dey <= end_tol_sq:
+                        if (-end_tol < dex < end_tol) and (-end_tol < dey < end_tol):
                             continue
                         t = (dsx * dx + dsy * dy) * inv_l2
                         if t <= 0.0:
@@ -2106,7 +2114,7 @@ def beautify_stub_repair(pcb_data,
                 if _f_other_cnt == 0:
                     _a_cands = []
                     for _op, _ in layer_pads_other_bb:
-                        if _in_pad(_op, ax, ay, w=w, layer=layer, copper_layers=cu_layers):
+                        if _pt_pad_dist_on_layer(ax, ay, _op) <= w / 2.0 + 0.02:
                             _da = math.hypot(ax - _op.global_x, ay - _op.global_y)
                             _a_cands.append((_da, _op.global_x, _op.global_y, _op))
                     for _ov in layer_vias_other:
@@ -2383,7 +2391,7 @@ def beautify_stub_repair(pcb_data,
                         if not _is_at_A and (pbx1 < _ns_x0 or pbx0 > _ns_x1 or pby1 < _ns_y0 or pby0 > _ns_y1):
                             continue
                         if _is_at_A:
-                            if _seg_pad_edge_dist_exact(nsegs[0], _p) > w / 2.0 - 1e-4:
+                            if _seg_pad_edge_dist_exact(nsegs[0], _p, copper_layers=cu_layers, fail_closed_contact=True) > w / 2.0 - 1e-4:
                                 _sw_hit = True
                                 break
                             for ns in nsegs[1:]:
@@ -2610,7 +2618,7 @@ def beautify_stub_repair(pcb_data,
                                  o.start_x, o.start_y, o.end_x, o.end_y) <= _owh + w / 2.0 + 0.01:
                     _osg_touches_tgt = False
                     if tgt_pad is not None:
-                        if _seg_pad_edge_dist_exact(_osg, tgt_pad) <= _owh - 1e-4:
+                        if _seg_pad_edge_dist_exact(_osg, tgt_pad, copper_layers=cu_layers, fail_closed_contact=True) <= _owh - 1e-4:
                             _osg_touches_tgt = True
                     else:
                         if _pt_seg_dist(tgt_via.x, tgt_via.y,
@@ -2624,7 +2632,7 @@ def beautify_stub_repair(pcb_data,
                                 break
                     if not _osg_touches_tgt:
                         for _cp in _coloc_pads_list:
-                            if _seg_pad_edge_dist_exact(_osg, _cp) <= _owh - 1e-4:
+                            if _seg_pad_edge_dist_exact(_osg, _cp, copper_layers=cu_layers, fail_closed_contact=True) <= _owh - 1e-4:
                                 _osg_touches_tgt = True
                                 break
                     if not _osg_touches_tgt:
@@ -3447,9 +3455,7 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                     dy = yb - ya
                     if dy < 0.0: dy = -dy
                     if dy >= tol: continue
-                    d2 = dx * dx + dy * dy
-                    if d2 >= tol_sq: continue
-                    d = math.sqrt(d2)
+                    d = math.sqrt(dx * dx + dy * dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -3469,9 +3475,7 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                     dy = yb - ya
                     if dy < 0.0: dy = -dy
                     if dy >= tol: continue
-                    d2 = dx * dx + dy * dy
-                    if d2 >= tol_sq: continue
-                    d = math.sqrt(d2)
+                    d = math.sqrt(dx * dx + dy * dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -3606,6 +3610,11 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
             continue
         pbx0, pby0, pbx1, pby1 = _pad_bbox_pad_repair(p)
         if pad_is_plated_through(p):
+            from connectivity import pad_unflashed_layers as _ncr_unflashed
+            from kicad_parser import pad_drill_capsule as _ncr_drill_cap
+            _exp_th = _expand_pad_layers_fast(getattr(p, 'layers', None), cu_layers)
+            _unfl_th = _ncr_unflashed(p, _exp_th)
+            _dp1, _dp2, _dr = _ncr_drill_cap(p)
             gx0 = int(_floor((pbx0 - tol) * inv_pcell))
             gx1 = int(_floor((pbx1 + tol) * inv_pcell))
             gy0 = int(_floor((pby0 - tol) * inv_pcell))
@@ -3620,7 +3629,14 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                         px, py = Px[idx_p], Py[idx_p]
                         if px < pbx0 - tol or px > pbx1 + tol or py < pby0 - tol or py > pby1 + tol:
                             continue
-                        if _ncr_pt_pad(px, py, p) <= tol:
+                        _pl_ep = Pl[idx_p]
+                        if _pl_ep not in _exp_th or _pl_ep in _unfl_th:
+                            if _dr <= 0.0:
+                                continue
+                            _d_hit = max(0.0, _pt_seg_dist(px, py, _dp1[0], _dp1[1], _dp2[0], _dp2[1]) - _dr) <= tol
+                        else:
+                            _d_hit = _ncr_pt_pad(px, py, p, layer=_pl_ep) <= tol
+                        if _d_hit:
                             if r0 < 0:
                                 r0 = find(idx_p)
                             else:
@@ -3779,10 +3795,10 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                     if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
                         continue
                     dsx = cx - sx; dsy = cy - sy
-                    if dsx * dsx + dsy * dsy <= tol_sq:
+                    if (-tol < dsx < tol) and (-tol < dsy < tol):
                         continue
                     dex = cx - ex; dey = cy - ey
-                    if dex * dex + dey * dey <= tol_sq:
+                    if (-tol < dex < tol) and (-tol < dey < tol):
                         continue
                     t = (dsx * dx + dsy * dy) * inv_l2
                     if t <= 0.0 or t >= 1.0:
@@ -3806,10 +3822,10 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                             if cx < sminx or cx > smaxx or cy < sminy or cy > smaxy:
                                 continue
                             dsx = cx - sx; dsy = cy - sy
-                            if dsx * dsx + dsy * dsy <= tol_sq:
+                            if (-tol < dsx < tol) and (-tol < dsy < tol):
                                 continue
                             dex = cx - ex; dey = cy - ey
-                            if dex * dex + dey * dey <= tol_sq:
+                            if (-tol < dex < tol) and (-tol < dey < tol):
                                 continue
                             t = (dsx * dx + dsy * dy) * inv_l2
                             if t <= 0.0 or t >= 1.0:
@@ -3923,6 +3939,9 @@ def beautify_t_junction_split(pcb_data,
     Returns (removed_segments, added_segments) without persistently mutating
     ``pcb_data.segments`` (caller applies atomically via ``_apply_beautify_step``).
     """
+    import time as _tj_time
+    _tj_deadline = (_tj_time.monotonic() + float(max_time_s)) if (max_time_s is not None and max_time_s > 0.0) else None
+    _tj_timed_out = False
     from check_connected import check_net_connectivity as cnc
     from beautify import _sense_net_ids, _clears_extra_foreign_exact
     from pcb_modification import (
@@ -4125,22 +4144,25 @@ def beautify_t_junction_split(pcb_data,
             _wf = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
             _ma = StrictRemovalModel(nid, trial_net, vias_nid, pads_nid,
                                      copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
-            if _ma.valid:
-                _nids_new = {id(nb), id(h1), id(h2)}
-                _nidxs = [ii for ii, ss in enumerate(trial_net) if id(ss) in _nids_new]
-                if any(_ma.trial(frozenset(), frozenset(), (ii,))[0] for ii in _nidxs):
+            if not _ma.valid:
+                return False
+            _nids_new = {id(nb), id(h1), id(h2)}
+            _nidxs = [ii for ii, ss in enumerate(trial_net) if id(ss) in _nids_new]
+            if any(_ma.trial(frozenset(), frozenset(), (ii,))[0] for ii in _nidxs):
+                return False
+            before_strict = _ncache.get('strict')
+            if before_strict is None:
+                _mb = StrictRemovalModel(nid, net_segs_cur, vias_nid, pads_nid,
+                                         copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
+                if not _mb.valid:
                     return False
-                before_strict = _ncache.get('strict')
-                if before_strict is None:
-                    _mb = StrictRemovalModel(nid, net_segs_cur, vias_nid, pads_nid,
-                                             copper_layers=cu_layers, readonly_ids=_ro_set, web_floor=_wf)
-                    before_strict = (bool(_mb.valid), len(_mb.greedy()[0]) if _mb.valid else 0)
-                    _ncache['strict'] = before_strict
-                _a_greedy = len(_ma.greedy()[0])
-                if before_strict[0] and _a_greedy > before_strict[1]:
-                    return False
-                _after_strict_val = (True, _a_greedy)
-        _ncache['_pending_strict'] = ((id(nb), id(h1), id(h2)), _after_strict_val) if _after_strict_val is not None else None
+                before_strict = (True, len(_mb.greedy()[0]))
+                _ncache['strict'] = before_strict
+            _a_greedy = len(_ma.greedy()[0])
+            if _a_greedy > before_strict[1]:
+                return False
+            _after_strict_val = (True, _a_greedy)
+        _ncache['_pending_strict'] = ((id(h1), id(h2), id(nb)), _after_strict_val) if _after_strict_val is not None else None
         return True
 
     _aborted_tj = True
@@ -4155,16 +4177,16 @@ def beautify_t_junction_split(pcb_data,
         for s in cur_segs:
             segs_by_nl[(s.net_id, s.layer)].append(s)
 
-        import time as _tj_time
-        _tj_deadline = (_tj_time.monotonic() + float(max_time_s)) if (max_time_s is not None and max_time_s > 0.0) else None
         # Up to 2 passes so newly split sub-hosts or chained T-junctions settle cleanly
         for _pass in range(2):
             if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                _tj_timed_out = True
                 break
             progress = False
             dangling = _dangling_ep_only_layered(pcb_data, tol=_STUB_TOL)
             for (x, y, bseg, nid, layer) in dangling:
                 if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                    _tj_timed_out = True
                     break
                 if bseg is None or id(bseg) in rem_ids:
                     continue
@@ -4187,9 +4209,9 @@ def beautify_t_junction_split(pcb_data,
                 for h in segs_by_nl.get((nid, layer), ()):
                     if h is bseg or id(h) in rem_ids or _is_prot(h):
                         continue
-                    _h_gap = bw * 0.5 + (h.width if h.width > 0 else 0.25) * 0.5 + 0.02
-                    if _h_gap < 0.16:
-                        _h_gap = 0.16
+                    hw = h.width if h.width > 0 else 0.25
+                    max_cap = (bw + hw) * 0.5 + 0.05
+                    _h_gap = max_cap if max_cap >= 0.020 else 0.020
                     _hsx = h.start_x; _hex = h.end_x
                     if x < (_hsx if _hsx < _hex else _hex) - _h_gap or x > (_hex if _hsx < _hex else _hsx) + _h_gap:
                         continue
@@ -4201,20 +4223,18 @@ def beautify_t_junction_split(pcb_data,
                     hL2 = hdx * hdx + hdy * hdy
                     if hL2 < 0.04 * 0.04:
                         continue
-                    t = ((x - h.start_x) * hdx + (y - h.start_y) * hdy) / hL2
+                    t = ((x - _hsx) * hdx + (y - _hsy) * hdy) / hL2
                     if t <= 0.0 or t >= 1.0:
                         continue
-                    px = h.start_x + t * hdx
-                    py = h.start_y + t * hdy
+                    px = _hsx + t * hdx
+                    py = _hsy + t * hdy
                     d = math.hypot(x - px, y - py)
-                    d1 = math.hypot(px - h.start_x, py - h.start_y)
-                    d2 = math.hypot(h.end_x - px, h.end_y - py)
+                    d1 = math.hypot(px - _hsx, py - _hsy)
+                    d2 = math.hypot(_hex - px, _hey - py)
                     if d <= 0.020 and d1 >= 0.02 and d2 >= 0.02:
                         if best_exact is None or d < best_exact[0]:
                             best_exact = (d, h, t, px, py)
                         continue
-                    hw = h.width if h.width > 0 else 0.25
-                    max_cap = (bw + hw) / 2.0 + 0.05
                     if not b_prot and d <= max_cap:
                         ray = _ray_seg_intersection(bx_other, by_other, x, y,
                                                     h.start_x, h.start_y, h.end_x, h.end_y,
@@ -4236,6 +4256,9 @@ def beautify_t_junction_split(pcb_data,
                                      width=h.width, layer=h.layer, net_id=h.net_id)
                         h2 = Segment(start_x=px, start_y=py, end_x=h.end_x, end_y=h.end_y,
                                      width=h.width, layer=h.layer, net_id=h.net_id)
+                        if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                            _tj_timed_out = True
+                            break
                         _commit_edit([h], [h1, h2], segs_by_nl)
                         progress = True
                         continue
@@ -4255,7 +4278,11 @@ def beautify_t_junction_split(pcb_data,
                                              width=h.width, layer=h.layer, net_id=h.net_id)
                                 h2 = Segment(start_x=qx, start_y=qy, end_x=h.end_x, end_y=h.end_y,
                                              width=h.width, layer=h.layer, net_id=h.net_id)
-                                if _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl):
+                                _v_ok = _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl)
+                                if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                                    _tj_timed_out = True
+                                    break
+                                if _v_ok:
                                     _commit_edit([h, bseg], [h1, h2, nb], segs_by_nl)
                                     progress = True
                                     continue
@@ -4269,12 +4296,17 @@ def beautify_t_junction_split(pcb_data,
                                  width=h.width, layer=h.layer, net_id=h.net_id)
                     h2 = Segment(start_x=qx, start_y=qy, end_x=h.end_x, end_y=h.end_y,
                                  width=h.width, layer=h.layer, net_id=h.net_id)
-                    if _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl):
+                    _v_ok2 = _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl)
+                    if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                        _tj_timed_out = True
+                        break
+                    if _v_ok2:
                         _commit_edit([h, bseg], [h1, h2, nb], segs_by_nl)
                         progress = True
-            if not progress:
+            if _tj_timed_out or not progress:
                 break
-        _aborted_tj = False
+        if not _tj_timed_out:
+            _aborted_tj = False
 
     finally:
         seen_r = set()
@@ -4294,6 +4326,8 @@ def beautify_t_junction_split(pcb_data,
             elif spatial_adapter.available and (added_dedup or removed_dedup):
                 spatial_adapter.apply_splice(added_dedup, removed_dedup)
 
+    if _tj_timed_out:
+        return [], []
     return removed_dedup, added_dedup
 
 def run_beautify_stub_repair(pcb_data,

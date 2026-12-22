@@ -546,12 +546,8 @@ def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=F
                 return float('inf')
     if fail_closed_contact and getattr(pad, 'geometry_approximations', None):
         return float('inf')
-    # Only call pad_copper_polygons when the pad can actually have polygon copper
     shape = getattr(pad, 'shape', '')
-    if shape in ('custom', 'trapezoid') or getattr(pad, 'polygons', None) or getattr(pad, 'trapezoid_polygons', None):
-        polys = pad_copper_polygons(pad, layer=lyr)
-    else:
-        polys = None
+    polys = pad_copper_polygons(pad, layer=lyr)
     if polys:
         best = float('inf')
         for poly in polys:
@@ -1921,10 +1917,20 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                 if not _cc_pad_th(_p) and layer not in _expand_pad_layers_fast(getattr(_p, 'layers', None), cu_layers):
                     continue
                 from check_drc import pad_copper_polygons as _cc_pcp
-                if _cc_pcp(_p):
+                from kicad_parser import pad_drill_capsule as _cc_drill_cap
+                if _cc_pcp(_p, layer=layer):
                     _pr = float('inf')
                 else:
                     _pr = max(getattr(_p, 'size_x', 0.0) or 0.0, getattr(_p, 'size_y', 0.0) or 0.0) * 0.72 + 0.05
+                    if _cc_pad_th(_p):
+                        _dp1, _dp2, _dr = _cc_drill_cap(_p)
+                        if _dr > 0.0:
+                            _dcap_r = max(
+                                math.hypot(_dp1[0] - _p.global_x, _dp1[1] - _p.global_y),
+                                math.hypot(_dp2[0] - _p.global_x, _dp2[1] - _p.global_y),
+                            ) + _dr + 0.05
+                            if _dcap_r > _pr:
+                                _pr = _dcap_r
                 _pads_layer_cc.append((_p, _p.global_x, _p.global_y, _pr))
 
             inc = defaultdict(int)
@@ -2032,8 +2038,8 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         for _p, _pgx, _pgy, _pr in _pads_layer_cc:
                             if _pgx + _pr < _tri_x0 or _pgx - _pr > _tri_x1 or _pgy + _pr < _tri_y0 or _pgy - _pr > _tri_y1:
                                 continue
-                            at_p0 = _cc_pt_pad_d(p0[0], p0[1], _p) <= w_prev / 2.0 - 1e-4
-                            at_p3 = _cc_pt_pad_d(p3[0], p3[1], _p) <= w_next / 2.0 - 1e-4
+                            at_p0 = _cc_pt_pad_on_layer(p0[0], p0[1], _p, layer) <= w_prev / 2.0 - 1e-4
+                            at_p3 = _cc_pt_pad_on_layer(p3[0], p3[1], _p, layer) <= w_next / 2.0 - 1e-4
                             for rs in (s_prev, s_mid, s_next):
                                 if (at_p0 and rs is s_prev) or (at_p3 and rs is s_next):
                                     continue
@@ -2237,8 +2243,6 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             # (Codex Blocker 4): invalidate all cached 'conn' entries on every splice.
                             for _other_tc in _cc_topo_cache.values():
                                 _other_tc.pop('conn', None)
-                            if _a_conn is not None:
-                                _tc['conn'] = _a_conn
                             cur_layer_segs = other_layer_segs + cand_segs
                             moved = True
                             pass_moved += 1

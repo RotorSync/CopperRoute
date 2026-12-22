@@ -1483,22 +1483,29 @@ def generate_qfn_fanout(footprint: Footprint,
 
     # Pre-index foreign pads, existing fanned copper, and neighbour reserves by
     # layer + conservative AABB (100% exact, avoids O(N_stubs * N_board_pads) scans).
+    from net_queries import expand_pad_layers as _qfn_expand_layers
+    _qfn_cu_layers = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or ['F.Cu', 'B.Cu']
+    )
+    if layer not in _qfn_cu_layers:
+        _qfn_cu_layers.append(layer)
     _edge_req = track_width / 2 + _edge_clear
     _fpads_on_layer = []
     for _fp_p in foreign_pads:
-        if _fp_p.drill <= 0 and layer not in (_fp_p.layers or []):
-            continue
-        _polys_p = getattr(_fp_p, 'polygons', None)
-        if _polys_p:
-            _pxs = [pt[0] for poly in _polys_p for pt in poly]
-            _pys = [pt[1] for poly in _polys_p for pt in poly]
-            if _pxs and _pys:
-                _fpads_on_layer.append((_fp_p, _fp_p.net_id, min(_pxs) - margin, min(_pys) - margin, max(_pxs) + margin, max(_pys) + margin))
+        if _fp_p.drill <= 0:
+            _raw_lyrs = getattr(_fp_p, 'layers', None) or ()
+            if layer not in _raw_lyrs and layer not in _qfn_expand_layers(_raw_lyrs, _qfn_cu_layers):
                 continue
-        if getattr(_fp_p, 'shape', '') in ('custom', 'trapezoid') or getattr(_fp_p, 'trapezoid_polygons', None):
+        # Bypass AABB shortlist for any custom/trapezoid/polygon/mixed padstack
+        if (getattr(_fp_p, 'shape', '') in ('custom', 'trapezoid')
+                or getattr(_fp_p, 'polygons', None)
+                or getattr(_fp_p, 'trapezoid_polygons', None)
+                or getattr(_fp_p, 'trapezoid_layer_specs', None)):
             _fpads_on_layer.append((_fp_p, _fp_p.net_id, float('-inf'), float('-inf'), float('inf'), float('inf')))
             continue
-        _pr = math.hypot(_fp_p.size_x or 0.0, _fp_p.size_y or 0.0) * 0.5 + margin + 0.01
+        # Match narrow-phase geometry: add margin to each axis BEFORE rotation!
+        _pr = math.hypot((_fp_p.size_x or 0.0) * 0.5 + margin, (_fp_p.size_y or 0.0) * 0.5 + margin) + 0.01
         _fpads_on_layer.append((_fp_p, _fp_p.net_id, _fp_p.global_x - _pr, _fp_p.global_y - _pr, _fp_p.global_x + _pr, _fp_p.global_y + _pr))
     _fsegs_on_layer = []
     for _fs in _fanned_existing_segs:
