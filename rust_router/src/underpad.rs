@@ -1054,8 +1054,13 @@ impl UnderpadAstar {
         Ok(self.soft[idx] != 0 && self.soft_owner[idx] != net_id)
     }
 
-    pub fn snapshot_grid(&self) -> Vec<u8> {
-        self.grid.clone()
+    pub fn snapshot_grid(&self) -> PyResult<Vec<u8>> {
+        let mut grid_copy: Vec<u8> = Vec::new();
+        grid_copy
+            .try_reserve_exact(self.grid.len())
+            .map_err(|_| PyMemoryError::new_err("UnderpadAstar.snapshot_grid: OOM allocating grid"))?;
+        grid_copy.extend_from_slice(&self.grid);
+        Ok(grid_copy)
     }
 
     pub fn restore_grid(&mut self, snap: Vec<u8>) -> PyResult<()> {
@@ -1064,6 +1069,19 @@ impl UnderpadAstar {
         }
         self.grid = snap;
         Ok(())
+    }
+
+    /// Export soft keep-out planes only (bytes-only snapshot, no owner tuples).
+    pub fn snapshot_soft(&self) -> PyResult<Vec<u8>> {
+        if !self.has_soft || self.soft.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut soft_copy: Vec<u8> = Vec::new();
+        soft_copy
+            .try_reserve_exact(self.soft.len())
+            .map_err(|_| PyMemoryError::new_err("UnderpadAstar.snapshot_soft: OOM allocating soft planes"))?;
+        soft_copy.extend_from_slice(&self.soft);
+        Ok(soft_copy)
     }
 
     /// Export soft keep-out planes and owners with fallible allocation so
@@ -1525,7 +1543,7 @@ mod tests {
         assert_eq!(grid.get_cell(1, 20, 20).unwrap(), 0);
         grid.block_segment_fast(1, 0.25, 0.25, 0.75, 0.75, 0.05).unwrap();
         assert_eq!(grid.get_cell(1, 20, 20).unwrap(), 1);
-        let snap = grid.snapshot_grid();
+        let snap = grid.snapshot_grid().unwrap();
         grid.block_disk_all(0.1, 0.1, 0.1).unwrap();
         assert_eq!(grid.get_cell(0, 4, 4).unwrap(), 1);
         grid.restore_grid(snap).unwrap();

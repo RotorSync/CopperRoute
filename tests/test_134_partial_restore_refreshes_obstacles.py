@@ -72,9 +72,10 @@ def _marker_blocks(tree):
     out = []
 
     def _is_marker(stmt):
-        for n in ast.walk(stmt):
-            if isinstance(n, ast.Constant) and n.value == MARKER:
-                return True
+        for tgt in stmt.targets:
+            for n in ast.walk(tgt):
+                if isinstance(n, ast.Constant) and n.value == MARKER:
+                    return True
         return False
 
     for node in ast.walk(tree):

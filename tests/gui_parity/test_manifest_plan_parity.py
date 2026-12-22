@@ -1787,6 +1787,8 @@ _POST_PARSE_WITNESSES = (
     ('_output_twice', 'route.py a.kicad_pcb b.kicad_pcb --output b.kicad_pcb',
      None),
     ('_route_group_empty', "route.py a.kicad_pcb --group ' '", 'empty name'),
+    ('_route_nets_blank', "route.py a.kicad_pcb b.kicad_pcb --nets ' '", 'blank strings'),
+    ('_route_nets_blank', "route.py a.kicad_pcb b.kicad_pcb --nets X", None),
     ('_keep_away', 'route.py a.kicad_pcb b.kicad_pcb --nets X --keep-away A:B:x',
      '--keep-away'),
     ('_route_force_reroute_unscoped', 'route.py a.kicad_pcb b.kicad_pcb '

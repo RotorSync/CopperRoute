@@ -1333,14 +1333,14 @@ def try_phase3_ripup(
         _vuf_p3_snap = set(_vuf_p3_orig) if _vuf_p3_orig is not None else None
         _vub_p3_had = hasattr(pcb_data, '_via_unblock_blame')
         _vub_p3_orig = getattr(pcb_data, '_via_unblock_blame', None)
-        _vub_p3_snap = (
-            {
+        if _vub_p3_orig is None:
+            _vub_p3_snap = None
+        else:
+            _vub_p3_snap = {
                 k: (set(v) if isinstance(v, set) else list(v) if isinstance(v, list)
                     else dict(v) if isinstance(v, dict) else v)
                 for k, v in _vub_p3_orig.items()
             }
-            if _vub_p3_orig is not None else None
-        )
         _vuf_p3_touched = ({net_id} | _ripped_ids_now) if _ripped_ids_now else set()
         if _vuf_p3_touched:
             if _vuf_p3_snap is not None:
@@ -1691,10 +1691,10 @@ def try_phase3_ripup(
                             k for k in _cur_vuf
                             if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
                         }
-                    _cur_vub = getattr(pcb_data, '_via_unblock_blame', None)
-                    if _cur_vub is not None:
+                    _blame = getattr(pcb_data, '_via_unblock_blame', None)
+                    if _blame is not None:
                         pcb_data._via_unblock_blame = {
-                            k: v for k, v in _cur_vub.items()
+                            k: v for k, v in _blame.items()
                             if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
                         }
                 return retry_result

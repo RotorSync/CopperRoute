@@ -293,10 +293,13 @@ def _foreign_pad_arrays(pcb_data, layer):
                         rc.append(1.0); rs.append(0.0)
                         ex.append(half_x); ey.append(half_y)
                     lc.append(getattr(pad, 'local_clearance', 0.0) or 0.0)
-        arr = (np.asarray(nids, dtype=np.int64), np.asarray(cx), np.asarray(cy),
-               np.asarray(hx), np.asarray(hy), np.asarray(cr),
-               np.asarray(rc), np.asarray(rs), np.asarray(ex), np.asarray(ey),
-               np.asarray(lc), custom)
+        arr = (np.asarray(nids, dtype=np.int64),
+               np.asarray(cx, dtype=np.float64), np.asarray(cy, dtype=np.float64),
+               np.asarray(hx, dtype=np.float64), np.asarray(hy, dtype=np.float64),
+               np.asarray(cr, dtype=np.float64), np.asarray(rc, dtype=np.float64),
+               np.asarray(rs, dtype=np.float64), np.asarray(ex, dtype=np.float64),
+               np.asarray(ey, dtype=np.float64), np.asarray(lc, dtype=np.float64),
+               custom)
         cache[layer] = arr
     return arr
 

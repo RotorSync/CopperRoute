@@ -1977,9 +1977,11 @@ def _copper_savepoint(board):
         if '_via_unblock_blame' not in vars(board):
             undo.callback(vars(board).pop, '_via_unblock_blame', None)
         else:
-            _vub_orig = getattr(board, '_via_unblock_blame')
+            _vub_orig = getattr(board, '_via_unblock_blame', None)
             undo.callback(setattr, board, '_via_unblock_blame', _vub_orig)
-            if isinstance(_vub_orig, dict):
+            if _vub_orig is None:
+                pass
+            elif isinstance(_vub_orig, dict):
                 _vub_deep = {
                     k: (set(v) if isinstance(v, set) else list(v) if isinstance(v, list)
                         else dict(v) if isinstance(v, dict) else v)
@@ -2026,8 +2028,9 @@ def _lift_trial_copper(board, gone):
     # in _via_unblock_failed (which is not epoch-keyed).
     if getattr(board, '_via_unblock_failed', None):
         board._via_unblock_failed.clear()
-    if getattr(board, '_via_unblock_blame', None):
-        board._via_unblock_blame.clear()
+    _blame = getattr(board, '_via_unblock_blame', None) or {}
+    if _blame:
+        _blame.clear()
     _invalidate_pcb_copper_caches(board)
     bump_copper_epoch(board)
 
@@ -5331,11 +5334,17 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         state, pcb_data, config, _touched_ids)
                     _noc_r21 = getattr(state, 'net_obstacles_cache', None)
                     _bme_r21 = getattr(state, '_base_map_exclusions', None)
+                    _s_had_copper = any(
+                        s.net_id == net_id for s in snap_segs
+                    ) or any(
+                        v.net_id == net_id for v in snap_vias
+                    )
+                    _check_uncached_ids = _touched_ids if _s_had_copper else list(rip_ids)
                     _has_uncached_donor = (
                         getattr(state, 'working_obstacles', None) is not None
                         and (
                             (_bme_r21 is not None and any(_tid not in _bme_r21 for _tid in _touched_ids))
-                            or (isinstance(_noc_r21, dict) and any(_tid not in _noc_r21 for _tid in _touched_ids))
+                            or (isinstance(_noc_r21, dict) and any(_tid not in _noc_r21 for _tid in _check_uncached_ids))
                         )
                     )
                     if _has_uncached_donor:
@@ -5635,8 +5644,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         # subsequent rounds/nets re-evaluate freed pads.
                         if getattr(pcb_data, '_via_unblock_failed', None):
                             pcb_data._via_unblock_failed.clear()
-                        if getattr(pcb_data, '_via_unblock_blame', None):
-                            pcb_data._via_unblock_blame.clear()
+                        _blame = getattr(pcb_data, '_via_unblock_blame', None) or {}
+                        if _blame:
+                            _blame.clear()
 
             if not committed:
                 _next_queue.append((net_name, net_id, num_now, comp_pads))

@@ -191,6 +191,12 @@ def _route_group_empty(ns, cwd):
         return "--group was given an empty name"
 
 
+def _route_nets_blank(ns, cwd):
+    raw = list(ns.net_patterns or []) + list(ns.nets or [])
+    if raw and not any(p and p.strip() for p in raw):
+        return "--nets / net patterns contained only blank strings"
+
+
 def _route_force_reroute_unscoped(ns, cwd):
     patterns = [p.strip() for p in list(ns.net_patterns or []) + list(ns.nets or [])
                 if p.strip()]
@@ -253,8 +259,8 @@ def _cap_intent_unreadable(ns, cwd):
 #: tool -> its argument-judged post-parse checks, in its main's order.
 POST_PARSE = {
     'route.py': (_fab_overrides_missing, _output_twice, _route_group_empty,
-                 _keep_away, _route_force_reroute_unscoped, _route_group_sources,
-                 _net_clearances_unreadable),
+                 _route_nets_blank, _keep_away, _route_force_reroute_unscoped,
+                 _route_group_sources, _net_clearances_unreadable),
     'route_diff.py': (_keep_away, _fab_overrides_missing, _output_twice,
                       _net_clearances_unreadable),
     'route_planes.py': (_fab_overrides_missing, _output_twice,
@@ -284,6 +290,8 @@ REFUSAL_SITES = {
             ('never a step', 'under --list-groups, which is refused'),
         'if args.group is not None and (not args.group.strip())':
             ('argv', '_route_group_empty'),
+        'if _raw_patterns and (not any((p and p.strip() for p in _raw_patterns)':
+            ('argv', '_route_nets_blank'),
         '--keep-away: ': ('argv', '_keep_away'),
         'call:read_brief_keep_away': (
             'board', "reads the design brief BESIDE the input board -- not a "

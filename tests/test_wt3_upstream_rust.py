@@ -113,6 +113,8 @@ def _old_cells(x1, y1, x2, y2, margin, step):
 
 
 def _old_block_poly(occ, polys, r, li=None):
+    if getattr(occ, '_rust', None) is not None:
+        occ._ensure_py_grid_for_fallback()
     pts = [pt for poly in polys for pt in poly]
     if not pts:
         return
@@ -238,7 +240,7 @@ def test_optional_fallback_and_dispatch():
         assert np.array_equal(segment_blocked_cells_array(*key_args), expected_cells)
         occ = _Occ((0, 0, 1, 1), 0.05, ['F.Cu', 'B.Cu'])
         occ.block_poly(poly, 0.05)
-        assert occ.grid == ref_occ.grid
+        assert list(occ.grid) == list(ref_occ.grid)
         assert analyze_conn_excluding(g) == expected_conn
         assert calls == {'spans': 1, 'cells': 1, 'poly': 1, 'labels': 1}
         # Native ValueError must propagate rather than silently fall back
@@ -259,7 +261,7 @@ def test_optional_fallback_and_dispatch():
 
             occ = _Occ((0, 0, 1, 1), 0.05, ['F.Cu', 'B.Cu'])
             occ.block_poly(poly, 0.05)
-            assert occ.grid == ref_occ.grid
+            assert list(occ.grid) == list(ref_occ.grid)
             assert analyze_conn_excluding(g) == expected_conn
 
     # Real missing grid_router ModuleNotFoundError caches None; unrelated ImportError propagates
@@ -518,7 +520,7 @@ def test_poly_keepout_cells_parity_3k():
         li = None if rng.random() < 0.5 else rng.randrange(len(layers))
         _old_block_poly(old, polys, r, li)
         new.block_poly(polys, r, li)
-        assert old.grid == new.grid
+        assert list(old.grid) == list(new.grid)
         cells += sum(sum(g) for g in old.grid)
     assert cells > 0
 
@@ -875,7 +877,7 @@ def test_codex_pass2_regressions():
     occ_old = _Occ((4e-6, 0.0, 0.1, 0.1), 0.05, ['F.Cu'])
     occ_new.block_poly(sq_tiny, 0.0)
     _old_block_poly(occ_old, sq_tiny, 0.0)
-    assert occ_new.grid == occ_old.grid and occ_new.grid[0][0] == 1
+    assert list(occ_new.grid) == list(occ_old.grid) and occ_new.grid[0][0] == 1
 
     # B. Direct sparse component_labels(2**32 - 1) works cleanly without giant allocation
     big_n = (1 << 32) - 1
@@ -919,7 +921,7 @@ def test_codex_pass2_regressions():
     occ_f32_old = _Occ((0.59500002, 0.05, 0.69500002, 0.15), 0.025, ['F.Cu'])
     occ_f32_new.block_poly([p_f32], 0.0)
     _old_block_poly(occ_f32_old, [p_f32], 0.0)
-    assert occ_f32_new.grid == occ_f32_old.grid and occ_f32_new.grid[0][0] == 1
+    assert list(occ_f32_new.grid) == list(occ_f32_old.grid) and occ_f32_new.grid[0][0] == 1
 
 
 def main():

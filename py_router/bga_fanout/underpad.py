@@ -125,6 +125,7 @@ class _Occ:
         self.ny = int((self.y1 - self.y0) / res) + 2
         self._rust = None
         if (_RustUnderpadAstar is not None
+                and hasattr(_RustUnderpadAstar, 'export_soft')
                 and os.environ.get('KICAD_UNDERPAD_RUST', '1') != '0'
                 and 0 < self.nl <= 64 and self.nx > 0 and self.ny > 0):
             try:
@@ -135,21 +136,65 @@ class _Occ:
             except Exception:
                 self._rust = None
         if self._rust is None:
-            self.grid = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
-            self.soft = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+            self._grid = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+            self._soft = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
             self._ones = b'\x01' * self.ny
         else:
-            self.grid = None
-            self.soft = None
+            self._grid = None
+            self._soft = None
             self._ones = b''
         self.soft_owner = {}
         self.has_soft = False
         self._disk_memo = {}       # #864: see disk_cells
 
+    @property
+    def grid(self):
+        if self._rust is not None:
+            ncells = self.nx * self.ny
+            snap = self._rust.snapshot_grid()
+            return tuple(bytes(snap[L * ncells:(L + 1) * ncells])
+                         for L in range(self.nl))
+        return self._grid
+
+    @grid.setter
+    def grid(self, val):
+        if val is not None and self._rust is not None:
+            raise RuntimeError(
+                "Cannot assign _Occ.grid while Rust backend is active; "
+                "call _ensure_py_grid_for_fallback() first")
+        if val is not None and not self._ones:
+            self._ones = b'\x01' * self.ny
+        self._grid = val
+
+    @property
+    def soft(self):
+        if self._rust is not None:
+            ncells = self.nx * self.ny
+            _snap_soft = getattr(self._rust, 'snapshot_soft', None)
+            soft_flat = (
+                _snap_soft() if _snap_soft is not None
+                else self._rust.export_soft()[0]
+            )
+            if soft_flat:
+                return tuple(bytes(soft_flat[L * ncells:(L + 1) * ncells])
+                             for L in range(self.nl))
+            return tuple(bytes(ncells) for _ in range(self.nl))
+        return self._soft
+
+    @soft.setter
+    def soft(self, val):
+        if val is not None and self._rust is not None:
+            raise RuntimeError(
+                "Cannot assign _Occ.soft while Rust backend is active; "
+                "call _ensure_py_grid_for_fallback() first")
+        if val is not None and not self._ones:
+            self._ones = b'\x01' * self.ny
+        self._soft = val
+
     def snapshot_grid(self):
         if self._rust is not None:
             return self._rust.snapshot_grid()
-        return [bytearray(g) for g in self.grid]
+        return [bytearray(g) for g in self._grid]
 
     def restore_grid(self, snap):
         if self._rust is not None:
@@ -158,13 +203,13 @@ class _Occ:
         if isinstance(snap, (bytes, bytearray)) and len(snap) == self.nl * self.nx * self.ny:
             ncells = self.nx * self.ny
             for L in range(self.nl):
-                self.grid[L][:] = snap[L * ncells:(L + 1) * ncells]
+                self._grid[L][:] = snap[L * ncells:(L + 1) * ncells]
             return
         for L in range(self.nl):
-            self.grid[L][:] = snap[L]
+            self._grid[L][:] = snap[L]
 
     def _ensure_py_grid_for_fallback(self):
-        if self.grid is not None:
+        if self._rust is None:
             return
         ncells = self.nx * self.ny
         snap = self._rust.snapshot_grid()
@@ -180,8 +225,8 @@ class _Occ:
             new_has_soft = False
         new_ones = b'\x01' * self.ny
         # Commit all fields atomically only after every allocation succeeded.
-        self.grid = new_grid
-        self.soft = new_soft
+        self._grid = new_grid
+        self._soft = new_soft
         self.soft_owner = new_soft_owner
         self.has_soft = new_has_soft
         self._ones = new_ones
