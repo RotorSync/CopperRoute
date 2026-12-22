@@ -6198,6 +6198,19 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                     return False
         return True
 
+    _own_npth_caps_by_net = {}
+    if getattr(pcb_data, 'pads_by_net', None):
+        from kicad_parser import pad_drill_capsule as _pdc_own_npth
+        for _pads_n in pcb_data.pads_by_net.values():
+            for _pad_n in _pads_n:
+                if getattr(_pad_n, 'pad_type', '') != 'np_thru_hole':
+                    continue
+                (_ax_n, _ay_n), (_bx_n, _by_n), _rad_n = _pdc_own_npth(_pad_n)
+                if _rad_n > 0.0:
+                    _own_npth_caps_by_net.setdefault(getattr(_pad_n, 'net_id', 0), []).append(
+                        (_ax_n, _ay_n, _bx_n, _by_n, _rad_n)
+                    )
+
     def clears(x1, y1, x2, y2, layer, net_id, w):
         eff = pair_base(net_id, layer)
         req_cu = eff + w / 2.0
@@ -6349,10 +6362,17 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                     return False
         hole_req = npth_clr + w / 2.0
         hole_win = _scan_window(pcb_data, hole_req, None, None) + _cur_via_r
+        _own_hd = float('inf')
+        _own_caps = _own_npth_caps_by_net.get(net_id)
+        if _own_caps:
+            for _ax_n, _ay_n, _bx_n, _by_n, _rad_n in _own_caps:
+                _dc_n = _seg_seg_min_dist(x1, y1, x2, y2, _ax_n, _ay_n, _bx_n, _by_n) - _rad_n
+                if _dc_n < _own_hd:
+                    _own_hd = _dc_n
         hd = min(
             _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                                    window=hole_win, base_clearance=npth_clr),
-            _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2),
+            _own_hd,
         )
         if not _dist_ok(hd, hole_req):
             return False
@@ -6603,6 +6623,78 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return cand_len <= old_len * 1.65 + 5.0
         return cand_len <= old_len * 1.45 + 4.0
 
+    # Pre-index static board pads once per eliminate_redundant_layer_hops pass
+    # (pads never move during hop elimination; eliminates millions of repeated
+    # footprint scans & expand_pad_layers calls on large boards).
+    _LOC_CELL = 3.0
+    _INV_LOC_CELL = 1.0 / _LOC_CELL
+    _loc_npth_grid = defaultdict(list)
+    _loc_th_pad_grid = defaultdict(list)
+    _loc_smd_pad_grid = defaultdict(list)
+    for _fp_l in pcb_data.footprints.values():
+        for _p_l in _fp_l.pads:
+            _px_l = _p_l.global_x
+            _py_l = _p_l.global_y
+            _bk_l = (int(math.floor(_px_l * _INV_LOC_CELL)),
+                     int(math.floor(_py_l * _INV_LOC_CELL)))
+            if getattr(_p_l, 'pad_type', '') == 'np_thru_hole':
+                _loc_npth_grid[_bk_l].append((
+                    _px_l, _py_l, _p_l.net_id, float(getattr(_p_l, 'drill', 0.0) or 0.0),
+                ))
+            elif pad_is_plated_through(_p_l):
+                _loc_th_pad_grid[_bk_l].append((
+                    _px_l, _py_l, _p_l.net_id,
+                    _p_l.size_x * 0.5, _p_l.size_y * 0.5,
+                    float(getattr(_p_l, 'local_clearance', 0.0) or 0.0),
+                ))
+            else:
+                _pls_l = expand_pad_layers(getattr(_p_l, 'layers', None) or (), copper_layers)
+                if _pls_l:
+                    _rec_l = (
+                        _px_l, _py_l, _p_l.net_id,
+                        _p_l.size_x * 0.5, _p_l.size_y * 0.5,
+                        float(getattr(_p_l, 'local_clearance', 0.0) or 0.0),
+                    )
+                    for _pl_l in _pls_l:
+                        _loc_smd_pad_grid[(_pl_l, _bk_l[0], _bk_l[1])].append(_rec_l)
+
+    # Lazily built spatial indexes for mutable segments and vias; invalidated on
+    # every copper commit via _invalidate_caches().
+    _loc_copper_idx = [None]  # (seg_grid_by_layer, via_grid)
+
+    def _get_loc_copper_idx():
+        cur = _loc_copper_idx[0]
+        if cur is not None:
+            return cur
+        seg_grid = defaultdict(list)
+        for _s_l in pcb_data.segments:
+            _l_s = _s_l.layer
+            _gx0 = int(math.floor(min(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
+            _gx1 = int(math.floor(max(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
+            _gy0 = int(math.floor(min(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
+            _gy1 = int(math.floor(max(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
+            for _gx in range(_gx0, _gx1 + 1):
+                for _gy in range(_gy0, _gy1 + 1):
+                    seg_grid[(_l_s, _gx, _gy)].append(_s_l)
+        via_grid = defaultdict(list)
+        for _v_l in pcb_data.vias:
+            via_grid[(int(math.floor(_v_l.x * _INV_LOC_CELL)),
+                      int(math.floor(_v_l.y * _INV_LOC_CELL)))].append(_v_l)
+        cur = (seg_grid, via_grid)
+        _loc_copper_idx[0] = cur
+        return cur
+
+    try:
+        from grid_router import (
+            GridObstacleMap as _RustLocalOM,
+            GridRouter as _RustLocalGR,
+            capsule_spans as _rust_capsule_spans,
+        )
+    except Exception:
+        _RustLocalOM = None
+        _RustLocalGR = None
+        _rust_capsule_spans = None
+
     def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len,
                                   src_poured=None, dst_poured=None):
         """Fast bounded 8-direction octolinear A* on L_dst inside a tight local
@@ -6645,117 +6737,6 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         if sg == gg:
             return None
 
-        # Pre-collect local foreign obstacles on L_dst for fast cell-blocking
-        base_clr = clearance
-        if net_clearances:
-            base_clr = max(base_clr, net_clearances.get(net_id, clearance))
-        if config is not None and hasattr(config, 'layer_clearance'):
-            base_clr = config.layer_clearance(L_dst, base_clr)
-        pad_r_inflate = base_clr + w / 2.0 + step * 0.35
-
-        # Local foreign segments on L_dst
-        loc_segs = []
-        for s in pcb_data.segments:
-            if s.net_id == net_id or s.layer != L_dst:
-                continue
-            if (max(s.start_x, s.end_x) < x0 - 1.5 or min(s.start_x, s.end_x) > x1 + 1.5
-                    or max(s.start_y, s.end_y) < y0 - 1.5 or min(s.start_y, s.end_y) > y1 + 1.5):
-                continue
-            sc = max(base_clr, (net_clearances.get(s.net_id, base_clr) if net_clearances else base_clr))
-            loc_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sc + (s.width + w) / 2.0))
-
-        # Local foreign vias
-        loc_vias = []
-        for v in pcb_data.vias:
-            if v.net_id == net_id:
-                continue
-            if v.x < x0 - 1.5 or v.x > x1 + 1.5 or v.y < y0 - 1.5 or v.y > y1 + 1.5:
-                continue
-            vc = max(base_clr, (net_clearances.get(v.net_id, base_clr) if net_clearances else base_clr))
-            loc_vias.append((v.x, v.y, vc + (v.size + w) / 2.0))
-
-        # Local foreign pads on L_dst
-        loc_pads = []
-        for fp in pcb_data.footprints.values():
-            for p in fp.pads:
-                if p.net_id == net_id and p.net_id != 0:
-                    continue
-                if getattr(p, 'pad_type', '') == 'np_thru_hole':
-                    if p.global_x < x0 - 2.0 or p.global_x > x1 + 2.0 or p.global_y < y0 - 2.0 or p.global_y > y1 + 2.0:
-                        continue
-                    loc_vias.append((p.global_x, p.global_y, max(base_clr, 0.25) + (getattr(p, 'drill', 0.0) + w) / 2.0))
-                    continue
-                if not pad_is_plated_through(p):
-                    pls = expand_pad_layers(getattr(p, 'layers', None) or (), copper_layers)
-                    if L_dst not in pls:
-                        continue
-                if p.global_x < x0 - 3.0 or p.global_x > x1 + 3.0 or p.global_y < y0 - 3.0 or p.global_y > y1 + 3.0:
-                    continue
-                pc = max(base_clr, (net_clearances.get(p.net_id, base_clr) if net_clearances else base_clr),
-                         getattr(p, 'local_clearance', 0.0) or 0.0)
-                loc_pads.append((p.global_x, p.global_y, p.size_x / 2.0 + pc + w / 2.0,
-                                 p.size_y / 2.0 + pc + w / 2.0))
-
-        # Pre-rasterize local window obstacles once into a NumPy boolean grid
-        # (R3-3): eliminates millions of per-expansion Python _pt_seg calls (~50x
-        # faster, bit-identical obstacle mask).
-        import numpy as np
-        inv_step = 1.0 / step
-        blocked_arr = np.zeros((nx, ny), dtype=bool)
-        gx_coords = x0 + np.arange(nx, dtype=np.float64) * step
-        gy_coords = y0 + np.arange(ny, dtype=np.float64) * step
-
-        for vx, vy, r in loc_vias:
-            ix0 = max(0, int(math.floor((vx - r - x0) * inv_step)))
-            ix1 = min(nx, int(math.ceil((vx + r - x0) * inv_step)) + 1)
-            iy0 = max(0, int(math.floor((vy - r - y0) * inv_step)))
-            iy1 = min(ny, int(math.ceil((vy + r - y0) * inv_step)) + 1)
-            if ix0 < ix1 and iy0 < iy1:
-                dx = gx_coords[ix0:ix1] - vx
-                dy = gy_coords[iy0:iy1] - vy
-                blocked_arr[ix0:ix1, iy0:iy1] |= (dx[:, None] * dx[:, None] + dy[None, :] * dy[None, :]) < (r * r)
-
-        for cx, cy, rx, ry in loc_pads:
-            ix0 = max(0, int(math.floor((cx - rx - x0) * inv_step)))
-            ix1 = min(nx, int(math.ceil((cx + rx - x0) * inv_step)) + 1)
-            iy0 = max(0, int(math.floor((cy - ry - y0) * inv_step)))
-            iy1 = min(ny, int(math.ceil((cy + ry - y0) * inv_step)) + 1)
-            if ix0 < ix1 and iy0 < iy1:
-                mx = np.abs(gx_coords[ix0:ix1] - cx) < rx
-                my = np.abs(gy_coords[iy0:iy1] - cy) < ry
-                blocked_arr[ix0:ix1, iy0:iy1] |= mx[:, None] & my[None, :]
-
-        for ax, ay, bx, by, r in loc_segs:
-            ix0 = max(0, int(math.floor((min(ax, bx) - r - x0) * inv_step)))
-            ix1 = min(nx, int(math.ceil((max(ax, bx) + r - x0) * inv_step)) + 1)
-            iy0 = max(0, int(math.floor((min(ay, by) - r - y0) * inv_step)))
-            iy1 = min(ny, int(math.ceil((max(ay, by) + r - y0) * inv_step)) + 1)
-            if ix0 < ix1 and iy0 < iy1:
-                sx_c = gx_coords[ix0:ix1][:, None]
-                sy_c = gy_coords[iy0:iy1][None, :]
-                svx, svy = bx - ax, by - ay
-                l2 = svx * svx + svy * svy
-                if l2 <= 0.0:
-                    d2 = (sx_c - ax) ** 2 + (sy_c - ay) ** 2
-                else:
-                    t = ((sx_c - ax) * svx + (sy_c - ay) * svy) / l2
-                    np.clip(t, 0.0, 1.0, out=t)
-                    d2 = (sx_c - (ax + t * svx)) ** 2 + (sy_c - (ay + t * svy)) ** 2
-                blocked_arr[ix0:ix1, iy0:iy1] |= d2 < (r * r)
-
-        if 0 <= sg[0] < nx and 0 <= sg[1] < ny:
-            blocked_arr[sg[0], sg[1]] = False
-        if 0 <= gg[0] < nx and 0 <= gg[1] < ny:
-            blocked_arr[gg[0], gg[1]] = False
-        blk_grid = blocked_arr.tolist()
-
-        def is_blocked(gx, gy):
-            return gx < 0 or gx >= nx or gy < 0 or gy >= ny or blk_grid[gx][gy]
-
-        DIRS = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
-                (1, 1, 1.41421356), (1, -1, 1.41421356),
-                (-1, 1, 1.41421356), (-1, -1, 1.41421356))
-
         def oct_h(a, b):
             dx = abs(a[0] - b[0])
             dy = abs(a[1] - b[1])
@@ -6767,47 +6748,306 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
              else min(old_len * 1.65 + 5.0 if old_len <= 5.0 else old_len * 1.45 + 3.0,
                       old_len + 12.0)) / step
         )
-        max_exp = 4500 if down_cost else 3500
-        pq = [(oct_h(sg, gg), 0.0, sg, -1)]
-        best_g = {sg: 0.0}
-        came = {}
-        expansions = 0
-        found = False
-        while pq and expansions < max_exp:
-            _f, g, cur, pdir = heapq.heappop(pq)
-            if g > best_g.get(cur, 1e18) + 1e-6:
-                continue
-            if cur == gg:
-                found = True
-                break
-            expansions += 1
-            cx, cy = cur
-            for di, (dx, dy, dc) in enumerate(DIRS):
-                nb = (cx + dx, cy + dy)
-                if is_blocked(nb[0], nb[1]):
-                    continue
-                if dx != 0 and dy != 0:
-                    # Avoid squeezing diagonally through two orthogonally touching blockers
-                    if is_blocked(cx + dx, cy) and is_blocked(cx, cy + dy):
-                        continue
-                ng = g + dc + (0.05 if (pdir >= 0 and pdir != di) else 0.0)
-                if ng > max_g_cost:
-                    continue
-                if ng + 1e-6 < best_g.get(nb, 1e18):
-                    best_g[nb] = ng
-                    came[nb] = cur
-                    heapq.heappush(pq, (ng + oct_h(nb, gg), ng, nb, di))
-        if not found:
+        # Safe pre-A* octile lower-bound reject before collecting obstacles
+        if oct_h(sg, gg) > max_g_cost + 1e-6:
             return None
 
-        # Reconstruct grid path and collapse collinear grid runs
-        gpath = []
-        node = gg
-        while node != sg:
-            gpath.append(node)
-            node = came[node]
-        gpath.append(sg)
-        gpath.reverse()
+        # Pre-collect local foreign obstacles on L_dst via spatial indexes
+        base_clr = clearance
+        if net_clearances:
+            base_clr = max(base_clr, net_clearances.get(net_id, clearance))
+        if config is not None and hasattr(config, 'layer_clearance'):
+            base_clr = config.layer_clearance(L_dst, base_clr)
+
+        seg_grid, via_grid = _get_loc_copper_idx()
+        hw_w = w * 0.5
+
+        # Local foreign segments on L_dst (exact 1.5mm margin)
+        loc_segs = []
+        _sx0 = int(math.floor((x0 - 1.5) * _INV_LOC_CELL))
+        _sx1 = int(math.floor((x1 + 1.5) * _INV_LOC_CELL))
+        _sy0 = int(math.floor((y0 - 1.5) * _INV_LOC_CELL))
+        _sy1 = int(math.floor((y1 + 1.5) * _INV_LOC_CELL))
+        _seen_s = set()
+        for _gx in range(_sx0, _sx1 + 1):
+            for _gy in range(_sy0, _sy1 + 1):
+                for s in seg_grid.get((L_dst, _gx, _gy), ()):
+                    if s.net_id == net_id:
+                        continue
+                    _sid = id(s)
+                    if _sid in _seen_s:
+                        continue
+                    _seen_s.add(_sid)
+                    if (max(s.start_x, s.end_x) < x0 - 1.5 or min(s.start_x, s.end_x) > x1 + 1.5
+                            or max(s.start_y, s.end_y) < y0 - 1.5 or min(s.start_y, s.end_y) > y1 + 1.5):
+                        continue
+                    sc = max(base_clr, (net_clearances.get(s.net_id, base_clr) if net_clearances else base_clr))
+                    loc_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sc + s.width * 0.5 + hw_w))
+
+        # Local foreign vias (exact 1.5mm margin)
+        loc_vias = []
+        for _gx in range(_sx0, _sx1 + 1):
+            for _gy in range(_sy0, _sy1 + 1):
+                for v in via_grid.get((_gx, _gy), ()):
+                    if v.net_id == net_id:
+                        continue
+                    if v.x < x0 - 1.5 or v.x > x1 + 1.5 or v.y < y0 - 1.5 or v.y > y1 + 1.5:
+                        continue
+                    vc = max(base_clr, (net_clearances.get(v.net_id, base_clr) if net_clearances else base_clr))
+                    loc_vias.append((v.x, v.y, vc + v.size * 0.5 + hw_w))
+
+        # Local NPTH pads (exact 2.0mm margin)
+        _nx0 = int(math.floor((x0 - 2.0) * _INV_LOC_CELL))
+        _nx1 = int(math.floor((x1 + 2.0) * _INV_LOC_CELL))
+        _ny0 = int(math.floor((y0 - 2.0) * _INV_LOC_CELL))
+        _ny1 = int(math.floor((y1 + 2.0) * _INV_LOC_CELL))
+        _npth_base = max(base_clr, 0.25)
+        for _gx in range(_nx0, _nx1 + 1):
+            for _gy in range(_ny0, _ny1 + 1):
+                for px, py, pnid, pdr in _loc_npth_grid.get((_gx, _gy), ()):
+                    if pnid == net_id and pnid != 0:
+                        continue
+                    if px < x0 - 2.0 or px > x1 + 2.0 or py < y0 - 2.0 or py > y1 + 2.0:
+                        continue
+                    loc_vias.append((px, py, _npth_base + pdr * 0.5 + hw_w))
+
+        # Local foreign TH + L_dst SMD pads (exact 3.0mm margin)
+        loc_pads = []
+        _px0 = int(math.floor((x0 - 3.0) * _INV_LOC_CELL))
+        _px1 = int(math.floor((x1 + 3.0) * _INV_LOC_CELL))
+        _py0 = int(math.floor((y0 - 3.0) * _INV_LOC_CELL))
+        _py1 = int(math.floor((y1 + 3.0) * _INV_LOC_CELL))
+        for _gx in range(_px0, _px1 + 1):
+            for _gy in range(_py0, _py1 + 1):
+                for px, py, pnid, hsx, hsy, lclr in _loc_th_pad_grid.get((_gx, _gy), ()):
+                    if pnid == net_id and pnid != 0:
+                        continue
+                    if px < x0 - 3.0 or px > x1 + 3.0 or py < y0 - 3.0 or py > y1 + 3.0:
+                        continue
+                    pc = max(base_clr, (net_clearances.get(pnid, base_clr) if net_clearances else base_clr), lclr)
+                    loc_pads.append((px, py, hsx + pc + hw_w, hsy + pc + hw_w))
+                for px, py, pnid, hsx, hsy, lclr in _loc_smd_pad_grid.get((L_dst, _gx, _gy), ()):
+                    if pnid == net_id and pnid != 0:
+                        continue
+                    if px < x0 - 3.0 or px > x1 + 3.0 or py < y0 - 3.0 or py > y1 + 3.0:
+                        continue
+                    pc = max(base_clr, (net_clearances.get(pnid, base_clr) if net_clearances else base_clr), lclr)
+                    loc_pads.append((px, py, hsx + pc + hw_w, hsy + pc + hw_w))
+
+        import numpy as np
+        inv_step = 1.0 / step
+        max_exp = 4500 if down_cost else 3500
+        gpath = None
+
+        # Fast Rust span-rasterized 1-layer A* backend (avoids per-segment 2D NumPy grids)
+        if _RustLocalOM is not None and _RustLocalGR is not None and _rust_capsule_spans is not None:
+            om = _RustLocalOM(1)
+            span_parts = []
+            # 1-cell border fence around [0..nx-1, 0..ny-1] as compact column spans
+            xs_f = np.arange(0, nx, dtype=np.int32)
+            top_sp = np.empty((nx, 3), dtype=np.int32)
+            top_sp[:, 0] = xs_f
+            top_sp[:, 1] = -1
+            top_sp[:, 2] = -1
+            bot_sp = np.empty((nx, 3), dtype=np.int32)
+            bot_sp[:, 0] = xs_f
+            bot_sp[:, 1] = ny
+            bot_sp[:, 2] = ny
+            side_sp = np.array([[-1, -1, ny], [nx, -1, ny]], dtype=np.int32)
+            span_parts.append(top_sp)
+            span_parts.append(bot_sp)
+            span_parts.append(side_sp)
+
+            for vx, vy, r in loc_vias:
+                if r <= 1e-6:
+                    continue
+                sp = _rust_capsule_spans(vx - x0, vy - y0, vx - x0, vy - y0, r, step, 1e-6)
+                if len(sp):
+                    span_parts.append(sp)
+
+            for cx, cy, rx, ry in loc_pads:
+                # Exact strict inequality abs(x0 + gx*step - cx) < rx <=> (cx-rx-x0)/step < gx < (cx+rx-x0)/step
+                ix0 = max(0, int(math.floor((cx - rx - x0) * inv_step + 1e-9)) + 1)
+                ix1 = min(nx - 1, int(math.ceil((cx + rx - x0) * inv_step - 1e-9)) - 1)
+                iy0 = max(0, int(math.floor((cy - ry - y0) * inv_step + 1e-9)) + 1)
+                iy1 = min(ny - 1, int(math.ceil((cy + ry - y0) * inv_step - 1e-9)) - 1)
+                if ix0 <= ix1 and iy0 <= iy1:
+                    c_cnt = ix1 - ix0 + 1
+                    psp = np.empty((c_cnt, 3), dtype=np.int32)
+                    psp[:, 0] = np.arange(ix0, ix1 + 1, dtype=np.int32)
+                    psp[:, 1] = iy0
+                    psp[:, 2] = iy1
+                    span_parts.append(psp)
+
+            for ax, ay, bx, by, r in loc_segs:
+                if r <= 1e-6:
+                    continue
+                sp = _rust_capsule_spans(ax - x0, ay - y0, bx - x0, by - y0, r, step, 1e-6)
+                if len(sp):
+                    span_parts.append(sp)
+
+            all_sp3 = np.concatenate(span_parts, axis=0)
+            all_sp4 = np.empty((len(all_sp3), 4), dtype=np.int32)
+            all_sp4[:, :3] = all_sp3
+            all_sp4[:, 3] = 0
+            om.add_blocked_cell_spans_batch(all_sp4)
+            om.set_source_target_cells_batch([(sg[0], sg[1], 0), (gg[0], gg[1], 0)])
+
+            # Quick trapped-endpoint check via Rust O(1) lookup (other_pt is exempt as source/target)
+            def _rust_has_open_nb(pt, other_pt):
+                px_i, py_i = pt
+                for dxi, dyi in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                    nx_i, ny_i = px_i + dxi, py_i + dyi
+                    if 0 <= nx_i < nx and 0 <= ny_i < ny:
+                        if (nx_i, ny_i) == other_pt or not om.is_blocked(nx_i, ny_i, 0):
+                            if dxi == 0 or dyi == 0 or not (om.is_blocked(px_i + dxi, py_i, 0) and om.is_blocked(px_i, py_i + dyi, 0)):
+                                return True
+                return False
+
+            if not _rust_has_open_nb(sg, gg) or not _rust_has_open_nb(gg, sg):
+                return None
+
+            r_loc = _RustLocalGR(
+                via_cost=100000,
+                h_weight=1.0,
+                turn_cost=50,
+                via_proximity_cost=0,
+                layer_costs=[1000],
+                direction_preference_cost=0,
+            )
+            rpath, _riters, _ = r_loc.route_with_frontier(
+                om, [(sg[0], sg[1], 0)], [(gg[0], gg[1], 0)], max_exp
+            )
+            if not rpath or len(rpath) < 2:
+                return None
+
+            # Verify local bounds, diagonal squeeze, and exact max_g_cost
+            g_cost = 0.0
+            prev_dir = None
+            ok_rp = True
+            exceeded_cost = False
+            rp_pts = [(p[0], p[1]) for p in rpath]
+            for k_rp in range(len(rp_pts) - 1):
+                ax_r, ay_r = rp_pts[k_rp]
+                bx_r, by_r = rp_pts[k_rp + 1]
+                if not (0 <= bx_r < nx and 0 <= by_r < ny):
+                    ok_rp = False
+                    break
+                dx_r, dy_r = bx_r - ax_r, by_r - ay_r
+                if dx_r != 0 and dy_r != 0:
+                    if om.is_blocked(ax_r + dx_r, ay_r, 0) and om.is_blocked(ax_r, ay_r + dy_r, 0):
+                        ok_rp = False
+                        break
+                    g_cost += 1.41421356
+                else:
+                    g_cost += 1.0
+                cur_dir = (dx_r, dy_r)
+                if prev_dir is not None and cur_dir != prev_dir:
+                    g_cost += 0.05
+                prev_dir = cur_dir
+                if g_cost > max_g_cost + 1e-6:
+                    exceeded_cost = True
+                    ok_rp = False
+                    break
+            if ok_rp:
+                gpath = rp_pts
+            elif exceeded_cost:
+                return None
+
+        if gpath is None:
+            blocked_arr = np.zeros((nx, ny), dtype=bool)
+            gx_coords = x0 + np.arange(nx, dtype=np.float64) * step
+            gy_coords = y0 + np.arange(ny, dtype=np.float64) * step
+
+            for vx, vy, r in loc_vias:
+                ix0 = max(0, int(math.floor((vx - r - x0) * inv_step)))
+                ix1 = min(nx, int(math.ceil((vx + r - x0) * inv_step)) + 1)
+                iy0 = max(0, int(math.floor((vy - r - y0) * inv_step)))
+                iy1 = min(ny, int(math.ceil((vy + r - y0) * inv_step)) + 1)
+                if ix0 < ix1 and iy0 < iy1:
+                    dx = gx_coords[ix0:ix1] - vx
+                    dy = gy_coords[iy0:iy1] - vy
+                    blocked_arr[ix0:ix1, iy0:iy1] |= (dx[:, None] * dx[:, None] + dy[None, :] * dy[None, :]) < (r * r)
+
+            for cx, cy, rx, ry in loc_pads:
+                ix0 = max(0, int(math.floor((cx - rx - x0) * inv_step)))
+                ix1 = min(nx, int(math.ceil((cx + rx - x0) * inv_step)) + 1)
+                iy0 = max(0, int(math.floor((cy - ry - y0) * inv_step)))
+                iy1 = min(ny, int(math.ceil((cy + ry - y0) * inv_step)) + 1)
+                if ix0 < ix1 and iy0 < iy1:
+                    mx = np.abs(gx_coords[ix0:ix1] - cx) < rx
+                    my = np.abs(gy_coords[iy0:iy1] - cy) < ry
+                    blocked_arr[ix0:ix1, iy0:iy1] |= mx[:, None] & my[None, :]
+
+            for ax, ay, bx, by, r in loc_segs:
+                ix0 = max(0, int(math.floor((min(ax, bx) - r - x0) * inv_step)))
+                ix1 = min(nx, int(math.ceil((max(ax, bx) + r - x0) * inv_step)) + 1)
+                iy0 = max(0, int(math.floor((min(ay, by) - r - y0) * inv_step)))
+                iy1 = min(ny, int(math.ceil((max(ay, by) + r - y0) * inv_step)) + 1)
+                if ix0 < ix1 and iy0 < iy1:
+                    sx_c = gx_coords[ix0:ix1][:, None]
+                    sy_c = gy_coords[iy0:iy1][None, :]
+                    svx, svy = bx - ax, by - ay
+                    l2 = svx * svx + svy * svy
+                    if l2 <= 0.0:
+                        d2 = (sx_c - ax) ** 2 + (sy_c - ay) ** 2
+                    else:
+                        t = ((sx_c - ax) * svx + (sy_c - ay) * svy) / l2
+                        np.clip(t, 0.0, 1.0, out=t)
+                        d2 = (sx_c - (ax + t * svx)) ** 2 + (sy_c - (ay + t * svy)) ** 2
+                    blocked_arr[ix0:ix1, iy0:iy1] |= d2 < (r * r)
+
+            if 0 <= sg[0] < nx and 0 <= sg[1] < ny:
+                blocked_arr[sg[0], sg[1]] = False
+            if 0 <= gg[0] < nx and 0 <= gg[1] < ny:
+                blocked_arr[gg[0], gg[1]] = False
+            blk_grid = blocked_arr.tolist()
+
+            def is_blocked(gx, gy):
+                return gx < 0 or gx >= nx or gy < 0 or gy >= ny or blk_grid[gx][gy]
+
+            DIRS = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+                    (1, 1, 1.41421356), (1, -1, 1.41421356),
+                    (-1, 1, 1.41421356), (-1, -1, 1.41421356))
+
+            pq = [(oct_h(sg, gg), 0.0, sg, -1)]
+            best_g = {sg: 0.0}
+            came = {}
+            expansions = 0
+            found = False
+            while pq and expansions < max_exp:
+                _f, g, cur, pdir = heapq.heappop(pq)
+                if g > best_g.get(cur, 1e18) + 1e-6:
+                    continue
+                if cur == gg:
+                    found = True
+                    break
+                expansions += 1
+                cx, cy = cur
+                for di, (dx, dy, dc) in enumerate(DIRS):
+                    nb = (cx + dx, cy + dy)
+                    if is_blocked(nb[0], nb[1]):
+                        continue
+                    if dx != 0 and dy != 0:
+                        if is_blocked(cx + dx, cy) and is_blocked(cx, cy + dy):
+                            continue
+                    ng = g + dc + (0.05 if (pdir >= 0 and pdir != di) else 0.0)
+                    if ng > max_g_cost:
+                        continue
+                    if ng + 1e-6 < best_g.get(nb, 1e18):
+                        best_g[nb] = ng
+                        came[nb] = cur
+                        heapq.heappush(pq, (ng + oct_h(nb, gg), ng, nb, di))
+            if not found:
+                return None
+
+            gpath = []
+            node = gg
+            while node != sg:
+                gpath.append(node)
+                node = came[node]
+            gpath.append(sg)
+            gpath.reverse()
 
         # Merge collinear grid steps
         simplified = [gpath[0]]
@@ -6965,6 +7205,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         saved_bcu_mm = 0.0
 
         def _invalidate_caches():
+            _loc_copper_idx[0] = None
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
             if hasattr(pcb_data, '_foreign_via_arr_cache'):

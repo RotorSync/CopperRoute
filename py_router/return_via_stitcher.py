@@ -905,6 +905,101 @@ def stitch_return_vias(
     }
     all_vias = list(pcb_data.vias)
 
+    # Spatial indexes for O(1) candidate clearance, cycle, and on-track queries
+    _SP_CELL = 3.0
+    _INV_SP_CELL = 1.0 / _SP_CELL
+    _max_any_clr = max(
+        [float(eff_base_clr), float(npth_hole_clr), float(h2h_clr)]
+        + [float(v) for v in eff_net_clearances.values() if isinstance(v, (int, float))]
+        + [float(v) for v in (getattr(eff_cfg, "layer_clearances", None) or {}).values() if isinstance(v, (int, float))]
+    )
+    if rules_obj is not None:
+        for _dr in (getattr(rules_obj, "rules", None) or ()):
+            _cons = getattr(_dr, "constraints", None)
+            if isinstance(_cons, dict) and "clearance" in _cons:
+                _cc = _cons["clearance"]
+                for _attr in ("min", "opt", "max"):
+                    _cv = getattr(_cc, _attr, None)
+                    if isinstance(_cv, (int, float)) and _cv > _max_any_clr:
+                        _max_any_clr = float(_cv)
+
+    _via_grid: Dict[Tuple[int, int], List] = {}
+    _max_via_r = 0.0
+    def _index_via(ov) -> None:
+        nonlocal _max_via_r
+        vr = max(float(getattr(ov, "size", 0.0) or 0.0), float(getattr(ov, "drill", 0.0) or 0.0)) * 0.5
+        if vr > _max_via_r:
+            _max_via_r = vr
+        bk = (int(math.floor(ov.x * _INV_SP_CELL)), int(math.floor(ov.y * _INV_SP_CELL)))
+        _via_grid.setdefault(bk, []).append(ov)
+    for _ov0 in all_vias:
+        _index_via(_ov0)
+
+    _pad_grid: Dict[Tuple[int, int], List] = {}
+    for _pidx0, _pinfo0 in enumerate(all_pads_info):
+        _pad0, _pnid0, _pl0, _is_npth0, _cap0, _pr0, _lclr0 = _pinfo0
+        _pext = _pr0 + _lclr0 + 0.05
+        _px0 = int(math.floor((_pad0.global_x - _pext) * _INV_SP_CELL))
+        _px1 = int(math.floor((_pad0.global_x + _pext) * _INV_SP_CELL))
+        _py0 = int(math.floor((_pad0.global_y - _pext) * _INV_SP_CELL))
+        _py1 = int(math.floor((_pad0.global_y + _pext) * _INV_SP_CELL))
+        _entry0 = (_pidx0, _pad0, _pnid0, _pl0, _is_npth0, _cap0, _pr0, _lclr0)
+        for _gx in range(_px0, _px1 + 1):
+            for _gy in range(_py0, _py1 + 1):
+                _pad_grid.setdefault((_gx, _gy), []).append(_entry0)
+
+    _rnid_seg_grid: Dict[Tuple[int, int, int], List] = {}
+    def _index_rnid_seg(sg) -> None:
+        if getattr(sg, "graphic", False) or not sg.net_id:
+            return
+        _hw = (sg.width or 0.2) * 0.5 + 0.02
+        _sx0 = int(math.floor((min(sg.start_x, sg.end_x) - _hw) * _INV_SP_CELL))
+        _sx1 = int(math.floor((max(sg.start_x, sg.end_x) + _hw) * _INV_SP_CELL))
+        _sy0 = int(math.floor((min(sg.start_y, sg.end_y) - _hw) * _INV_SP_CELL))
+        _sy1 = int(math.floor((max(sg.start_y, sg.end_y) + _hw) * _INV_SP_CELL))
+        _nid_s = sg.net_id
+        for _gx in range(_sx0, _sx1 + 1):
+            for _gy in range(_sy0, _sy1 + 1):
+                _rnid_seg_grid.setdefault((_nid_s, _gx, _gy), []).append(sg)
+    for _sg0 in (getattr(norm_pcb, "segments", None) or ()):
+        _index_rnid_seg(_sg0)
+
+    # Pre-extract edge_rings arrays once for O(1) point-to-edge distance
+    _edge_ring_arrs = None
+    if edge_rings:
+        import numpy as _np_er
+        _ea_x1, _ea_y1, _ea_x2, _ea_y2 = [], [], [], []
+        for _ring in edge_rings:
+            _nr = len(_ring)
+            if _nr < 2:
+                continue
+            for _kr in range(_nr):
+                _pa = _ring[_kr]
+                _pb = _ring[(_kr + 1) % _nr]
+                _ea_x1.append(_pa[0])
+                _ea_y1.append(_pa[1])
+                _ea_x2.append(_pb[0])
+                _ea_y2.append(_pb[1])
+        if _ea_x1:
+            _ex1 = _np_er.asarray(_ea_x1, dtype=_np_er.float64)
+            _ey1 = _np_er.asarray(_ea_y1, dtype=_np_er.float64)
+            _edx = _np_er.asarray(_ea_x2, dtype=_np_er.float64) - _ex1
+            _edy = _np_er.asarray(_ea_y2, dtype=_np_er.float64) - _ey1
+            _el2 = _edx * _edx + _edy * _edy
+            _edge_ring_arrs = (_ex1, _ey1, _edx, _edy, _el2, _np_er)
+
+    def _point_to_edge_rings_dist(px: float, py: float) -> float:
+        if _edge_ring_arrs is None:
+            return _segment_to_rings_distance(px, py, px, py, edge_rings)
+        _ex1, _ey1, _edx, _edy, _el2, _np_er = _edge_ring_arrs
+        _dx = px - _ex1
+        _dy = py - _ey1
+        _t = _np_er.where(_el2 > 1e-18, (_dx * _edx + _dy * _edy) / _np_er.where(_el2 > 1e-18, _el2, 1.0), 0.0)
+        _np_er.clip(_t, 0.0, 1.0, out=_t)
+        _rx = _dx - _t * _edx
+        _ry = _dy - _t * _edy
+        return float(math.sqrt(float((_rx * _rx + _ry * _ry).min())))
+
     # Per-rnid cached via dimensions & anchor connectivity sets
     via_dims_cache: Dict[int, Tuple[float, float]] = {}
     anchor_cache: Dict[int, Tuple[Set[int], Set[int], List]] = {}
@@ -1047,7 +1142,7 @@ def stitch_return_vias(
             if not (bx0 + edge_req <= vx <= bx1 - edge_req
                     and by0 + edge_req <= vy <= by1 - edge_req):
                 return False
-        if edge_rings and _segment_to_rings_distance(vx, vy, vx, vy, edge_rings) < edge_req:
+        if edge_rings and _point_to_edge_rings_dist(vx, vy) < edge_req:
             return False
         if slots and segment_to_npth_slots_distance(slots, vx, vy, vx, vy) < edge_req:
             return False
@@ -1064,22 +1159,42 @@ def stitch_return_vias(
             return False
 
         # 4. Existing + newly placed vias (foreign AND same-net, per-layer max clearance)
-        for ov in all_vias:
-            dx = vx - ov.x
-            dy = vy - ov.y
-            d2 = dx * dx + dy * dy
-            if ov.net_id == rnid:
-                req = max(ov.size / 2.0 + r_cu + 0.05,
-                          ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
-            else:
-                pclr = _pair_clearance_all_layers(rnid, ov.net_id)
-                req = max(ov.size / 2.0 + r_cu + pclr,
-                          ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
-            if d2 < req * req:
-                return False
+        _vq_r = _max_via_r + max(r_cu, r_drill) + max(_max_any_clr, h2h_clr) + _SAFETY_MM + 0.1
+        _vgx0 = int(math.floor((vx - _vq_r) * _INV_SP_CELL))
+        _vgx1 = int(math.floor((vx + _vq_r) * _INV_SP_CELL))
+        _vgy0 = int(math.floor((vy - _vq_r) * _INV_SP_CELL))
+        _vgy1 = int(math.floor((vy + _vq_r) * _INV_SP_CELL))
+        for _gx in range(_vgx0, _vgx1 + 1):
+            for _gy in range(_vgy0, _vgy1 + 1):
+                for ov in _via_grid.get((_gx, _gy), ()):
+                    dx = vx - ov.x
+                    dy = vy - ov.y
+                    d2 = dx * dx + dy * dy
+                    if ov.net_id == rnid:
+                        req = max(ov.size / 2.0 + r_cu + 0.05,
+                                  ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
+                    else:
+                        pclr = _pair_clearance_all_layers(rnid, ov.net_id)
+                        req = max(ov.size / 2.0 + r_cu + pclr,
+                                  ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
+                    if d2 < req * req:
+                        return False
 
         # 5. All pads (per-layer pair clearance, clearance-aware bounding check, drills)
-        for _pidx, (pad, pnid, pl, is_npth, cap, pr, local_clr) in enumerate(all_pads_info):
+        _pq_r = r_cu + max(_max_any_clr, npth_hole_clr, h2h_clr) + 0.55
+        _pgx0 = int(math.floor((vx - _pq_r) * _INV_SP_CELL))
+        _pgx1 = int(math.floor((vx + _pq_r) * _INV_SP_CELL))
+        _pgy0 = int(math.floor((vy - _pq_r) * _INV_SP_CELL))
+        _pgy1 = int(math.floor((vy + _pq_r) * _INV_SP_CELL))
+        _seen_pidx: Set[int] = set()
+        _nearby_pads = []
+        for _gx in range(_pgx0, _pgx1 + 1):
+            for _gy in range(_pgy0, _pgy1 + 1):
+                for _pe in _pad_grid.get((_gx, _gy), ()):
+                    if _pe[0] not in _seen_pidx:
+                        _seen_pidx.add(_pe[0])
+                        _nearby_pads.append(_pe)
+        for _pidx, pad, pnid, pl, is_npth, cap, pr, local_clr in _nearby_pads:
             _pk = (rnid, _pidx)
             pclr_pad = _pad_pclr_cache.get(_pk)
             if pclr_pad is None:
@@ -1143,9 +1258,20 @@ def stitch_return_vias(
                              min_d: float, max_d: float) -> List[Tuple[float, float]]:
         """Sample candidate positions directly on CONNECTED `rnid` tracks within [min_d, max_d]."""
         cands = []
-        for s in norm_pcb.segments:
-            if s.net_id != rnid or id(s) not in conn_seg_ids:
-                continue
+        _ot_x0 = int(math.floor((sig_x - max_d) * _INV_SP_CELL))
+        _ot_x1 = int(math.floor((sig_x + max_d) * _INV_SP_CELL))
+        _ot_y0 = int(math.floor((sig_y - max_d) * _INV_SP_CELL))
+        _ot_y1 = int(math.floor((sig_y + max_d) * _INV_SP_CELL))
+        _seen_ot: Set[int] = set()
+        _ot_segs = []
+        for _gx in range(_ot_x0, _ot_x1 + 1):
+            for _gy in range(_ot_y0, _ot_y1 + 1):
+                for _sg_ot in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
+                    _sid_ot = id(_sg_ot)
+                    if _sid_ot in conn_seg_ids and _sid_ot not in _seen_ot:
+                        _seen_ot.add(_sid_ot)
+                        _ot_segs.append(_sg_ot)
+        for s in _ot_segs:
             if (min(s.start_x, s.end_x) > sig_x + max_d or max(s.start_x, s.end_x) < sig_x - max_d
                     or min(s.start_y, s.end_y) > sig_y + max_d or max(s.start_y, s.end_y) < sig_y - max_d):
                 continue
@@ -1399,224 +1525,248 @@ def stitch_return_vias(
     else:
         uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
 
-    for _sv_idx, sv in enumerate(uncovered_vias):
-        if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
-            skipped += len(uncovered_vias) - _sv_idx
-            break
-        rnid = model.return_net_for(sv)
-        if rnid is None:
-            skipped += 1
-            continue
+    _prev_seg_trust = getattr(norm_pcb, "_foreign_seg_arr_trust", False)
+    if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
+        norm_pcb._foreign_seg_arr_cache = None
+    norm_pcb._foreign_seg_arr_trust = True
+    try:
+        for _sv_idx, sv in enumerate(uncovered_vias):
+            if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
+                skipped += len(uncovered_vias) - _sv_idx
+                break
+            rnid = model.return_net_for(sv)
+            if rnid is None:
+                skipped += 1
+                continue
 
-        rpts = return_pts.setdefault(rnid, [])
-        if any(math.hypot(sv.x - rx, sv.y - ry) <= dist_max - 1e-6 for rx, ry in rpts):
-            continue
+            rpts = return_pts.setdefault(rnid, [])
+            if any(math.hypot(sv.x - rx, sv.y - ry) <= dist_max - 1e-6 for rx, ry in rpts):
+                continue
 
-        pour_layers = pours_by_net.get(rnid, [])
-        if poured_only and not pour_layers:
-            skipped += 1
-            continue
-        sv_is_hs = (sv.net_id in hs_net_ids)
-        sv_poured_only = poured_only
-        sv_allow_tie = allow_tie_stub
-        sv_min_pour_layers = 1
-        if eff_selective:
-            if is_two_layer:
-                sv_min_pour_layers = 2
-                # Pro-PCB 2L discipline: a return-stitch via only bridges return
-                # currents when reference pours exist on BOTH sides (>=2 pour
-                # layers). On unpoured or single-pour 2L boards, punching a
-                # dead-end via on a GND trace or single pour creates a stub
-                # barrel with no second plane to stitch to!
-                if len(pour_layers) < 2:
-                    skipped += 1
-                    continue
-                # Even on dual-pour 2L boards, stitch high-speed / clock /
-                # diff-pair / impedance / aggressor signals only (pour-connected).
-                if not sv_is_hs:
-                    skipped += 1
-                    continue
-                sv_poured_only = True
-                sv_allow_tie = False
-            elif is_multilayer:
-                # Pro-PCB 4L+ discipline:
-                # - With >= 2 reference pours: stitch high-speed signals AND
-                #   plane-transitioning signals (pour-connected; no dead-end tie
-                #   stubs for slow nets).
-                # - Without >= 2 reference pours (e.g., pre-pour or trace-only
-                #   4L boards): stitch high-speed / clock / diff-pair /
-                #   impedance / aggressor signals ONLY (avoid slow-GPIO bloat).
-                if len(pour_layers) >= 2:
-                    if not sv_is_hs:
-                        sv_poured_only = True
-                        sv_allow_tie = False
-                        sv_min_pour_layers = 2
-                else:
+            pour_layers = pours_by_net.get(rnid, [])
+            if poured_only and not pour_layers:
+                skipped += 1
+                continue
+            sv_is_hs = (sv.net_id in hs_net_ids)
+            sv_poured_only = poured_only
+            sv_allow_tie = allow_tie_stub
+            sv_min_pour_layers = 1
+            if eff_selective:
+                if is_two_layer:
+                    sv_min_pour_layers = 2
+                    # Pro-PCB 2L discipline: a return-stitch via only bridges return
+                    # currents when reference pours exist on BOTH sides (>=2 pour
+                    # layers). On unpoured or single-pour 2L boards, punching a
+                    # dead-end via on a GND trace or single pour creates a stub
+                    # barrel with no second plane to stitch to!
+                    if len(pour_layers) < 2:
+                        skipped += 1
+                        continue
+                    # Even on dual-pour 2L boards, stitch high-speed / clock /
+                    # diff-pair / impedance / aggressor signals only (pour-connected).
                     if not sv_is_hs:
                         skipped += 1
                         continue
-            else:
-                # 3-layer stackups: require >= 2 pours or high-speed net
-                if len(pour_layers) < 2 and not sv_is_hs:
-                    skipped += 1
-                    continue
-        # On a 2-layer board where rnid has a pour on ONLY one layer and the
-        # opposite layer carries a foreign pour (e.g. VCC on F.Cu, GND on B.Cu),
-        # punching a through-hole GND via stitches no second GND plane and only
-        # perforates the opposite power plane.
-        if (len(copper_layers) == 2 and len(pour_layers) == 1
-                and any(_fnid != rnid and (set(_fls) - set(pour_layers))
-                        for _fnid, _fls in _pour_layers_by_net.items())):
-            skipped += 1
-            continue
-
-        conn_s, conn_v, real_pads = _anchors_for(rnid)
-        if not pour_layers and not conn_s and not conn_v and not real_pads:
-            skipped += 1
-            continue
-
-        v_size, v_drill = _dims_for(rnid)
-        r_cu = v_size / 2.0
-        r_drill = v_drill / 2.0
-
-        pclr_sv = max(_pair_clearance_for(rnid, sv.net_id, L) for L in copper_layers)
-        min_d = max(sv.size / 2.0 + r_cu + pclr_sv,
-                    sv.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
-        if min_d > dist_max:
-            skipped += 1
-            continue
-
-        chosen: Optional[Tuple[float, float, Optional[Segment]]] = None
-        _rnobj = getattr(norm_pcb, "nets", {}).get(rnid)
-        _rnname = getattr(_rnobj, "name", "") if _rnobj is not None else ""
-
-        _clu_c = _nbr_centroid.get(id(sv))
-        def _ordered_radials():
-            cands = _radial_candidates(sv.x, sv.y, min_d, dist_max)
-            if _clu_c is not None and math.hypot(_clu_c[0] - sv.x, _clu_c[1] - sv.y) > 0.15:
-                cx, cy = _clu_c
-                cands = sorted(cands, key=lambda p: (
-                    math.hypot(p[0] - cx, p[1] - cy) * 0.7 + math.hypot(p[0] - sv.x, p[1] - sv.y) * 0.3
-                ))
-            return cands
-
-        # Strategy 1: Pour-zone connected (verified by FillReader)
-        if pour_layers:
-            fr = _get_fill_reader()
-            if fr is not None:
-                for qx, qy in _ordered_radials():
-                    if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
+                    sv_poured_only = True
+                    sv_allow_tie = False
+                elif is_multilayer:
+                    # Pro-PCB 4L+ discipline:
+                    # - With >= 2 reference pours: stitch high-speed signals AND
+                    #   plane-transitioning signals (pour-connected; no dead-end tie
+                    #   stubs for slow nets).
+                    # - Without >= 2 reference pours (e.g., pre-pour or trace-only
+                    #   4L boards): stitch high-speed / clock / diff-pair /
+                    #   impedance / aggressor signals ONLY (avoid slow-GPIO bloat).
+                    if len(pour_layers) >= 2:
+                        if not sv_is_hs:
+                            sv_poured_only = True
+                            sv_allow_tie = False
+                            sv_min_pour_layers = 2
+                    else:
+                        if not sv_is_hs:
+                            skipped += 1
+                            continue
+                else:
+                    # 3-layer stackups: require >= 2 pours or high-speed net
+                    if len(pour_layers) < 2 and not sv_is_hs:
+                        skipped += 1
                         continue
-                    if sv_min_pour_layers >= 2:
-                        if _pour_connected_layer_count(fr, pour_layers, rnid, _rnname, qx, qy, r_cu) >= sv_min_pour_layers:
+            # On a 2-layer board where rnid has a pour on ONLY one layer and the
+            # opposite layer carries a foreign pour (e.g. VCC on F.Cu, GND on B.Cu),
+            # punching a through-hole GND via stitches no second GND plane and only
+            # perforates the opposite power plane.
+            if (len(copper_layers) == 2 and len(pour_layers) == 1
+                    and any(_fnid != rnid and (set(_fls) - set(pour_layers))
+                            for _fnid, _fls in _pour_layers_by_net.items())):
+                skipped += 1
+                continue
+
+            conn_s, conn_v, real_pads = _anchors_for(rnid)
+            if not pour_layers and not conn_s and not conn_v and not real_pads:
+                skipped += 1
+                continue
+
+            v_size, v_drill = _dims_for(rnid)
+            r_cu = v_size / 2.0
+            r_drill = v_drill / 2.0
+
+            pclr_sv = max(_pair_clearance_for(rnid, sv.net_id, L) for L in copper_layers)
+            min_d = max(sv.size / 2.0 + r_cu + pclr_sv,
+                        sv.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
+            if min_d > dist_max:
+                skipped += 1
+                continue
+
+            chosen: Optional[Tuple[float, float, Optional[Segment]]] = None
+            _rnobj = getattr(norm_pcb, "nets", {}).get(rnid)
+            _rnname = getattr(_rnobj, "name", "") if _rnobj is not None else ""
+
+            _clu_c = _nbr_centroid.get(id(sv))
+            def _ordered_radials():
+                cands = _radial_candidates(sv.x, sv.y, min_d, dist_max)
+                if _clu_c is not None and math.hypot(_clu_c[0] - sv.x, _clu_c[1] - sv.y) > 0.15:
+                    cx, cy = _clu_c
+                    cands = sorted(cands, key=lambda p: (
+                        math.hypot(p[0] - cx, p[1] - cy) * 0.7 + math.hypot(p[0] - sv.x, p[1] - sv.y) * 0.3
+                    ))
+                return cands
+
+            # Strategy 1: Pour-zone connected (verified by FillReader)
+            if pour_layers:
+                fr = _get_fill_reader()
+                if fr is not None:
+                    for qx, qy in _ordered_radials():
+                        if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
+                            continue
+                        if sv_min_pour_layers >= 2:
+                            if _pour_connected_layer_count(fr, pour_layers, rnid, _rnname, qx, qy, r_cu) >= sv_min_pour_layers:
+                                chosen = (qx, qy, None)
+                                break
+                        elif _pour_connected_at(fr, pour_layers, rnid, _rnname, qx, qy, r_cu):
                             chosen = (qx, qy, None)
                             break
-                    elif _pour_connected_at(fr, pour_layers, rnid, _rnname, qx, qy, r_cu):
+
+            from geometry_utils import point_to_segment_distance as _p2sd_cyc
+            def _via_creates_nonpoured_cycle(vx: float, vy: float) -> bool:
+                if pour_layers:
+                    return False
+                touched_layers = set()
+                _cq_r = r_cu + 0.02
+                _cx0 = int(math.floor((vx - _cq_r) * _INV_SP_CELL))
+                _cx1 = int(math.floor((vx + _cq_r) * _INV_SP_CELL))
+                _cy0 = int(math.floor((vy - _cq_r) * _INV_SP_CELL))
+                _cy1 = int(math.floor((vy + _cq_r) * _INV_SP_CELL))
+                _seen_cyc: Set[int] = set()
+                for _gx in range(_cx0, _cx1 + 1):
+                    for _gy in range(_cy0, _cy1 + 1):
+                        for sg in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
+                            _sid_c = id(sg)
+                            if _sid_c in _seen_cyc:
+                                continue
+                            _seen_cyc.add(_sid_c)
+                            sw = (sg.width or 0.2) / 2.0
+                            r_hit = r_cu + sw + 0.02
+                            d_a = math.hypot(vx - sg.start_x, vy - sg.start_y)
+                            d_b = math.hypot(vx - sg.end_x, vy - sg.end_y)
+                            # Both endpoints inside the new via barrel turns sg into a self-loop
+                            if d_a <= r_hit and d_b <= r_hit:
+                                return True
+                            # Touching same-net tracks on >1 layer closes a layer-to-layer loop
+                            if min(d_a, d_b) <= r_hit or _p2sd_cyc(
+                                    vx, vy, sg.start_x, sg.start_y, sg.end_x, sg.end_y) <= r_hit:
+                                touched_layers.add(sg.layer)
+                                if len(touched_layers) > 1:
+                                    return True
+                return False
+
+            # Strategy 2: Additive via directly on a CONNECTED same-net GND segment
+            if chosen is None and not sv_poured_only and conn_s:
+                for qx, qy in _on_track_candidates(sv.x, sv.y, rnid, conn_s, min_d, dist_max):
+                    if _via_creates_nonpoured_cycle(qx, qy):
+                        continue
+                    if _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
                         chosen = (qx, qy, None)
                         break
 
-        from geometry_utils import point_to_segment_distance as _p2sd_cyc
-        def _via_creates_nonpoured_cycle(vx: float, vy: float) -> bool:
-            if pour_layers:
-                return False
-            touched_layers = set()
-            for sg in getattr(norm_pcb, "segments", None) or ():
-                if sg.net_id != rnid or getattr(sg, "graphic", False):
-                    continue
-                sw = (sg.width or 0.2) / 2.0
-                r_hit = r_cu + sw + 0.02
-                d_a = math.hypot(vx - sg.start_x, vy - sg.start_y)
-                d_b = math.hypot(vx - sg.end_x, vy - sg.end_y)
-                # Both endpoints inside the new via barrel turns sg into a self-loop
-                if d_a <= r_hit and d_b <= r_hit:
-                    return True
-                # Touching same-net tracks on >1 layer closes a layer-to-layer loop
-                if min(d_a, d_b) <= r_hit or _p2sd_cyc(
-                        vx, vy, sg.start_x, sg.start_y, sg.end_x, sg.end_y) <= r_hit:
-                    touched_layers.add(sg.layer)
-                    if len(touched_layers) > 1:
-                        return True
-            return False
-
-        # Strategy 2: Additive via directly on a CONNECTED same-net GND segment
-        if chosen is None and not sv_poured_only and conn_s:
-            for qx, qy in _on_track_candidates(sv.x, sv.y, rnid, conn_s, min_d, dist_max):
-                if _via_creates_nonpoured_cycle(qx, qy):
-                    continue
-                if _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
-                    chosen = (qx, qy, None)
-                    break
-
-        # Strategy 3: Clear radial candidate + exact-clearance-verified short leaf tie stub
-        if chosen is None and sv_allow_tie and not sv_poured_only and (conn_s or conn_v or real_pads):
-            tie_cfg = _dc_replace(
-                eff_cfg,
-                clearance=eff_base_clr + _SAFETY_MM,
-            )
-            for qx, qy in _ordered_radials():
-                if _via_creates_nonpoured_cycle(qx, qy):
-                    continue
-                if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
-                    continue
-                if not tie_layers:
-                    break
-                anchor = _nearest_gnd_anchor(
-                    norm_pcb, rnid, qx, qy, tie_layers, _MAX_TIE_STUB_MM,
-                    conn_s, conn_v, real_pads,
+            # Strategy 3: Clear radial candidate + exact-clearance-verified short leaf tie stub
+            if chosen is None and sv_allow_tie and not sv_poured_only and (conn_s or conn_v or real_pads):
+                tie_cfg = _dc_replace(
+                    eff_cfg,
+                    clearance=eff_base_clr + _SAFETY_MM,
                 )
-                if anchor is None:
-                    continue
-                ax, ay, tlayer, tdist = anchor
-                # If the anchor already sits inside the new via pad (tdist <= r_cu),
-                # no tie stub is needed; emitting a < v_size/2 micro-stub also causes
-                # check_cycles.py::join_near to collapse it into a 1-seg self-loop (#161).
-                if tdist <= r_cu + 0.01:
-                    chosen = (qx, qy, None)
-                    break
-                if _tie_stub_creates_cycle_or_crossing(norm_pcb, rnid, qx, qy, ax, ay, tlayer):
-                    continue
-                tie_w = _board_min_track_width(norm_pcb, eff_cfg, rnid, tlayer)
-                if (not _pour_barrier_hit_seg(qx, qy, ax, ay, tlayer, rnid, tie_w / 2.0)
-                        and _exact_seg_clear_pro(norm_pcb, rnid, qx, qy, ax, ay, tlayer, tie_w, tie_cfg)):
-                    tie_seg = Segment(
-                        start_x=qx, start_y=qy, end_x=ax, end_y=ay,
-                        width=tie_w, layer=tlayer, net_id=rnid,
+                for qx, qy in _ordered_radials():
+                    if _via_creates_nonpoured_cycle(qx, qy):
+                        continue
+                    if not _via_candidate_clear(qx, qy, rnid, r_cu, r_drill):
+                        continue
+                    if not tie_layers:
+                        break
+                    anchor = _nearest_gnd_anchor(
+                        norm_pcb, rnid, qx, qy, tie_layers, _MAX_TIE_STUB_MM,
+                        conn_s, conn_v, real_pads,
                     )
-                    chosen = (qx, qy, tie_seg)
-                    break
+                    if anchor is None:
+                        continue
+                    ax, ay, tlayer, tdist = anchor
+                    # If the anchor already sits inside the new via pad (tdist <= r_cu),
+                    # no tie stub is needed; emitting a < v_size/2 micro-stub also causes
+                    # check_cycles.py::join_near to collapse it into a 1-seg self-loop (#161).
+                    if tdist <= r_cu + 0.01:
+                        chosen = (qx, qy, None)
+                        break
+                    if _tie_stub_creates_cycle_or_crossing(norm_pcb, rnid, qx, qy, ax, ay, tlayer):
+                        continue
+                    tie_w = _board_min_track_width(norm_pcb, eff_cfg, rnid, tlayer)
+                    if (not _pour_barrier_hit_seg(qx, qy, ax, ay, tlayer, rnid, tie_w / 2.0)
+                            and _exact_seg_clear_pro(norm_pcb, rnid, qx, qy, ax, ay, tlayer, tie_w, tie_cfg)):
+                        tie_seg = Segment(
+                            start_x=qx, start_y=qy, end_x=ax, end_y=ay,
+                            width=tie_w, layer=tlayer, net_id=rnid,
+                        )
+                        chosen = (qx, qy, tie_seg)
+                        break
 
-        if chosen is None:
-            skipped += 1
-            continue
+            if chosen is None:
+                skipped += 1
+                continue
 
-        vx, vy, tie_seg = chosen
-        if _would_split_foreign_pour(vx, vy, rnid, v_size, v_drill, via_layer_pair, tie_seg=tie_seg):
-            skipped += 1
-            continue
-        new_via = Via(
-            x=vx, y=vy, size=v_size, drill=v_drill,
-            layers=list(via_layer_pair), net_id=rnid,
-            uuid=str(uuid.uuid4()),
-        )
-        pcb_data.vias.append(new_via)
-        all_vias.append(new_via)
-        rpts.append((vx, vy))
-        placed_vias.append(new_via)
-        by_rnid_vias.setdefault(rnid, []).append(new_via)
-        conn_v.add(id(new_via))
+            vx, vy, tie_seg = chosen
+            if _would_split_foreign_pour(vx, vy, rnid, v_size, v_drill, via_layer_pair, tie_seg=tie_seg):
+                skipped += 1
+                continue
+            new_via = Via(
+                x=vx, y=vy, size=v_size, drill=v_drill,
+                layers=list(via_layer_pair), net_id=rnid,
+                uuid=str(uuid.uuid4()),
+            )
+            pcb_data.vias.append(new_via)
+            all_vias.append(new_via)
+            _index_via(new_via)
+            rpts.append((vx, vy))
+            placed_vias.append(new_via)
+            by_rnid_vias.setdefault(rnid, []).append(new_via)
+            conn_v.add(id(new_via))
 
-        if tie_seg is not None:
-            pcb_data.segments.append(tie_seg)
-            placed_segs.append(tie_seg)
-            by_rnid_segs.setdefault(rnid, []).append(tie_seg)
-            conn_s.add(id(tie_seg))
+            if tie_seg is not None:
+                pcb_data.segments.append(tie_seg)
+                _index_rnid_seg(tie_seg)
+                if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
+                    norm_pcb._foreign_seg_arr_cache = None
+                placed_segs.append(tie_seg)
+                by_rnid_segs.setdefault(rnid, []).append(tie_seg)
+                conn_s.add(id(tie_seg))
 
-        # On split-ground boards, an added via/tie in domain A can narrow a neck
-        # feeding domain B's pour -- invalidate FillReader so subsequent checks
-        # evaluate against the live copper!
-        if multi_domain and pours_by_net:
-            _invalidate_fill_reader()
-            anchor_cache.clear()
+            # On split-ground boards, an added via/tie in domain A can narrow a neck
+            # feeding domain B's pour -- invalidate FillReader so subsequent checks
+            # evaluate against the live copper!
+            if multi_domain and pours_by_net:
+                _invalidate_fill_reader()
+                anchor_cache.clear()
+
+    finally:
+        norm_pcb._foreign_seg_arr_trust = _prev_seg_trust
+        if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
+            norm_pcb._foreign_seg_arr_cache = None
 
     if results is not None and placed_vias:
         for rnid in sorted(by_rnid_vias):
