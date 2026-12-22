@@ -382,7 +382,12 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
         .max(y2.abs())
         .max(grid_step.abs())
         .max(1.0);
-    let use_exact_runs = (margin - tie_eps).abs() <= 1e-10 * coord_scale;
+    let m_eff_abs = (margin - tie_eps).abs();
+    let grazing_eps = 1e-8 * coord_scale;
+    let grazing_sq = grazing_eps * grazing_eps;
+    let use_exact_runs_all = m_eff_abs <= 1e-6 * coord_scale;
+    let seg_x_lo = x1.min(x2);
+    let seg_x_hi = x1.max(x2);
     let m_sq = m * m;
     let abs_dx = b.dx.abs();
     let seg_len = b.l2.sqrt();
@@ -451,7 +456,18 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
         let hi_f = ((cy_hi * inv_step).ceil() + 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
         let mut lo = lo_f as i64;
         let mut hi = hi_f as i64;
-        if use_exact_runs {
+        let dx_col = if cx < seg_x_lo {
+            seg_x_lo - cx
+        } else if cx > seg_x_hi {
+            cx - seg_x_hi
+        } else {
+            0.0
+        };
+        let is_grazing_col = use_exact_runs_all
+            || dx_col >= m_eff_abs - grazing_eps
+            || (b.m_eff_sq - dx_col * dx_col) <= grazing_sq
+            || (hi - lo) <= 64;
+        if is_grazing_col {
             // Sub-ULP margin: FP rounding in `cx - (x1 + t*dx)` can leave interior
             // cells false while endpoints pass, so emit exact passing runs directly.
             let mut cur_lo: Option<i64> = None;
@@ -1117,6 +1133,9 @@ mod wt9_capsule_tests {
             // Sub-ULP margin where interior FP noise can punch a hole
             (0.0, 0.0, 0.0, 100.0, 1e-16, 1.0, 0.0),
             (0.0, 0.0, 10.0, 10.0, 1e-15, 0.1, 0.0),
+            // Grazing vertical column 1 ULP below margin (Codex #343 witness)
+            ((2.0_f64.powi(-31)) - f64::from_bits((2.0_f64.powi(-31)).to_bits() - 1) * 0.0 + (2.0_f64.powi(-31) - 1e-24), 0.0, (2.0_f64.powi(-31) - 1e-24), 4.0, 2.0_f64.powi(-31), 0.0625, 0.0),
+            (0.0, 0.0, 0.0, 10.0, 1.0_f64 + 1e-14, 0.1, 0.0),
         ];
         for &(x1, y1, x2, y2, margin, grid_step, tie_eps) in &cases {
             let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps).unwrap();

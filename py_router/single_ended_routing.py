@@ -323,7 +323,7 @@ def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
         if base_clearance is not None:
             adj = max((getattr(pad, 'local_clearance', 0.0) or 0.0) - base_clearance, 0.0)
             if net_clearances:
-                adj = max(adj, net_clearances.get(nid, base_clearance)
+                adj = max(adj, float(net_clearances.get(nid, base_clearance))
                           - base_clearance)
         # Branch-and-bound prune (exact-result-preserving): the polygons are
         # stored in GLOBAL coordinates, so the distance from a sample point to
@@ -469,7 +469,7 @@ def _custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
         if base_clearance is not None:
             adj = max((getattr(pad, 'local_clearance', 0.0) or 0.0) - base_clearance, 0.0)
             if net_clearances:
-                adj = max(adj, max(0.0, net_clearances.get(nid, base_clearance) - base_clearance))
+                adj = max(adj, max(0.0, float(net_clearances.get(nid, base_clearance)) - base_clearance))
         polys = getattr(pad, 'polygons', None) or ()
         if not polys:
             d = min(point_to_pad_distance(x1, y1, pad), point_to_pad_distance(x2, y2, pad)) - adj
@@ -625,7 +625,7 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     if base_clearance is not None:
         excess = np.maximum(plc[near_idx] - base_clearance, 0.0)
         if net_clearances:
-            fcls = np.array([max(0.0, net_clearances.get(int(f), base_clearance) - base_clearance)
+            fcls = np.array([max(0.0, float(net_clearances.get(int(f), base_clearance)) - base_clearance)
                              for f in nids[near_idx]], dtype=float)
             excess = np.maximum(excess, fcls)
     ax = (x1 - fcx) * frc + (y1 - fcy) * frs
@@ -1012,7 +1012,7 @@ def _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
         d = np.hypot(fcx - (x1 + tt * dx), fcy - (y1 + tt * dy)) - fr
     if net_clearances:
         fnid = nids[near]
-        excess = np.array([max(0.0, net_clearances.get(int(f), base_clearance) - base_clearance)
+        excess = np.array([max(0.0, float(net_clearances.get(int(f), base_clearance)) - base_clearance)
                            for f in fnid], dtype=float)
         d = d - excess
     return float(np.min(d))
