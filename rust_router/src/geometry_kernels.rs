@@ -375,6 +375,14 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
     // even when `tie_eps > margin` (negative m_eff -> positive m_eff_sq).
     let m_base = margin.abs().max((margin - tie_eps).abs());
     let m = m_base * (1.0 + 1e-9) + 1e-12;
+    let coord_scale = x1
+        .abs()
+        .max(y1.abs())
+        .max(x2.abs())
+        .max(y2.abs())
+        .max(grid_step.abs())
+        .max(1.0);
+    let use_exact_runs = (margin - tie_eps).abs() <= 1e-10 * coord_scale;
     let m_sq = m * m;
     let abs_dx = b.dx.abs();
     let seg_len = b.l2.sqrt();
@@ -443,7 +451,7 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
         let hi_f = ((cy_hi * inv_step).ceil() + 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
         let mut lo = lo_f as i64;
         let mut hi = hi_f as i64;
-        if b.m_eff_sq < 1e-18 {
+        if use_exact_runs {
             // Sub-ULP margin: FP rounding in `cx - (x1 + t*dx)` can leave interior
             // cells false while endpoints pass, so emit exact passing runs directly.
             let mut cur_lo: Option<i64> = None;

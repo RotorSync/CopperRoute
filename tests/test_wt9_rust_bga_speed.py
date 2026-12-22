@@ -1001,22 +1001,29 @@ class TestCodexR2Regressions(unittest.TestCase):
         exempt = ser._foreign_seg_exempt(pcb2, 'F.Cu', 1, arr[0].size, validated=True)
         mutated = []
 
-        class _MutFloat(float):
+        class _MutFloat:
             def __float__(self):
                 mutated.append(True)
                 return 0.25
 
         res_rs = grid_router.seg_foreign_seg_min_dist(
-            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: _MutFloat(0.25)}, None,
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: _MutFloat()}, None,
         )
         self.assertIsNone(res_rs)
         self.assertFalse(mutated)
-        # High-level helper still succeeds via Python fallback!
+        # High-level helper still succeeds via Python fallback even for __float__-only objects!
         res_hi = ser._seg_foreign_seg_dist(
             pcb2, 1, 5.0, 6.0, 10.0, 12.0, 'F.Cu',
-            net_clearances={2: _MutFloat(0.25)}, base_clearance=0.1, window=5.0,
+            net_clearances={2: _MutFloat()}, base_clearance=0.1, window=5.0,
         )
         self.assertTrue(math.isfinite(res_hi))
+        # Dict subclass overriding .get() is declined even when empty!
+        class _SubDict(dict):
+            def get(self, k, default=None):
+                return 0.5
+        self.assertIsNone(grid_router.seg_foreign_seg_min_dist(
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, _SubDict(), None,
+        ))
         # Exact float key 2.0 matches int key 2 in Rust without dropping rule
         res_f2 = grid_router.seg_foreign_seg_min_dist(
             5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2.0: 0.25}, None,

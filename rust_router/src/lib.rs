@@ -1745,12 +1745,16 @@ fn py_max_f64(a: f64, b: f64) -> f64 {
 /// - `Ok(Some(Some(map)))` when all entries are exact int/float
 /// - `Ok(None)` when dict contains a non-exact key/value subclass or oversized int
 ///   so the Python caller can fall back cleanly without dropping any rule.
-fn extract_i64_f64_dict_exact(
+pub(crate) fn extract_i64_f64_dict_exact(
     d: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Option<Option<rustc_hash::FxHashMap<i64, f64>>>> {
     let Some(dict) = d else {
         return Ok(Some(None));
     };
+    // Decline dict subclasses (e.g. overriding .get()) BEFORE empty check or PyDict_Next.
+    if unsafe { pyo3::ffi::PyDict_CheckExact(dict.as_ptr()) } == 0 {
+        return Ok(None);
+    }
     let len = dict.len();
     if len == 0 {
         return Ok(Some(None));
@@ -1811,6 +1815,77 @@ fn extract_i64_f64_dict_exact(
                 return Ok(None);
             };
             out.insert(ki, vf);
+        }
+    }
+    Ok(Some(Some(out)))
+}
+
+/// Callback-free exact extraction of `{str: float}` dict (e.g. `layer_clearances`).
+/// Returns `Ok(None)` if `d` is a dict subclass or has non-exact keys/values.
+pub(crate) fn extract_str_f64_dict_exact(
+    d: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Option<rustc_hash::FxHashMap<String, f64>>>> {
+    let Some(dict) = d else {
+        return Ok(Some(None));
+    };
+    if unsafe { pyo3::ffi::PyDict_CheckExact(dict.as_ptr()) } == 0 {
+        return Ok(None);
+    }
+    let len = dict.len();
+    if len == 0 {
+        return Ok(Some(None));
+    }
+    let mut out: rustc_hash::FxHashMap<String, f64> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(len, Default::default());
+    unsafe {
+        let dp = dict.as_ptr();
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut k: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut v: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(dp, &mut pos, &mut k, &mut v) != 0 {
+            if pyo3::ffi::PyUnicode_CheckExact(k) == 0 {
+                return Ok(None);
+            }
+            let utf8_obj = pyo3::ffi::PyUnicode_AsUTF8String(k);
+            if utf8_obj.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            let mut ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+            let mut sz: pyo3::ffi::Py_ssize_t = 0;
+            if pyo3::ffi::PyBytes_AsStringAndSize(utf8_obj, &mut ptr, &mut sz) != 0 || ptr.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                pyo3::ffi::Py_DECREF(utf8_obj);
+                return Ok(None);
+            }
+            let bytes = std::slice::from_raw_parts(ptr as *const u8, sz as usize);
+            let ks = match std::str::from_utf8(bytes) {
+                Ok(st) => st.to_owned(),
+                Err(_) => {
+                    pyo3::ffi::Py_DECREF(utf8_obj);
+                    return Ok(None);
+                }
+            };
+            pyo3::ffi::Py_DECREF(utf8_obj);
+
+            let vf: f64 = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+                let fv = pyo3::ffi::PyFloat_AsDouble(v);
+                if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                fv
+            } else if pyo3::ffi::PyLong_CheckExact(v) != 0 || pyo3::ffi::PyBool_Check(v) != 0 {
+                let fv = pyo3::ffi::PyLong_AsDouble(v);
+                if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                fv
+            } else {
+                return Ok(None);
+            };
+            out.insert(ks, vf);
         }
     }
     Ok(Some(Some(out)))
@@ -2143,7 +2218,7 @@ fn seg_foreign_pad_min_dist(
             cx_s[i], cy_s[i], ihx, ihy, cr_s[i], rc_s[i], rs_s[i],
         );
         if let Some(bc) = base_clearance {
-            let mut ex_c = py_max_f64(0.0, plc_s[i] - bc);
+            let mut ex_c = py_max_f64(plc_s[i] - bc, 0.0);
             if let Some(ref nc_map) = nc_owned {
                 let nv = nc_map.get(&f_nid).copied().unwrap_or(bc);
                 let nc_exc = py_max_f64(0.0, nv - bc);

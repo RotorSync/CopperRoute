@@ -2625,30 +2625,18 @@ impl GridObstacleMap {
         for (i, name) in layer_names.iter().enumerate() {
             layer_idx_map.entry(name.clone()).or_insert(i);
         }
-        let mut lc_by_name: FxHashMap<String, f64> = FxHashMap::default();
-        if let Some(d) = layer_clearances {
-            for (k, v) in d.iter() {
-                if let (Ok(ks), Ok(vf)) = (k.extract::<String>(), v.extract::<f64>()) {
-                    lc_by_name.insert(ks, vf);
-                }
-            }
-        }
-        let mut nc_map: FxHashMap<i64, f64> = FxHashMap::default();
-        if let Some(d) = net_clearances {
-            for (k, v) in d.iter() {
-                if let (Ok(ki), Ok(vf)) = (k.extract::<i64>(), v.extract::<f64>()) {
-                    nc_map.insert(ki, vf);
-                }
-            }
-        }
-        let mut tc_map: FxHashMap<i64, f64> = FxHashMap::default();
-        if let Some(d) = track_clearances {
-            for (k, v) in d.iter() {
-                if let (Ok(ki), Ok(vf)) = (k.extract::<i64>(), v.extract::<f64>()) {
-                    tc_map.insert(ki, vf);
-                }
-            }
-        }
+        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let lc_by_name = lc_opt.unwrap_or_default();
+        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let nc_map = nc_opt.unwrap_or_default();
+        let Some(tc_opt) = crate::extract_i64_f64_dict_exact(track_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let tc_map = tc_opt.unwrap_or_default();
 
         let k_nid = pyo3::intern!(py, "net_id").as_ptr();
         let k_l = pyo3::intern!(py, "layer").as_ptr();
@@ -3027,24 +3015,18 @@ impl GridObstacleMap {
             ));
         }
         let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
+        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let lc_by_name = lc_opt.unwrap_or_default();
         let mut lc_per_li: Vec<Option<f64>> = vec![None; num_layers];
-        if let Some(d) = layer_clearances {
-            for (li, lname) in routing_layers.iter().take(num_layers).enumerate() {
-                if let Ok(Some(v)) = d.get_item(lname) {
-                    if let Ok(vf) = v.extract::<f64>() {
-                        lc_per_li[li] = Some(vf);
-                    }
-                }
-            }
+        for (li, lname) in routing_layers.iter().take(num_layers).enumerate() {
+            lc_per_li[li] = lc_by_name.get(lname).copied();
         }
-        let mut nc_map: FxHashMap<i64, f64> = FxHashMap::default();
-        if let Some(d) = net_clearances {
-            for (k, v) in d.iter() {
-                if let (Ok(ki), Ok(vf)) = (k.extract::<i64>(), v.extract::<f64>()) {
-                    nc_map.insert(ki, vf);
-                }
-            }
-        }
+        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let nc_map = nc_opt.unwrap_or_default();
         let first_lay = routing_layers.first().cloned().unwrap_or_default();
         let last_lay = routing_layers.last().cloned().unwrap_or_default();
 
@@ -3557,6 +3539,13 @@ impl GridObstacleMap {
             min_y: f64,
             max_y: f64,
         }
+        let inv_step = 1.0 / grid_step;
+        let dist_thr = track_edge_clearance.max(via_edge_clearance) + grid_step;
+        if !dist_thr.is_finite() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_polygon_edge_band: clearance threshold overflows f64",
+            ));
+        }
         let mut ring_edges: Vec<Vec<Edge>> = Vec::with_capacity(rings.len());
         let mut all_edges: Vec<Edge> = Vec::new();
         for ring in &rings {
@@ -3568,15 +3557,31 @@ impl GridObstacleMap {
             for i in 0..m {
                 let (x1, y1) = ring[i];
                 let (x2, y2) = ring[(i + 1) % m];
+                if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_polygon_edge_band: non-finite ring vertex",
+                    ));
+                }
                 let dx = x2 - x1;
                 let dy = y2 - y1;
+                let len_sq = dx * dx + dy * dy;
+                let min_x = x1.min(x2);
+                let max_x = x1.max(x2);
+                let min_y = y1.min(y2);
+                let max_y = y1.max(y2);
+                if !(len_sq.is_finite()
+                    && ((min_x - dist_thr) * inv_step).is_finite()
+                    && ((max_x + dist_thr) * inv_step).is_finite()
+                    && (min_y - dist_thr).is_finite()
+                    && (max_y + dist_thr).is_finite())
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_polygon_edge_band: scaled edge endpoint overflows f64",
+                    ));
+                }
                 let e = Edge {
                     x1, y1, x2, y2, dx, dy,
-                    len_sq: dx * dx + dy * dy,
-                    min_x: x1.min(x2),
-                    max_x: x1.max(x2),
-                    min_y: y1.min(y2),
-                    max_y: y1.max(y2),
+                    len_sq, min_x, max_x, min_y, max_y,
                 };
                 all_edges.push(Edge {
                     x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2, dx: e.dx, dy: e.dy,
@@ -3596,8 +3601,6 @@ impl GridObstacleMap {
         let sv = Arc::make_mut(&mut self.static_via_bitmap);
         sv.ensure_bounds(gx_lo, gy_lo, gx_hi, gy_hi);
 
-        let inv_step = 1.0 / grid_step;
-        let dist_thr = track_edge_clearance.max(via_edge_clearance) + grid_step;
         let mut inside_row: Vec<u8> = vec![0u8; nx];
         let mut dist_sq_row: Vec<f64> = vec![f64::INFINITY; nx];
         let mut xis: Vec<f64> = Vec::with_capacity(64);

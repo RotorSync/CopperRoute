@@ -171,13 +171,13 @@ def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None
     seg-vs-seg track-rule term; pad-local overrides are bounded by the cached
     board maximum.
     """
-    cap = _board_pad_local_max(pcb_data)
+    cap, _pad_ext = _ensure_pad_bounds_meta(pcb_data)
     if net_clearances:
-        m = max(net_clearances.values()) if net_clearances else 0.0
+        m = max(float(v) for v in net_clearances.values()) if net_clearances else 0.0
         if m > cap:
             cap = m
     if track_clearances:
-        m = max(track_clearances.values()) if track_clearances else 0.0
+        m = max(float(v) for v in track_clearances.values()) if track_clearances else 0.0
         if m > cap:
             cap = m
     # The pad kernels window on the pad's BBOX (centre +/- half-extent), so a
@@ -187,7 +187,7 @@ def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None
     # from a 1.6mm VCC pad's edge while the window was 0.45mm, so the kernel
     # reported "no foreign pad" and the re-bend shipped a 0.075mm overlap.
     # Reach at least the largest pad half-extent on the board.
-    cap += _board_pad_extent_max(pcb_data)
+    cap += _pad_ext
     return threshold + cap
 
 
@@ -421,7 +421,7 @@ def _pt_foreign_pad_dist(pcb_data, net_id, x, y, layer, base_clearance=None,
     if base_clearance is not None:
         excess = np.maximum(plc[near] - base_clearance, 0.0)
         if net_clearances:
-            fcls = np.array([max(0.0, net_clearances.get(int(f), base_clearance) - base_clearance)
+            fcls = np.array([max(0.0, float(net_clearances.get(int(f), base_clearance)) - base_clearance)
                              for f in nids[near]], dtype=float)
             excess = np.maximum(excess, fcls)
         d = d - excess
@@ -615,7 +615,7 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
         if base_clearance is not None:
             ex_c = max(float(plc[k]) - base_clearance, 0.0)
             if net_clearances:
-                ex_c = max(ex_c, max(0.0, net_clearances.get(int(nids[k]), base_clearance) - base_clearance))
+                ex_c = max(ex_c, max(0.0, float(net_clearances.get(int(nids[k]), base_clearance)) - base_clearance))
             d_val -= ex_c
         return d_val if d_val < best_custom else best_custom
 
@@ -715,17 +715,24 @@ def _foreign_seg_arrays(pcb_data, layer):
     # that was never stale (2026-09-06). The identity of the list, its
     # length and its tail are still checked. Unset (the default), every
     # call pays the #803 digest as before.
+    _bypass_cache = False
     if not getattr(pcb_data, '_foreign_seg_arr_trust', False):
-        _cd = _fast_copper_list_digest(segs, vias) if _fast_copper_list_digest is not None else None
-        if _cd is not None:
-            sig = sig + _cd
+        if _fast_copper_list_digest is not None:
+            _cd = _fast_copper_list_digest(segs, vias)
+            if _cd is not None:
+                sig = sig + _cd
+            else:
+                # Declined non-exact layer subclass: bypass cache (never reuse stale entry).
+                _bypass_cache = True
+                sig = sig + (object(),)
         else:
             sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
                          hash(tuple(map(_LAYER_OF, segs))))
     cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
     _trust_fsa = getattr(pcb_data, '_foreign_seg_arr_trust', False)
     _sig_hit = (
-        cache is not None
+        not _bypass_cache
+        and cache is not None
         and (
             cache[0] == sig
             or (_trust_fsa and len(cache[0]) >= len(sig) and cache[0][:len(sig)] == sig)
@@ -905,8 +912,8 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
         _nc = net_clearances or {}
         _tc = track_clearances or {}
         excess = np.array([max(0.0,
-                               max(_nc.get(int(f), base_clearance),
-                                   _tc.get(int(f), 0.0)) - base_clearance)
+                               max(float(_nc.get(int(f), base_clearance)),
+                                   float(_tc.get(int(f), 0.0))) - base_clearance)
                            for f in fnid], dtype=float)
     if (_SEG_DIST_EXACT if exact is None else bool(exact)):
         # The exact segment-to-segment distance (2026-09-11): the minimum
