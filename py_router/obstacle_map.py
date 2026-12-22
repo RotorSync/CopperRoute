@@ -38,10 +38,20 @@ try:
     from grid_router import fast_copper_geom_digest as _rust_copper_geom_digest
     from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    from grid_router import drill_via_spans as _rust_drill_via_spans
+    from grid_router import points_to_vertical_spans as _rust_points_to_vertical_spans
+    try:
+        _rust_tap_window_items_digest([], Pad, 2, True)
+        _RUST_WIN_DIGEST_HAS_NESTED = True
+    except TypeError:
+        _RUST_WIN_DIGEST_HAS_NESTED = False
 except ImportError:
     _rust_copper_geom_digest = None
     _rust_tap_spatial_digest = None
     _rust_tap_window_items_digest = None
+    _rust_drill_via_spans = None
+    _rust_points_to_vertical_spans = None
+    _RUST_WIN_DIGEST_HAS_NESTED = False
 
 
 def _safe_dict_sig(d):
@@ -203,10 +213,19 @@ def _remove_recorded_ops(obstacles, ops):
 
 
 _EDGE_KEEPOUT_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
-_EDGE_KEEPOUT_CACHE_CAP = 16
+_EDGE_KEEPOUT_CACHE_CAP = 64
+
+_BASE_MAP_TEMPLATE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_BASE_MAP_TEMPLATE_CACHE_CAP = 6
+_BASE_MAP_WINDOW_TEMPLATE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP = 4
+_BASE_MAP_SEEN_KEYS: "OrderedDict[tuple, None]" = OrderedDict()
+_BASE_MAP_SEEN_KEYS_CAP = 32
 
 _PAD_CELLS_CACHE: Dict[tuple, "np.ndarray"] = {}
 _PAD_CELLS_CACHE_CAP = 65536
+_PAD_SPANS_CACHE: Dict[tuple, "np.ndarray"] = {}
+_PAD_SPANS_CACHE_CAP = 32768
 
 
 def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
@@ -224,6 +243,27 @@ def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
         _PAD_CELLS_CACHE.clear()
     _PAD_CELLS_CACHE[key] = arr
     return arr
+
+
+def _pad_blocked_spans_rel_cached(half_width, half_height, margin,
+                                  grid_step, corner_radius, corner_buffer,
+                                  off_x, off_y, rotation_deg):
+    """Cached `(M, 3)` int32 relative vertical spans `(dx, dy_lo, dy_hi)` for
+    `pad_blocked_cells_array(0, 0, ...)`, bit-identical under integer `(gx, gy)` shift."""
+    key = (half_width, half_height, margin, grid_step,
+           corner_radius, corner_buffer, off_x, off_y, rotation_deg)
+    sp = _PAD_SPANS_CACHE.get(key)
+    if sp is not None:
+        return sp
+    rel = pad_blocked_cells_array(
+        0, 0, half_width, half_height, margin, grid_step,
+        corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
+    sp = _rust_points_to_vertical_spans(rel)
+    sp.setflags(write=False)
+    if len(_PAD_SPANS_CACHE) >= _PAD_SPANS_CACHE_CAP:
+        _PAD_SPANS_CACHE.clear()
+    _PAD_SPANS_CACHE[key] = sp
+    return sp
 
 
 def _poly_sig(poly):
@@ -256,6 +296,8 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
     add_user_keepout_obstacles, and add_rule_area_keepout_obstacles."""
     bi = pcb_data.board_info
     bounds = tuple(bi.board_bounds) if bi.board_bounds else None
+    parent_bounds = (tuple(bi.parent_board_bounds)
+                     if getattr(bi, 'parent_board_bounds', None) else None)
     outline = _poly_sig(getattr(bi, 'board_outline', None))
     outlines = tuple(_poly_sig(o) for o in (getattr(bi, 'board_outlines', None) or ()))
     cutouts = tuple(_poly_sig(c) for c in (getattr(bi, 'board_cutouts', None) or ()))
@@ -305,7 +347,7 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
         (getattr(_rules, 'board_min', None) or {}).get('min_clearance', 0.0) or 0.0
     )
     return (
-        bounds, outline, outlines, cutouts, contours, keepouts, kz_sig,
+        bounds, parent_bounds, outline, outlines, cutouts, contours, keepouts, kz_sig,
         bool(getattr(config, 'keepout_enabled', True)),
         tuple(edge_pads),
         config.grid_step, layers,
@@ -325,7 +367,11 @@ def _stamp_edges_and_keepouts_cached(obstacles, pcb_data: PCBData,
                                      report, edge_key=None):
     """Run add_board_edge_obstacles + add_user_keepout_obstacles +
     add_rule_area_keepout_obstacles with an exact recorded-op replay cache."""
-    if isinstance(obstacles, _RungViaSink) or getattr(pcb_data, '_isolated_fill', False):
+    if (isinstance(obstacles, _RungViaSink)
+            or (edge_key is None
+                and getattr(pcb_data, '_isolated_fill', False)
+                and type(obstacles) is GridObstacleMap
+                and hasattr(obstacles, 'stamp_polygon_edge_band'))):
         report("board edge", 0, 0, force=True)
         add_board_edge_obstacles(obstacles, pcb_data, config, extra_clearance,
                                  progress=report)
@@ -370,7 +416,6 @@ def _build_or_clone_single_net_template(
     recorded stamps removed, or None to fall back to the normal build path.
     """
     if (excluded_nid == 0
-            or getattr(pcb_data, '_isolated_fill', False)
             or _rust_copper_geom_digest is None
             or _rust_tap_window_items_digest is None
             or len(pcb_data.pads_by_net) < 12
@@ -394,26 +439,34 @@ def _build_or_clone_single_net_template(
 
     edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
     copper_sig = _rust_copper_geom_digest(pcb_data.segments, pcb_data.vias)
+    if copper_sig is None:
+        return None
     _ps_parts = []
+    _win_val_fn = None
     for _nid, _ps in sorted(pcb_data.pads_by_net.items()):
         if not _ps:
             _ps_parts.append((_nid, 0))
         else:
-            _d = _rust_tap_window_items_digest(_ps, Pad, 2)
+            if _RUST_WIN_DIGEST_HAS_NESTED:
+                _d = _rust_tap_window_items_digest(_ps, Pad, 2, True)
+            else:
+                _d = _rust_tap_window_items_digest(_ps, Pad, 2)
             if _d is None:
-                # Exotic/custom/trapezoid pad declined by exact 37-field Rust
-                # digest: bypass template cache cleanly so full build runs.
-                return None
+                # Exact structural fallback for custom/trapezoid pad nets so
+                # boards with custom pads (e.g. USB-C shields) still hit template cache.
+                if _win_val_fn is None:
+                    from plane_pad_tap import _window_value as _win_val_fn
+                _d = tuple(_win_val_fn(_p) for _p in _ps)
             _ps_parts.append((_nid, _d))
     pads_sig = tuple(_ps_parts)
     bga_zones_sig = tuple(tuple(z[:4]) for z in (config.bga_exclusion_zones or ()))
-    nc_sig = _safe_dict_sig(net_clearances)
     hole_clr = resolve_hole_clearance(pcb_data, config)
     tpl_key = (
         copper_sig, pads_sig, edge_key, effective_clearance,
+        _obstacle_clearance(0),
         config.via_drill, config.hole_to_hole_clearance, hole_clr,
         config.bga_proximity_radius, config.bga_proximity_cost,
-        bga_zones_sig, nc_sig,
+        bga_zones_sig,
         defaults.DIAGONAL_MARGIN, defaults.NPTH_TO_TRACK_CLEARANCE,
         _safe_dict_sig(getattr(config, 'layer_widths', None)),
         _safe_dict_sig(getattr(config, 'layer_clearances', None)),
@@ -421,12 +474,36 @@ def _build_or_clone_single_net_template(
         _safe_dict_sig(getattr(config, 'track_clearances', None)),
     )
 
-    cache = getattr(pcb_data, '_base_map_template_cache', None)
-    if cache is None:
-        cache = pcb_data._base_map_template_cache = OrderedDict()
-
+    is_window = bool(getattr(pcb_data, '_isolated_fill', False))
+    cache = _BASE_MAP_WINDOW_TEMPLATE_CACHE if is_window else _BASE_MAP_TEMPLATE_CACHE
+    cache_cap = _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP if is_window else _BASE_MAP_TEMPLATE_CACHE_CAP
     entry = cache.get(tpl_key)
+    _diff_nids = ()
+    if entry is not None:
+        _c_nc = entry[4]
+        _all_c_nids = entry[5]
+        _check_nids = (set(_c_nc) | set(net_clearances)) & _all_c_nids
+        _diffs = []
+        for _dn in _check_nids:
+            if _dn == excluded_nid:
+                continue
+            if _c_nc.get(_dn, effective_clearance) != _obstacle_clearance(_dn):
+                _diffs.append(_dn)
+                if len(_diffs) > 4:
+                    break
+        if len(_diffs) > 4 or (_diffs and (excluded_nid in entry[2] or excluded_nid in entry[3])):
+            entry = None
+        else:
+            _diff_nids = tuple(_diffs)
     if entry is None:
+        # 2-touch admission filter: 1-shot copper_sigs / unique local windows
+        # skip heavy all-nets template recording & never evict hot templates.
+        if tpl_key not in _BASE_MAP_SEEN_KEYS:
+            while len(_BASE_MAP_SEEN_KEYS) >= _BASE_MAP_SEEN_KEYS_CAP:
+                _BASE_MAP_SEEN_KEYS.popitem(last=False)
+            _BASE_MAP_SEEN_KEYS[tpl_key] = None
+            return None
+        _BASE_MAP_SEEN_KEYS.move_to_end(tpl_key)
         # Build ALL-NETS dynamic obstacle map once, recording exact per-net stamps
         tpl_map = GridObstacleMap(num_layers)
         bga_prox_radius_grid = (coord.to_grid_dist(config.bga_proximity_radius)
@@ -654,28 +731,136 @@ def _build_or_clone_single_net_template(
             _nid: np.ascontiguousarray(np.concatenate(_rws))
             for _nid, _rws in _own_pad_via_rows.items() if _rws}
 
-        entry = (tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift)
-        while len(cache) >= 3:
+        all_source_nids = set(all_nids)
+        for _s in pcb_data.segments:
+            if _s.net_id != 0:
+                all_source_nids.add(_s.net_id)
+        for _v in pcb_data.vias:
+            if _v.net_id != 0:
+                all_source_nids.add(_v.net_id)
+        for _pnid, _pps in pcb_data.pads_by_net.items():
+            if _pnid != 0 and _pps:
+                all_source_nids.add(_pnid)
+        cached_nc_map = {
+            _nid: _obstacle_clearance(_nid)
+            for _nid in all_source_nids
+            if _obstacle_clearance(_nid) != effective_clearance
+        }
+        entry = (tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift,
+                 cached_nc_map, frozenset(all_source_nids))
+        while len(cache) >= cache_cap:
             cache.popitem(last=False)
         cache[tpl_key] = entry
     else:
         cache.move_to_end(tpl_key)
 
-    tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift = entry
+    tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift, _c_nc_unused, _all_nids_unused = entry
     out = tpl_map.clone()
-    rem = per_net_remove.get(excluded_nid)
-    if rem is not None:
-        cs_arr, vs_arr, cp_arr, vp_arr, ex_ops = rem
-        if cs_arr is not None and len(cs_arr):
-            out.remove_blocked_cell_spans_batch(cs_arr)
-        if vs_arr is not None and len(vs_arr):
-            out.remove_blocked_via_spans_batch(vs_arr)
-        if cp_arr is not None and len(cp_arr):
-            out.remove_blocked_cells_batch(cp_arr)
-        if vp_arr is not None and len(vp_arr):
-            out.remove_blocked_vias_batch(vp_arr)
-        if ex_ops:
-            _remove_recorded_ops(out, ex_ops)
+
+    def _unstamp_net(_nid_u):
+        _rem = per_net_remove.get(_nid_u)
+        if _rem is not None:
+            cs_arr, vs_arr, cp_arr, vp_arr, ex_ops = _rem
+            if cs_arr is not None and len(cs_arr):
+                out.remove_blocked_cell_spans_batch(cs_arr)
+            if vs_arr is not None and len(vs_arr):
+                out.remove_blocked_via_spans_batch(vs_arr)
+            if cp_arr is not None and len(cp_arr):
+                out.remove_blocked_cells_batch(cp_arr)
+            if vp_arr is not None and len(vp_arr):
+                out.remove_blocked_vias_batch(vp_arr)
+            if ex_ops:
+                _remove_recorded_ops(out, ex_ops)
+
+    _unstamp_net(excluded_nid)
+    if _diff_nids:
+        _diff_set = set(_diff_nids)
+        for _dn in _diff_nids:
+            _unstamp_net(_dn)
+        # Re-stamp the <=4 nets whose per-net clearance differed (e.g. net_rescue
+        # dropping the previous rescued net's entry from rung_clearances).
+        _d_seg_cells: Dict[int, list] = {}
+        _d_seg_vias: list = []
+        for _seg in pcb_data.segments:
+            if _seg.net_id not in _diff_set:
+                continue
+            _snid = _seg.net_id
+            _li = layer_map.get(_seg.layer)
+            if _li is None:
+                if _seg.layer.endswith('.Cu'):
+                    _sw = _seg.width if getattr(_seg, 'width', 0) > 0 else config.track_width
+                    _sc = config.layer_clearance(_seg.layer, _obstacle_clearance(_snid))
+                    _vb = config.via_size / 2 + _sw / 2 + _sc + extra_clearance
+                    _va = segment_blocked_spans(_seg.start_x, _seg.start_y, _seg.end_x, _seg.end_y, _vb, coord.grid_step)
+                    if len(_va):
+                        _d_seg_vias.append(_va)
+                continue
+            _rw = config.route_reserve_width(_seg.layer)
+            _sw = _seg.width if hasattr(_seg, 'width') and _seg.width > 0 else config.get_track_width(_seg.layer)
+            _sc = config.layer_clearance(_seg.layer, _obstacle_clearance(_snid))
+            _tc = config.track_obstacle_clearance(_snid, _sc)
+            _em = _rw / 2 + _sw / 2 + _tc + extra_clearance
+            _vb = config.via_size / 2 + _sw / 2 + _sc + extra_clearance
+            _ca = segment_blocked_spans(_seg.start_x, _seg.start_y, _seg.end_x, _seg.end_y, _em, coord.grid_step)
+            if len(_ca):
+                _d_seg_cells.setdefault(_li, []).append(_ca)
+            _va = segment_blocked_spans(_seg.start_x, _seg.start_y, _seg.end_x, _seg.end_y, _vb, coord.grid_step)
+            if len(_va):
+                _d_seg_vias.append(_va)
+        for _li, _arrs in sorted(_d_seg_cells.items()):
+            _sp = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
+            _rows = np.empty((len(_sp), 4), dtype=np.int32)
+            _rows[:, :3] = _sp
+            _rows[:, 3] = _li
+            out.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
+        if _d_seg_vias:
+            _vall = np.concatenate(_d_seg_vias) if len(_d_seg_vias) > 1 else _d_seg_vias[0]
+            out.add_blocked_via_spans_batch(np.ascontiguousarray(_vall.astype(np.int32)))
+        from check_drc import filled_graphic_shapes as _fgs_d
+        _filled_d = [sh for sh in _fgs_d(pcb_data) if sh.net_id in _diff_set]
+        if _filled_d:
+            _clip_d = getattr(pcb_data.board_info, 'board_bounds', None)
+            _fgc, _fgv = [], []
+            for _sh in _filled_d:
+                _vr = filled_graphic_interior_runs(pcb_data, coord, _sh, _clip_d)
+                if not len(_vr):
+                    continue
+                _li = layer_map.get(_sh.layer)
+                if _li is not None:
+                    _fgc.append(_interior_run_rows(_vr, _li))
+                _fgv.append(_vr)
+            if _fgc:
+                out.add_blocked_cell_spans_batch(np.concatenate(_fgc))
+            if _fgv:
+                out.add_blocked_via_spans_batch(np.concatenate(_fgv))
+        _d_vc: Dict[int, list] = {}
+        _d_vv: list = []
+        for _via in pcb_data.vias:
+            if _via.net_id not in _diff_set:
+                continue
+            _vs = _via.size if hasattr(_via, 'size') and _via.size > 0 else config.via_size
+            _vc = _obstacle_clearance(_via.net_id)
+            _vte = _via_track_expansion_per_layer(_vs, config, coord, _vc, extra_clearance)
+            _vvg = max(1.0, (_vs / 2 + config.via_size / 2 + config.stack_clearance(_vc)) * coord.inv_step)
+            _add_via_obstacle(out, _via, coord, num_layers, _vte, _vvg,
+                              diagonal_margin=defaults.DIAGONAL_MARGIN,
+                              routing_layers=config.layers, cell_sink=_d_vc, via_sink=_d_vv)
+        _flush_cell_sink(out, _d_vc)
+        _flush_via_sink(out, _d_vv)
+        _d_pc: Dict[int, list] = {}
+        _d_pv: list = []
+        for _dn in _diff_nids:
+            _co = _obstacle_clearance(_dn)
+            for _pad in pcb_data.pads_by_net.get(_dn, ()):
+                if pad_copper_polygons(_pad):
+                    _add_pad_obstacle(out, _pad, coord, layer_map, config,
+                                      extra_clearance, clearance_override=_co)
+                else:
+                    _add_pad_obstacle(out, _pad, coord, layer_map, config,
+                                      extra_clearance, clearance_override=_co,
+                                      cell_sink=_d_pc, via_sink=_d_pv)
+        _flush_cell_sink(out, _d_pc)
+        _flush_via_sink(out, _d_pv)
 
     pcb_data._net_tie_lift = {}
     pcb_data._net_tie_price = {}
@@ -954,7 +1139,37 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     _own_pad_rows: Dict[int, list] = {}
     _own_pad_via_rows: Dict[int, list] = {}
     _n_segs = len(pcb_data.segments)
-    for _seg_i, seg in enumerate(pcb_data.segments):
+    _seg_iter_indices = None
+    if (type(obstacles) is GridObstacleMap
+            and not _tie_corridors
+            and progress_callback is None
+            and hasattr(obstacles, 'stamp_segments_direct')):
+        _res_ws = [float(config.route_reserve_width(l)) for l in config.layers]
+        _trk_ws = [float(config.get_track_width(l)) for l in config.layers]
+        _lc_dict = getattr(config, 'layer_clearances', None) or None
+        _tc_dict = getattr(config, 'track_clearances', None) or None
+        _skipped_segs = obstacles.stamp_segments_direct(
+            pcb_data.segments,
+            list(nets_to_route_set),
+            list(config.layers),
+            _res_ws,
+            _trk_ws,
+            float(config.track_width),
+            float(config.clearance),
+            float(effective_clearance),
+            _lc_dict,
+            net_clearances if net_clearances else None,
+            _tc_dict,
+            float(extra_clearance),
+            float(config.via_size),
+            float(coord.grid_step),
+            float(GRID_TIE_EPS),
+            bool(_own_pad_nets),
+        )
+        _seg_iter_indices = _skipped_segs
+    for _seg_i, seg in (((_i, pcb_data.segments[_i]) for _i in _seg_iter_indices)
+                        if _seg_iter_indices is not None
+                        else enumerate(pcb_data.segments)):
         if (_seg_i & 511) == 0:
             _report("copper", _seg_i, _n_segs)
         if seg.net_id in nets_to_route_set:
@@ -1115,7 +1330,32 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     _via_cell_sink: Dict[int, list] = {}
     _via_via_sink: list = []
     _via_exp_cache: Dict[tuple, list] = {}
-    for _via_i, via in enumerate(pcb_data.vias):
+    _via_iter_indices = None
+    if (type(obstacles) is GridObstacleMap
+            and not _tie_corridors
+            and progress_callback is None
+            and hasattr(obstacles, 'stamp_vias_direct')):
+        _v_res_ws = [float(config.route_reserve_width(l)) for l in config.layers]
+        _v_lc = getattr(config, 'layer_clearances', None) or None
+        _v_mlc = max(_v_lc.values()) if _v_lc else None
+        _via_iter_indices = obstacles.stamp_vias_direct(
+            pcb_data.vias,
+            list(nets_to_route_set),
+            list(config.layers),
+            float(config.via_size),
+            _v_res_ws,
+            float(config.clearance),
+            float(effective_clearance),
+            _v_lc,
+            net_clearances if net_clearances else None,
+            float(_v_mlc) if _v_mlc is not None else None,
+            float(extra_clearance),
+            float(defaults.DIAGONAL_MARGIN),
+            float(coord.grid_step),
+        )
+    for _via_i, via in (((_i, pcb_data.vias[_i]) for _i in _via_iter_indices)
+                        if _via_iter_indices is not None
+                        else enumerate(pcb_data.vias)):
         if (_via_i & 255) == 0:
             _report("vias", _via_i, _n_vias)
         if via.net_id in nets_to_route_set:
@@ -1158,26 +1398,104 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     _n_pad_nets = len(pcb_data.pads_by_net)
     _pad_cell_sink: Dict[int, list] = {}
     _pad_via_sink: list = []
+    _use_pad_span_groups = (
+        type(obstacles) is GridObstacleMap
+        and _rust_points_to_vertical_spans is not None
+        and hasattr(obstacles, 'add_offset_span_groups')
+    )
+    _pad_span_groups: Dict[int, list] = {}
+    _pad_via_span_groups: list = []
+    _pad_exp_layers_cache: Dict[tuple, tuple] = {}
+    _cbuf_pad = coord.grid_step * 0.75 if extra_clearance > 0 else None
+    _cfg_layers_t = tuple(config.layers)
+    _has_layer_clr = bool(getattr(config, 'layer_clearances', None))
     for _pn_i, (net_id, pads) in enumerate(pcb_data.pads_by_net.items()):
         if (_pn_i & 63) == 0:
             _report("pads", _pn_i, _n_pad_nets)
         if net_id in nets_to_route_set:
             continue
+        _net_clr = _obstacle_clearance(net_id)
         for pad in pads:
             if id(pad) in _tie_partner_pad_ids:
                 _rec = _RecordingObstacles(obstacles)
                 _add_pad_obstacle(_rec, pad, coord, layer_map, config, extra_clearance,
-                                  clearance_override=_obstacle_clearance(net_id))
+                                  clearance_override=_net_clr)
                 if _rec.cell_batches:
                     _tie_recorded.append(('pad', id(pad), _rec.merged_cells()))
                 continue
+            if _use_pad_span_groups and not pad_copper_polygons(pad):
+                _pgx, _pgy = coord.to_grid(pad.global_x, pad.global_y)
+                _ox = pad.global_x - _pgx * coord.grid_step
+                _oy = pad.global_y - _pgy * coord.grid_step
+                _hw = pad.size_x * 0.5
+                _hh = pad.size_y * 0.5
+                _sh = pad.shape
+                if _sh == 'circle' or _sh == 'oval':
+                    _cr = _hw if _hw < _hh else _hh
+                elif _sh == 'roundrect':
+                    _cr = pad.roundrect_rratio * (pad.size_x if pad.size_x < pad.size_y else pad.size_y)
+                else:
+                    _cr = 0
+                _pl_key = tuple(pad.layers) if pad.layers else ()
+                _exp_info = _pad_exp_layers_cache.get(_pl_key)
+                if _exp_info is None:
+                    _el = expand_pad_layers(pad.layers, config.layers)
+                    _el_idxs = tuple((l, layer_map[l]) for l in _el if l in layer_map)
+                    _el_cu = tuple(l for l in _el if l.endswith('.Cu'))
+                    _exp_info = (_el_idxs, _el_cu)
+                    _pad_exp_layers_cache[_pl_key] = _exp_info
+                _el_idxs, _el_cu = _exp_info
+                _lc = getattr(pad, 'local_clearance', 0.0) or 0.0
+                _clr_eff = _lc if _lc > _net_clr else _net_clr
+                if not _has_layer_clr and _lc <= 0.0:
+                    if _el_idxs:
+                        _sp = _pad_blocked_spans_rel_cached(
+                            _hw, _hh, config.track_width * 0.5 + _clr_eff + extra_clearance,
+                            coord.grid_step, _cr, _cbuf_pad, _ox, _oy, pad.rect_rotation)
+                        if len(_sp):
+                            _grp = (_pgx, _pgy, _sp)
+                            for _, _li in _el_idxs:
+                                _pad_span_groups.setdefault(_li, []).append(_grp)
+                    if _el_cu:
+                        _vsp = _pad_blocked_spans_rel_cached(
+                            _hw, _hh, config.via_size * 0.5 + _clr_eff + extra_clearance,
+                            coord.grid_step, _cr, _cbuf_pad, _ox, _oy, pad.rect_rotation)
+                        if len(_vsp):
+                            _pad_via_span_groups.append((_pgx, _pgy, _vsp))
+                else:
+                    _cgroups: Dict[float, list] = {}
+                    for _ln, _li in _el_idxs:
+                        _rc = config.pad_override_clearance(
+                            config.layer_clearance(_ln, _clr_eff), pad)
+                        _cgroups.setdefault(_rc, []).append(_li)
+                    for _gc, _gidxs in _cgroups.items():
+                        _sp = _pad_blocked_spans_rel_cached(
+                            _hw, _hh, config.track_width * 0.5 + _gc + extra_clearance,
+                            coord.grid_step, _cr, _cbuf_pad, _ox, _oy, pad.rect_rotation)
+                        if len(_sp):
+                            _grp = (_pgx, _pgy, _sp)
+                            for _li in _gidxs:
+                                _pad_span_groups.setdefault(_li, []).append(_grp)
+                    if _el_cu:
+                        _vc = max(
+                            (config.pad_override_clearance(
+                                config.layer_clearance(_ln, _clr_eff), pad)
+                             for _ln in _el_cu),
+                            default=_clr_eff,
+                        )
+                        _vsp = _pad_blocked_spans_rel_cached(
+                            _hw, _hh, config.via_size * 0.5 + _vc + extra_clearance,
+                            coord.grid_step, _cr, _cbuf_pad, _ox, _oy, pad.rect_rotation)
+                        if len(_vsp):
+                            _pad_via_span_groups.append((_pgx, _pgy, _vsp))
+                continue
             _add_pad_obstacle(obstacles, pad, coord, layer_map, config, extra_clearance,
-                              clearance_override=_obstacle_clearance(net_id),
+                              clearance_override=_net_clr,
                               cell_sink=_pad_cell_sink, via_sink=_pad_via_sink)
-    # One Rust call per layer for every pad's track keep-out, one for the via
-    # keep-outs -- the segment loop above has done this since 2026-08-14; the
-    # pad loop was calling the batch API once PER PAD (measured on glasgow:
-    # 1,593 batch entries for 1,136 pads, per base build, 629 builds/route).
+    for _li, _grps in sorted(_pad_span_groups.items()):
+        obstacles.add_offset_span_groups(_grps, _li)
+    if _pad_via_span_groups:
+        obstacles.add_via_offset_span_groups(_pad_via_span_groups)
     _flush_cell_sink(obstacles, _pad_cell_sink)
     _flush_via_sink(obstacles, _pad_via_sink)
 
@@ -2607,6 +2925,13 @@ def _add_rectangular_edge_obstacles(obstacles: GridObstacleMap, coord: GridCoord
     # scalar used, including the & 0xFFFFFFFF wrap), and two _batch calls.
     # The static bitmaps are idempotent sets, so equal cell sets = equal
     # state, regardless of add order.
+    if type(obstacles) is GridObstacleMap and hasattr(obstacles, 'stamp_rect_edge_band'):
+        obstacles.stamp_rect_edge_band(
+            int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+            int(track_expand), int(via_expand), int(edge_expand),
+            _le if _le else None,
+        )
+        return
     _le_packed = {li: np.sort(np.fromiter(s, dtype=np.int64, count=len(s)))
                   for li, s in _le.items() if s}
 
@@ -2673,6 +2998,17 @@ def _add_polygon_edge_obstacles(obstacles: GridObstacleMap, polygons,
     """
     if polygons and isinstance(polygons[0], tuple):
         polygons = [polygons]
+    if (type(obstacles) is GridObstacleMap
+            and hasattr(obstacles, 'stamp_polygon_edge_band')):
+        rings_f = [[(float(pt[0]), float(pt[1])) for pt in poly] for poly in polygons]
+        obstacles.stamp_polygon_edge_band(
+            rings_f, float(coord.grid_step),
+            float(track_edge_clearance), float(via_edge_clearance),
+            int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+            int(track_expand), int(via_expand),
+            layer_exempt if layer_exempt else None,
+        )
+        return
     grid_margin = max(track_expand, via_expand) + 5
 
     gx_lo = gmin_x - grid_margin
@@ -2808,6 +3144,17 @@ def block_via_cells_near_drills(obstacles: GridObstacleMap,
         grid_step: grid resolution (mm)
     """
     if hole_to_hole_clearance <= 0:
+        return
+    if (_rust_drill_via_spans is not None
+            and hasattr(obstacles, 'add_blocked_via_spans_batch')):
+        holes_list = list(drill_holes)
+        if not holes_list:
+            return
+        spans = _rust_drill_via_spans(
+            holes_list, float(via_drill), float(hole_to_hole_clearance),
+            float(grid_step), float(GRID_TIE_EPS))
+        if len(spans):
+            obstacles.add_blocked_via_spans_batch(spans)
         return
     coord = GridCoord(grid_step)
     chunks = []

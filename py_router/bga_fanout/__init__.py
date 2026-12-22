@@ -2338,51 +2338,89 @@ def _surface_gap_escape(footprint, pcb_data, tracks, vias_to_add,
     tw2 = track_width / 2.0
     eps = 1e-6
 
+    # Conservative broad-phase prefilter around the BGA escape zone
+    _pad_margin = max(exit_margin, 0.5) + max(px, py) + tw2 + clearance + 1.0
+    _bx0, _bx1 = minx - _pad_margin, maxx + _pad_margin
+    _by0, _by1 = miny - _pad_margin, maxy + _pad_margin
+    _near_pads = []
+    for fp2 in pcb_data.footprints.values():
+        for p in fp2.pads:
+            need_half = (max(p.size_x, p.size_y) * 0.5
+                         if p.pad_type != 'np_thru_hole'
+                         else p.drill * 0.5)
+            cl = max(clearance, p.local_clearance or 0.0)
+            hx = p.hole_x if p.hole_x is not None else p.global_x
+            hy = p.hole_y if p.hole_y is not None else p.global_y
+            cx = p.global_x if p.pad_type != 'np_thru_hole' else hx
+            cy = p.global_y if p.pad_type != 'np_thru_hole' else hy
+            r_lim = need_half + tw2 + cl
+            if (cx + r_lim >= _bx0 and cx - r_lim <= _bx1
+                    and cy + r_lim >= _by0 and cy - r_lim <= _by1):
+                _near_pads.append((p, p.net_id, p.drill > 0, tuple(p.layers or ()), cx, cy, r_lim - eps))
+    _near_vias = []
+    for v in pcb_data.vias:
+        r_lim = v.size * 0.5 + tw2 + clearance
+        if (v.x + r_lim >= _bx0 and v.x - r_lim <= _bx1
+                and v.y + r_lim >= _by0 and v.y - r_lim <= _by1):
+            _near_vias.append((v.net_id, v.x, v.y, r_lim - eps))
+    _near_segs_by_lay = {}
+    for s in pcb_data.segments:
+        r_lim = s.width * 0.5 + tw2 + clearance
+        sx0 = s.start_x if s.start_x < s.end_x else s.end_x
+        sx1 = s.end_x if s.start_x < s.end_x else s.start_x
+        sy0 = s.start_y if s.start_y < s.end_y else s.end_y
+        sy1 = s.end_y if s.start_y < s.end_y else s.start_y
+        if (sx1 + r_lim >= _bx0 and sx0 - r_lim <= _bx1
+                and sy1 + r_lim >= _by0 and sy0 - r_lim <= _by1):
+            _near_segs_by_lay.setdefault(s.layer, []).append(
+                (s.net_id, s.start_x, s.start_y, s.end_x, s.end_y,
+                 sx0 - r_lim, sx1 + r_lim, sy0 - r_lim, sy1 + r_lim, r_lim - eps))
+
     def _seg_clear(ax, ay, bx, by, net_id, lay, skip_pad):
         """Exact clearance check of candidate segment AB (width track_width,
         layer lay) against every foreign pad / track / via, committed write
         lists included. Returns True if legal at `clearance`."""
-        # Pads: same-layer SMD + all plated/NPTH holes.
-        for fp2 in pcb_data.footprints.values():
-            for p in fp2.pads:
-                if p is skip_pad or p.net_id == net_id and p.net_id != 0:
-                    continue
-                on_layer = (p.drill > 0) or (lay in (p.layers or ()))
-                if not on_layer:
-                    continue
-                need_half = (max(p.size_x, p.size_y) / 2.0
-                             if p.pad_type != 'np_thru_hole'
-                             else p.drill / 2.0)
-                cl = max(clearance, p.local_clearance or 0.0)
-                hx = p.hole_x if p.hole_x is not None else p.global_x
-                hy = p.hole_y if p.hole_y is not None else p.global_y
-                cx = p.global_x if p.pad_type != 'np_thru_hole' else hx
-                cy = p.global_y if p.pad_type != 'np_thru_hole' else hy
-                if _p2s(cx, cy, ax, ay, bx, by) < need_half + tw2 + cl - eps:
-                    return False
-        # Vias: board + this call's write list (through barrels, all layers).
-        for v in pcb_data.vias:
-            if v.net_id == net_id:
+        sminx = ax if ax < bx else bx
+        smaxx = bx if ax < bx else ax
+        sminy = ay if ay < by else by
+        smaxy = by if ay < by else ay
+        for p, pnid, has_drill, players, cx, cy, thr in _near_pads:
+            if p is skip_pad or (pnid == net_id and pnid != 0):
                 continue
-            if _p2s(v.x, v.y, ax, ay, bx, by) < v.size / 2.0 + tw2 + clearance - eps:
+            if not (has_drill or lay in players):
+                continue
+            if cx + thr < sminx or cx - thr > smaxx or cy + thr < sminy or cy - thr > smaxy:
+                continue
+            if _p2s(cx, cy, ax, ay, bx, by) < thr:
+                return False
+        for vnid, vx, vy, thr in _near_vias:
+            if vnid == net_id:
+                continue
+            if vx + thr < sminx or vx - thr > smaxx or vy + thr < sminy or vy - thr > smaxy:
+                continue
+            if _p2s(vx, vy, ax, ay, bx, by) < thr:
                 return False
         for v in vias_to_add:
             if v['net_id'] == net_id:
                 continue
-            if _p2s(v['x'], v['y'], ax, ay, bx, by) < v['size'] / 2.0 + tw2 + clearance - eps:
-                return False
-        # Tracks: board + write list, same layer only.
-        for s in pcb_data.segments:
-            if s.net_id == net_id or s.layer != lay:
+            thr = v['size'] * 0.5 + tw2 + clearance - eps
+            vx, vy = v['x'], v['y']
+            if vx + thr < sminx or vx - thr > smaxx or vy + thr < sminy or vy - thr > smaxy:
                 continue
-            if _s2s(ax, ay, bx, by, s.start_x, s.start_y,
-                    s.end_x, s.end_y) < s.width / 2.0 + tw2 + clearance - eps:
+            if _p2s(vx, vy, ax, ay, bx, by) < thr:
+                return False
+        for snid, sx1, sy1, sx2, sy2, ex0, ex1, ey0, ey1, thr in _near_segs_by_lay.get(lay, ()):
+            if snid == net_id:
+                continue
+            if ex1 < sminx or ex0 > smaxx or ey1 < sminy or ey0 > smaxy:
+                continue
+            if _s2s(ax, ay, bx, by, sx1, sy1, sx2, sy2) < thr:
                 return False
         for t in tracks:
             if t['net_id'] == net_id or t['layer'] != lay:
                 continue
             if _s2s(ax, ay, bx, by, t['start'][0], t['start'][1],
-                    t['end'][0], t['end'][1]) < t['width'] / 2.0 + tw2 + clearance - eps:
+                    t['end'][0], t['end'][1]) < t['width'] * 0.5 + tw2 + clearance - eps:
                 return False
         return True
 
@@ -3167,15 +3205,23 @@ def _generate_bga_fanout_core(footprint: Footprint,
         # route) are the existing check_for_previous machinery's business.
         _ball_pts: Dict[int, List[Tuple[float, float]]] = {}
         for _p in footprint.pads:
-            if _p.net_id:
+            if _p.net_id and _p.net_id not in _nc_ids and _p.net_name not in _pair_nets:
                 _ball_pts.setdefault(_p.net_id, []).append((_p.global_x, _p.global_y))
         _prefanned: Set[int] = set()
-        for _s in pcb_data.segments:
-            for (_px, _py) in _ball_pts.get(_s.net_id, ()):
-                if ((abs(_s.start_x - _px) < 0.05 and abs(_s.start_y - _py) < 0.05)
-                        or (abs(_s.end_x - _px) < 0.05 and abs(_s.end_y - _py) < 0.05)):
-                    _prefanned.add(_s.net_id)
-                    break
+        if _ball_pts:
+            for _s in pcb_data.segments:
+                _snid = _s.net_id
+                if _snid in _prefanned:
+                    continue
+                _pts = _ball_pts.get(_snid)
+                if not _pts:
+                    continue
+                _sx, _sy, _ex, _ey = _s.start_x, _s.start_y, _s.end_x, _s.end_y
+                for (_px, _py) in _pts:
+                    if ((abs(_sx - _px) < 0.05 and abs(_sy - _py) < 0.05)
+                            or (abs(_ex - _px) < 0.05 and abs(_ey - _py) < 0.05)):
+                        _prefanned.add(_snid)
+                        break
         # PLANE nets are not escape candidates. A net with >= plane_min_pads
         # balls on this footprint (or an excluded net that owns a pour) is
         # served by the plane-drop pass -- it taps the plane with a via per
@@ -3560,8 +3606,34 @@ def _generate_bga_fanout_core(footprint: Footprint,
     # Sanity-check pad geometry before escaping (see qfn_fanout): overlapping
     # same-footprint pads mean the pad rotation/size is modelled wrong.
     from check_pads import find_pad_overlaps
+    _ov_cache = getattr(pcb_data, '_bga_pad_overlap_cache', None)
+    if _ov_cache is None:
+        _ov_cache = {}
+        pcb_data._bga_pad_overlap_cache = _ov_cache
+    _has_poly_pad = any(
+        getattr(p, 'polygons', None) or getattr(p, 'trapezoid_layer_specs', None)
+        or getattr(p, 'trapezoid_polygons', None)
+        for p in footprint.pads
+    )
+    _ov_sig = None if _has_poly_pad else (
+        footprint.reference,
+        tuple((p.global_x, p.global_y, p.size_x, p.size_y, p.shape,
+               getattr(p, 'roundrect_rratio', 0.0), getattr(p, 'drill', 0.0),
+               getattr(p, 'pad_type', ''),
+               getattr(p, 'rect_rotation', 0.0), getattr(p, 'rotation', 0.0),
+               tuple(p.layers or ()))
+              for p in footprint.pads),
+    )
+    _ov_hit = _ov_cache.get(_ov_sig) if _ov_sig is not None else None
     try:
-        _ov = find_pad_overlaps(pcb_data, component=footprint.reference)
+        if _ov_hit is not None:
+            _ov = _ov_hit
+        else:
+            _ov = find_pad_overlaps(pcb_data, component=footprint.reference)
+            if len(_ov_cache) >= 64:
+                _ov_cache.clear()
+            if _ov_sig is not None:
+                _ov_cache[_ov_sig] = _ov
     except Exception as _exc:                                # noqa: BLE001
         # #1111: the check measures a custom pad's copper with shapely now;
         # a geometry failure on one odd pad must not abort a fanout over

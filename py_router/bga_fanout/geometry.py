@@ -60,16 +60,23 @@ def via_clears_pad_rects(x: float, y: float, v_half: float, clearance: float,
     bbox under-covered a ROTATED pad's protruding corners, passing via sites
     whose ring grazed the real copper."""
     from routing_utils import point_to_pad_rect_dist
+    need = v_half + clearance - 1e-9
     for p in pads:
         # Custom-shape pads: measure to the REAL polygon copper, not the
         # symmetric bbox rect, which for an off-centre outline (meander antenna,
         # comb pad) reports a false graze metres from any copper (#232 class).
         if getattr(p, 'shape', None) == 'custom' and getattr(p, 'polygons', None):
             from check_drc import _point_to_polys_distance
-            if _point_to_polys_distance(x, y, p.polygons) < v_half + clearance - 1e-9:
+            if _point_to_polys_distance(x, y, p.polygons) < need:
                 return False
-        elif point_to_pad_rect_dist(x, y, p) < v_half + clearance - 1e-9:
-            return False
+        else:
+            # Exact conservative broad-phase reject: hypot(sx/2, sy/2) <= (sx + sy)/2
+            # for every rotation angle.
+            rmax = (p.size_x + p.size_y) * 0.5 + need
+            if abs(x - p.global_x) > rmax or abs(y - p.global_y) > rmax:
+                continue
+            if point_to_pad_rect_dist(x, y, p) < need:
+                return False
     return True
 
 

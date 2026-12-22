@@ -117,6 +117,149 @@ def _seg_hits_pad(x1, y1, x2, y2, pad, samples=16, margin: float = 0.0) -> bool:
     return False
 
 
+try:
+    from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    from kicad_parser import Pad as _PadClass
+    try:
+        _rust_tap_window_items_digest([], _PadClass, 2, True)
+        _RUST_WIN_DIGEST_HAS_NESTED = True
+    except TypeError:
+        _RUST_WIN_DIGEST_HAS_NESTED = False
+except Exception:
+    _rust_tap_window_items_digest = None
+    _PadClass = None
+    _RUST_WIN_DIGEST_HAS_NESTED = False
+
+_FOREIGN_PAD_INDEX_CACHE: Dict[tuple, tuple] = {}
+_FOREIGN_PAD_INDEX_CAP = 32
+_FPAD_CELL_MM = 4.0
+
+
+def _pad_expanded_bbox(pad, margin: float) -> Tuple[float, float, float, float]:
+    """Conservative clearance-expanded global AABB for broad-phase culling.
+
+    For rotated rects, expands local half-extents BEFORE rotating; for custom
+    pads, bounds the actual polygon vertices expanded outward by `margin`.
+    Adds a small outward epsilon so broad-phase never misses a boundary hit;
+    `_seg_hits_pad` still decides every surviving candidate identically.
+    """
+    eps = 1e-6
+    polys = getattr(pad, 'polygons', None) if getattr(pad, 'shape', None) == 'custom' else None
+    if polys:
+        xs = [pt[0] for poly in polys for pt in poly]
+        ys = [pt[1] for poly in polys for pt in poly]
+        if xs and ys:
+            pad_m = margin + eps
+            return (min(xs) - pad_m, max(xs) + pad_m, min(ys) - pad_m, max(ys) + pad_m)
+    hx = pad.size_x * 0.5 + margin + eps
+    hy = pad.size_y * 0.5 + margin + eps
+    rr = getattr(pad, 'rect_rotation', 0.0) or 0.0
+    if rr:
+        rad = math.radians(rr)
+        c = abs(math.cos(rad))
+        s = abs(math.sin(rad))
+        ex = hx * c + hy * s
+        ey = hx * s + hy * c
+    else:
+        ex, ey = hx, hy
+    px, py = pad.global_x, pad.global_y
+    return (px - ex, px + ex, py - ey, py + ey)
+
+
+def _get_foreign_pad_grid(foreign_pads, margin: float):
+    """Return cached spatial index over `foreign_pads` for `margin`."""
+    n = len(foreign_pads)
+    if n < 16:
+        return None
+    d = None
+    if _rust_tap_window_items_digest is not None and _PadClass is not None and isinstance(foreign_pads, list):
+        if _RUST_WIN_DIGEST_HAS_NESTED:
+            d = _rust_tap_window_items_digest(foreign_pads, _PadClass, 2, True)
+        else:
+            d = _rust_tap_window_items_digest(foreign_pads, _PadClass, 2)
+    if d is not None:
+        sig = ('rs', d, float(margin))
+    else:
+        sig = ('py', tuple(
+            (p.global_x, p.global_y, p.size_x, p.size_y,
+             getattr(p, 'shape', None), getattr(p, 'rotation', 0.0),
+             getattr(p, 'rect_rotation', 0.0), getattr(p, 'drill', 0.0),
+             getattr(p, 'pad_type', None), p.net_id,
+             tuple(p.layers or ()),
+             tuple(tuple((pt[0], pt[1]) for pt in poly)
+                   for poly in (getattr(p, 'polygons', None) or ())))
+            for p in foreign_pads
+        ), float(margin))
+    hit = _FOREIGN_PAD_INDEX_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    inv = 1.0 / _FPAD_CELL_MM
+    # Per-layer dict of cell -> list[(minx, maxx, miny, maxy, net_id, pad_idx)]
+    # storing indices into `foreign_pads` (never raw Pad object refs, so later
+    # mutations to old Pad objects can never poison a structural-key cache hit).
+    by_layer: Dict[Optional[str], Dict[Tuple[int, int], list]] = {}
+    for idx, pad in enumerate(foreign_pads):
+        minx, maxx, miny, maxy = _pad_expanded_bbox(pad, margin)
+        rec = (minx, maxx, miny, maxy, pad.net_id, idx)
+        cx0 = int(math.floor(minx * inv))
+        cx1 = int(math.floor(maxx * inv))
+        cy0 = int(math.floor(miny * inv))
+        cy1 = int(math.floor(maxy * inv))
+        if pad.drill > 0:
+            grid_map = by_layer.setdefault(None, {})
+            for cx in range(cx0, cx1 + 1):
+                for cy in range(cy0, cy1 + 1):
+                    grid_map.setdefault((cx, cy), []).append(rec)
+        else:
+            for lname in (pad.layers or ()):
+                grid_map = by_layer.setdefault(lname, {})
+                for cx in range(cx0, cx1 + 1):
+                    for cy in range(cy0, cy1 + 1):
+                        grid_map.setdefault((cx, cy), []).append(rec)
+    if len(_FOREIGN_PAD_INDEX_CACHE) >= _FOREIGN_PAD_INDEX_CAP:
+        _FOREIGN_PAD_INDEX_CACHE.clear()
+    _FOREIGN_PAD_INDEX_CACHE[sig] = by_layer
+    return by_layer
+
+
+def _seg_clear_of_foreign_pads_indexed(x1: float, y1: float, x2: float, y2: float,
+                                       layer: str, net_id: int, foreign_pads,
+                                       by_layer: dict, margin: float) -> bool:
+    sminx = x1 if x1 < x2 else x2
+    smaxx = x2 if x1 < x2 else x1
+    sminy = y1 if y1 < y2 else y2
+    smaxy = y2 if y1 < y2 else y1
+    inv = 1.0 / _FPAD_CELL_MM
+    cx0 = int(math.floor(sminx * inv))
+    cx1 = int(math.floor(smaxx * inv))
+    cy0 = int(math.floor(sminy * inv))
+    cy1 = int(math.floor(smaxy * inv))
+    seen = None
+    for gmap in (by_layer.get(layer), by_layer.get(None)):
+        if not gmap:
+            continue
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                bucket = gmap.get((cx, cy))
+                if not bucket:
+                    continue
+                for minx, maxx, miny, maxy, pnid, pidx in bucket:
+                    if pnid == net_id:
+                        continue
+                    if smaxx < minx or sminx > maxx or smaxy < miny or sminy > maxy:
+                        continue
+                    if cx0 != cx1 or cy0 != cy1:
+                        if seen is None:
+                            seen = {pidx}
+                        elif pidx in seen:
+                            continue
+                        else:
+                            seen.add(pidx)
+                    if _seg_hits_pad(x1, y1, x2, y2, foreign_pads[pidx], margin=margin):
+                        return False
+    return True
+
+
 def segments_clear_of_foreign_pads(segments: List[Dict], layer: str, net_id: int,
                                    foreign_pads, layer_map: Dict[str, int],
                                    margin: float = 0.0) -> bool:
@@ -126,6 +269,15 @@ def segments_clear_of_foreign_pads(segments: List[Dict], layer: str, net_id: int
     clearance test; default 0.0 preserves the true-short semantics.
     """
     if not foreign_pads:
+        return True
+    by_layer = _get_foreign_pad_grid(foreign_pads, margin) if isinstance(foreign_pads, (list, tuple)) else None
+    if by_layer is not None:
+        for seg in segments:
+            (x1, y1) = seg['start']
+            (x2, y2) = seg['end']
+            if not _seg_clear_of_foreign_pads_indexed(
+                    x1, y1, x2, y2, layer, net_id, foreign_pads, by_layer, margin):
+                return False
         return True
     for seg in segments:
         (x1, y1) = seg['start']
@@ -316,19 +468,10 @@ def route_clear_of_foreign_pads(route: 'FanoutRoute',
     """
     if not foreign_pads:
         return True
-    layer = route.layer
-    for seg in route_segments(route):
-        (x1, y1) = seg['start']
-        (x2, y2) = seg['end']
-        for pad in foreign_pads:
-            if pad.net_id == route.net_id:
-                continue  # same net - allowed to touch
-            th = pad.drill > 0
-            if not th and layer not in (pad.layers or []):
-                continue
-            if _seg_hits_pad(x1, y1, x2, y2, pad, margin=margin):
-                return False
-    return True
+    return segments_clear_of_foreign_pads(
+        route_segments(route), route.layer, route.net_id,
+        foreign_pads, layer_map, margin=margin)
+
 
 
 def try_reroute_single_ended(route: 'FanoutRoute',

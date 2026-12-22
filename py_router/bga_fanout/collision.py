@@ -134,21 +134,74 @@ def find_colliding_pairs(tracks: List[Dict], min_spacing: float) -> Set[str]:
         m = len(idx_list)
         if m < 2:
             continue
-        idxs = np.array(idx_list)  # ascending -> idxs[ii] < idxs[jj] for ii<jj
-        ii, jj = np.triu_indices(m, k=1)
-        a = idxs[ii]
-        b = idxs[jj]
+        idxs = np.array(idx_list, dtype=np.int64)  # ascending -> idxs[ii] < idxs[jj] for ii<jj
+        new_pos = np.nonzero(~existing[idxs])[0]
+        if new_pos.size == 0:
+            continue
+        # Only pairs (idxs[p], idxs[q]) with p < q and ~existing[idxs[p]] can fire.
+        # Avoid allocating O(E^2) existing-vs-existing pairs!
+        cand_a = []
+        cand_b = []
+        # Fast path when all non-existing tracks precede existing tracks (normal tracks + existing_tracks)
+        n_new = int(new_pos.size)
+        all_new_first = (int(new_pos[-1]) == n_new - 1)
+        if all_new_first:
+            if n_new >= 2:
+                ii, jj = np.triu_indices(n_new, k=1)
+                a1 = idxs[ii]
+                b1 = idxs[jj]
+                m1 = (nets[a1] != nets[b1])
+                m1 &= ~((pair_codes[a1] >= 0) & (pair_codes[a1] == pair_codes[b1]))
+                m1 &= (xmax[a1] >= xmin[b1] - min_spacing) & (xmax[b1] >= xmin[a1] - min_spacing)
+                m1 &= (ymax[a1] >= ymin[b1] - min_spacing) & (ymax[b1] >= ymin[a1] - min_spacing)
+                s1 = np.nonzero(m1)[0]
+                if s1.size:
+                    cand_a.extend(a1[s1].tolist())
+                    cand_b.extend(b1[s1].tolist())
+            if n_new < m:
+                new_i = idxs[:n_new]
+                ex_i = idxs[n_new:]
+                # Coarse bbox prefilter against union of all new tracks on this layer
+                gminx = float(xmin[new_i].min()) - min_spacing
+                gmaxx = float(xmax[new_i].max()) + min_spacing
+                gminy = float(ymin[new_i].min()) - min_spacing
+                gmaxy = float(ymax[new_i].max()) + min_spacing
+                ex_near = ex_i[(xmax[ex_i] >= gminx) & (xmin[ex_i] <= gmaxx)
+                               & (ymax[ex_i] >= gminy) & (ymin[ex_i] <= gmaxy)]
+                if ex_near.size:
+                    for i_idx in new_i.tolist():
+                        ni = nets[i_idx]
+                        pi = pair_codes[i_idx]
+                        m2 = (nets[ex_near] != ni)
+                        if pi >= 0:
+                            m2 &= (pair_codes[ex_near] != pi)
+                        m2 &= (xmax[i_idx] >= xmin[ex_near] - min_spacing) & (xmax[ex_near] >= xmin[i_idx] - min_spacing)
+                        m2 &= (ymax[i_idx] >= ymin[ex_near] - min_spacing) & (ymax[ex_near] >= ymin[i_idx] - min_spacing)
+                        s2 = np.nonzero(m2)[0]
+                        if s2.size:
+                            for j_idx in ex_near[s2].tolist():
+                                cand_a.append(i_idx)
+                                cand_b.append(j_idx)
+        else:
+            for p_pos in new_pos.tolist():
+                if p_pos + 1 >= m:
+                    continue
+                i_idx = int(idxs[p_pos])
+                rest = idxs[p_pos + 1:]
+                ni = nets[i_idx]
+                pi = pair_codes[i_idx]
+                m2 = (nets[rest] != ni)
+                if pi >= 0:
+                    m2 &= (pair_codes[rest] != pi)
+                m2 &= (xmax[i_idx] >= xmin[rest] - min_spacing) & (xmax[rest] >= xmin[i_idx] - min_spacing)
+                m2 &= (ymax[i_idx] >= ymin[rest] - min_spacing) & (ymax[rest] >= ymin[i_idx] - min_spacing)
+                s2 = np.nonzero(m2)[0]
+                if s2.size:
+                    for j_idx in rest[s2].tolist():
+                        cand_a.append(i_idx)
+                        cand_b.append(j_idx)
 
-        mask = ~existing[a]
-        mask &= nets[a] != nets[b]
-        same_pair = (pair_codes[a] >= 0) & (pair_codes[a] == pair_codes[b])
-        mask &= ~same_pair
-        # Clearance-inflated bbox overlap (necessary condition for a collision).
-        mask &= (xmax[a] >= xmin[b] - min_spacing) & (xmax[b] >= xmin[a] - min_spacing)
-        mask &= (ymax[a] >= ymin[b] - min_spacing) & (ymax[b] >= ymin[a] - min_spacing)
-
-        sel = np.nonzero(mask)[0]
-        for i, j in zip(a[sel].tolist(), b[sel].tolist()):
+        for i, j in zip(cand_a, cand_b):
             t1 = tracks[i]
             t2 = tracks[j]
             if check_segment_collision(t1['start'], t1['end'],

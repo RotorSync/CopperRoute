@@ -6773,6 +6773,31 @@ def _iter_zone_blocks(content: str):
     # (body, in_footprint): >= 2 tabs (or a deep space indent in legacy
     # space-indented files) marks a footprint-nested zone. Footprint-zone
     # polygon points are stored in BOARD coordinates, so no transform applies.
+    memo = _PARSE_MEMO
+    if memo is not None:
+        zmap = memo.get('zone_blocks')
+        if zmap is None:
+            zmap = memo['zone_blocks'] = {}
+        cid = id(content)
+        spans = zmap.get(cid)
+        if spans is None:
+            memo['live'][cid] = content
+            zone_start_pattern = r'\r?\n([\t ]*)\(zone(?=[\s(])'
+            spans = []
+            for start_match in re.finditer(zone_start_pattern, content):
+                indent = start_match.group(1)
+                in_footprint = indent.count('\t') >= 2 or \
+                    ('\t' not in indent and len(indent) >= 4)
+                open_idx = content.index('(', start_match.start())
+                zone_end = find_matching_paren(content, open_idx) - 1
+                body_start = open_idx + len('(zone')
+                if zone_end <= body_start:
+                    continue
+                spans.append((body_start, zone_end, in_footprint))
+            zmap[cid] = spans
+        for body_start, zone_end, in_footprint in spans:
+            yield content[body_start:zone_end], in_footprint
+        return
     zone_start_pattern = r'\r?\n([\t ]*)\(zone(?=[\s(])'
     for start_match in re.finditer(zone_start_pattern, content):
         indent = start_match.group(1)
@@ -7553,7 +7578,7 @@ def parse_kicad_pcb(filepath: str, guide_layer: str = "User.1",
     global _PARSE_MEMO
     outer = _PARSE_MEMO is None
     if outer:
-        _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}}
+        _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
     try:
         return _parse_kicad_pcb(filepath, guide_layer, keepout_layer)
     finally:

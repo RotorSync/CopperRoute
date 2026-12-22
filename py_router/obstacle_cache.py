@@ -818,6 +818,9 @@ def _cached_net_items_index(pcb_data: PCBData) -> Dict[int, _NetItems]:
     vias = pcb_data.vias
     if _fast_copper_list_digest is not None:
         digest = _fast_copper_list_digest(segs, vias)
+        if digest is None:
+            pcb_data._obs_net_items_cache = None
+            return _index_net_items(pcb_data)
     else:
         digest = (sum(map(id, segs)), sum(map(id, vias)))
     sig = (len(segs), len(vias), id(segs), id(vias),
