@@ -1740,6 +1740,12 @@ impl GridSearch {
             } else {
                 None
             };
+            let cur_bga_col_tile = if has_lprox {
+                obstacles.bga_ball_column_tile(p_tx, p_ty)
+            } else {
+                None
+            };
+            let bga_exempt_net = obstacles.bga_ball_exempt_net;
             let has_lane_price = !router.lane_path.is_empty();
             let cur_attr_tile = if self.has_vert_attr && self.has_attr_field && !self.has_bga
                 && cur_layer_u < obstacles.attraction_field.len()
@@ -1914,9 +1920,19 @@ impl GridSearch {
                 let layer_prox = if !has_lprox {
                     0
                 } else if same_ptile {
-                    cur_lprox_tile
+                    let mut lp = cur_lprox_tile
                         .map_or(0, |t| t[p_slot])
-                        .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]))
+                        .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
+                    if let Some(bt) = cur_bga_col_tile {
+                        let bc = bt[p_slot];
+                        if bc.cost > 0
+                            && bc.owner_net != bga_exempt_net
+                            && cur_layer_u != (bc.pad_layer as usize)
+                        {
+                            lp = lp.max(bc.cost);
+                        }
+                    }
+                    lp
                 } else {
                     obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
                 };
@@ -3621,6 +3637,10 @@ impl GridRouter {
                     let cur_base_lprox_tile = if has_lprox {
                         obstacles.base_layer_proximity_tile(cur_layer_u, p_tx, p_ty)
                     } else { None };
+                    let cur_bga_col_tile = if has_lprox {
+                        obstacles.bga_ball_column_tile(p_tx, p_ty)
+                    } else { None };
+                    let bga_exempt_net = obstacles.bga_ball_exempt_net;
                     let cur_attr_tile = if has_vert_attr && has_attr_field && !has_bga && cur_layer_u < obstacles.attraction_field.len() {
                         obstacles.attraction_field[cur_layer_u].tile_slice(p_tx, p_ty)
                     } else { None };
@@ -3720,7 +3740,17 @@ impl GridRouter {
                         let layer_prox = if !has_lprox {
                             0
                         } else if same_ptile {
-                            cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]))
+                            let mut lp = cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
+                            if let Some(bt) = cur_bga_col_tile {
+                                let bc = bt[p_slot];
+                                if bc.cost > 0
+                                    && bc.owner_net != bga_exempt_net
+                                    && cur_layer_u != (bc.pad_layer as usize)
+                                {
+                                    lp = lp.max(bc.cost);
+                                }
+                            }
+                            lp
                         } else {
                             obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
                         };

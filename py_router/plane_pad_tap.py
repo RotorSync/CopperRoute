@@ -851,11 +851,45 @@ _VIA_FIELD_COUNT = 13
 _PAD_PUBLIC_FIELD_COUNT = 37
 
 
+_SCALAR_EXACT_TYPES = frozenset((int, float, str, bool, bytes, type(None)))
+
+
 def _window_value(value):
     """Immutable snapshot of map inputs, excluding derived object caches."""
-    if value is None or isinstance(value, (int, float, str, bytes)) or callable(value):
-        return value
     t = type(value)
+    if t in _SCALAR_EXACT_TYPES:
+        return value
+    if t is tuple:
+        if not value:
+            return ()
+        _st = _SCALAR_EXACT_TYPES
+        _v0 = value[0]
+        _t0 = type(_v0)
+        if _t0 in _st:
+            if all(type(x) in _st for x in value):
+                return value
+        elif _t0 is tuple and len(_v0) == 2 and type(_v0[0]) in _st and type(_v0[1]) in _st:
+            if all(type(x) is tuple and len(x) == 2 and type(x[0]) in _st and type(x[1]) in _st for x in value):
+                return value
+        return tuple(_window_value(v) for v in value)
+    if t is list:
+        if not value:
+            return ()
+        _st = _SCALAR_EXACT_TYPES
+        _v0 = value[0]
+        _t0 = type(_v0)
+        if _t0 in _st:
+            if all(type(x) in _st for x in value):
+                return tuple(value)
+        elif _t0 is tuple and len(_v0) == 2 and type(_v0[0]) in _st and type(_v0[1]) in _st:
+            if all(type(x) is tuple and len(x) == 2 and type(x[0]) in _st and type(x[1]) in _st for x in value):
+                return tuple(value)
+        elif _t0 is list and len(_v0) == 2 and type(_v0[0]) in _st and type(_v0[1]) in _st:
+            if all(type(x) is list and len(x) == 2 and type(x[0]) in _st and type(x[1]) in _st for x in value):
+                return tuple((x[0], x[1]) for x in value)
+        return tuple(_window_value(v) for v in value)
+    if isinstance(value, (int, float, str, bytes)) or callable(value):
+        return value
     if t is Segment:
         if len(value.__dict__) == _SEG_FIELD_COUNT:
             gc = value.graphic_circle
@@ -1563,6 +1597,7 @@ def try_tap_pad(
     ghost_exclude_ids=(),
     plane_tap: bool = False,
     _spatial_idx=None,
+    _local_cache=None,
 ) -> TapResult:
     """Attempt to connect one pad to the plane with the given parameters.
 
@@ -1627,29 +1662,36 @@ def try_tap_pad(
         # within its _ITEM_MARGIN beyond the window, so no near obstacle is missed.
         half_size = (max(pad.size_x, pad.size_y) / 2 + via_size
                      + config.clearance + 2 * config.grid_step)
-    local = make_local_window(pcb_data, pad.global_x, pad.global_y, half_size, _spatial_idx=_spatial_idx)
+    _lc_key = half_size if _local_cache is not None else None
+    _lc_hit = _local_cache.get(_lc_key) if _lc_key is not None else None
+    if _lc_hit is not None:
+        local, wkey = _lc_hit
+    else:
+        local = make_local_window(pcb_data, pad.global_x, pad.global_y, half_size, _spatial_idx=_spatial_idx)
 
-    if extra_vias:
-        for v in extra_vias:
-            if abs(v['x'] - pad.global_x) <= half_size + _ITEM_MARGIN and \
-               abs(v['y'] - pad.global_y) <= half_size + _ITEM_MARGIN:
-                local.vias.append(Via(x=v['x'], y=v['y'], size=v['size'],
-                                      drill=v['drill'], layers=v['layers'],
-                                      net_id=v['net_id']))
-    if extra_segments:
-        for s in extra_segments:
-            seg = Segment(start_x=s['start'][0], start_y=s['start'][1],
-                          end_x=s['end'][0], end_y=s['end'][1],
-                          width=s['width'], layer=s['layer'],
-                          net_id=s['net_id'])
-            bbx = (pad.global_x - half_size - _ITEM_MARGIN,
-                   pad.global_y - half_size - _ITEM_MARGIN,
-                   pad.global_x + half_size + _ITEM_MARGIN,
-                   pad.global_y + half_size + _ITEM_MARGIN)
-            if _segment_overlaps_window(seg, *bbx):
-                local.segments.append(seg)
+        if extra_vias:
+            for v in extra_vias:
+                if abs(v['x'] - pad.global_x) <= half_size + _ITEM_MARGIN and \
+                   abs(v['y'] - pad.global_y) <= half_size + _ITEM_MARGIN:
+                    local.vias.append(Via(x=v['x'], y=v['y'], size=v['size'],
+                                          drill=v['drill'], layers=v['layers'],
+                                          net_id=v['net_id']))
+        if extra_segments:
+            for s in extra_segments:
+                seg = Segment(start_x=s['start'][0], start_y=s['start'][1],
+                              end_x=s['end'][0], end_y=s['end'][1],
+                              width=s['width'], layer=s['layer'],
+                              net_id=s['net_id'])
+                bbx = (pad.global_x - half_size - _ITEM_MARGIN,
+                       pad.global_y - half_size - _ITEM_MARGIN,
+                       pad.global_x + half_size + _ITEM_MARGIN,
+                       pad.global_y + half_size + _ITEM_MARGIN)
+                if _segment_overlaps_window(seg, *bbx):
+                    local.segments.append(seg)
 
-    wkey = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
+        wkey = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
+        if _lc_key is not None:
+            _local_cache[_lc_key] = (local, wkey)
 
     # Cross-pad via-map reuse (#263): use the pass-shared whole-board map when
     # available. Equivalent to the per-pad window map for every cell this tap
@@ -1666,7 +1708,7 @@ def try_tap_pad(
             _verify_shared_via_map(obstacles, local, config, net_id,
                                    same_net_pad_clearance, pad, max_search_radius,
                                    full_pcb_data=pcb_data)
-    if obstacles is None:
+    if obstacles is None and not pour_trace_only:
         obstacles = _memo_window_build(
             pcb_data, build_via_obstacle_map, wkey, local, config, net_id,
             verbose=False, same_net_pad_clearance=same_net_pad_clearance)
@@ -1982,11 +2024,13 @@ def tap_pad_with_escalation(
         # caller's -- a pad the caller's via already fits ('fits'), or a pad so
         # small the clamp can't shrink below the fab floor it's already at, leaves
         # the via unchanged and must not emit a misleading escalation warning.
+        _warn_escalated_tap = False
         if cvs < via_size - 1e-9:
             fine_via_size, fine_via_drill = cvs, cvd
             if vrung > 0:
-                warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
+                _warn_escalated_tap = True
         via_config = replace(config, via_size=fine_via_size, via_drill=fine_via_drill)
+        _fine_local_cache = {}
         for fine_config in fine_tap_configs(via_config, pad, pcb_data):
             result = try_tap_pad(
                 pad, pad_layer, net_id, pcb_data, fine_config,
@@ -1998,8 +2042,10 @@ def tap_pad_with_escalation(
                 shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
                 plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
                 ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
-                _spatial_idx=_ladder_sidx)
+                _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache)
             if result.success:
+                if _warn_escalated_tap:
+                    warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
                 result.params_label = 'fine'
                 result.clearance_used = fine_config.clearance
                 note_clearance_used(pcb_data, fine_config.clearance,

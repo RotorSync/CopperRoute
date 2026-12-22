@@ -655,9 +655,79 @@ pub fn strip_vias_fast(
     (out, removed, unmatched)
 }
 
+/// Fast string-aware matching-paren finder for ASCII S-expressions.
+/// Semantics match Python `kicad_parser.find_matching_paren(content, open_idx)`
+/// byte-for-byte when `content.isascii()`: skips parens inside double-quoted
+/// strings, honors `\"` and `\\` escapes, and returns `text.len()` if
+/// unmatched.
+#[pyfunction]
+pub fn find_matching_paren_ascii(text: &str, open_idx: usize) -> usize {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if open_idx >= n {
+        return n;
+    }
+    let mut depth: i32 = 0;
+    let mut i = open_idx;
+    while i < n {
+        match bytes[i] {
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'"' {
+                        let mut nb = 0usize;
+                        let mut k = i;
+                        while k > 0 && bytes[k - 1] == b'\\' {
+                            nb += 1;
+                            k -= 1;
+                        }
+                        i += 1;
+                        if (nb & 1) == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_matching_paren_ascii_handles_strings_escapes_and_unmatched() {
+        assert_eq!(find_matching_paren_ascii("(a (b) c)", 0), 9);
+        assert_eq!(find_matching_paren_ascii("(a (b) c)", 3), 6);
+        let s1 = "(fp \"MPN(1\" (pad))";
+        assert_eq!(find_matching_paren_ascii(s1, 0), s1.len());
+        let s2 = "(fp \"a\\\")\" (pad))";
+        assert_eq!(find_matching_paren_ascii(s2, 0), s2.len());
+        let s3 = "(fp \"a\\\\\" (pad))";
+        assert_eq!(find_matching_paren_ascii(s3, 0), s3.len());
+        let s4 = "(unterminated \"abc\\\"";
+        assert_eq!(find_matching_paren_ascii(s4, 0), s4.len());
+        assert_eq!(find_matching_paren_ascii("a)b", 0), 3);
+        assert_eq!(find_matching_paren_ascii("()", 5), 2);
+    }
 
     #[test]
     fn balance_checker_handles_strings_escapes_and_errors() {

@@ -2390,6 +2390,17 @@ def footprint_at_match(fp_text: str):
     return None if j < 0 else AT_NODE_RE.match(fp_text, j)
 
 
+_RUST_FIND_MATCHING_PAREN = None
+try:
+    import sys as _kp_sys
+    _kp_rust_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rust_router'))
+    if _kp_rust_dir not in _kp_sys.path:
+        _kp_sys.path.insert(0, _kp_rust_dir)
+    from grid_router import find_matching_paren_ascii as _RUST_FIND_MATCHING_PAREN
+except Exception:
+    _RUST_FIND_MATCHING_PAREN = None
+
+
 def find_matching_paren(content: str, open_idx: int) -> int:
     """Return the index just past the ``)`` matching the ``(`` at ``open_idx``.
 
@@ -2405,6 +2416,8 @@ def find_matching_paren(content: str, open_idx: int) -> int:
     # with C-level scans. Semantics are identical to the classic loop: a
     # quote toggles string mode, and inside a string a quote only closes it
     # when preceded by an even run of backslashes (\" and \\ escapes).
+    if _RUST_FIND_MATCHING_PAREN is not None and open_idx >= 0 and content.isascii():
+        return _RUST_FIND_MATCHING_PAREN(content, open_idx)
     depth = 0
     i = open_idx
     n = len(content)

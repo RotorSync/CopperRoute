@@ -3517,6 +3517,23 @@ def _per_net_via_config(config: GridRouteConfig, pcb_data, net_id: int) -> GridR
         return config
 
 
+from contextlib import contextmanager as _bga_cm
+
+
+@_bga_cm
+def _bga_ball_column_exempt(obstacles, net_id: int):
+    """Exempt `net_id` from its own bare BGA ball via-column soft penalties."""
+    fn = getattr(obstacles, 'set_bga_ball_exempt_net', None)
+    if fn is None or not getattr(obstacles, 'has_bga_ball_columns', lambda: False)():
+        yield
+        return
+    prev = fn(int(net_id))
+    try:
+        yield
+    finally:
+        fn(prev)
+
+
 def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                               obstacles: GridObstacleMap, *args, **kwargs) -> Optional[dict]:
     """Route a single net on `obstacles`; see `_route_net_with_obstacles_impl`.
@@ -3527,8 +3544,9 @@ def route_net_with_obstacles(pcb_data: PCBData, net_id: int, config: GridRouteCo
     from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     with _nk_stamp(obstacles, pcb_data, (net_id,), config):
         with _mh_stamp(obstacles, pcb_data, net_id, config):
-            return _route_net_with_obstacles_impl(pcb_data, net_id, config, obstacles,
-                                                  *args, **kwargs)
+            with _bga_ball_column_exempt(obstacles, net_id):
+                return _route_net_with_obstacles_impl(pcb_data, net_id, config, obstacles,
+                                                      *args, **kwargs)
 
 
 def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
@@ -4503,6 +4521,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # drilled straight through a pending foreign track (#310, snapdragon
     # ETH_ISOLATEB via on PCIE1_WAKE_N In2.Cu).
     inflight_vias, inflight_segments = inflight_copper_dicts(pcb_data)
+    _has_transient_inflight = bool(inflight_vias or inflight_segments)
     # hw sweep 2026-08-31 finding 5: earlier tap edges of THIS net place vias that are not yet in
     # pcb_data (they live in route_multipoint_taps' all_vias) and not in any
     # inflight window -- so try_tap_pad's local via obstacle map never sees
@@ -4687,9 +4706,22 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                     _used_radius = 0.0
                     break
     if tap_res is None or not tap_res.success or tap_res.via is None:
-        # Don't memoise a failure caused (possibly) by TRANSIENT in-flight
-        # copper: once that window closes the pad may be genuinely tappable.
-        if not (inflight_vias or inflight_segments):
+        _is_bga_ball = False
+        _fp_ref = getattr(pad_obj, 'component_ref', None)
+        if _fp_ref:
+            _fp_obj = (getattr(pcb_data, 'footprints', None) or {}).get(_fp_ref)
+            if _fp_obj is not None:
+                from bga_fanout.grid import detect_true_bga_pitch
+                _is_bga_ball = detect_true_bga_pitch(_fp_obj) is not None
+        # Don't memoise a failure caused (possibly) by TRANSIENT foreign
+        # in-flight copper: once that window closes the pad may be genuinely
+        # tappable. For genuine 2D BGA balls, same_net_inprogress_vias is NOT
+        # transient foreign copper (so check _has_transient_inflight instead of
+        # inflight_vias, avoiding silent suppression of _via_unblock_blame on
+        # multi-ball power/signal nets). For non-BGA pads, keep the legacy gate
+        # so QFN/resistor-network pads do not trigger unnecessary multipoint rips.
+        _allow_blame = (not _has_transient_inflight) if _is_bga_ball else (not (inflight_vias or inflight_segments))
+        if _allow_blame:
             cache.add(key)
             # #331 item 3 (#189): name the committed copper that boxed this
             # pad. The A* frontier never reaches copper directly under the
@@ -4697,15 +4729,77 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
             # blames adjacent bystanders while the decisive blocker stays
             # invisible. The rip-up ladder consumes this to rip the keystone.
             from plane_blocker_detection import find_via_position_blocker
+            _blamers = set()
             blocker = find_via_position_blocker(
                 pad_obj.global_x, pad_obj.global_y, pcb_data, config,
                 net_id, protected_net_ids={0}, quiet=True)
             if blocker is not None:
+                _blamers.add(blocker)
+            # For boxed 2D BGA balls, also collect EVERY foreign track/via net
+            # intruding on the smallest allowed via-in-pad disk at pad center
+            # (inner-layer tracks passing directly over a boxed BGA ball often
+            # come in pairs on two layers; blaming only one makes N=1 fail and
+            # hides the second from N=2).
+            if _is_bga_ball and via_pairs:
+                _min_vd, _min_dr = min(via_pairs, key=lambda p: p[0])
+                _min_vd, _min_dr = _pure_clamped_via(_min_vd, _min_dr)
+                _vr = _min_vd / 2.0
+                _hr = _min_dr / 2.0
+                _px, _py = pad_obj.global_x, pad_obj.global_y
+                _clr_b = float(config.clearance)
+                try:
+                    from plane_pad_tap import fab_floor_clearance_track
+                    _fclr, _ = fab_floor_clearance_track(pcb_data)
+                    _clr_b = min(_clr_b, float(_fclr))
+                except Exception:
+                    pass
+                _r_floors = config.rule_floors(net_id)
+                _clr_b = max(_clr_b, float(_r_floors.get('clearance', 0.0) or 0.0))
+                _h2h_b = float(getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0)
+                _ncl_b = getattr(config, 'net_clearances', None) or {}
+                for _s in (pcb_data.segments or ()):
+                    _snid = _s.net_id
+                    if _snid == 0 or _snid == net_id or _snid in _blamers:
+                        continue
+                    _sw = (_s.width if getattr(_s, 'width', 0) > 0 else config.track_width) / 2.0
+                    _sclr = max(_clr_b, float(_ncl_b.get(_snid, 0.0) or 0.0))
+                    _req = _vr + _sw + _sclr + 1e-6
+                    if (max(_s.start_x, _s.end_x) + _req < _px
+                            or min(_s.start_x, _s.end_x) - _req > _px
+                            or max(_s.start_y, _s.end_y) + _req < _py
+                            or min(_s.start_y, _s.end_y) - _req > _py):
+                        continue
+                    _dx = _s.end_x - _s.start_x
+                    _dy = _s.end_y - _s.start_y
+                    _l2 = _dx * _dx + _dy * _dy
+                    if _l2 <= 0.0:
+                        _d2 = (_px - _s.start_x) ** 2 + (_py - _s.start_y) ** 2
+                    else:
+                        _t = ((_px - _s.start_x) * _dx + (_py - _s.start_y) * _dy) / _l2
+                        if _t < 0.0:
+                            _t = 0.0
+                        elif _t > 1.0:
+                            _t = 1.0
+                        _d2 = (_px - (_s.start_x + _t * _dx)) ** 2 + (_py - (_s.start_y + _t * _dy)) ** 2
+                    if _d2 < _req * _req:
+                        _blamers.add(_snid)
+                for _v in (pcb_data.vias or ()):
+                    _vnid = _v.net_id
+                    if _vnid == 0 or _vnid == net_id or _vnid in _blamers:
+                        continue
+                    _vclr = max(_clr_b, float(_ncl_b.get(_vnid, 0.0) or 0.0))
+                    _req_c = _vr + (getattr(_v, 'size', 0) or config.via_size) / 2.0 + _vclr + 1e-6
+                    _req_h = (_hr + (getattr(_v, 'drill', 0) or 0.0) / 2.0 + _h2h_b + 1e-6) if _h2h_b > 0 else 0.0
+                    _req = max(_req_c, _req_h)
+                    if abs(_v.x - _px) <= _req and abs(_v.y - _py) <= _req:
+                        if (_v.x - _px) ** 2 + (_v.y - _py) ** 2 < _req * _req:
+                            _blamers.add(_vnid)
+            if _blamers:
                 blame = getattr(pcb_data, '_via_unblock_blame', None)
                 if blame is None:
                     blame = {}
                     pcb_data._via_unblock_blame = blame
-                blame.setdefault(net_id, set()).add(blocker)
+                blame.setdefault(net_id, set()).update(_blamers)
         return None
     v = tap_res.via
     via = Via(x=v['x'], y=v['y'], size=v['size'], drill=v['drill'],
@@ -6063,8 +6157,9 @@ def route_multipoint_main(pcb_data: PCBData, net_id: int, config: GridRouteConfi
     from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     with _nk_stamp(obstacles, pcb_data, (net_id,), config):
         with _mh_stamp(obstacles, pcb_data, net_id, config):
-            return _route_multipoint_main_impl(pcb_data, net_id, config, obstacles,
-                                               *args, **kwargs)
+            with _bga_ball_column_exempt(obstacles, net_id):
+                return _route_multipoint_main_impl(pcb_data, net_id, config, obstacles,
+                                                   *args, **kwargs)
 
 
 def _route_multipoint_main_impl(
@@ -6969,7 +7064,7 @@ def route_multipoint_taps(
     from net_keepouts import stamp as _nk_stamp
     from si_enforce import mounting_hole_keepout_stamp as _mh_stamp
     try:
-        with _nk_stamp(obstacles, pcb_data, (net_id,), config), _mh_stamp(obstacles, pcb_data, net_id, config):
+        with _nk_stamp(obstacles, pcb_data, (net_id,), config), _mh_stamp(obstacles, pcb_data, net_id, config), _bga_ball_column_exempt(obstacles, net_id):
             # The scoped copy is taken AFTER the lift and the keep-outs: the
             # #977 lift registry is keyed by map, so a copy taken first would
             # be lifted a second time.

@@ -173,6 +173,28 @@ impl DenseTileDir {
         self.entries.shrink_to_fit();
         self.overflow.shrink_to_fit();
     }
+
+    #[inline]
+    fn for_each<F: FnMut(i32, i32, u32)>(&self, mut f: F) {
+        if self.w > 0 && self.h > 0 {
+            let w = self.w as usize;
+            let h = self.h as usize;
+            for dy in 0..h {
+                let ty = self.min_ty.wrapping_add(dy as i32);
+                let row = dy * w;
+                for dx in 0..w {
+                    let v = self.entries[row + dx];
+                    if v != u32::MAX {
+                        f(self.min_tx.wrapping_add(dx as i32), ty, v);
+                    }
+                }
+            }
+        }
+        for (&k, &v) in &self.overflow {
+            let (tx, ty) = unpack_xy(k);
+            f(tx, ty, v);
+        }
+    }
 }
 
 /// 16x16 tiled i32 map for proximity/attraction fields (1 KB/tile, contiguous
@@ -815,6 +837,116 @@ impl TiledRefCount {
         }
     }
 
+    /// Register-hoisted batch increment for `(gx, lo, hi)` span triples.
+    #[inline]
+    pub fn add_spans_slice(&mut self, sl: &[i32]) {
+        let mut cur_tkey = self.last_key;
+        let mut cur_tidx = self.last_idx;
+        for c in sl.chunks_exact(3) {
+            let gx = c[0];
+            let lo = c[1];
+            let hi = c[2];
+            if hi < lo {
+                continue;
+            }
+            let tx = gx >> REF_TILE_BITS;
+            let lx = (gx & REF_TILE_MASK) as usize;
+            let ty_lo = lo >> REF_TILE_BITS;
+            let ty_hi = hi >> REF_TILE_BITS;
+            for ty in ty_lo..=ty_hi {
+                let tkey = pack_xy(tx, ty);
+                let t = if tkey == cur_tkey && cur_tidx != u32::MAX {
+                    cur_tidx as usize
+                } else {
+                    let idx = self.ensure_tile(tx, ty);
+                    cur_tkey = tkey;
+                    cur_tidx = idx as u32;
+                    idx
+                };
+                let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
+                let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+                let base_y = ty << REF_TILE_BITS;
+                let mut newly_set = 0usize;
+                let mut ov_mask: u16 = 0;
+                {
+                    let tile = &mut self.tiles[t];
+                    for ly in y0..=y1 {
+                        let slot = (ly << REF_TILE_BITS) | lx;
+                        let old = tile.counts[slot];
+                        if old == 0 {
+                            tile.counts[slot] = 1;
+                            tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                            newly_set += 1;
+                        } else if old < u16::MAX {
+                            tile.counts[slot] = old + 1;
+                        } else {
+                            ov_mask |= 1u16 << ly;
+                        }
+                    }
+                }
+                if ov_mask != 0 {
+                    let mut m = ov_mask;
+                    while m != 0 {
+                        let ly = m.trailing_zeros() as i32;
+                        m &= m - 1;
+                        self.inc_overflow(gx, base_y | ly);
+                    }
+                }
+                self.count += newly_set;
+            }
+        }
+        self.last_key = cur_tkey;
+        self.last_idx = cur_tidx;
+    }
+
+    /// Increment refcount by 1 for every unique set cell (`count > 0`) in `other`.
+    /// Matches `blocked_via_cells_at_rung` + `add_blocked_vias_rung_batch` identically
+    /// with zero sorting or Python/NumPy allocations.
+    pub fn merge_set_cells_from(&mut self, other: &TiledRefCount) {
+        if other.count == 0 {
+            return;
+        }
+        other.dir.for_each(|tx, ty, idx| {
+            let tile = &other.tiles[idx as usize];
+            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) == 0 {
+                return;
+            }
+            let t = self.ensure_tile(tx, ty);
+            let bx = tx << REF_TILE_BITS;
+            let by = ty << REF_TILE_BITS;
+            let mut newly_set = 0usize;
+            let mut ov_slots: Vec<usize> = Vec::new();
+            {
+                let dst = &mut self.tiles[t];
+                for word_i in 0..4usize {
+                    let mut m = tile.mask[word_i];
+                    let base = word_i << 6;
+                    while m != 0 {
+                        let b = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let slot = base + b;
+                        let old = dst.counts[slot];
+                        if old == 0 {
+                            dst.counts[slot] = 1;
+                            dst.mask[word_i] |= 1u64 << b;
+                            newly_set += 1;
+                        } else if old < u16::MAX {
+                            dst.counts[slot] = old + 1;
+                        } else {
+                            ov_slots.push(slot);
+                        }
+                    }
+                }
+            }
+            for slot in ov_slots {
+                let lx = (slot & REF_TILE_MASK as usize) as i32;
+                let ly = (slot >> REF_TILE_BITS) as i32;
+                self.inc_overflow(bx | lx, by | ly);
+            }
+            self.count += newly_set;
+        });
+    }
+
     /// Decrement vertical column span `(gx, lo..=hi)` in-tile (zero hashing per row).
     #[inline]
     pub fn remove_span(&mut self, gx: i32, lo: i32, hi: i32) {
@@ -1401,6 +1533,104 @@ impl ProximityField {
     }
 }
 
+/// Soft inner-layer via-column protection entry for a bare BGA ball.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BgaColCell {
+    pub cost: i32,
+    pub owner_net: i32,
+    pub pad_layer: u8,
+}
+
+/// 16x16 tiled map matching `PROX_TILE_BITS`/`PROX_TILE_CELLS` so A* can hoist
+/// a single tile slice per popped node with zero extra hash lookups per neighbor.
+#[derive(Clone)]
+pub(crate) struct TiledBgaColMap {
+    dir: DenseTileDir,
+    tiles: Vec<[BgaColCell; PROX_TILE_CELLS]>,
+    len: usize,
+}
+
+impl Default for TiledBgaColMap {
+    fn default() -> Self {
+        Self {
+            dir: DenseTileDir::new(),
+            tiles: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl TiledBgaColMap {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn ensure_tile(&mut self, tx: i32, ty: i32) -> usize {
+        if let Some(idx) = self.dir.get(tx, ty) {
+            return idx as usize;
+        }
+        let idx = self.tiles.len() as u32;
+        self.tiles.push([BgaColCell::default(); PROX_TILE_CELLS]);
+        self.dir.insert(tx, ty, idx);
+        idx as usize
+    }
+
+    #[inline]
+    pub fn set_if_empty(&mut self, gx: i32, gy: i32, cost: i32, owner_net: i32, pad_layer: u8) {
+        if cost <= 0 {
+            return;
+        }
+        let t = self.ensure_tile(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS);
+        let slot = (((gy & PROX_TILE_MASK) << PROX_TILE_BITS) | (gx & PROX_TILE_MASK)) as usize;
+        if self.tiles[t][slot].cost == 0 {
+            self.tiles[t][slot] = BgaColCell { cost, owner_net, pad_layer };
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, gx: i32, gy: i32) -> BgaColCell {
+        if self.len == 0 {
+            return BgaColCell::default();
+        }
+        if let Some(idx) = self.dir.get(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS) {
+            let slot = (((gy & PROX_TILE_MASK) << PROX_TILE_BITS) | (gx & PROX_TILE_MASK)) as usize;
+            return self.tiles[idx as usize][slot];
+        }
+        BgaColCell::default()
+    }
+
+    #[inline]
+    pub fn tile_slice(&self, tx: i32, ty: i32) -> Option<&[BgaColCell; PROX_TILE_CELLS]> {
+        if self.len == 0 {
+            return None;
+        }
+        self.dir.get(tx, ty).map(|idx| &self.tiles[idx as usize])
+    }
+
+    pub fn for_each_nonzero<F: FnMut(i32, i32, BgaColCell)>(&self, mut f: F) {
+        if self.len == 0 {
+            return;
+        }
+        self.dir.for_each(|tx, ty, idx| {
+            let bx = tx << PROX_TILE_BITS;
+            let by = ty << PROX_TILE_BITS;
+            let tile = &self.tiles[idx as usize];
+            for ly in 0..16i32 {
+                let row = (ly << PROX_TILE_BITS) as usize;
+                for lx in 0..16i32 {
+                    let c = tile[row | (lx as usize)];
+                    if c.cost > 0 {
+                        f(bx | lx, by | ly, c);
+                    }
+                }
+            }
+        });
+    }
+}
+
 /// Grid-based obstacle map with reference counting for incremental updates.
 /// Reference counting allows cells blocked by multiple nets to be correctly
 /// managed when nets are added/removed.
@@ -1429,6 +1659,10 @@ pub struct GridObstacleMap {
     pub layer_proximity_costs: Vec<TiledI32Map>,
     /// Persistent Arc-shared base layer proximity field (O(1) attach/clone; effective cost = max(base, overlay))
     pub base_layer_proximity: Option<Arc<Vec<TiledI32Map>>>,
+    /// Optional Arc-shared BGA ball via-column soft penalty map (None on non-BGA boards = 0 overhead)
+    pub(crate) bga_ball_columns: Option<Arc<TiledBgaColMap>>,
+    /// Active net exempted from its own BGA ball column penalties (0 = none)
+    pub(crate) bga_ball_exempt_net: i32,
     /// Number of layers
     #[pyo3(get)]
     pub num_layers: usize,
@@ -1478,6 +1712,8 @@ impl GridObstacleMap {
             stub_proximity: TiledI32Map::new(),
             layer_proximity_costs: (0..num_layers).map(|_| TiledI32Map::new()).collect(),
             base_layer_proximity: None,
+            bga_ball_columns: None,
+            bga_ball_exempt_net: 0,
             num_layers,
             bga_zones: Vec::new(),
             bga_proximity_radius: 0,
@@ -1579,6 +1815,8 @@ impl GridObstacleMap {
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
+            bga_ball_exempt_net: self.bga_ball_exempt_net,
             num_layers: self.num_layers,
             bga_zones: self.bga_zones.clone(),
             bga_proximity_radius: self.bga_proximity_radius,
@@ -1609,6 +1847,8 @@ impl GridObstacleMap {
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
+            bga_ball_exempt_net: 0,
             num_layers: self.num_layers,
             bga_zones: self.bga_zones.clone(),
             bga_proximity_radius: self.bga_proximity_radius,
@@ -1940,6 +2180,85 @@ impl GridObstacleMap {
         }
         for row in arr.rows() {
             m.dec(row[0], row[1]);
+        }
+    }
+
+    /// Copy every unique dynamically blocked via cell from `src` at `src_rung`
+    /// into `self` at `dst_rung` directly inside Rust (zero Python/NumPy copies).
+    pub fn copy_via_rung_from(&mut self, dst_rung: usize, src: &GridObstacleMap, src_rung: usize) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let src_map: Option<&TiledRefCount> = if src_rung == 0 {
+            Some(&src.blocked_vias)
+        } else {
+            src.blocked_vias_rungs.get(src_rung - 1)
+        };
+        if let Some(sm) = src_map {
+            if sm.is_empty() {
+                return;
+            }
+            let dst_map = if dst_rung == 0 {
+                &mut self.blocked_vias
+            } else {
+                self.rung_map_mut(dst_rung)
+            };
+            dst_map.merge_set_cells_from(sm);
+        }
+    }
+
+    /// SPAN form of add_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
+    pub fn add_blocked_via_spans_rung_batch(&mut self, rung: usize, spans: PyReadonlyArray2<i32>) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if rung == 0 {
+            self.add_blocked_via_spans_batch(spans);
+            return;
+        }
+        let arr = spans.as_array();
+        if arr.nrows() == 0 {
+            return;
+        }
+        let m = self.rung_map_mut(rung);
+        if let Some(sl) = arr.as_slice() {
+            if arr.ncols() == 3 {
+                m.add_spans_slice(sl);
+                return;
+            }
+        }
+        for row in arr.rows() {
+            if row[2] >= row[1] {
+                m.add_span(row[0], row[1], row[2]);
+            }
+        }
+    }
+
+    /// SPAN form of remove_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
+    pub fn remove_blocked_via_spans_rung_batch(&mut self, rung: usize, spans: PyReadonlyArray2<i32>) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if rung == 0 {
+            self.remove_blocked_via_spans_batch(spans);
+            return;
+        }
+        let arr = spans.as_array();
+        if arr.nrows() == 0 {
+            return;
+        }
+        if rung > self.blocked_vias_rungs.len() {
+            return;
+        }
+        let m = &mut self.blocked_vias_rungs[rung - 1];
+        if let Some(sl) = arr.as_slice() {
+            if arr.ncols() == 3 {
+                for c in sl.chunks_exact(3) {
+                    if c[2] >= c[1] {
+                        m.remove_span(c[0], c[1], c[2]);
+                    }
+                }
+                return;
+            }
+        }
+        for row in arr.rows() {
+            if row[2] >= row[1] {
+                m.remove_span(row[0], row[1], row[2]);
+            }
         }
     }
 
@@ -2355,11 +2674,7 @@ impl GridObstacleMap {
         }
         if let Some(sl) = arr.as_slice() {
             if arr.ncols() == 3 {
-                for c in sl.chunks_exact(3) {
-                    if c[2] >= c[1] {
-                        self.blocked_vias.add_span(c[0], c[1], c[2]);
-                    }
-                }
+                self.blocked_vias.add_spans_slice(sl);
                 return;
             }
         }
@@ -2574,7 +2889,8 @@ impl GridObstacleMap {
     /// so Python handles `#908` own-pad lifts identically.
     /// Atomic: pre-validates ALL segment & via capsule boxes before writing a single cell.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets, via_only=false))]
+    #[allow(clippy::too_many_arguments)]
     pub fn stamp_segments_direct(
         &mut self,
         py: Python<'_>,
@@ -2594,6 +2910,7 @@ impl GridObstacleMap {
         grid_step: f64,
         tie_eps: f64,
         has_own_pad_nets: bool,
+        via_only: bool,
     ) -> PyResult<Vec<usize>> {
         let seg_list = segs.downcast::<pyo3::types::PyList>()?;
         let lp = seg_list.as_ptr();
@@ -2845,7 +3162,7 @@ impl GridObstacleMap {
 
         // All inputs and capsule boxes validated: commit atomically.
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if min_x <= max_x {
+        if !via_only && min_x <= max_x {
             self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
         }
         let bm = &mut self.blocked_bitmap;
@@ -2925,7 +3242,7 @@ impl GridObstacleMap {
             let mut cache = cell.borrow_mut();
             let has_dense = bm_w > 0 && bm_h > 0;
             for w in &work {
-                if w.li >= 0 {
+                if !via_only && w.li >= 0 {
                     let li = w.li as usize;
                     let spans = cache.get_or_compute(
                         w.x1, w.y1, w.x2, w.y2, w.em, grid_step, tie_eps,
@@ -2971,7 +3288,8 @@ impl GridObstacleMap {
     /// Returns indices of any blind/buried vias (or all vias if `routing_layers`
     /// doesn't cover every map layer) for Python fallback.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, via_only=false))]
+    #[allow(clippy::too_many_arguments)]
     pub fn stamp_vias_direct(
         &mut self,
         py: Python<'_>,
@@ -2988,6 +3306,7 @@ impl GridObstacleMap {
         extra_clearance: f64,
         diagonal_margin: f64,
         grid_step: f64,
+        via_only: bool,
     ) -> PyResult<Vec<usize>> {
         let via_list = vias.downcast::<pyo3::types::PyList>()?;
         let lp = via_list.as_ptr();
@@ -3228,7 +3547,7 @@ impl GridObstacleMap {
 
         // All vias validated: commit atomically.
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if min_x <= max_x {
+        if !via_only && min_x <= max_x {
             self.blocked_bitmap
                 .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
         }
@@ -3271,6 +3590,7 @@ impl GridObstacleMap {
         };
 
         for w in &work {
+            if !via_only {
             // Group layers with identical expansion (common 8L case: all layers share 1 expansion)
             let mut last_exp: i64 = -1;
             for li in 0..num_layers {
@@ -3304,6 +3624,7 @@ impl GridObstacleMap {
                         });
                     }
                 }
+            }
             }
             fill_disk(w.vr, &mut disk_spans);
             for &(ex, ey) in &disk_spans {
@@ -4106,6 +4427,14 @@ impl GridObstacleMap {
         self.stub_proximity.for_each_nonzero(|gx, gy, v| {
             h = h.wrapping_add(item(9, pack_xy(gx, gy), v as u32 as u64));
         });
+        if let Some(ref bga_cols) = self.bga_ball_columns {
+            h = h.wrapping_add(item(95, self.bga_ball_exempt_net as u32 as u64, 1));
+            bga_cols.for_each_nonzero(|gx, gy, bc| {
+                let packed = ((bc.cost as u32 as u64) << 32)
+                    | ((bc.owner_net as u32 as u64) ^ ((bc.pad_layer as u64) << 24));
+                h = h.wrapping_add(item(96, pack_xy(gx, gy), packed));
+            });
+        }
         for layer in 0..self.num_layers {
             let ltag = 10 + (layer as u64) * 16;
             let ov = &self.layer_proximity_costs[layer];
@@ -4813,18 +5142,91 @@ impl GridObstacleMap {
         }
     }
 
-    /// Get layer-specific proximity cost (max of persistent base and per-net overlay)
+    /// Register bare BGA ball via-column soft penalties.
+    /// `balls` has shape (N, 5) int32: [gx, gy, radius_cells, pad_layer, net_id].
+    /// Foreign routes on layers != pad_layer see soft cost `cost` over each ball's
+    /// via-in-pad disk, steering inner-layer tracks into ball-row channels.
+    pub fn set_bga_ball_columns(&mut self, balls: PyReadonlyArray2<i32>, cost: i32) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let arr = balls.as_array();
+        if arr.nrows() == 0 || arr.ncols() < 5 || cost <= 0 {
+            self.bga_ball_columns = None;
+            return;
+        }
+        let mut map = TiledBgaColMap::default();
+        for row in arr.rows() {
+            let cx = row[0];
+            let cy = row[1];
+            let r = row[2].clamp(0, 64);
+            let pad_layer = (row[3].max(0) as usize).min(255) as u8;
+            let owner_net = row[4];
+            if owner_net == 0 {
+                continue;
+            }
+            let r2 = (r as i64) * (r as i64);
+            for dx in -r..=r {
+                let dx2 = (dx as i64) * (dx as i64);
+                let gx = match cx.checked_add(dx) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                for dy in -r..=r {
+                    if dx2 + (dy as i64) * (dy as i64) > r2 {
+                        continue;
+                    }
+                    let gy = match cy.checked_add(dy) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    map.set_if_empty(gx, gy, cost, owner_net, pad_layer);
+                }
+            }
+        }
+        self.bga_ball_columns = if map.is_empty() { None } else { Some(Arc::new(map)) };
+    }
+
+    /// Clear all BGA ball via-column soft penalties.
+    pub fn clear_bga_ball_columns(&mut self) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        self.bga_ball_columns = None;
+    }
+
+    /// Set the active net exempted from BGA ball column penalties; returns previous value.
+    pub fn set_bga_ball_exempt_net(&mut self, net_id: i32) -> i32 {
+        let prev = self.bga_ball_exempt_net;
+        if prev != net_id {
+            self.bga_ball_exempt_net = net_id;
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        }
+        prev
+    }
+
+    /// True if bare BGA ball via-column soft penalties are installed.
+    pub fn has_bga_ball_columns(&self) -> bool {
+        self.bga_ball_columns.is_some()
+    }
+
+    /// Get layer-specific proximity cost (max of persistent base, per-net overlay,
+    /// and bare BGA ball via-column soft penalty on non-pad layers for foreign nets).
     #[inline]
     pub fn get_layer_proximity_cost(&self, gx: i32, gy: i32, layer: usize) -> i32 {
         if layer >= self.num_layers {
             return 0;
         }
-        let ov = self.layer_proximity_costs[layer].get(gx, gy);
+        let mut res = self.layer_proximity_costs[layer].get(gx, gy);
         if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
-            ov.max(bm.get(gx, gy))
-        } else {
-            ov
+            res = res.max(bm.get(gx, gy));
         }
+        if let Some(ref bga_cols) = self.bga_ball_columns {
+            let bc = bga_cols.get(gx, gy);
+            if bc.cost > 0
+                && bc.owner_net != self.bga_ball_exempt_net
+                && layer != (bc.pad_layer as usize)
+            {
+                res = res.max(bc.cost);
+            }
+        }
+        res
     }
 
     /// Clear ALL layer-specific proximity costs (both persistent base and overlay)
@@ -5075,6 +5477,9 @@ impl GridObstacleMap {
 
     #[inline]
     pub(crate) fn has_layer_proximity(&self, layer: usize) -> bool {
+        if self.bga_ball_columns.is_some() {
+            return true;
+        }
         let has_ov = layer < self.layer_proximity_costs.len()
             && !self.layer_proximity_costs[layer].is_empty();
         if has_ov {
@@ -5084,6 +5489,15 @@ impl GridObstacleMap {
             .as_ref()
             .and_then(|b| b.get(layer))
             .map_or(false, |m| !m.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn bga_ball_column_tile(
+        &self,
+        tx: i32,
+        ty: i32,
+    ) -> Option<&[BgaColCell; PROX_TILE_CELLS]> {
+        self.bga_ball_columns.as_ref().and_then(|m| m.tile_slice(tx, ty))
     }
 
     #[inline]

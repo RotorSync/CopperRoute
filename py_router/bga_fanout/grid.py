@@ -60,6 +60,12 @@ def _cluster_positions(values, tol: float = _COORD_TOL) -> List[float]:
 
 def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
     """Analyze a footprint to extract BGA grid parameters."""
+    # Fast exact-geometry memo on the footprint object (invalidated immediately
+    # if any pad coordinate or pad_type changes).
+    _sig = tuple((p.global_x, p.global_y, p.pad_type) for p in footprint.pads)
+    _cached = getattr(footprint, '_bga_grid_memo', None)
+    if _cached is not None and _cached[0] == _sig:
+        return _cached[1]
     # Mechanical NPTH pads (mounting holes baked into the footprint) carry no
     # copper and are never balls, but their outlier coordinates split the
     # dominant-pitch vote -- granit_cm5's CM4 carrier has 4 corner mounting
@@ -103,7 +109,7 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
     if pitch_x is None or pitch_y is None:
         return None
 
-    return BGAGrid(
+    _res = BGAGrid(
         pitch_x=pitch_x,
         pitch_y=pitch_y,
         rows=y_positions,
@@ -115,6 +121,11 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
         min_y=min(y_positions) - pitch_y / 2,
         max_y=max(y_positions) + pitch_y / 2
     )
+    try:
+        footprint._bga_grid_memo = (_sig, _res)
+    except Exception:
+        pass
+    return _res
 
 
 
@@ -141,18 +152,30 @@ def staggered_lattice_diagnosis(footprint, grid) -> Optional[str]:
     if lattice <= 0:
         return None
 
-    # True nearest-neighbour spacing, in 2D.
-    near = None
-    for i, a in enumerate(pads):
-        for b in pads[i + 1:]:
-            d = _math.hypot(a.global_x - b.global_x, a.global_y - b.global_y)
-            if d > 1e-6 and (near is None or d < near):
-                near = d
-    if near is None:
-        return None
-
     cells = max(1, len(grid.rows) * len(grid.cols))
     occupancy = len(pads) / cells
+    if occupancy >= 0.35:
+        return None
+
+    # True nearest-neighbour spacing, in 2D (early-exits as soon as any pair
+    # proves near <= lattice * 1.4, and checks squared distance before sqrt).
+    thresh = lattice * 1.4
+    thresh_sq = thresh * thresh
+    near_sq = None
+    for i, a in enumerate(pads):
+        ax, ay = a.global_x, a.global_y
+        for b in pads[i + 1:]:
+            dx = ax - b.global_x
+            dy = ay - b.global_y
+            d2 = dx * dx + dy * dy
+            if d2 > 1e-12:
+                if d2 <= thresh_sq:
+                    return None
+                if near_sq is None or d2 < near_sq:
+                    near_sq = d2
+    if near_sq is None:
+        return None
+    near = _math.sqrt(near_sq)
     # A ball grid fills its lattice; a staggered lattice is a checkerboard, so
     # its nearest neighbour is ~sqrt(2)x or 2x the lattice step and most cells
     # are empty. Require BOTH signals so a sparse-but-true BGA (depopulated
@@ -213,3 +236,36 @@ def is_edge_pad(pad_x: float, pad_y: float, grid: BGAGrid,
     if preferred_dir and preferred_dir in legal:
         return True, preferred_dir
     return True, legal[0]
+
+
+def detect_true_bga_pitch(footprint) -> Optional[float]:
+    """Return average pitch (mm) if `footprint` is a genuine 2D BGA/WLCSP array
+    (>=16 SMD pads, >=4 rows and >=4 cols, near-square pitch, and >=4 interior
+    SMD balls strictly inside the outer perimeter). Rejects SOIC/TSSOP/2-row
+    connectors and perimeter QFN/LQFP packages (even with an exposed pad)."""
+    if footprint is None:
+        return None
+    pads = getattr(footprint, 'pads', None) or ()
+    smd = [p for p in pads if not getattr(p, 'drill', 0)]
+    if len(smd) < 16:
+        return None
+    g = analyze_bga_grid(footprint)
+    if g is None or len(g.rows) < 4 or len(g.cols) < 4:
+        return None
+    px, py = g.pitch_x, g.pitch_y
+    if px <= 0.0 or py <= 0.0:
+        return None
+    ratio = px / py
+    if ratio < 0.75 or ratio > 1.33:
+        return None
+    max_p = max(px, py)
+    x0, x1 = g.min_x + 0.5 * px, g.max_x - 0.5 * px
+    y0, y1 = g.min_y + 0.5 * py, g.max_y - 0.5 * py
+    interior = 0
+    for p in smd:
+        if (x0 < p.global_x < x1 and y0 < p.global_y < y1
+                and max(p.size_x, p.size_y) <= max_p * 0.90):
+            interior += 1
+            if interior >= 4:
+                return 0.5 * (px + py)
+    return None
