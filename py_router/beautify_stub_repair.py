@@ -657,11 +657,9 @@ def _build_via_support_cache(vias_nid, net_segs_cur, pads_nid, zones_nid, cu_lay
     if len(net_segs_cur) > 32 and len(vias_nid) > 2:
         scell = 2.0
         sgrid = defaultdict(list)
-        max_hw = 0.0
+        long_recs = []
         for s in net_segs_cur:
             hw = (s.width or 0.0) * 0.5
-            if hw > max_hw:
-                max_hw = hw
             sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
             x0, x1 = (sx, ex) if sx < ex else (ex, sx)
             y0, y1 = (sy, ey) if sy < ey else (ey, sy)
@@ -670,9 +668,12 @@ def _build_via_support_cache(vias_nid, net_segs_cur, pads_nid, zones_nid, cu_lay
             gy0 = int(math.floor((y0 - hw) / scell))
             gy1 = int(math.floor((y1 + hw) / scell))
             rec = (s, x0 - hw, y0 - hw, x1 + hw, y1 + hw)
-            for gx in range(gx0, gx1 + 1):
-                for gy in range(gy0, gy1 + 1):
-                    sgrid[(gx, gy)].append(rec)
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                long_recs.append(rec)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        sgrid[(gx, gy)].append(rec)
         for v in vias_nid:
             r = (getattr(v, 'size', 0.6) or 0.6) * 0.5
             vx, vy = v.x, v.y
@@ -693,6 +694,10 @@ def _build_via_support_cache(vias_nid, net_segs_cur, pads_nid, zones_nid, cu_lay
                             continue
                         seen.add(oid)
                         local_segs.append(s)
+            for s, x0, y0, x1, y1 in long_recs:
+                if vx < x0 - rad_q or vx > x1 + rad_q or vy < y0 - rad_q or vy > y1 + rad_q:
+                    continue
+                local_segs.append(s)
             span, fixed, by_seg = _vsp(v, local_segs, _cu_pads, zlist, cu_layers)
             by_seg_id = {id(local_segs[idx]): ly for idx, ly in by_seg.items()}
             before_sup = fixed | set(by_seg_id.values())
@@ -719,8 +724,9 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
         return True
     from check_weird import via_support_parts as _vsp
     from geometry_utils import via_copper_layers as _vcl
+    from pcb_modification import _pt_seg_dist as _auth_pt_seg_dist
 
-    # Precompute bounding boxes of removed segments
+    # Precompute conservative bounding boxes of removed segments
     rem_info = []
     rx0_all = float('inf')
     ry0_all = float('inf')
@@ -737,9 +743,10 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
         if x1 > rx1_all: rx1_all = x1
         if y0 < ry0_all: ry0_all = y0
         if y1 > ry1_all: ry1_all = y1
-        rem_info.append((rs, rs.layer, sx, sy, ex, ey, hw, x0, y0, x1, y1))
+        rem_info.append((rs.layer, x0, y0, x1, y1))
 
-    # Find ONLY vias actually touched by at least one removed segment
+    # Nominate candidate vias solely by conservative AABB + layer span (Codex Blocker 3);
+    # authoritative via_support_parts decides exact support with zero projection divergence.
     touched_vias = []
     for v in vias_nid:
         r = (getattr(v, 'size', 0.6) or 0.6) * 0.5
@@ -747,15 +754,14 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
         if vx < rx0_all - r - 0.01 or vx > rx1_all + r + 0.01 or vy < ry0_all - r - 0.01 or vy > ry1_all + r + 0.01:
             continue
         span = None
-        for rs, rl, sx, sy, ex, ey, hw, x0, y0, x1, y1 in rem_info:
+        for rl, x0, y0, x1, y1 in rem_info:
             if vx < x0 - r - 0.01 or vx > x1 + r + 0.01 or vy < y0 - r - 0.01 or vy > y1 + r + 0.01:
                 continue
-            if _pt_seg_dist(vx, vy, sx, sy, ex, ey) < r + hw - 1e-6:
-                if span is None:
-                    span = set(_vcl(v, cu_layers))
-                if rl in span:
-                    touched_vias.append((v, r))
-                    break
+            if span is None:
+                span = set(_vcl(v, cu_layers))
+            if rl in span:
+                touched_vias.append((v, r))
+                break
     if not touched_vias:
         return True
 
@@ -789,8 +795,8 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
         for ns in add_segs:
             if ns.layer not in span:
                 continue
-            if _pt_seg_dist(vx, vy, ns.start_x, ns.start_y,
-                            ns.end_x, ns.end_y) < r + ns.width / 2.0 - 1e-6:
+            if _auth_pt_seg_dist(vx, vy, ns.start_x, ns.start_y,
+                                 ns.end_x, ns.end_y) < r + ns.width / 2.0 - 1e-6:
                 sup_a.add(ns.layer)
         if not (before_sup <= sup_a):
             return False
@@ -1198,6 +1204,9 @@ def beautify_stub_repair(pcb_data,
             if add_list:
                 _segs_by_net[affected_nid].extend(add_list)
             _net_before_cache.pop(affected_nid, None)
+            for _oc in _net_before_cache.values():
+                _oc.pop('conn', None)
+                _oc.pop('conn_sf', None)
         else:
             touched = set()
             for s in rem_list:
@@ -1210,6 +1219,9 @@ def beautify_stub_repair(pcb_data,
                 _net_before_cache.pop(tn, None)
             for s in add_list:
                 _segs_by_net[s.net_id].append(s)
+            for _oc in _net_before_cache.values():
+                _oc.pop('conn', None)
+                _oc.pop('conn_sf', None)
 
     def clears(nid, x1, y1, x2, y2, layer, w, use_descended=False):
         try:
@@ -1408,6 +1420,28 @@ def beautify_stub_repair(pcb_data,
                             and (pad_is_plated_through(p)
                                  or layer in expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers))]
         layer_pads_other_bb = [(_op, _get_pad_bbox(_op)) for _op in layer_pads_other]
+        # Layer-exact distance from (qx, qy) to pad's actual copper on `layer`
+        # (Codex Blocker 2: honors per-layer pad_copper_polygons & unflashed TH barrels).
+        from check_drc import pad_copper_polygons as _bsr_pcp_lyr, _point_to_polys_distance as _bsr_p2polys
+
+        def _pt_pad_dist_on_layer(qx_, qy_, p_obj):
+            if getattr(p_obj, 'pad_type', '') == 'np_thru_hole':
+                return float('inf')
+            _flashed = layer in _expand_pad_layers_fast(getattr(p_obj, 'layers', None), cu_layers)
+            if not _flashed:
+                # Unflashed inner layer of plated TH pad: only the drill barrel carries copper.
+                if pad_is_plated_through(p_obj):
+                    _dr = float(getattr(p_obj, 'drill', 0.0) or 0.0) * 0.5
+                    if _dr > 0.0:
+                        return max(0.0, math.hypot(qx_ - p_obj.global_x, qy_ - p_obj.global_y) - _dr)
+                return float('inf')
+            _p_polys = _bsr_pcp_lyr(p_obj, layer=layer)
+            if _p_polys:
+                return _bsr_p2polys(qx_, qy_, _p_polys)
+            if getattr(p_obj, 'shape', '') in ('custom', 'trapezoid'):
+                return float('inf')  # unsupported polygon shape without layer polys -> fail closed
+            return point_to_pad_distance(qx_, qy_, p_obj)
+
         # Physically-overlapping same-layer co-located via<->pad at target:
         # already electrically joined to tgt copper on `layer` (no separate copper island).
         _coloc_vias_at_tgt = set()
@@ -1415,7 +1449,7 @@ def beautify_stub_repair(pcb_data,
         if tgt_pad is not None:
             for _cv in layer_vias_other:
                 _cvr = (getattr(_cv, 'size', 0.6) or 0.6) / 2.0
-                if point_to_pad_distance(_cv.x, _cv.y, tgt_pad) <= _cvr - 1e-4:
+                if _pt_pad_dist_on_layer(_cv.x, _cv.y, tgt_pad) <= _cvr - 1e-4:
                     _coloc_vias_at_tgt.add(id(_cv))
         elif tgt_via is not None:
             _tvr_c = (getattr(tgt_via, 'size', 0.6) or 0.6) / 2.0
@@ -1423,7 +1457,7 @@ def beautify_stub_repair(pcb_data,
                 if (tgt_via.x < _cbx0 - _tvr_c or tgt_via.x > _cbx1 + _tvr_c
                         or tgt_via.y < _cby0 - _tvr_c or tgt_via.y > _cby1 + _tvr_c):
                     continue
-                if point_to_pad_distance(tgt_via.x, tgt_via.y, _cp) <= _tvr_c - 1e-4:
+                if _pt_pad_dist_on_layer(tgt_via.x, tgt_via.y, _cp) <= _tvr_c - 1e-4:
                     _coloc_pads_at_tgt.add(id(_cp))
 
         def _pt_outside_all_anchors(px, py):
@@ -2282,36 +2316,87 @@ def beautify_stub_repair(pcb_data,
         _coloc_pads_list = ([p for p in layer_pads_other if id(p) in _coloc_pads_at_tgt]
                             if _coloc_pads_at_tgt else ())
 
-        def _pt_in_tgt_union(qx_, qy_):
-            if tgt_pad is not None:
-                if point_to_pad_distance(qx_, qy_, tgt_pad) <= 0.0:
-                    return True
+        # Codex Blocker 1 & 2: EXACT analytical Minkowski-erosion containment proof.
+        # Every candidate shape is a verified convex flashed copper shape on `layer`
+        # (via disk or circle/oval/rect/roundrect pad with no custom/trapezoid polys).
+        # A segment capsule seg(P0, P1) (+) Disk(r) is provably contained in:
+        #   - single convex A  iff Disk(P0, r) c A and Disk(P1, r) c A; OR
+        #   - convex union A u B iff exists M on seg(P0, P1) with
+        #     Disk(P0, r) c A, Disk(M, r) c A, Disk(M, r) c B, Disk(P1, r) c B.
+        # Because both sub-capsules lie wholly in their respective convex shapes,
+        # zero copper can ever exit A u B (concave-pinch spurs are provably rejected).
+        from check_drc import point_to_rect_distance as _bsr_p2rect, _into_pad_frame as _bsr_into_pf
+
+        def _disk_in_convex_pad_exact(px_, py_, rad_, p_obj):
+            if getattr(p_obj, 'pad_type', '') == 'np_thru_hole':
+                return False
+            if layer not in _expand_pad_layers_fast(getattr(p_obj, 'layers', None), cu_layers):
+                return False
+            if _bsr_pcp_lyr(p_obj, layer=layer):
+                return False
+            _shp = getattr(p_obj, 'shape', '')
+            if _shp not in ('circle', 'oval', 'rect', 'roundrect'):
+                return False
+            _sx = float(getattr(p_obj, 'size_x', 0.0) or 0.0)
+            _sy = float(getattr(p_obj, 'size_y', 0.0) or 0.0)
+            _hx_e = _sx * 0.5 - rad_
+            _hy_e = _sy * 0.5 - rad_
+            if _hx_e < 0.0 or _hy_e < 0.0:
+                return False
+            if _shp in ('circle', 'oval'):
+                _cr = min(_sx, _sy) * 0.5
+            elif _shp == 'roundrect':
+                _cr = float(getattr(p_obj, 'roundrect_rratio', 0.25) or 0.0) * min(_sx, _sy)
             else:
-                if math.hypot(qx_ - tgt_via.x, qy_ - tgt_via.y) <= (tgt_via.size or 0.6) / 2.0:
-                    return True
+                _cr = 0.0
+            _cr_e = max(0.0, _cr - rad_)
+            _lx, _ly = px_, py_
+            _rr = getattr(p_obj, 'rect_rotation', 0.0) or 0.0
+            if _rr:
+                _rad_r = math.radians(_rr)
+                _lx, _ly = _bsr_into_pf(px_, py_, p_obj, math.cos(_rad_r), math.sin(_rad_r))
+            return _bsr_p2rect(_lx, _ly, p_obj.global_x, p_obj.global_y, _hx_e, _hy_e, _cr_e) <= 0.0
+
+        def _disk_in_via_exact(px_, py_, rad_, v_obj):
+            return math.hypot(px_ - v_obj.x, py_ - v_obj.y) + rad_ <= (getattr(v_obj, 'size', 0.6) or 0.6) * 0.5
+
+        def _seg_capsule_provably_buried():
+            _r_cap = w * 0.5
+            _shapes = []
+            if tgt_pad is not None:
+                _shapes.append(('P', tgt_pad))
+            elif tgt_via is not None:
+                _shapes.append(('V', tgt_via))
             for _cv in _coloc_vias_list:
-                if math.hypot(qx_ - _cv.x, qy_ - _cv.y) <= (getattr(_cv, 'size', 0.6) or 0.6) / 2.0:
-                    return True
+                _shapes.append(('V', _cv))
             for _cp in _coloc_pads_list:
-                if point_to_pad_distance(qx_, qy_, _cp) <= 0.0:
+                _shapes.append(('P', _cp))
+
+            def _in_s(sh, qx_, qy_):
+                if sh[0] == 'V':
+                    return _disk_in_via_exact(qx_, qy_, _r_cap, sh[1])
+                return _disk_in_convex_pad_exact(qx_, qy_, _r_cap, sh[1])
+
+            _s0 = [sh for sh in _shapes if _in_s(sh, x, y)]
+            if not _s0:
+                return False
+            _s1 = [sh for sh in _shapes if _in_s(sh, fx, fy)]
+            if not _s1:
+                return False
+            # 1. Single convex shape contains both endpoints => entire capsule inside it
+            _s0_ids = {id(sh[1]) for sh in _s0}
+            if any(id(sh[1]) in _s0_ids for sh in _s1):
+                return True
+            # 2. Exact two-convex-shape split proof: find M on seg(P0, P1) with Disk(M, r) c A n B
+            for _t_sp in (0.5, 0.25, 0.75, 0.125, 0.375, 0.625, 0.875):
+                _mx = x + _t_sp * (fx - x)
+                _my = y + _t_sp * (fy - y)
+                if any(_in_s(sh, _mx, _my) for sh in _s0) and any(_in_s(sh, _mx, _my) for sh in _s1):
                     return True
             return False
 
-        def _capsule_strictly_in_tgt(px_, py_, rad_):
-            if not _coloc_vias_list and not _coloc_pads_list and tgt_pad is None:
-                return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) + rad_ <= (tgt_via.size or 0.6) / 2.0
-            for (ox_, oy_) in ((0.0, 0.0), (rad_, 0.0), (-rad_, 0.0), (0.0, rad_), (0.0, -rad_),
-                               (rad_ * 0.7071, rad_ * 0.7071), (-rad_ * 0.7071, rad_ * 0.7071),
-                               (rad_ * 0.7071, -rad_ * 0.7071), (-rad_ * 0.7071, -rad_ * 0.7071)):
-                if not _pt_in_tgt_union(px_ + ox_, py_ + oy_):
-                    return False
-            return True
-
         if (chosen_rem is None and _wiggle_seg is None
-                and _capsule_strictly_in_tgt(x, y, w / 2.0)
-                and _capsule_strictly_in_tgt(fx, fy, w / 2.0)
-                and (not (_coloc_vias_list or _coloc_pads_list)
-                     or _capsule_strictly_in_tgt((x + fx) * 0.5, (y + fy) * 0.5, w / 2.0))):
+                and _seg_capsule_provably_buried()):
             _spur_rem = [o]
             _spur_rem_ids = {id(o)}
             _spur_ok = True
@@ -3615,6 +3700,9 @@ def beautify_t_junction_split(pcb_data,
         for tn in touched_nets:
             _segs_by_net[tn] = [x for x in _segs_by_net[tn] if id(x) not in rset]
             _net_before_cache.pop(tn, None)
+        for _oc in _net_before_cache.values():
+            _oc.pop('conn', None)
+            _oc.pop('conn_sf', None)
         for ns in add_list:
             _segs_by_net[ns.net_id].append(ns)
         _np_ok = False

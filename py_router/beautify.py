@@ -484,10 +484,10 @@ def _seg_to_aabb_dist(ax, ay, bx, by, cx, cy, hx, hy):
 
 def _seg_pad_edge_dist_exact(seg, pad):
     """Exact analytical minimum edge distance from segment centerline to pad copper outline."""
-    from check_drc import _into_pad_frame, _point_in_poly
+    from check_drc import _into_pad_frame, _point_in_poly, pad_copper_polygons
     from pcb_modification import _pt_seg, _seg_seg_min_dist
     ax, ay, bx, by = seg.start_x, seg.start_y, seg.end_x, seg.end_y
-    polys = getattr(pad, 'polygons', None)
+    polys = pad_copper_polygons(pad, layer=getattr(seg, 'layer', None))
     if polys:
         best = float('inf')
         for poly in polys:
@@ -2118,11 +2118,13 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 _tc['rank'] = _a_rank
                             else:
                                 _tc.pop('rank', None)
+                            _live_splice_cc(orig_tri, cand_segs)
+                            # Foreign copper movement can change pour-zone connectivity on OTHER nets
+                            # (Codex Blocker 4): invalidate all cached 'conn' entries on every splice.
+                            for _other_tc in _cc_topo_cache.values():
+                                _other_tc.pop('conn', None)
                             if _a_conn is not None:
                                 _tc['conn'] = _a_conn
-                            else:
-                                _tc.pop('conn', None)
-                            _live_splice_cc(orig_tri, cand_segs)
                             cur_layer_segs = other_layer_segs + cand_segs
                             moved = True
                             pass_moved += 1

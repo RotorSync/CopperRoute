@@ -418,6 +418,169 @@ def test_stub_repair_noop_non_degradation_and_coloc_via_pad():
     print("  PASS: beautify_stub_repair no-op non-degradation & co-located via+pad centering/pruning")
 
 
+
+def test_codex_r1_blockers_regression():
+    # --- Blocker 1: Non-convex pad U via union spur MUST NOT be pruned ---
+    # Two overlapping 1.0mm-radius disks at (-0.9, 0) and (+0.9, 0) (overlap at x=0, y in [-0.436, 0.436]).
+    # Spur (-0.9, 0.7) -> (0.45, 0.7) has start inside left disk, end inside right disk (d=0.83 < 1.0),
+    # midpoint (-0.225, 0.7) inside left disk (d=0.97 < 1.0), YET (0.0, 0.7) is 1.14mm from both centers!
+    p_left = _mk_pad("U1", "1", 1, 20.0 - 0.9, 20.0, sx=2.0, sy=2.0, shape="circle")
+    p_bcu_r = _mk_pad("U2", "1", 1, 25.0, 20.0, sx=1.0, sy=1.0, shape="circle", layers=["B.Cu", "B.Mask"])
+    v_right = Via(x=20.0 + 0.9, y=20.0, size=2.0, drill=0.3, layers=("F.Cu", "B.Cu"), net_id=1)
+    s_pinch = Segment(start_x=20.0 - 0.9, start_y=20.7, end_x=20.0 + 0.45, end_y=20.7, width=0.2, layer="F.Cu", net_id=1)
+    s_bcu = Segment(start_x=20.9, start_y=20.0, end_x=25.0, end_y=20.0, width=0.25, layer="B.Cu", net_id=1)
+    pcb_b1 = _make_pcb([p_left, p_bcu_r], [s_pinch, s_bcu], vias=[v_right])
+    rem_b1, add_b1 = beautify_stub_repair(pcb_b1, max_extend=0.5, phase1_only=True)
+    # Must NOT delete s_pinch as a buried spur (len(add)==0 with s_pinch removed)
+    assert not (any(s is s_pinch for s in rem_b1) and len(add_b1) == 0), (
+        "Exposed spur across concave pad U via pinch must NOT be pruned!"
+    )
+
+    # --- Blocker 3: Sub-um segment (L^2 < 1e-12) touching via barrel MUST match via_support_parts ---
+    cu = ["F.Cu", "B.Cu"]
+    v_sub = Via(x=10.0, y=10.0, size=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net_id=1)
+    # r = 0.30, hw = 0.10 => threshold = 0.40 - 1e-6 = 0.399999
+    # start at x = 10.3999993 (outside!), end at x = 10.3999988 (inside!), L = 5e-7 -> L^2 = 2.5e-13 < 1e-12
+    s_sub = Segment(start_x=10.3999993, start_y=10.0, end_x=10.3999988, end_y=10.0, width=0.2, layer="B.Cu", net_id=1)
+    s_fcu = Segment(start_x=10.0, start_y=10.0, end_x=14.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1)
+    p_s3 = _mk_pad("U1", "1", 1, 14.0, 10.0, sx=0.8, sy=0.8, shape="circle")
+    cache_s3 = _build_via_support_cache([v_sub], [s_sub, s_fcu], [p_s3], [], cu)
+    ref_s3 = _via_support_preserved(cache_s3, {id(s_sub)}, ())
+    fast_s3 = _via_support_preserved_fast([v_sub], [s_sub, s_fcu], [p_s3], [], cu, [s_sub], ())
+    assert ref_s3 is False and fast_s3 is False, (ref_s3, fast_s3)
+
+    # --- Blocker 5: beautify_pad_entry_redo MUST reject interior T-tap on old window ---
+    p_t1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")
+    p_t2 = _mk_pad("U2", "1", 1, 10.8, 13.0, sx=0.6, sy=0.6, shape="circle")
+    p_t3 = _mk_pad("U3", "1", 1, 13.0, 10.2, sx=0.6, sy=0.6, shape="circle")
+    segs_t = [
+        Segment(start_x=10.0, start_y=10.0, end_x=10.4, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.4, start_y=10.0, end_x=10.8, end_y=10.4, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=10.4, end_x=10.8, end_y=11.8, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=11.8, end_x=10.8, end_y=13.0, width=0.2, layer="F.Cu", net_id=1),
+        # Interior T-tap touching midpoint (10.6, 10.2) of segment 2 without sharing a vertex!
+        Segment(start_x=10.6, start_y=10.2, end_x=13.0, end_y=10.2, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    pcb_t = _make_pcb([p_t1, p_t2, p_t3], segs_t)
+    rem_t, add_t = beautify_pad_entry_redo(pcb_t)
+    assert len(rem_t) == 0 and len(add_t) == 0, "Interior T-tap window must NOT be rerouted away from branch!"
+
+    # --- Blocker 7: beautify_pad_entry_redo analytical 1-bend MUST NOT increase bends on 0-bend collinear ---
+    p_c1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")
+    p_c2 = _mk_pad("U2", "1", 1, 12.0, 12.0, sx=0.6, sy=0.6, shape="circle")
+    segs_c = [
+        Segment(start_x=10.0, start_y=10.0, end_x=11.0, end_y=11.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=11.0, start_y=11.0, end_x=12.0, end_y=12.0, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    pcb_c = _make_pcb([p_c1, p_c2], segs_c)
+    rem_c, add_c = beautify_pad_entry_redo(pcb_c)
+    assert len(add_c) == 0, "0-bend collinear diagonal must NOT gain a bend in beautify_pad_entry_redo!"
+
+    # --- Blocker 8 + Mixed-width test: 2-width window (0.15 collar + 0.25 trunk) works; 3-width skipped ---
+    p_m1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")
+    p_m2 = _mk_pad("U2", "1", 1, 10.8, 13.0, sx=0.6, sy=0.6, shape="circle")
+    segs_2w = [
+        Segment(start_x=10.0, start_y=10.0, end_x=10.4, end_y=10.0, width=0.15, layer="F.Cu", net_id=1),
+        Segment(start_x=10.4, start_y=10.0, end_x=10.8, end_y=10.4, width=0.25, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=10.4, end_x=10.8, end_y=11.8, width=0.25, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=11.8, end_x=10.8, end_y=13.0, width=0.25, layer="F.Cu", net_id=1),
+    ]
+    pcb_2w = _make_pcb([p_m1, p_m2], segs_2w)
+    rem_2w, add_2w = beautify_pad_entry_redo(pcb_2w)
+    assert len(rem_2w) > 0 and len(add_2w) > 0, "Expected 2-width side->face redo to succeed"
+
+    segs_3w = [
+        Segment(start_x=10.0, start_y=10.0, end_x=10.4, end_y=10.0, width=0.15, layer="F.Cu", net_id=1),
+        Segment(start_x=10.4, start_y=10.0, end_x=10.8, end_y=10.4, width=0.25, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=10.4, end_x=10.8, end_y=11.8, width=0.35, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=11.8, end_x=10.8, end_y=13.0, width=0.35, layer="F.Cu", net_id=1),
+    ]
+    pcb_3w = _make_pcb([p_m1, p_m2], segs_3w)
+    rem_3w, add_3w = beautify_pad_entry_redo(pcb_3w)
+    assert all(s.width >= 0.25 - 1e-4 or math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) <= 0.45
+               for s in add_3w), "3-width window must NOT pool intermediate width into w_min!"
+
+    # --- Blocker 6: wide kept same-net trunk (4.0mm wide) centered 1.8mm away must NOT be skipped ---
+    p_w1 = _mk_pad("U1", "1", 1, 5.0, 10.0, sx=0.6, sy=0.6, shape="circle")
+    p_w2 = _mk_pad("U2", "1", 1, 15.0, 10.0, sx=0.6, sy=0.6, shape="circle")
+    p_w3 = _mk_pad("U3", "1", 1, 5.0, 12.2, sx=0.6, sy=0.6, shape="circle")
+    p_w4 = _mk_pad("U4", "1", 1, 15.0, 12.2, sx=0.6, sy=0.6, shape="circle")
+    segs_wide = [
+        # Thin staircase that could try to straighten upward toward y=10.2
+        Segment(start_x=5.0, start_y=10.0, end_x=7.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=7.0, start_y=10.0, end_x=7.3, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=7.3, start_y=9.7, end_x=12.7, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=12.7, start_y=9.7, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.0, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        # 4.0mm-wide same-net trunk at y=12.2 (copper bottom edge at y=10.2, within 0.2mm of y=10.0!)
+        Segment(start_x=5.0, start_y=12.2, end_x=15.0, end_y=12.2, width=4.0, layer="F.Cu", net_id=1),
+    ]
+    pcb_w = _make_pcb([p_w1, p_w2, p_w3, p_w4], segs_wide)
+    rem_w, add_w = beautify_jog_consolidation(pcb_w)
+    # Straightening to y=10.0 would collide with 4mm trunk's copper edge (y=10.2 vs 10.0+0.1=10.1, overlap=0.0 -> check clean)
+    # Specifically verify no added segment overlaps the 4mm trunk (dist < 2.0 + 0.1 = 2.1)
+    for ns in add_w:
+        if ns.width < 1.0:
+            assert min(abs(ns.start_y - 12.2), abs(ns.end_y - 12.2)) >= 2.099, (
+                "Added segment overlapped wide kept same-net trunk: %r" % (ns,)
+            )
+
+    # --- Test Minor: same _ec_memo key flipped from False -> True AND True -> False across foreign splice ---
+    # Initially 100% DRC-clean:
+    # Net 1 sits at y=10.0 with a jog down to y=9.5 (straightens onto y=10.0 across x=7..13).
+    # Net 2 sits at y=10.6 with a detour down to y=10.2 across x=7..13? No:
+    # Put Net 1 (evaluated FIRST) with a jog up to y=10.5 that straightens DOWN to y=10.0 across x=6..14.
+    # Put Net 2 (evaluated SECOND, starts at y=11.0, jogs down to y=10.45 at x=6..14, wants to straighten to y=11.0)
+    # Wait: make Net 2 initially BLOCKED from straightening to y=10.5 by Net 1's detour at y=10.5 ->
+    # In pass 1, Net 1 straightens to y=10.0 (freeing y=10.5!), so Net 2's candidate at y=10.5
+    # flips False -> True AND simultaneously Net 3's candidate at y=10.15 flips True -> False!
+    p_m = [
+        _mk_pad("U1", "1", 1, 5.0, 10.0, sx=0.5, sy=0.5, shape="circle"),
+        _mk_pad("U2", "1", 1, 15.0, 10.0, sx=0.5, sy=0.5, shape="circle"),
+        _mk_pad("U3", "2", 2, 5.0, 10.5, sx=0.5, sy=0.5, shape="circle"),
+        _mk_pad("U4", "2", 2, 15.0, 10.5, sx=0.5, sy=0.5, shape="circle"),
+        _mk_pad("U5", "3", 3, 5.0, 9.5, sx=0.5, sy=0.5, shape="circle"),
+        _mk_pad("U6", "3", 3, 15.0, 9.5, sx=0.5, sy=0.5, shape="circle"),
+    ]
+    s_m = [
+        # Net 1: detours UP to y=10.5 at x=7..13 (wait: ends at y=10.0, so clean vs Net 2 at 10.5!)
+        Segment(start_x=5.0, start_y=10.0, end_x=6.5, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=6.5, start_y=10.0, end_x=7.0, end_y=10.5, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=7.0, start_y=10.5, end_x=13.0, end_y=10.5, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.0, start_y=10.5, end_x=13.5, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.5, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        # Net 2: ends at y=10.5, detours UP to y=11.0 at x=6.5..13.5 (clean vs Net 1's 10.5!)
+        Segment(start_x=5.0, start_y=10.5, end_x=6.0, end_y=10.5, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=6.0, start_y=10.5, end_x=6.5, end_y=11.0, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=6.5, start_y=11.0, end_x=13.5, end_y=11.0, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=13.5, start_y=11.0, end_x=14.0, end_y=10.5, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=14.0, start_y=10.5, end_x=15.0, end_y=10.5, width=0.2, layer="F.Cu", net_id=2),
+        # Net 3: ends at y=9.5, detours DOWN to y=9.0 at x=6.5..13.5
+        Segment(start_x=5.0, start_y=9.5, end_x=6.0, end_y=9.5, width=0.2, layer="F.Cu", net_id=3),
+        Segment(start_x=6.0, start_y=9.5, end_x=6.5, end_y=9.0, width=0.2, layer="F.Cu", net_id=3),
+        Segment(start_x=6.5, start_y=9.0, end_x=13.5, end_y=9.0, width=0.2, layer="F.Cu", net_id=3),
+        Segment(start_x=13.5, start_y=9.0, end_x=14.0, end_y=9.5, width=0.2, layer="F.Cu", net_id=3),
+        Segment(start_x=14.0, start_y=9.5, end_x=15.0, end_y=9.5, width=0.2, layer="F.Cu", net_id=3),
+    ]
+    pcb_m = _make_pcb(p_m, s_m)
+    # Confirm initial board is 100% DRC-clean at 0.2mm clearance
+    for ia in range(len(s_m)):
+        for ib in range(ia + 1, len(s_m)):
+            if s_m[ia].net_id != s_m[ib].net_id:
+                assert not check_segment_overlap(s_m[ia], s_m[ib], 0.2)[0]
+    rem_m, add_m = beautify_jog_consolidation(pcb_m)
+    assert len(rem_m) > 0 and len(add_m) > 0, "Expected cross-net straightening"
+    rem_m_ids = {id(s) for s in rem_m}
+    final_m = [s for s in pcb_m.segments if id(s) not in rem_m_ids] + list(add_m)
+    for ia in range(len(final_m)):
+        for ib in range(ia + 1, len(final_m)):
+            if final_m[ia].net_id != final_m[ib].net_id:
+                hit, ov, _, _ = check_segment_overlap(final_m[ia], final_m[ib], 0.2)
+                assert not hit, "Stale memo caused cross-net DRC (ov=%.3f): %r vs %r" % (ov, final_m[ia], final_m[ib])
+
+    print("  PASS: Codex R1 blockers regression (union pinch, sub-um via, T-tap, 0-bend, 2w/3w, wide trunk, memo flip)")
+
+
 if __name__ == "__main__":
     test_analytical_segment_to_rect_distance_parity()
     test_spatial_index_separated_grids_and_drc_parity()
@@ -427,4 +590,6 @@ if __name__ == "__main__":
     test_pad_entry_bend_density_veto()
     test_pad_entry_redo_side_to_face_and_mixed_width()
     test_stub_repair_noop_non_degradation_and_coloc_via_pad()
-    print("ALL 8 Wave 9D Beautify & DRC Fast regression tests PASSED!")
+    test_codex_r1_blockers_regression()
+    print("ALL 9 Wave 9D Beautify & DRC Fast regression tests PASSED!")
+

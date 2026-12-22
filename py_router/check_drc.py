@@ -2252,12 +2252,12 @@ def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
     return False
 
 
-def point_to_pad_distance(px: float, py: float, pad: Pad) -> float:
+def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] = None) -> float:
     """Edge-to-edge distance from a point to a pad's copper (0 if inside the
     copper). Handles custom-polygon pads, rounded/rect/circle/oval shapes, and
     diagonal (rect_rotation) pads -- the same geometry the pad-segment and
     pad-via checks use, factored out for reuse by the pad-pad check (#234)."""
-    pad_polys = pad_copper_polygons(pad)
+    pad_polys = pad_copper_polygons(pad, layer=layer)
     if pad_polys:
         return _point_to_polys_distance(px, py, pad_polys)
 
