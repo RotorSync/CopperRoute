@@ -28,6 +28,7 @@ mod ends_kernel;
 mod ends_nbhd;
 mod cage;
 mod connectivity;
+mod underpad;
 
 pub use clearance_index::SpatialClearanceIndex;
 pub use obstacle_map::{GridObstacleMap, ProximityField};
@@ -451,11 +452,11 @@ fn identify_blocking_obstacles(
 /// digests of segment object pointers, segment `.layer` string hashes, and via
 /// object pointers with zero Python tuple/iterator allocations (~25x faster than
 /// `sum(map(id, segs)) + hash(tuple(map(attrgetter('layer'), segs)))`).
-struct OwnedPyRef(*mut pyo3::ffi::PyObject);
+pub(crate) struct OwnedPyRef(*mut pyo3::ffi::PyObject);
 
 impl OwnedPyRef {
     #[inline]
-    unsafe fn borrow_from_list(list: *mut pyo3::ffi::PyObject, idx: pyo3::ffi::Py_ssize_t) -> Option<Self> {
+    pub(crate) unsafe fn borrow_from_list(list: *mut pyo3::ffi::PyObject, idx: pyo3::ffi::Py_ssize_t) -> Option<Self> {
         let ptr = pyo3::ffi::PyList_GetItem(list, idx);
         if ptr.is_null() {
             None
@@ -466,7 +467,7 @@ impl OwnedPyRef {
     }
 
     #[inline]
-    fn as_ptr(&self) -> *mut pyo3::ffi::PyObject {
+    pub(crate) fn as_ptr(&self) -> *mut pyo3::ffi::PyObject {
         self.0
     }
 }
@@ -549,13 +550,28 @@ unsafe fn mix_pyobj_exact(
         mix128(h1, h2, hv as u64);
         return true;
     }
-    if pyo3::ffi::PyTuple_Check(v) != 0 && depth < 4 {
+    if pyo3::ffi::PyTuple_Check(v) != 0 && depth < 6 {
         let n = pyo3::ffi::PyTuple_Size(v);
         mix128(h1, h2, 0x7001_0007);
         mix128(h1, h2, n as u64);
         for i in 0..n {
             let el = pyo3::ffi::PyTuple_GetItem(v, i);
             if el.is_null() || !mix_pyobj_exact(el, h1, h2, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pyo3::ffi::PyList_Check(v) != 0 && depth < 6 {
+        let n = pyo3::ffi::PyList_Size(v);
+        mix128(h1, h2, 0x7001_0008);
+        mix128(h1, h2, n as u64);
+        for i in 0..n {
+            let Some(el) = OwnedPyRef::borrow_from_list(v, i) else {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            };
+            if !mix_pyobj_exact(el.as_ptr(), h1, h2, depth + 1) {
                 return false;
             }
         }
@@ -622,6 +638,9 @@ fn fast_copper_list_digest(
     let mut seg_layer_hash: u64 = 0;
     let mut via_ptr_hash: u64 = 0;
 
+    let mut layer_hash_cache: Vec<(OwnedPyRef, u64)> = Vec::with_capacity(16);
+    let mut last_lobj: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    let mut last_lh: u64 = 0;
     if let Ok(seg_list) = segs.downcast::<PyList>() {
         let lp = seg_list.as_ptr();
         unsafe {
@@ -636,12 +655,40 @@ fn fast_copper_list_digest(
                 if lobj.is_null() {
                     return Err(PyErr::fetch(py));
                 }
-                let lh = pyo3::ffi::PyObject_Hash(lobj);
-                pyo3::ffi::Py_DECREF(lobj);
-                if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                seg_layer_hash = seg_layer_hash.wrapping_mul(MUL).wrapping_add(lh as u64);
+                let lh_u64 = if lobj == last_lobj {
+                    pyo3::ffi::Py_DECREF(lobj);
+                    last_lh
+                } else {
+                    let mut found_lh: Option<u64> = None;
+                    for (pinned, ph) in &layer_hash_cache {
+                        if pinned.as_ptr() == lobj {
+                            found_lh = Some(*ph);
+                            break;
+                        }
+                    }
+                    if let Some(h) = found_lh {
+                        pyo3::ffi::Py_DECREF(lobj);
+                        last_lobj = lobj;
+                        last_lh = h;
+                        h
+                    } else {
+                        let lh = pyo3::ffi::PyObject_Hash(lobj);
+                        if lh == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                            pyo3::ffi::Py_DECREF(lobj);
+                            return Err(PyErr::fetch(py));
+                        }
+                        let h = lh as u64;
+                        if layer_hash_cache.len() < 24 && pyo3::ffi::PyUnicode_CheckExact(lobj) != 0 {
+                            last_lobj = lobj;
+                            last_lh = h;
+                            layer_hash_cache.push((OwnedPyRef(lobj), h));
+                        } else {
+                            pyo3::ffi::Py_DECREF(lobj);
+                        }
+                        h
+                    }
+                };
+                seg_layer_hash = seg_layer_hash.wrapping_mul(MUL).wrapping_add(lh_u64);
             }
         }
     } else {
@@ -893,6 +940,161 @@ fn fast_tap_spatial_digest(
     Ok((h1, h2, n_segs, n_vias, n_pads))
 }
 
+/// Single-pass 128-bit spatial digest returning `(seg_sig, via_sig, pad_sig)` so
+/// `_tap_spatial_index` never scans segments, vias, and pads multiple times.
+#[pyfunction]
+fn fast_tap_spatial_digest_parts(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+    pads_by_net: &Bound<'_, PyAny>,
+) -> PyResult<((u64, u64, usize), (u64, u64, usize), (u64, u64, usize))> {
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+    let k_sz = pyo3::intern!(py, "size").as_ptr();
+    let k_gx = pyo3::intern!(py, "global_x").as_ptr();
+    let k_gy = pyo3::intern!(py, "global_y").as_ptr();
+    let k_psx = pyo3::intern!(py, "size_x").as_ptr();
+    let k_psy = pyo3::intern!(py, "size_y").as_ptr();
+
+    let mut sh1: u64 = 0x243F_6A88_85A3_08D3;
+    let mut sh2: u64 = 0x1319_8A2E_0370_7344;
+    let mut n_segs: usize = 0;
+
+    if let Ok(seg_list) = segs.downcast::<PyList>() {
+        let lp = seg_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_segs = n as usize;
+            mix128(&mut sh1, &mut sh2, n as u64);
+            for i in 0..n {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                mix128(&mut sh1, &mut sh2, item as usize as u64);
+                mix_f64_attr(py, item, k_sx, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, item, k_sy, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, item, k_ex, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, item, k_ey, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, item, k_w, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, item, k_g, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, item, k_or, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, item, k_l, &mut sh1, &mut sh2)?;
+            }
+        }
+    } else {
+        for item_res in segs.try_iter()? {
+            let item = item_res?;
+            n_segs += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut sh1, &mut sh2, p as usize as u64);
+                mix_f64_attr(py, p, k_sx, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, p, k_sy, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, p, k_ex, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, p, k_ey, &mut sh1, &mut sh2)?;
+                mix_f64_attr(py, p, k_w, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, p, k_g, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, p, k_or, &mut sh1, &mut sh2)?;
+                mix_opt_hash_attr(py, p, k_l, &mut sh1, &mut sh2)?;
+            }
+        }
+    }
+
+    let mut vh1: u64 = 0x517C_C1B7_2722_0A95;
+    let mut vh2: u64 = 0x94D0_49BB_1331_11EB;
+    let mut n_vias: usize = 0;
+
+    if let Ok(via_list) = vias.downcast::<PyList>() {
+        let lp = via_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            n_vias = n as usize;
+            mix128(&mut vh1, &mut vh2, n as u64);
+            for i in 0..n {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                mix128(&mut vh1, &mut vh2, item as usize as u64);
+                mix_f64_attr(py, item, k_x, &mut vh1, &mut vh2)?;
+                mix_f64_attr(py, item, k_y, &mut vh1, &mut vh2)?;
+                mix_f64_attr(py, item, k_sz, &mut vh1, &mut vh2)?;
+            }
+        }
+    } else {
+        for item_res in vias.try_iter()? {
+            let item = item_res?;
+            n_vias += 1;
+            let p = item.as_ptr();
+            unsafe {
+                mix128(&mut vh1, &mut vh2, p as usize as u64);
+                mix_f64_attr(py, p, k_x, &mut vh1, &mut vh2)?;
+                mix_f64_attr(py, p, k_y, &mut vh1, &mut vh2)?;
+                mix_f64_attr(py, p, k_sz, &mut vh1, &mut vh2)?;
+            }
+        }
+    }
+
+    let mut ph1: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut ph2: u64 = 0xD6E8_FEB8_6659_FD93;
+    let mut n_pads: usize = 0;
+
+    if let Ok(pdict) = pads_by_net.downcast::<PyDict>() {
+        for (nid_obj, pads_obj) in pdict.iter() {
+            let nid_h = nid_obj.hash()? as u64;
+            mix128(&mut ph1, &mut ph2, nid_h);
+            if let Ok(plist) = pads_obj.downcast::<PyList>() {
+                let lp = plist.as_ptr();
+                unsafe {
+                    let n = pyo3::ffi::PyList_Size(lp);
+                    n_pads += n as usize;
+                    mix128(&mut ph1, &mut ph2, n as u64);
+                    for i in 0..n {
+                        let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                            return Err(PyErr::fetch(py));
+                        };
+                        let item = item_ref.as_ptr();
+                        mix128(&mut ph1, &mut ph2, item as usize as u64);
+                        mix_f64_attr(py, item, k_gx, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, item, k_gy, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, item, k_psx, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, item, k_psy, &mut ph1, &mut ph2)?;
+                    }
+                }
+            } else {
+                for pad_res in pads_obj.try_iter()? {
+                    let pad = pad_res?;
+                    n_pads += 1;
+                    let p = pad.as_ptr();
+                    unsafe {
+                        mix128(&mut ph1, &mut ph2, p as usize as u64);
+                        mix_f64_attr(py, p, k_gx, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, p, k_gy, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, p, k_psx, &mut ph1, &mut ph2)?;
+                        mix_f64_attr(py, p, k_psy, &mut ph1, &mut ph2)?;
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(
+            "pads_by_net must be a dict",
+        ));
+    }
+
+    Ok(((sh1, sh2, n_segs), (vh1, vh2, n_vias), (ph1, ph2, n_pads)))
+}
+
 /// Fast 128-bit full copper-geometry digest for `obstacle_map.py::build_base_obstacle_map`
 /// template cache validation. Captures every segment & via field that affects obstacle
 /// stamping (net_id, endpoints/position, width/size/drill, layers, graphic flags/ring/owner).
@@ -1040,6 +1242,7 @@ unsafe fn mix_none_or_empty_attr(
     attr: *mut pyo3::ffi::PyObject,
     h1: &mut u64,
     h2: &mut u64,
+    allow_nested: bool,
 ) -> PyResult<bool> {
     let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
     if v.is_null() {
@@ -1056,12 +1259,19 @@ unsafe fn mix_none_or_empty_attr(
     } else {
         0
     };
-    pyo3::ffi::Py_DECREF(v);
-    if tag == 0 {
+    if tag != 0 {
+        pyo3::ffi::Py_DECREF(v);
+        mix128(h1, h2, tag);
+        return Ok(true);
+    }
+    if !allow_nested {
+        pyo3::ffi::Py_DECREF(v);
         return Ok(false);
     }
-    mix128(h1, h2, tag);
-    Ok(true)
+    mix128(h1, h2, 0x7100_0009);
+    let ok = mix_pyobj_exact(v, h1, h2, 0);
+    pyo3::ffi::Py_DECREF(v);
+    Ok(ok)
 }
 
 #[inline]
@@ -1157,11 +1367,13 @@ unsafe fn mix_layers_seq(
 /// unexpected `__dict__` size, or a non-None complex sub-object so Python seamlessly
 /// falls back to exact `_window_value`.
 #[pyfunction]
+#[pyo3(signature = (items, expected_type, kind, allow_nested=false))]
 fn fast_tap_window_items_digest(
     py: Python<'_>,
     items: &Bound<'_, PyAny>,
     expected_type: &Bound<'_, PyAny>,
     kind: u8,
+    allow_nested: bool,
 ) -> PyResult<Option<(u64, u64, usize)>> {
     let lst = match items.downcast::<PyList>() {
         Ok(l) => l,
@@ -1218,7 +1430,7 @@ fn fast_tap_window_items_digest(
                 }
                 let dlen = pyo3::ffi::PyDict_Size(d);
                 pyo3::ffi::Py_DECREF(d);
-                if dlen != 22 || !mix_none_or_empty_attr(py, obj, k_gc, &mut h1, &mut h2)? {
+                if dlen != 22 || !mix_none_or_empty_attr(py, obj, k_gc, &mut h1, &mut h2, allow_nested)? {
                     return Ok(None);
                 }
                 mix128(&mut h1, &mut h2, obj as usize as u64);
@@ -1279,7 +1491,7 @@ fn fast_tap_window_items_digest(
                 }
                 let dlen = pyo3::ffi::PyDict_Size(d);
                 pyo3::ffi::Py_DECREF(d);
-                if dlen != 13 || !mix_none_or_empty_attr(py, obj, k_ta, &mut h1, &mut h2)? {
+                if dlen != 13 || !mix_none_or_empty_attr(py, obj, k_ta, &mut h1, &mut h2, allow_nested)? {
                     return Ok(None);
                 }
                 mix128(&mut h1, &mut h2, obj as usize as u64);
@@ -1363,12 +1575,12 @@ fn fast_tap_window_items_digest(
                 if !((dlen == 38 && has_priv) || (dlen == 37 && !has_priv)) {
                     return Ok(None);
                 }
-                if !mix_none_or_empty_attr(py, obj, k_polys, &mut h1, &mut h2)?
-                    || !mix_none_or_empty_attr(py, obj, k_ga, &mut h1, &mut h2)?
+                if !mix_none_or_empty_attr(py, obj, k_polys, &mut h1, &mut h2, allow_nested)?
+                    || !mix_none_or_empty_attr(py, obj, k_ga, &mut h1, &mut h2, allow_nested)?
                     || !mix_opt_f64_pair_attr(py, obj, k_as, &mut h1, &mut h2)?
                     || !mix_opt_f64_pair_attr(py, obj, k_rd, &mut h1, &mut h2)?
-                    || !mix_none_or_empty_attr(py, obj, k_tls, &mut h1, &mut h2)?
-                    || !mix_none_or_empty_attr(py, obj, k_tp, &mut h1, &mut h2)?
+                    || !mix_none_or_empty_attr(py, obj, k_tls, &mut h1, &mut h2, allow_nested)?
+                    || !mix_none_or_empty_attr(py, obj, k_tp, &mut h1, &mut h2, allow_nested)?
                 {
                     return Ok(None);
                 }
@@ -1521,6 +1733,9 @@ fn seg_foreign_seg_min_dist(
     let uy = y2 - y1;
     let ul2 = ux * ux + uy * uy;
     let has_clr = net_clearances.is_some() || track_clearances.is_some();
+    let mut clr_cache: rustc_hash::FxHashMap<i64, f64> = rustc_hash::FxHashMap::default();
+    let mut last_nid: Option<i64> = None;
+    let mut last_exc: f64 = 0.0;
 
     let mut best = f64::INFINITY;
     let mut any_hit = false;
@@ -1540,21 +1755,33 @@ fn seg_foreign_seg_min_dist(
         );
         let mut dist = d - hw_s[i];
         if has_clr {
-            let nc_val = match net_clearances {
-                Some(d) => match d.get_item(f_nid)? {
-                    Some(v) => v.extract::<f64>()?,
+            let exc = if last_nid == Some(f_nid) {
+                last_exc
+            } else if let Some(&cached) = clr_cache.get(&f_nid) {
+                last_nid = Some(f_nid);
+                last_exc = cached;
+                cached
+            } else {
+                let nc_val = match net_clearances {
+                    Some(d) => match d.get_item(f_nid)? {
+                        Some(v) => v.extract::<f64>()?,
+                        None => base_clearance,
+                    },
                     None => base_clearance,
-                },
-                None => base_clearance,
-            };
-            let tc_val = match track_clearances {
-                Some(d) => match d.get_item(f_nid)? {
-                    Some(v) => v.extract::<f64>()?,
+                };
+                let tc_val = match track_clearances {
+                    Some(d) => match d.get_item(f_nid)? {
+                        Some(v) => v.extract::<f64>()?,
+                        None => 0.0,
+                    },
                     None => 0.0,
-                },
-                None => 0.0,
+                };
+                let val = (nc_val.max(tc_val) - base_clearance).max(0.0);
+                clr_cache.insert(f_nid, val);
+                last_nid = Some(f_nid);
+                last_exc = val;
+                val
             };
-            let exc = (nc_val.max(tc_val) - base_clearance).max(0.0);
             dist -= exc;
         }
         if dist.is_nan() {
@@ -1572,6 +1799,347 @@ fn seg_foreign_seg_min_dist(
     }
 }
 
+/// Compute BOTH adjusted (netclass/track-clearance excess subtracted) and raw
+/// foreign segment/via edge distances in ONE pass over the union window.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (x1, y1, x2, y2, net_id, adj_window, raw_window, nid, fax, fay, fbx, fby, fhw, fminx, fmaxx, fminy, fmaxy, exempt, base_clearance, net_clearances=None, track_clearances=None))]
+fn seg_foreign_seg_min_dist_pair(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    net_id: i64,
+    adj_window: f64,
+    raw_window: f64,
+    nid: PyReadonlyArray1<i64>,
+    fax: PyReadonlyArray1<f64>,
+    fay: PyReadonlyArray1<f64>,
+    fbx: PyReadonlyArray1<f64>,
+    fby: PyReadonlyArray1<f64>,
+    fhw: PyReadonlyArray1<f64>,
+    fminx: PyReadonlyArray1<f64>,
+    fmaxx: PyReadonlyArray1<f64>,
+    fminy: PyReadonlyArray1<f64>,
+    fmaxy: PyReadonlyArray1<f64>,
+    exempt: PyReadonlyArray1<bool>,
+    base_clearance: f64,
+    net_clearances: Option<&Bound<'_, PyDict>>,
+    track_clearances: Option<&Bound<'_, PyDict>>,
+) -> PyResult<(f64, f64)> {
+    let nid_s = nid.as_slice()?;
+    let n = nid_s.len();
+    if n == 0 {
+        return Ok((1e9, 1e9));
+    }
+    let ax_s = fax.as_slice()?;
+    let ay_s = fay.as_slice()?;
+    let bx_s = fbx.as_slice()?;
+    let by_s = fby.as_slice()?;
+    let hw_s = fhw.as_slice()?;
+    let minx_s = fminx.as_slice()?;
+    let maxx_s = fmaxx.as_slice()?;
+    let miny_s = fminy.as_slice()?;
+    let maxy_s = fmaxy.as_slice()?;
+    let ex_s = exempt.as_slice()?;
+    if ax_s.len() != n || ay_s.len() != n || bx_s.len() != n || by_s.len() != n
+        || hw_s.len() != n || minx_s.len() != n || maxx_s.len() != n
+        || miny_s.len() != n || maxy_s.len() != n || ex_s.len() != n
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
+    }
+
+    let s_minx = x1.min(x2);
+    let s_maxx = x1.max(x2);
+    let s_miny = y1.min(y2);
+    let s_maxy = y1.max(y2);
+    let u_win = adj_window.max(raw_window);
+    let umin_x = s_minx - u_win;
+    let umax_x = s_maxx + u_win;
+    let umin_y = s_miny - u_win;
+    let umax_y = s_maxy + u_win;
+    let amin_x = s_minx - adj_window;
+    let amax_x = s_maxx + adj_window;
+    let amin_y = s_miny - adj_window;
+    let amax_y = s_maxy + adj_window;
+    let rmin_x = s_minx - raw_window;
+    let rmax_x = s_maxx + raw_window;
+    let rmin_y = s_miny - raw_window;
+    let rmax_y = s_maxy + raw_window;
+
+    let ux = x2 - x1;
+    let uy = y2 - y1;
+    let ul2 = ux * ux + uy * uy;
+    let has_clr = net_clearances.is_some() || track_clearances.is_some();
+    let mut clr_cache: rustc_hash::FxHashMap<i64, f64> = rustc_hash::FxHashMap::default();
+    let mut last_nid: Option<i64> = None;
+    let mut last_exc: f64 = 0.0;
+
+    let mut best_adj = f64::INFINITY;
+    let mut best_raw = f64::INFINITY;
+    let mut hit_adj = false;
+    let mut hit_raw = false;
+
+    for i in 0..n {
+        if !(maxx_s[i] >= umin_x && minx_s[i] <= umax_x && maxy_s[i] >= umin_y && miny_s[i] <= umax_y) {
+            continue;
+        }
+        let f_nid = nid_s[i];
+        if f_nid == net_id || ex_s[i] {
+            continue;
+        }
+        let in_adj = maxx_s[i] >= amin_x && minx_s[i] <= amax_x && maxy_s[i] >= amin_y && miny_s[i] <= amax_y;
+        let in_raw = maxx_s[i] >= rmin_x && minx_s[i] <= rmax_x && maxy_s[i] >= rmin_y && miny_s[i] <= rmax_y;
+        if !in_adj && !in_raw {
+            continue;
+        }
+        let d = exact_seg_to_seg_axis_dist(
+            x1, y1, x2, y2, ux, uy, ul2,
+            ax_s[i], ay_s[i], bx_s[i], by_s[i],
+        );
+        let raw_d = d - hw_s[i];
+        if in_raw {
+            hit_raw = true;
+            if raw_d.is_nan() {
+                best_raw = f64::NAN;
+            } else if !best_raw.is_nan() && raw_d < best_raw {
+                best_raw = raw_d;
+            }
+        }
+        if in_adj {
+            hit_adj = true;
+            let mut adj_d = raw_d;
+            if has_clr {
+                let exc = if last_nid == Some(f_nid) {
+                    last_exc
+                } else if let Some(&cached) = clr_cache.get(&f_nid) {
+                    last_nid = Some(f_nid);
+                    last_exc = cached;
+                    cached
+                } else {
+                    let nc_val = match net_clearances {
+                        Some(d) => match d.get_item(f_nid)? {
+                            Some(v) => v.extract::<f64>()?,
+                            None => base_clearance,
+                        },
+                        None => base_clearance,
+                    };
+                    let tc_val = match track_clearances {
+                        Some(d) => match d.get_item(f_nid)? {
+                            Some(v) => v.extract::<f64>()?,
+                            None => 0.0,
+                        },
+                        None => 0.0,
+                    };
+                    let val = (nc_val.max(tc_val) - base_clearance).max(0.0);
+                    clr_cache.insert(f_nid, val);
+                    last_nid = Some(f_nid);
+                    last_exc = val;
+                    val
+                };
+                adj_d -= exc;
+            }
+            if adj_d.is_nan() {
+                best_adj = f64::NAN;
+            } else if !best_adj.is_nan() && adj_d < best_adj {
+                best_adj = adj_d;
+            }
+        }
+    }
+
+    Ok((
+        if hit_adj { best_adj } else { 1e9 },
+        if hit_raw { best_raw } else { 1e9 },
+    ))
+}
+
+/// Exact analytical minimum edge distance from a segment to foreign rotated
+/// rounded-rect pads on a layer, matching `single_ended_routing._seg_foreign_pad_dist`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (x1, y1, x2, y2, net_id, window, nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc, base_clearance=None, net_clearances=None))]
+fn seg_foreign_pad_min_dist(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    net_id: i64,
+    window: f64,
+    nids: PyReadonlyArray1<i64>,
+    cx: PyReadonlyArray1<f64>,
+    cy: PyReadonlyArray1<f64>,
+    hx: PyReadonlyArray1<f64>,
+    hy: PyReadonlyArray1<f64>,
+    cr: PyReadonlyArray1<f64>,
+    rc: PyReadonlyArray1<f64>,
+    rs: PyReadonlyArray1<f64>,
+    ex: PyReadonlyArray1<f64>,
+    ey: PyReadonlyArray1<f64>,
+    plc: PyReadonlyArray1<f64>,
+    base_clearance: Option<f64>,
+    net_clearances: Option<&Bound<'_, PyDict>>,
+) -> PyResult<f64> {
+    let nid_s = nids.as_slice()?;
+    let n = nid_s.len();
+    if n == 0 {
+        return Ok(1e9);
+    }
+    let cx_s = cx.as_slice()?;
+    let cy_s = cy.as_slice()?;
+    let hx_s = hx.as_slice()?;
+    let hy_s = hy.as_slice()?;
+    let cr_s = cr.as_slice()?;
+    let rc_s = rc.as_slice()?;
+    let rs_s = rs.as_slice()?;
+    let ex_s = ex.as_slice()?;
+    let ey_s = ey.as_slice()?;
+    let plc_s = plc.as_slice()?;
+    if cx_s.len() != n || cy_s.len() != n || hx_s.len() != n || hy_s.len() != n
+        || cr_s.len() != n || rc_s.len() != n || rs_s.len() != n || ex_s.len() != n
+        || ey_s.len() != n || plc_s.len() != n
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
+    }
+
+    let sminx = x1.min(x2) - window;
+    let smaxx = x1.max(x2) + window;
+    let sminy = y1.min(y2) - window;
+    let smaxy = y1.max(y2) + window;
+
+    let mut nc_cache: rustc_hash::FxHashMap<i64, f64> = rustc_hash::FxHashMap::default();
+    let mut last_nid: Option<i64> = None;
+    let mut last_nc_exc: f64 = 0.0;
+
+    let mut best = f64::INFINITY;
+    let mut any_hit = false;
+
+    for i in 0..n {
+        if !(cx_s[i] + ex_s[i] >= sminx
+            && cx_s[i] - ex_s[i] <= smaxx
+            && cy_s[i] + ey_s[i] >= sminy
+            && cy_s[i] - ey_s[i] <= smaxy)
+        {
+            continue;
+        }
+        let f_nid = nid_s[i];
+        if f_nid == net_id {
+            continue;
+        }
+        any_hit = true;
+        let ihx = (hx_s[i] - cr_s[i]).max(0.0);
+        let ihy = (hy_s[i] - cr_s[i]).max(0.0);
+        let mut d = clearance_index::seg_to_rounded_rect_dist(
+            x1, y1, x2, y2,
+            cx_s[i], cy_s[i], ihx, ihy, cr_s[i], rc_s[i], rs_s[i],
+        );
+        if let Some(bc) = base_clearance {
+            let mut ex_c = (plc_s[i] - bc).max(0.0);
+            if let Some(nc_dict) = net_clearances {
+                let nc_exc = if last_nid == Some(f_nid) {
+                    last_nc_exc
+                } else if let Some(&cached) = nc_cache.get(&f_nid) {
+                    last_nid = Some(f_nid);
+                    last_nc_exc = cached;
+                    cached
+                } else {
+                    let nv = match nc_dict.get_item(f_nid)? {
+                        Some(v) => v.extract::<f64>()?,
+                        None => bc,
+                    };
+                    let val = (nv - bc).max(0.0);
+                    nc_cache.insert(f_nid, val);
+                    last_nid = Some(f_nid);
+                    last_nc_exc = val;
+                    val
+                };
+                if nc_exc > ex_c {
+                    ex_c = nc_exc;
+                }
+            }
+            d -= ex_c;
+        }
+        if d.is_nan() {
+            return Ok(f64::NAN);
+        }
+        if d < best {
+            best = d;
+        }
+    }
+
+    if !any_hit {
+        Ok(1e9)
+    } else {
+        Ok(best)
+    }
+}
+
+
+/// Exact vertical span generator `(gx, gy_lo, gy_hi)` for
+/// `obstacle_map.py::block_via_cells_near_drills`.
+#[pyfunction]
+fn drill_via_spans<'py>(
+    py: Python<'py>,
+    drill_holes: Vec<(f64, f64, f64)>,
+    via_drill: f64,
+    hole_to_hole_clearance: f64,
+    grid_step: f64,
+    tie_eps: f64,
+) -> PyResult<Bound<'py, numpy::PyArray2<i32>>> {
+    if !(hole_to_hole_clearance > 0.0) || !(grid_step > 0.0) || drill_holes.is_empty() {
+        let arr = numpy::ndarray::Array2::<i32>::zeros((0, 3));
+        return Ok(numpy::IntoPyArray::into_pyarray(arr, py));
+    }
+    let inv_step = 1.0 / grid_step;
+    let mut rows: Vec<[i32; 3]> = Vec::with_capacity(drill_holes.len() * 8);
+    for (hx, hy, drill_dia) in drill_holes {
+        let required_dist = drill_dia * 0.5 + via_drill * 0.5 + hole_to_hole_clearance;
+        let r_eff = required_dist - tie_eps;
+        if !(r_eff > 0.0) {
+            continue;
+        }
+        let req_sq = r_eff * r_eff;
+        let gx = (hx * inv_step).round_ties_even() as i32;
+        let gy = (hy * inv_step).round_ties_even() as i32;
+        let expand = (required_dist * inv_step).ceil() as i32 + 1;
+        for ex in (gx - expand)..=(gx + expand) {
+            let dx = (ex as f64) * grid_step - hx;
+            let rem = req_sq - dx * dx;
+            if !(rem > 0.0) {
+                continue;
+            }
+            let half = rem.sqrt() * inv_step;
+            let fy = hy * inv_step;
+            let mut y0 = ((fy - half).floor() as i32 - 1).max(gy - expand);
+            let mut y1 = ((fy + half).ceil() as i32 + 1).min(gy + expand);
+            while y0 <= y1 {
+                let dy = (y0 as f64) * grid_step - hy;
+                if dx * dx + dy * dy < req_sq {
+                    break;
+                }
+                y0 += 1;
+            }
+            while y1 >= y0 {
+                let dy = (y1 as f64) * grid_step - hy;
+                if dx * dx + dy * dy < req_sq {
+                    break;
+                }
+                y1 -= 1;
+            }
+            if y0 <= y1 {
+                rows.push([ex, y0, y1]);
+            }
+        }
+    }
+    let m = rows.len();
+    let mut flat = Vec::with_capacity(m * 3);
+    for r in rows {
+        flat.extend_from_slice(&r);
+    }
+    let arr = numpy::ndarray::Array2::from_shape_vec((m, 3), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(numpy::IntoPyArray::into_pyarray(arr, py))
+}
+
 /// Python module
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1584,10 +2152,16 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PoseRouter>()?;
     m.add_function(wrap_pyfunction!(fast_copper_list_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_tap_spatial_digest_parts, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
+    m.add_class::<underpad::UnderpadAstar>()?;
     m.add_function(wrap_pyfunction!(seg_foreign_seg_min_dist, m)?)?;
+    m.add_function(wrap_pyfunction!(seg_foreign_seg_min_dist_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(seg_foreign_pad_min_dist, m)?)?;
+    m.add_function(wrap_pyfunction!(drill_via_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;

@@ -45,10 +45,14 @@ try:
     from grid_router import (
         fast_copper_list_digest as _fast_copper_list_digest,
         seg_foreign_seg_min_dist as _seg_foreign_seg_min_dist,
+        seg_foreign_seg_min_dist_pair as _seg_foreign_seg_min_dist_pair,
+        seg_foreign_pad_min_dist as _seg_foreign_pad_min_dist,
     )
 except ImportError:
     _fast_copper_list_digest = None
     _seg_foreign_seg_min_dist = None
+    _seg_foreign_seg_min_dist_pair = None
+    _seg_foreign_pad_min_dist = None
 
 def _unblock_debug() -> bool:
     """KICAD_UNBLOCK_DEBUG, from the read-once env_knobs cache.
@@ -219,12 +223,16 @@ def _foreign_pad_arrays(pcb_data, layer):
     # STRAIGHT THROUGH the invisible pads (the 24 pad-segment violations on
     # the iteration boards). Mirror the seg/via caches: signature tuple +
     # setattr REBIND on mismatch, so each pcb_data view owns its arrays.
-    _sig = (id(pcb_data.pads_by_net),
-            sum(len(v) for v in pcb_data.pads_by_net.values()))
+    pbn = pcb_data.pads_by_net
     cache = getattr(pcb_data, '_foreign_pad_arr_cache', None)
-    if cache is None or not isinstance(cache, tuple) or cache[0] != _sig:
-        cache = (_sig, {})
-        pcb_data._foreign_pad_arr_cache = cache
+    if (getattr(pcb_data, '_foreign_seg_arr_trust', False)
+            and isinstance(cache, tuple) and cache[0][0] == id(pbn)):
+        pass
+    else:
+        _sig = (id(pbn), sum(map(len, pbn.values())))
+        if cache is None or not isinstance(cache, tuple) or cache[0] != _sig:
+            cache = (_sig, {})
+            pcb_data._foreign_pad_arr_cache = cache
     cache = cache[1]
     arr = cache.get(layer)
     if arr is None:
@@ -551,6 +559,15 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                    if custom else 1e9); best_custom = min(1e9, best_custom)
     if cx.size == 0:
         return best_custom
+    if _seg_foreign_pad_min_dist is not None:
+        d_rs = _seg_foreign_pad_min_dist(
+            float(x1), float(y1), float(x2), float(y2),
+            int(net_id), float(R),
+            nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc,
+            float(base_clearance) if base_clearance is not None else None,
+            net_clearances if net_clearances else None,
+        )
+        return d_rs if d_rs < best_custom else best_custom
     sminx = (x1 if x1 < x2 else x2) - R
     smaxx = (x2 if x1 < x2 else x1) + R
     sminy = (y1 if y1 < y2 else y2) - R
@@ -1306,59 +1323,90 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
         return False
     necked = 0
     hard = []
-    for s in segments:
-        if not touches(s):
-            continue
-        # Nearest foreign EDGE on this layer -- pad or track/via, whichever is
-        # closer. Pad distances are override-adjusted (#326): a pad's local/
-        # footprint clearance above the base is subtracted, so the allowed_half
-        # below necks to the pad's OWN required clearance.
-        # #498: a .kicad_dru layer rule replaces the pair clearance on s.layer.
-        own_l = (config.layer_clearance(s.layer, own)
-                 if hasattr(config, 'layer_clearance') else own)
-        win = _scan_window(pcb_data, own_l + s.width / 2.0, nc)
-        d = min(_seg_foreign_pad_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                      base_clearance=own_l, net_clearances=nc,
-                                      window=win),
-                _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                      net_clearances=nc, base_clearance=own_l))
-        # #1279: the net's own protected sense copper is foreign here too,
-        # except where the terminal lies on the branch's join pad.
-        from sense_branch import terminal_sense_dist
-        _sense_d = terminal_sense_dist(pcb_data, net_id, s.start_x, s.start_y,
-                                       s.end_x, s.end_y, s.layer, s.width / 2.0)
-        d = min(d, _sense_d)
-        # #1159: a graze is an edge gap BELOW the rule. Copper exactly at the
-        # rule is legal (the writer emits 1 nm coordinates, so 1 nm is the
-        # only tolerance the test needs); the 1e-4 margin belongs to the neck
-        # TARGET, once a real graze exists, and never to the trigger.
-        short_by = own_l - (d - s.width / 2.0)
-        if short_by > NECK_GRAZE_TOL:
-            allowed_half = d - own_l - 1e-4  # 1e-4: stay just inside the rule
-            # Hard test BEFORE necking, on the RAW track/via distance: a
-            # centreline within floor/2 of a foreign copper EDGE overlaps it
-            # at any emittable width -- a physical short, not a graze.
-            d_raw = min(_seg_foreign_seg_dist(pcb_data, net_id, s.start_x,
-                                              s.start_y, s.end_x, s.end_y, s.layer,
-                                              window=win),
-                        _sense_d)
-            if d_raw < floor / 2.0 - 1e-6:
-                hard.append((s, d_raw, None))
-                continue
-            new_w = max(floor, 2.0 * allowed_half)
-            if new_w < s.width - 1e-9:
-                # --escalation off: a graze that only a narrower terminal can
-                # clear is a refusal, not narrower copper. It joins the hard
-                # list so the caller fails the route and reports it (#842),
-                # carrying how far short of the rule it is (#1159): it is a
-                # clearance graze, not a short.
-                from fab_tiers import may_narrow, note_narrowing
-                if not may_narrow():
-                    hard.append((s, d_raw, short_by))
+    touching = [s for s in segments if touches(s)]
+    if not touching:
+        return necked, hard
+    from sense_branch import terminal_sense_dist
+    _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    if not _prev_trust:
+        _foreign_seg_arrays(pcb_data, touching[0].layer)
+        pcb_data._foreign_seg_arr_trust = True
+    try:
+        for s in touching:
+            # Nearest foreign EDGE on this layer -- pad or track/via, whichever is
+            # closer. Pad distances are override-adjusted (#326): a pad's local/
+            # footprint clearance above the base is subtracted, so the allowed_half
+            # below necks to the pad's OWN required clearance.
+            # #498: a .kicad_dru layer rule replaces the pair clearance on s.layer.
+            own_l = (config.layer_clearance(s.layer, own)
+                     if hasattr(config, 'layer_clearance') else own)
+            win = _scan_window(pcb_data, own_l + s.width / 2.0, nc)
+            d_pad = _seg_foreign_pad_dist(
+                pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                base_clearance=own_l, net_clearances=nc, window=win)
+            d_seg_raw = None
+            if _SEG_DIST_EXACT and _seg_foreign_seg_min_dist_pair is not None:
+                _nid, _fax, _fay, _fbx, _fby, _fhw = _foreign_seg_arrays(pcb_data, s.layer)
+                if _nid.size == 0:
+                    d_seg_adj, d_seg_raw = 1e9, 1e9
+                else:
+                    _fminx, _fmaxx, _fminy, _fmaxy = _foreign_seg_bboxes(pcb_data, s.layer, validated=True)
+                    _exempt = _foreign_seg_exempt(pcb_data, s.layer, net_id, _nid.size, validated=True)
+                    d_seg_adj, d_seg_raw = _seg_foreign_seg_min_dist_pair(
+                        float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y),
+                        int(net_id), float(_FOREIGN_PAD_WINDOW), float(win),
+                        _nid, _fax, _fay, _fbx, _fby, _fhw,
+                        _fminx, _fmaxx, _fminy, _fmaxy, _exempt,
+                        float(own_l), nc if nc else None, None,
+                    )
+            else:
+                d_seg_adj = _seg_foreign_seg_dist(
+                    pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
+                    net_clearances=nc, base_clearance=own_l)
+            d = d_pad if d_pad < d_seg_adj else d_seg_adj
+            # #1279: the net's own protected sense copper is foreign here too,
+            # except where the terminal lies on the branch's join pad.
+            _sense_d = terminal_sense_dist(pcb_data, net_id, s.start_x, s.start_y,
+                                           s.end_x, s.end_y, s.layer, s.width / 2.0)
+            if _sense_d < d:
+                d = _sense_d
+            # #1159: a graze is an edge gap BELOW the rule. Copper exactly at the
+            # rule is legal (the writer emits 1 nm coordinates, so 1 nm is the
+            # only tolerance the test needs); the 1e-4 margin belongs to the neck
+            # TARGET, once a real graze exists, and never to the trigger.
+            short_by = own_l - (d - s.width / 2.0)
+            if short_by > NECK_GRAZE_TOL:
+                allowed_half = d - own_l - 1e-4  # 1e-4: stay just inside the rule
+                # Hard test BEFORE necking, on the RAW track/via distance: a
+                # centreline within floor/2 of a foreign copper EDGE overlaps it
+                # at any emittable width -- a physical short, not a graze.
+                if d_seg_raw is None:
+                    d_seg_raw = _seg_foreign_seg_dist(
+                        pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y,
+                        s.layer, window=win)
+                d_raw = d_seg_raw if d_seg_raw < _sense_d else _sense_d
+                if d_raw < floor / 2.0 - 1e-6:
+                    hard.append((s, d_raw, None))
                     continue
-                note_narrowing(net_id, 'track_width', s.width, new_w, 'terminal neck')
-                s.width = round(new_w, 4)
-                necked += 1
+                new_w = max(floor, 2.0 * allowed_half)
+                if new_w < s.width - 1e-9:
+                    # --escalation off: a graze that only a narrower terminal can
+                    # clear is a refusal, not narrower copper. It joins the hard
+                    # list so the caller fails the route and reports it (#842),
+                    # carrying how far short of the rule it is (#1159): it is a
+                    # clearance graze, not a short.
+                    from fab_tiers import may_narrow, note_narrowing
+                    if not may_narrow():
+                        hard.append((s, d_raw, short_by))
+                        continue
+                    note_narrowing(net_id, 'track_width', s.width, new_w, 'terminal neck')
+                    s.width = round(new_w, 4)
+                    necked += 1
+    finally:
+        if not _prev_trust:
+            pcb_data._foreign_seg_arr_trust = False
+        if necked > 0:
+            pcb_data._foreign_seg_arr_cache = None
     return necked, hard
 
 
@@ -2181,18 +2229,35 @@ def _identify_blocking_obstacles(
         vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
                     else np.empty((0, 3), dtype=np.int64))
 
-        _pad_digest = tuple(
-            (id(pad), pad.net_id, pad.global_x, pad.global_y,
-             getattr(pad, 'size_x', 0.0), getattr(pad, 'size_y', 0.0),
-             getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
-             getattr(pad, 'drill', 0.0),
-             tuple(pad.layers))
-            for fp in pcb_data.footprints.values()
-            for pad in fp.pads
-            if pad.net_id != 0
-        )
-        _pkey = (config.grid_step, tuple(config.layers), config.track_width,
-                 config.clearance, hash(_pad_digest), len(_pad_digest))
+        _fp_fast_sig = None
+        if hasattr(grid_router, 'fast_tap_window_items_digest'):
+            from kicad_parser import Pad as _IboPad
+            _fp_parts = []
+            _fp_ok = True
+            for _ref, _fp in pcb_data.footprints.items():
+                _d = grid_router.fast_tap_window_items_digest(_fp.pads, _IboPad, 2, True)
+                if _d is None:
+                    _fp_ok = False
+                    break
+                _fp_parts.append((_ref, _d))
+            if _fp_ok:
+                _fp_fast_sig = tuple(_fp_parts)
+        if _fp_fast_sig is not None:
+            _pkey = (config.grid_step, tuple(config.layers), config.track_width,
+                     config.clearance, 'rust', _fp_fast_sig)
+        else:
+            _pad_digest = tuple(
+                (id(pad), pad.net_id, pad.global_x, pad.global_y,
+                 getattr(pad, 'size_x', 0.0), getattr(pad, 'size_y', 0.0),
+                 getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
+                 getattr(pad, 'drill', 0.0),
+                 tuple(pad.layers))
+                for fp in pcb_data.footprints.values()
+                for pad in fp.pads
+                if pad.net_id != 0
+            )
+            _pkey = (config.grid_step, tuple(config.layers), config.track_width,
+                     config.clearance, hash(_pad_digest), len(_pad_digest))
         _pmemo = getattr(pcb_data, '_blockid_pads_memo', None)
         if _pmemo is not None and _pmemo[0] == _pkey:
             pads_all = _pmemo[1]
@@ -4639,21 +4704,35 @@ def _pad_via_conflict_cells(pcb_data, pad, config, coord, layer_names):
     need = vmin / 2.0 + config.clearance
     px, py = pad.global_x, pad.global_y
     cells = []
+    pnid = pad.net_id
     for s in pcb_data.segments:
-        if s.net_id == pad.net_id or s.layer not in li_of:
+        if s.net_id == pnid:
             continue
-        dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
+        li = li_of.get(s.layer)
+        if li is None:
+            continue
+        lim = need + (s.width or 0.0) * 0.5
+        sx1, sy1, sx2, sy2 = s.start_x, s.start_y, s.end_x, s.end_y
+        if ((sx1 < px - lim and sx2 < px - lim)
+                or (sx1 > px + lim and sx2 > px + lim)
+                or (sy1 < py - lim and sy2 < py - lim)
+                or (sy1 > py + lim and sy2 > py + lim)):
+            continue
+        dx, dy = sx2 - sx1, sy2 - sy1
         L2 = dx * dx + dy * dy
-        t = 0.0 if L2 <= 0 else max(0.0, min(1.0, ((px - s.start_x) * dx
-                                                   + (py - s.start_y) * dy) / L2))
-        cx, cy = s.start_x + dx * t, s.start_y + dy * t
-        if math.hypot(px - cx, py - cy) < need + (s.width or 0.0) / 2.0:
+        t = 0.0 if L2 <= 0 else max(0.0, min(1.0, ((px - sx1) * dx
+                                                   + (py - sy1) * dy) / L2))
+        cx, cy = sx1 + dx * t, sy1 + dy * t
+        if math.hypot(px - cx, py - cy) < lim:
             g = coord.to_grid(cx, cy)
-            cells.append((g[0], g[1], li_of[s.layer]))
+            cells.append((g[0], g[1], li))
     for v in pcb_data.vias:
-        if v.net_id == pad.net_id:
+        if v.net_id == pnid:
             continue
-        if math.hypot(v.x - px, v.y - py) < need + v.size / 2.0:
+        lim = need + v.size * 0.5
+        if abs(v.x - px) >= lim or abs(v.y - py) >= lim:
+            continue
+        if math.hypot(v.x - px, v.y - py) < lim:
             g = coord.to_grid(v.x, v.y)
             cells.extend((g[0], g[1], li) for li in range(len(layer_names)))
     return cells

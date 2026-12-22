@@ -55,6 +55,16 @@ from bga_fanout.geometry import clamp_via_to_pad
 from list_nets import fab_floors, fab_floor_ladder, fab_floor_min, warn_fab_escalation
 from routing_defaults import HOLE_TO_HOLE_CLEARANCE
 
+try:
+    import sys as _sys
+    _rr_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'rust_router'))
+    if _rr_dir not in _sys.path:
+        _sys.path.insert(0, _rr_dir)
+    import rust_alloc  # noqa: E402,F401
+    from grid_router import UnderpadAstar as _RustUnderpadAstar
+except Exception:
+    _RustUnderpadAstar = None
+
 #: Every via this engine drills is a THROUGH via: the writer gives it no type
 #: word, so KiCad loads it as one whatever its `(layers ...)` pair says. The
 #: pair used to be `[layers[0], layers[-1]]`, the escape list's two ends, which
@@ -113,21 +123,49 @@ class _Occ:
         self.nl = len(layers)
         self.nx = int((self.x1 - self.x0) / res) + 2
         self.ny = int((self.y1 - self.y0) / res) + 2
-        self.grid = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
-        # Soft keep-outs (movable passives' pads, #278): running here is legal
-        # but leaves a PAD-SEGMENT graze the cap-placement step may be unable
-        # to move away from (an 0805 doesn't fit between two escape legs), so
-        # routes prefer to avoid these cells and only pay when boxed in.
-        # soft_owner records the pad's net per cell (-1 once two nets share a
-        # cell): a route crossing its OWN cap's pad is no graze and pays
-        # nothing.
-        self.soft = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+        self._rust = None
+        if (_RustUnderpadAstar is not None
+                and os.environ.get('KICAD_UNDERPAD_RUST', '1') != '0'
+                and 0 < self.nl <= 64 and self.nx > 0 and self.ny > 0):
+            try:
+                self._rust = _RustUnderpadAstar(
+                    self.nx, self.ny, self.nl,
+                    float(self.x0), float(self.y0), float(self.res),
+                )
+            except Exception:
+                self._rust = None
+        if self._rust is None:
+            self.grid = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+            self.soft = [bytearray(self.nx * self.ny) for _ in range(self.nl)]
+            self._ones = b'\x01' * self.ny
+        else:
+            self.grid = None
+            self.soft = None
+            self._ones = b''
         self.soft_owner = {}
         self.has_soft = False
-        # One shared run of set bytes for the block_* slice blits (sliced to
-        # length per span); ny is the longest span any column can need.
-        self._ones = b'\x01' * self.ny
         self._disk_memo = {}       # #864: see disk_cells
+
+    def snapshot_grid(self):
+        if self._rust is not None:
+            return self._rust.snapshot_grid()
+        return [bytearray(g) for g in self.grid]
+
+    def restore_grid(self, snap):
+        if self._rust is not None:
+            self._rust.restore_grid(snap)
+            return
+        for L in range(self.nl):
+            self.grid[L][:] = snap[L]
+
+    def _ensure_py_grid_for_fallback(self):
+        if self.grid is not None:
+            return
+        ncells = self.nx * self.ny
+        snap = self._rust.snapshot_grid()
+        self.grid = [bytearray(snap[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
+        self.soft = [bytearray(ncells) for _ in range(self.nl)]
+        self._ones = b'\x01' * self.ny
 
     # The lattice is a NODE lattice: cell (ix, iy) is the point
     # x0 + ix*res (see `xy`), and a coordinate is quantised by truncation.
@@ -314,6 +352,9 @@ class _Occ:
         return out
 
     def block_layer(self, li, x, y, r):
+        if self._rust is not None:
+            self._rust.block_disk_layer(li, float(x), float(y), float(r))
+            return
         g = self.grid[li]
         ny = self.ny
         ones = self._ones
@@ -322,6 +363,9 @@ class _Occ:
             g[s + b0:s + b1 + 1] = ones[:b1 - b0 + 1]
 
     def block_all(self, x, y, r):
+        if self._rust is not None:
+            self._rust.block_disk_all(float(x), float(y), float(r))
+            return
         ny = self.ny
         ones = self._ones
         for a, b0, b1 in self._disk_spans(x, y, r):
@@ -460,6 +504,9 @@ class _Occ:
         0.131% of the cells genuinely within r (the scallops between sample
         disks), so this is both faster and closer to the real predicate.
         """
+        if self._rust is not None:
+            self._rust.block_segment_fast(li, float(p[0]), float(p[1]), float(q[0]), float(q[1]), float(r))
+            return
         g = self.grid[li]
         ny = self.ny
         ones = self._ones
@@ -516,6 +563,9 @@ class _Occ:
                 max(0, ja), min(self.ny, jb + 1), self.ny)
             if len(hits) == 0:
                 return
+            if self._rust is not None:
+                self._rust.mark_indices_layers(np_mod.ascontiguousarray(hits, dtype=np_mod.int64), li)
+                return
             for k in (range(self.nl) if li is None else (li,)):
                 np_mod.frombuffer(self.grid[k], dtype=np_mod.uint8)[hits] = 1
             return
@@ -551,32 +601,49 @@ class _Occ:
             for b in range(max(0, ja), min(self.ny, jb + 1)):
                 x, y = self.xy(a, b)
                 if _within(x, y):
-                    if li is None:
+                    if self._rust is not None:
+                        if li is None:
+                            for k in range(self.nl):
+                                self._rust.set_cell(k, a, b, 1)
+                        else:
+                            self._rust.set_cell(li, a, b, 1)
+                    elif li is None:
                         for k in range(self.nl):
                             self.grid[k][a * self.ny + b] = 1
                     else:
                         self.grid[li][a * self.ny + b] = 1
 
     def blocked(self, li, ix, iy):
+        if self._rust is not None:
+            return self._rust.get_cell(li, ix, iy)
         return self.grid[li][ix * self.ny + iy]
 
     def mark_soft_layer(self, li, x, y, r, net_id):
+        if self._rust is not None:
+            self._rust.mark_soft_disk(li, float(x), float(y), float(r), int(net_id))
+            self.has_soft = True
+            return
         g = self.soft[li]
         ny = self.ny
-        for a, b in self._disk(x, y, r):
-            idx = a * ny + b
-            g[idx] = 1
-            key = (li, idx)
-            owner = self.soft_owner.get(key)
-            if owner is None:
-                self.soft_owner[key] = net_id
-            elif owner != net_id:
-                self.soft_owner[key] = -1
+        spans = self._disk_spans(x, y, r)
+        for a, b0, b1 in spans:
+            s = a * ny
+            for b in range(b0, b1 + 1):
+                idx = s + b
+                g[idx] = 1
+                key = (li, idx)
+                owner = self.soft_owner.get(key)
+                if owner is None:
+                    self.soft_owner[key] = net_id
+                elif owner != net_id:
+                    self.soft_owner[key] = -1
         self.has_soft = True
 
     def soft_foreign(self, li, ix, iy, net_id):
         """True if (ix, iy) on layer li lies in a soft keep-out owned by a
         DIFFERENT net (crossing one's own cap pad is not a graze)."""
+        if self._rust is not None:
+            return self._rust.is_soft_foreign(li, ix, iy, int(net_id))
         idx = ix * self.ny + iy
         if not self.soft[li][idx]:
             return False
@@ -586,7 +653,13 @@ class _Occ:
         """Number of sampled cells on the centerline p->q that lie in a
         foreign-net soft keep-out on layer li (0 = the run leaves every
         movable passive's pad fully clear). Same sampling as seg_clear."""
+        if not self.has_soft:
+            return 0
         (x0, y0), (x1, y1) = p, q
+        if self._rust is not None:
+            return self._rust.seg_soft_hits(
+                li, float(x0), float(y0), float(x1), float(y1),
+                float(self.CELL_EPS), int(net_id), exempt)
         n = int(max(abs(x1 - x0), abs(y1 - y0)) / (self.res * 0.5)) + 1
         hits = 0
         for i in range(n + 1):
@@ -611,6 +684,10 @@ class _Occ:
         missed.
         """
         (x0, y0), (x1, y1) = p, q
+        if self._rust is not None:
+            return self._rust.seg_clear(
+                li, float(x0), float(y0), float(x1), float(y1),
+                float(self.CELL_EPS), exempt)
         n = int(max(abs(x1 - x0), abs(y1 - y0)) / (self.res * 0.5)) + 1
         for i in range(n + 1):
             t = i / n
@@ -913,14 +990,23 @@ def generate_underpad_escape(footprint: Footprint,
     TOL = 0.05
     bga_pad_pts = {}
     for p in fp_pads:
-        bga_pad_pts.setdefault(p.net_id, []).append((p.global_x, p.global_y))
+        if only_pad_keys is None and not is_plane(p) and not is_nc(p):
+            bga_pad_pts.setdefault(p.net_id, []).append((p.global_x, p.global_y))
     fanned_net_ids = set()
-    for s in pcb_data.segments:
-        for (px, py) in bga_pad_pts.get(s.net_id, ()):
-            if ((abs(s.start_x - px) < TOL and abs(s.start_y - py) < TOL)
-                    or (abs(s.end_x - px) < TOL and abs(s.end_y - py) < TOL)):
-                fanned_net_ids.add(s.net_id)
-                break
+    if bga_pad_pts:
+        for s in pcb_data.segments:
+            snid = s.net_id
+            if snid in fanned_net_ids:
+                continue
+            pts = bga_pad_pts.get(snid)
+            if not pts:
+                continue
+            sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+            for (px, py) in pts:
+                if ((abs(sx - px) < TOL and abs(sy - py) < TOL)
+                        or (abs(ex - px) < TOL and abs(ey - py) < TOL)):
+                    fanned_net_ids.add(snid)
+                    break
 
     plane_pads = [p for p in fp_pads if is_plane(p)]
     # only_pad_keys (issue #129 escape priority): when given, membership is
@@ -1026,6 +1112,11 @@ def generate_underpad_escape(footprint: Footprint,
                 _np.maximum(_fld, _pp * _frac, out=_fld)
             if _fields:
                 occ.pour_soft = {li: f.ravel().tolist() for li, f in _fields.items()}
+                if occ._rust is not None:
+                    occ._rust = None
+                    occ.grid = [bytearray(occ.nx * occ.ny) for _ in range(occ.nl)]
+                    occ.soft = [bytearray(occ.nx * occ.ny) for _ in range(occ.nl)]
+                    occ._ones = b'\x01' * occ.ny
                 print(f"  Pour-preserve (#563): fragility field on "
                       f"{len(_fields)} escape layer(s) at {_pp}mm-equiv")
         except Exception as _e:
@@ -1233,6 +1324,7 @@ def generate_underpad_escape(footprint: Footprint,
             carve_disks.append((v.x, v.y, vkeep_v, None, v.net_id))
     layer_set = set(layers)
     route_net_ids = {p.net_id for p in signal_pads}
+    _rust_seg_batch = []
     for s in pcb_data.segments:
         routed = s.layer in layer_set
         if not routed and not (s.layer or '').endswith('.Cu'):
@@ -1258,11 +1350,18 @@ def generate_underpad_escape(footprint: Footprint,
             exact_segs.append((s.start_x, s.start_y, s.end_x, s.end_y,
                                (s.width or 0.0) / 2.0, s.net_id, None))
             continue
-        li = layers.index(s.layer)
-        occ.block_segment(li, (s.start_x, s.start_y), (s.end_x, s.end_y),
-                          s.width / 2 + track_width / 2 + clearance)
+        li = layer_idx[s.layer]
+        _sr = s.width / 2 + track_width / 2 + clearance
+        if occ._rust is not None:
+            _rust_seg_batch.append((li, float(s.start_x), float(s.start_y),
+                                    float(s.end_x), float(s.end_y), float(_sr)))
+        else:
+            occ.block_segment(li, (s.start_x, s.start_y), (s.end_x, s.end_y), _sr)
         exact_segs.append((s.start_x, s.start_y, s.end_x, s.end_y,
                            (s.width or 0.0) / 2.0, s.net_id, li))
+
+    if _rust_seg_batch:
+        occ._rust.block_segments_batch(_rust_seg_batch)
 
     # IMMOVABLE foreign components' pads in the region (locked parts,
     # connectors, test points -- anything place_fanout_clearance will not
@@ -1672,6 +1771,26 @@ def generate_underpad_escape(footprint: Footprint,
         membership is exactly "this search would have found a path to it".
         """
         cv_all, cv_lay = carve if carve is not None else (_EMPTY, None)
+        _pour_soft = getattr(occ, 'pour_soft', None)
+        _st_layer = top_idx if start_layer is None else start_layer
+        if (occ._rust is not None and _pour_soft is None
+                and 0 <= sx < occ.nx and 0 <= sy < occ.ny
+                and 0 <= _st_layer < occ.nl):
+            _side_code = {'left': 1, 'right': 2, 'up': 3, 'down': 4}.get(side, 0) if side else 0
+            _path, _cost, _reach = occ._rust.astar(
+                int(sx), int(sy), int(_st_layer),
+                int(bx0), int(by0), int(bx1), int(by1),
+                sorted(route_layers), bool(allow_via), float(via_cost), int(net_id),
+                home, cv_all if cv_all else None, cv_lay if cv_lay else None,
+                _side_code, goal, reach_out is not None, via_ok,
+            )
+            if reach_out is not None and _reach:
+                reach_out.update(_reach)
+            if _path is not None and cost_out is not None and _cost is not None:
+                cost_out.append(_cost)
+            return _path
+
+        occ._ensure_py_grid_for_fallback()
 
         def exempt(L, c):
             if c not in home or c in cv_all:
@@ -3219,7 +3338,7 @@ def generate_underpad_escape(footprint: Footprint,
                             probe = (f'; clear with no exemption {occ.seg_clear(li, where, q1)},'
                                      f' pad disk only {occ.seg_clear(li, where, q1, exempt=pad_ex)},'
                                      f' lane disks only {occ.seg_clear(li, where, q1, exempt=lane_ex)},'
-                                     f' cell {occ.cell(*where)} grid {occ.grid[li][occ.cell(*where)[1] * occ.nx + occ.cell(*where)[0]] if hasattr(occ, "nx") else "?"}')
+                                     f' cell {occ.cell(*where)} grid {occ.blocked(li, *occ.cell(*where)) if hasattr(occ, "nx") else "?"}')
                         near = ''
                         if where is not None:
                             wx, wy = where
@@ -3370,7 +3489,7 @@ def generate_underpad_escape(footprint: Footprint,
                     'got': (mode, got_face, got_layer, occ.xy(*c))}
 
         base_t, base_v = len(tracks), len(vias_to_add)
-        snap0 = [bytearray(g) for g in occ.grid]
+        snap0 = occ.snapshot_grid()
         alive = {}
 
         def do_commit(p, mv, mode, path, carve, level):
@@ -3389,8 +3508,7 @@ def generate_underpad_escape(footprint: Footprint,
                     'dims': dims_of(p, mv, mode, path), 'level': level}
 
         def apply_state(state):
-            for L in range(nl):
-                occ.grid[L][:] = snap0[L]
+            occ.restore_grid(snap0)
             del tracks[base_t:]
             del vias_to_add[base_v:]
             for r in state.values():
@@ -3414,12 +3532,12 @@ def generate_underpad_escape(footprint: Footprint,
                     -sum(len(r['vias']) for r in state.values()))
 
         def blockers_of(p, mv, state):
-            saved = occ.grid
-            occ.grid = [bytearray(g) for g in snap0]
+            saved = occ.snapshot_grid()
+            occ.restore_grid(snap0)
             try:
                 mode, path, _c = attempt(p, mv, 0)
             finally:
-                occ.grid = saved
+                occ.restore_grid(saved)
             if path is None:
                 return None
             cells = [(occ.xy(ix, iy), L) for (ix, iy, L) in path]

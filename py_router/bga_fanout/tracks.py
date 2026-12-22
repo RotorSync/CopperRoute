@@ -33,36 +33,74 @@ def detect_collisions(
     """
     collision_count = 0
     collision_pairs = []
+    if not tracks:
+        return collision_count, collision_pairs
 
-    for i, t1 in enumerate(tracks):
-        # Check against other new tracks
-        for j, t2 in enumerate(tracks[i+1:], i+1):
-            if t1['layer'] != t2['layer']:
+    n_new = len(tracks)
+    # Precompute layer-indexed bbox records; bbox overlap within min_spacing is
+    # a strict necessary condition for check_segment_collision to fire.
+    new_recs = []
+    new_by_layer: Dict[str, List[int]] = {}
+    for i, t in enumerate(tracks):
+        (sx, sy), (ex, ey) = t['start'], t['end']
+        rec = (
+            i, t, t['layer'], t['net_id'], t.get('pair_id'),
+            sx if sx < ex else ex, ex if sx < ex else sx,
+            sy if sy < ey else ey, ey if sy < ey else sy,
+            (sx, sy), (ex, ey),
+        )
+        new_recs.append(rec)
+        new_by_layer.setdefault(rec[2], []).append(i)
+
+    exist_by_layer: Dict[str, List[tuple]] = {}
+    for t in existing_tracks:
+        lay = t['layer']
+        if lay not in new_by_layer:
+            continue
+        (sx, sy), (ex, ey) = t['start'], t['end']
+        exist_by_layer.setdefault(lay, []).append((
+            t, t['net_id'],
+            sx if sx < ex else ex, ex if sx < ex else sx,
+            sy if sy < ey else ey, ey if sy < ey else sy,
+            (sx, sy), (ex, ey),
+        ))
+
+    # Track per-layer position so j iterates strictly over same-layer tracks with j > i
+    layer_pos: Dict[str, int] = {lay: 0 for lay in new_by_layer}
+    for i in range(n_new):
+        _, t1, lay1, nid1, pid1, minx1, maxx1, miny1, maxy1, s1, e1 = new_recs[i]
+        lim_minx = minx1 - min_spacing
+        lim_maxx = maxx1 + min_spacing
+        lim_miny = miny1 - min_spacing
+        lim_maxy = maxy1 + min_spacing
+
+        pos = layer_pos[lay1] + 1
+        layer_pos[lay1] = pos
+        same_lay = new_by_layer[lay1]
+        for k in range(pos, len(same_lay)):
+            _, t2, _, nid2, pid2, minx2, maxx2, miny2, maxy2, s2, e2 = new_recs[same_lay[k]]
+            if nid1 == nid2:
                 continue
-            if t1['net_id'] == t2['net_id']:
+            if pid1 and pid1 == pid2:
                 continue
-            # Skip collision check for tracks from the same differential pair
-            if t1.get('pair_id') and t1.get('pair_id') == t2.get('pair_id'):
+            if maxx2 < lim_minx or minx2 > lim_maxx or maxy2 < lim_miny or miny2 > lim_maxy:
                 continue
-            if check_segment_collision(t1['start'], t1['end'],
-                                       t2['start'], t2['end'],
-                                       min_spacing):
+            if check_segment_collision(s1, e1, s2, e2, min_spacing):
                 collision_count += 1
                 if len(collision_pairs) < max_pairs:
                     collision_pairs.append((t1, t2))
 
-        # Also check against existing tracks
-        for t2 in existing_tracks:
-            if t1['layer'] != t2['layer']:
-                continue
-            if t1['net_id'] == t2['net_id']:
-                continue
-            if check_segment_collision(t1['start'], t1['end'],
-                                       t2['start'], t2['end'],
-                                       min_spacing):
-                collision_count += 1
-                if len(collision_pairs) < max_pairs:
-                    collision_pairs.append((t1, t2))
+        ex_list = exist_by_layer.get(lay1)
+        if ex_list:
+            for t2, nid2, minx2, maxx2, miny2, maxy2, s2, e2 in ex_list:
+                if nid1 == nid2:
+                    continue
+                if maxx2 < lim_minx or minx2 > lim_maxx or maxy2 < lim_miny or miny2 > lim_maxy:
+                    continue
+                if check_segment_collision(s1, e1, s2, e2, min_spacing):
+                    collision_count += 1
+                    if len(collision_pairs) < max_pairs:
+                        collision_pairs.append((t1, t2))
 
     return collision_count, collision_pairs
 

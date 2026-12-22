@@ -329,6 +329,111 @@ fn capsule_contains(b: &CapsuleBox, x1: f64, y1: f64, cx: f64, cy: f64) -> bool 
     ddx * ddx + ddy * ddy < b.m_eff_sq
 }
 
+/// Visit every contiguous column span `(gx, gy_lo, gy_hi)` (inclusive) of grid
+/// cells strictly within `margin - tie_eps` of float segment `(x1, y1)-(x2, y2)`.
+/// Uses an analytical O(1)-per-column superset bracket shrunk with the exact
+/// `capsule_contains` predicate -> 100% bit-identical to the full box scan,
+/// without O(W*H) scanning on long diagonal segments.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    margin: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    mut emit: F,
+) -> PyResult<()> {
+    let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
+    if b.empty {
+        return Ok(());
+    }
+    let inv_step = 1.0 / grid_step;
+    let m = margin.abs();
+    let m_sq = m * m;
+    let abs_dx = b.dx.abs();
+    let seg_len = b.l2.sqrt();
+    let slope = if abs_dx > 1e-12 { b.dy / b.dx } else { 0.0 };
+    let line_half = if abs_dx > 1e-12 { m * seg_len / abs_dx } else { 0.0 };
+    let ymin_seg = y1.min(y2) - m;
+    let ymax_seg = y1.max(y2) + m;
+
+    for gx in b.gx_min..=b.gx_max {
+        let cx = (gx as f64) * grid_step;
+        let mut cy_lo = f64::INFINITY;
+        let mut cy_hi = f64::NEG_INFINITY;
+
+        // Endpoint 1 disk contribution
+        let d1 = cx - x1;
+        let rem1 = m_sq - d1 * d1;
+        if rem1 >= 0.0 {
+            let h = rem1.sqrt();
+            cy_lo = cy_lo.min(y1 - h);
+            cy_hi = cy_hi.max(y1 + h);
+        }
+        // Endpoint 2 disk contribution
+        let d2 = cx - x2;
+        let rem2 = m_sq - d2 * d2;
+        if rem2 >= 0.0 {
+            let h = rem2.sqrt();
+            cy_lo = cy_lo.min(y2 - h);
+            cy_hi = cy_hi.max(y2 + h);
+        }
+        // Segment interior slab contribution
+        if abs_dx > 1e-12 {
+            let inv_dx = 1.0 / b.dx;
+            let ta_raw = (cx - m - x1) * inv_dx;
+            let tb_raw = (cx + m - x1) * inv_dx;
+            let t0 = ta_raw.min(tb_raw).max(0.0);
+            let t1 = ta_raw.max(tb_raw).min(1.0);
+            if t0 <= t1 {
+                let ya = y1 + t0 * b.dy;
+                let yb = y1 + t1 * b.dy;
+                let slab_lo = ya.min(yb) - m;
+                let slab_hi = ya.max(yb) + m;
+                let cy_mid = y1 + (cx - x1) * slope;
+                let inter_lo = slab_lo.max(cy_mid - line_half);
+                let inter_hi = slab_hi.min(cy_mid + line_half);
+                if inter_lo <= inter_hi {
+                    cy_lo = cy_lo.min(inter_lo);
+                    cy_hi = cy_hi.max(inter_hi);
+                }
+            }
+        } else if (cx - x1).abs() <= m {
+            cy_lo = cy_lo.min(ymin_seg);
+            cy_hi = cy_hi.max(ymax_seg);
+        }
+
+        if !(cy_lo <= cy_hi) {
+            continue;
+        }
+        let mut lo = ((cy_lo * inv_step).floor() as i64 - 2).max(b.gy_min);
+        let mut hi = ((cy_hi * inv_step).ceil() as i64 + 2).min(b.gy_max);
+        while lo <= hi && !capsule_contains(&b, x1, y1, cx, (lo as f64) * grid_step) {
+            lo += 1;
+        }
+        if lo > hi {
+            continue;
+        }
+        while hi >= lo && !capsule_contains(&b, x1, y1, cx, (hi as f64) * grid_step) {
+            hi -= 1;
+        }
+        // Expand outward if float rounding pushed a boundary cell just outside bracket
+        while lo > b.gy_min && capsule_contains(&b, x1, y1, cx, ((lo - 1) as f64) * grid_step) {
+            lo -= 1;
+        }
+        while hi < b.gy_max && capsule_contains(&b, x1, y1, cx, ((hi + 1) as f64) * grid_step) {
+            hi += 1;
+        }
+        if lo <= hi {
+            emit(gx as i32, lo as i32, hi as i32);
+        }
+    }
+    Ok(())
+}
+
 /// (M, 3) int32 column spans `(gx, gy_lo, gy_hi)` (inclusive) for all grid cells
 /// strictly within `margin - tie_eps` of the float segment `(x1, y1)-(x2, y2)`.
 #[pyfunction]
@@ -343,54 +448,62 @@ pub fn capsule_spans<'py>(
     grid_step: f64,
     tie_eps: f64,
 ) -> PyResult<Py<PyArray2<i32>>> {
-    let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
-    if b.empty {
-        let arr = Array2::<i32>::from_shape_vec((0, 3), Vec::new())
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        return Ok(arr.into_pyarray(py).unbind());
-    }
-    let mut rows: Vec<[i32; 3]> = Vec::new();
-    let mut total_hits: i64 = 0;
-
-    for gx in b.gx_min..=b.gx_max {
-        let cx = (gx as f64) * grid_step;
-        let mut lo: i64 = 0;
-        let mut hi: i64 = 0;
-        let mut found = false;
-        for gy in b.gy_min..=b.gy_max {
-            let cy = (gy as f64) * grid_step;
-            if capsule_contains(&b, x1, y1, cx, cy) {
-                if !found {
-                    lo = gy;
-                    found = true;
-                }
-                hi = gy;
-                total_hits += 1;
-            }
-        }
-        if found {
-            rows.push([gx as i32, lo as i32, hi as i32]);
-        }
-    }
-
-    let covered: i64 = rows
-        .iter()
-        .map(|r| i64::from(r[2]) - i64::from(r[1]) + 1)
-        .sum();
-    if covered != total_hits {
-        return Err(PyValueError::new_err("capsule column not contiguous"));
-    }
-
-    let n = rows.len();
-    let mut flat = Vec::with_capacity(n * 3);
-    for r in rows {
-        flat.push(r[0]);
-        flat.push(r[1]);
-        flat.push(r[2]);
-    }
+    let mut flat: Vec<i32> = Vec::new();
+    for_each_capsule_span(x1, y1, x2, y2, margin, grid_step, tie_eps, |gx, lo, hi| {
+        flat.push(gx);
+        flat.push(lo);
+        flat.push(hi);
+    })?;
+    let n = flat.len() / 3;
     let arr = Array2::from_shape_vec((n, 3), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py).unbind())
+}
+
+/// Convert an `(N, 2)` int32 array of unique relative `(dx, dy)` cells into
+/// compact `(M, 3)` int32 vertical spans `(dx, dy_lo, dy_hi)` (inclusive),
+/// preserving exact cell membership (including duplicate points if any).
+#[pyfunction]
+pub fn points_to_vertical_spans<'py>(
+    py: Python<'py>,
+    cells: PyReadonlyArray2<'_, i32>,
+) -> PyResult<Py<PyArray2<i32>>> {
+    let arr = cells.as_array();
+    let n = arr.nrows();
+    if n == 0 || arr.ncols() != 2 {
+        let out = Array2::<i32>::zeros((0, 3));
+        return Ok(out.into_pyarray(py).unbind());
+    }
+    let mut pts: Vec<(i32, i32)> = Vec::with_capacity(n);
+    if let Some(sl) = arr.as_slice() {
+        for c in sl.chunks_exact(2) {
+            pts.push((c[0], c[1]));
+        }
+    } else {
+        for row in arr.rows() {
+            pts.push((row[0], row[1]));
+        }
+    }
+    pts.sort_unstable();
+    let mut flat: Vec<i32> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < pts.len() {
+        let x = pts[i].0;
+        let lo = pts[i].1;
+        let mut hi = lo;
+        i += 1;
+        while i < pts.len() && pts[i].0 == x && pts[i].1 == hi + 1 {
+            hi = pts[i].1;
+            i += 1;
+        }
+        flat.push(x);
+        flat.push(lo);
+        flat.push(hi);
+    }
+    let m = flat.len() / 3;
+    let out = Array2::from_shape_vec((m, 3), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py).unbind())
 }
 
 /// (N, 2) int32 `(gx, gy)` cells ordered by `gx` then `gy` for the same capsule.
@@ -870,4 +983,60 @@ pub fn component_labels<'py>(
         out.push(uf_find(&mut parent, q as u32) as i64);
     }
     Ok(out.into_pyarray(py).unbind())
+}
+
+#[cfg(test)]
+mod wt9_capsule_tests {
+    use super::*;
+
+    #[test]
+    fn analytical_capsule_spans_matches_bruteforce_1000_cases() {
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_f = || -> f64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let steps = [0.025, 0.05, 0.1, 0.127];
+        for case in 0..1000 {
+            let x1 = (next_f() - 0.5) * 40.0;
+            let y1 = (next_f() - 0.5) * 40.0;
+            let (x2, y2) = match case % 5 {
+                0 => (x1, y1), // degenerate point
+                1 => (x1 + (next_f() - 0.5) * 8.0, y1), // horizontal
+                2 => (x1, y1 + (next_f() - 0.5) * 8.0), // vertical
+                3 => {
+                    let d = (next_f() - 0.5) * 6.0;
+                    (x1 + d, y1 + d) // 45 deg
+                }
+                _ => (x1 + (next_f() - 0.5) * 6.0, y1 + (next_f() - 0.5) * 6.0),
+            };
+            let margin = 0.05 + next_f() * 0.45;
+            let step = steps[case % steps.len()];
+            let tie_eps = 1e-6;
+            let b = capsule_box(x1, y1, x2, y2, margin, step, tie_eps).unwrap();
+            let mut ref_spans: Vec<[i32; 3]> = Vec::new();
+            if !b.empty {
+                for gx in b.gx_min..=b.gx_max {
+                    let cx = (gx as f64) * step;
+                    let mut found = false;
+                    let mut lo = 0i64;
+                    let mut hi = 0i64;
+                    for gy in b.gy_min..=b.gy_max {
+                        if capsule_contains(&b, x1, y1, cx, (gy as f64) * step) {
+                            if !found { lo = gy; found = true; }
+                            hi = gy;
+                        }
+                    }
+                    if found {
+                        ref_spans.push([gx as i32, lo as i32, hi as i32]);
+                    }
+                }
+            }
+            let mut got_spans: Vec<[i32; 3]> = Vec::new();
+            for_each_capsule_span(x1, y1, x2, y2, margin, step, tie_eps, |gx, lo, hi| {
+                got_spans.push([gx, lo, hi]);
+            }).unwrap();
+            assert_eq!(got_spans, ref_spans, "mismatch on case {}", case);
+        }
+    }
 }
