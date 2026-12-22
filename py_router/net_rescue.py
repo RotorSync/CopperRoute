@@ -1969,6 +1969,8 @@ def _copper_savepoint(board):
     with contextlib.ExitStack() as undo:
         for key in ('segments', 'vias', '_unblock_via_sizes', '_copper_epoch',
                     '_via_unblock_failed',
+                    '_net_tie_lift', '_net_tie_price',
+                    '_graphic_own_pad_lift', '_graphic_own_pad_via_lift',
                     '_rescue_map_cache', '_plane_fill_models',
                     '_nr_copper_buckets') + LIVE_COPPER_MEMOS:
             _save_attribute(undo, board, key)
@@ -1990,7 +1992,9 @@ def _copper_savepoint(board):
         # Isolate mutable derived caches from the checkpoint's objects.
         for key in ('_rescue_map_cache', '_plane_fill_models',
                     '_foreign_seg_arr_cache', '_foreign_via_arr_cache',
-                    '_nr_copper_buckets'):
+                    '_nr_copper_buckets',
+                    '_net_tie_lift', '_net_tie_price',
+                    '_graphic_own_pad_lift', '_graphic_own_pad_via_lift'):
             vars(board).pop(key, None)
         _save_attribute(undo, board.board_info, 'min_clearance_used')
         _save_attribute(undo, clearance_ledger, '_min_clearance')
@@ -2080,7 +2084,7 @@ def _exchange_lift(state, net_id, gap):
     return segs, vias
 
 
-def _trial_edges_ok(board, edges, config, net_clearances):
+def _trial_edges_ok(board, edges, config, net_clearances, clearance_margin: float = 0.05):
     allowed = set(config.routable_layers())
     touched = []
     for nid, result, used in edges:
@@ -2093,7 +2097,7 @@ def _trial_edges_ok(board, edges, config, net_clearances):
                 board.pads_by_net[nid], allowed, config.layers):
             return False
         touched.append((nid, segs, vias, used.clearance))
-    return _blocker_rip_drc_ok(board, touched, config, net_clearances)
+    return _blocker_rip_drc_ok(board, touched, config, net_clearances, clearance_margin=clearance_margin)
 
 
 def _exchange_gap(state, net_id, gap, island_points, net_clearances,
@@ -2372,20 +2376,24 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
     """Route exact-fill KiCad oracle links at fine rescue geometry when the
     approximate zone model already credits the net as connected (`num0 <= 1`).
 
-    Hardened invariants (Codex Audit 3 #3 + Phase 2 review):
-      - Resolves both endpoints against pre-trial non-zone physical components
-        with layer awareness; rejects unresolved endpoints.
-      - Routes with strict_endpoints=True from pre-trial island witnesses and
-        verifies the SAME two pre-trial witness components united (never a
-        global component-count fallback).
-      - Validates post-add copper with strict exact clearance/hole/board-edge
-        checker, fail-closed DesignRules.floor width check, via/layer legality,
-        and affected pour preservation under _copper_savepoint rollback.
-      - Returns (edge_results, used_widths, all_resolved, unresolved_links) so
-        callers only mark a net recovered when every forced link is verified.
+    Hardened invariants (Codex Audit 3 #3 + Round 2 review):
+      - Resolves both endpoints against pre-trial non-zone physical objects
+        (pads, mid-track segments, vias with full physical layer span via
+        `via_on_layer`), returning object-identity witnesses (`('pad', idx)`,
+        `('seg', id(seg))`, `('via', id(via))`); rejects unresolved endpoints.
+      - Routes with `strict_endpoints=True` from pre-trial island witnesses and
+        verifies the EXACT SAME two pre-trial physical objects are now in the
+        same non-zone component (impossible for new copper to spoof a witness).
+      - Validates post-add copper with zero-tolerance `_trial_edges_ok(...,
+        clearance_margin=0.0)` (strict segment + via barrel + hole checks),
+        7-argument `_make_exact_segment_clearance_checker(..., kicad_epsilon=True)`,
+        fail-closed `DesignRules.floor` / `board_info` min track/via floors, and
+        affected pour preservation under `_copper_savepoint`.
+      - Returns `(edge_results, used_widths, all_resolved, unresolved_links)`.
     """
     from check_connected import check_net_connectivity
     from check_drc import expand_pad_layers
+    from geometry_utils import via_on_layer, point_to_segment_distance
     from pcb_modification import (
         add_route_to_pcb_data, bump_copper_epoch,
         _make_exact_segment_clearance_checker,
@@ -2410,6 +2418,8 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
         for a, b in graph.get('edges', []):
             uf.union(a, b)
         pts_by_c = {}
+        obj_to_cid = {}
+        segs_by_c = {}
         pad_repr = graph.get('pad_index_repr', {})
         next_u = -1
         for idx, pad in enumerate(npads):
@@ -2417,40 +2427,62 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
             cid = uf.find(rep) if rep is not None else next_u
             if rep is None:
                 next_u -= 1
+            obj_to_cid[('pad', idx)] = cid
             if not pad.sense:
                 plys = frozenset(expand_pad_layers(getattr(pad, 'layers', ()), copper_layers))
-                pts_by_c.setdefault(cid, []).append((pad.global_x, pad.global_y, plys))
+                pts_by_c.setdefault(cid, []).append((pad.global_x, pad.global_y, plys, ('pad', idx)))
         for si, seg in enumerate(nsegs):
             cid = uf.find(2 * si)
+            obj_to_cid[('seg', id(seg))] = cid
             if not seg.sense:
                 slys = frozenset((seg.layer,))
-                pts_by_c.setdefault(cid, []).append((seg.start_x, seg.start_y, slys))
-                pts_by_c.setdefault(cid, []).append((seg.end_x, seg.end_y, slys))
+                pts_by_c.setdefault(cid, []).append((seg.start_x, seg.start_y, slys, ('seg', id(seg))))
+                pts_by_c.setdefault(cid, []).append((seg.end_x, seg.end_y, slys, ('seg', id(seg))))
+                segs_by_c.setdefault(cid, []).append((seg, ('seg', id(seg))))
         for vidx, vpid in (graph.get('via_index_repr') or {}).items():
             cid = uf.find(vpid)
             try:
                 _v = nvias[vidx]
             except (IndexError, TypeError):
                 continue
+            obj_to_cid[('via', id(_v))] = cid
             if not _v.sense:
-                vlys = frozenset(getattr(_v, 'layers', None) or copper_layers)
-                pts_by_c.setdefault(cid, []).append((_v.x, _v.y, vlys))
-        return pts_by_c
+                vlys = frozenset(lyr for lyr in copper_layers if via_on_layer(_v, lyr))
+                pts_by_c.setdefault(cid, []).append((_v.x, _v.y, vlys, ('via', id(_v))))
+        return pts_by_c, segs_by_c, obj_to_cid
 
-    def _resolve_endpoint(pts_by_c, ep):
+    def _resolve_endpoint(pts_by_c, segs_by_c, ep):
         px, py = float(ep[0]), float(ep[1])
         req_layer = ep[2] if len(ep) > 2 and isinstance(ep[2], str) else None
-        best_c, best_d, best_pt = None, 1e9, None
+        best_c, best_d, best_pt, best_obj = None, 1e9, None, None
         for cid, pts in pts_by_c.items():
-            for x, y, lset in pts:
+            for x, y, lset, obj_key in pts:
                 if req_layer and lset and req_layer not in lset:
                     continue
                 d = math.hypot(x - px, y - py)
                 if d < best_d:
                     best_d = d
                     best_c = cid
-                    best_pt = (x, y, req_layer)
-        return best_c, best_d, best_pt
+                    best_pt = (x, y)
+                    best_obj = obj_key
+        # Also check mid-track segment contact (oracle points can sit mid-segment)
+        for cid, slist in segs_by_c.items():
+            for seg, obj_key in slist:
+                if req_layer and seg.layer != req_layer:
+                    continue
+                d_raw = point_to_segment_distance(
+                    px, py, seg.start_x, seg.start_y, seg.end_x, seg.end_y)
+                d_eff = max(0.0, d_raw - 0.5 * (seg.width or 0.0))
+                if d_eff < best_d:
+                    best_d = d_eff
+                    best_c = cid
+                    # Project (px, py) onto segment for anchor point
+                    dx, dy = seg.end_x - seg.start_x, seg.end_y - seg.start_y
+                    l2 = dx * dx + dy * dy
+                    t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - seg.start_x) * dx + (py - seg.start_y) * dy) / l2))
+                    best_pt = (seg.start_x + t * dx, seg.start_y + t * dy)
+                    best_obj = obj_key
+        return best_c, best_d, best_pt, best_obj
 
     edge_results = []
     used_widths = []
@@ -2466,23 +2498,24 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
         oa, ob = link[0], link[1]
         ax, ay = float(oa[0]), float(oa[1])
         bx, by = float(ob[0]), float(ob[1])
-        pts_before = _nonzone_components()
-        ca, da, wit_a = _resolve_endpoint(pts_before, oa)
-        cb, db, wit_b = _resolve_endpoint(pts_before, ob)
-        if ca is None or cb is None or da > 0.35 or db > 0.35:
+        pts_before, segs_before, _ = _nonzone_components()
+        ca, da, wit_pt_a, wit_obj_a = _resolve_endpoint(pts_before, segs_before, oa)
+        cb, db, wit_pt_b, wit_obj_b = _resolve_endpoint(pts_before, segs_before, ob)
+        if (ca is None or cb is None or wit_obj_a is None or wit_obj_b is None
+                or da > 0.35 or db > 0.35):
             unresolved_links.append(link)
             continue
         if ca == cb:
-            continue  # Already physically joined without zone credit
+            continue  # Exact pre-trial objects already physically united without zone credit
 
-        island_pts = {(round(wit_a[0], 3), round(wit_a[1], 3))}
-        for x, y, _ in pts_before.get(ca, ()):
-            if math.hypot(x - wit_a[0], y - wit_a[1]) <= 2.0:
+        island_pts = {(round(wit_pt_a[0], 3), round(wit_pt_a[1], 3))}
+        for x, y, _, _ in pts_before.get(ca, ()):
+            if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0:
                 island_pts.add((round(x, 3), round(y, 3)))
-        la = [(x, y) for x, y, _ in pts_before[ca] if math.hypot(x - wit_a[0], y - wit_a[1]) <= 2.0]
-        lb = [(x, y) for x, y, _ in pts_before[cb] if math.hypot(x - wit_b[0], y - wit_b[1]) <= 2.5]
-        gap = (math.hypot(wit_a[0] - wit_b[0], wit_a[1] - wit_b[1]),
-               wit_a[0], wit_a[1], wit_b[0], wit_b[1])
+        la = [(x, y) for x, y, _, _ in pts_before.get(ca, ()) if math.hypot(x - wit_pt_a[0], y - wit_pt_a[1]) <= 2.0]
+        lb = [(x, y) for x, y, _, _ in pts_before.get(cb, ()) if math.hypot(x - wit_pt_b[0], y - wit_pt_b[1]) <= 2.5]
+        gap = (math.hypot(wit_pt_a[0] - wit_pt_b[0], wit_pt_a[1] - wit_pt_b[1]),
+               wit_pt_a[0], wit_pt_a[1], wit_pt_b[0], wit_pt_b[1])
         cp = _closest_pair(la, lb) if (la and lb) else None
         if cp is not None and cp[0] <= gap[0] + 0.5:
             gap = cp
@@ -2502,31 +2535,53 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
             bump_copper_epoch(pcb_data)
             _invalidate_pcb_copper_caches(pcb_data)
 
-            pts_after = _nonzone_components()
-            ca2, da2, _ = _resolve_endpoint(pts_after, wit_a)
-            cb2, db2, _ = _resolve_endpoint(pts_after, wit_b)
-            joined_ok = (ca2 is not None and cb2 is not None
-                         and ca2 == cb2 and da2 <= 0.35 and db2 <= 0.35)
+            # Verify the EXACT SAME two pre-trial physical copper objects united
+            _, _, obj_cid_after = _nonzone_components()
+            ca2 = obj_cid_after.get(wit_obj_a)
+            cb2 = obj_cid_after.get(wit_obj_b)
+            joined_ok = (ca2 is not None and cb2 is not None and ca2 == cb2)
 
             if joined_ok:
+                # Zero-tolerance DRC for BOTH segments and via barrels/holes/pads
                 uclr = used_cfg.clearance if used_cfg is not None else config.clearance
                 joined_ok = _trial_edges_ok(
                     pcb_data, [(net_id, result, used_cfg or config)],
-                    config, net_clearances)
+                    config, net_clearances, clearance_margin=0.0)
             if joined_ok:
+                # Fail-closed DesignRules.floor / board_info minimum width & via floors
                 _rules_ol = getattr(config, 'rules', None)
-                if _rules_ol is not None:
-                    for _eseg in result.get('new_segments') or ():
-                        _wfl = _rules_ol.floor('track_width', net_id, layer=_eseg.layer)
-                        if _wfl is not None and _eseg.width + 1e-6 < _wfl:
+                _bi_ol = getattr(pcb_data, 'board_info', None)
+                _min_tw_bi = float(getattr(_bi_ol, 'min_track_width', 0.0) or 0.0)
+                _min_vd_bi = float(getattr(_bi_ol, 'min_via_diameter', 0.0) or 0.0)
+                _min_vdr_bi = float(getattr(_bi_ol, 'min_via_drill', 0.0) or 0.0)
+                for _eseg in result.get('new_segments') or ():
+                    _wfl = (_rules_ol.floor('track_width', net_id, layer=_eseg.layer)
+                            if _rules_ol is not None else None)
+                    _req_w = max(float(_wfl) if _wfl is not None else 0.0, _min_tw_bi)
+                    if _req_w > 0.0 and _eseg.width + 1e-6 < _req_w:
+                        joined_ok = False
+                        break
+                if joined_ok:
+                    for _evia in result.get('new_vias') or ():
+                        _vdfl = (_rules_ol.floor('via_diameter', net_id)
+                                 if _rules_ol is not None else None)
+                        _vdrfl = (_rules_ol.floor('via_drill', net_id)
+                                  if _rules_ol is not None else None)
+                        _req_vd = max(float(_vdfl) if _vdfl is not None else 0.0, _min_vd_bi)
+                        _req_vdr = max(float(_vdrfl) if _vdrfl is not None else 0.0, _min_vdr_bi)
+                        if (_req_vd > 0.0 and (_evia.size or 0.0) + 1e-6 < _req_vd) or (
+                                _req_vdr > 0.0 and (_evia.drill or 0.0) + 1e-6 < _req_vdr):
                             joined_ok = False
                             break
             if joined_ok:
                 exact_ok = _make_exact_segment_clearance_checker(
                     pcb_data, clearance=uclr, net_clearances=net_clearances,
-                    board_edge_clearance=config.board_edge_clearance, config=config)
+                    board_edge_clearance=config.board_edge_clearance, config=config,
+                    kicad_epsilon=True)
                 for _eseg in result.get('new_segments') or ():
-                    if not exact_ok(_eseg):
+                    if not exact_ok(_eseg.start_x, _eseg.start_y,
+                                    _eseg.end_x, _eseg.end_y,
+                                    _eseg.layer, net_id, _eseg.width):
                         joined_ok = False
                         break
             if joined_ok and not _pours_preserved(pcb_data, before_view, net_id):
@@ -2671,8 +2726,27 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     _ol_edges, _ol_widths, _ol_all_ok, _ol_unres = _rescue_forced_oracle_links(
                         state, pcb_data, net_id, net_name, _forced_ol, config,
                         net_clearances, pending_pad_nets, _net_deadline, cancel_check)
-                    if _ol_edges or _ol_all_ok:
+                    # Publish atomically ONLY when every forced link for this net
+                    # resolved (partial publication into routed_results would cause
+                    # outer lap export to prune remaining unresolved links).
+                    if _ol_all_ok:
+                        _ol_rb_obs = None
                         if _ol_edges:
+                            _ol_rb_obs = _atomic_refresh_obstacles(
+                                getattr(state, 'working_obstacles', None),
+                                getattr(state, 'net_obstacles_cache', None),
+                                pcb_data, config, [net_id])
+                            _ol_outer_undo.callback(_ol_rb_obs)
+                            _saved_res_ol = list(state.results)
+                            _had_rr_ol = net_id in routed_results
+                            _prev_rr_snap = copy.copy(routed_results[net_id]) if _had_rr_ol else None
+                            _ol_outer_undo.callback(state.results.__setitem__, slice(None), _saved_res_ol)
+                            if _had_rr_ol:
+                                _orig_rr_obj = routed_results[net_id]
+                                _ol_outer_undo.callback(_orig_rr_obj.update, _prev_rr_snap)
+                                _ol_outer_undo.callback(_orig_rr_obj.clear)
+                            else:
+                                _ol_outer_undo.callback(routed_results.pop, net_id, None)
                             merged_ol = {
                                 'net_name': net_name,
                                 'net_id': net_id,
@@ -2687,27 +2761,14 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                                 routed_results[net_id] = merged_ol
                             else:
                                 _fold_into_result(state, _prev_ol, merged_ol)
-                            from obstacle_cache import refresh_net_obstacles as _ol_refresh
-                            _ol_refresh(getattr(state, 'working_obstacles', None),
-                                        getattr(state, 'net_obstacles_cache', None),
-                                        pcb_data, config, [net_id])
                         _ol_map = getattr(state, 'oracle_links_by_net', None)
-                        if _ol_all_ok:
-                            if isinstance(_ol_map, dict):
-                                _ol_map.pop(net_id, None)
-                            if net_id in state.remaining_net_ids:
-                                state.remaining_net_ids.remove(net_id)
-                            if net_id not in state.routed_net_ids:
-                                state.routed_net_ids.append(net_id)
-                            summary['recovered'].append(net_name)
-                        else:
-                            if isinstance(_ol_map, dict):
-                                _ol_map[net_id] = list(_ol_unres)
-                            if net_id in state.routed_net_ids:
-                                state.routed_net_ids.remove(net_id)
-                            if net_id not in state.remaining_net_ids:
-                                state.remaining_net_ids.append(net_id)
-                            summary['improved'].append(net_name)
+                        if isinstance(_ol_map, dict):
+                            _ol_map.pop(net_id, None)
+                        if net_id in state.remaining_net_ids:
+                            state.remaining_net_ids.remove(net_id)
+                        if net_id not in state.routed_net_ids:
+                            state.routed_net_ids.append(net_id)
+                        summary['recovered'].append(net_name)
                         _consec_unchanged_nets = 0
                         _ol_outer_undo.pop_all()
                     else:
@@ -3953,7 +4014,7 @@ def _rescue_connect_net(pcb_data, net_id, config, net_clearances,
     return edge_results, used_cfgs, num
 
 
-def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
+def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances, clearance_margin: float = 0.05):
     """Verify that newly added segments/vias in touched_items
     [(net_id, segs, vias, used_clr), ...] introduce ZERO hard shorts,
     crossings, or exact-clearance violations against foreign copper on
@@ -4067,15 +4128,15 @@ def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
                 if segments_cross(s, o)[0]:
                     return False
                 clr = _pair_clr(nid, o.net_id, used_clr, s.layer, kind='track')
-                if check_segment_overlap(s, o, clr, clearance_margin=0.05)[0]:
+                if check_segment_overlap(s, o, clr, clearance_margin=clearance_margin)[0]:
                     return False
             for v in foreign_vias:
                 clr = _pair_clr(nid, v.net_id, used_clr, layer=s.layer)
-                if check_via_segment_overlap(v, s, clr, clearance_margin=0.05)[0]:
+                if check_via_segment_overlap(v, s, clr, clearance_margin=clearance_margin)[0]:
                     return False
             for pnid, p in foreign_pads:
                 clr = _pair_clr(nid, pnid, used_clr, layer=s.layer, pad=p)
-                if check_pad_segment_overlap(p, s, clr, routing_layers, clearance_margin=0.05)[0]:
+                if check_pad_segment_overlap(p, s, clr, routing_layers, clearance_margin=clearance_margin)[0]:
                     if not _net_tie_span_waived(pcb_data, s, nid, p, clr):
                         return False
 
@@ -4083,7 +4144,7 @@ def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
             for segs_l in foreign_segs_by_layer.values():
                 for o in segs_l:
                     clr = _pair_clr(nid, o.net_id, used_clr, layer=o.layer)
-                    if check_via_segment_overlap(v, o, clr, clearance_margin=0.05)[0]:
+                    if check_via_segment_overlap(v, o, clr, clearance_margin=clearance_margin)[0]:
                         return False
             v_drill = getattr(v, 'drill', 0.0) or 0.0
             for o in near_all_vias:
@@ -4092,7 +4153,7 @@ def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
                 d_vo = math.hypot(v.x - o.x, v.y - o.y)
                 if o.net_id != nid:
                     clr = _pair_clr(nid, o.net_id, used_clr, kind='stack')
-                    if check_via_via_overlap(v, o, clr, clearance_margin=0.05)[0]:
+                    if check_via_via_overlap(v, o, clr, clearance_margin=clearance_margin)[0]:
                         return False
                 o_drill = getattr(o, 'drill', 0.0) or 0.0
                 if h2h > 0 and v_drill > 0 and o_drill > 0:
@@ -4109,7 +4170,7 @@ def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
                     continue
                 clr = max(_pair_clr(nid, pnid, used_clr, layer=l, pad=p)
                           for l in shared_layers)
-                if check_pad_via_overlap(p, v, clr, shared_layers, clearance_margin=0.05)[0]:
+                if check_pad_via_overlap(p, v, clr, shared_layers, clearance_margin=clearance_margin)[0]:
                     return False
             if h2h > 0 and v_drill > 0:
                 for pnid, p, c1x, c1y, c2x, c2y, prad in near_drilled_pads:
@@ -5047,7 +5108,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 if _dt < _best_gd:
                                     _best_gd = _dt
                                     _target_isl_grp = frozenset(
-                                        (_p.component_ref, _p.pad_number) for _p in _plist_t
+                                        (_p.component_ref, _p.pad_number,
+                                         round(_p.global_x, 4), round(_p.global_y, 4))
+                                        for _p in _plist_t
                                     )
                     _phase_a_max = 1 if num_now > 2 else None
                     s_edges, s_cfgs, s_num = _rescue_connect_net(
@@ -5135,10 +5198,21 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     }
                     _staged_prox = _stage_proximity_entries(
                         state, pcb_data, config, _touched_ids)
-                    _rollback_obs = _atomic_refresh_obstacles(
-                        getattr(state, 'working_obstacles', None),
-                        getattr(state, 'net_obstacles_cache', None),
-                        pcb_data, config, _touched_ids)
+                    _noc_r21 = getattr(state, 'net_obstacles_cache', None)
+                    _has_uncached_donor = (
+                        getattr(state, 'working_obstacles', None) is not None
+                        and isinstance(_noc_r21, dict)
+                        and any(_tid not in _noc_r21 for _tid in _touched_ids)
+                    )
+                    if _has_uncached_donor:
+                        _saved_wo_r21 = state.working_obstacles
+                        state.working_obstacles = None
+                        def _rollback_obs(_wo=_saved_wo_r21):
+                            state.working_obstacles = _wo
+                    else:
+                        _rollback_obs = _atomic_refresh_obstacles(
+                            getattr(state, 'working_obstacles', None),
+                            _noc_r21, pcb_data, config, _touched_ids)
 
                     # Snapshot all mutable writer/bookkeeping objects so any error
                     # during publication leaves board, map, and writer identical.

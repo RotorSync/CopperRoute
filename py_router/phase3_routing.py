@@ -1366,12 +1366,32 @@ def try_phase3_ripup(
             elif hasattr(pcb_data, '_via_unblock_blame'):
                 delattr(pcb_data, '_via_unblock_blame')
 
+        _pre_p3_segs = list(pcb_data.segments)
+        _pre_p3_vias = list(pcb_data.vias)
+        _pre_p3_had_uvs = hasattr(pcb_data, '_unblock_via_sizes')
+        _pre_p3_uvs = (
+            dict(pcb_data._unblock_via_sizes)
+            if _pre_p3_had_uvs and pcb_data._unblock_via_sizes is not None else None
+        )
         try:
             retry_result = route_multipoint_taps(
                 pcb_data, net_id, config, obstacles, tap_input,
                 global_offset=global_tap_offset, global_total=global_tap_total, global_failed=global_tap_failed
             )
         except Exception:
+            # Strip any trial unblock vias/stubs appended to pcb_data before raising
+            # so restore_net cannot refuse victim restoration on collision.
+            pcb_data.segments[:] = _pre_p3_segs
+            pcb_data.vias[:] = _pre_p3_vias
+            if _pre_p3_had_uvs:
+                pcb_data._unblock_via_sizes = _pre_p3_uvs
+            elif hasattr(pcb_data, '_unblock_via_sizes'):
+                delattr(pcb_data, '_unblock_via_sizes')
+            try:
+                from pcb_modification import bump_copper_epoch as _bce_p3
+                _bce_p3(pcb_data)
+            except Exception:
+                pass
             if _retained_via_snap:
                 for _rv, _rsz, _rdr in _retained_via_snap:
                     _rv.size = _rsz

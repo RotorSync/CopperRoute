@@ -1035,6 +1035,8 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
         names = set(scope_names) | changed
         scope = {nid for nid, nm in name_of.items() if nm in names}
 
+        _pre_polish_segs = list(board.segments)
+        _pre_polish_vias = list(board.vias)
         b_rem, b_add = [], []
         if _beautify_on and scope:
             from beautify import _sense_net_ids as _sense_pcp
@@ -1115,6 +1117,8 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                     _invalidate_fill_cache(board)
 
         rv_vias, rv_segs = [], []
+        _pre_rv_segs = list(board.segments)
+        _pre_rv_vias = list(board.vias)
         if _rv_on:
             try:
                 from return_via_stitcher import stitch_return_vias as _srv_pcp
@@ -1130,12 +1134,17 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
             # Guard against orphaned return vias landing outside their own
             # zone's live filled copper (comp == 0 is a cutout/hole; KiCad 10
             # LoadBoard reassigns floating vias to overlapping foreign planes).
-            # Grade uniformly against the live candidate board (CLI and GUI).
+            # Grade uniformly against PRE-STITCH existing copper on live `board`
+            # (production stitch_return_vias already appends candidates to board).
             from geometry_utils import (
                 via_on_layer as _vol_rv,
                 point_to_segment_distance as _pt_seg_rv,
             )
-            from check_drc import point_to_pad_distance as _pt_pad_rv
+            from check_drc import (
+                point_to_pad_distance as _pt_pad_rv,
+                segment_pad_gap as _spg_rv,
+                expand_pad_layers as _epl_rv,
+            )
             from plane_fill_model import get_zone_model as _gzm_rv
 
             _z_by_net_rv = {}
@@ -1143,19 +1152,19 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                 if getattr(_z, 'net_id', 0):
                     _z_by_net_rv.setdefault(_z.net_id, []).append(_z)
             _rv_nids = {v.net_id for v in rv_vias}
+            # Index ONLY pre-stitch existing copper so candidates never match themselves
             _segs_by_n_rv = {}
-            for _s in board.segments:
+            for _s in _pre_rv_segs:
                 if _s.net_id in _rv_nids:
                     _segs_by_n_rv.setdefault(_s.net_id, []).append(_s)
             _vias_by_n_rv = {}
-            for _ev in board.vias:
+            for _ev in _pre_rv_vias:
                 if _ev.net_id in _rv_nids:
                     _vias_by_n_rv.setdefault(_ev.net_id, []).append(_ev)
             _copper_lyrs_rv = list(
                 getattr(getattr(board, 'board_info', None), 'copper_layers', None)
                 or getattr(board_cfg, 'layers', None) or ('F.Cu', 'B.Cu')
             )
-            from check_drc import expand_pad_layers as _epl_rv
 
             def _seg_hits_via(_s, _v):
                 if _s.net_id != _v.net_id or not _vol_rv(_v, _s.layer):
@@ -1163,9 +1172,30 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                 _tol = 0.5 * (getattr(_v, 'size', 0.4) or 0.4) + 0.5 * _s.width + 1e-4
                 return _pt_seg_rv(_v.x, _v.y, _s.start_x, _s.start_y, _s.end_x, _s.end_y) <= _tol
 
+            def _tie_reaches_existing(_rs):
+                _nid_t = _rs.net_id
+                _hw_t = 0.5 * (_rs.width or 0.0) + 1e-4
+                for _es in _segs_by_n_rv.get(_nid_t, ()):
+                    if _es.layer != _rs.layer:
+                        continue
+                    _tol_s = _hw_t + 0.5 * (_es.width or 0.0)
+                    if (_pt_seg_rv(_rs.start_x, _rs.start_y, _es.start_x, _es.start_y, _es.end_x, _es.end_y) <= _tol_s
+                            or _pt_seg_rv(_rs.end_x, _rs.end_y, _es.start_x, _es.start_y, _es.end_x, _es.end_y) <= _tol_s
+                            or _pt_seg_rv(_es.start_x, _es.start_y, _rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y) <= _tol_s
+                            or _pt_seg_rv(_es.end_x, _es.end_y, _rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y) <= _tol_s):
+                        return True
+                for _ep in (board.pads_by_net.get(_nid_t) or ()):
+                    if _rs.layer in _epl_rv(getattr(_ep, 'layers', ()), _copper_lyrs_rv):
+                        if _spg_rv(_rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y, _ep) <= _hw_t:
+                            return True
+                for _ev in _vias_by_n_rv.get(_nid_t, ()):
+                    if _seg_hits_via(_rs, _ev):
+                        return True
+                return False
+
             def _rv_in_fill(_v):
                 _vr = 0.5 * (getattr(_v, 'size', 0.4) or 0.4)
-                # 1. Direct physical contact with existing same-net track/pad/via on via span
+                # 1. Direct physical contact with PRE-STITCH same-net track/pad/via on via span
                 for _es in _segs_by_n_rv.get(_v.net_id, ()):
                     if _seg_hits_via(_es, _v):
                         return True
@@ -1179,15 +1209,14 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                     if math.hypot(_ev.x - _v.x, _ev.y - _v.y) <= _vr + _er + 1e-4:
                         if any(_vol_rv(_v, _cl) and _vol_rv(_ev, _cl) for _cl in _copper_lyrs_rv):
                             return True
-                # 2. Accompanied by a tie segment in rv_segs that connects to existing net copper
+                # 2. Accompanied by a tie segment in rv_segs that anchors to pre-stitch copper
                 for _rs in rv_segs:
-                    if _seg_hits_via(_rs, _v):
+                    if _seg_hits_via(_rs, _v) and _tie_reaches_existing(_rs):
                         return True
                 # 3. Pour-only return via: require positive component (> 0; 0 is cutout!) on a spanned zone
                 _nz = _z_by_net_rv.get(_v.net_id)
                 if not _nz:
-                    return False  # Non-zone net with zero copper/tie contact would be floating
-                _any_model = False
+                    return False
                 for _z in _nz:
                     _zly = getattr(_z, 'layer', None)
                     if _zly and not _vol_rv(_v, _zly):
@@ -1198,29 +1227,61 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                         _mdl = None
                     if _mdl is None:
                         continue
-                    _any_model = True
                     _comp = _mdl.query_component(_v.x, _v.y)
                     if _comp is not None and _comp > 0:
                         return True
-                # If fill model was unavailable for every spanned zone, treat as unknown
-                # (fail closed: do not inject an unverified floating via).
                 return False
 
             _kept_rv = [v for v in rv_vias if _rv_in_fill(v)]
             _dropped_vias = [v for v in rv_vias if v not in _kept_rv]
             if _dropped_vias:
-                # Drop any rv_segs whose only purpose was tying a dropped via
+                _drop_v_ids = {id(v) for v in _dropped_vias}
+                _drop_s_ids = set()
                 if rv_segs:
-                    rv_segs = [
-                        _rs for _rs in rv_segs
-                        if not (any(_seg_hits_via(_rs, _dv) for _dv in _dropped_vias)
-                                and not any(_seg_hits_via(_rs, _kv) for _kv in _kept_rv))
-                    ]
+                    _kept_rs = []
+                    for _rs in rv_segs:
+                        if (any(_seg_hits_via(_rs, _dv) for _dv in _dropped_vias)
+                                and not any(_seg_hits_via(_rs, _kv) for _kv in _kept_rv)):
+                            _drop_s_ids.add(id(_rs))
+                        else:
+                            _kept_rs.append(_rs)
+                    rv_segs = _kept_rs
+                # Also strip dropped candidates that stitch_return_vias already appended to board
+                board.vias[:] = [v for v in board.vias if id(v) not in _drop_v_ids]
+                if _drop_s_ids:
+                    board.segments[:] = [s for s in board.segments if id(s) not in _drop_s_ids]
+                _invalidate_fill_cache(board)
                 print(f"  Post-collapse return-via fill guard: dropped {len(_dropped_vias)} "
                       f"floating return via(s) outside their zone fill")
                 rv_vias = _kept_rv
 
         if not (b_rem or b_add or rv_vias or rv_segs):
+            return 0, 0, 0
+
+        # Final post-stitch connectivity custody check (Item 12): grade the
+        # COMPLETE candidate board (stub repair + return vias + ties) against
+        # the pre-polish board across all edited nets and all poured zone nets.
+        _final_pcp_segs = list(board.segments)
+        _final_pcp_vias = list(board.vias)
+        _cur_s_ids_pcp = {id(s) for s in _final_pcp_segs}
+        _cur_v_ids_pcp = {id(v) for v in _final_pcp_vias}
+        for _rs in rv_segs:
+            if id(_rs) not in _cur_s_ids_pcp:
+                _final_pcp_segs.append(_rs)
+        for _rv in rv_vias:
+            if id(_rv) not in _cur_v_ids_pcp:
+                _final_pcp_vias.append(_rv)
+        _all_touched_pcp = (
+            {s.net_id for s in b_rem + b_add + rv_segs}
+            | {v.net_id for v in rv_vias}
+        )
+        _bad_final_pcp = _late_connectivity_regressed_nets(
+            board, _pre_polish_segs, _pre_polish_vias,
+            _final_pcp_segs, _final_pcp_vias, _all_touched_pcp)
+        if _bad_final_pcp:
+            _bad_names_f = sorted(name_of.get(n, str(n)) for n in _bad_final_pcp)
+            print(f"  Post-collapse polish custody guard: rolled back final polish+stitch "
+                  f"batch after {len(_bad_final_pcp)} net(s) regressed: {', '.join(_bad_names_f)}")
             return 0, 0, 0
 
         if return_results:
@@ -3931,15 +3992,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     pcb_data._rip_authority_ids = (
         set(getattr(pcb_data, '_rip_authority_ids', None) or ())
         | set(existing_rippable))
-    _tx_donor_ids = []
-    _tx_names_env = _RECONCILE_TX_RIP_NAMES.get()
-    if _tx_names_env:
-        _already_excl = set(all_net_ids_to_route) | set(existing_rippable) | set(relocatable_plane_ids)
-        _zone_ids_bme = {z.net_id for z in (getattr(pcb_data, 'zones', None) or ()) if getattr(z, 'net_id', 0)}
-        for _tnid, _tnet in pcb_data.nets.items():
-            if _tnet.name in _tx_names_env and _tnid not in _already_excl and _tnid not in _zone_ids_bme:
-                _tx_donor_ids.append(_tnid)
-    base_map_exclusions = all_net_ids_to_route + existing_rippable + relocatable_plane_ids + _tx_donor_ids
+    base_map_exclusions = all_net_ids_to_route + existing_rippable + relocatable_plane_ids
     # Cross-class clearance: install the per-net class map + routing-side floor on
     # config so BOTH the base map and every incremental in-run obstacle stamper
     # price foreign copper at KiCad's pairwise max(classA, classB). The floor is
@@ -4069,9 +4122,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     )
     # Rippable pre-existing nets need cache entries too: the working obstacle
     # map is base + cache, and their copper was excluded from base (issue #103).
-    if existing_rippable or relocatable_plane_ids or _tx_donor_ids:
+    if existing_rippable or relocatable_plane_ids:
         from obstacle_cache import precompute_net_obstacles
-        for nid in existing_rippable + relocatable_plane_ids + _tx_donor_ids:
+        for nid in existing_rippable + relocatable_plane_ids:
             net_obstacles_cache[nid] = precompute_net_obstacles(
                 pcb_data, nid, config, extra_clearance=0.0, diagonal_margin=defaults.DIAGONAL_MARGIN)
 
@@ -8086,30 +8139,24 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         )
         _pe_reg_tx = set(getattr(state, 'preexisting_registered', None) or ())
         _outer_tx_ids = set()
-        for _nid_tx, _res_tx in routed_results.items():
+        for _nid_tx in (set(routed_results.keys()) | _pe_reg_tx):
             if (_nid_tx not in pcb_data.nets
                     or _nid_tx in _zone_ids_tx
                     or _nid_tx in _bus_ids_tx
                     or pcb_data.nets[_nid_tx].name in _prot_tx):
                 continue
-            _r = _res_tx or {}
-            if (_r.get('is_existing_route') or _r.get('is_diff_pair')
-                    or _r.get('hybrid_escape') or _r.get('failed')):
+            _r = routed_results.get(_nid_tx) or {}
+            if (_r.get('is_diff_pair') or _r.get('hybrid_escape')
+                    or _r.get('failed')):
                 continue
-            if not (_r.get('new_segments') or _r.get('new_vias')):
-                continue
-            # Preserve untouched pre-existing copper on mixed nets: only grant
-            # name-only transactional rip authority when the net had no original
-            # copper OR was explicitly authorized in preexisting_registered.
-            _had_orig_tx = bool(_orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx))
-            if not _had_orig_tx or _nid_tx in _pe_reg_tx:
-                _outer_tx_ids.add(_nid_tx)
-        for _nid_pe in _pe_reg_tx:
-            if (_nid_pe in pcb_data.nets
-                    and _nid_pe not in _zone_ids_tx
-                    and _nid_pe not in _bus_ids_tx
-                    and pcb_data.nets[_nid_pe].name not in _prot_tx):
-                _outer_tx_ids.add(_nid_pe)
+            if _nid_tx not in _pe_reg_tx:
+                if _r.get('is_existing_route'):
+                    continue
+                if not (_r.get('new_segments') or _r.get('new_vias')):
+                    continue
+                if _orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx):
+                    continue
+            _outer_tx_ids.add(_nid_tx)
         _outer_tx_set = (
             frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
             if _esc_on_tx else None

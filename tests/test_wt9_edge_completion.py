@@ -183,7 +183,7 @@ def test_late_connectivity_regressed_nets_detects_split():
 
 
 def test_post_collapse_return_via_zone_fill_guard():
-    """Return-via guard rejects cutout (comp==0) via while keeping in-fill (comp>0) & track-touching vias."""
+    """Return-via guard rejects real plane_fill_model cutout (comp==0) while keeping in-fill & track-touching vias."""
     from kicad_parser import parse_kicad_pcb
     import route
     import return_via_stitcher as rvs
@@ -191,30 +191,60 @@ def test_post_collapse_return_via_zone_fill_guard():
 
     with tempfile.TemporaryDirectory() as td:
         pcb_path = os.path.join(td, "board.kicad_pcb")
-        # Add an existing GND segment at (25, 5)-(27, 5) on F.Cu so track-touching via is kept even outside fill
-        txt = _minimal_pcb_text_with_zone_and_nets()
-        txt = txt[:-2] + '  (segment (start 25 5) (end 27 5) (width 0.25) (layer "F.Cu") (net 1))\n)\n'
+        # Real GND zone covers (0..12, 0..12) on In1.Cu; foreign copper keepout/track at (20,20)
+        # makes (20,20) a real cutout (comp==0) in plane_fill_model, while (5,5) is comp>0,
+        # and an existing GND track at (25,5)-(27,5) anchors (26,5) outside the zone!
+        txt = """(kicad_pcb (version 20240108) (generator pcbnew)
+  (general (thickness 1.6))
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (2 "In2.Cu" power)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (net 0 "")
+  (net 1 "GND")
+  (net 2 "+3V3")
+  (net 3 "SIG1")
+  (gr_rect (start 0 0) (end 30 30) (layer "Edge.Cuts") (stroke (width 0.1)))
+  (footprint "Test:FP" (layer "F.Cu") (at 5 5)
+    (property "Reference" "U1" (at 0 0) (layer "F.SilkS"))
+    (pad "1" thru_hole circle (at 0 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 1 "GND"))
+    (pad "2" thru_hole circle (at 2 0) (size 1.0 1.0) (drill 0.5) (layers "*.Cu") (net 1 "GND"))
+    (pad "3" smd rect (at 4 0) (size 0.8 0.8) (layers "F.Cu") (net 3 "SIG1"))
+    (pad "4" smd rect (at 10 0) (size 0.8 0.8) (layers "F.Cu") (net 3 "SIG1"))
+  )
+  (zone (net 1) (net_name "GND") (layer "In1.Cu")
+    (polygon (pts (xy 0 0) (xy 12 0) (xy 12 12) (xy 0 12)))
+  )
+  (segment (start 25 5) (end 27 5) (width 0.25) (layer "F.Cu") (net 1))
+)
+"""
         with open(pcb_path, "w") as f:
             f.write(txt)
         pcb = parse_kicad_pcb(pcb_path)
+        # Verify real plane_fill_model returns comp>0 at (3,3) and comp==0/None at (20,20)
+        mdl = pfm.get_zone_model(pcb, pcb.zones[0])
+        assert mdl is not None and (mdl.query_component(3.0, 3.0) or 0) > 0
+        assert not (mdl.query_component(20.0, 20.0) or 0)
+
         cfg = GridRouteConfig(
             track_width=0.2, clearance=0.15, via_size=0.45, via_drill=0.25,
             grid_step=0.1, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
         )
 
-        class _FakeModel:
-            def query_component(self, x, y):
-                # (5,5) is in positive copper component 1; (20,20) is a cutout (0)!
-                return 1 if (0.0 <= x <= 10.0 and 0.0 <= y <= 10.0) else 0
-
         orig_stitch = rvs.stitch_return_vias
-        orig_gzm = pfm.get_zone_model
-        via_in = Via(x=5.0, y=5.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
+        via_in = Via(x=3.0, y=3.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
         via_cutout = Via(x=20.0, y=20.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
         via_track = Via(x=26.0, y=5.0, size=0.45, drill=0.25, layers=["F.Cu", "B.Cu"], net_id=1)
 
-        rvs.stitch_return_vias = lambda board, _cfg, **_kw: {"vias": [via_in, via_cutout, via_track], "segments": []}
-        pfm.get_zone_model = lambda board, z: _FakeModel()
+        def _prod_like_stitch(board, _cfg, **_kw):
+            cands = [via_in, via_cutout, via_track]
+            board.vias.extend(cands)  # production stitch_return_vias appends before returning
+            return {"vias": cands, "segments": []}
+
+        rvs.stitch_return_vias = _prod_like_stitch
         try:
             old_env = os.environ.get("KICAD_POST_COLLAPSE_POLISH")
             os.environ["KICAD_POST_COLLAPSE_POLISH"] = "1"
@@ -232,14 +262,13 @@ def test_post_collapse_return_via_zone_fill_guard():
                     os.environ["KICAD_POST_COLLAPSE_POLISH"] = old_env
         finally:
             rvs.stitch_return_vias = orig_stitch
-            pfm.get_zone_model = orig_gzm
 
         out_pcb = parse_kicad_pcb(pcb_path)
         coords = [(round(v.x, 1), round(v.y, 1)) for v in out_pcb.vias]
-        assert (5.0, 5.0) in coords, f"In-fill return via (comp>0) should be kept; got {coords}"
+        assert (3.0, 3.0) in coords, f"In-fill return via (comp>0) should be kept; got {coords}"
         assert (26.0, 5.0) in coords, f"Track-touching return via should be kept; got {coords}"
-        assert (20.0, 20.0) not in coords, f"Cutout return via (comp==0) must be dropped; got {coords}"
-    print("  [ok] post-collapse return-via zone-fill guard drops comp==0 cutout, keeps comp>0 & track-touching")
+        assert (20.0, 20.0) not in coords, f"Out-of-fill/cutout return via must be dropped; got {coords}"
+    print("  [ok] post-collapse return-via zone-fill guard drops cutout/outside via, keeps in-fill & track-touching")
 
 
 def test_rescue_gaps_closest_island_pair_and_bga_guard():
@@ -287,12 +316,19 @@ def test_copper_savepoint_clears_and_restores_via_unblock_caches():
     board._via_unblock_failed = {(1, 10.0, 10.0), (2, 12.0, 12.0)}
     board._via_unblock_blame = {1: {2}}
 
+    # First savepoint: mutate existing nested set IN PLACE without calling clear()
+    with _copper_savepoint(board):
+        board._via_unblock_blame[1].add(99)
+        assert 99 in board._via_unblock_blame[1]
+    assert board._via_unblock_blame == {1: {2}}, f"In-place nested mutation leaked: {board._via_unblock_blame}"
+
+    # Second savepoint: lift copper clears both caches and restores on rollback
     with _copper_savepoint(board):
         _lift_trial_copper(board, {id(seg)})
         assert len(board._via_unblock_failed) == 0, "Expected _via_unblock_failed cleared during lifted trial"
         assert len(board._via_unblock_blame) == 0, "Expected _via_unblock_blame cleared during lifted trial"
         board._via_unblock_failed.add((99, 1.0, 1.0))
-        board._via_unblock_blame[1] = {99}
+        board._via_unblock_blame[1] = {77}
 
     assert board._via_unblock_failed == {(1, 10.0, 10.0), (2, 12.0, 12.0)}, board._via_unblock_failed
     assert board._via_unblock_blame == {1: {2}}, board._via_unblock_blame
@@ -491,6 +527,53 @@ def test_terminal_escalation_partial_keeps_open_bookkeeping():
     print("  [ok] terminal_geometry_escalation partial (3->2) retains open bookkeeping cleanly")
 
 
+
+
+def test_forced_oracle_links_exact_clearance_and_object_witness():
+    """_rescue_forced_oracle_links routes & strictly validates via 7-arg exact_ok and object-identity witness."""
+    from types import SimpleNamespace
+    import net_rescue as nr
+
+    p1 = _make_pad("U1", 1, 5.0, 5.0, 1)
+    p2 = _make_pad("U1", 2, 12.0, 5.0, 1)
+    board = PCBData(
+        board_info=BoardInfo(
+            layers={0: "F.Cu", 31: "B.Cu"},
+            copper_layers=["F.Cu", "B.Cu"],
+            board_bounds=(0, 0, 30, 30),
+        ),
+        nets={1: Net(1, "GND")},
+        footprints={},
+        segments=[],
+        vias=[],
+        zones=[],
+        pads_by_net={1: [p1, p2]},
+    )
+    cfg = GridRouteConfig(
+        track_width=0.2, clearance=0.15, via_size=0.45, via_drill=0.25,
+        grid_step=0.1, layers=["F.Cu", "B.Cu"],
+    )
+    state = SimpleNamespace(pcb_data=board, config=cfg)
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        edges, widths, all_ok, unres = nr._rescue_forced_oracle_links(
+            state, board, 1, "GND", [((5.0, 5.0), (12.0, 5.0))],
+            cfg, {}, set(), None, None,
+        )
+    assert all_ok and not unres, f"Expected all forced links resolved, got all_ok={all_ok}, unres={unres}"
+    assert len(edges) == 1 and edges[0].get("new_segments"), edges
+
+    # Unresolved endpoint far from any physical copper must be rejected cleanly
+    with contextlib.redirect_stdout(buf):
+        e2, _, ok2, unres2 = nr._rescue_forced_oracle_links(
+            state, board, 1, "GND", [((25.0, 25.0), (28.0, 25.0))],
+            cfg, {}, set(), None, None,
+        )
+    assert not ok2 and len(unres2) == 1 and not e2
+    print("  [ok] _rescue_forced_oracle_links 7-arg exact_ok & object-identity witness verified")
+
+
 if __name__ == "__main__":
     print("Running Wave 9 Track 9C edge-completion tests...")
     test_cli_repeated_nets_and_rip_existing_nets_accumulate()
@@ -503,4 +586,5 @@ if __name__ == "__main__":
     test_tangent_bridge_respects_inner_layer_existing_connectivity()
     test_cli_rejects_blank_nets_instead_of_widening()
     test_terminal_escalation_partial_keeps_open_bookkeeping()
-    print("ALL 10 WT9 EDGE-COMPLETION TESTS PASSED!")
+    test_forced_oracle_links_exact_clearance_and_object_witness()
+    print("ALL 11 WT9 EDGE-COMPLETION TESTS PASSED!")
