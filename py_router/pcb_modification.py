@@ -6663,20 +6663,24 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         if cur is not None:
             return cur
         seg_grid = defaultdict(list)
+        long_segs = defaultdict(list)
         for _s_l in pcb_data.segments:
             _l_s = _s_l.layer
             _gx0 = int(math.floor(min(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
             _gx1 = int(math.floor(max(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
             _gy0 = int(math.floor(min(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
             _gy1 = int(math.floor(max(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
-            for _gx in range(_gx0, _gx1 + 1):
-                for _gy in range(_gy0, _gy1 + 1):
-                    seg_grid[(_l_s, _gx, _gy)].append(_s_l)
+            if (_gx1 - _gx0 + 1) * (_gy1 - _gy0 + 1) > 64:
+                long_segs[_l_s].append(_s_l)
+            else:
+                for _gx in range(_gx0, _gx1 + 1):
+                    for _gy in range(_gy0, _gy1 + 1):
+                        seg_grid[(_l_s, _gx, _gy)].append(_s_l)
         via_grid = defaultdict(list)
         for _v_l in pcb_data.vias:
             via_grid[(int(math.floor(_v_l.x * _INV_LOC_CELL)),
                       int(math.floor(_v_l.y * _INV_LOC_CELL)))].append(_v_l)
-        cur = (seg_grid, via_grid)
+        cur = (seg_grid, long_segs, via_grid)
         _loc_copper_idx[0] = cur
         return cur
 
@@ -6692,7 +6696,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         _rust_capsule_spans = None
 
     def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len,
-                                  src_poured=None, dst_poured=None):
+                                  src_poured=None, dst_poured=None, use_rust=True):
         """Fast bounded 8-direction octolinear A* on L_dst inside a tight local
         window around ptA..ptB. Every returned segment is still verified by the
         exact clears() kernel afterward."""
@@ -6755,7 +6759,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         if config is not None and hasattr(config, 'layer_clearance'):
             base_clr = config.layer_clearance(L_dst, base_clr)
 
-        seg_grid, via_grid = _get_loc_copper_idx()
+        seg_grid, long_segs, via_grid = _get_loc_copper_idx()
         hw_w = w * 0.5
 
         # Local foreign segments on L_dst (exact 1.5mm margin)
@@ -6765,20 +6769,27 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         _sy0 = int(math.floor((y0 - 1.5) * _INV_LOC_CELL))
         _sy1 = int(math.floor((y1 + 1.5) * _INV_LOC_CELL))
         _seen_s = set()
+        _seg_cands = []
         for _gx in range(_sx0, _sx1 + 1):
             for _gy in range(_sy0, _sy1 + 1):
-                for s in seg_grid.get((L_dst, _gx, _gy), ()):
-                    if s.net_id == net_id:
-                        continue
-                    _sid = id(s)
-                    if _sid in _seen_s:
-                        continue
-                    _seen_s.add(_sid)
-                    if (max(s.start_x, s.end_x) < x0 - 1.5 or min(s.start_x, s.end_x) > x1 + 1.5
-                            or max(s.start_y, s.end_y) < y0 - 1.5 or min(s.start_y, s.end_y) > y1 + 1.5):
-                        continue
-                    sc = max(base_clr, (net_clearances.get(s.net_id, base_clr) if net_clearances else base_clr))
-                    loc_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sc + s.width * 0.5 + hw_w))
+                _sbkt = seg_grid.get((L_dst, _gx, _gy))
+                if _sbkt:
+                    _seg_cands.extend(_sbkt)
+        _slong = long_segs.get(L_dst)
+        if _slong:
+            _seg_cands.extend(_slong)
+        for s in _seg_cands:
+            if s.net_id == net_id:
+                continue
+            _sid = id(s)
+            if _sid in _seen_s:
+                continue
+            _seen_s.add(_sid)
+            if (max(s.start_x, s.end_x) < x0 - 1.5 or min(s.start_x, s.end_x) > x1 + 1.5
+                    or max(s.start_y, s.end_y) < y0 - 1.5 or min(s.start_y, s.end_y) > y1 + 1.5):
+                continue
+            sc = max(base_clr, (net_clearances.get(s.net_id, base_clr) if net_clearances else base_clr))
+            loc_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sc + s.width * 0.5 + hw_w))
 
         # Local foreign vias (exact 1.5mm margin)
         loc_vias = []
@@ -6860,7 +6871,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         gpath = None
 
         # Fast Rust span-rasterized 1-layer A* backend (avoids per-segment 2D NumPy grids)
-        if _RustLocalOM is not None and _RustLocalGR is not None and _rust_capsule_spans is not None:
+        if use_rust and _RustLocalOM is not None and _RustLocalGR is not None and _rust_capsule_spans is not None:
             try:
                 om = _RustLocalOM(1)
                 span_parts = []
@@ -6902,7 +6913,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             dy_v = _gy_c[iy0:iy1] - vy
                             _oversized_mask[ix0:ix1, iy0:iy1] |= (dx_v[:, None] * dx_v[:, None] + dy_v[None, :] * dy_v[None, :]) < (r * r)
                     else:
-                        sp = _clip_spans_to_win(_rust_capsule_spans(vx - x0, vy - y0, vx - x0, vy - y0, r, step, 0.0))
+                        sp = _clip_spans_to_win(_rust_capsule_spans(vx - x0, vy - y0, vx - x0, vy - y0, r, step, 1e-9))
                         if len(sp):
                             span_parts.append(sp)
 
@@ -6958,7 +6969,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 d2_s = rx_s * rx_s + ry_s * ry_s
                             _oversized_mask[ix0:ix1, iy0:iy1] |= d2_s < (r * r)
                     else:
-                        sp = _clip_spans_to_win(_rust_capsule_spans(ax - x0, ay - y0, bx - x0, by - y0, r, step, 0.0))
+                        sp = _clip_spans_to_win(_rust_capsule_spans(ax - x0, ay - y0, bx - x0, by - y0, r, step, 1e-9))
                         if len(sp):
                             span_parts.append(sp)
 
@@ -7839,6 +7850,15 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 dst_poured=_anchors_in_dst_pour)
                             if astar_cand and _try_candidate(astar_cand):
                                 chosen = astar_cand
+                            elif astar_cand and not (base_conn is not None and base_conn.get('connected') is False):
+                                # Rust 0.025-turn path was rejected by _try_candidate: retry legacy 0.050-turn A*.
+                                _leg_cand = _local_single_layer_route(
+                                    ptA, ptB, L_src, L_dst, net_id, max_w, old_len,
+                                    src_poured=comp_src_poured,
+                                    dst_poured=_anchors_in_dst_pour,
+                                    use_rust=False)
+                                if _leg_cand and _try_candidate(_leg_cand):
+                                    chosen = _leg_cand
                         # (e) Bounded 3-to-4-terminal MST local A* fallback
                         elif (chosen is None and not is_two_term
                               and 3 <= len(anchor_pts) <= 4 and old_len <= 18.0
@@ -7850,6 +7870,15 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             )
                             if mt_cand and _try_candidate(mt_cand):
                                 chosen = mt_cand
+                            elif mt_cand and not (base_conn is not None and base_conn.get('connected') is False):
+                                _mt_leg = _route_mt_hop(
+                                    anchor_pts, L_src, L_dst, net_id, max_w, old_len,
+                                    lambda *_a, **_kw: _local_single_layer_route(*_a, use_rust=False, **_kw),
+                                    _octolinear_bends, _pts_to_segs, clears,
+                                    src_poured=comp_src_poured, dst_poured=_anchors_in_dst_pour,
+                                )
+                                if _mt_leg and _try_candidate(_mt_leg):
+                                    chosen = _mt_leg
 
                         if chosen is None:
                             continue

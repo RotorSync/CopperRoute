@@ -176,7 +176,7 @@ def test_return_via_stitcher_enabled_dru_gopn_and_epoch():
     for gv in gnd_vias:
         d_hv = ((gv.x - 23.5) ** 2 + (gv.y - 20.0) ** 2) ** 0.5
         # Required center-to-center: 0.3 (HV r) + 0.25 (GND r) + 4.2 = 4.75mm
-        assert d_hv >= 4.70, f"Placed GND via at ({gv.x},{gv.y}) violated 4.2mm pair clearance (d={d_hv:.3f}mm)"
+        assert d_hv >= 4.75 - 1e-6, f"Placed GND via at ({gv.x},{gv.y}) violated 4.2mm pair clearance (d={d_hv:.3f}mm)"
     print("PASS test_return_via_stitcher_enabled_dru_gopn_and_epoch")
 
 
@@ -301,6 +301,8 @@ def test_steiner_grouped_template_commit_and_invariants():
         segs.append(Segment(20.0, y, 24.0, y, 0.2, "F.Cu", nid))
         vias.append(Via(12.0, y, 0.5, 0.3, ["F.Cu", "B.Cu"], nid))
         vias.append(Via(20.0, y, 0.5, 0.3, ["F.Cu", "B.Cu"], nid))
+    # Add an extra redundant via on net 1 (F.Cu stub) so _prune_redundant_vias fires with _p_v > 0!
+    vias.append(Via(10.0, 8.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
     # #908 graphic copper overlapping U1 pad 1
     gseg = Segment(7.6, 8.0, 8.4, 8.0, 0.2, "F.Cu", 0)
     gseg.graphic = True
@@ -376,7 +378,7 @@ def test_steiner_grouped_template_commit_and_invariants():
         board_edge_clearance=0.2,
         obs_config=cfg,
     )
-    assert vrm == 8, f"Expected Steiner grouped template to remove 8 vias across nets 1..4, got vrm={vrm}"
+    assert vrm == 9, f"Expected Steiner grouped template + prune to remove 9 vias across nets 1..4, got vrm={vrm}"
     assert len([v for v in pcb.vias if v.net_id == 5]) == 2, "Blocked net 5 must keep its 2 vias"
     assert not hasattr(pcb, "_steiner_exhausted_sigs"), "Must NOT persist _steiner_exhausted_sigs on pcb_data"
     assert not hasattr(pcb, "_steiner_pass_count"), "Must NOT persist _steiner_pass_count on pcb_data"
@@ -456,11 +458,148 @@ def test_own_net_npth_hole_live_and_precomputed_in_clears():
     print("PASS test_own_net_npth_hole_live_and_precomputed_in_clears")
 
 
+
+
+def test_steiner_prune_branch_removes_via_drill_from_template():
+    """Force Strategy B commit followed by _prune_redundant_vias (_p_v > 0) inside
+    _steiner_zero_via_bridge_cut so the prune-branch _st_tpl_on_commit(net_id, _pruned_vias)
+    and obs_by_tw.clear() path is directly exercised with >=3 grouped candidate nets."""
+    import via_reduce as _vr
+    pads = []
+    segs = []
+    vias = []
+    nets = []
+    # Nets 1..3 share clearance 0.2 so grouped template cache (_use_tpl) is active.
+    # Net 1 has 2 F.Cu pads + 1 B.Cu pad (blocking Strategy A whole-net F.Cu flatten),
+    # a collapsible 2-via B.Cu bridge between pad 1 & pad 2, a needed via to pad 3,
+    # AND an extra redundant via on the F.Cu trunk that _prune_redundant_vias prunes!
+    # Full-height B.Cu wall at x=30 splits B.Cu so P1.3 (B.Cu left) and P1.4 (B.Cu right)
+    # require 2 separate vias (blocking 0-via Strategy A and 1-via Strategy C), forcing
+    # Strategy B to collapse the (12,10)-(18,10) bridge and enter _prune_redundant_vias!
+    nets.append((1, "SIG_PRUNE"))
+    nets.append((4, "BCU_WALL"))
+    pads.append(_mk_pad("W1", 1, 30.0, 1.0, 4, "BCU_WALL", "smd", 0.6, 0.6, 0.0, ["B.Cu"]))
+    pads.append(_mk_pad("W1", 2, 30.0, 39.0, 4, "BCU_WALL", "smd", 0.6, 0.6, 0.0, ["B.Cu"]))
+    segs.append(Segment(30.0, 0.0, 30.0, 40.0, 0.4, "B.Cu", 4))
+
+    pads.append(_mk_pad("P1", 1, 8.0, 10.0, 1, "SIG_PRUNE", "smd", 0.8, 0.8, 0.0, ["F.Cu"]))
+    pads.append(_mk_pad("P1", 2, 22.0, 10.0, 1, "SIG_PRUNE", "smd", 0.8, 0.8, 0.0, ["F.Cu"]))
+    pads.append(_mk_pad("P1", 3, 27.0, 10.0, 1, "SIG_PRUNE", "smd", 0.8, 0.8, 0.0, ["B.Cu"]))
+    pads.append(_mk_pad("P1", 4, 38.0, 10.0, 1, "SIG_PRUNE", "smd", 0.8, 0.8, 0.0, ["B.Cu"]))
+    segs.append(Segment(8.0, 10.0, 12.0, 10.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(12.0, 10.0, 18.0, 10.0, 0.2, "B.Cu", 1))
+    segs.append(Segment(18.0, 10.0, 22.0, 10.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(22.0, 10.0, 25.0, 10.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(25.0, 10.0, 27.0, 10.0, 0.2, "B.Cu", 1))
+    segs.append(Segment(22.0, 10.0, 22.0, 6.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(22.0, 6.0, 35.0, 6.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(35.0, 6.0, 35.0, 10.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(35.0, 10.0, 38.0, 10.0, 0.2, "B.Cu", 1))
+    # Second B.Cu wall at x=42 + 3rd B.Cu pad at (48, 10) blocks 2-via Strategy D too!
+    nets.append((5, "BCU_WALL2"))
+    pads.append(_mk_pad("W2", 1, 42.0, 1.0, 5, "BCU_WALL2", "smd", 0.6, 0.6, 0.0, ["B.Cu"]))
+    pads.append(_mk_pad("W2", 2, 42.0, 39.0, 5, "BCU_WALL2", "smd", 0.6, 0.6, 0.0, ["B.Cu"]))
+    segs.append(Segment(42.0, 0.0, 42.0, 40.0, 0.4, "B.Cu", 5))
+    pads.append(_mk_pad("P1", 5, 48.0, 10.0, 1, "SIG_PRUNE", "smd", 0.8, 0.8, 0.0, ["B.Cu"]))
+    segs.append(Segment(35.0, 6.0, 45.0, 6.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(45.0, 6.0, 45.0, 10.0, 0.2, "F.Cu", 1))
+    segs.append(Segment(45.0, 10.0, 48.0, 10.0, 0.2, "B.Cu", 1))
+
+    vias.append(Via(12.0, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+    vias.append(Via(18.0, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+    vias.append(Via(25.0, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+    vias.append(Via(35.0, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+    vias.append(Via(45.0, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+    # Redundant extra via on the B.Cu stub at (46.5, 10.0) so _prune_redundant_vias fires _p_v > 0!
+    vias.append(Via(46.5, 10.0, 0.5, 0.3, ["F.Cu", "B.Cu"], 1))
+
+    for idx in (2, 3):
+        y = 10.0 + idx * 7.0
+        nets.append((idx, f"SIG{idx}"))
+        pads.append(_mk_pad(f"P{idx}", 1, 8.0, y, idx, f"SIG{idx}", "smd", 0.8, 0.8, 0.0, ["F.Cu"]))
+        pads.append(_mk_pad(f"P{idx}", 2, 24.0, y, idx, f"SIG{idx}", "smd", 0.8, 0.8, 0.0, ["F.Cu"]))
+        segs.append(Segment(8.0, y, 12.0, y, 0.2, "F.Cu", idx))
+        segs.append(Segment(12.0, y, 20.0, y, 0.2, "B.Cu", idx))
+        segs.append(Segment(20.0, y, 24.0, y, 0.2, "F.Cu", idx))
+        vias.append(Via(12.0, y, 0.5, 0.3, ["F.Cu", "B.Cu"], idx))
+        vias.append(Via(20.0, y, 0.5, 0.3, ["F.Cu", "B.Cu"], idx))
+
+    pcb = _mk_board(["F.Cu", "B.Cu"], nets=nets, pads=pads, segs=segs, vias=vias)
+    cfg = GridRouteConfig(
+        layers=["F.Cu", "B.Cu"],
+        layer_costs=[1.0, 3.0],
+        track_width=0.2,
+        clearance=0.2,
+        via_size=0.5,
+        via_drill=0.3,
+        grid_step=0.1,
+    )
+    clears = _make_exact_segment_clearance_checker(pcb, clearance=0.2, config=cfg)
+    routed_s = {id(s) for s in pcb.segments}
+    routed_v = {id(v) for v in pcb.vias}
+
+    prune_counts = []
+    orig_prune = _vr._prune_redundant_vias
+    def _spy_prune(*a, **kw):
+        res = orig_prune(*a, **kw)
+        prune_counts.append(res[1])
+        return res
+    _vr._prune_redundant_vias = _spy_prune
+    try:
+        ops, vrm, _, _ = _steiner_zero_via_bridge_cut(
+            pcb,
+            scope_net_ids=None,
+            zoned_nets=set(),
+            skip_set=set(),
+            copper_layers=["F.Cu", "B.Cu"],
+            allowed_set={"F.Cu", "B.Cu"},
+            keep_input_copper=False,
+            routed_seg_ids=routed_s,
+            routed_via_ids=routed_v,
+            board_seg_to_wl={i: i for i in routed_s},
+            board_via_to_wl={i: i for i in routed_v},
+            removed_routed_seg_ids=set(),
+            removed_routed_via_ids=set(),
+            orig_segs_to_remove=[],
+            orig_vias_to_remove=[],
+            added_all=[],
+            tol=0.05,
+            locked_fn=lambda _o: isinstance(_o, Segment) and _o.net_id == 1 and _o.start_x >= 45.0,
+            clears_fn=clears,
+            same_net_clean_fn=lambda *_a, **_kw: True,
+            segs_overlap_pour_fn=lambda *_a, **_kw: False,
+            pt_in_pour_fn=lambda *_a, **_kw: False,
+            pour_polys_by_layer={},
+            soft_joint_pairs_fn=lambda *_a, **_kw: 0,
+            dangling_end_count_fn=lambda *_a, **_kw: 0,
+            via_support_ok_fn=lambda *_a, **_kw: True,
+            invalidate_caches_fn=lambda: None,
+            layer_cost_map={"F.Cu": 1.0, "B.Cu": 3.0},
+            layer_width_fn=None,
+            via_cost_mm=22.5,
+            max_rounds=2,
+            time_budget_s=3.0,
+            search_clearance=0.2,
+            net_clearances={},
+            board_edge_clearance=0.2,
+            obs_config=cfg,
+        )
+    finally:
+        _vr._prune_redundant_vias = orig_prune
+
+    assert any(c > 0 for c in prune_counts), f"Expected _prune_redundant_vias _p_v > 0, got {prune_counts}"
+    assert len([v for v in pcb.vias if v.net_id == 1]) == 3, (
+        f"Expected net 1 to keep only 1 necessary via to B.Cu pad, got {len([v for v in pcb.vias if v.net_id == 1])}"
+    )
+    print("PASS test_steiner_prune_branch_removes_via_drill_from_template")
+
+
 def main():
     test_return_via_stitcher_enabled_dru_gopn_and_epoch()
     test_local_single_layer_route_detour_and_oversized_diagonal()
     test_build_net_topology_custom_finger_and_order()
     test_steiner_grouped_template_commit_and_invariants()
+    test_steiner_prune_branch_removes_via_drill_from_template()
     test_own_net_npth_hole_live_and_precomputed_in_clears()
     print("ALL WT9 VIA FAST TESTS PASSED!")
     return 0

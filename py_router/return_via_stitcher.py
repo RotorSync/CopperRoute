@@ -909,11 +909,15 @@ def stitch_return_vias(
     _SP_CELL = 3.0
     _INV_SP_CELL = 1.0 / _SP_CELL
     _clr_vals = [float(eff_base_clr), float(npth_hole_clr), float(h2h_clr)]
+    _unbounded_clr = False
     if hasattr(eff_cfg, "max_pair_clearance"):
         try:
             _clr_vals.append(float(eff_cfg.max_pair_clearance(eff_base_clr)))
         except Exception:
-            pass
+            _unbounded_clr = True
+    elif hasattr(eff_cfg, "pair_clearance"):
+        # Custom config exposes pair_clearance without a static upper-bound helper: fail closed.
+        _unbounded_clr = True
     for _cm in (
         eff_net_clearances,
         getattr(eff_cfg, "layer_clearances", None) or {},
@@ -934,7 +938,6 @@ def stitch_return_vias(
                         if isinstance(_sv, (int, float)):
                             _clr_vals.append(float(_sv))
     _max_any_clr = max(_clr_vals)
-    _unbounded_clr = False
     if rules_obj is not None:
         _dr_list = getattr(rules_obj, "rules", None)
         if _dr_list is None:
@@ -992,6 +995,7 @@ def stitch_return_vias(
                 _pad_grid.setdefault((_gx, _gy), []).append(_entry0)
 
     _rnid_seg_grid: Dict[Tuple[int, int, int], List] = {}
+    _rnid_long_segs: Dict[int, List] = {}
     _rnid_seg_ord = [0]
     def _index_rnid_seg(sg) -> None:
         if getattr(sg, "graphic", False) or not sg.net_id:
@@ -1005,9 +1009,12 @@ def stitch_return_vias(
         _sy1 = int(math.floor((max(sg.start_y, sg.end_y) + _hw) * _INV_SP_CELL))
         _nid_s = sg.net_id
         _entry_s = (_ord, sg)
-        for _gx in range(_sx0, _sx1 + 1):
-            for _gy in range(_sy0, _sy1 + 1):
-                _rnid_seg_grid.setdefault((_nid_s, _gx, _gy), []).append(_entry_s)
+        if (_sx1 - _sx0 + 1) * (_sy1 - _sy0 + 1) > 64:
+            _rnid_long_segs.setdefault(_nid_s, []).append(_entry_s)
+        else:
+            for _gx in range(_sx0, _sx1 + 1):
+                for _gy in range(_sy0, _sy1 + 1):
+                    _rnid_seg_grid.setdefault((_nid_s, _gx, _gy), []).append(_entry_s)
     for _sg0 in (getattr(norm_pcb, "segments", None) or ()):
         _index_rnid_seg(_sg0)
 
@@ -1333,6 +1340,11 @@ def stitch_return_vias(
                     if _sid_ot in conn_seg_ids and _sid_ot not in _seen_ot:
                         _seen_ot.add(_sid_ot)
                         _ot_segs.append((_ord_ot, _sg_ot))
+        for _ord_ot, _sg_ot in _rnid_long_segs.get(rnid, ()):
+            _sid_ot = id(_sg_ot)
+            if _sid_ot in conn_seg_ids and _sid_ot not in _seen_ot:
+                _seen_ot.add(_sid_ot)
+                _ot_segs.append((_ord_ot, _sg_ot))
         _ot_segs.sort(key=lambda item: item[0])
         for _ord_ot, s in _ot_segs:
             if (min(s.start_x, s.end_x) > sig_x + max_d or max(s.start_x, s.end_x) < sig_x - max_d
@@ -1726,26 +1738,33 @@ def stitch_return_vias(
                 _cy0 = int(math.floor((vy - _cq_r) * _INV_SP_CELL))
                 _cy1 = int(math.floor((vy + _cq_r) * _INV_SP_CELL))
                 _seen_cyc: Set[int] = set()
+                _cyc_cands = []
                 for _gx in range(_cx0, _cx1 + 1):
                     for _gy in range(_cy0, _cy1 + 1):
-                        for _s_ord, sg in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
-                            _sid_c = id(sg)
-                            if _sid_c in _seen_cyc:
-                                continue
-                            _seen_cyc.add(_sid_c)
-                            sw = (sg.width or 0.2) / 2.0
-                            r_hit = r_cu + sw + 0.02
-                            d_a = math.hypot(vx - sg.start_x, vy - sg.start_y)
-                            d_b = math.hypot(vx - sg.end_x, vy - sg.end_y)
-                            # Both endpoints inside the new via barrel turns sg into a self-loop
-                            if d_a <= r_hit and d_b <= r_hit:
-                                return True
-                            # Touching same-net tracks on >1 layer closes a layer-to-layer loop
-                            if min(d_a, d_b) <= r_hit or _p2sd_cyc(
-                                    vx, vy, sg.start_x, sg.start_y, sg.end_x, sg.end_y) <= r_hit:
-                                touched_layers.add(sg.layer)
-                                if len(touched_layers) > 1:
-                                    return True
+                        _cbkt = _rnid_seg_grid.get((rnid, _gx, _gy))
+                        if _cbkt:
+                            _cyc_cands.extend(_cbkt)
+                _clong = _rnid_long_segs.get(rnid)
+                if _clong:
+                    _cyc_cands.extend(_clong)
+                for _s_ord, sg in _cyc_cands:
+                    _sid_c = id(sg)
+                    if _sid_c in _seen_cyc:
+                        continue
+                    _seen_cyc.add(_sid_c)
+                    sw = (sg.width or 0.2) / 2.0
+                    r_hit = r_cu + sw + 0.02
+                    d_a = math.hypot(vx - sg.start_x, vy - sg.start_y)
+                    d_b = math.hypot(vx - sg.end_x, vy - sg.end_y)
+                    # Both endpoints inside the new via barrel turns sg into a self-loop
+                    if d_a <= r_hit and d_b <= r_hit:
+                        return True
+                    # Touching same-net tracks on >1 layer closes a layer-to-layer loop
+                    if min(d_a, d_b) <= r_hit or _p2sd_cyc(
+                            vx, vy, sg.start_x, sg.start_y, sg.end_x, sg.end_y) <= r_hit:
+                        touched_layers.add(sg.layer)
+                        if len(touched_layers) > 1:
+                            return True
                 return False
 
             # Strategy 2: Additive via directly on a CONNECTED same-net GND segment

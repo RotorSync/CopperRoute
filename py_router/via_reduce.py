@@ -202,23 +202,21 @@ def _build_net_topology(
                 continue
             # Check endpoints of sj landing on interior of si
             thr_i = tol if tol >= hi + 0.02 else hi + 0.02
-            thr_i2 = thr_i * thr_i
             for px, py in ((tx0, ty0), (tx1, ty1)):
                 t = ((px - sx0) * dxi + (py - sy0) * dyi) / L2i
                 if 1e-4 < t < 1.0 - 1e-4:
                     rx = px - (sx0 + t * dxi)
                     ry = py - (sy0 + t * dyi)
-                    if rx * rx + ry * ry <= thr_i2:
+                    if math.hypot(rx, ry) <= thr_i:
                         splits[i].append(t)
             # Check endpoints of si landing on interior of sj
             thr_j = tol if tol >= hj + 0.02 else hj + 0.02
-            thr_j2 = thr_j * thr_j
             for px, py in ((sx0, sy0), (sx1, sy1)):
                 u = ((px - tx0) * dxj + (py - ty0) * dyj) / L2j
                 if 1e-4 < u < 1.0 - 1e-4:
                     rx = px - (tx0 + u * dxj)
                     ry = py - (ty0 + u * dyj)
-                    if rx * rx + ry * ry <= thr_j2:
+                    if math.hypot(rx, ry) <= thr_j:
                         splits[j].append(u)
             # Check proper segment-segment crossing
             hit = _seg_seg_intersection_t(sx0, sy0, sx1, sy1, tx0, ty0, tx1, ty1)
@@ -253,7 +251,7 @@ def _build_net_topology(
                         if 1e-4 < t < 1.0 - 1e-4:
                             rx = vx - (sx0 + t * dxi)
                             ry = vy - (sy0 + t * dyi)
-                            if rx * rx + ry * ry <= r * r:
+                            if math.hypot(rx, ry) <= r:
                                 splits[i].append(t)
 
         # Split at same-net pads on this layer (using seg_buckets + precomputed pad_meta)
@@ -340,7 +338,6 @@ def _build_net_topology(
         buckets[(pl, int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell)))].append(idx)
 
     # Pass 2a: exact geometric endpoint clustering (radius = tol)
-    tol2 = tol * tol
     for idx, (px, py, pl, _hwi) in enumerate(ep_xy_l):
         seg_i = idx // 2
         bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
@@ -477,8 +474,7 @@ def _build_net_topology(
                         if vid in hit_v:
                             continue
                         r = vr + hw + tol
-                        dx, dy = px - vx, py - vy
-                        if dx * dx + dy * dy <= r * r:
+                        if math.hypot(px - vx, py - vy) <= r:
                             hit_v.add(vid)
             qs = vr + 0.02
             sgx0 = int(math.floor((vx - qs) * _INV_C_CELL))
@@ -3688,6 +3684,7 @@ def _steiner_zero_via_bridge_cut(
                     pcb_data.vias = [v for v in pcb_data.vias if id(v) not in lift_via_ids]
                     invalidate_caches_fn()
                     _clears_cache.clear()
+                    obs_by_tw.clear()
                     _st_tpl_on_commit(net_id, _removed_vias_list)
 
                     ops_done += 1
@@ -4457,6 +4454,7 @@ def _steiner_zero_via_bridge_cut(
 
                 if not changed_net:
                     break
+                _pre_prune_vias = [v for v in pcb_data.vias if v.net_id == net_id]
                 _p_h, _p_v, _p_n, _p_b = _prune_redundant_vias(
                     pcb_data,
                     scope_net_ids=scope_net_ids,
@@ -4486,9 +4484,10 @@ def _steiner_zero_via_bridge_cut(
                 saved_bcu_mm += _p_b
                 if _p_v > 0:
                     outer_changed = True
-                    _st_nbhd_grid_state[0] = None
-                    _exh_sigs.pop(net_id, None)
-                    _st_tpl_on_commit(net_id)
+                    _post_prune_vids = {id(v) for v in pcb_data.vias if v.net_id == net_id}
+                    _pruned_vias = [v for v in _pre_prune_vias if id(v) not in _post_prune_vids]
+                    obs_by_tw.clear()
+                    _st_tpl_on_commit(net_id, _pruned_vias)
 
         if not outer_changed:
             break
