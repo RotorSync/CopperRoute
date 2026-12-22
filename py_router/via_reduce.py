@@ -50,9 +50,12 @@ def _seg_seg_intersection_t(
     return None
 
 
-def _pad_conservative_radius(pad, cap_a, cap_b, cap_r: float) -> float:
+def _pad_conservative_radius(pad, cap_a=None, cap_b=None, cap_r: Optional[float] = None) -> float:
     """Conservative bounding radius around (pad.global_x, pad.global_y) covering
-    rotated rectangle, custom polygons, and drill capsule."""
+    rotated rectangle, offset, custom/trapezoid/padstack copper polygons, and drill capsule."""
+    from kicad_parser import pad_copper_polygons as _pcr_polys, pad_drill_capsule as _pcr_cap
+    gx = float(pad.global_x)
+    gy = float(pad.global_y)
     sx = float(getattr(pad, "size_x", 0.0) or 0.0) * 0.5
     sy = float(getattr(pad, "size_y", 0.0) or 0.0) * 0.5
     off_r = math.hypot(
@@ -60,16 +63,22 @@ def _pad_conservative_radius(pad, cap_a, cap_b, cap_r: float) -> float:
         float(getattr(pad, "offset_y", 0.0) or 0.0),
     )
     pr = math.hypot(sx, sy) + off_r
-    if cap_r > 0.0:
-        d_a = math.hypot(cap_a[0] - pad.global_x, cap_a[1] - pad.global_y) + cap_r
-        d_b = math.hypot(cap_b[0] - pad.global_x, cap_b[1] - pad.global_y) + cap_r
+    if cap_r is None:
+        dr = float(getattr(pad, "drill", 0.0) or 0.0)
+        if dr > 0.0:
+            cap_a, cap_b, cap_r = _pcr_cap(pad)
+        else:
+            cap_r = 0.0
+    if cap_r and cap_r > 0.0 and cap_a is not None and cap_b is not None:
+        d_a = math.hypot(cap_a[0] - gx, cap_a[1] - gy) + cap_r
+        d_b = math.hypot(cap_b[0] - gx, cap_b[1] - gy) + cap_r
         if d_a > pr:
             pr = d_a
         if d_b > pr:
             pr = d_b
-    for poly in (getattr(pad, "polygons", None) or ()):
+    for poly in (_pcr_polys(pad) or ()):
         for pt in poly:
-            d_pt = math.hypot(pt[0] - pad.global_x, pt[1] - pad.global_y)
+            d_pt = math.hypot(pt[0] - gx, pt[1] - gy)
             if d_pt > pr:
                 pr = d_pt
     return pr + 0.05
@@ -341,8 +350,7 @@ def _build_net_topology(
                     if j <= idx or (j // 2) == seg_i:
                         continue
                     qx, qy, _, _hwj = ep_xy_l[j]
-                    rx, ry = px - qx, py - qy
-                    if rx * rx + ry * ry <= tol2:
+                    if math.hypot(px - qx, py - qy) <= tol:
                         ra, rb = _ep_find(idx), _ep_find(j)
                         if ra == rb:
                             continue
@@ -478,14 +486,21 @@ def _build_net_topology(
             sgy0 = int(math.floor((vy - qs) * _INV_C_CELL))
             sgy1 = int(math.floor((vy + qs) * _INV_C_CELL))
             seen_sub: Set[int] = set()
+            cand_subs = []
             for gx in range(sgx0, sgx1 + 1):
                 for gy in range(sgy0, sgy1 + 1):
-                    for si_idx, u_id, v_id, x0, y0, x1, y1, hw in sub_grid.get((layer, gx, gy), ()):
-                        if u_id in hit_v or v_id in hit_v or si_idx in seen_sub:
-                            continue
-                        seen_sub.add(si_idx)
-                        if point_to_segment_distance(vx, vy, x0, y0, x1, y1) <= vr + hw + tol:
-                            hit_v.add(u_id)
+                    for _entry_s in sub_grid.get((layer, gx, gy), ()):
+                        si_idx = _entry_s[0]
+                        if si_idx not in seen_sub:
+                            seen_sub.add(si_idx)
+                            cand_subs.append(_entry_s)
+            if len(cand_subs) > 1:
+                cand_subs.sort(key=lambda e: e[0])
+            for si_idx, u_id, v_id, x0, y0, x1, y1, hw in cand_subs:
+                if u_id in hit_v or v_id in hit_v:
+                    continue
+                if point_to_segment_distance(vx, vy, x0, y0, x1, y1) <= vr + hw + tol:
+                    hit_v.add(u_id)
         _star_bridge(hit_v)
 
     # 4. Pad contacts (BOTH SMD and plated TH) on all flashed layers including trace half-width
@@ -521,17 +536,24 @@ def _build_net_topology(
                 sgy0 = int(math.floor((py_c - pr) * _INV_C_CELL))
                 sgy1 = int(math.floor((py_c + pr) * _INV_C_CELL))
                 seen_sub: Set[int] = set()
+                cand_subs = []
                 for gx in range(sgx0, sgx1 + 1):
                     for gy in range(sgy0, sgy1 + 1):
-                        for si_idx, u_id, v_id, x0, y0, x1, y1, hw in sub_grid.get((layer, gx, gy), ()):
-                            if u_id in hit_all or v_id in hit_all or si_idx in seen_sub:
-                                continue
-                            seen_sub.add(si_idx)
-                            if _is_fl:
-                                if segment_pad_gap(x0, y0, x1, y1, pad) <= hw + 1e-4:
-                                    hit_all.add(u_id)
-                            elif _pb_s2s(x0, y0, x1, y1, _cap_a[0], _cap_a[1], _cap_b[0], _cap_b[1]) <= _cap_r + hw + 1e-4:
-                                hit_all.add(u_id)
+                        for _entry_s in sub_grid.get((layer, gx, gy), ()):
+                            si_idx = _entry_s[0]
+                            if si_idx not in seen_sub:
+                                seen_sub.add(si_idx)
+                                cand_subs.append(_entry_s)
+                if len(cand_subs) > 1:
+                    cand_subs.sort(key=lambda e: e[0])
+                for si_idx, u_id, v_id, x0, y0, x1, y1, hw in cand_subs:
+                    if u_id in hit_all or v_id in hit_all:
+                        continue
+                    if _is_fl:
+                        if segment_pad_gap(x0, y0, x1, y1, pad) <= hw + 1e-4:
+                            hit_all.add(u_id)
+                    elif _pb_s2s(x0, y0, x1, y1, _cap_a[0], _cap_a[1], _cap_b[0], _cap_b[1]) <= _cap_r + hw + 1e-4:
+                        hit_all.add(u_id)
             _star_bridge(hit_all)
         else:
             for layer in p_layers:
@@ -558,14 +580,21 @@ def _build_net_topology(
                 sgy0 = int(math.floor((py_c - pr) * _INV_C_CELL))
                 sgy1 = int(math.floor((py_c + pr) * _INV_C_CELL))
                 seen_sub: Set[int] = set()
+                cand_subs = []
                 for gx in range(sgx0, sgx1 + 1):
                     for gy in range(sgy0, sgy1 + 1):
-                        for si_idx, u_id, v_id, x0, y0, x1, y1, hw in sub_grid.get((layer, gx, gy), ()):
-                            if u_id in hit_l or v_id in hit_l or si_idx in seen_sub:
-                                continue
-                            seen_sub.add(si_idx)
-                            if segment_pad_gap(x0, y0, x1, y1, pad) <= hw + 1e-4:
-                                hit_l.add(u_id)
+                        for _entry_s in sub_grid.get((layer, gx, gy), ()):
+                            si_idx = _entry_s[0]
+                            if si_idx not in seen_sub:
+                                seen_sub.add(si_idx)
+                                cand_subs.append(_entry_s)
+                if len(cand_subs) > 1:
+                    cand_subs.sort(key=lambda e: e[0])
+                for si_idx, u_id, v_id, x0, y0, x1, y1, hw in cand_subs:
+                    if u_id in hit_l or v_id in hit_l:
+                        continue
+                    if segment_pad_gap(x0, y0, x1, y1, pad) <= hw + 1e-4:
+                        hit_l.add(u_id)
                 _star_bridge(hit_l)
 
     n_v = len(root_to_v)
@@ -817,6 +846,11 @@ def absorb_th_pad_via_leaves(
             for p in net_pads
             if getattr(p, "pad_type", "") != "np_thru_hole"
         }
+        _abs_pad_rad = {
+            id(p): _pad_conservative_radius(p)
+            for p in net_pads
+            if getattr(p, "pad_type", "") != "np_thru_hole"
+        }
 
         for _attempt in range(min(len(net_vias), max_passes)):
             changed_this = False
@@ -843,7 +877,7 @@ def absorb_th_pad_via_leaves(
                     pid_p = id(p)
                     if pid_p in th_pad_ids or pid_p not in _abs_pad_ls:
                         continue
-                    pr_p = max(getattr(p, "size_x", 0.0) or 0.0, getattr(p, "size_y", 0.0) or 0.0) + vr + tol + 0.5
+                    pr_p = _abs_pad_rad.get(pid_p, 1.0) + vr + tol
                     if abs(vx - p.global_x) > pr_p or abs(vy - p.global_y) > pr_p:
                         continue
                     if point_to_pad_distance(vx, vy, p) <= vr + tol:
@@ -884,7 +918,7 @@ def absorb_th_pad_via_leaves(
                         for tp in th_pads:
                             if L_dst not in _abs_pad_ls.get(id(tp), ()):
                                 continue
-                            pr_tp = max(getattr(tp, "size_x", 0.0) or 0.0, getattr(tp, "size_y", 0.0) or 0.0) + chw + 0.5
+                            pr_tp = _abs_pad_rad.get(id(tp), 1.0) + chw
                             if abs(cur_pt[0] - tp.global_x) > pr_tp or abs(cur_pt[1] - tp.global_y) > pr_tp:
                                 continue
                             if point_to_pad_distance(cur_pt[0], cur_pt[1], tp) <= chw:
@@ -899,7 +933,7 @@ def absorb_th_pad_via_leaves(
                             if pid_p in th_pad_ids:
                                 continue
                             if L_src in _abs_pad_ls.get(pid_p, ()):
-                                pr_p = max(getattr(p, "size_x", 0.0) or 0.0, getattr(p, "size_y", 0.0) or 0.0) + chw + 0.5
+                                pr_p = _abs_pad_rad.get(pid_p, 1.0) + chw
                                 if abs(cur_pt[0] - p.global_x) > pr_p or abs(cur_pt[1] - p.global_y) > pr_p:
                                     continue
                                 if point_to_pad_distance(cur_pt[0], cur_pt[1], p) <= chw:
@@ -1199,6 +1233,7 @@ def consolidate_close_same_net_vias(
             p for p in net_pads
             if getattr(p, "pad_type", "") != "np_thru_hole" and not pad_is_plated_through(p)
         ]
+        _con_pad_rad = {id(p): _pad_conservative_radius(p) for p in _con_smd_pads}
 
         for _round in range(min(len(net_vias), max_passes)):
             changed_this = False
@@ -1232,7 +1267,7 @@ def consolidate_close_same_net_vias(
                         key = (id(v), s.layer)
                         via_widths[key] = max(via_widths.get(key, 0.0), s.width or 0.2)
                 for p in _con_smd_pads:
-                    pr_p = max(getattr(p, "size_x", 0.0) or 0.0, getattr(p, "size_y", 0.0) or 0.0) + vr + tol + 0.5
+                    pr_p = _con_pad_rad.get(id(p), 1.0) + vr + tol
                     if abs(vx - p.global_x) > pr_p or abs(vy - p.global_y) > pr_p:
                         continue
                     if point_to_pad_distance(vx, vy, p) <= vr + tol:
@@ -1306,15 +1341,16 @@ def consolidate_close_same_net_vias(
                 _layers_union = sorted(set(via_layers[id(va)]) | set(via_layers[id(vb)]))
                 c_min_ab = min(float(lc_map.get(L, 1.0)) for L in _layers_union)
                 _pours = pour_polys_by_layer or {}
-                _pair_bridge_cache: Dict[str, Optional[List[Segment]]] = {}
+                _pair_bridge_cache: Dict[Tuple[str, int, int], Optional[List[Segment]]] = {}
 
                 for v_drop, v_keep in drop_order:
                     trial_vias = [vv for vv in net_vias if vv is not v_drop]
                     base_sup = {id(vv): base_sup_round.get(id(vv), 0) for vv in trial_vias}
 
                     def _bridge_on_layer(L: str) -> Optional[List[Segment]]:
-                        if L in _pair_bridge_cache:
-                            return _pair_bridge_cache[L]
+                        _pck = (L, id(v_drop), id(v_keep))
+                        if _pck in _pair_bridge_cache:
+                            return _pair_bridge_cache[_pck]
                         ptA = (v_drop.x, v_drop.y)
                         ptB = (v_keep.x, v_keep.y)
                         w = max(
@@ -1324,7 +1360,7 @@ def consolidate_close_same_net_vias(
                         if layer_width_fn is not None:
                             _rw = layer_width_fn(net_id, L, w)
                             if _rw is None or _rw <= 0.0:
-                                _pair_bridge_cache[L] = None
+                                _pair_bridge_cache[_pck] = None
                                 return None
                             w = float(_rw)
                         l_segs = by_layer.get(L, [])
@@ -1341,16 +1377,16 @@ def consolidate_close_same_net_vias(
                                 continue
                             if (all(clears_fn(x.start_x, x.start_y, x.end_x, x.end_y, L, net_id, x.width) for x in c)
                                     and same_net_clean_fn(c, l_segs, [ptA, ptB])):
-                                _pair_bridge_cache[L] = c
+                                _pair_bridge_cache[_pck] = c
                                 return c
                         astar = local_route_fn(ptA, ptB, L, L, net_id, w, d_pair)
                         if astar and sum(_seg_len(x) for x in astar) <= max_pair_dist_mm * 1.45 + 0.8:
                             if not segs_overlap_pour_fn(astar, L):
                                 if (all(clears_fn(x.start_x, x.start_y, x.end_x, x.end_y, L, net_id, x.width) for x in astar)
                                         and same_net_clean_fn(astar, l_segs, [ptA, ptB])):
-                                    _pair_bridge_cache[L] = astar
+                                    _pair_bridge_cache[_pck] = astar
                                     return astar
-                        _pair_bridge_cache[L] = None
+                        _pair_bridge_cache[_pck] = None
                         return None
 
                     def _removable_direct_link(L: str) -> List[Segment]:
@@ -1610,6 +1646,7 @@ def flatten_via_branches(
     net_clearances: Optional[Dict[int, float]] = None,
     board_edge_clearance: float = 0.0,
     obs_config: Optional[object] = None,
+    steiner_phase: Optional[int] = None,
 ) -> Tuple[int, int, Set[int], float]:
     """Flatten multi-segment via-bearing branches directly onto a single layer.
 
@@ -2241,13 +2278,8 @@ def flatten_via_branches(
                 break
 
     # Post-pass: pure 0-new-via Rust single-layer Steiner bridge-cut & whole-net flattening
-    _st_pass_idx = int(getattr(pcb_data, "_steiner_pass_count", 0) or 0)
-    try:
-        pcb_data._steiner_pass_count = _st_pass_idx + 1
-    except Exception:
-        pass
-    _st_rounds = min(max_passes, 3 if _st_pass_idx == 0 else 2)
-    _st_budget = 3.8 if _st_pass_idx == 0 else 1.8
+    _st_rounds = min(max_passes, 2 if (steiner_phase is not None and steiner_phase >= 1) else 3)
+    _st_budget = 1.8 if (steiner_phase is not None and steiner_phase >= 1) else 3.5
     _st_h, _st_v, _st_nets, _st_bcu = _steiner_zero_via_bridge_cut(
         pcb_data,
         scope_net_ids=scope_net_ids,
@@ -3019,114 +3051,6 @@ def _steiner_zero_via_bridge_cut(
     nets_changed: Set[int] = set()
     saved_bcu_mm = 0.0
 
-    # Persistent exact neighborhood signature cache across outer rounds and
-    # Pass 1 -> Pass 2 (pre-smooth -> post-smooth): only records nets that
-    # completed exhaustively with 0 commits (never truncated by budget).
-    _exh_sigs = getattr(pcb_data, "_steiner_exhausted_sigs", None)
-    if not isinstance(_exh_sigs, dict):
-        _exh_sigs = {}
-        try:
-            pcb_data._steiner_exhausted_sigs = _exh_sigs
-        except Exception:
-            pass
-    _st_nbhd_grid_state = [None]  # (seg_grid, via_grid) invalidated on commit
-    _ST_NBHD_CELL = 4.0
-    _INV_ST_NBHD = 1.0 / _ST_NBHD_CELL
-
-    def _get_st_nbhd_grids():
-        cur = _st_nbhd_grid_state[0]
-        if cur is not None:
-            return cur
-        sg_map: Dict[Tuple[int, int], List] = defaultdict(list)
-        for _s in pcb_data.segments:
-            _gx0 = int(math.floor(min(_s.start_x, _s.end_x) * _INV_ST_NBHD))
-            _gx1 = int(math.floor(max(_s.start_x, _s.end_x) * _INV_ST_NBHD))
-            _gy0 = int(math.floor(min(_s.start_y, _s.end_y) * _INV_ST_NBHD))
-            _gy1 = int(math.floor(max(_s.start_y, _s.end_y) * _INV_ST_NBHD))
-            for _gx in range(_gx0, _gx1 + 1):
-                for _gy in range(_gy0, _gy1 + 1):
-                    sg_map[(_gx, _gy)].append(_s)
-        vg_map: Dict[Tuple[int, int], List] = defaultdict(list)
-        for _v in pcb_data.vias:
-            vg_map[(int(math.floor(_v.x * _INV_ST_NBHD)), int(math.floor(_v.y * _INV_ST_NBHD)))].append(_v)
-        cur = (sg_map, vg_map)
-        _st_nbhd_grid_state[0] = cur
-        return cur
-
-    _allowed_sig = tuple(sorted(allowed_set))
-
-    def _net_neighborhood_sig(nid: int, n_segs, n_vias, n_pads, n_sclr: float):
-        xs = [p.global_x for p in n_pads]
-        ys = [p.global_y for p in n_pads]
-        own_s = []
-        for s in n_segs:
-            xs.append(s.start_x); xs.append(s.end_x)
-            ys.append(s.start_y); ys.append(s.end_y)
-            own_s.append((
-                s.layer, round(s.start_x, 4), round(s.start_y, 4),
-                round(s.end_x, 4), round(s.end_y, 4), round(s.width or 0.0, 4),
-            ))
-        own_v = []
-        for v in n_vias:
-            xs.append(v.x); ys.append(v.y)
-            own_v.append((
-                round(v.x, 4), round(v.y, 4),
-                round(getattr(v, "size", 0.0) or 0.0, 4),
-                round(getattr(v, "drill", 0.0) or 0.0, 4),
-            ))
-        if not xs:
-            return None
-        own_s.sort()
-        own_v.sort()
-        pad_m = 12.0
-        x0, x1 = min(xs) - pad_m, max(xs) + pad_m
-        y0, y1 = min(ys) - pad_m, max(ys) + pad_m
-        sg_map, vg_map = _get_st_nbhd_grids()
-        gx0 = int(math.floor(x0 * _INV_ST_NBHD))
-        gx1 = int(math.floor(x1 * _INV_ST_NBHD))
-        gy0 = int(math.floor(y0 * _INV_ST_NBHD))
-        gy1 = int(math.floor(y1 * _INV_ST_NBHD))
-        seen_s: Set[int] = set()
-        f_segs = []
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for fs in sg_map.get((gx, gy), ()):
-                    if fs.net_id == nid:
-                        continue
-                    fid = id(fs)
-                    if fid in seen_s:
-                        continue
-                    seen_s.add(fid)
-                    if (max(fs.start_x, fs.end_x) < x0 or min(fs.start_x, fs.end_x) > x1
-                            or max(fs.start_y, fs.end_y) < y0 or min(fs.start_y, fs.end_y) > y1):
-                        continue
-                    f_segs.append((
-                        fs.net_id, fs.layer, round(fs.start_x, 4), round(fs.start_y, 4),
-                        round(fs.end_x, 4), round(fs.end_y, 4), round(fs.width or 0.0, 4),
-                    ))
-        f_vias = []
-        for gx in range(gx0, gx1 + 1):
-            for gy in range(gy0, gy1 + 1):
-                for fv in vg_map.get((gx, gy), ()):
-                    if fv.net_id == nid:
-                        continue
-                    if fv.x < x0 or fv.x > x1 or fv.y < y0 or fv.y > y1:
-                        continue
-                    f_vias.append((
-                        fv.net_id, round(fv.x, 4), round(fv.y, 4),
-                        round(getattr(fv, "size", 0.0) or 0.0, 4),
-                    ))
-        f_segs.sort()
-        f_vias.sort()
-        return (
-            gstep, round(n_sclr, 5), round(float(board_edge_clearance or 0.0), 5),
-            _allowed_sig, keep_input_copper,
-            tuple(sorted((k, round(float(v), 4)) for k, v in lc_map.items())),
-            tuple(sorted(pours.keys())),
-            tuple(own_s), tuple(own_v),
-            tuple(f_segs), tuple(f_vias),
-        )
-
     # Incremental per-(tw, net_sclr) obstacle template cache using Rust
     # merge_blocked_from / subtract_counts: serves every net in ~0.06ms (even on
     # boards with footprint graphic copper like tigard/watchy where obstacle_map's
@@ -3141,10 +3065,45 @@ def _steiner_zero_via_bridge_cut(
                     break
         if _has_441_pad:
             break
+
+    # Exclude nets that own net-tagged filled graphics (#1181) from the candidate
+    # group so their canonical filled interior is stamped in _tpl_base for foreign
+    # nets and routed via single-net build_base_obstacle_map for themselves.
+    _filled_graphic_nids: Set[int] = set()
+    try:
+        from check_drc import filled_graphic_shapes as _st_filled_shapes
+        for _fsh in (_st_filled_shapes(pcb_data) or ()):
+            _fnid = int(getattr(_fsh, "net_id", 0) or 0)
+            if _fnid > 0:
+                _filled_graphic_nids.add(_fnid)
+    except Exception:
+        _filled_graphic_nids = set()
+
+    # Check net-tie corridors BEFORE excluding any candidate group (mirrors
+    # obstacle_map.py:386 so paired net-tie partners never miss tie lifting).
+    _has_net_ties = False
+    try:
+        _tie_probe_cfg = GridRouteConfig(
+            layers=list(copper_layers),
+            layer_costs=[max(1.0, float(lc_map.get(L, 1.0))) for L in copper_layers],
+            track_width=0.2,
+            clearance=search_clr,
+            net_clearances=dict(nc_map),
+            board_edge_clearance=max(float(board_edge_clearance or 0.0), search_clr),
+            via_size=0.5,
+            via_drill=0.3,
+            grid_step=gstep,
+        )
+        if _om._compute_net_tie_corridors(pcb_data, _tie_probe_cfg, coord):
+            _has_net_ties = True
+    except Exception:
+        _has_net_ties = True
+
     _tpl_eligible_board = (
         hasattr(_StGridOM, "merge_blocked_from")
         and hasattr(_StGridOM, "subtract_counts")
         and not _has_441_pad
+        and not _has_net_ties
         and not getattr(pcb_data, "sense_branches", None)
         and not (obs_config is not None and (
             getattr(obs_config, "pour_barriers", None)
@@ -3152,11 +3111,26 @@ def _steiner_zero_via_bridge_cut(
             or getattr(getattr(obs_config, "rules", None), "rules", None)
         ))
     )
-    # key: (k_tw, k_clr) -> {'tpl': GridObstacleMap, 'net_oms': {nid: GridObstacleMap},
-    #                        'own_lift': dict, 'own_vlift': dict, 'ncfg': GridRouteConfig}
-    _st_tpl_cache: Dict[Tuple[int, int], Dict] = {}
+    # key: (float(tw), float(net_sclr)) -> {'tpl': GridObstacleMap, 'net_oms': {nid: GridObstacleMap},
+    #                                       'own_lift': dict, 'own_vlift': dict, 'ncfg': GridRouteConfig}
+    _st_tpl_cache: Dict[Tuple[float, float], Dict] = {}
     _st_tpl_disabled = [False]
     _st_diag_margin = float(getattr(_rdef_st, "DIAGONAL_MARGIN", 0.25))
+
+    def _st_add_vias_no_h2h(nom, vias_list, ncfg_m) -> None:
+        # Stamp via copper (track + via-via) without re-stamping static drill
+        # _via_h2h_cells that build_base_obstacle_map already placed in _tpl_base.
+        _n_lay = len(ncfg_m.layers)
+        for _vv in vias_list:
+            _vsize = _vv.size if hasattr(_vv, "size") and _vv.size > 0 else ncfg_m.via_size
+            _vclr = ncfg_m.obstacle_clearance(getattr(_vv, "net_id", 0))
+            _vt_exp = _om._via_track_expansion_per_layer(_vsize, ncfg_m, coord, _vclr, 0.0)
+            _vv_mm = _vsize / 2.0 + ncfg_m.via_size / 2.0 + ncfg_m.stack_clearance(_vclr)
+            _vv_exp = max(1.0, _vv_mm * coord.inv_step)
+            _om._add_via_obstacle(
+                nom, _vv, coord, _n_lay, _vt_exp, _vv_exp,
+                _st_diag_margin, routing_layers=ncfg_m.layers,
+            )
 
     def _st_build_net_om(nid_m: int, ncfg_m) -> object:
         nom = _StGridOM(len(copper_layers))
@@ -3166,10 +3140,10 @@ def _steiner_zero_via_bridge_cut(
             _om.add_segments_list_as_obstacles(nom, ns_m, ncfg_m)
         nv_m = [v for v in pcb_data.vias if v.net_id == nid_m]
         if nv_m:
-            _om.add_vias_list_as_obstacles(nom, nv_m, ncfg_m, diagonal_margin=_st_diag_margin)
+            _st_add_vias_no_h2h(nom, nv_m, ncfg_m)
         return nom
 
-    def _st_tpl_on_commit(committed_nid: int) -> None:
+    def _st_tpl_on_commit(committed_nid: int, removed_vias=()) -> None:
         if not _st_tpl_cache:
             return
         for _tk in list(_st_tpl_cache.keys()):
@@ -3181,6 +3155,10 @@ def _steiner_zero_via_bridge_cut(
                     _new_nom = _st_build_net_om(committed_nid, _ent["ncfg"])
                     _ent["tpl"].subtract_counts(_old_nom)
                     _ent["tpl"].merge_blocked_from(_new_nom)
+                    for _rv in removed_vias:
+                        _h2h_rv = _om._via_h2h_cells(_rv, _ent["ncfg"], coord)
+                        if _h2h_rv is not None:
+                            _ent["tpl"].remove_blocked_vias_batch(_h2h_rv)
                     _noms[committed_nid] = _new_nom
                 except Exception:
                     _st_tpl_cache.pop(_tk, None)
@@ -3207,10 +3185,12 @@ def _steiner_zero_via_bridge_cut(
         )
 
         n_cand_nets = len(cand_nets)
-        _cand_nids_by_clr: Dict[int, List[int]] = defaultdict(list)
+        _cand_nids_by_clr: Dict[float, List[int]] = defaultdict(list)
         for _cnv, _cnid in cand_nets:
-            _c_sclr = max(search_clr, float(nc_map.get(_cnid, search_clr) or search_clr))
-            _cand_nids_by_clr[int(round(_c_sclr * 10000.0))].append(_cnid)
+            if _cnid in _filled_graphic_nids:
+                continue
+            _c_sclr = float(max(search_clr, float(nc_map.get(_cnid, search_clr) or search_clr)))
+            _cand_nids_by_clr[_c_sclr].append(_cnid)
         for _net_idx, (_init_nv, net_id) in enumerate(cand_nets):
             now_t = _vnow()
             if now_t >= deadline:
@@ -3225,17 +3205,13 @@ def _steiner_zero_via_bridge_cut(
             if len(net_pads) < 2:
                 continue
 
-            net_sclr = max(search_clr, float(nc_map.get(net_id, search_clr) or search_clr))
+            net_sclr = float(max(search_clr, float(nc_map.get(net_id, search_clr) or search_clr)))
             _init_n_segs = [s for s in pcb_data.segments if s.net_id == net_id]
             _init_n_vias = [v for v in pcb_data.vias if v.net_id == net_id]
             if not _init_n_vias or not _init_n_segs or not any(_droppable_via(v) for v in _init_n_vias):
                 continue
-            _nbhd_sig = _net_neighborhood_sig(net_id, _init_n_segs, _init_n_vias, net_pads, net_sclr)
-            if _nbhd_sig is not None and _exh_sigs.get(net_id) == _nbhd_sig:
-                continue
 
-            obs_by_tw: Dict[int, object] = {}
-            _net_committed_any = False
+            obs_by_tw: Dict[float, object] = {}
 
             _SENTINEL = object()
             _MUTATED_PCB_ATTRS = (
@@ -3246,7 +3222,7 @@ def _steiner_zero_via_bridge_cut(
             )
 
             def _get_obs(tw: float):
-                k_tw = int(round(float(tw) * 10000.0))
+                k_tw = float(tw)
                 if k_tw in obs_by_tw:
                     return obs_by_tw[k_tw]
                 _h2h = float(getattr(obs_config, "hole_to_hole_clearance", 0.2) or 0.2) if obs_config is not None else 0.2
@@ -3255,9 +3231,9 @@ def _steiner_zero_via_bridge_cut(
                 ncfg = GridRouteConfig(
                     layers=list(copper_layers),
                     layer_costs=[max(1.0, float(lc_map.get(L, 1.0))) for L in copper_layers],
-                    track_width=tw,
+                    track_width=k_tw,
                     clearance=net_sclr,
-                    net_clearances={},
+                    net_clearances=dict(nc_map),
                     board_edge_clearance=max(float(board_edge_clearance or 0.0), net_sclr),
                     hole_to_hole_clearance=_h2h,
                     bga_exclusion_zones=_bga_z,
@@ -3271,16 +3247,11 @@ def _steiner_zero_via_bridge_cut(
                 if _rules_o is not None:
                     ncfg.rules = _rules_o
                 # Do NOT mutate pcb_data.segments/vias before build_base_obstacle_map:
-                # build_base_obstacle_map(pcb_data, ncfg, [net_id]) already excludes
-                # net_id's copper on both template & fallback paths, and keeping the
-                # board copper list intact unlocks _build_or_clone_single_net_template
-                # (~1ms clone instead of full board rebuild per net). Note drill_holes
-                # only blocks via placement, never track cells, and Steiner is strictly
-                # 0-new-via single-layer routing.
+                # build_base_obstacle_map(pcb_data, ncfg, [net_id], net_clearances=nc_map)
+                # already excludes net_id's copper on both template & fallback paths.
                 saved_attrs = {a: getattr(pcb_data, a, _SENTINEL) for a in _MUTATED_PCB_ATTRS}
                 built = None
-                k_clr = int(round(net_sclr * 10000.0))
-                _grp_nids = _cand_nids_by_clr.get(k_clr, ())
+                _grp_nids = _cand_nids_by_clr.get(net_sclr, ())
                 _use_tpl = (
                     _tpl_eligible_board
                     and not _st_tpl_disabled[0]
@@ -3289,56 +3260,65 @@ def _steiner_zero_via_bridge_cut(
                 )
                 try:
                     if _use_tpl:
-                        _tkey = (k_tw, k_clr)
-                        _ent = _st_tpl_cache.get(_tkey)
-                        if _ent is None:
-                            _tpl_base = _om.build_base_obstacle_map(pcb_data, ncfg, list(_grp_nids))
-                            if getattr(pcb_data, "_net_tie_lift", None):
-                                _st_tpl_disabled[0] = True
-                                _use_tpl = False
-                            elif _tpl_base is not None:
-                                _own_l = dict(getattr(pcb_data, "_graphic_own_pad_lift", None) or {})
-                                _own_vl = dict(getattr(pcb_data, "_graphic_own_pad_via_lift", None) or {})
-                                _grp_set = set(_grp_nids)
-                                _by_s_g: Dict[int, List] = defaultdict(list)
-                                for _sg_g in pcb_data.segments:
-                                    if _sg_g.net_id in _grp_set:
-                                        _by_s_g[_sg_g.net_id].append(_sg_g)
-                                _by_v_g: Dict[int, List] = defaultdict(list)
-                                for _vg_g in pcb_data.vias:
-                                    if _vg_g.net_id in _grp_set:
-                                        _by_v_g[_vg_g.net_id].append(_vg_g)
-                                _noms_g: Dict[int, object] = {}
-                                for _gnid in _grp_nids:
-                                    _nom = _StGridOM(len(copper_layers))
-                                    _om.add_net_pads_as_obstacles(_nom, pcb_data, _gnid, ncfg)
-                                    if _by_s_g.get(_gnid):
-                                        _om.add_segments_list_as_obstacles(_nom, _by_s_g[_gnid], ncfg)
-                                    if _by_v_g.get(_gnid):
-                                        _om.add_vias_list_as_obstacles(_nom, _by_v_g[_gnid], ncfg, diagonal_margin=_st_diag_margin)
-                                    _tpl_base.merge_blocked_from(_nom)
-                                    _noms_g[_gnid] = _nom
-                                _ent = {
-                                    "tpl": _tpl_base,
-                                    "net_oms": _noms_g,
-                                    "own_lift": _own_l,
-                                    "own_vlift": _own_vl,
-                                    "ncfg": ncfg,
-                                }
-                                if len(_st_tpl_cache) >= 6:
-                                    _st_tpl_cache.pop(next(iter(_st_tpl_cache)))
-                                _st_tpl_cache[_tkey] = _ent
-                        if _use_tpl and _ent is not None and net_id in _ent["net_oms"]:
-                            built = _ent["tpl"].clone()
-                            built.subtract_counts(_ent["net_oms"][net_id])
-                            _op_cells = _ent["own_lift"].get(net_id)
-                            _op_vias = _ent["own_vlift"].get(net_id)
-                            if _op_cells is not None and len(_op_cells):
-                                built.remove_blocked_cell_spans_batch(_op_cells)
-                            if _op_vias is not None and len(_op_vias):
-                                built.remove_blocked_via_spans_batch(_op_vias)
+                        _tkey = (k_tw, net_sclr)
+                        try:
+                            _ent = _st_tpl_cache.get(_tkey)
+                            if _ent is None:
+                                _tpl_base = _om.build_base_obstacle_map(
+                                    pcb_data, ncfg, list(_grp_nids), net_clearances=nc_map
+                                )
+                                if getattr(pcb_data, "_net_tie_lift", None):
+                                    _st_tpl_disabled[0] = True
+                                    _use_tpl = False
+                                elif _tpl_base is not None:
+                                    _own_l = dict(getattr(pcb_data, "_graphic_own_pad_lift", None) or {})
+                                    _own_vl = dict(getattr(pcb_data, "_graphic_own_pad_via_lift", None) or {})
+                                    _grp_set = set(_grp_nids)
+                                    _by_s_g: Dict[int, List] = defaultdict(list)
+                                    for _sg_g in pcb_data.segments:
+                                        if _sg_g.net_id in _grp_set:
+                                            _by_s_g[_sg_g.net_id].append(_sg_g)
+                                    _by_v_g: Dict[int, List] = defaultdict(list)
+                                    for _vg_g in pcb_data.vias:
+                                        if _vg_g.net_id in _grp_set:
+                                            _by_v_g[_vg_g.net_id].append(_vg_g)
+                                    _noms_g: Dict[int, object] = {}
+                                    for _gnid in _grp_nids:
+                                        _nom = _StGridOM(len(copper_layers))
+                                        _om.add_net_pads_as_obstacles(_nom, pcb_data, _gnid, ncfg)
+                                        if _by_s_g.get(_gnid):
+                                            _om.add_segments_list_as_obstacles(_nom, _by_s_g[_gnid], ncfg)
+                                        if _by_v_g.get(_gnid):
+                                            _st_add_vias_no_h2h(_nom, _by_v_g[_gnid], ncfg)
+                                        _tpl_base.merge_blocked_from(_nom)
+                                        _noms_g[_gnid] = _nom
+                                    _ent = {
+                                        "tpl": _tpl_base,
+                                        "net_oms": _noms_g,
+                                        "own_lift": _own_l,
+                                        "own_vlift": _own_vl,
+                                        "ncfg": ncfg,
+                                    }
+                                    if len(_st_tpl_cache) >= 6:
+                                        _st_tpl_cache.pop(next(iter(_st_tpl_cache)))
+                                    _st_tpl_cache[_tkey] = _ent
+                            if _use_tpl and _ent is not None and net_id in _ent["net_oms"]:
+                                built = _ent["tpl"].clone()
+                                built.subtract_counts(_ent["net_oms"][net_id])
+                                _op_cells = _ent["own_lift"].get(net_id)
+                                _op_vias = _ent["own_vlift"].get(net_id)
+                                if _op_cells is not None and len(_op_cells):
+                                    built.remove_blocked_cell_spans_batch(_op_cells)
+                                if _op_vias is not None and len(_op_vias):
+                                    built.remove_blocked_via_spans_batch(_op_vias)
+                        except Exception:
+                            _st_tpl_cache.pop(_tkey, None)
+                            _st_tpl_disabled[0] = True
+                            built = None
                     if built is None:
-                        built = _om.build_base_obstacle_map(pcb_data, ncfg, [net_id])
+                        built = _om.build_base_obstacle_map(
+                            pcb_data, ncfg, [net_id], net_clearances=nc_map
+                        )
                         if built is not None:
                             _op_cells = (getattr(pcb_data, "_graphic_own_pad_lift", None) or {}).get(net_id)
                             _op_vias = (getattr(pcb_data, "_graphic_own_pad_via_lift", None) or {}).get(net_id)
@@ -3702,21 +3682,18 @@ def _steiner_zero_via_bridge_cut(
                             saved_bcu_mm -= _seg_len(ns)
                     added_all.extend(cand_segs)
 
+                    _removed_vias_list = [v for v in net_vias if id(v) in lift_via_ids]
                     pcb_data.segments = [s for s in pcb_data.segments if id(s) not in lift_seg_ids]
                     pcb_data.segments.extend(cand_segs)
                     pcb_data.vias = [v for v in pcb_data.vias if id(v) not in lift_via_ids]
                     invalidate_caches_fn()
                     _clears_cache.clear()
-                    _st_nbhd_grid_state[0] = None
-                    _exh_sigs.pop(net_id, None)
-                    _st_tpl_on_commit(net_id)
+                    _st_tpl_on_commit(net_id, _removed_vias_list)
 
                     ops_done += 1
                     vias_done += n_v_saved
                     nets_changed.add(net_id)
                     outer_changed = True
-                    nonlocal _net_committed_any
-                    _net_committed_any = True
                     return True
 
                 def _route_single_layer_taps(
@@ -3782,23 +3759,8 @@ def _steiner_zero_via_bridge_cut(
                             layer_costs=sl_costs,
                             direction_preference_cost=0,
                         )
-                        # Lossless pocket-exhaustion pre-check: when d_list is smaller than
-                        # s_list (common in Strategy B-Multi / B where target is a tiny pad),
-                        # run a tiny 350-iter reverse check so a closed pocket around d_list
-                        # proves unreachability in <= 350 iters instead of burning max_iters!
-                        # When not exhausted, search in the exact s_list -> d_list direction.
-                        path = None
-                        _provably_unreach = False
-                        if max_iters > 2500 and len(d_list) < len(s_list) and len(d_list) <= 24:
-                            _p_rev, _it_rev, _ = r0.route_with_frontier(obs, d_list, s_list, 350)
-                            _work_units[0] += float(_it_rev)
-                            if _p_rev:
-                                path = list(reversed(_p_rev))
-                            elif hasattr(r0, "last_search_exhausted") and r0.last_search_exhausted():
-                                _provably_unreach = True
-                        if path is None and not _provably_unreach:
-                            path, _iters, _ = r0.route_with_frontier(obs, s_list, d_list, max_iters)
-                            _work_units[0] += 3000.0 + float(_iters)
+                        path, _iters, _ = r0.route_with_frontier(obs, s_list, d_list, max_iters)
+                        _work_units[0] += 3000.0 + float(_iters)
                     finally:
                         obs.clear_source_target_cells()
                         if sn_block_arr is not None:
@@ -4494,8 +4456,6 @@ def _steiner_zero_via_bridge_cut(
                         break
 
                 if not changed_net:
-                    if not _net_committed_any and _nbhd_sig is not None and _vnow() < net_deadline and _vnow() < deadline:
-                        _exh_sigs[net_id] = _nbhd_sig
                     break
                 _p_h, _p_v, _p_n, _p_b = _prune_redundant_vias(
                     pcb_data,

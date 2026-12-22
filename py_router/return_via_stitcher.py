@@ -908,20 +908,63 @@ def stitch_return_vias(
     # Spatial indexes for O(1) candidate clearance, cycle, and on-track queries
     _SP_CELL = 3.0
     _INV_SP_CELL = 1.0 / _SP_CELL
-    _max_any_clr = max(
-        [float(eff_base_clr), float(npth_hole_clr), float(h2h_clr)]
-        + [float(v) for v in eff_net_clearances.values() if isinstance(v, (int, float))]
-        + [float(v) for v in (getattr(eff_cfg, "layer_clearances", None) or {}).values() if isinstance(v, (int, float))]
-    )
+    _clr_vals = [float(eff_base_clr), float(npth_hole_clr), float(h2h_clr)]
+    if hasattr(eff_cfg, "max_pair_clearance"):
+        try:
+            _clr_vals.append(float(eff_cfg.max_pair_clearance(eff_base_clr)))
+        except Exception:
+            pass
+    for _cm in (
+        eff_net_clearances,
+        getattr(eff_cfg, "layer_clearances", None) or {},
+        getattr(eff_cfg, "track_clearances", None) or {},
+    ):
+        for _v in _cm.values():
+            if isinstance(_v, (int, float)):
+                _clr_vals.append(float(_v))
+    for _cp in (getattr(eff_cfg, "coupled_pair_clearances", None) or {}).values():
+        if isinstance(_cp, dict):
+            _st_v = _cp.get("stack")
+            if isinstance(_st_v, (int, float)):
+                _clr_vals.append(float(_st_v))
+            for _sub_k in ("track", "layer"):
+                _sub_m = _cp.get(_sub_k) or {}
+                if isinstance(_sub_m, dict):
+                    for _sv in _sub_m.values():
+                        if isinstance(_sv, (int, float)):
+                            _clr_vals.append(float(_sv))
+    _max_any_clr = max(_clr_vals)
+    _unbounded_clr = False
     if rules_obj is not None:
-        for _dr in (getattr(rules_obj, "rules", None) or ()):
-            _cons = getattr(_dr, "constraints", None)
-            if isinstance(_cons, dict) and "clearance" in _cons:
-                _cc = _cons["clearance"]
-                for _attr in ("min", "opt", "max"):
-                    _cv = getattr(_cc, _attr, None)
-                    if isinstance(_cv, (int, float)) and _cv > _max_any_clr:
-                        _max_any_clr = float(_cv)
+        _dr_list = getattr(rules_obj, "rules", None)
+        if _dr_list is None:
+            _unbounded_clr = True
+        else:
+            for _dr in _dr_list:
+                _cons = getattr(_dr, "constraints", None)
+                if isinstance(_cons, dict) and "clearance" in _cons:
+                    _cc = _cons["clearance"]
+                    _found_num = False
+                    if isinstance(_cc, (int, float)):
+                        _found_num = True
+                        if float(_cc) > _max_any_clr:
+                            _max_any_clr = float(_cc)
+                    elif isinstance(_cc, dict):
+                        for _attr in ("min", "opt", "max"):
+                            _cv = _cc.get(_attr)
+                            if isinstance(_cv, (int, float)):
+                                _found_num = True
+                                if float(_cv) > _max_any_clr:
+                                    _max_any_clr = float(_cv)
+                    else:
+                        for _attr in ("min", "opt", "max"):
+                            _cv = getattr(_cc, _attr, None)
+                            if isinstance(_cv, (int, float)):
+                                _found_num = True
+                                if float(_cv) > _max_any_clr:
+                                    _max_any_clr = float(_cv)
+                    if not _found_num:
+                        _unbounded_clr = True
 
     _via_grid: Dict[Tuple[int, int], List] = {}
     _max_via_r = 0.0
@@ -949,18 +992,22 @@ def stitch_return_vias(
                 _pad_grid.setdefault((_gx, _gy), []).append(_entry0)
 
     _rnid_seg_grid: Dict[Tuple[int, int, int], List] = {}
+    _rnid_seg_ord = [0]
     def _index_rnid_seg(sg) -> None:
         if getattr(sg, "graphic", False) or not sg.net_id:
             return
+        _ord = _rnid_seg_ord[0]
+        _rnid_seg_ord[0] = _ord + 1
         _hw = (sg.width or 0.2) * 0.5 + 0.02
         _sx0 = int(math.floor((min(sg.start_x, sg.end_x) - _hw) * _INV_SP_CELL))
         _sx1 = int(math.floor((max(sg.start_x, sg.end_x) + _hw) * _INV_SP_CELL))
         _sy0 = int(math.floor((min(sg.start_y, sg.end_y) - _hw) * _INV_SP_CELL))
         _sy1 = int(math.floor((max(sg.start_y, sg.end_y) + _hw) * _INV_SP_CELL))
         _nid_s = sg.net_id
+        _entry_s = (_ord, sg)
         for _gx in range(_sx0, _sx1 + 1):
             for _gy in range(_sy0, _sy1 + 1):
-                _rnid_seg_grid.setdefault((_nid_s, _gx, _gy), []).append(sg)
+                _rnid_seg_grid.setdefault((_nid_s, _gx, _gy), []).append(_entry_s)
     for _sg0 in (getattr(norm_pcb, "segments", None) or ()):
         _index_rnid_seg(_sg0)
 
@@ -1142,8 +1189,12 @@ def stitch_return_vias(
             if not (bx0 + edge_req <= vx <= bx1 - edge_req
                     and by0 + edge_req <= vy <= by1 - edge_req):
                 return False
-        if edge_rings and _point_to_edge_rings_dist(vx, vy) < edge_req:
-            return False
+        if edge_rings:
+            _ed_fast = _point_to_edge_rings_dist(vx, vy)
+            if _ed_fast <= edge_req - 1e-4:
+                return False
+            if _ed_fast < edge_req + 1e-4 and _segment_to_rings_distance(vx, vy, vx, vy, edge_rings) < edge_req:
+                return False
         if slots and segment_to_npth_slots_distance(slots, vx, vy, vx, vy) < edge_req:
             return False
 
@@ -1159,41 +1210,52 @@ def stitch_return_vias(
             return False
 
         # 4. Existing + newly placed vias (foreign AND same-net, per-layer max clearance)
-        _vq_r = _max_via_r + max(r_cu, r_drill) + max(_max_any_clr, h2h_clr) + _SAFETY_MM + 0.1
-        _vgx0 = int(math.floor((vx - _vq_r) * _INV_SP_CELL))
-        _vgx1 = int(math.floor((vx + _vq_r) * _INV_SP_CELL))
-        _vgy0 = int(math.floor((vy - _vq_r) * _INV_SP_CELL))
-        _vgy1 = int(math.floor((vy + _vq_r) * _INV_SP_CELL))
-        for _gx in range(_vgx0, _vgx1 + 1):
-            for _gy in range(_vgy0, _vgy1 + 1):
-                for ov in _via_grid.get((_gx, _gy), ()):
-                    dx = vx - ov.x
-                    dy = vy - ov.y
-                    d2 = dx * dx + dy * dy
-                    if ov.net_id == rnid:
-                        req = max(ov.size / 2.0 + r_cu + 0.05,
-                                  ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
-                    else:
-                        pclr = _pair_clearance_all_layers(rnid, ov.net_id)
-                        req = max(ov.size / 2.0 + r_cu + pclr,
-                                  ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
-                    if d2 < req * req:
-                        return False
+        if _unbounded_clr:
+            _via_iter = all_vias
+        else:
+            _vq_r = _max_via_r + max(r_cu, r_drill) + max(_max_any_clr, h2h_clr) + _SAFETY_MM + 0.1
+            _vgx0 = int(math.floor((vx - _vq_r) * _INV_SP_CELL))
+            _vgx1 = int(math.floor((vx + _vq_r) * _INV_SP_CELL))
+            _vgy0 = int(math.floor((vy - _vq_r) * _INV_SP_CELL))
+            _vgy1 = int(math.floor((vy + _vq_r) * _INV_SP_CELL))
+            _via_iter = []
+            for _gx in range(_vgx0, _vgx1 + 1):
+                for _gy in range(_vgy0, _vgy1 + 1):
+                    _vbkt = _via_grid.get((_gx, _gy))
+                    if _vbkt:
+                        _via_iter.extend(_vbkt)
+        for ov in _via_iter:
+            dx = vx - ov.x
+            dy = vy - ov.y
+            d2 = dx * dx + dy * dy
+            if ov.net_id == rnid:
+                req = max(ov.size / 2.0 + r_cu + 0.05,
+                          ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
+            else:
+                pclr = _pair_clearance_all_layers(rnid, ov.net_id)
+                req = max(ov.size / 2.0 + r_cu + pclr,
+                          ov.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
+            if d2 < req * req:
+                return False
 
         # 5. All pads (per-layer pair clearance, clearance-aware bounding check, drills)
-        _pq_r = r_cu + max(_max_any_clr, npth_hole_clr, h2h_clr) + 0.55
-        _pgx0 = int(math.floor((vx - _pq_r) * _INV_SP_CELL))
-        _pgx1 = int(math.floor((vx + _pq_r) * _INV_SP_CELL))
-        _pgy0 = int(math.floor((vy - _pq_r) * _INV_SP_CELL))
-        _pgy1 = int(math.floor((vy + _pq_r) * _INV_SP_CELL))
-        _seen_pidx: Set[int] = set()
-        _nearby_pads = []
-        for _gx in range(_pgx0, _pgx1 + 1):
-            for _gy in range(_pgy0, _pgy1 + 1):
-                for _pe in _pad_grid.get((_gx, _gy), ()):
-                    if _pe[0] not in _seen_pidx:
-                        _seen_pidx.add(_pe[0])
-                        _nearby_pads.append(_pe)
+        if _unbounded_clr:
+            _nearby_pads = [(_i, _p[0], _p[1], _p[2], _p[3], _p[4], _p[5], _p[6])
+                            for _i, _p in enumerate(all_pads_info)]
+        else:
+            _pq_r = r_cu + max(_max_any_clr, npth_hole_clr, h2h_clr) + 0.55
+            _pgx0 = int(math.floor((vx - _pq_r) * _INV_SP_CELL))
+            _pgx1 = int(math.floor((vx + _pq_r) * _INV_SP_CELL))
+            _pgy0 = int(math.floor((vy - _pq_r) * _INV_SP_CELL))
+            _pgy1 = int(math.floor((vy + _pq_r) * _INV_SP_CELL))
+            _seen_pidx: Set[int] = set()
+            _nearby_pads = []
+            for _gx in range(_pgx0, _pgx1 + 1):
+                for _gy in range(_pgy0, _pgy1 + 1):
+                    for _pe in _pad_grid.get((_gx, _gy), ()):
+                        if _pe[0] not in _seen_pidx:
+                            _seen_pidx.add(_pe[0])
+                            _nearby_pads.append(_pe)
         for _pidx, pad, pnid, pl, is_npth, cap, pr, local_clr in _nearby_pads:
             _pk = (rnid, _pidx)
             pclr_pad = _pad_pclr_cache.get(_pk)
@@ -1266,12 +1328,13 @@ def stitch_return_vias(
         _ot_segs = []
         for _gx in range(_ot_x0, _ot_x1 + 1):
             for _gy in range(_ot_y0, _ot_y1 + 1):
-                for _sg_ot in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
+                for _ord_ot, _sg_ot in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
                     _sid_ot = id(_sg_ot)
                     if _sid_ot in conn_seg_ids and _sid_ot not in _seen_ot:
                         _seen_ot.add(_sid_ot)
-                        _ot_segs.append(_sg_ot)
-        for s in _ot_segs:
+                        _ot_segs.append((_ord_ot, _sg_ot))
+        _ot_segs.sort(key=lambda item: item[0])
+        for _ord_ot, s in _ot_segs:
             if (min(s.start_x, s.end_x) > sig_x + max_d or max(s.start_x, s.end_x) < sig_x - max_d
                     or min(s.start_y, s.end_y) > sig_y + max_d or max(s.start_y, s.end_y) < sig_y - max_d):
                 continue
@@ -1525,9 +1588,15 @@ def stitch_return_vias(
     else:
         uncovered_vias.sort(key=lambda v: (v.net_id, round(v.x, 4), round(v.y, 4)))
 
+    try:
+        from pcb_modification import bump_copper_epoch as _rv_bump_epoch
+    except Exception:
+        _rv_bump_epoch = None
     _prev_seg_trust = getattr(norm_pcb, "_foreign_seg_arr_trust", False)
     if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
         norm_pcb._foreign_seg_arr_cache = None
+    if hasattr(norm_pcb, "_gopn_cache"):
+        norm_pcb._gopn_cache = None
     norm_pcb._foreign_seg_arr_trust = True
     try:
         for _sv_idx, sv in enumerate(uncovered_vias):
@@ -1659,7 +1728,7 @@ def stitch_return_vias(
                 _seen_cyc: Set[int] = set()
                 for _gx in range(_cx0, _cx1 + 1):
                     for _gy in range(_cy0, _cy1 + 1):
-                        for sg in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
+                        for _s_ord, sg in _rnid_seg_grid.get((rnid, _gx, _gy), ()):
                             _sid_c = id(sg)
                             if _sid_c in _seen_cyc:
                                 continue
@@ -1752,9 +1821,15 @@ def stitch_return_vias(
                 _index_rnid_seg(tie_seg)
                 if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
                     norm_pcb._foreign_seg_arr_cache = None
+                if hasattr(norm_pcb, "_gopn_cache"):
+                    norm_pcb._gopn_cache = None
                 placed_segs.append(tie_seg)
                 by_rnid_segs.setdefault(rnid, []).append(tie_seg)
                 conn_s.add(id(tie_seg))
+            if _rv_bump_epoch is not None:
+                _rv_bump_epoch(pcb_data)
+                if norm_pcb is not pcb_data:
+                    _rv_bump_epoch(norm_pcb)
 
             # On split-ground boards, an added via/tie in domain A can narrow a neck
             # feeding domain B's pour -- invalidate FillReader so subsequent checks
@@ -1767,6 +1842,8 @@ def stitch_return_vias(
         norm_pcb._foreign_seg_arr_trust = _prev_seg_trust
         if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
             norm_pcb._foreign_seg_arr_cache = None
+        if hasattr(norm_pcb, "_gopn_cache"):
+            norm_pcb._gopn_cache = None
 
     if results is not None and placed_vias:
         for rnid in sorted(by_rnid_vias):
