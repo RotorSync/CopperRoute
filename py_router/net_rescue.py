@@ -2403,7 +2403,7 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
       - Returns `(edge_results, used_widths, all_resolved, unresolved_links)`.
     """
     from check_connected import check_net_connectivity
-    from check_drc import expand_pad_layers
+    from check_drc import expand_pad_layers, point_to_pad_distance, segment_pad_gap, segments_cross
     from geometry_utils import via_on_layer, point_to_segment_distance
     from pcb_modification import (
         add_route_to_pcb_data, bump_copper_epoch,
@@ -2559,18 +2559,87 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
             # (and when permissive proximity already had ca == cb, require the
             # newly emitted segments to physically touch BOTH witness points).
             if _same_pre_comp:
-                _new_segs_ol = result.get('new_segments') or ()
-                _hit_a = any(
-                    point_to_segment_distance(wit_pt_a[0], wit_pt_a[1], _ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y)
-                    <= 0.5 * (_ns.width or 0.0) + 0.15
-                    for _ns in _new_segs_ol
-                )
-                _hit_b = any(
-                    point_to_segment_distance(wit_pt_b[0], wit_pt_b[1], _ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y)
-                    <= 0.5 * (_ns.width or 0.0) + 0.15
-                    for _ns in _new_segs_ol
-                )
-                joined_ok = (_hit_a and _hit_b)
+                # Layer-exact physical contact with BOTH original witness objects
+                # across a single connected component of newly emitted copper (no air-gap).
+                _new_segs_ol = list(result.get('new_segments') or ())
+                _new_vias_ol = list(result.get('new_vias') or ())
+                _npads_ol = pcb_data.pads_by_net.get(net_id, ())
+                _seg_by_id_ol = {id(s): s for s in before_view.segments if s.net_id == net_id}
+                _via_by_id_ol = {id(v): v for v in before_view.vias if v.net_id == net_id}
+
+                def _seg_seg_touch(_s1, _s2):
+                    if _s1.layer != _s2.layer:
+                        return False
+                    if segments_cross(_s1, _s2)[0]:
+                        return True
+                    _t = 0.5 * ((_s1.width or 0.0) + (_s2.width or 0.0)) + 1e-4
+                    return (
+                        point_to_segment_distance(_s1.start_x, _s1.start_y, _s2.start_x, _s2.start_y, _s2.end_x, _s2.end_y) <= _t
+                        or point_to_segment_distance(_s1.end_x, _s1.end_y, _s2.start_x, _s2.start_y, _s2.end_x, _s2.end_y) <= _t
+                        or point_to_segment_distance(_s2.start_x, _s2.start_y, _s1.start_x, _s1.start_y, _s1.end_x, _s1.end_y) <= _t
+                        or point_to_segment_distance(_s2.end_x, _s2.end_y, _s1.start_x, _s1.start_y, _s1.end_x, _s1.end_y) <= _t
+                    )
+
+                def _via_seg_touch(_v, _s):
+                    if not via_on_layer(_v, _s.layer):
+                        return False
+                    _t = 0.5 * (getattr(_v, 'size', 0.4) or 0.4) + 0.5 * (_s.width or 0.0) + 1e-4
+                    return point_to_segment_distance(_v.x, _v.y, _s.start_x, _s.start_y, _s.end_x, _s.end_y) <= _t
+
+                def _via_via_touch(_v1, _v2):
+                    _t = 0.5 * ((getattr(_v1, 'size', 0.4) or 0.4) + (getattr(_v2, 'size', 0.4) or 0.4)) + 1e-4
+                    return (math.hypot(_v1.x - _v2.x, _v1.y - _v2.y) <= _t
+                            and any(via_on_layer(_v1, _cl) and via_on_layer(_v2, _cl) for _cl in copper_layers))
+
+                def _item_touches_witness(_item, _is_via, _wit):
+                    _wk, _wv = _wit
+                    if _wk == 'pad':
+                        _pw = _npads_ol[_wv]
+                        _plys = expand_pad_layers(getattr(_pw, 'layers', ()), copper_layers)
+                        if _is_via:
+                            return (any(via_on_layer(_item, _pl) for _pl in _plys)
+                                    and point_to_pad_distance(_item.x, _item.y, _pw) <= 0.5 * (getattr(_item, 'size', 0.4) or 0.4) + 1e-4)
+                        return (_item.layer in _plys
+                                and segment_pad_gap(_item.start_x, _item.start_y, _item.end_x, _item.end_y, _pw) <= 0.5 * (_item.width or 0.0) + 1e-4)
+                    if _wk == 'seg':
+                        _sw = _seg_by_id_ol.get(_wv)
+                        if _sw is None:
+                            return False
+                        return _via_seg_touch(_item, _sw) if _is_via else _seg_seg_touch(_item, _sw)
+                    if _wk == 'via':
+                        _vw = _via_by_id_ol.get(_wv)
+                        if _vw is None:
+                            return False
+                        return _via_via_touch(_item, _vw) if _is_via else _via_seg_touch(_vw, _item)
+                    return False
+
+                _ns_n = len(_new_segs_ol)
+                _uf_ol = UnionFind()
+                for _i in range(_ns_n):
+                    for _j in range(_i + 1, _ns_n):
+                        if _seg_seg_touch(_new_segs_ol[_i], _new_segs_ol[_j]):
+                            _uf_ol.union(_i, _j)
+                for _vi, _nv in enumerate(_new_vias_ol):
+                    _vn = _ns_n + _vi
+                    for _i, _ns in enumerate(_new_segs_ol):
+                        if _via_seg_touch(_nv, _ns):
+                            _uf_ol.union(_vn, _i)
+                    for _vj in range(_vi + 1, len(_new_vias_ol)):
+                        if _via_via_touch(_nv, _new_vias_ol[_vj]):
+                            _uf_ol.union(_vn, _ns_n + _vj)
+                _comps_a, _comps_b = set(), set()
+                for _i, _ns in enumerate(_new_segs_ol):
+                    if _item_touches_witness(_ns, False, wit_obj_a):
+                        _comps_a.add(_uf_ol.find(_i))
+                    if _item_touches_witness(_ns, False, wit_obj_b):
+                        _comps_b.add(_uf_ol.find(_i))
+                for _vi, _nv in enumerate(_new_vias_ol):
+                    _vn = _ns_n + _vi
+                    if _item_touches_witness(_nv, True, wit_obj_a):
+                        _comps_a.add(_uf_ol.find(_vn))
+                    if _item_touches_witness(_nv, True, wit_obj_b):
+                        _comps_b.add(_uf_ol.find(_vn))
+                joined_ok = bool(_comps_a & _comps_b)
             else:
                 _, _, obj_cid_after = _nonzone_components()
                 ca2 = obj_cid_after.get(wit_obj_a)

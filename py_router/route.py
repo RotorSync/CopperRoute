@@ -4499,6 +4499,23 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Now that the board is stable, give them one clean reroute pass so the fix
     # does not cost completion. Only runs when a refusal actually happened, so
     # boards without the collision are unaffected.
+    # Record positive resolution of #572 forced oracle links that genuinely landed
+    # during the SE/reroute loops BEFORE partial_restore_134 can synthesize any
+    # partial routed_results entry.
+    if oracle_links and state.oracle_links_by_net:
+        _ol_res_init = getattr(state, 'oracle_links_resolved', None)
+        if _ol_res_init is None:
+            _ol_res_init = state.oracle_links_resolved = set()
+        for _fnid_i in state.oracle_links_by_net:
+            _ri = routed_results.get(_fnid_i)
+            if (_ri is not None
+                    and not _ri.get('is_existing_route')
+                    and not _ri.get('failed')
+                    and not _ri.get('partial_restore_134')
+                    and (_ri.get('new_segments') or _ri.get('new_vias'))
+                    and _fnid_i not in remaining_net_ids):
+                _ol_res_init.add(_fnid_i)
+
     if state.collision_refused_net_ids:
         recover = []
         for nid in sorted(state.collision_refused_net_ids):
@@ -9267,11 +9284,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         if _fnid in pcb_data.nets else None)
                 _ol_res_f = getattr(state, 'oracle_links_resolved', ())
                 _ol_fail_f = getattr(state, 'oracle_links_failed', ())
+                _rf_ol = (state.routed_results or {}).get(_fnid)
                 _landed_ol = (
                     _fnid in _ol_res_f
-                    or (_fnid in (state.routed_results or {})
-                        and _fnid not in _ol_fail_f
-                        and _fnid not in (state.remaining_net_ids or ()))
+                    and _fnid not in _ol_fail_f
+                    and _rf_ol is not None
+                    and not _rf_ol.get('failed')
+                    and not _rf_ol.get('partial_restore_134')
+                    and _fnid not in (state.remaining_net_ids or ())
                 )
                 if _landed_ol:
                     # Landed: the caller prunes this net's links so the
