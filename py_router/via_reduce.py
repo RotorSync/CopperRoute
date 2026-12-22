@@ -851,8 +851,22 @@ def absorb_th_pad_via_leaves(
         for _attempt in range(min(len(net_vias), max_passes)):
             changed_this = False
             by_layer: Dict[str, List[Segment]] = defaultdict(list)
+            _abs_use_grid = len(net_segs) > 24
+            _abs_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _abs_max_hw = 0.0
             for s in net_segs:
                 by_layer[s.layer].append(s)
+                if _abs_use_grid:
+                    hw = (s.width or 0.0) * 0.5
+                    if hw > _abs_max_hw:
+                        _abs_max_hw = hw
+                    sx0 = (s.start_x if s.start_x <= s.end_x else s.end_x) - hw
+                    sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
+                    sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
+                    sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
+                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
+                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
+                            _abs_sgrid[(gx, gy)].append(s)
 
             for v in list(net_vias):
                 if locked_fn(v) or (keep_input_copper and id(v) not in routed_via_ids):
@@ -860,7 +874,20 @@ def absorb_th_pad_via_leaves(
                 vr = (getattr(v, "size", 0.6) or 0.6) / 2.0
                 touched_layers: Set[str] = set()
                 vx, vy = v.x, v.y
-                for s in net_segs:
+                if _abs_use_grid:
+                    _qr = vr + _abs_max_hw + tol
+                    _seen_s: Set[int] = set()
+                    _cand_segs = []
+                    for gx in range(int(math.floor((vx - _qr) * 0.5)), int(math.floor((vx + _qr) * 0.5)) + 1):
+                        for gy in range(int(math.floor((vy - _qr) * 0.5)), int(math.floor((vy + _qr) * 0.5)) + 1):
+                            for s in _abs_sgrid.get((gx, gy), ()):
+                                sid = id(s)
+                                if sid not in _seen_s:
+                                    _seen_s.add(sid)
+                                    _cand_segs.append(s)
+                else:
+                    _cand_segs = net_segs
+                for s in _cand_segs:
                     r_sv = vr + (s.width or 0.0) * 0.5 + tol
                     if (vx < (s.start_x if s.start_x <= s.end_x else s.end_x) - r_sv
                             or vx > (s.end_x if s.start_x <= s.end_x else s.start_x) + r_sv
@@ -1196,6 +1223,7 @@ def consolidate_close_same_net_vias(
     from check_weird import via_support_parts
 
     lc_map = layer_cost_map or {}
+    _con_th_2l = _is_th_rich_unpoured_2l(pcb_data, copper_layers, pour_polys_by_layer or {}, lc_map)
     merges_done = 0
     vias_done = 0
     nets_changed: Set[int] = set()
@@ -1242,6 +1270,22 @@ def consolidate_close_same_net_vias(
                 id(v): set(_via_cu_layers(v, copper_layers))
                 for v in net_vias
             }
+            _con_use_sgrid = len(net_segs) > 24
+            _con_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _con_max_hw = 0.0
+            if _con_use_sgrid:
+                for s in net_segs:
+                    hw = (s.width or 0.0) * 0.5
+                    if hw > _con_max_hw:
+                        _con_max_hw = hw
+                    sx0 = (s.start_x if s.start_x <= s.end_x else s.end_x) - hw
+                    sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
+                    sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
+                    sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
+                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
+                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
+                            _con_sgrid[(gx, gy)].append(s)
+
             via_layers: Dict[int, Tuple[str, ...]] = {}
             via_widths: Dict[Tuple[int, str], float] = {}
             for v in net_vias:
@@ -1249,7 +1293,20 @@ def consolidate_close_same_net_vias(
                 vspan = _via_span_map[id(v)]
                 ls: Set[str] = set()
                 vx, vy = v.x, v.y
-                for s in net_segs:
+                if _con_use_sgrid:
+                    _qr = vr + _con_max_hw + tol
+                    _seen_cs: Set[int] = set()
+                    _cand_cs = []
+                    for gx in range(int(math.floor((vx - _qr) * 0.5)), int(math.floor((vx + _qr) * 0.5)) + 1):
+                        for gy in range(int(math.floor((vy - _qr) * 0.5)), int(math.floor((vy + _qr) * 0.5)) + 1):
+                            for s in _con_sgrid.get((gx, gy), ()):
+                                sid = id(s)
+                                if sid not in _seen_cs:
+                                    _seen_cs.add(sid)
+                                    _cand_cs.append(s)
+                else:
+                    _cand_cs = net_segs
+                for s in _cand_cs:
                     if s.layer not in vspan:
                         continue
                     r_sv = vr + (s.width or 0.0) * 0.5 + tol
@@ -1269,37 +1326,66 @@ def consolidate_close_same_net_vias(
                     if point_to_pad_distance(vx, vy, p) <= vr + tol:
                         ls.update(_con_pad_ls.get(id(p), ()) & vspan)
                 via_layers[id(v)] = tuple(sorted(ls))
-            pairs: List[Tuple[float, object, object]] = []
-            for i in range(len(net_vias)):
-                va = net_vias[i]
+
+            # Spatial radius query for candidate via pairs (replaces V*(V-1)/2 scan, preserving exact (dist, i, j) order)
+            _elig_vias = []
+            for i, va in enumerate(net_vias):
                 la = via_layers.get(id(va), ())
-                if len(la) < 2 or any(L not in allowed_set for L in la):
-                    continue
-                for j in range(i + 1, len(net_vias)):
-                    vb = net_vias[j]
-                    lb = via_layers.get(id(vb), ())
-                    if len(lb) < 2 or any(L not in allowed_set for L in lb):
-                        continue
-                    same_exact = (la == lb and len(la) == 2)
-                    # Cross-layer through-via merge (e.g. 4L (F.Cu,In1) + (F.Cu,In2)):
-                    # valid only when the kept via physically spans every layer touched by both.
-                    # Asymmetric cross-layer merge (Codex R1 P2 #9): valid if at
-                    # least one of the two vias physically spans the union of both
-                    # vias' contacted layers; exact drop_order enforces v_keep's span.
-                    _union_ab = set(la) | set(lb)
-                    cross_ok = (
-                        not same_exact
-                        and len(set(la) & set(lb)) >= 1
-                        and len(_union_ab) <= 3
-                        and (_union_ab.issubset(_via_span_map[id(va)])
-                             or _union_ab.issubset(_via_span_map[id(vb)]))
-                    )
-                    if not (same_exact or cross_ok):
-                        continue
-                    d = math.hypot(va.x - vb.x, va.y - vb.y)
-                    if 0.05 < d <= max_pair_dist_mm:
-                        pairs.append((d, va, vb))
-            pairs.sort(key=lambda t: t[0])
+                if len(la) >= 2 and not any(L not in allowed_set for L in la):
+                    _elig_vias.append((i, va, la))
+            _pairs_idx: List[Tuple[float, int, int, object, object]] = []
+            if len(_elig_vias) > 16 and max_pair_dist_mm > 0.0:
+                _vcell = max(max_pair_dist_mm, 1.0)
+                _inv_vc = 1.0 / _vcell
+                _vgrid_c: Dict[Tuple[int, int], List[Tuple[int, object, Tuple[str, ...]]]] = defaultdict(list)
+                for item in _elig_vias:
+                    va = item[1]
+                    _vgrid_c[(int(math.floor(va.x * _inv_vc)), int(math.floor(va.y * _inv_vc)))].append(item)
+                for i, va, la in _elig_vias:
+                    cx = int(math.floor(va.x * _inv_vc))
+                    cy = int(math.floor(va.y * _inv_vc))
+                    for dx in (-1, 0, 1):
+                        for dy in (-1, 0, 1):
+                            for j, vb, lb in _vgrid_c.get((cx + dx, cy + dy), ()):
+                                if j <= i:
+                                    continue
+                                if abs(va.x - vb.x) > max_pair_dist_mm or abs(va.y - vb.y) > max_pair_dist_mm:
+                                    continue
+                                same_exact = (la == lb and len(la) == 2)
+                                _union_ab = set(la) | set(lb)
+                                cross_ok = (
+                                    not same_exact
+                                    and len(set(la) & set(lb)) >= 1
+                                    and len(_union_ab) <= 3
+                                    and (_union_ab.issubset(_via_span_map[id(va)])
+                                         or _union_ab.issubset(_via_span_map[id(vb)]))
+                                )
+                                if not (same_exact or cross_ok):
+                                    continue
+                                d = math.hypot(va.x - vb.x, va.y - vb.y)
+                                if 0.05 < d <= max_pair_dist_mm:
+                                    _pairs_idx.append((d, i, j, va, vb))
+            else:
+                for ei in range(len(_elig_vias)):
+                    i, va, la = _elig_vias[ei]
+                    for ej in range(ei + 1, len(_elig_vias)):
+                        j, vb, lb = _elig_vias[ej]
+                        same_exact = (la == lb and len(la) == 2)
+                        _union_ab = set(la) | set(lb)
+                        cross_ok = (
+                            not same_exact
+                            and len(set(la) & set(lb)) >= 1
+                            and len(_union_ab) <= 3
+                            and (_union_ab.issubset(_via_span_map[id(va)])
+                                 or _union_ab.issubset(_via_span_map[id(vb)]))
+                        )
+                        if not (same_exact or cross_ok):
+                            continue
+                        d = math.hypot(va.x - vb.x, va.y - vb.y)
+                        if 0.05 < d <= max_pair_dist_mm:
+                            _pairs_idx.append((d, i, j, va, vb))
+            _pairs_idx.sort(key=lambda t: (t[0], t[1], t[2]))
+            pairs: List[Tuple[float, object, object]] = [(d, va, vb) for d, _i, _j, va, vb in _pairs_idx]
 
             base_conn = None
             base_soft = None
@@ -1389,12 +1475,21 @@ def consolidate_close_same_net_vias(
                         vr_d = (getattr(v_drop, "size", 0.6) or 0.6) / 2.0
                         vr_k = (getattr(v_keep, "size", 0.6) or 0.6) / 2.0
                         l_segs = by_layer.get(L, [])
-                        inc_d = [
-                            s for s in l_segs
+                        _vx_d, _vy_d = v_drop.x, v_drop.y
+                        inc_d = []
+                        for s in l_segs:
+                            _r_d = vr_d + (s.width or 0.0) * 0.5 + tol
+                            if (_vx_d < (s.start_x if s.start_x < s.end_x else s.end_x) - _r_d
+                                    or _vx_d > (s.end_x if s.start_x < s.end_x else s.start_x) + _r_d
+                                    or _vy_d < (s.start_y if s.start_y < s.end_y else s.end_y) - _r_d
+                                    or _vy_d > (s.end_y if s.start_y < s.end_y else s.start_y) + _r_d):
+                                continue
                             if point_to_segment_distance(
-                                v_drop.x, v_drop.y, s.start_x, s.start_y, s.end_x, s.end_y
-                            ) <= vr_d + (s.width or 0.0) / 2.0 + tol
-                        ]
+                                _vx_d, _vy_d, s.start_x, s.start_y, s.end_x, s.end_y
+                            ) <= _r_d:
+                                inc_d.append(s)
+                                if len(inc_d) > 1:
+                                    return []
                         if len(inc_d) != 1:
                             return []
                         s0 = inc_d[0]
@@ -1417,25 +1512,33 @@ def consolidate_close_same_net_vias(
                         for _step in range(9):
                             # Abort if interior touches any same-net pad or another via
                             hw_c = (chain[-1].width or 0.0) / 2.0
-                            if any(
-                                L in _con_pad_ls.get(id(p), ())
-                                and point_to_pad_distance(cur_pt[0], cur_pt[1], p) <= hw_c + tol
-                                for p in net_pads
-                            ):
-                                return []
-                            if any(
-                                ov is not v_drop and ov is not v_keep
-                                and L in _via_span_map.get(id(ov), ())
-                                and math.hypot(cur_pt[0] - ov.x, cur_pt[1] - ov.y) <= (getattr(ov, "size", 0.6) or 0.6) / 2.0 + hw_c + tol
-                                for ov in net_vias
-                            ):
-                                return []
-                            nxt = [
-                                cs for cs in l_segs
-                                if id(cs) not in chain_ids
-                                and (math.hypot(cs.start_x - cur_pt[0], cs.start_y - cur_pt[1]) <= tol
-                                     or math.hypot(cs.end_x - cur_pt[0], cs.end_y - cur_pt[1]) <= tol)
-                            ]
+                            _cpx, _cpy = cur_pt
+                            _pm_c = hw_c + tol
+                            for p in net_pads:
+                                if L not in _con_pad_ls.get(id(p), ()):
+                                    continue
+                                _pr_c = _pad_conservative_radius(p) + _pm_c
+                                if abs(_cpx - p.global_x) > _pr_c or abs(_cpy - p.global_y) > _pr_c:
+                                    continue
+                                if point_to_pad_distance(_cpx, _cpy, p) <= _pm_c:
+                                    return []
+                            for ov in net_vias:
+                                if ov is v_drop or ov is v_keep or L not in _via_span_map.get(id(ov), ()):
+                                    continue
+                                _ovr_c = (getattr(ov, "size", 0.6) or 0.6) * 0.5 + _pm_c
+                                if abs(_cpx - ov.x) <= _ovr_c and abs(_cpy - ov.y) <= _ovr_c and math.hypot(_cpx - ov.x, _cpy - ov.y) <= _ovr_c:
+                                    return []
+                            nxt = []
+                            for cs in l_segs:
+                                if id(cs) in chain_ids:
+                                    continue
+                                if ((abs(cs.start_x - _cpx) <= tol and abs(cs.start_y - _cpy) <= tol
+                                     and math.hypot(cs.start_x - _cpx, cs.start_y - _cpy) <= tol)
+                                        or (abs(cs.end_x - _cpx) <= tol and abs(cs.end_y - _cpy) <= tol
+                                            and math.hypot(cs.end_x - _cpx, cs.end_y - _cpy) <= tol)):
+                                    nxt.append(cs)
+                                    if len(nxt) > 1:
+                                        return []
                             if len(nxt) != 1:
                                 return []
                             ns = nxt[0]
@@ -1471,7 +1574,7 @@ def consolidate_close_same_net_vias(
                             w_delta -= le * float(lc_map.get(s.layer, 1.0))
                         # Strictly veto higher-cost layers except on TH-rich unpoured 2L boards
                         # with mild default B.Cu cost (<= 3.5x), preserving Codex R1 #2/#7 invariants.
-                        _th_2l = _is_th_rich_unpoured_2l(pcb_data, copper_layers, _pours, lc_map)
+                        _th_2l = _con_th_2l
                         for L, delta_l in net_len_by_l.items():
                             c_L = float(lc_map.get(L, 1.0))
                             if delta_l > 1e-4 and c_L > c_min_ab + 1e-9:
@@ -1748,24 +1851,69 @@ def flatten_via_branches(
                 expand_pad_layers(getattr(p, "layers", None) or (), copper_layers)
             ) & allowed_set
 
+        _fl_pad_meta = [
+            (p, p.global_x, p.global_y, _pad_conservative_radius(p), pad_layers_map.get(id(p)))
+            for p in net_pads
+            if getattr(p, "pad_type", "") != "np_thru_hole"
+        ]
         for _pass in range(min(len(net_vias) + 2, max_passes)):
             changed_this = False
             by_layer: Dict[str, List[Segment]] = defaultdict(list)
+            _fl_use_sgrid = len(net_segs) > 24
+            _fl_sgrid: Dict[Tuple[str, int, int], List[Segment]] = defaultdict(list)
+            _fl_all_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _fl_max_hw = 0.0
             for s in net_segs:
                 by_layer[s.layer].append(s)
+                if _fl_use_sgrid:
+                    hw = (s.width or 0.0) * 0.5
+                    if hw > _fl_max_hw:
+                        _fl_max_hw = hw
+                    sx0 = (s.start_x if s.start_x <= s.end_x else s.end_x) - hw
+                    sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
+                    sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
+                    sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
+                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
+                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
+                            _fl_sgrid[(s.layer, gx, gy)].append(s)
+                            _fl_all_sgrid[(gx, gy)].append(s)
 
             def _pads_at(x: float, y: float, L: str, hw: float):
                 hits = []
-                for p in net_pads:
-                    pl = pad_layers_map.get(id(p))
+                lim = hw + tol
+                for p, px, py, pr, pl in _fl_pad_meta:
                     if not pl or L not in pl:
                         continue
-                    if point_to_pad_distance(x, y, p) <= hw + tol:
+                    if abs(x - px) > pr + lim or abs(y - py) > pr + lim:
+                        continue
+                    if point_to_pad_distance(x, y, p) <= lim:
                         hits.append(p)
                 return hits
 
             def _segs_at_pt(x: float, y: float, L: str, exclude_ids: Set[int], radius: float = tol):
                 hits = []
+                if _fl_use_sgrid:
+                    _qr = radius + _fl_max_hw
+                    _seen_f: Set[int] = set()
+                    for gx in range(int(math.floor((x - _qr) * 0.5)), int(math.floor((x + _qr) * 0.5)) + 1):
+                        for gy in range(int(math.floor((y - _qr) * 0.5)), int(math.floor((y + _qr) * 0.5)) + 1):
+                            for s in _fl_sgrid.get((L, gx, gy), ()):
+                                sid = id(s)
+                                if sid in exclude_ids or sid in _seen_f:
+                                    continue
+                                _seen_f.add(sid)
+                                hw = (s.width or 0.0) * 0.5
+                                lim = radius + hw
+                                if (x < (s.start_x if s.start_x <= s.end_x else s.end_x) - lim
+                                        or x > (s.end_x if s.start_x <= s.end_x else s.start_x) + lim
+                                        or y < (s.start_y if s.start_y <= s.end_y else s.end_y) - lim
+                                        or y > (s.end_y if s.start_y <= s.end_y else s.start_y) + lim):
+                                    continue
+                                if point_to_segment_distance(
+                                    x, y, s.start_x, s.start_y, s.end_x, s.end_y
+                                ) <= lim:
+                                    hits.append(s)
+                    return hits
                 for s in by_layer.get(L, ()):
                     if id(s) in exclude_ids:
                         continue
@@ -1783,16 +1931,31 @@ def flatten_via_branches(
                 if not _droppable_via(seed_v):
                     continue
                 vr0 = (getattr(seed_v, "size", 0.6) or 0.6) / 2.0
+                svx, svy = seed_v.x, seed_v.y
                 if any(
-                    point_to_pad_distance(seed_v.x, seed_v.y, p) <= vr0 + tol
-                    for p in net_pads
-                    if getattr(p, "pad_type", "") != "np_thru_hole"
+                    abs(svx - px) <= pr + vr0 + tol
+                    and abs(svy - py) <= pr + vr0 + tol
+                    and point_to_pad_distance(svx, svy, p) <= vr0 + tol
+                    for p, px, py, pr, _pl in _fl_pad_meta
                 ):
                     continue
+                if _fl_use_sgrid:
+                    _qr0 = vr0 + _fl_max_hw + tol
+                    _seen0: Set[int] = set()
+                    _cand0 = []
+                    for gx in range(int(math.floor((svx - _qr0) * 0.5)), int(math.floor((svx + _qr0) * 0.5)) + 1):
+                        for gy in range(int(math.floor((svy - _qr0) * 0.5)), int(math.floor((svy + _qr0) * 0.5)) + 1):
+                            for s in _fl_all_sgrid.get((gx, gy), ()):
+                                sid = id(s)
+                                if sid not in _seen0:
+                                    _seen0.add(sid)
+                                    _cand0.append(s)
+                else:
+                    _cand0 = net_segs
                 inc0 = [
-                    s for s in net_segs
+                    s for s in _cand0
                     if point_to_segment_distance(
-                        seed_v.x, seed_v.y, s.start_x, s.start_y, s.end_x, s.end_y
+                        svx, svy, s.start_x, s.start_y, s.end_x, s.end_y
                     ) <= vr0 + (s.width or 0.0) / 2.0 + tol
                 ]
                 inc_by_l: Dict[str, List[Segment]] = defaultdict(list)
@@ -2499,8 +2662,10 @@ def _fast_net_components(
                 if point_to_segment_distance(px, py, sj.start_x, sj.start_y, sj.end_x, sj.end_y) <= r:
                     _union(np_ + i, np_ + j)
 
-    # Precompute pad metadata once
+    # Precompute pad metadata once + spatial grid for via-pad contacts
     pad_meta = []
+    _use_fnc_pgrid = np_ > 16
+    _fnc_pgrid: Dict[Tuple[int, int], List[Tuple]] = defaultdict(list)
     for p_i, pd in enumerate(active_pads):
         _unfl = _fnc_unfl(pd, copper_layers)
         pls = set(pad_copper_layers(pd, copper_layers)) - _unfl
@@ -2512,7 +2677,12 @@ def _fast_net_components(
             _ca = _cb = (pd.global_x, pd.global_y)
             _cr = 0.0
         pr = _pad_conservative_radius(pd, _ca, _cb, _cr) + 0.30
-        pad_meta.append((p_i, pd, pd.global_x, pd.global_y, pls, is_th_p, dr_r, _ca, _cb, _cr, pr))
+        ent = (p_i, pd, pd.global_x, pd.global_y, pls, is_th_p, dr_r, _ca, _cb, _cr, pr)
+        pad_meta.append(ent)
+        if _use_fnc_pgrid:
+            for gx in range(int(math.floor((pd.global_x - pr) * inv_cell)), int(math.floor((pd.global_x + pr) * inv_cell)) + 1):
+                for gy in range(int(math.floor((pd.global_y - pr) * inv_cell)), int(math.floor((pd.global_y + pr) * inv_cell)) + 1):
+                    _fnc_pgrid[(gx, gy)].append(ent)
 
     # 2. Via-segment and via-pad contacts restricted to via_copper_layers & flashed/hole-only pad layers (B4a)
     for k, v in enumerate(vias):
@@ -2534,7 +2704,18 @@ def _fast_net_components(
                         s = segs[i]
                         if point_to_segment_distance(vx, vy, s.start_x, s.start_y, s.end_x, s.end_y) <= r:
                             _union(vk_idx, np_ + i)
-        for p_i, pd, pdx, pdy, pls, is_th_p, dr_r, _ca, _cb, _cr, pr in pad_meta:
+        if _use_fnc_pgrid:
+            _seen_vp: Set[int] = set()
+            _p_iter = []
+            for gx in range(int(math.floor((vx - vr) * inv_cell)), int(math.floor((vx + vr) * inv_cell)) + 1):
+                for gy in range(int(math.floor((vy - vr) * inv_cell)), int(math.floor((vy + vr) * inv_cell)) + 1):
+                    for ent in _fnc_pgrid.get((gx, gy), ()):
+                        if ent[0] not in _seen_vp:
+                            _seen_vp.add(ent[0])
+                            _p_iter.append(ent)
+        else:
+            _p_iter = pad_meta
+        for p_i, pd, pdx, pdy, pls, is_th_p, dr_r, _ca, _cb, _cr, pr in _p_iter:
             if abs(vx - pdx) > pr + vr or abs(vy - pdy) > pr + vr:
                 continue
             if v_ls & pls:
@@ -3166,6 +3347,10 @@ def _steiner_zero_via_bridge_cut(
             break
         outer_changed = False
 
+        segs_by_net_st: Dict[int, List[Segment]] = defaultdict(list)
+        for _sg_st in pcb_data.segments:
+            if scope_net_ids is None or _sg_st.net_id in scope_net_ids:
+                segs_by_net_st[_sg_st.net_id].append(_sg_st)
         vias_by_net: Dict[int, List] = defaultdict(list)
         for v in pcb_data.vias:
             if scope_net_ids is None or v.net_id in scope_net_ids:
@@ -3202,8 +3387,8 @@ def _steiner_zero_via_bridge_cut(
                 continue
 
             net_sclr = float(max(search_clr, float(nc_map.get(net_id, search_clr) or search_clr)))
-            _init_n_segs = [s for s in pcb_data.segments if s.net_id == net_id]
-            _init_n_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+            _init_n_segs = segs_by_net_st.get(net_id) or []
+            _init_n_vias = vias_by_net.get(net_id) or []
             if not _init_n_vias or not _init_n_segs or not any(_droppable_via(v) for v in _init_n_vias):
                 continue
 
@@ -3341,8 +3526,8 @@ def _steiner_zero_via_bridge_cut(
             for _net_round in range(16):
                 if _vnow() >= net_deadline:
                     break
-                net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
-                net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+                net_segs = list(segs_by_net_st.get(net_id) or ())
+                net_vias = list(vias_by_net.get(net_id) or ())
                 if not net_vias or not net_segs:
                     break
                 if not any(_droppable_via(v) for v in net_vias):
@@ -3682,6 +3867,8 @@ def _steiner_zero_via_bridge_cut(
                     pcb_data.segments = [s for s in pcb_data.segments if id(s) not in lift_seg_ids]
                     pcb_data.segments.extend(cand_segs)
                     pcb_data.vias = [v for v in pcb_data.vias if id(v) not in lift_via_ids]
+                    segs_by_net_st[net_id] = [s for s in segs_by_net_st.get(net_id, ()) if id(s) not in lift_seg_ids] + list(cand_segs)
+                    vias_by_net[net_id] = [v for v in vias_by_net.get(net_id, ()) if id(v) not in lift_via_ids]
                     invalidate_caches_fn()
                     _clears_cache.clear()
                     obs_by_tw.clear()
@@ -4484,7 +4671,9 @@ def _steiner_zero_via_bridge_cut(
                 saved_bcu_mm += _p_b
                 if _p_v > 0:
                     outer_changed = True
-                    _post_prune_vids = {id(v) for v in pcb_data.vias if v.net_id == net_id}
+                    segs_by_net_st[net_id] = [s for s in pcb_data.segments if s.net_id == net_id]
+                    vias_by_net[net_id] = [v for v in pcb_data.vias if v.net_id == net_id]
+                    _post_prune_vids = {id(v) for v in vias_by_net[net_id]}
                     _pruned_vias = [v for v in _pre_prune_vias if id(v) not in _post_prune_vids]
                     obs_by_tw.clear()
                     _st_tpl_on_commit(net_id, _pruned_vias)
