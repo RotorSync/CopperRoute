@@ -560,10 +560,16 @@ try:
     from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
     from grid_router import fast_tap_spatial_digest_parts as _rust_tap_spatial_digest_parts
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    try:
+        _rust_tap_window_items_digest([], Pad, 2, True)
+        _RUST_WIN_DIGEST_HAS_NESTED = True
+    except TypeError:
+        _RUST_WIN_DIGEST_HAS_NESTED = False
 except ImportError:
     _rust_tap_spatial_digest = None
     _rust_tap_spatial_digest_parts = None
     _rust_tap_window_items_digest = None
+    _RUST_WIN_DIGEST_HAS_NESTED = False
 
 
 def _tap_spatial_index(pcb_data: PCBData):
@@ -574,12 +580,14 @@ def _tap_spatial_index(pcb_data: PCBData):
     vias = pcb_data.vias
     pbn = pcb_data.pads_by_net
     parts = None
+    sig = None
     if _rust_tap_spatial_digest_parts is not None:
         parts = _rust_tap_spatial_digest_parts(segs, vias, pbn)
-        sig = parts
+        if parts is not None:
+            sig = parts
     elif _rust_tap_spatial_digest is not None:
         sig = _rust_tap_spatial_digest(segs, vias, pbn)
-    else:
+    if sig is None:
         sig = (tuple(map(_seg_index_key, segs)),
                tuple((id(v), v.x, v.y, v.size) for v in vias),
                tuple((nid, id(p), p.global_x, p.global_y, p.size_x, p.size_y)
@@ -588,13 +596,12 @@ def _tap_spatial_index(pcb_data: PCBData):
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    # Single-pass incremental update when Rust digest verifies prefix invariance.
+    # Single-pass copy-on-write incremental update when Rust digest verifies
+    # prefix invariance. Never mutates previously cached dicts or bucket lists
+    # in place so savepoint rollbacks restore an untainted prior snapshot.
     if parts is not None and cached is not None and len(cached) == 3:
         prev_seg_b, prev_via_b, prev_pad_b = cached[1]
         prev_n_segs, prev_seg_sig, prev_n_vias, prev_via_sig, prev_pad_sig = cached[2]
-        # Clear before any in-place append so an unexpected exception cannot
-        # leave a partially mutated bucket paired with the old signature.
-        pcb_data._tap_spatial_index_cache = None
         cur_seg_sig, cur_via_sig, cur_pad_sig = parts
 
         if cur_pad_sig == prev_pad_sig:
@@ -611,40 +618,57 @@ def _tap_spatial_index(pcb_data: PCBData):
 
         if cur_via_sig == prev_via_sig:
             via_b = prev_via_b
-        elif (len(vias) >= prev_n_vias
-              and _rust_tap_spatial_digest_parts((), vias[:prev_n_vias], {})[1] == prev_via_sig):
-            via_b = prev_via_b
-            for v in vias[prev_n_vias:]:
-                r = v.size
-                for k in _cells_for_bbox(v.x - r, v.y - r, v.x + r, v.y + r):
-                    via_b.setdefault(k, []).append(v)
         else:
-            via_b = {}
-            for v in vias:
-                r = v.size
-                for k in _cells_for_bbox(v.x - r, v.y - r, v.x + r, v.y + r):
-                    via_b.setdefault(k, []).append(v)
+            _vpre = (_rust_tap_spatial_digest_parts((), vias[:prev_n_vias], {})
+                     if len(vias) >= prev_n_vias else None)
+            if _vpre is not None and _vpre[1] == prev_via_sig:
+                via_b = dict(prev_via_b)
+                _touched_v = set()
+                for v in vias[prev_n_vias:]:
+                    r = v.size
+                    for k in _cells_for_bbox(v.x - r, v.y - r, v.x + r, v.y + r):
+                        if k not in _touched_v:
+                            prev_list = via_b.get(k)
+                            via_b[k] = list(prev_list) if prev_list is not None else []
+                            _touched_v.add(k)
+                        via_b[k].append(v)
+            else:
+                via_b = {}
+                for v in vias:
+                    r = v.size
+                    for k in _cells_for_bbox(v.x - r, v.y - r, v.x + r, v.y + r):
+                        via_b.setdefault(k, []).append(v)
 
         if cur_seg_sig == prev_seg_sig:
             seg_b = prev_seg_b
-        elif (isinstance(prev_seg_b, dict)
-              and len(segs) >= prev_n_segs
-              and not any(getattr(s, 'graphic', False) for s in segs[prev_n_segs:])
-              and _rust_tap_spatial_digest_parts(segs[:prev_n_segs], (), {})[0] == prev_seg_sig):
-            seg_b = prev_seg_b
-            for s in segs[prev_n_segs:]:
-                for k in _seg_index_cells(s):
-                    seg_b.setdefault(k, []).append(s)
         else:
-            art = [s for s in segs if getattr(s, 'graphic', False)]
-            rest_b = {}
-            for s in segs:
-                if getattr(s, 'graphic', False):
-                    continue
-                for k in _seg_index_cells(s):
-                    rest_b.setdefault(k, []).append(s)
-            seg_b = (_SplitSegBuckets(_tap_art_buckets(pcb_data, art), rest_b, segs)
-                     if art else rest_b)
+            _spre = (
+                _rust_tap_spatial_digest_parts(segs[:prev_n_segs], (), {})
+                if (isinstance(prev_seg_b, dict)
+                    and len(segs) >= prev_n_segs
+                    and not any(getattr(s, 'graphic', False) for s in segs[prev_n_segs:]))
+                else None
+            )
+            if _spre is not None and _spre[0] == prev_seg_sig:
+                seg_b = dict(prev_seg_b)
+                _touched_s = set()
+                for s in segs[prev_n_segs:]:
+                    for k in _seg_index_cells(s):
+                        if k not in _touched_s:
+                            prev_list = seg_b.get(k)
+                            seg_b[k] = list(prev_list) if prev_list is not None else []
+                            _touched_s.add(k)
+                        seg_b[k].append(s)
+            else:
+                art = [s for s in segs if getattr(s, 'graphic', False)]
+                rest_b = {}
+                for s in segs:
+                    if getattr(s, 'graphic', False):
+                        continue
+                    for k in _seg_index_cells(s):
+                        rest_b.setdefault(k, []).append(s)
+                seg_b = (_SplitSegBuckets(_tap_art_buckets(pcb_data, art), rest_b, segs)
+                         if art else rest_b)
 
         idx = (seg_b, via_b, pad_b)
         pcb_data._tap_spatial_index_cache = (
@@ -885,7 +909,7 @@ def _window_value(value):
                 rdelta if rdelta is None else _window_value(rdelta),
                 tls if tls is None else _window_value(tls),
                 tpolys if tpolys is None else _window_value(tpolys),
-                _window_value(d.get('_trapezoid_unrot_bbox')) if tls else None,
+                ('_trapezoid_unrot_bbox' in d, _window_value(d.get('_trapezoid_unrot_bbox'))),
             ))
     if isinstance(value, dict):
         return tuple((k, _window_value(v)) for k, v in value.items())
@@ -898,6 +922,9 @@ def _window_value(value):
         # tuple once instead of copying every vertex into every edge's key.
         fields = tuple((k, v if k == 'graphic_ring' else _window_value(v))
                        for k, v in vars(value).items() if not k.startswith('_'))
+        if t is Pad and '_trapezoid_unrot_bbox' in value.__dict__:
+            fields = fields + (('_trapezoid_unrot_bbox',
+                                _window_value(value.__dict__['_trapezoid_unrot_bbox'])),)
         return t, fields
     return value
 
@@ -914,7 +941,10 @@ def _tap_window_key(local: PCBData, parent: PCBData):
     def copper(items, exp_type=None, kind=255):
         refs.extend(items)
         if _fast_items is not None and exp_type is not None and items:
-            d = _fast_items(items, exp_type, kind, True)
+            if _RUST_WIN_DIGEST_HAS_NESTED:
+                d = _fast_items(items, exp_type, kind, True)
+            else:
+                d = _fast_items(items, exp_type, kind)
             if d is not None:
                 return d
         return tuple((id(item), _window_value(item)) for item in items)

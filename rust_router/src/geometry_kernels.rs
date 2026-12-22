@@ -329,6 +329,26 @@ fn capsule_contains(b: &CapsuleBox, x1: f64, y1: f64, cx: f64, cy: f64) -> bool 
     ddx * ddx + ddy * ddy < b.m_eff_sq
 }
 
+/// Pre-validate capsule box parameters (finiteness, i32 bounds, 100M area cap)
+/// without writing any cells. Enables atomic pre-validation in bulk stampers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_capsule_box(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    margin: f64,
+    grid_step: f64,
+    tie_eps: f64,
+) -> PyResult<Option<(i32, i32, i32, i32)>> {
+    let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
+    if b.empty {
+        Ok(None)
+    } else {
+        Ok(Some((b.gx_min as i32, b.gy_min as i32, b.gx_max as i32, b.gy_max as i32)))
+    }
+}
+
 /// Visit every contiguous column span `(gx, gy_lo, gy_hi)` (inclusive) of grid
 /// cells strictly within `margin - tie_eps` of float segment `(x1, y1)-(x2, y2)`.
 /// Uses an analytical O(1)-per-column superset bracket shrunk with the exact
@@ -347,16 +367,23 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
     mut emit: F,
 ) -> PyResult<()> {
     let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
-    if b.empty {
+    if b.empty || !(b.m_eff_sq > 0.0) {
         return Ok(());
     }
     let inv_step = 1.0 / grid_step;
-    let m = margin.abs();
+    // Cover the ACTUAL squared predicate `ddx^2 + ddy^2 < (margin - tie_eps)^2`
+    // even when `tie_eps > margin` (negative m_eff -> positive m_eff_sq).
+    let m_base = margin.abs().max((margin - tie_eps).abs());
+    let m = m_base * (1.0 + 1e-9) + 1e-12;
     let m_sq = m * m;
     let abs_dx = b.dx.abs();
     let seg_len = b.l2.sqrt();
-    let slope = if abs_dx > 1e-12 { b.dy / b.dx } else { 0.0 };
-    let line_half = if abs_dx > 1e-12 { m * seg_len / abs_dx } else { 0.0 };
+    let use_slope = abs_dx > 1e-9;
+    let slope = if use_slope { b.dy / b.dx } else { 0.0 };
+    let line_half = if use_slope { m * seg_len / abs_dx } else { 0.0 };
+    let slope_ok = use_slope && slope.is_finite() && line_half.is_finite();
+    let xmin_seg = x1.min(x2) - m;
+    let xmax_seg = x1.max(x2) + m;
     let ymin_seg = y1.min(y2) - m;
     let ymax_seg = y1.max(y2) + m;
 
@@ -382,7 +409,7 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
             cy_hi = cy_hi.max(y2 + h);
         }
         // Segment interior slab contribution
-        if abs_dx > 1e-12 {
+        if slope_ok {
             let inv_dx = 1.0 / b.dx;
             let ta_raw = (cx - m - x1) * inv_dx;
             let tb_raw = (cx + m - x1) * inv_dx;
@@ -394,14 +421,17 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
                 let slab_lo = ya.min(yb) - m;
                 let slab_hi = ya.max(yb) + m;
                 let cy_mid = y1 + (cx - x1) * slope;
-                let inter_lo = slab_lo.max(cy_mid - line_half);
-                let inter_hi = slab_hi.min(cy_mid + line_half);
+                let fp_pad = (cy_mid.abs() + line_half.abs() + slab_lo.abs() + slab_hi.abs()) * 1e-9 + 1e-9;
+                let inter_lo = slab_lo.max(cy_mid - line_half - fp_pad);
+                let inter_hi = slab_hi.min(cy_mid + line_half + fp_pad);
                 if inter_lo <= inter_hi {
                     cy_lo = cy_lo.min(inter_lo);
                     cy_hi = cy_hi.max(inter_hi);
                 }
             }
-        } else if (cx - x1).abs() <= m {
+        } else if cx >= xmin_seg && cx <= xmax_seg {
+            // Near-vertical segment (including steep tiny-dx segments passing through cx):
+            // conservatively bracket the full segment Y span.
             cy_lo = cy_lo.min(ymin_seg);
             cy_hi = cy_hi.max(ymax_seg);
         }
@@ -409,8 +439,10 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
         if !(cy_lo <= cy_hi) {
             continue;
         }
-        let mut lo = ((cy_lo * inv_step).floor() as i64 - 2).max(b.gy_min);
-        let mut hi = ((cy_hi * inv_step).ceil() as i64 + 2).min(b.gy_max);
+        let lo_f = ((cy_lo * inv_step).floor() - 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
+        let hi_f = ((cy_hi * inv_step).ceil() + 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
+        let mut lo = lo_f as i64;
+        let mut hi = hi_f as i64;
         while lo <= hi && !capsule_contains(&b, x1, y1, cx, (lo as f64) * grid_step) {
             lo += 1;
         }
@@ -469,8 +501,13 @@ pub fn points_to_vertical_spans<'py>(
     cells: PyReadonlyArray2<'_, i32>,
 ) -> PyResult<Py<PyArray2<i32>>> {
     let arr = cells.as_array();
+    if arr.ncols() != 2 {
+        return Err(PyValueError::new_err(
+            "points_to_vertical_spans: expected shape (N, 2)",
+        ));
+    }
     let n = arr.nrows();
-    if n == 0 || arr.ncols() != 2 {
+    if n == 0 {
         let out = Array2::<i32>::zeros((0, 3));
         return Ok(out.into_pyarray(py).unbind());
     }
@@ -492,7 +529,7 @@ pub fn points_to_vertical_spans<'py>(
         let lo = pts[i].1;
         let mut hi = lo;
         i += 1;
-        while i < pts.len() && pts[i].0 == x && pts[i].1 == hi + 1 {
+        while i < pts.len() && pts[i].0 == x && hi.checked_add(1) == Some(pts[i].1) {
             hi = pts[i].1;
             i += 1;
         }
@@ -1037,6 +1074,44 @@ mod wt9_capsule_tests {
                 got_spans.push([gx, lo, hi]);
             }).unwrap();
             assert_eq!(got_spans, ref_spans, "mismatch on case {}", case);
+        }
+    }
+
+    #[test]
+    fn analytical_capsule_spans_codex_steep_and_tie_eps_witnesses() {
+        let cases = [
+            // Steep near-vertical crossing x=0 with abs_dx = 8e-13 <= 1e-12
+            (-4e-13_f64, -1.0_f64, 4e-13_f64, 1.0_f64, 1e-13_f64, 1.0_f64, 0.0_f64),
+            // tie_eps > margin (negative m_eff -> positive m_eff_sq)
+            (0.0, 0.0, 1.0, 0.0, 0.05, 0.1, 0.25),
+            (0.0, 0.0, 0.0, 2.0, 0.0, 0.1, 0.15),
+            // Steep tiny-dx diagonal just above 1e-9 and just below 1e-9
+            (-5e-10, -2.0, 5e-10, 2.0, 0.05, 0.1, 1e-9),
+            (-2e-9, -2.0, 2e-9, 2.0, 0.05, 0.1, 1e-9),
+        ];
+        for &(x1, y1, x2, y2, margin, grid_step, tie_eps) in &cases {
+            let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps).unwrap();
+            let mut brute: Vec<(i32, i32)> = Vec::new();
+            for gx in b.gx_min..=b.gx_max {
+                let cx = (gx as f64) * grid_step;
+                for gy in b.gy_min..=b.gy_max {
+                    let cy = (gy as f64) * grid_step;
+                    if capsule_contains(&b, x1, y1, cx, cy) {
+                        brute.push((gx as i32, gy as i32));
+                    }
+                }
+            }
+            let mut fast: Vec<(i32, i32)> = Vec::new();
+            for_each_capsule_span(x1, y1, x2, y2, margin, grid_step, tie_eps, |gx, lo, hi| {
+                for gy in lo..=hi {
+                    fast.push((gx, gy));
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                fast, brute,
+                "mismatch for case ({x1}, {y1})->({x2}, {y2}), m={margin}, step={grid_step}, eps={tie_eps}"
+            );
         }
     }
 }

@@ -44,12 +44,14 @@ except ImportError:
 try:
     from grid_router import (
         fast_copper_list_digest as _fast_copper_list_digest,
+        fast_pads_by_net_geom_digest as _fast_pads_by_net_geom_digest,
         seg_foreign_seg_min_dist as _seg_foreign_seg_min_dist,
         seg_foreign_seg_min_dist_pair as _seg_foreign_seg_min_dist_pair,
         seg_foreign_pad_min_dist as _seg_foreign_pad_min_dist,
     )
 except ImportError:
     _fast_copper_list_digest = None
+    _fast_pads_by_net_geom_digest = None
     _seg_foreign_seg_min_dist = None
     _seg_foreign_seg_min_dist_pair = None
     _seg_foreign_pad_min_dist = None
@@ -225,11 +227,27 @@ def _foreign_pad_arrays(pcb_data, layer):
     # setattr REBIND on mismatch, so each pcb_data view owns its arrays.
     pbn = pcb_data.pads_by_net
     cache = getattr(pcb_data, '_foreign_pad_arr_cache', None)
-    if (getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    if (getattr(pcb_data, '_foreign_pad_arr_trust', False)
             and isinstance(cache, tuple) and cache[0][0] == id(pbn)):
         pass
     else:
-        _sig = (id(pbn), sum(map(len, pbn.values())))
+        _d = _fast_pads_by_net_geom_digest(pbn) if _fast_pads_by_net_geom_digest is not None else None
+        if _d is not None:
+            _sig = (id(pbn), 'rs', _d)
+        else:
+            _sig = (id(pbn), 'py', tuple(
+                (nid, tuple(
+                    (id(pad), pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+                     getattr(pad, 'shape', None), tuple(pad.layers or ()),
+                     getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
+                     getattr(pad, 'drill', 0.0), getattr(pad, 'roundrect_rratio', 0.0),
+                     getattr(pad, 'local_clearance', 0.0),
+                     tuple(tuple((pt[0], pt[1]) for pt in poly)
+                           for poly in (getattr(pad, 'polygons', None) or ())))
+                    for pad in pads
+                ))
+                for nid, pads in pbn.items()
+            ))
         if cache is None or not isinstance(cache, tuple) or cache[0] != _sig:
             cache = (_sig, {})
             pcb_data._foreign_pad_arr_cache = cache
@@ -316,9 +334,12 @@ def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
         # `best`, no later point can either. Cuts the exact polygon walk from
         # every windowed sample point (the 5mm window is generous) to the few
         # that matter -- it dominated the #536 smoothing pass.
+        _polys_cur = getattr(pad, 'polygons', None) or ()
+        _pbb_key = (tuple(tuple((v[0], v[1]) for v in poly) for poly in _polys_cur),
+                    pad.global_x, pad.global_y, ex, ey)
         bb = getattr(pad, '_poly_bbox', None)
-        if bb is None:
-            vs = [v for poly in (getattr(pad, 'polygons', None) or ()) for v in poly]
+        if bb is None or getattr(pad, '_poly_bbox_key', None) != _pbb_key:
+            vs = [v for poly in _polys_cur for v in poly]
             if vs:
                 bb = (min(v[0] for v in vs), min(v[1] for v in vs),
                       max(v[0] for v in vs), max(v[1] for v in vs))
@@ -327,6 +348,7 @@ def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
                       pad.global_x + ex, pad.global_y + ey)
             try:
                 pad._poly_bbox = bb
+                pad._poly_bbox_key = _pbb_key
             except Exception:
                 pass
         cand = []
@@ -424,9 +446,12 @@ def _custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
             continue
         ex = pad.size_x / 2.0
         ey = pad.size_y / 2.0
+        _polys_cur = getattr(pad, 'polygons', None) or ()
+        _pbb_key = (tuple(tuple((v[0], v[1]) for v in poly) for poly in _polys_cur),
+                    pad.global_x, pad.global_y, ex, ey)
         bb = getattr(pad, '_poly_bbox', None)
-        if bb is None:
-            vs = [v for poly in (getattr(pad, 'polygons', None) or ()) for v in poly]
+        if bb is None or getattr(pad, '_poly_bbox_key', None) != _pbb_key:
+            vs = [v for poly in _polys_cur for v in poly]
             if vs:
                 bb = (min(v[0] for v in vs), min(v[1] for v in vs),
                       max(v[0] for v in vs), max(v[1] for v in vs))
@@ -435,6 +460,7 @@ def _custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
                       pad.global_x + ex, pad.global_y + ey)
             try:
                 pad._poly_bbox = bb
+                pad._poly_bbox_key = _pbb_key
             except Exception:
                 pass
         if bb[2] < sminx or bb[0] > smaxx or bb[3] < sminy or bb[1] > smaxy:
@@ -1162,9 +1188,13 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     # Validate _foreign_seg_arrays ONCE across this read-only multi-layer loop
     # (saves up to 24x repeated cache-digest checks per refit on 8L boards).
     _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _prev_pad_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
     if layers and not _prev_trust:
         _foreign_seg_arrays(pcb_data, layers[0])
         pcb_data._foreign_seg_arr_trust = True
+    if layers and not _prev_pad_trust:
+        _foreign_pad_arrays(pcb_data, layers[0])
+        pcb_data._foreign_pad_arr_trust = True
     try:
         for vs, dr in cands:
             ok = True
@@ -1209,6 +1239,8 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     finally:
         if not _prev_trust:
             pcb_data._foreign_seg_arr_trust = False
+        if not _prev_pad_trust:
+            pcb_data._foreign_pad_arr_trust = False
 
 
 def _emit_via_size(pcb_data, gx, gy, config, net_id=None, x=None, y=None):
@@ -1328,9 +1360,13 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
         return necked, hard
     from sense_branch import terminal_sense_dist
     _prev_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    _prev_pad_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
     if not _prev_trust:
         _foreign_seg_arrays(pcb_data, touching[0].layer)
         pcb_data._foreign_seg_arr_trust = True
+    if not _prev_pad_trust:
+        _foreign_pad_arrays(pcb_data, touching[0].layer)
+        pcb_data._foreign_pad_arr_trust = True
     try:
         for s in touching:
             # Nearest foreign EDGE on this layer -- pad or track/via, whichever is
@@ -1405,8 +1441,11 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     finally:
         if not _prev_trust:
             pcb_data._foreign_seg_arr_trust = False
+        if not _prev_pad_trust:
+            pcb_data._foreign_pad_arr_trust = False
         if necked > 0:
             pcb_data._foreign_seg_arr_cache = None
+            pcb_data._gopn_cache = None
     return necked, hard
 
 
@@ -8071,16 +8110,21 @@ def _path_to_segments_vias(
     start_knee = end_knee = None
     if pcb_data is not None and not getattr(config, 'plan_probe', False):
         _prev_fsa_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+        _prev_fpa_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
         try:
             if not _prev_fsa_trust:
                 _foreign_seg_arrays(pcb_data, layer_names[path_start[2]])
                 pcb_data._foreign_seg_arr_trust = True
+            if not _prev_fpa_trust:
+                _foreign_pad_arrays(pcb_data, layer_names[path_start[2]])
+                pcb_data._foreign_pad_arr_trust = True
             merge_start, start_knee = _snap_terminal_octolinear_entry(
                 path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
             merge_end, end_knee = _snap_terminal_octolinear_entry(
                 path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
         finally:
             pcb_data._foreign_seg_arr_trust = _prev_fsa_trust
+            pcb_data._foreign_pad_arr_trust = _prev_fpa_trust
 
     # Add connecting segment from original start to first path point if needed
     # (skipped when merged; if a 45-deg knee was solved, emit orig -> knee)

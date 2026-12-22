@@ -2376,50 +2376,65 @@ impl GridObstacleMap {
         &mut self,
         groups: Vec<(i32, i32, PyReadonlyArray2<i32>)>,
         layer: usize,
-    ) {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+    ) -> PyResult<()> {
         if layer >= self.num_layers || groups.is_empty() {
-            return;
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
         }
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        let mut check_span = |ox: i32, oy: i32, c0: i32, c1: i32, c2: i32| -> PyResult<()> {
+            if c2 < c1 {
+                return Ok(());
+            }
+            let gx = (ox as i64) + (c0 as i64);
+            let lo = (oy as i64) + (c1 as i64);
+            let hi = (oy as i64) + (c2 as i64);
+            if gx < (i32::MIN as i64)
+                || gx > (i32::MAX as i64)
+                || lo < (i32::MIN as i64)
+                || lo > (i32::MAX as i64)
+                || hi < (i32::MIN as i64)
+                || hi > (i32::MAX as i64)
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "add_offset_span_groups: shifted coordinate overflows i32",
+                ));
+            }
+            if gx < min_x { min_x = gx; }
+            if gx > max_x { max_x = gx; }
+            if lo < min_y { min_y = lo; }
+            if hi > max_y { max_y = hi; }
+            Ok(())
+        };
         for (ox, oy, sp) in &groups {
             let arr = sp.as_array();
-            if arr.nrows() == 0 || arr.ncols() != 3 {
+            if arr.nrows() == 0 {
                 continue;
+            }
+            if arr.ncols() != 3 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "add_offset_span_groups: expected span array with 3 columns",
+                ));
             }
             if let Some(sl) = arr.as_slice() {
                 for c in sl.chunks_exact(3) {
-                    if c[2] >= c[1] {
-                        let gx = ox.wrapping_add(c[0]);
-                        let lo = oy.wrapping_add(c[1]);
-                        let hi = oy.wrapping_add(c[2]);
-                        if gx < min_x { min_x = gx; }
-                        if gx > max_x { max_x = gx; }
-                        if lo < min_y { min_y = lo; }
-                        if hi > max_y { max_y = hi; }
-                    }
+                    check_span(*ox, *oy, c[0], c[1], c[2])?;
                 }
             } else {
                 for row in arr.rows() {
-                    if row[2] >= row[1] {
-                        let gx = ox.wrapping_add(row[0]);
-                        let lo = oy.wrapping_add(row[1]);
-                        let hi = oy.wrapping_add(row[2]);
-                        if gx < min_x { min_x = gx; }
-                        if gx > max_x { max_x = gx; }
-                        if lo < min_y { min_y = lo; }
-                        if hi > max_y { max_y = hi; }
-                    }
+                    check_span(*ox, *oy, row[0], row[1], row[2])?;
                 }
             }
         }
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if min_x > max_x {
-            return;
+            return Ok(());
         }
-        self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+        self.blocked_bitmap
+            .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
         let bm = &mut self.blocked_bitmap;
         let bm_min_x = bm.min_x;
         let bm_min_y = bm.min_y;
@@ -2427,10 +2442,11 @@ impl GridObstacleMap {
         let bm_h = bm.height as u32;
         let bm_rw = bm.row_words;
         let bm_wpl = bm.words_per_layer;
+        let has_dense = bm_w > 0 && bm_h > 0;
         let bc = &mut self.blocked_cells[layer];
         for (ox, oy, sp) in &groups {
             let arr = sp.as_array();
-            if arr.nrows() == 0 || arr.ncols() != 3 {
+            if arr.nrows() == 0 {
                 continue;
             }
             if let Some(sl) = arr.as_slice() {
@@ -2438,13 +2454,13 @@ impl GridObstacleMap {
                     if c[2] < c[1] {
                         continue;
                     }
-                    let gx = ox.wrapping_add(c[0]);
-                    let lo = oy.wrapping_add(c[1]);
-                    let hi = oy.wrapping_add(c[2]);
+                    let gx = ((*ox as i64) + (c[0] as i64)) as i32;
+                    let lo = ((*oy as i64) + (c[1] as i64)) as i32;
+                    let hi = ((*oy as i64) + (c[2] as i64)) as i32;
                     let dx = gx.wrapping_sub(bm_min_x) as u32;
                     let dlo = lo.wrapping_sub(bm_min_y) as u32;
                     let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                    if dx < bm_w && dlo < bm_h && dhi < bm_h {
+                    if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
                         let col_base = layer * bm_wpl + ((dx as usize) >> 6);
                         let bit = 1u64 << (dx & 63);
                         let bits = bm.bits.as_mut_slice();
@@ -2463,35 +2479,76 @@ impl GridObstacleMap {
                     if row[2] < row[1] {
                         continue;
                     }
-                    let gx = ox.wrapping_add(row[0]);
-                    let lo = oy.wrapping_add(row[1]);
-                    let hi = oy.wrapping_add(row[2]);
+                    let gx = ((*ox as i64) + (row[0] as i64)) as i32;
+                    let lo = ((*oy as i64) + (row[1] as i64)) as i32;
+                    let hi = ((*oy as i64) + (row[2] as i64)) as i32;
                     bc.add_span_notify(gx, lo, hi, |gy| {
                         bm.set_fast(gx, gy, layer);
                     });
                 }
             }
         }
+        Ok(())
     }
 
     /// Stamp `(gx, gy, spans_nx3_i32)` relative via span groups directly.
     pub fn add_via_offset_span_groups(
         &mut self,
         groups: Vec<(i32, i32, PyReadonlyArray2<i32>)>,
-    ) {
+    ) -> PyResult<()> {
+        let check_span = |ox: i32, oy: i32, c0: i32, c1: i32, c2: i32| -> PyResult<()> {
+            if c2 < c1 {
+                return Ok(());
+            }
+            let gx = (ox as i64) + (c0 as i64);
+            let lo = (oy as i64) + (c1 as i64);
+            let hi = (oy as i64) + (c2 as i64);
+            if gx < (i32::MIN as i64)
+                || gx > (i32::MAX as i64)
+                || lo < (i32::MIN as i64)
+                || lo > (i32::MAX as i64)
+                || hi < (i32::MIN as i64)
+                || hi > (i32::MAX as i64)
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "add_via_offset_span_groups: shifted coordinate overflows i32",
+                ));
+            }
+            Ok(())
+        };
+        for (ox, oy, sp) in &groups {
+            let arr = sp.as_array();
+            if arr.nrows() == 0 {
+                continue;
+            }
+            if arr.ncols() != 3 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "add_via_offset_span_groups: expected span array with 3 columns",
+                ));
+            }
+            if let Some(sl) = arr.as_slice() {
+                for c in sl.chunks_exact(3) {
+                    check_span(*ox, *oy, c[0], c[1], c[2])?;
+                }
+            } else {
+                for row in arr.rows() {
+                    check_span(*ox, *oy, row[0], row[1], row[2])?;
+                }
+            }
+        }
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         for (ox, oy, sp) in &groups {
             let arr = sp.as_array();
-            if arr.nrows() == 0 || arr.ncols() != 3 {
+            if arr.nrows() == 0 {
                 continue;
             }
             if let Some(sl) = arr.as_slice() {
                 for c in sl.chunks_exact(3) {
                     if c[2] >= c[1] {
                         self.blocked_vias.add_span(
-                            ox.wrapping_add(c[0]),
-                            oy.wrapping_add(c[1]),
-                            oy.wrapping_add(c[2]),
+                            ((*ox as i64) + (c[0] as i64)) as i32,
+                            ((*oy as i64) + (c[1] as i64)) as i32,
+                            ((*oy as i64) + (c[2] as i64)) as i32,
                         );
                     }
                 }
@@ -2499,14 +2556,15 @@ impl GridObstacleMap {
                 for row in arr.rows() {
                     if row[2] >= row[1] {
                         self.blocked_vias.add_span(
-                            ox.wrapping_add(row[0]),
-                            oy.wrapping_add(row[1]),
-                            oy.wrapping_add(row[2]),
+                            ((*ox as i64) + (row[0] as i64)) as i32,
+                            ((*oy as i64) + (row[1] as i64)) as i32,
+                            ((*oy as i64) + (row[2] as i64)) as i32,
                         );
                     }
                 }
             }
         }
+        Ok(())
     }
 
     /// Direct Rust stamping of `pcb_data.segments` for `build_base_obstacle_map`:
@@ -2514,6 +2572,7 @@ impl GridObstacleMap {
     /// `blocked_cells` + `blocked_bitmap` and `blocked_vias`, zero NumPy allocations.
     /// Graphic segments with a non-empty `owner_ref` are returned in `skipped_indices`
     /// so Python handles `#908` own-pad lifts identically.
+    /// Atomic: pre-validates ALL segment & via capsule boxes before writing a single cell.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
     pub fn stamp_segments_direct(
@@ -2536,7 +2595,6 @@ impl GridObstacleMap {
         tie_eps: f64,
         has_own_pad_nets: bool,
     ) -> PyResult<Vec<usize>> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let seg_list = segs.downcast::<pyo3::types::PyList>()?;
         let lp = seg_list.as_ptr();
         let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
@@ -2548,10 +2606,24 @@ impl GridObstacleMap {
                 "reserve_widths and track_widths must match layer_names length",
             ));
         }
+        if !(grid_step.is_finite()
+            && grid_step > 0.0
+            && (1.0 / grid_step).is_finite()
+            && tie_eps.is_finite()
+            && base_clearance.is_finite()
+            && effective_clearance.is_finite()
+            && extra_clearance.is_finite()
+            && via_size.is_finite()
+            && fallback_track_width.is_finite())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_segments_direct: non-finite scalar parameter or grid_step <= 0",
+            ));
+        }
         let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
         let mut layer_idx_map: FxHashMap<String, usize> = FxHashMap::default();
         for (i, name) in layer_names.iter().enumerate() {
-            layer_idx_map.insert(name.clone(), i);
+            layer_idx_map.entry(name.clone()).or_insert(i);
         }
         let mut lc_by_name: FxHashMap<String, f64> = FxHashMap::default();
         if let Some(d) = layer_clearances {
@@ -2593,11 +2665,9 @@ impl GridObstacleMap {
         let mut last_lptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
         let mut last_linfo: (Option<usize>, bool, Option<f64>) = (None, false, None);
 
-        let inv_step = 1.0 / grid_step;
         let num_layers = self.num_layers;
         let mut skipped: Vec<usize> = Vec::new();
 
-        // Pre-parse segments into a compact flat Vec so we can pre-grow blocked_bitmap ONCE
         struct SegWork {
             x1: f64,
             y1: f64,
@@ -2633,22 +2703,36 @@ impl GridObstacleMap {
                 if has_own_pad_nets {
                     let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
                     let is_g = if g_obj.is_null() {
-                        pyo3::ffi::PyErr_Clear();
-                        false
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            false
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
                     } else {
-                        let t = pyo3::ffi::PyObject_IsTrue(g_obj) > 0;
+                        let rc = pyo3::ffi::PyObject_IsTrue(g_obj);
                         pyo3::ffi::Py_DECREF(g_obj);
-                        t
+                        if rc < 0 {
+                            return Err(PyErr::fetch(py));
+                        }
+                        rc > 0
                     };
                     if is_g {
                         let or_obj = pyo3::ffi::PyObject_GetAttr(item, k_or);
                         let has_or = if or_obj.is_null() {
-                            pyo3::ffi::PyErr_Clear();
-                            false
+                            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                                pyo3::ffi::PyErr_Clear();
+                                false
+                            } else {
+                                return Err(PyErr::fetch(py));
+                            }
                         } else {
-                            let t = pyo3::ffi::PyObject_IsTrue(or_obj) > 0;
+                            let rc = pyo3::ffi::PyObject_IsTrue(or_obj);
                             pyo3::ffi::Py_DECREF(or_obj);
-                            t
+                            if rc < 0 {
+                                return Err(PyErr::fetch(py));
+                            }
+                            rc > 0
                         };
                         if has_or {
                             skipped.push(i);
@@ -2720,8 +2804,12 @@ impl GridObstacleMap {
                 let w_raw = {
                     let o = pyo3::ffi::PyObject_GetAttr(item, k_w);
                     if o.is_null() {
-                        pyo3::ffi::PyErr_Clear();
-                        0.0
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            0.0
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
                     } else {
                         let v = pyo3::ffi::PyFloat_AsDouble(o);
                         pyo3::ffi::Py_DECREF(o);
@@ -2743,23 +2831,32 @@ impl GridObstacleMap {
                     let trk_clr = seg_clr.max(tc_map.get(&nid).copied().unwrap_or(0.0));
                     let em = rw * 0.5 + sw * 0.5 + trk_clr + extra_clearance;
                     let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
-                    let gx0 = ((x1.min(x2) - em) * inv_step).floor() as i32;
-                    let gx1 = ((x1.max(x2) + em) * inv_step).ceil() as i32;
-                    let gy0 = ((y1.min(y2) - em) * inv_step).floor() as i32;
-                    let gy1 = ((y1.max(y2) + em) * inv_step).ceil() as i32;
-                    if gx0 < min_x { min_x = gx0; }
-                    if gx1 > max_x { max_x = gx1; }
-                    if gy0 < min_y { min_y = gy0; }
-                    if gy1 > max_y { max_y = gy1; }
+                    // Validate BOTH track & via capsule boxes BEFORE any mutation!
+                    if let Some((gx0, gy0, gx1, gy1)) = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, em, grid_step, tie_eps,
+                    )? {
+                        if gx0 < min_x { min_x = gx0; }
+                        if gx1 > max_x { max_x = gx1; }
+                        if gy0 < min_y { min_y = gy0; }
+                        if gy1 > max_y { max_y = gy1; }
+                    }
+                    let _ = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, vb, grid_step, tie_eps,
+                    )?;
                     work.push(SegWork { x1, y1, x2, y2, em, vb, li: li as i32 });
                 } else {
                     let sw = if w_raw > 0.0 { w_raw } else { fallback_track_width };
                     let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
+                    let _ = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, vb, grid_step, tie_eps,
+                    )?;
                     work.push(SegWork { x1, y1, x2, y2, em: 0.0, vb, li: -1 });
                 }
             }
         }
 
+        // All inputs and capsule boxes validated: commit atomically.
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if min_x <= max_x {
             self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
         }
@@ -2795,9 +2892,12 @@ impl GridObstacleMap {
                 if let Some(&(s, e)) = self.map.get(&key) {
                     return Ok(&self.arena[s as usize..e as usize]);
                 }
-                if self.arena.len() >= 1_500_000 || self.map.len() >= 131_072 {
-                    self.map.clear();
-                    self.arena.clear();
+                if self.arena.len() >= 1_000_000
+                    || self.arena.capacity() > 2_000_000
+                    || self.map.len() >= 131_072
+                {
+                    self.map = FxHashMap::default();
+                    self.arena = Vec::with_capacity(65536);
                 }
                 let start = self.arena.len() as u32;
                 crate::geometry_kernels::for_each_capsule_span(
@@ -2862,7 +2962,8 @@ impl GridObstacleMap {
 
     /// Direct Rust stamping of through-hole vias for `build_base_obstacle_map`,
     /// matching `_add_via_obstacle` bit-for-bit (`circle_offsets(ceil(r), r*r)`).
-    /// Returns indices of any blind/buried vias for Python fallback.
+    /// Returns indices of any blind/buried vias (or all vias if `routing_layers`
+    /// doesn't cover every map layer) for Python fallback.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
     pub fn stamp_vias_direct(
@@ -2882,20 +2983,31 @@ impl GridObstacleMap {
         diagonal_margin: f64,
         grid_step: f64,
     ) -> PyResult<Vec<usize>> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let via_list = vias.downcast::<pyo3::types::PyList>()?;
         let lp = via_list.as_ptr();
         let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
         if n == 0 {
             return Ok(Vec::new());
         }
-        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
-        let num_layers = self.num_layers.min(routing_layers.len());
-        if reserve_widths.len() < num_layers {
+        let num_layers = self.num_layers;
+        if routing_layers.len() != num_layers || reserve_widths.len() < num_layers {
+            return Ok((0..n).collect());
+        }
+        if !(grid_step.is_finite()
+            && grid_step > 0.0
+            && (1.0 / grid_step).is_finite()
+            && default_via_size.is_finite()
+            && base_clearance.is_finite()
+            && effective_clearance.is_finite()
+            && extra_clearance.is_finite()
+            && diagonal_margin.is_finite()
+            && max_layer_clearance.map_or(true, |v| v.is_finite()))
+        {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "reserve_widths must have at least num_layers entries",
+                "stamp_vias_direct: non-finite scalar parameter or grid_step <= 0",
             ));
         }
+        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
         let mut lc_per_li: Vec<Option<f64>> = vec![None; num_layers];
         if let Some(d) = layer_clearances {
             for (li, lname) in routing_layers.iter().take(num_layers).enumerate() {
@@ -2924,21 +3036,21 @@ impl GridObstacleMap {
         let k_ls = pyo3::intern!(py, "layers").as_ptr();
         let k_vt = pyo3::intern!(py, "via_type").as_ptr();
 
-        let inv_step = 1.0 / grid_step;
         let mut skipped: Vec<usize> = Vec::new();
         struct ViaWork {
-            gx: i32,
-            gy: i32,
+            gx: i64,
+            gy: i64,
             off_cells: f64,
             via_size: f64,
             obs_clr: f64,
-            max_r: i32,
+            vr: f64,
         }
         let mut work: Vec<ViaWork> = Vec::with_capacity(n);
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        const MAX_VIA_RADIUS_CELLS: f64 = 100_000.0;
 
         unsafe {
             for i in 0..n {
@@ -2970,8 +3082,10 @@ impl GridObstacleMap {
                             is_through = false;
                         }
                     }
-                } else {
+                } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
                     pyo3::ffi::PyErr_Clear();
+                } else {
+                    return Err(PyErr::fetch(py));
                 }
                 if is_through {
                     let ls_obj = pyo3::ffi::PyObject_GetAttr(item, k_ls);
@@ -2990,8 +3104,10 @@ impl GridObstacleMap {
                                 }
                             }
                         }
-                    } else {
+                    } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
                         pyo3::ffi::PyErr_Clear();
+                    } else {
+                        return Err(PyErr::fetch(py));
                     }
                 }
                 if !is_through {
@@ -3016,8 +3132,12 @@ impl GridObstacleMap {
                 let vs_raw = {
                     let o = pyo3::ffi::PyObject_GetAttr(item, k_sz);
                     if o.is_null() {
-                        pyo3::ffi::PyErr_Clear();
-                        0.0
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            0.0
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
                     } else {
                         let v = pyo3::ffi::PyFloat_AsDouble(o);
                         pyo3::ffi::Py_DECREF(o);
@@ -3027,29 +3147,86 @@ impl GridObstacleMap {
                         v
                     }
                 };
+                if !(vx.is_finite() && vy.is_finite() && vs_raw.is_finite()) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: non-finite via coordinate or size",
+                    ));
+                }
                 let via_size = if vs_raw > 0.0 { vs_raw } else { default_via_size };
-                let gx = (vx * inv_step).round_ties_even() as i32;
-                let gy = (vy * inv_step).round_ties_even() as i32;
-                let off_cells = (vx - (gx as f64) * grid_step).hypot(vy - (gy as f64) * grid_step) * inv_step;
+                let gx_f = (vx / grid_step).round_ties_even();
+                let gy_f = (vy / grid_step).round_ties_even();
+                if !(gx_f.is_finite()
+                    && gy_f.is_finite()
+                    && gx_f >= (i32::MIN as f64)
+                    && gx_f <= (i32::MAX as f64)
+                    && gy_f >= (i32::MIN as f64)
+                    && gy_f <= (i32::MAX as f64))
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via grid coordinate outside i32 range",
+                    ));
+                }
+                let gx = gx_f as i64;
+                let gy = gy_f as i64;
+                // Exact `/ grid_step` matching `_add_via_obstacle` bit-for-bit.
+                let off_cells = (vx - (gx as f64) * grid_step)
+                    .hypot(vy - (gy as f64) * grid_step)
+                    / grid_step;
                 let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
-                let mut max_exp = 1i32;
+                let mut max_exp_f = 1.0f64;
                 for li in 0..num_layers {
                     let lclr = lc_per_li[li].unwrap_or(obs_clr);
                     let dist = via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                    let e = ((dist * inv_step).ceil() as i32).max(1);
-                    if e > max_exp { max_exp = e; }
+                    let e_f = (dist / grid_step).ceil().max(1.0);
+                    if !e_f.is_finite() || e_f > MAX_VIA_RADIUS_CELLS {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "stamp_vias_direct: via track expansion exceeds allowed radius",
+                        ));
+                    }
+                    if e_f > max_exp_f { max_exp_f = e_f; }
                 }
-                let max_r = ((max_exp as f64) + diagonal_margin + off_cells).ceil() as i32;
+                let max_r_f = (max_exp_f + diagonal_margin + off_cells).ceil();
+                let stack_clr = match max_layer_clearance {
+                    Some(mlc) => obs_clr.max(mlc),
+                    None => obs_clr,
+                };
+                let vvg = ((via_size * 0.5 + default_via_size * 0.5 + stack_clr) / grid_step).max(1.0);
+                let vr = vvg + off_cells;
+                let vr_r_f = vr.ceil();
+                if !(max_r_f.is_finite()
+                    && vr_r_f.is_finite()
+                    && max_r_f <= MAX_VIA_RADIUS_CELLS
+                    && vr_r_f <= MAX_VIA_RADIUS_CELLS)
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via block radius exceeds allowed bound",
+                    ));
+                }
+                let max_r = max_r_f.max(0.0) as i64;
+                let vr_r = vr_r_f.max(0.0) as i64;
+                let reach = max_r.max(vr_r);
+                if gx - reach < (i32::MIN as i64)
+                    || gx + reach > (i32::MAX as i64)
+                    || gy - reach < (i32::MIN as i64)
+                    || gy + reach > (i32::MAX as i64)
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via footprint overflows i32 bounds",
+                    ));
+                }
                 if gx - max_r < min_x { min_x = gx - max_r; }
                 if gx + max_r > max_x { max_x = gx + max_r; }
                 if gy - max_r < min_y { min_y = gy - max_r; }
                 if gy + max_r > max_y { max_y = gy + max_r; }
-                work.push(ViaWork { gx, gy, off_cells, via_size, obs_clr, max_r });
+                work.push(ViaWork { gx, gy, off_cells, via_size, obs_clr, vr });
             }
         }
 
+        // All vias validated: commit atomically.
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if min_x <= max_x {
-            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            self.blocked_bitmap
+                .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
         }
         let bm = &mut self.blocked_bitmap;
         let bm_min_x = bm.min_x;
@@ -3058,6 +3235,7 @@ impl GridObstacleMap {
         let bm_h = bm.height as u32;
         let bm_rw = bm.row_words;
         let bm_wpl = bm.words_per_layer;
+        let has_dense = bm_w > 0 && bm_h > 0;
 
         // Exact disk-span helper matching `circle_offsets(ceil(r), r*r)`:
         // (ex^2 + ey^2) as f64 <= r*r
@@ -3086,13 +3264,12 @@ impl GridObstacleMap {
         };
 
         for w in &work {
-            let _ = w.max_r;
             // Group layers with identical expansion (common 8L case: all layers share 1 expansion)
-            let mut last_exp: i32 = -1;
+            let mut last_exp: i64 = -1;
             for li in 0..num_layers {
                 let lclr = lc_per_li[li].unwrap_or(w.obs_clr);
                 let dist = w.via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                let exp = ((dist * inv_step).ceil() as i32).max(1);
+                let exp = ((dist / grid_step).ceil() as i64).max(1);
                 if exp != last_exp {
                     let r = (exp as f64) + diagonal_margin + w.off_cells;
                     fill_disk(r, &mut disk_spans);
@@ -3100,13 +3277,13 @@ impl GridObstacleMap {
                 }
                 let bc = &mut self.blocked_cells[li];
                 for &(ex, ey) in &disk_spans {
-                    let gx = w.gx.wrapping_add(ex);
-                    let lo = w.gy.wrapping_sub(ey);
-                    let hi = w.gy.wrapping_add(ey);
+                    let gx = (w.gx + (ex as i64)) as i32;
+                    let lo = (w.gy - (ey as i64)) as i32;
+                    let hi = (w.gy + (ey as i64)) as i32;
                     let dx = gx.wrapping_sub(bm_min_x) as u32;
                     let dlo = lo.wrapping_sub(bm_min_y) as u32;
                     let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                    if dx < bm_w && dlo < bm_h && dhi < bm_h {
+                    if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
                         let col_base = li * bm_wpl + ((dx as usize) >> 6);
                         let bit = 1u64 << (dx & 63);
                         let bits = bm.bits.as_mut_slice();
@@ -3121,18 +3298,12 @@ impl GridObstacleMap {
                     }
                 }
             }
-            let stack_clr = match max_layer_clearance {
-                Some(mlc) => w.obs_clr.max(mlc),
-                None => w.obs_clr,
-            };
-            let vvg = ((w.via_size * 0.5 + default_via_size * 0.5 + stack_clr) * inv_step).max(1.0);
-            let vr = vvg + w.off_cells;
-            fill_disk(vr, &mut disk_spans);
+            fill_disk(w.vr, &mut disk_spans);
             for &(ex, ey) in &disk_spans {
                 self.blocked_vias.add_span(
-                    w.gx.wrapping_add(ex),
-                    w.gy.wrapping_sub(ey),
-                    w.gy.wrapping_add(ey),
+                    (w.gx + (ex as i64)) as i32,
+                    (w.gy - (ey as i64)) as i32,
+                    (w.gy + (ey as i64)) as i32,
                 );
             }
         }
@@ -3154,8 +3325,32 @@ impl GridObstacleMap {
         edge_expand: i32,
         layer_exempt: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<()> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let num_layers = self.num_layers;
+        let check_i32 = |v: i64| -> PyResult<i32> {
+            if v < (i32::MIN as i64) || v > (i32::MAX as i64) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "stamp_rect_edge_band: coordinate overflows i32",
+                ));
+            }
+            Ok(v as i32)
+        };
+        let grid_margin = (edge_expand as i64) + 5;
+        let min_x = check_i32((gmin_x as i64) - grid_margin)?;
+        let max_x = check_i32((gmax_x as i64) + grid_margin)?;
+        let min_y = check_i32((gmin_y as i64) - grid_margin)?;
+        let max_y = check_i32((gmax_y as i64) + grid_margin)?;
+
+        let lx_t_hi = check_i32(((gmin_x as i64) + (track_expand as i64)).min((gmin_x as i64) + (edge_expand as i64)))?;
+        let lx_v_hi = check_i32(((gmin_x as i64) + (via_expand as i64) - 1).min((gmin_x as i64) + (edge_expand as i64)))?;
+        let rx_t_lo = check_i32(((gmax_x as i64) - (track_expand as i64)).max((gmax_x as i64) - (edge_expand as i64)))?;
+        let rx_v_lo = check_i32(((gmax_x as i64) - (via_expand as i64) + 1).max((gmax_x as i64) - (edge_expand as i64)))?;
+        let mx0 = check_i32((gmin_x as i64) + (track_expand as i64) + 1)?;
+        let mx1 = check_i32((gmax_x as i64) - (track_expand as i64) - 1)?;
+        let ty_t_hi = check_i32(((gmin_y as i64) + (track_expand as i64)).min((gmin_y as i64) + (edge_expand as i64)))?;
+        let ty_v_hi = check_i32(((gmin_y as i64) + (via_expand as i64) - 1).min((gmin_y as i64) + (edge_expand as i64)))?;
+        let by_t_lo = check_i32(((gmax_y as i64) - (track_expand as i64)).max((gmax_y as i64) - (edge_expand as i64)))?;
+        let by_v_lo = check_i32(((gmax_y as i64) - (via_expand as i64) + 1).max((gmax_y as i64) - (edge_expand as i64)))?;
+
         let mut ex_sets: Vec<FxHashSet<i64>> = vec![FxHashSet::default(); num_layers];
         let mut any_ex = false;
         if let Some(d) = layer_exempt {
@@ -3171,12 +3366,7 @@ impl GridObstacleMap {
             }
         }
 
-        let grid_margin = edge_expand + 5;
-        let min_x = gmin_x - grid_margin;
-        let max_x = gmax_x + grid_margin;
-        let min_y = gmin_y - grid_margin;
-        let max_y = gmax_y + grid_margin;
-
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let sb = Arc::make_mut(&mut self.static_blocked_bitmap);
         sb.ensure_bounds(min_x, min_y, max_x, max_y);
         let sv = Arc::make_mut(&mut self.static_via_bitmap);
@@ -3186,30 +3376,38 @@ impl GridObstacleMap {
             if x0 > x1 || y0 > y1 {
                 return;
             }
+            let x0_64 = x0 as i64;
+            let x1_64 = x1 as i64;
+            let y0_64 = y0 as i64;
+            let y1_64 = y1 as i64;
             if do_track {
                 if !any_ex {
                     for li in 0..num_layers {
-                        for gy in y0..=y1 {
-                            for gx in x0..=x1 {
-                                sb.set_fast(gx, gy, li);
+                        for gy64 in y0_64..=y1_64 {
+                            let gy = gy64 as i32;
+                            for gx64 in x0_64..=x1_64 {
+                                sb.set_fast(gx64 as i32, gy, li);
                             }
                         }
                     }
                 } else {
                     for li in 0..num_layers {
-                        let ex = &ex_sets[li];
-                        if ex.is_empty() {
-                            for gy in y0..=y1 {
-                                for gx in x0..=x1 {
-                                    sb.set_fast(gx, gy, li);
+                        let ex_s = &ex_sets[li];
+                        if ex_s.is_empty() {
+                            for gy64 in y0_64..=y1_64 {
+                                let gy = gy64 as i32;
+                                for gx64 in x0_64..=x1_64 {
+                                    sb.set_fast(gx64 as i32, gy, li);
                                 }
                             }
                         } else {
-                            for gy in y0..=y1 {
+                            for gy64 in y0_64..=y1_64 {
+                                let gy = gy64 as i32;
                                 let y_lo = (gy as i64) & 0xFFFF_FFFF;
-                                for gx in x0..=x1 {
+                                for gx64 in x0_64..=x1_64 {
+                                    let gx = gx64 as i32;
                                     let key = ((gx as i64) << 32) + y_lo;
-                                    if !ex.contains(&key) {
+                                    if !ex_s.contains(&key) {
                                         sb.set_fast(gx, gy, li);
                                     }
                                 }
@@ -3219,37 +3417,28 @@ impl GridObstacleMap {
                 }
             }
             if do_via {
-                for gy in y0..=y1 {
-                    for gx in x0..=x1 {
-                        sv.set_fast(gx, gy, 0);
+                for gy64 in y0_64..=y1_64 {
+                    let gy = gy64 as i32;
+                    for gx64 in x0_64..=x1_64 {
+                        sv.set_fast(gx64 as i32, gy, 0);
                     }
                 }
             }
         };
 
-        // Left edge: x in [gmin_x - grid_margin .. gmin_x + edge_expand]
-        let lx_t_hi = (gmin_x + track_expand).min(gmin_x + edge_expand);
-        let lx_v_hi = (gmin_x + via_expand - 1).min(gmin_x + edge_expand);
+        // Left band: x in [min_x, gmin_x + edge_expand], y in [min_y, max_y]
         stamp_rect(min_x, lx_t_hi, min_y, max_y, true, false);
         stamp_rect(min_x, lx_v_hi, min_y, max_y, false, true);
 
-        // Right edge: x in [gmax_x - edge_expand .. gmax_x + grid_margin]
-        let rx_t_lo = (gmax_x - track_expand).max(gmax_x - edge_expand);
-        let rx_v_lo = (gmax_x - via_expand + 1).max(gmax_x - edge_expand);
+        // Right band: x in [gmax_x - edge_expand, max_x], y in [min_y, max_y]
         stamp_rect(rx_t_lo, max_x, min_y, max_y, true, false);
         stamp_rect(rx_v_lo, max_x, min_y, max_y, false, true);
 
-        // Top & bottom middle spans: x in [gmin_x + track_expand + 1 .. gmax_x - track_expand - 1]
-        let mx0 = gmin_x + track_expand + 1;
-        let mx1 = gmax_x - track_expand - 1;
+        // Middle x band: [gmin_x + edge_expand + 1, gmax_x - edge_expand - 1]
         if mx0 <= mx1 {
-            let ty_t_hi = (gmin_y + track_expand).min(gmin_y + edge_expand);
-            let ty_v_hi = (gmin_y + via_expand - 1).min(gmin_y + edge_expand);
             stamp_rect(mx0, mx1, min_y, ty_t_hi, true, false);
             stamp_rect(mx0, mx1, min_y, ty_v_hi, false, true);
 
-            let by_t_lo = (gmax_y - track_expand).max(gmax_y - edge_expand);
-            let by_v_lo = (gmax_y - via_expand + 1).max(gmax_y - edge_expand);
             stamp_rect(mx0, mx1, by_t_lo, max_y, true, false);
             stamp_rect(mx0, mx1, by_v_lo, max_y, false, true);
         }
@@ -3274,16 +3463,44 @@ impl GridObstacleMap {
         via_expand: i32,
         layer_exempt: Option<&Bound<'_, pyo3::types::PyDict>>,
     ) -> PyResult<()> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        let grid_margin = track_expand.max(via_expand) + 5;
-        let gx_lo = gmin_x - grid_margin;
-        let gx_hi = gmax_x + grid_margin;
-        let gy_lo = gmin_y - grid_margin;
-        let gy_hi = gmax_y + grid_margin;
-        if gx_hi < gx_lo || gy_hi < gy_lo || rings.is_empty() {
+        if !(grid_step.is_finite()
+            && grid_step > 0.0
+            && (1.0 / grid_step).is_finite()
+            && track_edge_clearance.is_finite()
+            && via_edge_clearance.is_finite())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_polygon_edge_band: non-finite scalar parameter or grid_step <= 0",
+            ));
+        }
+        let grid_margin = (track_expand.max(via_expand) as i64) + 5;
+        let gx_lo64 = (gmin_x as i64) - grid_margin;
+        let gx_hi64 = (gmax_x as i64) + grid_margin;
+        let gy_lo64 = (gmin_y as i64) - grid_margin;
+        let gy_hi64 = (gmax_y as i64) + grid_margin;
+        if gx_lo64 < (i32::MIN as i64)
+            || gx_hi64 > (i32::MAX as i64)
+            || gy_lo64 < (i32::MIN as i64)
+            || gy_hi64 > (i32::MAX as i64)
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_polygon_edge_band: grid bounds overflow i32",
+            ));
+        }
+        if gx_hi64 < gx_lo64 || gy_hi64 < gy_lo64 || rings.is_empty() {
             return Ok(());
         }
-        let nx = (gx_hi - gx_lo + 1) as usize;
+        let nx64 = gx_hi64 - gx_lo64 + 1;
+        if nx64 <= 0 || nx64 > 2_000_000 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_polygon_edge_band: row width exceeds allowed bound",
+            ));
+        }
+        let nx = nx64 as usize;
+        let gx_lo = gx_lo64 as i32;
+        let gx_hi = gx_hi64 as i32;
+        let gy_lo = gy_lo64 as i32;
+        let gy_hi = gy_hi64 as i32;
         let num_layers = self.num_layers;
 
         let mut ex_sets: Vec<FxHashSet<i64>> = vec![FxHashSet::default(); num_layers];
@@ -3348,6 +3565,7 @@ impl GridObstacleMap {
             return Ok(());
         }
 
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let sb = Arc::make_mut(&mut self.static_blocked_bitmap);
         sb.ensure_bounds(gx_lo, gy_lo, gx_hi, gy_hi);
         let sv = Arc::make_mut(&mut self.static_via_bitmap);
@@ -3359,11 +3577,12 @@ impl GridObstacleMap {
         let mut dist_sq_row: Vec<f64> = vec![f64::INFINITY; nx];
         let mut xis: Vec<f64> = Vec::with_capacity(64);
         let mut px_axis: Vec<f64> = Vec::with_capacity(nx);
-        for gx in gx_lo..=gx_hi {
-            px_axis.push((gx as f64) * grid_step);
+        for gx64 in gx_lo64..=gx_hi64 {
+            px_axis.push((gx64 as f64) * grid_step);
         }
 
-        for gy in gy_lo..=gy_hi {
+        for gy64 in gy_lo64..=gy_hi64 {
+            let gy = gy64 as i32;
             let py = (gy as f64) * grid_step;
             inside_row.fill(0);
             for re in &ring_edges {
@@ -3397,7 +3616,7 @@ impl GridObstacleMap {
             let mut any_inside = false;
             for i in 0..nx {
                 if inside_row[i] == 0 {
-                    let gx = gx_lo + (i as i32);
+                    let gx = (gx_lo64 + (i as i64)) as i32;
                     for li in 0..num_layers {
                         sb.set_fast(gx, gy, li);
                     }
@@ -3419,8 +3638,8 @@ impl GridObstacleMap {
                 }
                 let x_lo = e.min_x - dist_thr;
                 let x_hi = e.max_x + dist_thr;
-                let i0 = (((x_lo * inv_step).floor() as i64) - (gx_lo as i64)).clamp(0, nx as i64) as usize;
-                let i1 = ((((x_hi * inv_step).ceil() as i64) - (gx_lo as i64)) + 1).clamp(0, nx as i64) as usize;
+                let i0 = (((x_lo * inv_step).floor() as i64) - gx_lo64).clamp(0, nx64) as usize;
+                let i1 = ((((x_hi * inv_step).ceil() as i64) - gx_lo64) + 1).clamp(0, nx64) as usize;
                 if i0 >= i1 {
                     continue;
                 }
@@ -3466,7 +3685,7 @@ impl GridObstacleMap {
                     continue;
                 }
                 let md = dist_sq_row[i].sqrt();
-                let gx = gx_lo + (i as i32);
+                let gx = (gx_lo64 + (i as i64)) as i32;
                 if md < track_edge_clearance {
                     if !any_ex {
                         for li in 0..num_layers {

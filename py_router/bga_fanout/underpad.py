@@ -155,6 +155,11 @@ class _Occ:
         if self._rust is not None:
             self._rust.restore_grid(snap)
             return
+        if isinstance(snap, (bytes, bytearray)) and len(snap) == self.nl * self.nx * self.ny:
+            ncells = self.nx * self.ny
+            for L in range(self.nl):
+                self.grid[L][:] = snap[L * ncells:(L + 1) * ncells]
+            return
         for L in range(self.nl):
             self.grid[L][:] = snap[L]
 
@@ -164,8 +169,19 @@ class _Occ:
         ncells = self.nx * self.ny
         snap = self._rust.snapshot_grid()
         self.grid = [bytearray(snap[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
-        self.soft = [bytearray(ncells) for _ in range(self.nl)]
+        soft_flat, soft_owners = self._rust.export_soft()
+        if soft_flat:
+            self.soft = [bytearray(soft_flat[L * ncells:(L + 1) * ncells]) for L in range(self.nl)]
+            self.soft_owner = {(L, idx): owner for L, idx, owner in soft_owners}
+            self.has_soft = True
+        else:
+            self.soft = [bytearray(ncells) for _ in range(self.nl)]
+            self.soft_owner = {}
+            self.has_soft = False
         self._ones = b'\x01' * self.ny
+        # Permanently switch to Python backend so subsequent block/snapshot/restore
+        # operations never desync between Rust and Python grids.
+        self._rust = None
 
     # The lattice is a NODE lattice: cell (ix, iy) is the point
     # x0 + ix*res (see `xy`), and a coordinate is quantised by truncation.
@@ -1286,7 +1302,10 @@ def generate_underpad_escape(footprint: Footprint,
     # exactly what gets stamped into occ (plus per-item radii and net ids).
     home_r = max(pad_keep, via_keep)
     _EMPTY = frozenset()
-    layer_idx = {name: i for i, name in enumerate(layers)}
+    layer_idx = {}
+    for _li, _lname in enumerate(layers):
+        if _lname not in layer_idx:
+            layer_idx[_lname] = _li
     exact_vias: List[Tuple] = []      # (x, y, ring_r, drill_r, net_id) - real vias
     exact_segs: List[Tuple] = []      # (x1, y1, x2, y2, half_w, net_id, layer) - real tracks
     reserved_sites: List[Tuple] = []  # (x, y, ring_r, drill_r, net_id) - pending via-in-pads

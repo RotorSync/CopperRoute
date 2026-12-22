@@ -429,34 +429,72 @@ class TestObstacleMapAndTapParity(unittest.TestCase):
         _BASE_MAP_SEEN_KEYS.clear()
         _EDGE_KEEPOUT_CACHE.clear()
 
-        for step_idx, nid in enumerate((1, 3, 4, 8)):
-            nc = {k: v for k, v in nc_full.items() if k != nid}
-            os.environ['KICAD_BASE_MAP_TEMPLATE'] = '0'
-            m_ref = build_base_obstacle_map(pcb, cfg, [nid], net_clearances=nc)
-            os.environ['KICAD_BASE_MAP_TEMPLATE'] = '1'
-            m_tpl = build_base_obstacle_map(pcb, cfg, [nid], net_clearances=nc)
-            self.assertEqual(m_ref.content_digest(), m_tpl.content_digest())
-            if step_idx == 0:
-                # 1st touch: 2-touch admission filter skips template build
-                self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 0)
-            else:
-                # 2nd+ touch: template built and reused across delta net_clearances
-                self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 1)
-
-        # Local windows with identical board_bounds but different parent_board_bounds
-        w1 = make_local_window(pcb, 15.0, 15.0, 8.0)
-        w2 = copy.copy(w1)
-        w2.board_info = copy.copy(w1.board_info)
-        w2.board_info.parent_board_bounds = w1.board_info.board_bounds
-        for w in (w1, w2):
-            for nid in (1, 3, 4):
+        prev_tpl_env = os.environ.get('KICAD_BASE_MAP_TEMPLATE')
+        try:
+            for step_idx, nid in enumerate((1, 3, 4, 8)):
+                nc = {k: v for k, v in nc_full.items() if k != nid}
                 os.environ['KICAD_BASE_MAP_TEMPLATE'] = '0'
-                m_ref = build_base_obstacle_map(w, cfg, [nid], net_clearances=nc_full)
+                m_ref = build_base_obstacle_map(pcb, cfg, [nid], net_clearances=nc)
                 os.environ['KICAD_BASE_MAP_TEMPLATE'] = '1'
-                m_tpl = build_base_obstacle_map(w, cfg, [nid], net_clearances=nc_full)
+                m_tpl = build_base_obstacle_map(pcb, cfg, [nid], net_clearances=nc)
                 self.assertEqual(m_ref.content_digest(), m_tpl.content_digest())
-        # Full-board template cache must remain untouched by local windows
-        self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 1)
+                if step_idx == 0:
+                    # 1st touch: 2-touch admission filter skips template build
+                    self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 0)
+                else:
+                    # 2nd+ touch: template built and reused across delta net_clearances
+                    self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 1)
+
+            # Blocker 18: clearance-delta must ALSO re-stamp a net whose off-grid
+            # segment initially stamped 0 cells at low clearance, when clearance rises!
+            pcb_off = _make_synthetic_pcb(14, include_custom_pad=False)
+            # Net 99 has ONLY a tiny off-grid segment at (20.05, 20.05) with width=0.001
+            # so at clearance=0.01 (margin ~0.085? use negative/tiny clearance) it stamps 0 cells,
+            # while at clearance=0.35 it stamps many cells!
+            seg99 = Segment(start_x=35.05, start_y=35.05, end_x=35.05, end_y=35.05,
+                            width=0.001, layer='F.Cu', net_id=99)
+            pcb_off.segments.append(seg99)
+            cfg_off = GridRouteConfig(
+                grid_step=0.1, track_width=0.01, clearance=0.01,
+                via_size=0.01, via_drill=0.005, hole_to_hole_clearance=0.0,
+                layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+            )
+            _BASE_MAP_TEMPLATE_CACHE.clear()
+            _BASE_MAP_SEEN_KEYS.clear()
+            # Touch 1 & 2 build template with net 99 at low clearance (0 cells stamped for net 99)
+            for nid in (1, 2):
+                os.environ['KICAD_BASE_MAP_TEMPLATE'] = '1'
+                build_base_obstacle_map(pcb_off, cfg_off, [nid], net_clearances={99: 0.01})
+            self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 1)
+            # Touch 3 raises net 99 clearance to 0.35 -> must re-stamp net 99 identically!
+            os.environ['KICAD_BASE_MAP_TEMPLATE'] = '0'
+            m_ref_99 = build_base_obstacle_map(pcb_off, cfg_off, [3], net_clearances={99: 0.35})
+            os.environ['KICAD_BASE_MAP_TEMPLATE'] = '1'
+            m_tpl_99 = build_base_obstacle_map(pcb_off, cfg_off, [3], net_clearances={99: 0.35})
+            self.assertEqual(m_ref_99.content_digest(), m_tpl_99.content_digest())
+            self.assertTrue(m_tpl_99.is_blocked(350, 350, 0))
+
+            # Local windows with identical board_bounds but different parent_board_bounds
+            _BASE_MAP_WINDOW_TEMPLATE_CACHE.clear()
+            w1 = make_local_window(pcb, 15.0, 15.0, 14.0)
+            w2 = copy.copy(w1)
+            w2.board_info = copy.copy(w1.board_info)
+            w2.board_info.parent_board_bounds = w1.board_info.board_bounds
+            for w in (w1, w2):
+                for nid in (1, 3, 4):
+                    os.environ['KICAD_BASE_MAP_TEMPLATE'] = '0'
+                    m_ref = build_base_obstacle_map(w, cfg, [nid], net_clearances=nc_full)
+                    os.environ['KICAD_BASE_MAP_TEMPLATE'] = '1'
+                    m_tpl = build_base_obstacle_map(w, cfg, [nid], net_clearances=nc_full)
+                    self.assertEqual(m_ref.content_digest(), m_tpl.content_digest())
+            # Window template cache must actually populate & keep full-board cache isolated
+            self.assertGreaterEqual(len(_BASE_MAP_WINDOW_TEMPLATE_CACHE), 1)
+            self.assertEqual(len(_BASE_MAP_TEMPLATE_CACHE), 1)
+        finally:
+            if prev_tpl_env is None:
+                os.environ.pop('KICAD_BASE_MAP_TEMPLATE', None)
+            else:
+                os.environ['KICAD_BASE_MAP_TEMPLATE'] = prev_tpl_env
 
     def test_drill_via_spans_exact_parity_with_numpy(self):
         import obstacle_map as om
@@ -673,6 +711,279 @@ class TestClearanceAndParserParity(unittest.TestCase):
             self.assertEqual(len(blocks), 2)
         finally:
             os.unlink(path)
+
+
+class TestCodexR2Regressions(unittest.TestCase):
+    """Targeted regression tests for every Codex #332 blocker and edge case."""
+
+    def test_underpad_round9_seg_clear_fallback_oom_and_dup_layers(self):
+        # Blocker 1: (15.0, 0.0), r=1.0 on x0=0, y0=0, res=1 MUST stamp col 14!
+        prev = os.environ.get('KICAD_UNDERPAD_RUST')
+        try:
+            os.environ['KICAD_UNDERPAD_RUST'] = '0'
+            o_py = _Occ((0.0, 0.0, 20.0, 5.0), 1.0, ['F.Cu', 'B.Cu'])
+            os.environ['KICAD_UNDERPAD_RUST'] = '1'
+            o_rs = _Occ((0.0, 0.0, 20.0, 5.0), 1.0, ['F.Cu', 'B.Cu'])
+        finally:
+            if prev is None:
+                os.environ.pop('KICAD_UNDERPAD_RUST', None)
+            else:
+                os.environ['KICAD_UNDERPAD_RUST'] = prev
+        o_py.block_layer(0, 15.0, 0.0, 1.0)
+        o_rs.block_layer(0, 15.0, 0.0, 1.0)
+        self.assertEqual(o_py.blocked(0, 14, 0), 1)
+        self.assertEqual(o_rs.blocked(0, 14, 0), 1)
+
+        # Blocker 2: 49 * (1/49) endpoint cell 24 in seg_clear & seg_soft_hits!
+        o_rs2 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
+        o_rs2.set_cell_val = o_rs2._rust.set_cell(0, 24, 0, 1)
+        # Length 24.0 at res=1.0 -> n = int(24.0 / 0.5) + 1 = 49
+        self.assertFalse(o_rs2.seg_clear(0, (0.0, 0.0), (24.0, 0.0)))
+        o_rs3 = _Occ((0.0, 0.0, 30.0, 4.0), 1.0, ['F.Cu', 'B.Cu'])
+        o_rs3.mark_soft_layer(0, 24.0, 0.0, 0.1, 7)
+        self.assertGreaterEqual(o_rs3.seg_soft_hits(0, (0.0, 0.0), (24.0, 0.0), 99), 1)
+
+        # Blockers 3, 4, 5: OOM guard, bad constructor, negative/NaN via_cost
+        with self.assertRaises(MemoryError):
+            grid_router.UnderpadAstar(2048, 2048, 8, 0.0, 0.0, 0.025)
+        with self.assertRaises(ValueError):
+            grid_router.UnderpadAstar(10, 10, 2, 0.0, 0.0, 0.0)
+        with self.assertRaises(ValueError):
+            o_rs3._rust.astar(
+                2, 2, 0, 1, 1, 5, 3, [0, 1], True, -5.0, 1,
+                {(2, 2)}, None, None, 0, None, False, None,
+            )
+        with self.assertRaises(ValueError):
+            o_rs3._rust.astar(
+                2, 2, 0, 1, 1, 5, 3, [0, 1], True, float('nan'), 1,
+                {(2, 2)}, None, None, 0, None, False, None,
+            )
+
+        # Blocker 6: _ensure_py_grid_for_fallback preserves soft state + switches backend
+        o_fb = _Occ((0.0, 0.0, 5.0, 5.0), 0.5, ['F.Cu', 'B.Cu'])
+        o_fb.block_layer(0, 2.0, 2.0, 0.5)
+        o_fb.mark_soft_layer(1, 3.0, 3.0, 0.5, 42)
+        snap_before = o_fb.snapshot_grid()
+        o_fb._ensure_py_grid_for_fallback()
+        self.assertIsNone(o_fb._rust)
+        self.assertTrue(o_fb.has_soft)
+        cx, cy = o_fb.cell(3.0, 3.0)
+        self.assertTrue(o_fb.soft_foreign(1, cx, cy, 99))
+        self.assertFalse(o_fb.soft_foreign(1, cx, cy, 42))
+        # Post-fallback mutations + restoring pre-fallback Rust flat snapshot work seamlessly
+        o_fb.block_layer(0, 0.5, 0.5, 0.2)
+        c0 = o_fb.cell(0.5, 0.5)
+        self.assertEqual(o_fb.blocked(0, *c0), 1)
+        o_fb.restore_grid(snap_before)
+        self.assertEqual(o_fb.blocked(0, *c0), 0)
+
+    def test_reroute_foreign_pad_grid_invalidates_interior_mutation_and_id_reuse(self):
+        # Blocker 8: interior pad mutation and list id reuse must invalidate cache
+        _FOREIGN_PAD_INDEX_CACHE.clear()
+        pads = [
+            Pad(component_ref=f'R{i}', pad_number='1',
+                global_x=float(i * 2), global_y=20.0, local_x=0.0, local_y=0.0,
+                size_x=0.6, size_y=0.6, shape='rect', layers=['F.Cu'],
+                net_id=i + 1, net_name=f'N{i+1}')
+            for i in range(20)
+        ]
+        seg = [{'start': (10.0, 1.0), 'end': (10.0, 3.0)}]
+        self.assertTrue(segments_clear_of_foreign_pads(seg, 'F.Cu', 999, pads, {}, margin=0.2))
+        # Move interior pad #10 directly onto the segment!
+        pads[10].global_x = 10.0
+        pads[10].global_y = 2.0
+        self.assertFalse(segments_clear_of_foreign_pads(seg, 'F.Cu', 999, pads, {}, margin=0.2))
+
+    def test_digests_graphic_ring_trapezoid_and_no_hash_collisions(self):
+        # Blocker 9: graphic_ring mutation changes fast_tap_spatial_digest_parts (list & iter)
+        s = Segment(start_x=1.0, start_y=1.0, end_x=2.0, end_y=1.0,
+                    width=0.1, layer='F.Cu', net_id=0, graphic=True,
+                    graphic_ring=((0.0, 0.0), (2.0, 0.0), (2.0, 2.0)))
+        d_l1 = grid_router.fast_tap_spatial_digest_parts([s], [], {})
+        d_i1 = grid_router.fast_tap_spatial_digest_parts(iter([s]), iter([]), {})
+        s.graphic_ring = ((0.0, 0.0), (5.0, 0.0), (5.0, 5.0))
+        d_l2 = grid_router.fast_tap_spatial_digest_parts([s], [], {})
+        d_i2 = grid_router.fast_tap_spatial_digest_parts(iter([s]), iter([]), {})
+        self.assertNotEqual(d_l1, d_l2)
+        self.assertNotEqual(d_i1, d_i2)
+
+        # Blocker 11: pad dict key -1 vs -2 never collide; oversized ints & str subclasses decline
+        p = Pad(component_ref='U1', pad_number='1', global_x=1.0, global_y=1.0,
+                local_x=0.0, local_y=0.0, size_x=0.5, size_y=0.5, shape='rect',
+                layers=['F.Cu'], net_id=1, net_name='N1')
+        p_m1 = grid_router.fast_tap_spatial_digest_parts([], [], {-1: [p]})
+        p_m2 = grid_router.fast_tap_spatial_digest_parts([], [], {-2: [p]})
+        self.assertIsNotNone(p_m1)
+        self.assertNotEqual(p_m1, p_m2)
+        # Oversized int (> i64) and custom str subclass must return None (Python fallback)
+        self.assertIsNone(grid_router.fast_tap_spatial_digest_parts([], [], {2**64: [p]}))
+
+        class _EvilStr(str):
+            def __hash__(self):
+                return 42
+
+        s_evil = Segment(start_x=1.0, start_y=1.0, end_x=2.0, end_y=1.0,
+                         width=0.1, layer=_EvilStr('F.Cu'), net_id=1)
+        self.assertIsNone(grid_router.fast_tap_spatial_digest_parts([s_evil], [], {}))
+
+        # Blockers 10 & 21: _trapezoid_unrot_bbox in Rust digest & Python _window_value
+        from plane_pad_tap import _window_value
+        pt = Pad(component_ref='U2', pad_number='1', global_x=2.0, global_y=2.0,
+                 local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6, shape='trapezoid',
+                 layers=['F.Cu'], net_id=2, net_name='N2')
+        pt._trapezoid_unrot_bbox = (1.0, 2.0)
+        # allow_nested=False returns None for non-None _trapezoid_unrot_bbox
+        self.assertIsNone(grid_router.fast_tap_window_items_digest([pt], Pad, 2, False))
+        w_rs1 = grid_router.fast_tap_window_items_digest([pt], Pad, 2, True)
+        w_py1 = _window_value(pt)
+        pt._trapezoid_unrot_bbox = (3.0, 4.0)
+        w_rs2 = grid_router.fast_tap_window_items_digest([pt], Pad, 2, True)
+        w_py2 = _window_value(pt)
+        self.assertIsNotNone(w_rs1)
+        self.assertNotEqual(w_rs1, w_rs2)
+        self.assertNotEqual(w_py1, w_py2)
+        # Extra per-instance attr forces generic _window_value branch -> still tracks _trapezoid_unrot_bbox!
+        pt.extra_custom_attr = 123
+        g1 = _window_value(pt)
+        pt._trapezoid_unrot_bbox = (5.0, 6.0)
+        g2 = _window_value(pt)
+        self.assertNotEqual(g1, g2)
+
+    def test_geometry_and_obstacle_map_safety_atomicity_and_overflow(self):
+        # Blocker 12: steep near-vertical capsule & tie_eps > margin
+        sp_steep = grid_router.capsule_spans(-4e-13, -1.0, 4e-13, 1.0, 1e-13, 1.0, 0.0)
+        self.assertGreater(len(sp_steep), 0)
+        self.assertTrue(any(row[0] == 0 for row in sp_steep))
+        sp_tie = grid_router.capsule_spans(0.0, 0.0, 1.0, 0.0, 0.05, 0.1, 0.25)
+        self.assertGreater(len(sp_tie), 0)
+
+        # Minor: points_to_vertical_spans validates (N, 2) and handles i32::MAX
+        with self.assertRaises(ValueError):
+            grid_router.points_to_vertical_spans(np.zeros((2, 3), dtype=np.int32))
+        imax = np.iinfo(np.int32).max
+        sp_max = grid_router.points_to_vertical_spans(
+            np.array([[0, imax - 1], [0, imax]], dtype=np.int32))
+        self.assertEqual(sp_max.tolist(), [[0, imax - 1, imax]])
+
+        # Blocker 14: stamp_segments_direct atomicity on PyErr (100M guard on seg #2)
+        m = grid_router.GridObstacleMap(2)
+        d_empty = m.content_digest()
+        s_ok = Segment(start_x=1.0, start_y=1.0, end_x=2.0, end_y=1.0,
+                       width=0.2, layer='F.Cu', net_id=1)
+        s_bad = Segment(start_x=0.0, start_y=0.0, end_x=1e7, end_y=1e7,
+                        width=0.2, layer='F.Cu', net_id=2)
+        with self.assertRaises(ValueError):
+            m.stamp_segments_direct(
+                [s_ok, s_bad], [], ['F.Cu', 'B.Cu'], [0.2, 0.2], [0.2, 0.2],
+                0.2, 0.1, 0.1, None, None, None, 0.0, 0.4, 0.1, 1e-9, False,
+            )
+        # Map must remain 100% untouched!
+        self.assertEqual(m.content_digest(), d_empty)
+
+        # Blocker 15: overflow checks on offset span groups, edge bands, drill_via_spans
+        with self.assertRaises(ValueError):
+            m.add_offset_span_groups([(0, imax, np.array([[0, 1, 2]], dtype=np.int32))], 0)
+        with self.assertRaises(ValueError):
+            m.add_via_offset_span_groups([(0, imax, np.array([[0, 1, 2]], dtype=np.int32))])
+        with self.assertRaises(ValueError):
+            m.stamp_rect_edge_band(0, 0, imax, 10, 2, 2, 2, None)
+        with self.assertRaises(ValueError):
+            grid_router.drill_via_spans([(1e15, 0.0, 0.3)], 0.2, 0.2, 0.1, 1e-9)
+        # drill_via_spans when required_dist < tie_eps matches Python (required_dist - tie_eps)^2
+        sp_d = grid_router.drill_via_spans([(0.0, 0.0, 0.0)], 0.0, 0.05, 0.1, 0.25)
+        self.assertGreater(len(sp_d), 0)
+
+        # Blocker 16: stamp_vias_direct short routing_layers returns all indices untouched
+        m4 = grid_router.GridObstacleMap(4)
+        d4 = m4.content_digest()
+        v1 = Via(x=5.0, y=5.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+        skipped = m4.stamp_vias_direct(
+            [v1], [], ['F.Cu', 'B.Cu'], 0.45, [0.2, 0.2], 0.1, 0.1,
+            None, None, None, 0.0, 0.25, 0.1,
+        )
+        self.assertEqual(skipped, [0])
+        self.assertEqual(m4.content_digest(), d4)
+
+        # BITMAP_MAX_CELLS overflow fallback in stamp_segments_direct
+        m_ov = grid_router.GridObstacleMap(2)
+        s_far1 = Segment(start_x=0.0, start_y=0.0, end_x=0.2, end_y=0.0,
+                         width=0.2, layer='F.Cu', net_id=1)
+        s_far2 = Segment(start_x=20000.0, start_y=20000.0, end_x=20000.2, end_y=20000.0,
+                         width=0.2, layer='F.Cu', net_id=2)
+        m_ov.stamp_segments_direct(
+            [s_far1, s_far2], [], ['F.Cu', 'B.Cu'], [0.2, 0.2], [0.2, 0.2],
+            0.2, 0.1, 0.1, None, None, None, 0.0, 0.4, 0.1, 1e-9, False,
+        )
+        self.assertTrue(m_ov.is_blocked(1, 0, 0))
+        self.assertTrue(m_ov.is_blocked(200001, 200000, 0))
+
+    def test_tap_spatial_index_cow_rollback_and_foreign_pad_invalidation(self):
+        # Blocker 19: _tap_spatial_index copy-on-write never mutates saved cache buckets
+        pcb = _make_synthetic_pcb(6, include_custom_pad=False)
+        _tap_spatial_index(pcb)
+        saved_cache = pcb._tap_spatial_index_cache
+        saved_seg_b, saved_via_b, _ = saved_cache[1]
+        saved_seg_counts = {k: len(v) for k, v in saved_seg_b.items()}
+        saved_via_counts = {k: len(v) for k, v in saved_via_b.items()}
+
+        trial_seg = Segment(start_x=6.0, start_y=6.0, end_x=8.0, end_y=8.0,
+                            width=0.15, layer='F.Cu', net_id=99)
+        trial_via = Via(x=6.5, y=12.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=99)
+        pcb.segments.append(trial_seg)
+        pcb.vias.append(trial_via)
+        new_seg_b, new_via_b, _ = _tap_spatial_index(pcb)
+        self.assertIsNot(new_seg_b, saved_seg_b)
+        self.assertIsNot(new_via_b, saved_via_b)
+        # Previously saved cache tuple must contain ZERO trial copper!
+        self.assertEqual({k: len(v) for k, v in saved_seg_b.items()}, saved_seg_counts)
+        self.assertEqual({k: len(v) for k, v in saved_via_b.items()}, saved_via_counts)
+
+        # Blocker 20: _foreign_pad_arrays detects appended & in-place-edited pads
+        # even when _foreign_seg_arr_trust is True, and custom _poly_bbox refreshes!
+        pcb2 = _make_synthetic_pcb(6, include_custom_pad=True)
+        d_before = ser._seg_foreign_pad_dist(pcb2, 1, 25.0, 25.0, 26.0, 25.0, 'F.Cu')
+        pcb2._foreign_seg_arr_trust = True
+        try:
+            # Append a new pad right onto the segment
+            new_pad = Pad(component_ref='X9', pad_number='1', global_x=25.5, global_y=25.0,
+                          local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6, shape='rect',
+                          layers=['F.Cu'], net_id=2, net_name='N2')
+            pcb2.pads_by_net[2].append(new_pad)
+            d_after_append = ser._seg_foreign_pad_dist(pcb2, 1, 25.0, 25.0, 26.0, 25.0, 'F.Cu')
+            self.assertLessEqual(d_after_append, 0.0)
+            self.assertNotEqual(d_before, d_after_append)
+
+            # In-place move new_pad far away
+            new_pad.global_x = 39.0
+            new_pad.global_y = 39.0
+            d_after_move = ser._seg_foreign_pad_dist(pcb2, 1, 25.0, 25.0, 26.0, 25.0, 'F.Cu')
+            self.assertGreater(d_after_move, 1.0)
+
+            # In-place custom polygon mutation refreshes _poly_bbox!
+            cpad = pcb2.pads_by_net[3][0]
+            _ = ser._seg_foreign_pad_dist(pcb2, 1, 30.0, 30.0, 31.0, 30.0, 'F.Cu')
+            cpad.polygons = [[(29.8, 29.8), (31.2, 29.8), (31.2, 30.2), (29.8, 30.2)]]
+            d_after_poly = ser._seg_foreign_pad_dist(pcb2, 1, 30.0, 30.0, 31.0, 30.0, 'F.Cu')
+            self.assertEqual(d_after_poly, 0.0)
+        finally:
+            pcb2._foreign_seg_arr_trust = False
+
+        # Blocker 17: re-entrant __float__ in net_clearances dict runs BEFORE slice borrow
+        arr = ser._foreign_seg_arrays(pcb2, 'F.Cu')
+        bbox = ser._foreign_seg_bboxes(pcb2, 'F.Cu', validated=True)
+        exempt = ser._foreign_seg_exempt(pcb2, 'F.Cu', 1, arr[0].size, validated=True)
+        mutated = []
+
+        class _MutFloat:
+            def __float__(self):
+                mutated.append(True)
+                return 0.25
+
+        res = grid_router.seg_foreign_seg_min_dist(
+            5.0, 6.0, 10.0, 12.0, 1, 5.0, *arr, *bbox, exempt, 0.1, {2: _MutFloat()}, None,
+        )
+        self.assertTrue(mutated)
+        self.assertTrue(math.isfinite(res))
 
 
 if __name__ == '__main__':

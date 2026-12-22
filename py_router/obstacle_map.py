@@ -40,12 +40,18 @@ try:
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
     from grid_router import drill_via_spans as _rust_drill_via_spans
     from grid_router import points_to_vertical_spans as _rust_points_to_vertical_spans
+    try:
+        _rust_tap_window_items_digest([], Pad, 2, True)
+        _RUST_WIN_DIGEST_HAS_NESTED = True
+    except TypeError:
+        _RUST_WIN_DIGEST_HAS_NESTED = False
 except ImportError:
     _rust_copper_geom_digest = None
     _rust_tap_spatial_digest = None
     _rust_tap_window_items_digest = None
     _rust_drill_via_spans = None
     _rust_points_to_vertical_spans = None
+    _RUST_WIN_DIGEST_HAS_NESTED = False
 
 
 def _safe_dict_sig(d):
@@ -433,13 +439,18 @@ def _build_or_clone_single_net_template(
 
     edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
     copper_sig = _rust_copper_geom_digest(pcb_data.segments, pcb_data.vias)
+    if copper_sig is None:
+        return None
     _ps_parts = []
     _win_val_fn = None
     for _nid, _ps in sorted(pcb_data.pads_by_net.items()):
         if not _ps:
             _ps_parts.append((_nid, 0))
         else:
-            _d = _rust_tap_window_items_digest(_ps, Pad, 2, True)
+            if _RUST_WIN_DIGEST_HAS_NESTED:
+                _d = _rust_tap_window_items_digest(_ps, Pad, 2, True)
+            else:
+                _d = _rust_tap_window_items_digest(_ps, Pad, 2)
             if _d is None:
                 # Exact structural fallback for custom/trapezoid pad nets so
                 # boards with custom pads (e.g. USB-C shields) still hit template cache.
@@ -720,13 +731,23 @@ def _build_or_clone_single_net_template(
             _nid: np.ascontiguousarray(np.concatenate(_rws))
             for _nid, _rws in _own_pad_via_rows.items() if _rws}
 
+        all_source_nids = set(all_nids)
+        for _s in pcb_data.segments:
+            if _s.net_id != 0:
+                all_source_nids.add(_s.net_id)
+        for _v in pcb_data.vias:
+            if _v.net_id != 0:
+                all_source_nids.add(_v.net_id)
+        for _pnid, _pps in pcb_data.pads_by_net.items():
+            if _pnid != 0 and _pps:
+                all_source_nids.add(_pnid)
         cached_nc_map = {
             _nid: _obstacle_clearance(_nid)
-            for _nid in all_nids
+            for _nid in all_source_nids
             if _obstacle_clearance(_nid) != effective_clearance
         }
         entry = (tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift,
-                 cached_nc_map, frozenset(all_nids))
+                 cached_nc_map, frozenset(all_source_nids))
         while len(cache) >= cache_cap:
             cache.popitem(last=False)
         cache[tpl_key] = entry

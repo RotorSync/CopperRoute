@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use numpy::PyReadonlyArray1;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyByteArray, PyDict};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,9 +33,42 @@ const STEPS: [(i32, i32); 8] = [
 const NONE_U32: u32 = u32::MAX;
 const NO_OWNER: i64 = i64::MIN;
 
+const MAX_UNDERPAD_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SEG_SAMPLES: f64 = 10_000_000.0;
+
+#[inline]
+fn try_alloc_vec<T: Clone>(len: usize, val: T) -> PyResult<Vec<T>> {
+    let mut v: Vec<T> = Vec::new();
+    v.try_reserve_exact(len).map_err(|_| {
+        PyMemoryError::new_err(format!("UnderpadAstar: failed to allocate {} elements", len))
+    })?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+/// Exact Python `round(v, 9)` parity (including 15.0 / 1e9 exact division and
+/// decimal halfway ties).
 #[inline]
 fn round9(v: f64) -> f64 {
-    (v * 1e9).round_ties_even() * 1e-9
+    if !v.is_finite() || v == 0.0 || v.abs() >= 1e16 {
+        return v;
+    }
+    let scaled = v * 1e9;
+    // When |scaled| < 4e12, 1 ULP of scaled is <= 2^-10 (~0.001), so staying
+    // > 1e-2 away from a half-integer guarantees `scaled.round_ties_even()`
+    // picks the exact decimal integer, and dividing exact integer `k` (< 2^53)
+    // by exact integer `1e9` produces the correctly-rounded IEEE-754 binary64
+    // value matching CPython `round(v, 9)`.
+    if scaled.abs() < 4e12 {
+        let frac = scaled - scaled.floor();
+        if (frac - 0.5).abs() > 1e-2 {
+            let r = scaled.round_ties_even() / 1e9;
+            return if r == 0.0 { 0.0_f64.copysign(v) } else { r };
+        }
+    }
+    // Exact decimal fallback for halfway ties and huge magnitudes.
+    let s = format!("{:.9}", v);
+    s.parse::<f64>().unwrap_or_else(|_| scaled.round_ties_even() / 1e9)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +189,41 @@ pub struct UnderpadAstar {
 }
 
 impl UnderpadAstar {
+    fn ensure_soft_buffers(&mut self) -> PyResult<()> {
+        if self.soft.is_empty() {
+            let total = self.ncells * self.nl;
+            let soft = try_alloc_vec(total, 0u8)?;
+            let soft_owner = try_alloc_vec(total, NO_OWNER)?;
+            self.soft = soft;
+            self.soft_owner = soft_owner;
+        }
+        Ok(())
+    }
+
+    fn ensure_astar_scratch(&mut self) -> PyResult<()> {
+        if self.g_gen.is_empty() {
+            let total = self.ncells * self.nl;
+            let ncells = self.ncells;
+            let g_gen = try_alloc_vec(total, 0u32)?;
+            let g_val = try_alloc_vec(total, 0.0f64)?;
+            let came = try_alloc_vec(total, NONE_U32)?;
+            let exp_gen = try_alloc_vec(total, 0u32)?;
+            let exp_g = try_alloc_vec(total, 0.0f64)?;
+            let home_gen = try_alloc_vec(ncells, 0u32)?;
+            let cv_all_gen = try_alloc_vec(ncells, 0u32)?;
+            let cv_lay_gen = try_alloc_vec(total, 0u32)?;
+            self.g_gen = g_gen;
+            self.g_val = g_val;
+            self.came = came;
+            self.exp_gen = exp_gen;
+            self.exp_g = exp_g;
+            self.home_gen = home_gen;
+            self.cv_all_gen = cv_all_gen;
+            self.cv_lay_gen = cv_lay_gen;
+        }
+        Ok(())
+    }
+
     fn next_search_gen(&mut self) -> u32 {
         if self.search_gen == u32::MAX {
             self.g_gen.fill(0);
@@ -190,25 +258,47 @@ impl UnderpadAstar {
         true
     }
 
-    /// Exact port of `_Occ._disk_spans(x, y, r)`.
-    fn compute_disk_spans(&mut self, x: f64, y: f64, r: f64) {
+    /// Exact port of `_Occ._disk_spans(x, y, r)` with safe finite/f64 clipping.
+    fn compute_disk_spans(&mut self, x: f64, y: f64, r: f64) -> PyResult<()> {
         self.span_buf.clear();
+        if !(x.is_finite() && y.is_finite() && r.is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: non-finite disk coordinate or radius",
+            ));
+        }
+        if r < 0.0 {
+            return Ok(());
+        }
         let fx = round9((x - self.x0) / self.res);
         let fy = round9((y - self.y0) / self.res);
-        let cx = fx.trunc() as i32;
-        let cy = fy.trunc() as i32;
         let r_res = r / self.res;
-        let rc = r_res.trunc() as i32 + 2;
-        let thr = r_res * r_res;
-        let nx_m1 = (self.nx as i32) - 1;
-        let ny_m1 = (self.ny as i32) - 1;
-        let a0 = (cx - rc).max(0);
-        let a1 = (cx + rc).min(nx_m1);
-        let blo_lim = (cy - rc).max(0);
-        let bhi_lim = (cy + rc).min(ny_m1);
-        if a0 > a1 || blo_lim > bhi_lim {
-            return;
+        if !(fx.is_finite() && fy.is_finite() && r_res.is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: disk coordinate/radius overflows grid scale",
+            ));
         }
+        let thr = r_res * r_res;
+        if !thr.is_finite() {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: disk radius^2 overflows f64",
+            ));
+        }
+        let nx_m1_f = (self.nx - 1) as f64;
+        let ny_m1_f = (self.ny - 1) as f64;
+        let cx_f = fx.trunc();
+        let cy_f = fy.trunc();
+        let rc_f = r_res.trunc() + 2.0;
+        let a0_f = (cx_f - rc_f).max(0.0);
+        let a1_f = (cx_f + rc_f).min(nx_m1_f);
+        let blo_f = (cy_f - rc_f).max(0.0);
+        let bhi_f = (cy_f + rc_f).min(ny_m1_f);
+        if a0_f > a1_f || blo_f > bhi_f {
+            return Ok(());
+        }
+        let a0 = a0_f as i64;
+        let a1 = a1_f as i64;
+        let blo_lim = blo_f as i64;
+        let bhi_lim = bhi_f as i64;
         for a in a0..=a1 {
             let ad = (a as f64) - fx;
             let adx2 = ad * ad;
@@ -217,8 +307,10 @@ impl UnderpadAstar {
                 continue;
             }
             let half = rem.sqrt();
-            let mut b0 = ((fy - half).trunc() as i32 - 1).max(blo_lim);
-            let mut b1 = ((fy + half).trunc() as i32 + 1).min(bhi_lim);
+            let b0_raw = ((fy - half).trunc() - 1.0).clamp(blo_lim as f64, (bhi_lim + 1) as f64);
+            let b1_raw = ((fy + half).trunc() + 1.0).clamp((blo_lim - 1) as f64, bhi_lim as f64);
+            let mut b0 = b0_raw as i64;
+            let mut b1 = b1_raw as i64;
             while b0 <= b1 && adx2 + ((b0 as f64) - fy) * ((b0 as f64) - fy) > thr {
                 b0 += 1;
             }
@@ -238,13 +330,29 @@ impl UnderpadAstar {
             {
                 b1 += 1;
             }
-            self.span_buf.push((a, b0, b1));
+            self.span_buf.push((a as i32, b0 as i32, b1 as i32));
         }
+        Ok(())
     }
 
-    /// Exact port of `_Occ._capsule_spans(p, q, r)`.
-    fn compute_capsule_spans(&mut self, x0: f64, y0: f64, x1: f64, y1: f64, r: f64) {
+    /// Exact port of `_Occ._capsule_spans(p, q, r)` with safe finite/f64 clipping.
+    fn compute_capsule_spans(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        r: f64,
+    ) -> PyResult<()> {
         self.span_buf.clear();
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && r.is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: non-finite capsule coordinate or radius",
+            ));
+        }
+        if r < 0.0 {
+            return Ok(());
+        }
         let inv = 1.0 / self.res;
         let fx0 = round9((x0 - self.x0) * inv);
         let fy0 = round9((y0 - self.y0) * inv);
@@ -252,15 +360,28 @@ impl UnderpadAstar {
         let fy1 = round9((y1 - self.y0) * inv);
         let rr = r * inv;
         let thr = rr * rr;
+        if !(fx0.is_finite()
+            && fy0.is_finite()
+            && fx1.is_finite()
+            && fy1.is_finite()
+            && rr.is_finite()
+            && thr.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: capsule coordinate/radius overflows grid scale",
+            ));
+        }
         let lo_x = fx0.min(fx1);
         let hi_x = fx0.max(fx1);
-        let nx_m1 = (self.nx as i32) - 1;
-        let ny_m1 = (self.ny as i32) - 1;
-        let a0 = ((lo_x - rr).trunc() as i32 - 1).max(0);
-        let a1 = ((hi_x + rr).trunc() as i32 + 1).min(nx_m1);
-        if a0 > a1 {
-            return;
+        let nx_m1_f = (self.nx - 1) as f64;
+        let ny_m1_f = (self.ny - 1) as f64;
+        let a0_f = ((lo_x - rr).trunc() - 1.0).max(0.0);
+        let a1_f = ((hi_x + rr).trunc() + 1.0).min(nx_m1_f);
+        if a0_f > a1_f {
+            return Ok(());
         }
+        let a0 = a0_f as i64;
+        let a1 = a1_f as i64;
 
         let dx = fx1 - fx0;
         let dy = fy1 - fy0;
@@ -281,8 +402,8 @@ impl UnderpadAstar {
 
         for a in a0..=a1 {
             let af = a as f64;
-            let mut lo = 1e30f64;
-            let mut hi = -1e30f64;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
             let d0 = thr - (af - fx0) * (af - fx0);
             if d0 >= 0.0 {
                 let h = d0.sqrt();
@@ -327,31 +448,22 @@ impl UnderpadAstar {
                     }
                 }
             }
-            if hi < lo {
+            if !(lo <= hi) {
                 continue;
             }
-            let mut b0 = lo.trunc() as i32;
-            if lo < 0.0 && lo != (b0 as f64) {
-                b0 -= 1;
+            let b0_f = lo.ceil();
+            let b1_f = hi.floor();
+            if b0_f > ny_m1_f || b1_f < 0.0 || b0_f > b1_f {
+                continue;
             }
-            let mut b1 = hi.trunc() as i32;
-            if hi < 0.0 && hi != (b1 as f64) {
-                b1 -= 1;
-            }
-            if (b0 as f64) < lo {
-                b0 += 1;
-            }
-            if b0 < 0 {
-                b0 = 0;
-            }
-            if b1 > ny_m1 {
-                b1 = ny_m1;
-            }
+            let b0 = b0_f.max(0.0) as i64;
+            let b1 = b1_f.min(ny_m1_f) as i64;
             if b0 > b1 {
                 continue;
             }
-            self.span_buf.push((a, b0, b1));
+            self.span_buf.push((a as i32, b0 as i32, b1 as i32));
         }
+        Ok(())
     }
 
     #[inline]
@@ -408,6 +520,13 @@ impl UnderpadAstar {
     where
         F: FnMut(f64, f64, bool) -> PyResult<bool>,
     {
+        if !via_cost.is_finite() || via_cost < 0.0 {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.astar: via_cost must be finite and >= 0",
+            ));
+        }
+        self.ensure_astar_scratch()?;
+
         let onx = self.nx as i32;
         let ony = self.ny as i32;
         let ony_u = self.ny;
@@ -647,9 +766,20 @@ impl UnderpadAstar {
 impl UnderpadAstar {
     #[new]
     pub fn new(nx: usize, ny: usize, nl: usize, x0: f64, y0: f64, res: f64) -> PyResult<Self> {
-        if nx == 0 || ny == 0 || nl == 0 || nl > 64 {
+        if nx == 0
+            || ny == 0
+            || nl == 0
+            || nl > 64
+            || nx > (i32::MAX as usize)
+            || ny > (i32::MAX as usize)
+        {
             return Err(PyValueError::new_err(
-                "UnderpadAstar: invalid grid dimensions (need nx>0, ny>0, 1<=nl<=64)",
+                "UnderpadAstar: invalid grid dimensions (need 1<=nx,ny<=i32::MAX, 1<=nl<=64)",
+            ));
+        }
+        if !(x0.is_finite() && y0.is_finite() && res.is_finite() && res > 0.0 && (1.0 / res).is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar: x0, y0 must be finite and res must be finite > 0",
             ));
         }
         let ncells = nx
@@ -663,6 +793,15 @@ impl UnderpadAstar {
                 "UnderpadAstar: grid exceeds u32 index capacity",
             ));
         }
+        let max_bytes = total
+            .checked_mul(42)
+            .and_then(|b| ncells.checked_mul(8).and_then(|c| b.checked_add(c)));
+        if max_bytes.map_or(true, |b| b > MAX_UNDERPAD_TOTAL_BYTES) {
+            return Err(PyMemoryError::new_err(
+                "UnderpadAstar: grid exceeds maximum allowed memory budget",
+            ));
+        }
+        let grid = try_alloc_vec(total, 0u8)?;
         Ok(Self {
             nx,
             ny,
@@ -671,20 +810,20 @@ impl UnderpadAstar {
             x0,
             y0,
             res,
-            grid: vec![0u8; total],
-            soft: vec![0u8; total],
-            soft_owner: vec![NO_OWNER; total],
+            grid,
+            soft: Vec::new(),
+            soft_owner: Vec::new(),
             has_soft: false,
             search_gen: 0,
-            g_gen: vec![0u32; total],
-            g_val: vec![0.0f64; total],
-            came: vec![NONE_U32; total],
-            exp_gen: vec![0u32; total],
-            exp_g: vec![0.0f64; total],
+            g_gen: Vec::new(),
+            g_val: Vec::new(),
+            came: Vec::new(),
+            exp_gen: Vec::new(),
+            exp_g: Vec::new(),
             exempt_gen: 0,
-            home_gen: vec![0u32; ncells],
-            cv_all_gen: vec![0u32; ncells],
-            cv_lay_gen: vec![0u32; total],
+            home_gen: Vec::new(),
+            cv_all_gen: Vec::new(),
+            cv_lay_gen: Vec::new(),
             pq: BinaryHeap::new(),
             span_buf: Vec::with_capacity(128),
         })
@@ -694,14 +833,15 @@ impl UnderpadAstar {
         if li >= self.nl {
             return Err(PyValueError::new_err("layer index out of bounds"));
         }
-        self.compute_disk_spans(x, y, r);
+        self.compute_disk_spans(x, y, r)?;
         self.fill_span_buf_layer(li);
         Ok(())
     }
 
-    pub fn block_disk_all(&mut self, x: f64, y: f64, r: f64) {
-        self.compute_disk_spans(x, y, r);
+    pub fn block_disk_all(&mut self, x: f64, y: f64, r: f64) -> PyResult<()> {
+        self.compute_disk_spans(x, y, r)?;
         self.fill_span_buf_all();
+        Ok(())
     }
 
     pub fn block_segment_fast(
@@ -716,7 +856,7 @@ impl UnderpadAstar {
         if li >= self.nl {
             return Err(PyValueError::new_err("layer index out of bounds"));
         }
-        self.compute_capsule_spans(x0, y0, x1, y1, r);
+        self.compute_capsule_spans(x0, y0, x1, y1, r)?;
         self.fill_span_buf_layer(li);
         Ok(())
     }
@@ -725,11 +865,18 @@ impl UnderpadAstar {
         &mut self,
         segs: Vec<(usize, f64, f64, f64, f64, f64)>,
     ) -> PyResult<()> {
-        for (li, x0, y0, x1, y1, r) in segs {
+        for &(li, x0, y0, x1, y1, r) in &segs {
             if li >= self.nl {
                 return Err(PyValueError::new_err("layer index out of bounds"));
             }
-            self.compute_capsule_spans(x0, y0, x1, y1, r);
+            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && r.is_finite()) {
+                return Err(PyValueError::new_err(
+                    "UnderpadAstar: non-finite segment coordinate or radius",
+                ));
+            }
+        }
+        for (li, x0, y0, x1, y1, r) in segs {
+            self.compute_capsule_spans(x0, y0, x1, y1, r)?;
             self.fill_span_buf_layer(li);
         }
         Ok(())
@@ -746,7 +893,8 @@ impl UnderpadAstar {
         if li >= self.nl {
             return Err(PyValueError::new_err("layer index out of bounds"));
         }
-        self.compute_disk_spans(x, y, r);
+        self.ensure_soft_buffers()?;
+        self.compute_disk_spans(x, y, r)?;
         let base = li * self.ncells;
         let ny = self.ny;
         for &(a, b0, b1) in &self.span_buf {
@@ -840,6 +988,27 @@ impl UnderpadAstar {
         Ok(())
     }
 
+    /// Export soft keep-out planes and owners so Python fallback inherits exact soft state.
+    pub fn export_soft(&self) -> (Vec<u8>, Vec<(usize, usize, i64)>) {
+        if !self.has_soft || self.soft.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut owners: Vec<(usize, usize, i64)> = Vec::new();
+        let ncells = self.ncells;
+        for li in 0..self.nl {
+            let base = li * ncells;
+            for idx in 0..ncells {
+                if self.soft[base + idx] != 0 {
+                    let o = self.soft_owner[base + idx];
+                    if o != NO_OWNER {
+                        owners.push((li, idx, o));
+                    }
+                }
+            }
+        }
+        (self.soft.clone(), owners)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (li, x0, y0, x1, y1, cell_eps, exempt=None))]
     pub fn seg_clear(
@@ -855,21 +1024,34 @@ impl UnderpadAstar {
         if li >= self.nl {
             return Err(PyValueError::new_err("layer index out of bounds"));
         }
-        let n = (((x1 - x0).abs().max((y1 - y0).abs()) / (self.res * 0.5)).trunc() as i32) + 1;
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && cell_eps.is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.seg_clear: non-finite coordinate or cell_eps",
+            ));
+        }
+        let n_f = ((x1 - x0).abs().max((y1 - y0).abs()) / (self.res * 0.5)).trunc() + 1.0;
+        if !n_f.is_finite() || n_f < 1.0 || n_f > MAX_SEG_SAMPLES {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.seg_clear: invalid or excessive sample count",
+            ));
+        }
+        let n = n_f as i64;
         let base = li * self.ncells;
-        let onx = self.nx as i32;
-        let ony = self.ny as i32;
+        let onx_f = self.nx as f64;
+        let ony_f = self.ny as f64;
         let ny = self.ny;
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let inv_n = 1.0 / (n as f64);
+        let n_den = n as f64;
         for i in 0..=n {
-            let t = (i as f64) * inv_n;
-            let ix = ((x0 + dx * t - self.x0) / self.res + cell_eps).trunc() as i32;
-            let iy = ((y0 + dy * t - self.y0) / self.res + cell_eps).trunc() as i32;
-            if ix < 0 || ix >= onx || iy < 0 || iy >= ony {
+            let t = (i as f64) / n_den;
+            let ix_f = ((x0 + dx * t - self.x0) / self.res + cell_eps).trunc();
+            let iy_f = ((y0 + dy * t - self.y0) / self.res + cell_eps).trunc();
+            if !(ix_f >= 0.0 && ix_f < onx_f && iy_f >= 0.0 && iy_f < ony_f) {
                 continue;
             }
+            let ix = ix_f as i32;
+            let iy = iy_f as i32;
             if self.grid[base + (ix as usize) * ny + (iy as usize)] != 0 {
                 if let Some(ex) = exempt {
                     if ex.contains((ix, iy))? {
@@ -898,25 +1080,38 @@ impl UnderpadAstar {
         if li >= self.nl {
             return Err(PyValueError::new_err("layer index out of bounds"));
         }
-        if !self.has_soft {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() && cell_eps.is_finite()) {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.seg_soft_hits: non-finite coordinate or cell_eps",
+            ));
+        }
+        if !self.has_soft || self.soft.is_empty() {
             return Ok(0);
         }
-        let n = (((x1 - x0).abs().max((y1 - y0).abs()) / (self.res * 0.5)).trunc() as i32) + 1;
+        let n_f = ((x1 - x0).abs().max((y1 - y0).abs()) / (self.res * 0.5)).trunc() + 1.0;
+        if !n_f.is_finite() || n_f < 1.0 || n_f > MAX_SEG_SAMPLES {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.seg_soft_hits: invalid or excessive sample count",
+            ));
+        }
+        let n = n_f as i64;
         let base = li * self.ncells;
-        let onx = self.nx as i32;
-        let ony = self.ny as i32;
+        let onx_f = self.nx as f64;
+        let ony_f = self.ny as f64;
         let ny = self.ny;
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let inv_n = 1.0 / (n as f64);
+        let n_den = n as f64;
         let mut hits = 0usize;
         for i in 0..=n {
-            let t = (i as f64) * inv_n;
-            let ix = ((x0 + dx * t - self.x0) / self.res + cell_eps).trunc() as i32;
-            let iy = ((y0 + dy * t - self.y0) / self.res + cell_eps).trunc() as i32;
-            if ix < 0 || ix >= onx || iy < 0 || iy >= ony {
+            let t = (i as f64) / n_den;
+            let ix_f = ((x0 + dx * t - self.x0) / self.res + cell_eps).trunc();
+            let iy_f = ((y0 + dy * t - self.y0) / self.res + cell_eps).trunc();
+            if !(ix_f >= 0.0 && ix_f < onx_f && iy_f >= 0.0 && iy_f < ony_f) {
                 continue;
             }
+            let ix = ix_f as i32;
+            let iy = iy_f as i32;
             let idx = base + (ix as usize) * ny + (iy as usize);
             if self.soft[idx] != 0 && self.soft_owner[idx] != net_id {
                 if let Some(ex) = exempt {
@@ -1054,6 +1249,12 @@ impl UnderpadAstar {
         Option<f64>,
         Option<Vec<(i32, i32)>>,
     )> {
+        if !via_cost.is_finite() || via_cost < 0.0 {
+            return Err(PyValueError::new_err(
+                "UnderpadAstar.astar: via_cost must be finite and >= 0",
+            ));
+        }
+        self.ensure_astar_scratch()?;
         let egen = self.next_exempt_gen();
         let onx = self.nx as i32;
         let ony = self.ny as i32;
@@ -1150,6 +1351,7 @@ mod tests {
         for a in 0..20 {
             grid.block_spans_layer(0, vec![(a, 0, 19)]).unwrap();
         }
+        grid.ensure_astar_scratch().unwrap();
         let egen = grid.next_exempt_gen();
         grid.home_gen[10 * 20 + 10] = egen;
 
@@ -1186,6 +1388,7 @@ mod tests {
     fn test_underpad_astar_corner_cutting_and_goal_reach() {
         let mut grid = UnderpadAstar::new(12, 12, 1, 0.0, 0.0, 0.025).unwrap();
         grid.block_spans_layer(0, vec![(5, 6, 6), (6, 5, 5)]).unwrap();
+        grid.ensure_astar_scratch().unwrap();
         let egen = grid.next_exempt_gen();
         let no_cb: Option<fn(f64, f64, bool) -> PyResult<bool>> = None;
         let (path, _, _) = grid
@@ -1226,9 +1429,43 @@ mod tests {
         grid.block_segment_fast(1, 0.25, 0.25, 0.75, 0.75, 0.05).unwrap();
         assert_eq!(grid.get_cell(1, 20, 20).unwrap(), 1);
         let snap = grid.snapshot_grid();
-        grid.block_disk_all(0.1, 0.1, 0.1);
+        grid.block_disk_all(0.1, 0.1, 0.1).unwrap();
         assert_eq!(grid.get_cell(0, 4, 4).unwrap(), 1);
         grid.restore_grid(snap).unwrap();
         assert_eq!(grid.get_cell(0, 4, 4).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_underpad_r2_round9_oom_and_via_cost_guards() {
+        assert_eq!(round9(15.0).to_bits(), 15.0_f64.to_bits());
+        // Exact binary64 value of 0.0000000005 is > 0.5e-9 -> rounds up to 1e-9 (matches Python!)
+        assert_eq!(round9(0.0000000005), 1e-9);
+        // Exact dyadic halfway ties at 10th decimal digit (k / 1024):
+        // 1/1024 = 0.0009765625 -> even digit 2; 3/1024 = 0.0029296875 -> even digit 8
+        assert_eq!(round9(1.0 / 1024.0), 0.000976562);
+        assert_eq!(round9(3.0 / 1024.0), 0.002929688);
+        assert_eq!(round9(-1.0 / 1024.0), -0.000976562);
+        assert_eq!(round9(-3.0 / 1024.0), -0.002929688);
+        // Exact disk (15, 0), r=1 on x0=0, y0=0, res=1 MUST include col 14!
+        let mut g = UnderpadAstar::new(20, 5, 2, 0.0, 0.0, 1.0).unwrap();
+        g.compute_disk_spans(15.0, 0.0, 1.0).unwrap();
+        assert!(g.span_buf.iter().any(|&(a, b0, b1)| a == 14 && b0 == 0 && b1 == 0),
+                "col 14 missing from (15,0) r=1 spans: {:?}", g.span_buf);
+        // OOM guard rejects 2048x2048x8
+        assert!(UnderpadAstar::new(2048, 2048, 8, 0.0, 0.0, 0.025).is_err());
+        // Invalid res / NaN origin rejected
+        assert!(UnderpadAstar::new(10, 10, 2, f64::NAN, 0.0, 0.1).is_err());
+        assert!(UnderpadAstar::new(10, 10, 2, 0.0, 0.0, 0.0).is_err());
+        // Negative / NaN via_cost rejected
+        g.ensure_astar_scratch().unwrap();
+        let egen = g.next_exempt_gen();
+        let res_neg = g.run_astar_rust::<fn(f64, f64, bool) -> PyResult<bool>>(
+            5, 2, 0, 2, 1, 8, 3, &[0, 1], true, -1.0, 1, 0, None, false, egen, false, None,
+        );
+        assert!(res_neg.is_err());
+        let res_nan = g.run_astar_rust::<fn(f64, f64, bool) -> PyResult<bool>>(
+            5, 2, 0, 2, 1, 8, 3, &[0, 1], true, f64::NAN, 1, 0, None, false, egen, false, None,
+        );
+        assert!(res_nan.is_err());
     }
 }

@@ -117,6 +117,19 @@ def _seg_hits_pad(x1, y1, x2, y2, pad, samples=16, margin: float = 0.0) -> bool:
     return False
 
 
+try:
+    from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    from kicad_parser import Pad as _PadClass
+    try:
+        _rust_tap_window_items_digest([], _PadClass, 2, True)
+        _RUST_WIN_DIGEST_HAS_NESTED = True
+    except TypeError:
+        _RUST_WIN_DIGEST_HAS_NESTED = False
+except Exception:
+    _rust_tap_window_items_digest = None
+    _PadClass = None
+    _RUST_WIN_DIGEST_HAS_NESTED = False
+
 _FOREIGN_PAD_INDEX_CACHE: Dict[tuple, tuple] = {}
 _FOREIGN_PAD_INDEX_CAP = 32
 _FPAD_CELL_MM = 4.0
@@ -158,11 +171,25 @@ def _get_foreign_pad_grid(foreign_pads, margin: float):
     n = len(foreign_pads)
     if n < 16:
         return None
-    fp0 = foreign_pads[0]
-    fpn = foreign_pads[-1]
-    sig = (id(foreign_pads), n, id(fp0), id(fpn),
-           fp0.global_x, fp0.global_y, fpn.global_x, fpn.global_y,
-           round(float(margin), 9))
+    d = None
+    if _rust_tap_window_items_digest is not None and _PadClass is not None and isinstance(foreign_pads, list):
+        if _RUST_WIN_DIGEST_HAS_NESTED:
+            d = _rust_tap_window_items_digest(foreign_pads, _PadClass, 2, True)
+        else:
+            d = _rust_tap_window_items_digest(foreign_pads, _PadClass, 2)
+    if d is not None:
+        sig = ('rs', d, float(margin))
+    else:
+        sig = ('py', tuple(
+            (p.global_x, p.global_y, p.size_x, p.size_y,
+             getattr(p, 'shape', None), getattr(p, 'rotation', 0.0),
+             getattr(p, 'rect_rotation', 0.0), getattr(p, 'drill', 0.0),
+             getattr(p, 'pad_type', None), p.net_id,
+             tuple(p.layers or ()),
+             tuple(tuple((pt[0], pt[1]) for pt in poly)
+                   for poly in (getattr(p, 'polygons', None) or ())))
+            for p in foreign_pads
+        ), float(margin))
     hit = _FOREIGN_PAD_INDEX_CACHE.get(sig)
     if hit is not None:
         return hit
