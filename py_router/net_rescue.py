@@ -2403,8 +2403,13 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
       - Returns `(edge_results, used_widths, all_resolved, unresolved_links)`.
     """
     from check_connected import check_net_connectivity
-    from check_drc import expand_pad_layers, point_to_pad_distance, segment_pad_gap, segments_cross
+    from check_drc import (
+        expand_pad_layers, point_to_pad_distance, segment_pad_gap,
+        segment_to_segment_distance,
+    )
+    from connectivity import pad_unflashed_layers
     from geometry_utils import via_on_layer, point_to_segment_distance
+    from kicad_parser import Segment as _OLSeg, pad_drill_capsule
     from pcb_modification import (
         add_route_to_pcb_data, bump_copper_epoch,
         _make_exact_segment_clearance_checker,
@@ -2570,15 +2575,8 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                 def _seg_seg_touch(_s1, _s2):
                     if _s1.layer != _s2.layer:
                         return False
-                    if segments_cross(_s1, _s2)[0]:
-                        return True
                     _t = 0.5 * ((_s1.width or 0.0) + (_s2.width or 0.0)) + 1e-4
-                    return (
-                        point_to_segment_distance(_s1.start_x, _s1.start_y, _s2.start_x, _s2.start_y, _s2.end_x, _s2.end_y) <= _t
-                        or point_to_segment_distance(_s1.end_x, _s1.end_y, _s2.start_x, _s2.start_y, _s2.end_x, _s2.end_y) <= _t
-                        or point_to_segment_distance(_s2.start_x, _s2.start_y, _s1.start_x, _s1.start_y, _s1.end_x, _s1.end_y) <= _t
-                        or point_to_segment_distance(_s2.end_x, _s2.end_y, _s1.start_x, _s1.start_y, _s1.end_x, _s1.end_y) <= _t
-                    )
+                    return segment_to_segment_distance(_s1, _s2) <= _t
 
                 def _via_seg_touch(_v, _s):
                     if not via_on_layer(_v, _s.layer):
@@ -2596,11 +2594,31 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                     if _wk == 'pad':
                         _pw = _npads_ol[_wv]
                         _plys = expand_pad_layers(getattr(_pw, 'layers', ()), copper_layers)
+                        _unfl = pad_unflashed_layers(_pw, copper_layers)
+                        _dc = pad_drill_capsule(_pw) if _unfl else None
                         if _is_via:
-                            return (any(via_on_layer(_item, _pl) for _pl in _plys)
-                                    and point_to_pad_distance(_item.x, _item.y, _pw) <= 0.5 * (getattr(_item, 'size', 0.4) or 0.4) + 1e-4)
-                        return (_item.layer in _plys
-                                and segment_pad_gap(_item.start_x, _item.start_y, _item.end_x, _item.end_y, _pw) <= 0.5 * (_item.width or 0.0) + 1e-4)
+                            _vr_i = 0.5 * (getattr(_item, 'size', 0.4) or 0.4)
+                            for _pl in _plys:
+                                if not via_on_layer(_item, _pl):
+                                    continue
+                                if _pl in _unfl:
+                                    if _dc is not None:
+                                        _c1x, _c1y, _c2x, _c2y, _dr = _dc
+                                        if point_to_segment_distance(_item.x, _item.y, _c1x, _c1y, _c2x, _c2y) <= _dr + _vr_i + 1e-4:
+                                            return True
+                                elif point_to_pad_distance(_item.x, _item.y, _pw) <= _vr_i + 1e-4:
+                                    return True
+                            return False
+                        if _item.layer not in _plys:
+                            return False
+                        _hw_i = 0.5 * (_item.width or 0.0)
+                        if _item.layer in _unfl:
+                            if _dc is None:
+                                return False
+                            _c1x, _c1y, _c2x, _c2y, _dr = _dc
+                            _dseg = _OLSeg(start_x=_c1x, start_y=_c1y, end_x=_c2x, end_y=_c2y, width=2.0 * _dr, layer=_item.layer, net_id=net_id)
+                            return segment_to_segment_distance(_item, _dseg) <= _dr + _hw_i + 1e-4
+                        return segment_pad_gap(_item.start_x, _item.start_y, _item.end_x, _item.end_y, _pw) <= _hw_i + 1e-4
                     if _wk == 'seg':
                         _sw = _seg_by_id_ol.get(_wv)
                         if _sw is None:

@@ -4499,23 +4499,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Now that the board is stable, give them one clean reroute pass so the fix
     # does not cost completion. Only runs when a refusal actually happened, so
     # boards without the collision are unaffected.
-    # Record positive resolution of #572 forced oracle links that genuinely landed
-    # during the SE/reroute loops BEFORE partial_restore_134 can synthesize any
-    # partial routed_results entry.
-    if oracle_links and state.oracle_links_by_net:
-        _ol_res_init = getattr(state, 'oracle_links_resolved', None)
-        if _ol_res_init is None:
-            _ol_res_init = state.oracle_links_resolved = set()
-        for _fnid_i in state.oracle_links_by_net:
-            _ri = routed_results.get(_fnid_i)
-            if (_ri is not None
-                    and not _ri.get('is_existing_route')
-                    and not _ri.get('failed')
-                    and not _ri.get('partial_restore_134')
-                    and (_ri.get('new_segments') or _ri.get('new_vias'))
-                    and _fnid_i not in remaining_net_ids):
-                _ol_res_init.add(_fnid_i)
-
     if state.collision_refused_net_ids:
         recover = []
         for nid in sorted(state.collision_refused_net_ids):
@@ -4657,6 +4640,33 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # copper. KICAD_NET_RESCUE=0 disables it for A/B debugging.
     if progress_callback:
         progress_callback(0, 0, "Rescuing failed nets...")
+    # Record positive resolution of #572 forced oracle links that genuinely landed
+    # during SE/reroute/#134 forced-link recovery (excluding partial_restore_134
+    # and stub-swapped nets that bypassed forced oracle endpoints).
+    if oracle_links and state.oracle_links_by_net:
+        _ol_res_init = getattr(state, 'oracle_links_resolved', None)
+        if _ol_res_init is None:
+            _ol_res_init = state.oracle_links_resolved = set()
+        _swapped_names = set((getattr(state, 'single_ended_target_swaps', None) or {}).keys())
+        _swapped_names.update((getattr(state, 'single_ended_target_swaps', None) or {}).values())
+        for _fnid_i in state.oracle_links_by_net:
+            _ri = routed_results.get(_fnid_i)
+            _fnm_i = pcb_data.nets[_fnid_i].name if _fnid_i in pcb_data.nets else None
+            _was_swapped = (
+                (_fnm_i in _swapped_names)
+                or any('swap' in str(_ev.get('event', '')).lower()
+                       for _ev in (state.net_history.get(_fnid_i) or ()))
+            )
+            if (_ri is not None
+                    and not _was_swapped
+                    and not _ri.get('is_existing_route')
+                    and not _ri.get('failed')
+                    and not _ri.get('partial_restore_134')
+                    and not _ri.get('is_stub_swap')
+                    and (_ri.get('new_segments') or _ri.get('new_vias'))
+                    and _fnid_i not in remaining_net_ids):
+                _ol_res_init.add(_fnid_i)
+
     from net_rescue import rescue_failed_nets
     rescue_summary = None if _ckpt_stop else rescue_failed_nets(
         state, single_ended_nets, net_clearances=net_clearances,
@@ -9291,6 +9301,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     and _rf_ol is not None
                     and not _rf_ol.get('failed')
                     and not _rf_ol.get('partial_restore_134')
+                    and bool(_rf_ol.get('new_segments') or _rf_ol.get('new_vias'))
                     and _fnid not in (state.remaining_net_ids or ())
                 )
                 if _landed_ol:
