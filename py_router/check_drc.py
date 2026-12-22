@@ -168,6 +168,11 @@ class SpatialIndex:
         self.inv_cell_size = 1.0 / cell_size
         # Dict[layer][cell_key] -> list of (object, net_id)
         self.cells_by_layer: Dict[str, Dict[Tuple[int, int], List[Tuple[Any, int]]]] = defaultdict(lambda: defaultdict(list))
+        # Type-separated layer grids avoid O(N) isinstance filtering on hot DRC queries
+        self.seg_cells_by_layer: Dict[str, Dict[Tuple[int, int], List[Tuple[Segment, int]]]] = defaultdict(lambda: defaultdict(list))
+        self.pad_cells_by_layer: Dict[str, Dict[Tuple[int, int], List[Tuple[Pad, int]]]] = defaultdict(lambda: defaultdict(list))
+        self._seg_cells_cache: Dict[int, Set[Tuple[int, int]]] = {}
+        self._pad_extents_cache: Dict[int, Tuple[float, float]] = {}
         # For objects that span all layers (vias)
         self.all_layer_cells: Dict[Tuple[int, int], List[Tuple[Any, int]]] = defaultdict(list)
 
@@ -208,9 +213,13 @@ class SpatialIndex:
     def add_segment(self, seg: Segment, net_id: int):
         """Add a segment to the index."""
         cells = self._get_segment_cells(seg)
+        self._seg_cells_cache[id(seg)] = cells
         layer_cells = self.cells_by_layer[seg.layer]
+        seg_cells = self.seg_cells_by_layer[seg.layer]
+        entry = (seg, net_id)
         for cell in cells:
-            layer_cells[cell].append((seg, net_id))
+            layer_cells[cell].append(entry)
+            seg_cells[cell].append(entry)
 
     def add_via(self, via: Via, net_id: int):
         """Add a via to the index (spans all layers)."""
@@ -247,36 +256,51 @@ class SpatialIndex:
         """Add a pad to the index."""
         # Pad covers a rectangular area (rotation/polygon-aware)
         half_x, half_y = self._pad_half_extents(pad)
+        self._pad_extents_cache[id(pad)] = (half_x, half_y)
         min_cell = self._get_cell(pad.global_x - half_x, pad.global_y - half_y)
         max_cell = self._get_cell(pad.global_x + half_x, pad.global_y + half_y)
+        entry = (pad, net_id)
 
         for layer in expanded_layers:
             if not layer.endswith('.Cu'):
                 continue
             layer_cells = self.cells_by_layer[layer]
+            pad_cells = self.pad_cells_by_layer[layer]
             for cx in range(min_cell[0], max_cell[0] + 1):
                 for cy in range(min_cell[1], max_cell[1] + 1):
-                    layer_cells[(cx, cy)].append((pad, net_id))
+                    ck = (cx, cy)
+                    layer_cells[ck].append(entry)
+                    pad_cells[ck].append(entry)
 
     def get_nearby_segments(self, seg: Segment) -> List[Tuple[Segment, int]]:
         """Get segments that might be near the given segment (same layer, nearby cells)."""
-        base_cells = self._get_segment_cells(seg)
-        layer_cells = self.cells_by_layer[seg.layer]
+        base_cells = self._seg_cells_cache.get(id(seg))
+        if base_cells is None:
+            base_cells = self._get_segment_cells(seg)
+        seg_cells = self.seg_cells_by_layer.get(seg.layer)
+        if not seg_cells:
+            return []
 
         seen = set()
         result = []
         visited_cells = set()
+        seg_cells_get = seg_cells.get
         for cx, cy in base_cells:
             for dx in (-1, 0, 1):
+                nx = cx + dx
                 for dy in (-1, 0, 1):
-                    cell = (cx + dx, cy + dy)
+                    cell = (nx, cy + dy)
                     if cell in visited_cells:
                         continue
                     visited_cells.add(cell)
-                    for obj, net_id in layer_cells.get(cell, []):
-                        if isinstance(obj, Segment) and id(obj) not in seen:
-                            seen.add(id(obj))
-                            result.append((obj, net_id))
+                    bucket = seg_cells_get(cell)
+                    if not bucket:
+                        continue
+                    for item in bucket:
+                        oid = id(item[0])
+                        if oid not in seen:
+                            seen.add(oid)
+                            result.append(item)
         return result
 
     def get_nearby_for_via(self, via: Via, layer: str) -> List[Tuple[Any, int]]:
@@ -311,17 +335,24 @@ class SpatialIndex:
 
     def get_nearby_pads(self, x: float, y: float, layer: str) -> List[Tuple[Pad, int]]:
         """Get pads near a point on a specific layer."""
-        cell = self._get_cell(x, y)
+        pad_cells = self.pad_cells_by_layer.get(layer)
+        if not pad_cells:
+            return []
+        cx0, cy0 = self._get_cell(x, y)
         result = []
         seen = set()
-        layer_cells = self.cells_by_layer[layer]
-        for dx in [-1, 0, 1]:
-            for dy in [-1, 0, 1]:
-                neighbor = (cell[0] + dx, cell[1] + dy)
-                for obj, net_id in layer_cells.get(neighbor, []):
-                    if isinstance(obj, Pad) and id(obj) not in seen:
-                        seen.add(id(obj))
-                        result.append((obj, net_id))
+        pad_cells_get = pad_cells.get
+        for dx in (-1, 0, 1):
+            nx = cx0 + dx
+            for dy in (-1, 0, 1):
+                bucket = pad_cells_get((nx, cy0 + dy))
+                if not bucket:
+                    continue
+                for item in bucket:
+                    oid = id(item[0])
+                    if oid not in seen:
+                        seen.add(oid)
+                        result.append(item)
         return result
 
     def get_nearby_pads_for_pad(self, pad: "Pad", layer: str) -> List[Tuple["Pad", int]]:
@@ -329,18 +360,28 @@ class SpatialIndex:
         keys off a single point), this scans every cell the query pad spans plus
         a one-cell margin, so a large pad does not miss a neighbour sitting near
         its edge rather than its center (pad-pad check, #234)."""
-        half_x, half_y = self._pad_half_extents(pad)
+        pad_cells = self.pad_cells_by_layer.get(layer)
+        if not pad_cells:
+            return []
+        ext = self._pad_extents_cache.get(id(pad))
+        if ext is None:
+            ext = self._pad_half_extents(pad)
+        half_x, half_y = ext
         min_cell = self._get_cell(pad.global_x - half_x, pad.global_y - half_y)
         max_cell = self._get_cell(pad.global_x + half_x, pad.global_y + half_y)
-        layer_cells = self.cells_by_layer[layer]
+        pad_cells_get = pad_cells.get
         seen = set()
         result = []
         for cx in range(min_cell[0] - 1, max_cell[0] + 2):
             for cy in range(min_cell[1] - 1, max_cell[1] + 2):
-                for obj, net_id in layer_cells.get((cx, cy), []):
-                    if isinstance(obj, Pad) and id(obj) not in seen:
-                        seen.add(id(obj))
-                        result.append((obj, net_id))
+                bucket = pad_cells_get((cx, cy))
+                if not bucket:
+                    continue
+                for item in bucket:
+                    oid = id(item[0])
+                    if oid not in seen:
+                        seen.add(oid)
+                        result.append(item)
         return result
 
     def get_nearby_pads_for_segment(self, seg: Segment) -> List[Tuple[Pad, int]]:
@@ -349,16 +390,32 @@ class SpatialIndex:
         only, so a long straight segment grazing a pad mid-run (a few mm from
         both ends) never saw that pad as a candidate -- a missed violation
         (false clean)."""
-        layer_cells = self.cells_by_layer[seg.layer]
+        pad_cells = self.pad_cells_by_layer.get(seg.layer)
+        if not pad_cells:
+            return []
+        base_cells = self._seg_cells_cache.get(id(seg))
+        if base_cells is None:
+            base_cells = self._get_segment_cells(seg)
+        pad_cells_get = pad_cells.get
         seen = set()
+        visited_cells = set()
         result = []
-        for (cx, cy) in self._get_segment_cells(seg):
+        for (cx, cy) in base_cells:
             for dx in (-1, 0, 1):
+                nx = cx + dx
                 for dy in (-1, 0, 1):
-                    for obj, net_id in layer_cells.get((cx + dx, cy + dy), []):
-                        if isinstance(obj, Pad) and id(obj) not in seen:
-                            seen.add(id(obj))
-                            result.append((obj, net_id))
+                    cell = (nx, cy + dy)
+                    if cell in visited_cells:
+                        continue
+                    visited_cells.add(cell)
+                    bucket = pad_cells_get(cell)
+                    if not bucket:
+                        continue
+                    for item in bucket:
+                        oid = id(item[0])
+                        if oid not in seen:
+                            seen.add(oid)
+                            result.append(item)
         return result
 
 
@@ -389,6 +446,13 @@ def segments_cross(seg1: Segment, seg2: Segment, tolerance: float = 0.001) -> Tu
     x2, y2 = seg1.end_x, seg1.end_y
     x3, y3 = seg2.start_x, seg2.start_y
     x4, y4 = seg2.end_x, seg2.end_y
+
+    # Fast AABB rejection: disjoint bounding boxes cannot cross
+    if ((x1 if x1 > x2 else x2) < (x3 if x3 < x4 else x4)
+            or (x3 if x3 > x4 else x4) < (x1 if x1 < x2 else x2)
+            or (y1 if y1 > y2 else y2) < (y3 if y3 < y4 else y4)
+            or (y3 if y3 > y4 else y4) < (y1 if y1 < y2 else y2)):
+        return False, None
 
     # Check if segments share an endpoint (not a crossing)
     def points_equal(ax, ay, bx, by):
@@ -441,6 +505,17 @@ def check_segment_overlap(seg1: Segment, seg2: Segment, clearance: float, cleara
 
     # Required distance is half-widths plus clearance
     required_dist = seg1.width / 2 + seg2.width / 2 + clearance
+    # Fast AABB rejection (strictly conservative: no tolerance subtracted)
+    s1x1, s1x2 = seg1.start_x, seg1.end_x
+    s2x1, s2x2 = seg2.start_x, seg2.end_x
+    if ((s1x1 if s1x1 > s1x2 else s1x2) + required_dist < (s2x1 if s2x1 < s2x2 else s2x2)
+            or (s2x1 if s2x1 > s2x2 else s2x2) + required_dist < (s1x1 if s1x1 < s1x2 else s1x2)):
+        return False, 0.0, None, None
+    s1y1, s1y2 = seg1.start_y, seg1.end_y
+    s2y1, s2y2 = seg2.start_y, seg2.end_y
+    if ((s1y1 if s1y1 > s1y2 else s1y2) + required_dist < (s2y1 if s2y1 < s2y2 else s2y2)
+            or (s2y1 if s2y1 > s2y2 else s2y2) + required_dist < (s1y1 if s1y1 < s1y2 else s1y2)):
+        return False, 0.0, None, None
     actual_dist, pt1, pt2 = segment_to_segment_closest_points(seg1, seg2)
     overlap = required_dist - actual_dist
 
@@ -534,53 +609,121 @@ def point_to_rect_distance(px: float, py: float, cx: float, cy: float,
 def segment_to_rect_distance(x1: float, y1: float, x2: float, y2: float,
                              cx: float, cy: float, half_x: float, half_y: float,
                              corner_radius: float = 0.0) -> Tuple[float, Tuple[float, float]]:
-    """Calculate minimum distance from a segment to an axis-aligned rectangle.
+    """Calculate exact O(1) minimum distance from a segment to an axis-aligned
+    rectangle with optional rounded corners.
 
-    Args:
-        x1, y1, x2, y2: Segment endpoints
-        cx, cy: Rectangle center coordinates
-        half_x, half_y: Rectangle half-widths
-        corner_radius: Radius of rounded corners (0 for sharp corners)
+    A rounded rectangle (half_x, half_y, r) is the Minkowski sum of the inner
+    axis-aligned box (half_x - r, half_y - r) and a disk of radius r, so
+    dist(seg, RoundedRect) == max(0, dist(seg, InnerBox) - r) exactly.
 
     Returns:
         (distance, closest_point_on_segment)
     """
-    # Sample points along the segment and find minimum distance to rectangle.
-    # point_to_rect_distance is inlined here (this is the DRC hotspot -- one call
-    # per sample, hundreds of thousands per board) with the corner-radius branch
-    # invariants hoisted out of the loop. The per-sample arithmetic is identical
-    # to point_to_rect_distance, so the result is unchanged.
-    min_dist = float('inf')
-    closest_pt = (x1, y1)
-    dx_seg = x2 - x1
-    dy_seg = y2 - y1
-    has_corner = corner_radius > 0
-    inner_half_x = half_x - corner_radius
-    inner_half_y = half_y - corner_radius
-    sqrt = math.sqrt
+    r = corner_radius if corner_radius > 0.0 else 0.0
+    if r > half_x:
+        r = half_x
+    if r > half_y:
+        r = half_y
+    ihx = half_x - r
+    ihy = half_y - r
+    dx = x2 - x1
+    dy = y2 - y1
+    L2 = dx * dx + dy * dy
 
-    # Check endpoints and intermediate points (keep the original expression form
-    # verbatim so num_samples is bit-identical to before)
-    num_samples = max(10, int(math.sqrt((x2-x1)**2 + (y2-y1)**2) / 0.05))  # Sample every ~0.05mm
-    for i in range(num_samples + 1):
-        t = i / num_samples
-        px = x1 + t * dx_seg
-        py = y1 + t * dy_seg
-        rel_x = abs(px - cx)
-        rel_y = abs(py - cy)
-        if has_corner and rel_x > inner_half_x and rel_y > inner_half_y:
-            ddx = rel_x - inner_half_x
-            ddy = rel_y - inner_half_y
-            dist = max(0, sqrt(ddx * ddx + ddy * ddy) - corner_radius)
+    # Circle fast path: inner box collapses to a single point (cx, cy)
+    if ihx <= 1e-12 and ihy <= 1e-12:
+        if L2 <= 1e-18:
+            px, py = x1, y1
         else:
-            ex = max(0, rel_x - half_x)
-            ey = max(0, rel_y - half_y)
-            dist = sqrt(ex * ex + ey * ey)
-        if dist < min_dist:
-            min_dist = dist
-            closest_pt = (px, py)
+            t = ((cx - x1) * dx + (cy - y1) * dy) / L2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            px = x1 + t * dx
+            py = y1 + t * dy
+        d_in = math.hypot(px - cx, py - cy)
+        return (d_in - r if d_in > r else 0.0), (px, py)
 
-    return min_dist, closest_pt
+    bx0 = cx - ihx
+    bx1 = cx + ihx
+    by0 = cy - ihy
+    by1 = cy + ihy
+
+    # 1. Exact Liang-Barsky intersection test against inner box [bx0,bx1]x[by0,by1]
+    t0 = 0.0
+    t1 = 1.0
+    hits_box = True
+    if dx == 0.0:
+        if x1 < bx0 or x1 > bx1:
+            hits_box = False
+    else:
+        inv_dx = 1.0 / dx
+        tx0 = (bx0 - x1) * inv_dx
+        tx1 = (bx1 - x1) * inv_dx
+        if tx0 > tx1:
+            tx0, tx1 = tx1, tx0
+        if tx0 > t0:
+            t0 = tx0
+        if tx1 < t1:
+            t1 = tx1
+        if t0 > t1:
+            hits_box = False
+    if hits_box:
+        if dy == 0.0:
+            if y1 < by0 or y1 > by1:
+                hits_box = False
+        else:
+            inv_dy = 1.0 / dy
+            ty0 = (by0 - y1) * inv_dy
+            ty1 = (by1 - y1) * inv_dy
+            if ty0 > ty1:
+                ty0, ty1 = ty1, ty0
+            if ty0 > t0:
+                t0 = ty0
+            if ty1 < t1:
+                t1 = ty1
+            if t0 > t1:
+                hits_box = False
+    if hits_box:
+        return 0.0, (x1 + t0 * dx, y1 + t0 * dy)
+
+    # 2. Disjoint convex sets: minimum distance is attained at an endpoint of
+    # the segment or at the interior projection of an inner-box corner onto it.
+    ex = (bx0 - x1) if x1 < bx0 else ((x1 - bx1) if x1 > bx1 else 0.0)
+    ey = (by0 - y1) if y1 < by0 else ((y1 - by1) if y1 > by1 else 0.0)
+    best_d2 = ex * ex + ey * ey
+    best_pt = (x1, y1)
+
+    ex2 = (bx0 - x2) if x2 < bx0 else ((x2 - bx1) if x2 > bx1 else 0.0)
+    ey2 = (by0 - y2) if y2 < by0 else ((y2 - by1) if y2 > by1 else 0.0)
+    d2 = ex2 * ex2 + ey2 * ey2
+    if d2 < best_d2:
+        best_d2 = d2
+        best_pt = (x2, y2)
+
+    if L2 > 1e-18:
+        inv_L2 = 1.0 / L2
+        if ihx <= 1e-12:
+            corners = ((cx, by0), (cx, by1))
+        elif ihy <= 1e-12:
+            corners = ((bx0, cy), (bx1, cy))
+        else:
+            corners = ((bx0, by0), (bx1, by0), (bx0, by1), (bx1, by1))
+        for kx, ky in corners:
+            t = ((kx - x1) * dx + (ky - y1) * dy) * inv_L2
+            if 0.0 < t < 1.0:
+                px = x1 + t * dx
+                py = y1 + t * dy
+                ddx = px - kx
+                ddy = py - ky
+                cd2 = ddx * ddx + ddy * ddy
+                if cd2 < best_d2:
+                    best_d2 = cd2
+                    best_pt = (px, py)
+
+    d_in = math.sqrt(best_d2)
+    return (d_in - r if d_in > r else 0.0), best_pt
 
 
 def _into_pad_frame(x: float, y: float, pad: Pad,
@@ -2471,6 +2614,13 @@ def check_pad_pad_overlap(pad1: Pad, pad2: Pad, clearance: float,
             return True, overlap, best_pt
         return False, 0.0, None
 
+    # Fast AABB reject before perimeter sampling / numpy proxy
+    _h1x, _h1y = SpatialIndex._pad_half_extents(pad1)
+    _h2x, _h2y = SpatialIndex._pad_half_extents(pad2)
+    if (abs(pad1.global_x - pad2.global_x) - (_h1x + _h2x) > clearance + 1e-6
+            or abs(pad1.global_y - pad2.global_y) - (_h1y + _h2y) > clearance + 1e-6):
+        return False, 0.0, None
+
     # Nominate minimal samples with the broadcast proxy, then recompute the
     # winners with the scalar in the scalar's own order (pad1 samples then
     # pad2's, strict first-minimum) -- byte-identical returns.
@@ -2573,7 +2723,8 @@ def _net_tie_span_waived(pcb_data, seg, seg_net: int, partner_pad, clearance: fl
 
 def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
                                routing_layers: List[str],
-                               clearance_margin: float = 0.05) -> Tuple[bool, float, Optional[Tuple[float, float]]]:
+                               clearance_margin: float = 0.05,
+                               layer_checked: bool = False) -> Tuple[bool, float, Optional[Tuple[float, float]]]:
     """Check if a segment is too close to a pad on the same layer.
 
     Args:
@@ -2582,16 +2733,17 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
         clearance: Minimum clearance in mm
         routing_layers: List of routing layer names (for expanding *.Cu wildcards)
         clearance_margin: Fraction of clearance to use as tolerance (default 0.05 = 5%).
+        layer_checked: Caller already confirmed pad carries copper on seg.layer.
 
     Returns:
         (has_violation, overlap_mm, closest_point_on_segment)
     """
-    # Expand pad layers (handles *.Cu wildcards)
-    expanded_layers = _expand_cu(pad.layers, routing_layers)
-
-    # Check if segment is on a layer the pad is on
-    if seg.layer not in expanded_layers:
-        return False, 0.0, None
+    if not layer_checked:
+        # Expand pad layers (handles *.Cu wildcards)
+        expanded_layers = _expand_cu(pad.layers, routing_layers)
+        # Check if segment is on a layer the pad is on
+        if seg.layer not in expanded_layers:
+            return False, 0.0, None
 
     # Custom comb/finger pads: measure against the real copper polygon(s), not the
     # bounding box, so a track legitimately threading a finger channel is not
@@ -2606,26 +2758,46 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
             return True, overlap, closest_pt
         return False, 0.0, None
 
-    # Corner radius based on pad shape (circle/oval use min dimension, roundrect uses rratio)
-    if pad.shape in ('circle', 'oval'):
-        corner_radius = min(pad.size_x, pad.size_y) / 2
-    elif pad.shape == 'roundrect':
-        corner_radius = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
-    else:
-        corner_radius = 0.0
-
-    # Calculate distance from segment to rectangular pad (with optional rounded
-    # corners). For diagonal pads, rotate the segment into the pad's local frame
-    # so the axis-aligned rect distance is exact (distance is rotation-invariant).
+    required_dist = seg.width / 2 + clearance
+    hx = pad.size_x * 0.5
+    hy = pad.size_y * 0.5
+    px_c = pad.global_x
+    py_c = pad.global_y
     sx0, sy0, ex0, ey0 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
+
+    # Rotate segment into diagonal pad's local frame (distance is rotation-invariant)
     if pad.rect_rotation:
+        # Coarse world-space reject using pad circumradius before trig
+        outer_r = math.hypot(hx, hy) + required_dist + 1e-6
+        if ((sx0 if sx0 > ex0 else ex0) < px_c - outer_r
+                or (sx0 if sx0 < ex0 else ex0) > px_c + outer_r
+                or (sy0 if sy0 > ey0 else ey0) < py_c - outer_r
+                or (sy0 if sy0 < ey0 else ey0) > py_c + outer_r):
+            return False, 0.0, None
         rad = math.radians(pad.rect_rotation)
         cos_r, sin_r = math.cos(rad), math.sin(rad)
         sx0, sy0 = _into_pad_frame(sx0, sy0, pad, cos_r, sin_r)
         ex0, ey0 = _into_pad_frame(ex0, ey0, pad, cos_r, sin_r)
+
+    # Local-frame AABB reject before exact rect distance (strictly conservative)
+    lim_x = hx + required_dist + 1e-6
+    if (sx0 if sx0 > ex0 else ex0) < px_c - lim_x or (sx0 if sx0 < ex0 else ex0) > px_c + lim_x:
+        return False, 0.0, None
+    lim_y = hy + required_dist + 1e-6
+    if (sy0 if sy0 > ey0 else ey0) < py_c - lim_y or (sy0 if sy0 < ey0 else ey0) > py_c + lim_y:
+        return False, 0.0, None
+
+    # Corner radius based on pad shape (circle/oval use min dimension, roundrect uses rratio)
+    if pad.shape in ('circle', 'oval'):
+        corner_radius = (hx if hx < hy else hy)
+    elif pad.shape == 'roundrect':
+        corner_radius = pad.roundrect_rratio * (pad.size_x if pad.size_x < pad.size_y else pad.size_y)
+    else:
+        corner_radius = 0.0
+
     dist_to_pad, closest_pt = segment_to_rect_distance(
         sx0, sy0, ex0, ey0,
-        pad.global_x, pad.global_y, pad.size_x / 2, pad.size_y / 2,
+        px_c, py_c, hx, hy,
         corner_radius
     )
     if pad.rect_rotation and closest_pt is not None:
@@ -4235,6 +4407,9 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
 
     def _pad_pair_cl(pad, other_net: int, layer: str = None, other_pad=None,
                      other_type: str = None, via=None) -> float:
+        if (layer is not None and _coupled_dr is None and not _lcl
+                and other_pad is None and not getattr(pad, 'clearance', None)):
+            return _override_clr(_pair_cl(pad.net_id, other_net), _board_min_clr, pad, None)
         base = _pair_cl(pad.net_id, other_net)
         if layer is not None:
             eff = _layer_cl(layer, base)
@@ -4421,16 +4596,36 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         print("\nChecking segment-to-segment clearances...")
 
     checked_pairs = set()  # Track checked segment pairs to avoid duplicates
+    same_net_checked = set()
+    _same_net_cross_viols = []
     for seg1 in pcb_data.segments:
         net1 = seg1.net_id
         net1_matches = matching_net_ids is None or net1 in matching_net_ids
 
-        # Get nearby segments from spatial index (same layer only)
+        # Single spatial lookup per segment serves both foreign and same-net checks
         for seg2, net2 in spatial_idx.get_nearby_segments(seg1):
-            if net1 == net2:
-                continue  # Same net
             if seg1 is seg2:
                 continue  # Same segment
+            if net1 == net2:
+                if net1_matches:
+                    id1, id2 = id(seg1), id(seg2)
+                    pair_key = (id1, id2) if id1 < id2 else (id2, id1)
+                    if pair_key not in same_net_checked:
+                        same_net_checked.add(pair_key)
+                        crosses, cross_point = segments_cross(seg1, seg2)
+                        if crosses:
+                            net_name = pcb_data.nets.get(net1, None)
+                            net_str = net_name.name if net_name else f"net_{net1}"
+                            _same_net_cross_viols.append({
+                                'type': 'segment-crossing-same-net',
+                                'net1': net_str,
+                                'net2': net_str,
+                                'layer': seg1.layer,
+                                'cross_point': cross_point,
+                                'loc1': (seg1.start_x, seg1.start_y, seg1.end_x, seg1.end_y),
+                                'loc2': (seg2.start_x, seg2.start_y, seg2.end_x, seg2.end_y),
+                            })
+                continue
 
             # Skip if neither net matches filter
             net2_matches = matching_net_ids is None or net2 in matching_net_ids
@@ -4525,36 +4720,11 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                     'loc2': (seg2.start_x, seg2.start_y, seg2.end_x, seg2.end_y),
                 })
 
-    # Check for same-net segment crossings using spatial index
+    # Append same-net segment crossings collected during the unified segment pass
     if not quiet:
         print("Checking for same-net segment crossings...")
-    same_net_checked = set()
-    for seg1 in pcb_data.segments:
-        net_id = seg1.net_id
-        if matching_net_ids is not None and net_id not in matching_net_ids:
-            continue
-        for seg2, net2 in spatial_idx.get_nearby_segments(seg1):
-            if net2 != net_id:
-                continue  # Different net
-            if seg1 is seg2:
-                continue
-            pair_key = (min(id(seg1), id(seg2)), max(id(seg1), id(seg2)))
-            if pair_key in same_net_checked:
-                continue
-            same_net_checked.add(pair_key)
-            crosses, cross_point = segments_cross(seg1, seg2)
-            if crosses:
-                net_name = pcb_data.nets.get(net_id, None)
-                net_str = net_name.name if net_name else f"net_{net_id}"
-                violations.append({
-                    'type': 'segment-crossing-same-net',
-                    'net1': net_str,
-                    'net2': net_str,
-                    'layer': seg1.layer,
-                    'cross_point': cross_point,
-                    'loc1': (seg1.start_x, seg1.start_y, seg1.end_x, seg1.end_y),
-                    'loc2': (seg2.start_x, seg2.start_y, seg2.end_x, seg2.end_y),
-                })
+    if _same_net_cross_viols:
+        violations.extend(_same_net_cross_viols)
 
     # Same-net SOFT JOINT: a DANGLING FREE END (a segment terminus that is NOT a
     # shared vertex, NOT on a via, and NOT on an own-net pad) that reaches the rest
@@ -4576,8 +4746,12 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         _ep_count[(s.net_id, s.layer, _rk(s.start_x, s.start_y))] += 1
         _ep_count[(s.net_id, s.layer, _rk(s.end_x, s.end_y))] += 1
     _vias_by_net = _dd(list)
+    _vias_bb_by_net = _dd(list)
     for v in pcb_data.vias:
         _vias_by_net[v.net_id].append(v)
+        _vr = (v.size or 0.0) * 0.5 + 0.05
+        _vias_bb_by_net[v.net_id].append((v.x - _vr, v.y - _vr, v.x + _vr, v.y + _vr, v))
+    _pads_bb_by_net = {}
     _copper = list(getattr(pcb_data.board_info, 'copper_layers', None) or ())
     def _at_anchor(nid, x, y, layer, width):
         """Does this end's own COPPER reach a same-net via barrel or pad?
@@ -4589,10 +4763,26 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         must actually carry copper on this layer, as check_connected requires.
         """
         r = (width or 0.0) / 2.0
-        for v in _vias_by_net.get(nid, []):
+        r_pad = r + 0.05
+        for vx0, vy0, vx1, vy1, v in _vias_bb_by_net.get(nid, ()):
+            if x < vx0 - r or x > vx1 + r or y < vy0 - r or y > vy1 + r:
+                continue
             if endpoint_reaches_via(x, y, r, v, (layer,), _copper):
                 return True
-        for p in pcb_data.pads_by_net.get(nid, []):
+        p_bbs = _pads_bb_by_net.get(nid)
+        if p_bbs is None:
+            p_bbs = []
+            for p in pcb_data.pads_by_net.get(nid, ()):
+                ext = spatial_idx._pad_extents_cache.get(id(p))
+                if ext is None:
+                    ext = SpatialIndex._pad_half_extents(p)
+                hx, hy = ext
+                p_bbs.append((p.global_x - hx, p.global_y - hy,
+                              p.global_x + hx, p.global_y + hy, p))
+            _pads_bb_by_net[nid] = p_bbs
+        for px0, py0, px1, py1, p in p_bbs:
+            if x < px0 - r_pad or x > px1 + r_pad or y < py0 - r_pad or y > py1 + r_pad:
+                continue
             if endpoint_reaches_pad(x, y, r, (layer,), p):
                 return True
         return False
@@ -5002,7 +5192,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
 
             _eff = _pad_pair_cl(pad, seg_net, layer=seg.layer, other_type='track')
             has_violation, overlap, closest_pt = check_pad_segment_overlap(
-                pad, seg, _eff, routing_layers, clearance_margin
+                pad, seg, _eff, routing_layers, clearance_margin, layer_checked=True
             )
             if has_violation and _graphic_pair_is_same_net(seg, None, seg_net, pad_net, partner_pad=pad):
                 has_violation = False

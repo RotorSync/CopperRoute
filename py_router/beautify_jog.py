@@ -277,18 +277,136 @@ def _octolinear_intermediates(A, B):
 
 
 def _pt_to_polyline_dist(px, py, poly):
-    best = float('inf')
-    for q in range(len(poly)-1):
-        ax, ay = poly[q]; bx, by = poly[q+1]
-        abx, aby = bx-ax, by-ay
-        L2 = abx*abx + aby*aby
-        t = 0.0 if L2 < 1e-12 else ((px-ax)*abx + (py-ay)*aby) / L2
-        t = max(0.0, min(1.0, t))
-        cx = ax + t*abx; cy = ay + t*aby
-        d = math.hypot(px-cx, py-cy)
-        if d < best:
-            best = d
-    return best
+    best_d2 = float('inf')
+    for q in range(len(poly) - 1):
+        ax, ay = poly[q]
+        bx, by = poly[q + 1]
+        abx = bx - ax
+        aby = by - ay
+        L2 = abx * abx + aby * aby
+        if L2 < 1e-12:
+            dx = px - ax
+            dy = py - ay
+        else:
+            t = ((px - ax) * abx + (py - ay) * aby) / L2
+            if t < 0.0:
+                t = 0.0
+            elif t > 1.0:
+                t = 1.0
+            dx = px - (ax + t * abx)
+            dy = py - (ay + t * aby)
+        d2 = dx * dx + dy * dy
+        if d2 < best_d2:
+            best_d2 = d2
+    return math.sqrt(best_d2)
+
+
+def _precompute_poly_segs(poly):
+    """Precompute (ax, ay, dx, dy, inv_L2) tuples for fast point-to-polyline checks."""
+    out = []
+    for q in range(len(poly) - 1):
+        ax, ay = poly[q]
+        bx, by = poly[q + 1]
+        dx = bx - ax
+        dy = by - ay
+        L2 = dx * dx + dy * dy
+        out.append((ax, ay, dx, dy, (1.0 / L2) if L2 >= 1e-12 else 0.0))
+    return out
+
+
+def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq):
+    """Exact short-circuiting directional polyline deviation test.
+
+    Tests all vertices of ``src_poly`` first (fast reject), then interior
+    segment samples using the exact same ``n_sub = max(1, min(16, int(ls/0.4)+1))``
+    subdivision. Short-circuits inner edge scans at ``early_ok_sq`` and aborts
+    immediately on any sample exceeding ``limit``.
+
+    Returns ``(ok, exceeds_early_ok)`` where ``ok`` is True iff max directional
+    deviation <= ``limit``, and ``exceeds_early_ok`` is True iff some sample
+    had squared distance > ``early_ok_sq``.
+    """
+    limit_sq = limit * limit
+    exceeds_early = False
+    n_src = len(src_poly)
+
+    # Pass 1: check all vertices of src_poly first (vertices almost always attain max dev)
+    for k in range(n_src):
+        px, py = src_poly[k]
+        best_d2 = float('inf')
+        for ax, ay, dx, dy, inv_l2 in tgt_segs:
+            if inv_l2 == 0.0:
+                rx = px - ax
+                ry = py - ay
+            else:
+                t = ((px - ax) * dx + (py - ay) * dy) * inv_l2
+                if t <= 0.0:
+                    rx = px - ax
+                    ry = py - ay
+                elif t >= 1.0:
+                    rx = px - (ax + dx)
+                    ry = py - (ay + dy)
+                else:
+                    rx = px - (ax + t * dx)
+                    ry = py - (ay + t * dy)
+            d2 = rx * rx + ry * ry
+            if d2 <= early_ok_sq:
+                best_d2 = d2
+                break
+            if d2 < best_d2:
+                best_d2 = d2
+        if best_d2 > limit_sq:
+            return False, True
+        if best_d2 > early_ok_sq:
+            exceeds_early = True
+
+    # Pass 2: interior segment samples (sk = 1 .. n_sub - 1; 0 and n_sub checked above)
+    for qi in range(n_src - 1):
+        x0s, y0s = src_poly[qi]
+        x1s, y1s = src_poly[qi + 1]
+        sdx = x1s - x0s
+        sdy = y1s - y0s
+        ls = math.hypot(sdx, sdy)
+        n_sub = int(ls / 0.4) + 1
+        if n_sub < 1:
+            n_sub = 1
+        elif n_sub > 16:
+            n_sub = 16
+        if n_sub <= 1:
+            continue
+        inv_n = 1.0 / float(n_sub)
+        for sk in range(1, n_sub):
+            tf = sk * inv_n
+            px = x0s + tf * sdx
+            py = y0s + tf * sdy
+            best_d2 = float('inf')
+            for ax, ay, dx, dy, inv_l2 in tgt_segs:
+                if inv_l2 == 0.0:
+                    rx = px - ax
+                    ry = py - ay
+                else:
+                    t = ((px - ax) * dx + (py - ay) * dy) * inv_l2
+                    if t <= 0.0:
+                        rx = px - ax
+                        ry = py - ay
+                    elif t >= 1.0:
+                        rx = px - (ax + dx)
+                        ry = py - (ay + dy)
+                    else:
+                        rx = px - (ax + t * dx)
+                        ry = py - (ay + t * dy)
+                d2 = rx * rx + ry * ry
+                if d2 <= early_ok_sq:
+                    best_d2 = d2
+                    break
+                if d2 < best_d2:
+                    best_d2 = d2
+            if best_d2 > limit_sq:
+                return False, True
+            if best_d2 > early_ok_sq:
+                exceeds_early = True
+
+    return True, exceeds_early
 
 
 def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
@@ -455,6 +573,133 @@ def _build_edge_geometry(pcb_data):
 # Fix 3: robust connectivity gate.
 # ---------------------------------------------------------------------------
 
+def _pt_seg_dist_sq_fast(px, py, x1, y1, x2, y2):
+    abx = x2 - x1
+    aby = y2 - y1
+    L2 = abx * abx + aby * aby
+    if L2 < 1e-12:
+        dx = px - x1
+        dy = py - y1
+        return dx * dx + dy * dy
+    t = ((px - x1) * abx + (py - y1) * aby) / L2
+    if t <= 0.0:
+        dx = px - x1
+        dy = py - y1
+    elif t >= 1.0:
+        dx = px - x2
+        dy = py - y2
+    else:
+        dx = px - (x1 + t * abx)
+        dy = py - (y1 + t * aby)
+    return dx * dx + dy * dy
+
+
+def _seg_seg_dist_sq_fast(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+    # Fast inline segment intersection check
+    dax = ax2 - ax1
+    day = ay2 - ay1
+    dbx = bx2 - bx1
+    dby = by2 - by1
+    denom = dax * dby - day * dbx
+    if abs(denom) > 1e-12:
+        qpx = bx1 - ax1
+        qpy = by1 - ay1
+        t = (qpx * dby - qpy * dbx) / denom
+        if 0.0 <= t <= 1.0:
+            u = (qpx * day - qpy * dax) / denom
+            if 0.0 <= u <= 1.0:
+                return 0.0
+    d1 = _pt_seg_dist_sq_fast(ax1, ay1, bx1, by1, bx2, by2)
+    d2 = _pt_seg_dist_sq_fast(ax2, ay2, bx1, by1, bx2, by2)
+    if d2 < d1:
+        d1 = d2
+    d3 = _pt_seg_dist_sq_fast(bx1, by1, ax1, ay1, ax2, ay2)
+    if d3 < d1:
+        d1 = d3
+    d4 = _pt_seg_dist_sq_fast(bx2, by2, ax1, ay1, ax2, ay2)
+    if d4 < d1:
+        d1 = d4
+    return d1
+
+
+def _seg_seg_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
+    return math.sqrt(_seg_seg_dist_sq_fast(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2))
+
+
+def _make_foreign_rec(s):
+    sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+    odx = ex - sx
+    ody = ey - sy
+    if odx * odx + ody * ody < 1.0:
+        return None
+    x0, x1 = (sx, ex) if sx <= ex else (ex, sx)
+    y0, y1 = (sy, ey) if sy <= ey else (ey, sy)
+    oang = math.degrees(math.atan2(ody, odx)) % 180.0
+    return (id(s), s.net_id, sx, sy, ex, ey, x0, y0, x1, y1, oang)
+
+
+class _ForeignGrid(defaultdict):
+    __slots__ = ('_cells_by_id',)
+
+
+def _build_foreign_index(pcb_data, layer):
+    """Grid index of >=1.0mm segments on a layer with precomputed geometry and
+    cell tracking for O(|splice|) incremental updates."""
+    cell = 1.0
+    grid = _ForeignGrid(list)
+    cells_by_id = {}
+    for s in pcb_data.segments:
+        if s.layer != layer:
+            continue
+        rec = _make_foreign_rec(s)
+        if rec is None:
+            continue
+        oid, _, _, _, _, _, x0, y0, x1, y1, _ = rec
+        occ = []
+        for cx in range(int(x0 / cell) - 1, int(x1 / cell) + 2):
+            for cy in range(int(y0 / cell) - 1, int(y1 / cell) + 2):
+                ck = (cx, cy)
+                grid[ck].append(rec)
+                occ.append(ck)
+        cells_by_id[oid] = occ
+    grid._cells_by_id = cells_by_id
+    return grid, cell
+
+
+def _foreign_index_splice(grid, cell, rem_list, add_list, layer):
+    """Incrementally remove rem_list and insert add_list for ``layer``."""
+    cells_by_id = getattr(grid, '_cells_by_id', None)
+    if cells_by_id is None:
+        return False
+    rem_ids = set()
+    for s in rem_list:
+        if s.layer != layer:
+            continue
+        oid = id(s)
+        occ = cells_by_id.pop(oid, None)
+        if occ:
+            rem_ids.add(oid)
+            for ck in occ:
+                bkt = grid.get(ck)
+                if bkt:
+                    grid[ck] = [r for r in bkt if r[0] != oid]
+    for s in add_list:
+        if s.layer != layer:
+            continue
+        rec = _make_foreign_rec(s)
+        if rec is None:
+            continue
+        oid, _, _, _, _, _, x0, y0, x1, y1, _ = rec
+        occ = []
+        for cx in range(int(x0 / cell) - 1, int(x1 / cell) + 2):
+            for cy in range(int(y0 / cell) - 1, int(y1 / cell) + 2):
+                ck = (cx, cy)
+                grid[ck].append(rec)
+                occ.append(ck)
+        cells_by_id[oid] = occ
+    return True
+
+
 def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
                             x1, y1, x2, y2, guard_mm):
     """True if the segment runs within guard_mm mm of a genuinely co-running
@@ -463,70 +708,66 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
     simplification near unrelated short stubs."""
     if guard_mm <= 1e-6:
         return False
-    seg_dx, seg_dy = x2 - x1, y2 - y1
+    seg_dx = x2 - x1
+    seg_dy = y2 - y1
     seg_len = math.hypot(seg_dx, seg_dy)
     if seg_len < 1.0:
         return False
-    ux, uy = seg_dx / seg_len, seg_dy / seg_len
-    x0, xa = min(x1, x2), max(x1, x2)
-    y0, ya = min(y1, y2), max(y1, y2)
+    ux = seg_dx / seg_len
+    uy = seg_dy / seg_len
+    x0, xa = (x1, x2) if x1 <= x2 else (x2, x1)
+    y0, ya = (y1, y2) if y1 <= y2 else (y2, y1)
+    x0_g = x0 - guard_mm
+    xa_g = xa + guard_mm
+    y0_g = y0 - guard_mm
+    ya_g = ya + guard_mm
+    guard_sq = guard_mm * guard_mm
     ang = math.degrees(math.atan2(seg_dy, seg_dx)) % 180.0
+    seen = set()
+    grid_get = grid.get
     for cx in range(int(x0 / cell) - 1, int(xa / cell) + 2):
         for cy in range(int(y0 / cell) - 1, int(ya / cell) + 2):
-            for o in grid.get((cx, cy), []):
-                if o.net_id == net_id:
-                    continue  # same-net copper is not a parallel-bundle neighbour
-                odx, ody = o.end_x - o.start_x, o.end_y - o.start_y
-                olen = math.hypot(odx, ody)
-                if olen < 1.0:
+            bkt = grid_get((cx, cy))
+            if not bkt:
+                continue
+            for item in bkt:
+                if isinstance(item, tuple):
+                    oid, o_nid, osx, osy, oex, oey, ox0, oy0, ox1, oy1, oang = item
+                    if o_nid == net_id or oid in seen:
+                        continue
+                    seen.add(oid)
+                    if ox1 < x0_g or ox0 > xa_g or oy1 < y0_g or oy0 > ya_g:
+                        continue
+                else:
+                    oid = id(item)
+                    if item.net_id == net_id or oid in seen:
+                        continue
+                    seen.add(oid)
+                    osx, osy, oex, oey = item.start_x, item.start_y, item.end_x, item.end_y
+                    odx, ody = oex - osx, oey - osy
+                    if odx * odx + ody * ody < 1.0:
+                        continue
+                    ox0, ox1 = (osx, oex) if osx <= oex else (oex, osx)
+                    oy0, oy1 = (osy, oey) if osy <= oey else (oey, osy)
+                    if ox1 < x0_g or ox0 > xa_g or oy1 < y0_g or oy0 > ya_g:
+                        continue
+                    oang = math.degrees(math.atan2(ody, odx)) % 180.0
+                da = abs(ang - oang) % 180.0
+                if da > 90.0:
+                    da = 180.0 - da
+                if da > 10.0:
                     continue
-                oang = math.degrees(math.atan2(ody, odx)) % 180.0
-                if _angle_between(ang, oang) > 10.0:
+                t0 = (osx - x1) * ux + (osy - y1) * uy
+                t1 = (oex - x1) * ux + (oey - y1) * uy
+                if t0 > t1:
+                    t0, t1 = t1, t0
+                hi = seg_len if seg_len < t1 else t1
+                lo = 0.0 if t0 < 0.0 else t0
+                if hi - lo < 0.8:
                     continue
-                # Require genuine longitudinal overlap along the segment axis (>= 0.8mm)
-                t0 = (o.start_x - x1) * ux + (o.start_y - y1) * uy
-                t1 = (o.end_x - x1) * ux + (o.end_y - y1) * uy
-                ov = min(seg_len, max(t0, t1)) - max(0.0, min(t0, t1))
-                if ov < 0.8:
-                    continue
-                d = _seg_seg_dist(x1, y1, x2, y2,
-                                  o.start_x, o.start_y, o.end_x, o.end_y)
-                if d < guard_mm:
+                if _seg_seg_dist_sq_fast(x1, y1, x2, y2, osx, osy, oex, oey) < guard_sq:
                     return True
     return False
-
-
-def _build_foreign_index(pcb_data, layer):
-    """Grid index of ALL segments on a layer (same-net filtering happens at
-    query time in _near_corunning_foreign). Built once per layer and cached."""
-    cell = 1.0
-    grid = defaultdict(list)
-    for s in pcb_data.segments:
-        if s.layer != layer:
-            continue
-        x0, x1 = min(s.start_x, s.end_x), max(s.start_x, s.end_x)
-        y0, y1 = min(s.start_y, s.end_y), max(s.start_y, s.end_y)
-        for cx in range(int(x0 / cell) - 1, int(x1 / cell) + 2):
-            for cy in range(int(y0 / cell) - 1, int(y1 / cell) + 2):
-                grid[(cx, cy)].append(s)
-    return grid, cell
-
-
-def _seg_seg_dist(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
-    from geometry_utils import segments_intersect
-    if segments_intersect(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2):
-        return 0.0
-    def pt_seg(px, py, x1, y1, x2, y2):
-        abx, aby = x2 - x1, y2 - y1
-        L2 = abx * abx + aby * aby
-        t = 0.0 if L2 < 1e-12 else ((px - x1) * abx + (py - y1) * aby) / L2
-        t = max(0.0, min(1.0, t))
-        return math.hypot(px - (x1 + t * abx), py - (y1 + t * aby))
-    best = min(pt_seg(ax1, ay1, bx1, by1, bx2, by2),
-               pt_seg(ax2, ay2, bx1, by1, bx2, by2),
-               pt_seg(bx1, by1, ax1, ay1, ax2, ay2),
-               pt_seg(bx2, by2, ax1, ay1, ax2, ay2))
-    return best
 
 
 def _is_protected_seg(s, readonly_seg_ids=None):
@@ -640,12 +881,15 @@ def _net_gate_passes(nid,
         for (vx_,vy_) in via_pts:
             if math.hypot(vx_-x, vy_-y) <= tol_endpoint:
                 return True
+        tol_sq = tol_endpoint * tol_endpoint
         for s in kept_segs:
-            if math.hypot(s.start_x-x,s.start_y-y) <= tol_endpoint or                math.hypot(s.end_x-x,s.end_y-y) <= tol_endpoint:
-                return True
-            d = _pt_to_polyline_dist(x,y,[(s.start_x,s.start_y),
-                                          (s.end_x,s.end_y)])
-            if d <= tol_endpoint:
+            sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+            if ((x < (sx if sx < ex else ex) - tol_endpoint)
+                    or (x > (ex if sx < ex else sx) + tol_endpoint)
+                    or (y < (sy if sy < ey else ey) - tol_endpoint)
+                    or (y > (ey if sy < ey else sy) + tol_endpoint)):
+                continue
+            if _pt_seg_dist_sq_fast(x, y, sx, sy, ex, ey) <= tol_sq:
                 return True
         return False
 
@@ -669,15 +913,15 @@ def _net_gate_passes(nid,
     from kicad_parser import pour_zones as _bj_pour_zones
     from beautify_stub_repair import (_fast_net_cyclomatic,
                                       _net_cycle_rank,
-                                      _build_via_support_cache,
-                                      _via_support_preserved)
+                                      _via_support_preserved_fast)
     cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or ['F.Cu', 'B.Cu']
     )
     if vias:
-        vsup = _build_via_support_cache(vias, net_segs_all, pads, zones or None, cu_layers)
-        if not _via_support_preserved(vsup, net_removed_ids, net_added):
+        _rem_list_v = [s for s in net_segs_all if id(s) in net_removed_ids]
+        if not _via_support_preserved_fast(vias, net_segs_all, pads, zones or None,
+                                           cu_layers, _rem_list_v, net_added):
             return False
     # Always guard cyclomatic number on ALL nets (incl. pour/GND, matching check_cycles.py)
     if _fast_net_cyclomatic(trial, vias, pads) > _fast_net_cyclomatic(net_segs_all, vias, pads):
@@ -760,9 +1004,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         board_edge_clearance=bec, config=config,
         spatial_adapter=spatial_adapter)
     _exact_clears_eff_holder = [None]
+    _ec_memo = {}
 
     def _rebuild_checkers():
         nonlocal _exact_clears_nom
+        _ec_memo.clear()
         _exact_clears_nom = make_fast_exact_segment_clearance_checker(
             pcb_data, clearance=nom_clr, net_clearances=_nc_nom,
             board_edge_clearance=bec, config=config,
@@ -770,16 +1016,25 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         _exact_clears_eff_holder[0] = None
 
     def _exact_clears(x1, y1, x2, y2, layer, nid, w_c, use_descended=False):
+        key = (x1, y1, x2, y2, layer, nid, w_c, use_descended)
+        hit = _ec_memo.get(key)
+        if hit is not None:
+            return hit
         if not use_descended:
-            return _exact_clears_nom(x1, y1, x2, y2, layer, nid, w_c)
-        fn = _exact_clears_eff_holder[0]
-        if fn is None:
-            fn = make_fast_exact_segment_clearance_checker(
-                pcb_data, clearance=eff_clr, net_clearances=_nc_eff,
-                board_edge_clearance=bec, config=config,
-                spatial_adapter=spatial_adapter)
-            _exact_clears_eff_holder[0] = fn
-        return fn(x1, y1, x2, y2, layer, nid, w_c)
+            res = _exact_clears_nom(x1, y1, x2, y2, layer, nid, w_c)
+        else:
+            fn = _exact_clears_eff_holder[0]
+            if fn is None:
+                fn = make_fast_exact_segment_clearance_checker(
+                    pcb_data, clearance=eff_clr, net_clearances=_nc_eff,
+                    board_edge_clearance=bec, config=config,
+                    spatial_adapter=spatial_adapter)
+                _exact_clears_eff_holder[0] = fn
+            res = fn(x1, y1, x2, y2, layer, nid, w_c)
+        if len(_ec_memo) >= 8192:
+            _ec_memo.clear()
+        _ec_memo[key] = res
+        return res
 
     _unnetted_fg_by_layer = defaultdict(list)
     for _sh in _bj_fg_shapes(pcb_data):
@@ -808,15 +1063,28 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         _bj_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        _ec_memo.clear()
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list)
         else:
             _rebuild_checkers()
-        # Invalidate foreign bundle cache for affected layers
-        for s in rem_list:
-            _foreign_cache.pop(s.layer, None)
-        for s in add_list:
-            _foreign_cache.pop(s.layer, None)
+        # Incrementally update foreign bundle grid for affected layers (avoids full rebuilds)
+        aff_layers = {s.layer for s in rem_list} | {s.layer for s in add_list}
+        for _al in aff_layers:
+            _fc = _foreign_cache.get(_al)
+            if _fc is not None:
+                if not _foreign_index_splice(_fc[0], _fc[1], rem_list, add_list, _al):
+                    _foreign_cache.pop(_al, None)
+
+    _vias_by_net_all = defaultdict(list)
+    for _v in pcb_data.vias:
+        _vias_by_net_all[_v.net_id].append(_v)
+    _live_segs_by_net = defaultdict(list)
+    for _s in live_pcb_segs:
+        _live_segs_by_net[_s.net_id].append(_s)
+    _zones_by_net_all = defaultdict(list)
+    for _z in getattr(pcb_data, 'zones', ()) or ():
+        _zones_by_net_all[_z.net_id].append(_z)
 
     try:
       for (nid, layer), segs in by_net_layer.items():
@@ -834,9 +1102,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 protected_pts.add((round(s.end_x, 3), round(s.end_y, 3)))
         widths_all = [s.width for s in modifiable_segs if s.width > 0]
         w = max(widths_all) if widths_all else 0.25
-        net_segs_all = [s for s in live_pcb_segs if s.net_id == nid]
+        net_segs_all = list(_live_segs_by_net.get(nid, ()))
         orig_layer_ids = {id(s) for s in segs}
-        vias = [v for v in pcb_data.vias if v.net_id == nid]
+        vias = _vias_by_net_all.get(nid, [])
         pads = pcb_data.pads_by_net.get(nid, [])
 
         via_pts = {(round(v.x, 3), round(v.y, 3)) for v in vias}
@@ -865,47 +1133,103 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         any_pass_changed = False
         _edit_log = []
 
+        _prev_dirty_bbs = None
         for _pass_idx in range(3):
             cur_layer_all = prot_segs + cur_mod
             inc = defaultdict(int)
+            cur_layer_bb = []
             for s in cur_layer_all:
-                inc[(round(s.start_x, 3), round(s.start_y, 3))] += 1
-                inc[(round(s.end_x, 3), round(s.end_y, 3))] += 1
+                sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+                inc[(round(sx, 3), round(sy, 3))] += 1
+                inc[(round(ex, 3), round(ey, 3))] += 1
+                cur_layer_bb.append((
+                    s, id(s),
+                    sx if sx < ex else ex,
+                    sy if sy < ey else ey,
+                    ex if sx < ex else sx,
+                    ey if sy < ey else sy,
+                    (s.width or w) * 0.5,
+                ))
             branch_pts = {k for k, v in inc.items() if v > 2}
+            all_blocked_pts = via_pts | pad_pts | branch_pts | protected_pts
 
             pass_rem_ids = set()
             pass_added = []
+            pass_added_bb = []
+            _cur_dirty_bbs = []
 
             for poly, chain_segs in _chain_segments(cur_mod):
                 n = len(poly)
                 if n < 3:
                     continue
+                if _prev_dirty_bbs is not None:
+                    # Skip chains far from every edit made in the previous pass
+                    c_xs = [p[0] for p in poly]
+                    c_ys = [p[1] for p in poly]
+                    cx0, cx1 = min(c_xs) - 2.6, max(c_xs) + 2.6
+                    cy0, cy1 = min(c_ys) - 2.6, max(c_ys) + 2.6
+                    if not any(cx1 >= dx0 and cx0 <= dx1 and cy1 >= dy0 and cy0 <= dy1
+                               for dx0, dy0, dx1, dy1 in _prev_dirty_bbs):
+                        continue
+
+                # Precompute per-chain prefix sums and next blocked vertex in O(n)
+                next_blk = [n - 1] * n
+                nxt = n - 1
+                for k in range(n - 2, 0, -1):
+                    if (round(poly[k][0], 3), round(poly[k][1], 3)) in all_blocked_pts:
+                        nxt = k
+                    next_blk[k - 1] = nxt
+
+                seg_dxs = [poly[e + 1][0] - poly[e][0] for e in range(n - 1)]
+                seg_dys = [poly[e + 1][1] - poly[e][1] for e in range(n - 1)]
+                seg_ls = [math.hypot(seg_dxs[e], seg_dys[e]) for e in range(n - 1)]
+                seg_angs = [math.degrees(math.atan2(seg_dys[e], seg_dxs[e])) % 180.0 for e in range(n - 1)]
+                cum_len = [0.0] * n
+                cum_off = [0] * n
+                for e in range(n - 1):
+                    cum_len[e + 1] = cum_len[e] + seg_ls[e]
+                    off_e = 0
+                    if seg_ls[e] >= 1e-6:
+                        a45 = seg_angs[e] % 45.0
+                        if (a45 if a45 < 45.0 - a45 else 45.0 - a45) > 1.0:
+                            off_e = 1
+                    cum_off[e + 1] = cum_off[e] + off_e
+                cum_bends = [0] * n
+                cum_hooks = [0] * n
+                for k in range(1, n - 1):
+                    da = abs(seg_angs[k - 1] - seg_angs[k]) % 180.0
+                    if da > 90.0:
+                        da = 180.0 - da
+                    cum_bends[k] = cum_bends[k - 1] + (1 if da > 2.0 else 0)
+                    hk = 0
+                    if seg_ls[k - 1] > 1e-6 and seg_ls[k] > 1e-6:
+                        if (seg_dxs[k - 1] * seg_dxs[k] + seg_dys[k - 1] * seg_dys[k]) / (seg_ls[k - 1] * seg_ls[k]) < -0.10:
+                            hk = 1
+                    cum_hooks[k] = cum_hooks[k - 1] + hk
+
                 i = 0
                 while i < n - 2:
                     best_j = None
                     best_new = None
-                    j_max = min(n - 1, i + max_span)
+                    j_max = min(n - 1, i + max_span, next_blk[i])
+                    if j_max <= i + 1:
+                        i += 1
+                        continue
+                    _ep_i = poly[i]
                     for j in range(j_max, i + 1, -1):
-                        blocked = False
-                        for k in range(i + 1, j):
-                            key = (round(poly[k][0], 3), round(poly[k][1], 3))
-                            if key in via_pts or key in pad_pts or key in branch_pts or key in protected_pts:
-                                blocked = True
-                                break
-                        if blocked:
+                        cur_bends = cum_bends[j - 1] - cum_bends[i]
+                        _ep_j = poly[j]
+                        min_bends = _minimal_bends(_ep_i, _ep_j)
+                        has_off_ang = cum_off[j] > cum_off[i]
+                        orig_has_hook = cum_hooks[j - 1] > cum_hooks[i]
+                        if (cur_bends <= min_bends
+                                and not orig_has_hook
+                                and not (has_off_ang and (j - i) >= 2)):
                             continue
 
                         span_poly = poly[i:j + 1]
-                        span_segs = [chain_segs[e] for e in range(i, j)]
-                        cur_bends = _polyline_bends(span_poly)
-                        min_bends = _minimal_bends(poly[i], poly[j])
-                        has_off_ang = _span_has_off_angle(span_poly)
-                        orig_has_hook = _poly_has_hook(span_poly)
-                        orig_len = _poly_length(span_poly)
-                        if (cur_bends <= min_bends
-                                and not orig_has_hook
-                                and not (has_off_ang and len(span_segs) >= 2)):
-                            continue
+                        span_segs = chain_segs[i:j]
+                        orig_len = cum_len[j] - cum_len[i]
 
                         # Mixed-width protection (Codex R1 P1 #7): NEVER narrow a wide trunk
                         # (> 0.50 mm of wider copper) down to a narrow collar width.
@@ -916,43 +1240,46 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             w_cands = [w_max]
                         else:
                             wide_mm = sum(
-                                math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-                                for s, sw in zip(span_segs, span_ws)
+                                seg_ls[i + idx_s]
+                                for idx_s, sw in enumerate(span_ws)
                                 if sw > w_min + 1e-4
                             )
                             w_cands = [w_max, w_min] if wide_mm <= 0.50 else [w_max]
 
                         span_rem_ids = {id(s) for s in span_segs}
-                        _ep_i = poly[i]
-                        _ep_j = poly[j]
-                        _s_xs = [p[0] for p in span_poly]
-                        _s_ys = [p[1] for p in span_poly]
+                        _s_x0 = _s_x1 = span_poly[0][0]
+                        _s_y0 = _s_y1 = span_poly[0][1]
+                        for _px, _py in span_poly[1:]:
+                            if _px < _s_x0:
+                                _s_x0 = _px
+                            elif _px > _s_x1:
+                                _s_x1 = _px
+                            if _py < _s_y0:
+                                _s_y0 = _py
+                            elif _py > _s_y1:
+                                _s_y1 = _py
                         _chord_len = math.hypot(_ep_j[0] - _ep_i[0], _ep_j[1] - _ep_i[1])
                         if cur_bends >= 3 or orig_has_hook:
                             max_dev = max(0.55, min(1.80, 0.50 * _chord_len))
                         else:
                             max_dev = max(0.45, min(1.25, 0.45 * _chord_len))
                         _mdev_bb = max_dev + w_max + 0.5
-                        _bb_x0, _bb_x1 = min(_s_xs) - _mdev_bb, max(_s_xs) + _mdev_bb
-                        _bb_y0, _bb_y1 = min(_s_ys) - _mdev_bb, max(_s_ys) + _mdev_bb
+                        _bb_x0, _bb_x1 = _s_x0 - _mdev_bb, _s_x1 + _mdev_bb
+                        _bb_y0, _bb_y1 = _s_y0 - _mdev_bb, _s_y1 + _mdev_bb
 
                         kept_same_layer = []
-                        for _s in cur_layer_all:
-                            if id(_s) in pass_rem_ids or id(_s) in span_rem_ids:
+                        kept_same_layer_bb = []
+                        for _rec in cur_layer_bb:
+                            _sid = _rec[1]
+                            if _sid in pass_rem_ids or _sid in span_rem_ids:
                                 continue
-                            _sx0 = _s.start_x if _s.start_x < _s.end_x else _s.end_x
-                            _sx1 = _s.end_x if _s.start_x < _s.end_x else _s.start_x
-                            _sy0 = _s.start_y if _s.start_y < _s.end_y else _s.end_y
-                            _sy1 = _s.end_y if _s.start_y < _s.end_y else _s.start_y
-                            if _sx1 >= _bb_x0 and _sx0 <= _bb_x1 and _sy1 >= _bb_y0 and _sy0 <= _bb_y1:
-                                kept_same_layer.append(_s)
-                        for _s in pass_added:
-                            _sx0 = _s.start_x if _s.start_x < _s.end_x else _s.end_x
-                            _sx1 = _s.end_x if _s.start_x < _s.end_x else _s.start_x
-                            _sy0 = _s.start_y if _s.start_y < _s.end_y else _s.end_y
-                            _sy1 = _s.end_y if _s.start_y < _s.end_y else _s.start_y
-                            if _sx1 >= _bb_x0 and _sx0 <= _bb_x1 and _sy1 >= _bb_y0 and _sy0 <= _bb_y1:
-                                kept_same_layer.append(_s)
+                            if _rec[4] >= _bb_x0 and _rec[2] <= _bb_x1 and _rec[5] >= _bb_y0 and _rec[3] <= _bb_y1:
+                                kept_same_layer.append(_rec[0])
+                                kept_same_layer_bb.append(_rec)
+                        for _rec in pass_added_bb:
+                            if _rec[4] >= _bb_x0 and _rec[2] <= _bb_x1 and _rec[5] >= _bb_y0 and _rec[3] <= _bb_y1:
+                                kept_same_layer.append(_rec[0])
+                                kept_same_layer_bb.append(_rec)
 
                         _span_blocked = False
                         _layer_vias = []
@@ -1074,17 +1401,33 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                     _good_pad_j.append((_p, _ec))
 
                         _terminal_kept_tracks = []
-                        for _ks in kept_same_layer:
-                            _kw = (_ks.width or w) / 2.0
+                        _span_hw_max = w_max * 0.5 + 0.015
+                        _span_seg_bbs = [
+                            (_rs,
+                             _rs.start_x if _rs.start_x < _rs.end_x else _rs.end_x,
+                             _rs.start_y if _rs.start_y < _rs.end_y else _rs.end_y,
+                             _rs.end_x if _rs.start_x < _rs.end_x else _rs.start_x,
+                             _rs.end_y if _rs.start_y < _rs.end_y else _rs.start_y,
+                             (_rs.width or w) * 0.5)
+                            for _rs in span_segs
+                        ]
+                        _w0_h = (span_segs[0].width or w) * 0.5
+                        _wN_h = (span_segs[-1].width or w) * 0.5
+                        for _ks, _, _kx0, _ky0, _kx1, _ky1, _kw in kept_same_layer_bb:
+                            _pad_k = _kw + _span_hw_max
+                            if _kx1 + _pad_k < _s_x0 or _kx0 - _pad_k > _s_x1 or _ky1 + _pad_k < _s_y0 or _ky0 - _pad_k > _s_y1:
+                                continue
                             _ks_at_i = (_bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                        <= _kw + (span_segs[0].width or w) / 2.0 - 1e-4)
+                                        <= _kw + _w0_h - 1e-4)
                             _ks_at_j = (_bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                        <= _kw + (span_segs[-1].width or w) / 2.0 - 1e-4)
+                                        <= _kw + _wN_h - 1e-4)
                             _touched_span = False
-                            for _idx_r, _rs in enumerate(span_segs):
-                                _rwh = (_rs.width or w) / 2.0
+                            for _idx_r, (_rs, _rx0, _ry0, _rx1, _ry1, _rwh) in enumerate(_span_seg_bbs):
+                                _thr_kr = _kw + _rwh + 0.01
+                                if _kx1 + _thr_kr < _rx0 or _kx0 - _thr_kr > _rx1 or _ky1 + _thr_kr < _ry0 or _ky0 - _thr_kr > _ry1:
+                                    continue
                                 _d_kr, _pk, _pr = _bj_seg_closest(_ks, _rs)
-                                if _d_kr <= _kw + _rwh + 0.01:
+                                if _d_kr <= _thr_kr:
                                     _touched_span = True
                                     _collar_i = (_ks_at_i and (
                                         _idx_r == 0
@@ -1138,9 +1481,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
                         # Pre-filter geometric candidates (bidirectional deviation bound -- Codex R1 P2 #3)
                         geo_cands = []
+                        _has_elong = bool(_elong_i or _elong_j)
+                        _span_seg_vecs = None
                         for inter in _pro_octolinear_candidates(
                             _ep_i, _ep_j, span_poly, cur_bends, max_dev,
-                            prefer_face_corners=bool(_elong_i or _elong_j),
+                            prefer_face_corners=_has_elong,
                         ):
                             pts = [_ep_i] + inter + [_ep_j]
                             if (_mid_pads or _term_pad_rehit) and len(pts) != 2:
@@ -1151,6 +1496,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             new_has_hook = _poly_has_hook(pts)
                             if new_has_hook and not (orig_has_hook and new_bends < cur_bends):
                                 continue
+                            _fp_c = _cand_face_pen(pts) if _has_elong else 0
                             if new_bends == cur_bends:
                                 new_len = _poly_length(pts)
                                 _clears_hook = orig_has_hook and not new_has_hook
@@ -1159,56 +1505,57 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _improves_face = (
                                     (_orig_face_pen > 0)
                                     and (not new_has_hook)
-                                    and (_cand_face_pen(pts) < _orig_face_pen)
-                                    and (new_len <= orig_len + 0.05)
+                                    and (_fp_c < _orig_face_pen)
+                                    and (new_len <= orig_len + 0.30)
                                 )
                                 if not (_clears_hook or _saves_len or _fixes_off or _improves_face):
                                     continue
-                            # Bidirectional segment-level polyline deviation (Codex R2 P2 #1)
-                            def _poly_dir_dev(src_poly, tgt_poly):
-                                bd = 0.0
-                                for qi in range(len(src_poly) - 1):
-                                    x0s, y0s = src_poly[qi]
-                                    x1s, y1s = src_poly[qi + 1]
-                                    ls = math.hypot(x1s - x0s, y1s - y0s)
-                                    n_sub = max(1, min(16, int(ls / 0.4) + 1))
-                                    for sk in range(n_sub + 1):
-                                        tf = sk / float(n_sub)
-                                        dq = _pt_to_polyline_dist(x0s + tf * (x1s - x0s), y0s + tf * (y1s - y0s), tgt_poly)
-                                        if dq > bd:
-                                            bd = dq
-                                return bd
-                            max_pt_dev = max(_poly_dir_dev(pts, span_poly), _poly_dir_dev(span_poly, pts))
-                            _eff_max_dev = (min(max_dev, 0.45)
-                                            if ((_elong_i or _elong_j) and _cand_face_pen(pts) > 0)
-                                            else max_dev)
-                            if max_pt_dev > _eff_max_dev:
-                                continue
-                            # Interior elbows strictly outside same-layer same-net pads/vias
-                            ok = True
-                            for q in range(1, len(pts) - 1):
-                                px_q, py_q = pts[q]
-                                if any(_bj_pt_pad_d(px_q, py_q, _p) <= 0.02 for (_p, _, _) in _layer_pads):
-                                    ok = False
-                                    break
-                                if any(math.hypot(px_q - _v.x, py_q - _v.y) <= _vr + 0.02 for (_v, _vr, _, _) in _layer_vias):
-                                    ok = False
-                                    break
-                            if not ok:
-                                continue
+                            # Cheap pad/via elbow & entry-preservation checks BEFORE polyline deviation
+                            if len(pts) > 2 and (_layer_pads or _layer_vias):
+                                ok = True
+                                for q in range(1, len(pts) - 1):
+                                    px_q, py_q = pts[q]
+                                    for (_p, _, _) in _layer_pads:
+                                        if _bj_pt_pad_d(px_q, py_q, _p) <= 0.02:
+                                            ok = False
+                                            break
+                                    if not ok:
+                                        break
+                                    for (_v, _vr, _, _) in _layer_vias:
+                                        if math.hypot(px_q - _v.x, py_q - _v.y) <= _vr + 0.02:
+                                            ok = False
+                                            break
+                                    if not ok:
+                                        break
+                                if not ok:
+                                    continue
                             if _good_pad_i and any(not _entry_preserved(_p, _rc, pts) for (_p, _rc) in _good_pad_i):
                                 continue
                             if _good_pad_j and any(not _entry_preserved(_p, _rc, list(reversed(pts))) for (_p, _rc) in _good_pad_j):
                                 continue
-                            if not is_micro_or_noisy or max_pt_dev > 0.45:
+                            # Exact short-circuiting bidirectional polyline deviation (Codex R2 P2 #1)
+                            _eff_max_dev = (min(max_dev, 0.45) if (_has_elong and _fp_c > 0) else max_dev)
+                            _early_sq = (0.2025 if (is_micro_or_noisy and _eff_max_dev > 0.45)
+                                         else _eff_max_dev * _eff_max_dev)
+                            if _span_seg_vecs is None:
+                                _span_seg_vecs = _precompute_poly_segs(span_poly)
+                            _ok1, _ex1 = _poly_dir_dev_check(pts, _span_seg_vecs, _eff_max_dev, _early_sq)
+                            if not _ok1:
+                                continue
+                            _cand_seg_vecs = _precompute_poly_segs(pts)
+                            _ok2, _ex2 = _poly_dir_dev_check(span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq)
+                            if not _ok2:
+                                continue
+                            if not is_micro_or_noisy or _ex1 or _ex2:
                                 if _bundle_blocked(fgrid, fcell, pcb_data, nid, layer, pts, bg):
                                     continue
-                            geo_cands.append(pts)
+                            geo_cands.append((_fp_c, pts))
 
                         if not geo_cands:
                             continue
-                        if _elong_i or _elong_j:
-                            geo_cands.sort(key=lambda c_pts: (_cand_face_pen(c_pts), len(c_pts), _poly_length(c_pts)))
+                        if _has_elong:
+                            geo_cands.sort(key=lambda item: (item[0], len(item[1]), _poly_length(item[1])))
+                        geo_cands = [item[1] for item in geo_cands]
 
                         # Exhaust ALL nominal candidates before trying descended tier (Codex R1 P2 #1)
                         _is_mixed_w = abs(w_max - w_min) > 1e-4
@@ -1376,10 +1723,31 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             best_new = chosen_new
                             break
                     if best_j is not None and best_new is not None:
-                        _e_rem_list = [chain_segs[e] for e in range(i, best_j)]
+                        _e_rem_list = chain_segs[i:best_j]
+                        _dx0 = _dx1 = poly[i][0]
+                        _dy0 = _dy1 = poly[i][1]
                         for _es in _e_rem_list:
                             pass_rem_ids.add(id(_es))
-                        pass_added.extend(best_new)
+                            _sx, _sy, _ex, _ey = _es.start_x, _es.start_y, _es.end_x, _es.end_y
+                            if _sx < _dx0: _dx0 = _sx
+                            if _sx > _dx1: _dx1 = _sx
+                            if _ex < _dx0: _dx0 = _ex
+                            if _ex > _dx1: _dx1 = _ex
+                            if _sy < _dy0: _dy0 = _sy
+                            if _sy > _dy1: _dy1 = _sy
+                            if _ey < _dy0: _dy0 = _ey
+                            if _ey > _dy1: _dy1 = _ey
+                        for _ns in best_new:
+                            pass_added.append(_ns)
+                            _sx, _sy, _ex, _ey = _ns.start_x, _ns.start_y, _ns.end_x, _ns.end_y
+                            _nx0, _nx1 = (_sx, _ex) if _sx < _ex else (_ex, _sx)
+                            _ny0, _ny1 = (_sy, _ey) if _sy < _ey else (_ey, _sy)
+                            pass_added_bb.append((_ns, id(_ns), _nx0, _ny0, _nx1, _ny1, (_ns.width or w) * 0.5))
+                            if _nx0 < _dx0: _dx0 = _nx0
+                            if _nx1 > _dx1: _dx1 = _nx1
+                            if _ny0 < _dy0: _dy0 = _ny0
+                            if _ny1 > _dy1: _dy1 = _ny1
+                        _cur_dirty_bbs.append((_dx0, _dy0, _dx1, _dy1))
                         _edit_log.append((_e_rem_list, list(best_new), (poly[i], poly[best_j])))
                         i = best_j
                     else:
@@ -1388,6 +1756,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             if not pass_added:
                 break
             any_pass_changed = True
+            _prev_dirty_bbs = _cur_dirty_bbs
             cur_mod = [s for s in cur_mod if id(s) not in pass_rem_ids] + pass_added
 
         # Collinear same-width merge at degree-2 non-anchor vertices (cuts fragmentation).
@@ -1509,7 +1878,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         if not net_added:
             continue
         rem_segs = [s for s in net_segs_all if id(s) in net_removed_ids]
-        zones_nid = [z for z in pcb_data.zones if z.net_id == nid]
+        zones_nid = _zones_by_net_all.get(nid, [])
         if not _net_gate_passes(nid, net_segs_all, vias, pads,
                                 zones_nid,
                                 net_removed_ids, net_added,
@@ -1543,6 +1912,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 continue
         removed.extend(rem_segs)
         added.extend(net_added)
+        _r_ids_n = {id(s) for s in rem_segs}
+        _live_segs_by_net[nid] = [s for s in _live_segs_by_net.get(nid, ()) if id(s) not in _r_ids_n] + net_added
         _live_splice_jog(rem_segs, net_added)
         nets_changed.add(nid)
     finally:
@@ -1565,44 +1936,58 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                             skip_net_ids=None, readonly_seg_ids=None,
                             spatial_adapter=None):
-    """Sub-pass 3: re-embed the last few mm of each bad-angle pad approach so
-    the entry is near-perpendicular AND stays jog-clean (single clean corner,
-    no bend increase over the window). Replaces pass-1's append-a-jog."""
+    """Sub-pass 3: re-embed the last few mm of each bad-angle (acute or side)
+    pad approach so the entry is head-on along the pad face normal AND stays
+    jog-clean (analytical 1-bend A->B->E first, then 2-bend fallback; never
+    increases bend count over the window)."""
     from clearance_batch import make_fast_exact_segment_clearance_checker
     from beautify import (_sense_net_ids, _same_net_segments_clean, _resolve_beautify_tiers,
-                          _sync_adapter_and_caches, _clamp_config_layer_floor)
+                          _sync_adapter_and_caches, _clamp_config_layer_floor,
+                          _seg_pad_edge_dist_exact as _redo_seg_pad_d,
+                          _fg_degrades_foreign_shapes as _redo_fg_degrades)
+    from check_drc import (point_to_pad_distance as _redo_pt_pad_d,
+                           filled_graphic_shapes as _redo_fg_shapes)
+    from kicad_parser import pad_is_plated_through as _redo_pad_th
+    from geometry_utils import (via_copper_layers as _redo_via_layers,
+                                point_to_segment_distance as _redo_pt_seg_d)
+    from beautify_stub_repair import _expand_pad_layers_fast as _redo_expand_fast
+
     clr, _eff_redo, _has_desc_redo, _nc_cfg, _nc_eff_redo, bec = _resolve_beautify_tiers(config)
     config = _clamp_config_layer_floor(config, clr)
-    edge_clr = max(clr, bec)
     pcb_data._beautify_clr = clr
     pcb_data._beautify_nc = _nc_cfg
     _sync_adapter_and_caches(pcb_data, spatial_adapter)
-    _exact_clears = make_fast_exact_segment_clearance_checker(
+
+    _exact_clears_nom = make_fast_exact_segment_clearance_checker(
         pcb_data, clearance=clr, net_clearances=_nc_cfg,
         board_edge_clearance=bec, config=config,
         spatial_adapter=spatial_adapter)
+    _exact_clears_eff_holder = [None]
+
+    def _exact_clears_tier(x1, y1, x2, y2, lyr, nid_c, w_c, use_desc=False):
+        if not use_desc:
+            return _exact_clears_nom(x1, y1, x2, y2, lyr, nid_c, w_c)
+        fn = _exact_clears_eff_holder[0]
+        if fn is None:
+            fn = make_fast_exact_segment_clearance_checker(
+                pcb_data, clearance=_eff_redo, net_clearances=_nc_eff_redo,
+                board_edge_clearance=bec, config=config,
+                spatial_adapter=spatial_adapter)
+            _exact_clears_eff_holder[0] = fn
+        return fn(x1, y1, x2, y2, lyr, nid_c, w_c)
+
     _sense_nets = _sense_net_ids(pcb_data)
     removed = []
     added = []
     nets_changed = set()
+    max_dev = 0.8
     extra_foreign = defaultdict(list)
-    max_dev = 0.4
-
-    # Fix 2: build keepout areas + edge geometry once.
-    keepout_areas = _build_keepout_areas(pcb_data, config or type('C', (), {})())
-    edge_geom = _build_edge_geometry(pcb_data)
-
-    from check_connected import check_net_connectivity
-    from check_drc import (point_to_pad_distance as _redo_pt_pad_d,
-                           filled_graphic_shapes as _redo_fg_shapes)
-    from kicad_parser import pad_is_plated_through as _redo_pad_th
-    from net_queries import expand_pad_layers as _redo_expand_layers
-    from beautify import _fg_degrades_foreign_shapes as _redo_fg_degrades
 
     _redo_cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or ['F.Cu', 'B.Cu']
     )
+    _redo_cu_set = frozenset(_redo_cu_layers)
     _redo_fg_by_layer = defaultdict(list)
     for _sh in _redo_fg_shapes(pcb_data):
         _redo_fg_by_layer[_sh.layer].append(_sh)
@@ -1610,100 +1995,148 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
     saved_redo_segs = pcb_data.segments
     live_redo_segs = list(saved_redo_segs)
     _redo_mutated = False
+
+    _segs_by_net_rd = defaultdict(list)
+    for _s in live_redo_segs:
+        _segs_by_net_rd[_s.net_id].append(_s)
+    _vias_by_net_rd = defaultdict(list)
+    for _v in pcb_data.vias:
+        _vias_by_net_rd[_v.net_id].append(_v)
+    _zones_by_net_rd = defaultdict(list)
+    for _z in getattr(pcb_data, 'zones', ()) or ():
+        _zones_by_net_rd[_z.net_id].append(_z)
+
+    def _pad_face_ok(pad_obj, poly_from_pad):
+        sx0 = getattr(pad_obj, 'size_x', 0.0) or 0.0
+        sy0 = getattr(pad_obj, 'size_y', 0.0) or 0.0
+        if getattr(pad_obj, 'shape', '') == 'circle' or min(sx0, sy0) <= 0.0 or max(sx0, sy0) / min(sx0, sy0) < 1.2:
+            return True
+        _, fn0 = _pad_info(pad_obj)
+        ed = None
+        bl = -1.0
+        for qi in range(len(poly_from_pad) - 1):
+            dxq = poly_from_pad[qi + 1][0] - poly_from_pad[qi][0]
+            dyq = poly_from_pad[qi + 1][1] - poly_from_pad[qi][1]
+            lq = math.hypot(dxq, dyq)
+            if lq >= 0.30:
+                ed = math.degrees(math.atan2(dyq, dxq)) % 180.0
+                break
+            if lq > bl and lq > 1e-6:
+                bl = lq
+                ed = math.degrees(math.atan2(dyq, dxq)) % 180.0
+        if ed is None:
+            return True
+        return _angle_between(ed, fn0) <= 30.0
+
     try:
-      for nid in list(pcb_data.pads_by_net.keys()):
+      for nid, pads in pcb_data.pads_by_net.items():
         if (skip_net_ids and nid in skip_net_ids) or nid in _sense_nets:
             continue
         if scope_net_ids is not None and nid not in scope_net_ids:
             continue
-        pads = pcb_data.pads_by_net.get(nid, [])
-        segs = [s for s in pcb_data.segments if s.net_id == nid]
-        if not segs:
+        net_segs_all = list(_segs_by_net_rd.get(nid, ()))
+        if len(net_segs_all) < 2:
             continue
-        vias = [v for v in pcb_data.vias if v.net_id == nid]
-        zones = [z for z in pcb_data.zones if z.net_id == nid]
-        # Group by layer before chaining so 4L inner-layer segments never mix
-        # with outer-layer SMD exits (Wave 8D / Codex P1 #2).
-        _segs_by_lyr = defaultdict(list)
-        for _sg in segs:
-            _segs_by_lyr[_sg.layer].append(_sg)
-        chains = []
-        for _lyr_k, _lsegs in _segs_by_lyr.items():
-            for _poly_l, _csegs_l in _chain_segments(_lsegs):
-                chains.append((_lyr_k, _poly_l, _csegs_l))
-        net_segs_all = segs
+        vias = _vias_by_net_rd.get(nid, [])
+        zones = _zones_by_net_rd.get(nid, [])
 
-        # Spatial grid of chain endpoints built once per net (layer-tagged).
-        _cell = 1.0
+        by_layer = defaultdict(list)
+        for s in net_segs_all:
+            by_layer[s.layer].append(s)
+
+        # Build chains per layer & endpoint spatial grid for O(1) pad matching
+        chains = []
         _ep_grid = defaultdict(list)
-        for _ci, (_lyr_c, _poly, _csegs) in enumerate(chains):
-            for _si, _s in enumerate(_csegs):
-                for (_px, _py) in ((_s.start_x, _s.start_y),
-                                   (_s.end_x, _s.end_y)):
-                    _ep_grid[(int(_px / _cell), int(_py / _cell))].append(
-                        (_px, _py, _ci, _si, _lyr_c))
+        _ep_cell = 1.0
+        for lyr, lsegs in by_layer.items():
+            for poly, csegs in _chain_segments(lsegs):
+                ci = len(chains)
+                chains.append((lyr, poly, csegs))
+                for si, s in enumerate(csegs):
+                    for px_e, py_e in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+                        _ep_grid[(int(math.floor(px_e / _ep_cell)),
+                                  int(math.floor(py_e / _ep_cell)))].append((px_e, py_e, ci, si, lyr))
+
+        # Precompute per-layer incidence, vias, and pads
+        inc_by_layer = {}
+        for lyr, lsegs in by_layer.items():
+            inc_l = defaultdict(int)
+            for s2 in lsegs:
+                inc_l[(round(s2.start_x, 3), round(s2.start_y, 3))] += 1
+                inc_l[(round(s2.end_x, 3), round(s2.end_y, 3))] += 1
+            inc_by_layer[lyr] = inc_l
+
+        vias_by_layer = defaultdict(list)
+        for v in vias:
+            vr = (getattr(v, 'size', 0.6) or 0.6) * 0.5
+            for vl in _redo_via_layers(v, _redo_cu_layers):
+                vias_by_layer[vl].append((v, vr))
+
+        pads_by_layer = defaultdict(list)
+        pad_layers_map = {}
+        for p in pads:
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                pad_layers_map[id(p)] = frozenset()
+                continue
+            pl = (_redo_cu_set if _redo_pad_th(p)
+                  else _redo_expand_fast(getattr(p, 'layers', None), _redo_cu_layers))
+            pad_layers_map[id(p)] = pl
+            pbb = _pad_exact_bbox(p)
+            for lyr_p in pl:
+                pads_by_layer[lyr_p].append((p, pbb))
 
         net_removed_ids = set()
         net_added = []
+        pad_edit_log = []
+
         for pad in pads:
-            shape = getattr(pad,'shape','')
-            if shape == 'circle':
+            if getattr(pad, 'shape', '') == 'circle':
                 continue
-            if getattr(pad, 'pad_type', '') == 'np_thru_hole':
-                continue
-            _pad_is_th = _redo_pad_th(pad)
-            _pad_lyrs = (set(_redo_cu_layers) if _pad_is_th
-                         else set(_redo_expand_layers(getattr(pad, 'layers', None) or (), _redo_cu_layers)))
+            _pad_lyrs = pad_layers_map.get(id(pad), frozenset())
             if not _pad_lyrs:
                 continue
-            # Find entry endpoint on a shared copper layer actually contacting the pad
-            reach = max(getattr(pad,'size_x',0), getattr(pad,'size_y',0))*1.5 + 0.5
-            best_E = None; best_F = None; best_d = 1e9
-            best_poly = None; best_csegs = None
-            _gx0 = int((pad.global_x - reach) / _cell) - 1
-            _gx1 = int((pad.global_x + reach) / _cell) + 1
-            _gy0 = int((pad.global_y - reach) / _cell) - 1
-            _gy1 = int((pad.global_y + reach) / _cell) + 1
+            _sx_p = getattr(pad, 'size_x', 0.0) or 0.0
+            _sy_p = getattr(pad, 'size_y', 0.0) or 0.0
+            if min(_sx_p, _sy_p) <= 0.0 or max(_sx_p, _sy_p) / min(_sx_p, _sy_p) < 1.2:
+                continue
+
+            reach = max(_sx_p, _sy_p) * 0.75 + 0.1
+            _gx0 = int(math.floor((pad.global_x - reach - 0.1) / _ep_cell))
+            _gx1 = int(math.floor((pad.global_x + reach + 0.1) / _ep_cell))
+            _gy0 = int(math.floor((pad.global_y - reach - 0.1) / _ep_cell))
+            _gy1 = int(math.floor((pad.global_y + reach + 0.1) / _ep_cell))
+            best_d = 1e9
+            best_E = None
+            best_poly = None
+            best_csegs = None
             for _gx in range(_gx0, _gx1 + 1):
                 for _gy in range(_gy0, _gy1 + 1):
-                    for (_px, _py, _ci, _si, _lyr_c) in _ep_grid.get((_gx, _gy), []):
+                    for (_px, _py, _ci, _si, _lyr_c) in _ep_grid.get((_gx, _gy), ()):
                         if _lyr_c not in _pad_lyrs:
                             continue
                         _lyr_k, _poly, _csegs = chains[_ci]
                         _s = _csegs[_si]
-                        if _redo_pt_pad_d(_px, _py, pad) > ((_s.width or 0.2) / 2.0 + 0.05):
+                        if id(_s) in net_removed_ids:
+                            continue
+                        if _redo_pt_pad_d(_px, _py, pad) > ((_s.width or 0.2) * 0.5 + 0.05):
                             continue
                         d = math.hypot(_px - pad.global_x, _py - pad.global_y)
                         if d < best_d:
-                            best_d = d; best_E = (_px, _py)
-                            best_F = ((_s.end_x, _s.end_y)
-                                      if (_px == _s.start_x and _py == _s.start_y)
-                                      else (_s.start_x, _s.start_y))
-                            best_poly = _poly; best_csegs = _csegs
+                            best_d = d
+                            best_E = (_px, _py)
+                            best_poly = _poly
+                            best_csegs = _csegs
             if best_d > reach or best_E is None:
                 continue
-            long_axis, face_normal = _pad_info(pad)
-            entry_dir = math.degrees(math.atan2(best_E[1]-best_F[1],
-                                                best_E[0]-best_F[0])) % 180.0
-            if (_angle_between(entry_dir % 180.0, face_normal % 180.0) <= 30
-                    or _angle_between(entry_dir % 180.0, long_axis % 180.0) <= 15):
-                continue
-            # window: last up-to-3 segments ending at E within ~4mm of pad center
-            w = max((s.width for s in best_csegs), default=0.2)
-            layer = best_csegs[0].layer
-            # #498 / R2-2: honor both moving net's class clearance and per-layer .kicad_dru rules.
-            _nc_map = getattr(pcb_data, '_beautify_nc', None)
-            layer_clr = max(clr, _nc_map.get(nid, clr)) if _nc_map else clr
-            if config is not None and hasattr(config, 'layer_clearance'):
-                layer_clr = config.layer_clearance(layer, layer_clr)
-            # Orient chain so E is at the end (handles both chain directions: eidx == 0 or n-1)
+
             poly = list(best_poly)
             best_csegs = list(best_csegs)
             n = len(poly)
             eidx = None
             for k in range(n):
-                if math.hypot(poly[k][0]-best_E[0], poly[k][1]-best_E[1]) < 1e-4:
-                    eidx = k; break
+                if math.hypot(poly[k][0] - best_E[0], poly[k][1] - best_E[1]) < 1e-4:
+                    eidx = k
+                    break
             if eidx is None:
                 continue
             if eidx == 0 and n >= 3:
@@ -1712,139 +2145,396 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 eidx = n - 1
             if eidx < 2:
                 continue
-            # window start: walk back until cumulative length ~4mm or max 3 segs
-            start = eidx - 1
-            acc = math.hypot(poly[eidx][0]-poly[eidx-1][0],
-                             poly[eidx][1]-poly[eidx-1][1])
-            cnt = 1
-            while start > 0 and acc < 4.0 and cnt < 3:
-                start -= 1
-                acc += math.hypot(poly[start+1][0]-poly[start][0],
-                                  poly[start+1][1]-poly[start][1])
-                cnt += 1
-            # Never remove locked/held/readonly segments or cross width/layer boundaries
-            if any(_is_protected_seg(best_csegs[e], readonly_seg_ids)
-                   or best_csegs[e].layer != layer
-                   or abs(best_csegs[e].width - best_csegs[start].width) > 1e-4
-                   for e in range(start, eidx)):
-                continue
-            w = best_csegs[start].width if best_csegs[start].width > 0 else 0.2
-            # skip if window contains a branch point (would strand a stub)
-            inc2 = defaultdict(int)
-            for s2 in segs:
-                inc2[(round(s2.start_x,3),round(s2.start_y,3))] += 1
-                inc2[(round(s2.end_x,3),round(s2.end_y,3))] += 1
-            skip = False
-            for k in range(start+1, eidx):
-                if inc2[(round(poly[k][0],3),round(poly[k][1],3))] > 2:
-                    skip = True; break
-            if skip:
-                continue
-            A = poly[start]; Ept = poly[eidx]
-            span_poly = poly[start:eidx+1]
-            cur_bends = _polyline_bends(span_poly)
-            # candidate paths: A -> ... -> Ept where final segment enters along face normal
-            ang = math.radians(face_normal)
-            nx = math.cos(ang); ny = math.sin(ang)
-            chosen_path = None
-            chosen_new = None
-            for t in (-0.05,-0.1,-0.15,-0.2,-0.25,-0.3,-0.35,-0.4,-0.45,-0.5,
-                      0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.4,0.45,0.5):
-                bx = Ept[0] + t*nx; by = Ept[1] + t*ny
-                for inter in _octolinear_intermediates(A,(bx,by)):
-                    pts = [A] + inter + [(bx,by), Ept]
-                    ok = True
-                    for q in range(1,len(pts)-1):
-                        if _pt_to_polyline_dist(pts[q][0],pts[q][1],span_poly) > max_dev:
-                            ok=False; break
-                    if not ok:
-                        continue
-                    new_bends = _polyline_bends(pts)
-                    if new_bends > cur_bends:
-                        continue   # net local jog count must not increase
-                    jw = max(2.0, 8*w)
-                    bend_pos = []
-                    for q in range(1, len(pts)-1):
-                        aa = math.degrees(math.atan2(pts[q][1]-pts[q-1][1],
-                                                     pts[q][0]-pts[q-1][0])) % 180
-                        bb = math.degrees(math.atan2(pts[q+1][1]-pts[q][1],
-                                                     pts[q+1][0]-pts[q][0])) % 180
-                        if _angle_between(aa, bb) > 2.0:
-                            bend_pos.append(q)
-                    bad = False
-                    for bi in range(len(bend_pos)):
-                        for bj in range(bi+1, len(bend_pos)):
-                            qi=bend_pos[bi]; qj=bend_pos[bj]
-                            dd=0.0
-                            for q in range(qi,qj):
-                                dd += math.hypot(pts[q+1][0]-pts[q][0],
-                                                 pts[q+1][1]-pts[q][1])
-                            if dd < jw:
-                                bad=True; break
-                        if bad: break
-                    if bad:
-                        continue
-                    fd = math.degrees(math.atan2(Ept[1]-by,Ept[0]-bx)) % 180.0
-                    if _angle_between(fd % 180.0, face_normal % 180.0) > 30:
-                        continue
-                    new_segs=[]
-                    for q in range(len(pts)-1):
-                        if math.hypot(pts[q+1][0]-pts[q][0],pts[q+1][1]-pts[q][1]) < 1e-5:
-                            ok=False; break
-                        ns=Segment(start_x=pts[q][0],start_y=pts[q][1],
-                                   end_x=pts[q+1][0],end_y=pts[q+1][1],
-                                   width=w,layer=layer,net_id=nid)
-                        new_segs.append(ns)
-                    if not ok:
-                        continue
-                    # Fix 2: shared exact clearance checker + earlier nets in this pass.
-                    for ns in new_segs:
-                        if not _exact_clears(ns.start_x, ns.start_y, ns.end_x, ns.end_y,
-                                             layer, nid, w):
-                            ok=False; break
-                        if not _clears_extra_foreign(
-                                extra_foreign, layer, nid,
-                                ns.start_x, ns.start_y, ns.end_x, ns.end_y,
-                                w, clr,
-                                net_clearances=_nc_cfg, config=config):
-                            ok=False; break
-                    if not ok:
-                        continue
-                    if _redo_fg_by_layer.get(layer):
-                        if _redo_fg_degrades(
-                                _redo_fg_by_layer[layer], nid,
-                                [best_csegs[e] for e in range(start, eidx)], new_segs,
-                                clr, net_clearances=_nc_cfg, config=config, layer=layer):
-                            continue
-                    chosen_path=pts; chosen_new=new_segs; break
-                if chosen_path is not None:
+
+            # Real entry direction walking outward from E past <0.30mm stubs
+            long_axis, face_normal = _pad_info(pad)
+            entry_dir = None
+            _best_el = -1.0
+            for _k in range(eidx, 0, -1):
+                _edx = poly[_k][0] - poly[_k - 1][0]
+                _edy = poly[_k][1] - poly[_k - 1][1]
+                _el = math.hypot(_edx, _edy)
+                if _el >= 0.30:
+                    entry_dir = math.degrees(math.atan2(_edy, _edx)) % 180.0
                     break
-            if chosen_path is None or chosen_new is None:
+                if _el > _best_el and _el > 1e-6:
+                    _best_el = _el
+                    entry_dir = math.degrees(math.atan2(_edy, _edx)) % 180.0
+            if entry_dir is None:
                 continue
-            # Fix 1: exact same-net non-overlap check against kept + net_added
-            win_rem_ids = {id(best_csegs[e]) for e in range(start, eidx)}
-            kept_same_layer = ([s for s in net_segs_all
-                                if s.layer == layer and id(s) not in net_removed_ids
-                                and id(s) not in win_rem_ids]
-                               + [s for s in net_added if s.layer == layer])
-            if not _same_net_segments_clean(chosen_new, kept_same_layer, (A, Ept)):
+            if _angle_between(entry_dir, face_normal) <= 30.0:
                 continue
-            # remove window segments [start..eidx) from chain segs
-            for e in range(start, eidx):
-                net_removed_ids.add(id(best_csegs[e]))
+            _is_side_entry = (_angle_between(entry_dir, long_axis) <= 15.0)
+
+            layer = best_csegs[0].layer
+            inc2 = inc_by_layer[layer]
+            lyr_vias = vias_by_layer.get(layer, ())
+            lyr_pads = pads_by_layer.get(layer, ())
+            ang = math.radians(face_normal)
+            nx = math.cos(ang)
+            ny = math.sin(ang)
+            Ept = poly[eidx]
+            _pad_h_short = min(_sx_p, _sy_p) * 0.5
+
+            # Try candidate windows from 2 segs up to 4 segs (<= 5.0mm) ending at Ept,
+            # preferring clean 1-bend analytical A -> B -> Ept landings first!
+            win_starts = []
+            acc = math.hypot(poly[eidx][0] - poly[eidx - 1][0],
+                             poly[eidx][1] - poly[eidx - 1][1])
+            s_cur = eidx - 1
+            cnt = 1
+            while s_cur > 0 and cnt < 4 and acc < 5.0:
+                s_cur -= 1
+                acc += math.hypot(poly[s_cur + 1][0] - poly[s_cur][0],
+                                  poly[s_cur + 1][1] - poly[s_cur][1])
+                cnt += 1
+                win_starts.append(s_cur)
+
+            chosen_win = None
+            chosen_new = None
+
+            for start in win_starts:
+                win_segs = best_csegs[start:eidx]
+                # Never touch protected/already-removed segments or cross layer boundaries
+                if any(id(ws) in net_removed_ids
+                       or _is_protected_seg(ws, readonly_seg_ids)
+                       or ws.layer != layer
+                       for ws in win_segs):
+                    break
+                win_ws = [ws.width if ws.width > 0 else 0.2 for ws in win_segs]
+                w_max = max(win_ws)
+                w_min = min(win_ws)
+                w_first = win_ws[0]
+                w_last = win_ws[-1]
+                w = w_max
+                _is_mixed_w_rd = abs(w_max - w_min) > 1e-4
+                _orig_narrow_mm_rd = (
+                    sum(math.hypot(ws.end_x - ws.start_x, ws.end_y - ws.start_y)
+                        for ws, sw in zip(win_segs, win_ws) if sw < w_max - 1e-4)
+                    if _is_mixed_w_rd else 0.0
+                )
+                # No interior branch point
+                if any(inc2[(round(poly[k][0], 3), round(poly[k][1], 3))] > 2
+                       for k in range(start + 1, eidx)):
+                    break
+                A = poly[start]
+                span_poly = poly[start:eidx + 1]
+                cur_bends = _polyline_bends(span_poly)
+                orig_span_len = _poly_length(span_poly)
+
+                # Reject window if any same-layer via or other pad touches interior of window
+                _win_blocked = False
+                for _v, _vr in lyr_vias:
+                    _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w * 0.5 - 1e-4
+                    _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w * 0.5 - 1e-4
+                    for _idx_w, _ws in enumerate(win_segs):
+                        if (_at_a and _idx_w == 0) or (_at_e and _idx_w == len(win_segs) - 1):
+                            continue
+                        if _redo_pt_seg_d(_v.x, _v.y, _ws.start_x, _ws.start_y, _ws.end_x, _ws.end_y) <= _vr + w * 0.5 + 0.025:
+                            _win_blocked = True
+                            break
+                    if _win_blocked:
+                        break
+                if _win_blocked:
+                    break
+
+                _other_pads_near = []
+                _pad_at_A = None
+                for _p2, (_px0, _py0, _px1, _py1) in lyr_pads:
+                    if _p2 is pad:
+                        continue
+                    _at_a = _redo_pt_pad_d(A[0], A[1], _p2) <= w * 0.5 - 1e-4
+                    if _at_a and start == 0:
+                        _pad_at_A = _p2
+                    _at_e = _redo_pt_pad_d(Ept[0], Ept[1], _p2) <= w * 0.5 - 1e-4
+                    _other_pads_near.append((_p2, _at_a, _at_e))
+                    for _idx_w, _ws in enumerate(win_segs):
+                        if (_at_a and _idx_w == 0) or (_at_e and _idx_w == len(win_segs) - 1):
+                            continue
+                        if _redo_seg_pad_d(_ws, _p2) <= w * 0.5 + 0.025:
+                            _win_blocked = True
+                            break
+                    if _win_blocked:
+                        break
+                if _win_blocked:
+                    break
+
+                _pad_A_was_good = (_pad_at_A is not None and _pad_face_ok(_pad_at_A, span_poly))
+
+                # Determine legal clearance tiers (nominal first; descended only if original window is descended)
+                _tiers = [False]
+                if _has_desc_redo and any(
+                    not _exact_clears_tier(ws.start_x, ws.start_y, ws.end_x, ws.end_y, layer, nid, ws.width or w, False)
+                    for ws in win_segs
+                ):
+                    _tiers.append(True)
+
+                # Build candidate polylines:
+                # Priority 1: Analytical 1-bend A -> B -> Ept where A->B is strictly octolinear
+                ux_a = A[0] - Ept[0]
+                uy_a = A[1] - Ept[1]
+                raw_ts = []
+                if abs(nx) > 1e-9:
+                    raw_ts.append(ux_a / nx)
+                if abs(ny) > 1e-9:
+                    raw_ts.append(uy_a / ny)
+                if abs(nx - ny) > 1e-9:
+                    raw_ts.append((ux_a - uy_a) / (nx - ny))
+                if abs(nx + ny) > 1e-9:
+                    raw_ts.append((ux_a + uy_a) / (nx + ny))
+
+                _eff_mdev = max(max_dev, _pad_h_short + 0.65, min(2.2, 0.55 * orig_span_len))
+                _proj_a = ux_a * nx + uy_a * ny
+                cand_polys = []
+                seen_t = []
+                for _t in raw_ts:
+                    if abs(_t) < 0.30 or abs(_t) > min(3.8, orig_span_len + 0.6):
+                        continue
+                    if any(abs(_t - st) < 1e-4 for st in seen_t):
+                        continue
+                    seen_t.append(_t)
+                    bx = Ept[0] + _t * nx
+                    by = Ept[1] + _t * ny
+                    if _redo_pt_pad_d(bx, by, pad) <= 0.02:
+                        continue
+                    dx_ab = bx - A[0]
+                    dy_ab = by - A[1]
+                    if math.hypot(dx_ab, dy_ab) < 0.05:
+                        continue
+                    if not (abs(dx_ab) < 1e-4 or abs(dy_ab) < 1e-4 or abs(abs(dx_ab) - abs(dy_ab)) < 1e-4):
+                        continue
+                    pts = [A, (bx, by), Ept]
+                    if _poly_has_hook(pts):
+                        continue
+                    plen = _poly_length(pts)
+                    if plen > orig_span_len + 0.65:
+                        continue
+                    if _pt_to_polyline_dist(bx, by, span_poly) > _eff_mdev:
+                        continue
+                    same_side = 0 if (_t * _proj_a > 0.0) else 1
+                    cand_polys.append((0, same_side, plen, pts))
+
+                # Priority 2: 2-bend A -> inter -> B -> Ept when cur_bends >= 2 (or acute entry)
+                if cur_bends >= 2 or not _is_side_entry:
+                    _signs = (1.0, -1.0) if _proj_a >= 0.0 else (-1.0, 1.0)
+                    _t_mags = (0.35, 0.40, 0.45, 0.50, 0.60, 0.75, 0.90) if _is_side_entry else (0.35, 0.40, 0.45, 0.50, 0.30, 0.25, 0.20, 0.15, 0.10, 0.05)
+                    for tm in _t_mags:
+                        for sgn in _signs:
+                            _t = sgn * tm
+                            bx = Ept[0] + _t * nx
+                            by = Ept[1] + _t * ny
+                            if _is_side_entry and _redo_pt_pad_d(bx, by, pad) <= 0.02:
+                                continue
+                            for inter in _octolinear_intermediates(A, (bx, by)):
+                                pts = [A] + inter + [(bx, by), Ept]
+                                if _poly_has_hook(pts):
+                                    continue
+                                new_b = _polyline_bends(pts)
+                                if new_b > cur_bends:
+                                    continue
+                                plen = _poly_length(pts)
+                                if plen > orig_span_len + 0.65:
+                                    continue
+                                if any(_pt_to_polyline_dist(pts[q][0], pts[q][1], span_poly) > _eff_mdev
+                                       for q in range(1, len(pts) - 1)):
+                                    continue
+                                # Preserve jog-cleanliness: no new bend pair closer than jw
+                                if len(pts) > 3:
+                                    jw = max(2.0, 8.0 * w)
+                                    bend_pos = []
+                                    for q in range(1, len(pts) - 1):
+                                        aa = math.degrees(math.atan2(pts[q][1] - pts[q - 1][1], pts[q][0] - pts[q - 1][0])) % 180.0
+                                        bb = math.degrees(math.atan2(pts[q + 1][1] - pts[q][1], pts[q + 1][0] - pts[q][0])) % 180.0
+                                        if _angle_between(aa, bb) > 2.0:
+                                            bend_pos.append(q)
+                                    bad_j = False
+                                    for bi in range(len(bend_pos)):
+                                        for bj in range(bi + 1, len(bend_pos)):
+                                            dd = sum(math.hypot(pts[q + 1][0] - pts[q][0], pts[q + 1][1] - pts[q][1])
+                                                     for q in range(bend_pos[bi], bend_pos[bj]))
+                                            if dd < jw:
+                                                bad_j = True
+                                                break
+                                        if bad_j:
+                                            break
+                                    if bad_j:
+                                        continue
+                                same_side = 0 if (_t * _proj_a > 0.0) else 1
+                                cand_polys.append((1, same_side, plen, pts))
+
+                if not cand_polys:
+                    continue
+                cand_polys.sort(key=lambda item: (item[0], item[1], item[2]))
+
+                win_rem_ids = {id(ws) for ws in win_segs}
+                kept_same_layer = ([s for s in by_layer[layer]
+                                    if id(s) not in net_removed_ids and id(s) not in win_rem_ids]
+                                   + [s for s in net_added if s.layer == layer])
+
+                for _use_desc in _tiers:
+                    _c_tier = _eff_redo if _use_desc else clr
+                    _nc_tier = _nc_eff_redo if _use_desc else _nc_cfg
+                    for _, _, _, pts in cand_polys:
+                        if _pad_A_was_good and not _pad_face_ok(_pad_at_A, pts):
+                            continue
+                        # Interior elbows strictly outside same-layer same-net pads & vias
+                        _elb_ok = True
+                        for q in range(1, len(pts) - 1):
+                            px_q, py_q = pts[q]
+                            if any(math.hypot(px_q - _v.x, py_q - _v.y) <= _vr + 0.02 for (_v, _vr) in lyr_vias):
+                                _elb_ok = False
+                                break
+                            if any(_redo_pt_pad_d(px_q, py_q, _p2) <= 0.02 for (_p2, _, _) in _other_pads_near):
+                                _elb_ok = False
+                                break
+                        if not _elb_ok:
+                            continue
+                        new_segs = []
+                        ok = True
+                        _narrow_used = 0.0
+                        for q in range(len(pts) - 1):
+                            _ql = math.hypot(pts[q + 1][0] - pts[q][0], pts[q + 1][1] - pts[q][1])
+                            if _ql < 1e-5:
+                                ok = False
+                                break
+                            if _is_mixed_w_rd:
+                                # Preserve wide trunk width; allow narrow collar width only on segments
+                                # that need it and within the original narrow copper budget.
+                                if _exact_clears_tier(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1],
+                                                      layer, nid, w_max, _use_desc):
+                                    _wq = w_max
+                                elif (_narrow_used + _ql <= _orig_narrow_mm_rd + 0.05
+                                      and _exact_clears_tier(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1],
+                                                             layer, nid, w_min, _use_desc)):
+                                    _wq = w_min
+                                    _narrow_used += _ql
+                                else:
+                                    ok = False
+                                    break
+                            else:
+                                _wq = w
+                            new_segs.append(Segment(
+                                start_x=pts[q][0], start_y=pts[q][1],
+                                end_x=pts[q + 1][0], end_y=pts[q + 1][1],
+                                width=_wq, layer=layer, net_id=nid))
+                        if not ok or not new_segs:
+                            continue
+                        # Verify terminal contact preserved at actual new widths & no sweep over non-terminal vias/pads
+                        _sweep_ok = True
+                        _nw0 = new_segs[0].width * 0.5
+                        _nwN = new_segs[-1].width * 0.5
+                        for _v, _vr in lyr_vias:
+                            _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w_first * 0.5 - 1e-4
+                            _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w_last * 0.5 - 1e-4
+                            if _at_a and math.hypot(_v.x - A[0], _v.y - A[1]) > _vr + _nw0 - 1e-4:
+                                _sweep_ok = False
+                                break
+                            if _at_e and math.hypot(_v.x - Ept[0], _v.y - Ept[1]) > _vr + _nwN - 1e-4:
+                                _sweep_ok = False
+                                break
+                            for _idx_n, ns in enumerate(new_segs):
+                                if (_at_a and _idx_n == 0) or (_at_e and _idx_n == len(new_segs) - 1):
+                                    continue
+                                if _redo_pt_seg_d(_v.x, _v.y, ns.start_x, ns.start_y, ns.end_x, ns.end_y) <= _vr + ns.width * 0.5 + 0.025:
+                                    _sweep_ok = False
+                                    break
+                            if not _sweep_ok:
+                                break
+                        if _sweep_ok:
+                            if _redo_pt_pad_d(Ept[0], Ept[1], pad) > _nwN + 0.05:
+                                _sweep_ok = False
+                        if _sweep_ok:
+                            for _p2, _at_a, _at_e in _other_pads_near:
+                                if _at_a and _redo_pt_pad_d(A[0], A[1], _p2) > _nw0 - 1e-4:
+                                    _sweep_ok = False
+                                    break
+                                if _at_e and _redo_pt_pad_d(Ept[0], Ept[1], _p2) > _nwN - 1e-4:
+                                    _sweep_ok = False
+                                    break
+                                for _idx_n, ns in enumerate(new_segs):
+                                    if (_at_a and _idx_n == 0) or (_at_e and _idx_n == len(new_segs) - 1):
+                                        continue
+                                    if _redo_seg_pad_d(ns, _p2) <= ns.width * 0.5 + 0.025:
+                                        _sweep_ok = False
+                                        break
+                                if not _sweep_ok:
+                                    break
+                        if not _sweep_ok:
+                            continue
+                        if not _same_net_segments_clean(new_segs, kept_same_layer, (A, Ept)):
+                            continue
+                        for ns in new_segs:
+                            if not _is_mixed_w_rd:
+                                if not _exact_clears_tier(ns.start_x, ns.start_y, ns.end_x, ns.end_y, layer, nid, ns.width, _use_desc):
+                                    ok = False
+                                    break
+                            if not _clears_extra_foreign(
+                                    extra_foreign, layer, nid,
+                                    ns.start_x, ns.start_y, ns.end_x, ns.end_y,
+                                    ns.width, _c_tier, net_clearances=_nc_tier, config=config):
+                                ok = False
+                                break
+                        if not ok:
+                            continue
+                        if _redo_fg_by_layer.get(layer):
+                            if _redo_fg_degrades(
+                                    _redo_fg_by_layer[layer], nid,
+                                    win_segs, new_segs,
+                                    _c_tier, net_clearances=_nc_tier, config=config, layer=layer):
+                                continue
+                        chosen_win = (win_segs, (A, Ept), layer)
+                        chosen_new = new_segs
+                        break
+                    if chosen_new is not None:
+                        break
+                if chosen_new is not None:
+                    break
+
+            if chosen_win is None or chosen_new is None:
+                continue
+            win_segs, _anc_pair, _wlyr = chosen_win
+            for ws in win_segs:
+                net_removed_ids.add(id(ws))
             net_added.extend(chosen_new)
+            pad_edit_log.append((win_segs, chosen_new, _anc_pair, _wlyr))
 
         if not net_added:
             continue
-        rem_segs=[s for s in net_segs_all if id(s) in net_removed_ids]
-        # Fix 3: robust connectivity gate.
+        rem_segs = [s for s in net_segs_all if id(s) in net_removed_ids]
         if not _net_gate_passes(nid, net_segs_all, vias, pads,
-                                zones,
-                                net_removed_ids, net_added,
-                                pcb_data):
-            continue
-        removed.extend(rem_segs); added.extend(net_added); nets_changed.add(nid)
+                                zones, net_removed_ids, net_added, pcb_data):
+            if len(pad_edit_log) <= 1:
+                continue
+            # Replay independent pad-entry edits one-by-one so 1 bad pad never drops others
+            _work_all = list(net_segs_all)
+            _work_ids = {id(s) for s in _work_all}
+            _replayed = False
+            for _er_list, _ea_list, _e_anc, _e_lyr in pad_edit_log:
+                _er_ids = {id(s) for s in _er_list}
+                if not _er_ids.issubset(_work_ids):
+                    continue
+                _work_other_l = [s for s in _work_all if s.layer == _e_lyr and id(s) not in _er_ids]
+                if not _same_net_segments_clean(_ea_list, _work_other_l, _e_anc):
+                    continue
+                if not _net_gate_passes(nid, _work_all, vias, pads, zones,
+                                        _er_ids, _ea_list, pcb_data):
+                    continue
+                _work_all = [s for s in _work_all if id(s) not in _er_ids] + _ea_list
+                _work_ids = (_work_ids - _er_ids) | {id(s) for s in _ea_list}
+                _replayed = True
+            if not _replayed:
+                continue
+            _orig_all_ids = {id(x) for x in net_segs_all}
+            rem_segs = [s for s in net_segs_all if id(s) not in _work_ids]
+            net_added = [s for s in _work_all if id(s) not in _orig_all_ids]
+            if not rem_segs or not net_added:
+                continue
+
+        removed.extend(rem_segs)
+        added.extend(net_added)
+        nets_changed.add(nid)
         _r_ids_rd = {id(s) for s in rem_segs}
+        _segs_by_net_rd[nid] = [s for s in _segs_by_net_rd.get(nid, ()) if id(s) not in _r_ids_rd] + net_added
         live_redo_segs = [s for s in live_redo_segs if id(s) not in _r_ids_rd] + net_added
         from pcb_modification import bump_copper_epoch as _rd_bump_ep
         pcb_data.segments = live_redo_segs
@@ -1855,10 +2545,11 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_segs, net_added)
         else:
-            _exact_clears = make_fast_exact_segment_clearance_checker(
+            _exact_clears_nom = make_fast_exact_segment_clearance_checker(
                 pcb_data, clearance=clr, net_clearances=_nc_cfg,
                 board_edge_clearance=bec, config=config,
                 spatial_adapter=spatial_adapter)
+            _exact_clears_eff_holder[0] = None
     finally:
         if _redo_mutated:
             from pcb_modification import bump_copper_epoch as _rd_bump_ep
@@ -1874,6 +2565,3 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
         except AttributeError:
             pass
     return removed, added
-
-
-
