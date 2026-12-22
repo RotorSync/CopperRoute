@@ -2603,7 +2603,7 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                                     continue
                                 if _pl in _unfl:
                                     if _dc is not None:
-                                        _c1x, _c1y, _c2x, _c2y, _dr = _dc
+                                        (_c1x, _c1y), (_c2x, _c2y), _dr = _dc
                                         if point_to_segment_distance(_item.x, _item.y, _c1x, _c1y, _c2x, _c2y) <= _dr + _vr_i + 1e-4:
                                             return True
                                 elif point_to_pad_distance(_item.x, _item.y, _pw) <= _vr_i + 1e-4:
@@ -2615,7 +2615,7 @@ def _rescue_forced_oracle_links(state, pcb_data, net_id, net_name, forced_links,
                         if _item.layer in _unfl:
                             if _dc is None:
                                 return False
-                            _c1x, _c1y, _c2x, _c2y, _dr = _dc
+                            (_c1x, _c1y), (_c2x, _c2y), _dr = _dc
                             _dseg = _OLSeg(start_x=_c1x, start_y=_c1y, end_x=_c2x, end_y=_c2y, width=2.0 * _dr, layer=_item.layer, net_id=net_id)
                             return segment_to_segment_distance(_item, _dseg) <= _dr + _hw_i + 1e-4
                         return segment_pad_gap(_item.start_x, _item.start_y, _item.end_x, _item.end_y, _pw) <= _hw_i + 1e-4

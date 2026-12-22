@@ -4654,8 +4654,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _fnm_i = pcb_data.nets[_fnid_i].name if _fnid_i in pcb_data.nets else None
             _was_swapped = (
                 (_fnm_i in _swapped_names)
-                or any('swap' in str(_ev.get('event', '')).lower()
-                       for _ev in (state.net_history.get(_fnid_i) or ()))
+                or any(
+                    ('swap' in str(_ev.get('event', '')).lower()
+                     or str(_ev.get('event', '')) == 'tap_relocation_rescue')
+                    for _ev in (state.net_history.get(_fnid_i) or ())
+                )
             )
             if (_ri is not None
                     and not _was_swapped
