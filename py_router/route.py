@@ -29,6 +29,7 @@ for _blas_threads_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
 del _blas_threads_var
 
 import env_knobs
+import math
 import sys
 import copy
 

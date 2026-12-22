@@ -220,6 +220,7 @@ def test_post_collapse_return_via_zone_fill_guard():
   )
   (segment (start 7 8) (end 10 8) (width 1.0) (layer "In1.Cu") (net 2))
   (segment (start 25 5) (end 27 5) (width 0.25) (layer "F.Cu") (net 1))
+  (via (at 2 2) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))
 )
 """
         with open(pcb_path, "w") as f:
@@ -264,6 +265,9 @@ def test_post_collapse_return_via_zone_fill_guard():
         finally:
             rvs.stitch_return_vias = orig_stitch
 
+        assert "post-collapse polish skipped" not in buf.getvalue(), (
+            f"Unexpected silent polish failure: {buf.getvalue()}"
+        )
         out_pcb = parse_kicad_pcb(pcb_path)
         coords = [(round(v.x, 1), round(v.y, 1)) for v in out_pcb.vias]
         assert (3.0, 3.0) in coords, f"In-fill return via (comp>0) should be kept; got {coords}"
