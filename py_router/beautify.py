@@ -482,6 +482,26 @@ def _seg_to_aabb_dist(ax, ay, bx, by, cx, cy, hx, hy):
     return best
 
 
+_SPED_DEPS = None
+_SPED_EXP_CACHE = {}
+
+
+def _get_sped_deps():
+    global _SPED_DEPS
+    if _SPED_DEPS is None:
+        from check_drc import _into_pad_frame, _point_in_poly, pad_copper_polygons
+        from connectivity import pad_unflashed_layers
+        from kicad_parser import pad_is_plated_through, pad_drill_capsule
+        from net_queries import expand_pad_layers
+        from pcb_modification import _pt_seg, _seg_seg_min_dist
+        _SPED_DEPS = (
+            _into_pad_frame, _point_in_poly, pad_copper_polygons,
+            pad_unflashed_layers, pad_is_plated_through, pad_drill_capsule,
+            expand_pad_layers, _pt_seg, _seg_seg_min_dist,
+        )
+    return _SPED_DEPS
+
+
 def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=False):
     """Exact analytical minimum edge distance from segment centerline to pad copper on seg.layer.
 
@@ -489,30 +509,49 @@ def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=F
     and slot/offset drill capsules (kicad_parser.pad_drill_capsule) on unflashed TH layers.
     When fail_closed_contact=True (used to prove physical contact), approximated/unsupported
     padstack shapes without exact layer polygons return inf (fail closed)."""
-    from check_drc import _into_pad_frame, _point_in_poly, pad_copper_polygons
-    from connectivity import pad_unflashed_layers
-    from kicad_parser import pad_is_plated_through, pad_drill_capsule
-    from net_queries import expand_pad_layers
-    from pcb_modification import _pt_seg, _seg_seg_min_dist
     if getattr(pad, 'pad_type', '') == 'np_thru_hole':
         return float('inf')
+    (_into_pad_frame, _point_in_poly, pad_copper_polygons,
+     pad_unflashed_layers, pad_is_plated_through, pad_drill_capsule,
+     expand_pad_layers, _pt_seg, _seg_seg_min_dist) = _get_sped_deps()
     ax, ay, bx, by = seg.start_x, seg.start_y, seg.end_x, seg.end_y
     lyr = getattr(seg, 'layer', None)
     if lyr is not None:
-        cu_list = list(copper_layers) if copper_layers else ['F.Cu', 'B.Cu']
-        if lyr not in cu_list:
-            cu_list.append(lyr)
-        exp_lyrs = set(expand_pad_layers(getattr(pad, 'layers', None) or (), cu_list))
-        unflashed = pad_unflashed_layers(pad, exp_lyrs)
-        if lyr not in exp_lyrs or lyr in unflashed:
+        cu_t = tuple(copper_layers) if copper_layers else ('F.Cu', 'B.Cu')
+        if lyr not in cu_t:
+            cu_t = cu_t + (lyr,)
+        raw_l = getattr(pad, 'layers', None)
+        raw_t = tuple(raw_l) if raw_l else ()
+        ck = (raw_t, cu_t)
+        exp_lyrs = _SPED_EXP_CACHE.get(ck)
+        if exp_lyrs is None:
+            exp_lyrs = frozenset(expand_pad_layers(raw_t, list(cu_t)))
+            if len(_SPED_EXP_CACHE) >= 2048:
+                _SPED_EXP_CACHE.clear()
+            _SPED_EXP_CACHE[ck] = exp_lyrs
+        if lyr not in exp_lyrs:
             if pad_is_plated_through(pad):
                 p1_d, p2_d, r_d = pad_drill_capsule(pad)
                 if r_d > 0.0:
                     return max(0.0, _seg_seg_min_dist(ax, ay, bx, by, p1_d[0], p1_d[1], p2_d[0], p2_d[1]) - r_d)
             return float('inf')
+        # Fast-path: default keep_all / non-TH pads never have unflashed layers
+        if getattr(pad, 'unconnected_layer_mode', 'keep_all') != 'keep_all' or getattr(pad, 'pad_type', '') == 'thru_hole':
+            unflashed = pad_unflashed_layers(pad, exp_lyrs)
+            if lyr in unflashed:
+                if pad_is_plated_through(pad):
+                    p1_d, p2_d, r_d = pad_drill_capsule(pad)
+                    if r_d > 0.0:
+                        return max(0.0, _seg_seg_min_dist(ax, ay, bx, by, p1_d[0], p1_d[1], p2_d[0], p2_d[1]) - r_d)
+                return float('inf')
     if fail_closed_contact and getattr(pad, 'geometry_approximations', None):
         return float('inf')
-    polys = pad_copper_polygons(pad, layer=lyr)
+    # Only call pad_copper_polygons when the pad can actually have polygon copper
+    shape = getattr(pad, 'shape', '')
+    if shape in ('custom', 'trapezoid') or getattr(pad, 'polygons', None) or getattr(pad, 'trapezoid_polygons', None):
+        polys = pad_copper_polygons(pad, layer=lyr)
+    else:
+        polys = None
     if polys:
         best = float('inf')
         for poly in polys:
@@ -531,40 +570,47 @@ def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=F
                     best = d
         return best
     if fail_closed_contact and (getattr(pad, 'geometry_approximations', None)
-                                or getattr(pad, 'shape', '') in ('custom', 'trapezoid')):
+                                or shape in ('custom', 'trapezoid')):
         return float('inf')
-    shape = getattr(pad, 'shape', '')
     sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
     sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
     if shape == 'circle':
-        r = min(sx, sy) / 2.0
-        return max(0.0, _pt_seg(pad.global_x, pad.global_y, ax, ay, bx, by) - r)
-    if getattr(pad, 'rect_rotation', 0):
-        rad = math.radians(pad.rect_rotation)
+        r = (sx if sx < sy else sy) * 0.5
+        d_c = _pt_seg(pad.global_x, pad.global_y, ax, ay, bx, by) - r
+        return d_c if d_c > 0.0 else 0.0
+    rot_r = getattr(pad, 'rect_rotation', 0)
+    if rot_r:
+        rad = math.radians(rot_r)
         c_r, s_r = math.cos(rad), math.sin(rad)
         ax, ay = _into_pad_frame(ax, ay, pad, c_r, s_r)
         bx, by = _into_pad_frame(bx, by, pad, c_r, s_r)
     if shape == 'oval':
-        r = min(sx, sy) / 2.0
+        r = (sx if sx < sy else sy) * 0.5
         if sx >= sy:
-            h = (sx - sy) / 2.0
+            h = (sx - sy) * 0.5
             d_sp = _seg_seg_min_dist(ax, ay, bx, by,
                                      pad.global_x - h, pad.global_y,
                                      pad.global_x + h, pad.global_y)
         else:
-            h = (sy - sx) / 2.0
+            h = (sy - sx) * 0.5
             d_sp = _seg_seg_min_dist(ax, ay, bx, by,
                                      pad.global_x, pad.global_y - h,
                                      pad.global_x, pad.global_y + h)
-        return max(0.0, d_sp - r)
+        d_o = d_sp - r
+        return d_o if d_o > 0.0 else 0.0
     if shape == 'roundrect':
         rr = float(getattr(pad, 'roundrect_rratio', 0.0) or 0.0)
-        cr = min(rr * min(sx, sy), sx / 2.0, sy / 2.0)
-        ihx = max(0.0, sx / 2.0 - cr)
-        ihy = max(0.0, sy / 2.0 - cr)
-        return max(0.0, _seg_to_aabb_dist(ax, ay, bx, by, pad.global_x, pad.global_y, ihx, ihy) - cr)
-    return _seg_to_aabb_dist(ax, ay, bx, by, pad.global_x, pad.global_y, sx / 2.0, sy / 2.0)
-
+        ms = sx if sx < sy else sy
+        cr = rr * ms
+        hx = sx * 0.5
+        hy = sy * 0.5
+        if cr > hx: cr = hx
+        if cr > hy: cr = hy
+        ihx = hx - cr if hx > cr else 0.0
+        ihy = hy - cr if hy > cr else 0.0
+        d_rr = _seg_to_aabb_dist(ax, ay, bx, by, pad.global_x, pad.global_y, ihx, ihy) - cr
+        return d_rr if d_rr > 0.0 else 0.0
+    return _seg_to_aabb_dist(ax, ay, bx, by, pad.global_x, pad.global_y, sx * 0.5, sy * 0.5)
 
 def _same_net_segments_clean(cand_segs, other_layer_segs, allowed_anchors, tol=0.025):
     """Verify candidate segments neither cross nor positively overlap any other
@@ -1193,13 +1239,13 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                 # Walk past <0.15mm quantization micro-stubs at the pad so we grade
                 # and straighten the REAL entry leg (mirroring score.py::_pad_entry_direction)
                 # and eliminate off-angle quantization micro-stubs.
-                vias_nid = [v for v in pcb_data.vias if v.net_id == nid]
+                vias_nid = _bpe_vias_by_net.get(nid, ())
                 stub_chain = [best]
                 cur_F = F
                 cur_seg = best
                 for _step in range(2):
                     if _m.hypot(cur_seg.end_x - cur_seg.start_x,
-                                cur_seg.end_y - cur_seg.start_y) >= 0.28:
+                                cur_seg.end_y - cur_seg.start_y) >= 0.30:
                         break
                     # Stop if cur_F is anchored on a via or another pad
                     if any(_m.hypot(v.x - cur_F[0], v.y - cur_F[1]) <= 0.02 for v in vias_nid):
@@ -1601,21 +1647,22 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                 for gy in range(gy0, gy1 + 1):
                     g[(gx, gy)].append(item)
 
-    def _side_clearances(px, py, nx, ny, layer, exclude_ids):
+    def _collect_corridor_obs(ax, ay, bx, by, layer, exclude_ids, pad_r):
         g = layer_obs_grid[layer]
         g_get = g.get
-        cx0 = int(math.floor(px * _inv_ocell))
-        cy0 = int(math.floor(py * _inv_ocell))
-        d_pos = None
-        d_neg = None
+        x0 = (ax if ax < bx else bx) - pad_r
+        x1 = (bx if ax < bx else ax) + pad_r
+        y0 = (ay if ay < by else by) - pad_r
+        y1 = (by if ay < by else ay) + pad_r
+        gx0 = int(math.floor(x0 * _inv_ocell))
+        gx1 = int(math.floor(x1 * _inv_ocell))
+        gy0 = int(math.floor(y0 * _inv_ocell))
+        gy1 = int(math.floor(y1 * _inv_ocell))
         seen_obs = set()
-        px_lo = px - _max_ch_dist
-        px_hi = px + _max_ch_dist
-        py_lo = py - _max_ch_dist
-        py_hi = py + _max_ch_dist
-        sqrt = math.sqrt
-        for gx in range(cx0 - _r_cells, cx0 + _r_cells + 1):
-            for gy in range(cy0 - _r_cells, cy0 + _r_cells + 1):
+        out = []
+        out_append = out.append
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
                 bkt = g_get((gx, gy))
                 if not bkt:
                     continue
@@ -1625,78 +1672,117 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         if oid in exclude_ids or oid in dead_seg_ids or oid in seen_obs:
                             continue
                         seen_obs.add(oid)
-                        if item[10] < px_lo or item[8] > px_hi or item[11] < py_lo or item[9] > py_hi:
+                        if item[10] < x0 or item[8] > x1 or item[11] < y0 or item[9] > y1:
                             continue
-                        ax, ay, dx, dy, inv_l2 = item[1], item[2], item[3], item[4], item[5]
-                        if inv_l2 == 0.0:
-                            vx = ax - px
-                            vy = ay - py
-                        else:
-                            t = ((px - ax) * dx + (py - ay) * dy) * inv_l2
-                            if t <= 0.0:
-                                vx = ax - px
-                                vy = ay - py
-                            elif t >= 1.0:
-                                vx = ax + dx - px
-                                vy = ay + dy - py
-                            else:
-                                vx = ax + t * dx - px
-                                vy = ay + t * dy - py
-                        d2 = vx * vx + vy * vy
-                        if d2 > _max_ch_dist_sq or d2 < 1e-12:
-                            continue
-                        d = sqrt(d2)
-                        proj = vx * nx + vy * ny
-                        if (proj if proj >= 0.0 else -proj) < 0.35 * d:
-                            continue
-                        eff_d = d - item[7]
-                        if eff_d < 0.0:
-                            eff_d = 0.0
-                        if proj > 0.0:
-                            if d_pos is None or eff_d < d_pos:
-                                d_pos = eff_d
-                        else:
-                            if d_neg is None or eff_d < d_neg:
-                                d_neg = eff_d
+                        out_append(item)
                     else:
                         vkey = item[4]
                         if vkey in seen_obs:
                             continue
                         seen_obs.add(vkey)
-                        vx = item[1] - px
-                        vy = item[2] - py
-                        d2 = vx * vx + vy * vy
-                        if d2 > _max_ch_dist_sq or d2 < 1e-12:
+                        vx_i, vy_i, vr_i = item[1], item[2], item[3]
+                        if vx_i + vr_i < x0 or vx_i - vr_i > x1 or vy_i + vr_i < y0 or vy_i - vr_i > y1:
                             continue
-                        d = sqrt(d2)
-                        proj = vx * nx + vy * ny
-                        if (proj if proj >= 0.0 else -proj) < 0.35 * d:
-                            continue
-                        eff_d = d - item[3]
-                        if eff_d < 0.0:
-                            eff_d = 0.0
-                        if proj > 0.0:
-                            if d_pos is None or eff_d < d_pos:
-                                d_pos = eff_d
-                        else:
-                            if d_neg is None or eff_d < d_neg:
-                                d_neg = eff_d
+                        out_append(item)
+        return out
+
+    def _side_clearances_obs(px, py, nx, ny, corridor_obs):
+        d_pos = None
+        d_neg = None
+        px_lo = px - _max_ch_dist
+        px_hi = px + _max_ch_dist
+        py_lo = py - _max_ch_dist
+        py_hi = py + _max_ch_dist
+        sqrt = math.sqrt
+        for item in corridor_obs:
+            if item[0] == 0:
+                if item[10] < px_lo or item[8] > px_hi or item[11] < py_lo or item[9] > py_hi:
+                    continue
+                ax, ay, dx, dy, inv_l2 = item[1], item[2], item[3], item[4], item[5]
+                if inv_l2 == 0.0:
+                    vx = ax - px; vy = ay - py
+                else:
+                    t = ((px - ax) * dx + (py - ay) * dy) * inv_l2
+                    if t <= 0.0:
+                        vx = ax - px; vy = ay - py
+                    elif t >= 1.0:
+                        vx = ax + dx - px; vy = ay + dy - py
+                    else:
+                        vx = ax + t * dx - px; vy = ay + t * dy - py
+                d2 = vx * vx + vy * vy
+                if d2 > _max_ch_dist_sq or d2 < 1e-12:
+                    continue
+                d = sqrt(d2)
+                proj = vx * nx + vy * ny
+                if (proj if proj >= 0.0 else -proj) < 0.35 * d:
+                    continue
+                eff_d = d - item[7]
+                if eff_d < 0.0: eff_d = 0.0
+                if proj > 0.0:
+                    if d_pos is None or eff_d < d_pos:
+                        d_pos = eff_d
+                else:
+                    if d_neg is None or eff_d < d_neg:
+                        d_neg = eff_d
+            else:
+                vx = item[1] - px
+                vy = item[2] - py
+                d2 = vx * vx + vy * vy
+                if d2 > _max_ch_dist_sq or d2 < 1e-12:
+                    continue
+                d = sqrt(d2)
+                proj = vx * nx + vy * ny
+                if (proj if proj >= 0.0 else -proj) < 0.35 * d:
+                    continue
+                eff_d = d - item[3]
+                if eff_d < 0.0: eff_d = 0.0
+                if proj > 0.0:
+                    if d_pos is None or eff_d < d_pos:
+                        d_pos = eff_d
+                else:
+                    if d_neg is None or eff_d < d_neg:
+                        d_neg = eff_d
         return d_pos, d_neg
 
-    def _run_asymmetry(ax, ay, bx, by, nx, ny, layer, exclude_ids):
+    def _run_asymmetry(ax, ay, bx, by, nx, ny, layer, exclude_ids, corridor_obs=None):
+        """Paired per-sample channel asymmetry mirroring quality/score.py:530,
+        returning (mean_paired_asym, mean_pos, mean_neg)."""
         L = math.hypot(bx - ax, by - ay)
         n_s = max(3, min(7, int(L / 1.0) + 1))
+        if corridor_obs is None:
+            corridor_obs = _collect_corridor_obs(ax, ay, bx, by, layer, exclude_ids, _max_ch_dist)
+        if not corridor_obs:
+            return None, None, None
+        paired_asyms = []
+        paired_diffs = []
         pos_list = []
         neg_list = []
         for k in range(n_s):
             t = 0.15 + 0.70 * (k / max(1, n_s - 1))
             px = ax + t * (bx - ax)
             py = ay + t * (by - ay)
-            dp, dn = _side_clearances(px, py, nx, ny, layer, exclude_ids)
+            dp, dn = _side_clearances_obs(px, py, nx, ny, corridor_obs)
             if dp is not None:
                 pos_list.append(dp)
             if dn is not None:
                 neg_list.append(dn)
+            if dp is not None and dn is not None:
+                denom = dp + dn
+                if denom >= 1e-6:
+                    paired_asyms.append(abs(dp - dn) / denom)
+                    paired_diffs.append(dp - dn)
+        if paired_asyms:
+            mean_asym = sum(paired_asyms) / len(paired_asyms)
+            # Use median/mean paired shift direction bounded by min clearance envelope
+            mean_diff = sum(paired_diffs) / len(paired_diffs)
+            dp_min = min(pos_list)
+            dn_min = min(neg_list)
+            # Clamp shift so we never push the tightest bottleneck past center
+            if mean_diff > 0.0:
+                eff_diff = min(mean_diff, dp_min)
+            else:
+                eff_diff = max(mean_diff, -dn_min)
+            return mean_asym, eff_diff, abs(eff_diff)
         if not pos_list or not neg_list:
             return None, None, None
         dp_min = min(pos_list)
@@ -1704,7 +1790,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         denom = dp_min + dn_min
         if denom < 1e-6:
             return None, None, None
-        return abs(dp_min - dn_min) / denom, dp_min, dn_min
+        return abs(dp_min - dn_min) / denom, (dp_min - dn_min), abs(dp_min - dn_min)
 
     def _is_prot(s):
         return (getattr(s, 'graphic', False) or is_immutable_copper(s)
@@ -1938,28 +2024,38 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 break
                         if has_contact:
                             break
-                    if not has_contact:
-                        for _p in pads_nid:
-                            if getattr(_p, 'pad_type', '') == 'np_thru_hole':
-                                continue
-                            if not _cc_pad_th(_p) and layer not in _cc_expand_layers(getattr(_p, 'layers', None) or (), cu_layers):
+                    _tri_x0 = min(p0[0], p1[0], p2[0], p3[0]) - w * 0.5 - 0.03
+                    _tri_x1 = max(p0[0], p1[0], p2[0], p3[0]) + w * 0.5 + 0.03
+                    _tri_y0 = min(p0[1], p1[1], p2[1], p3[1]) - w * 0.5 - 0.03
+                    _tri_y1 = max(p0[1], p1[1], p2[1], p3[1]) + w * 0.5 + 0.03
+                    if not has_contact and _pads_layer_cc:
+                        for _p, _pgx, _pgy, _pr in _pads_layer_cc:
+                            if _pgx + _pr < _tri_x0 or _pgx - _pr > _tri_x1 or _pgy + _pr < _tri_y0 or _pgy - _pr > _tri_y1:
                                 continue
                             at_p0 = _cc_pt_pad_d(p0[0], p0[1], _p) <= w_prev / 2.0 - 1e-4
                             at_p3 = _cc_pt_pad_d(p3[0], p3[1], _p) <= w_next / 2.0 - 1e-4
                             for rs in (s_prev, s_mid, s_next):
                                 if (at_p0 and rs is s_prev) or (at_p3 and rs is s_next):
                                     continue
-                                if _seg_pad_edge_dist_exact(rs, _p) <= (rs.width or w) / 2.0 + 0.025:
+                                if _seg_pad_edge_dist_exact(rs, _p, copper_layers=cu_layers) <= (rs.width or w) / 2.0 + 0.025:
                                     has_contact = True
                                     break
                             if has_contact:
                                 break
                     if not has_contact:
                         for osg in other_layer_segs:
-                            ow = (osg.width or w) / 2.0
+                            ow = (osg.width or w) * 0.5
+                            ox0 = osg.start_x if osg.start_x < osg.end_x else osg.end_x
+                            ox1 = osg.end_x if osg.start_x < osg.end_x else osg.start_x
+                            if ox1 + ow < _tri_x0 or ox0 - ow > _tri_x1:
+                                continue
+                            oy0 = osg.start_y if osg.start_y < osg.end_y else osg.end_y
+                            oy1 = osg.end_y if osg.start_y < osg.end_y else osg.start_y
+                            if oy1 + ow < _tri_y0 or oy0 - ow > _tri_y1:
+                                continue
                             for rs in (s_prev, s_mid, s_next):
                                 if _seg_seg_min_dist(osg.start_x, osg.start_y, osg.end_x, osg.end_y,
-                                                     rs.start_x, rs.start_y, rs.end_x, rs.end_y) <= ow + (rs.width or w) / 2.0 + 0.01:
+                                                     rs.start_x, rs.start_y, rs.end_x, rs.end_y) <= ow + (rs.width or w) * 0.5 + 0.01:
                                     at_p0 = (rs is s_prev and (
                                         math.hypot(osg.start_x - p0[0], osg.start_y - p0[1]) <= 0.025
                                         or math.hypot(osg.end_x - p0[0], osg.end_y - p0[1]) <= 0.025))
@@ -1980,9 +2076,11 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         i += 1
                         continue
 
-                    cur_asym, dp, dn = _run_asymmetry(p1[0], p1[1], p2[0], p2[1],
-                                                      nx, ny, layer, tri_ids)
-                    if cur_asym is None or cur_asym <= 0.14 or abs(dp - dn) <= 0.08:
+                    _corr_obs = _collect_corridor_obs(
+                        p1[0], p1[1], p2[0], p2[1], layer, tri_ids, _max_ch_dist + 1.55)
+                    cur_asym, _diff_pn, _abs_diff = _run_asymmetry(
+                        p1[0], p1[1], p2[0], p2[1], nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
+                    if cur_asym is None or cur_asym <= 0.12 or _abs_diff <= 0.06:
                         i += 1
                         continue
 
@@ -1994,7 +2092,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                for rs in orig_tri):
                             _tiers.append(True)
 
-                    ideal_delta = max(-1.5, min(1.5, 0.5 * (dp - dn)))
+                    ideal_delta = max(-1.5, min(1.5, 0.5 * _diff_pn))
                     moved = False
                     # Exhaust ALL nominal shift fractions before trying descended tier (Codex R1 P2 #1)
                     for _ud in _tiers:
@@ -2022,8 +2120,8 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             if n_dx * ux + n_dy * uy < 0.25:
                                 continue
                             new_asym, _, _ = _run_asymmetry(np1[0], np1[1], np2[0], np2[1],
-                                                            nx, ny, layer, tri_ids)
-                            if new_asym is None or new_asym >= cur_asym - 0.03:
+                                                            nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
+                            if new_asym is None or new_asym >= cur_asym - 0.025:
                                 continue
                             cand_segs = [
                                 Segment(start_x=p0[0], start_y=p0[1], end_x=np1[0], end_y=np1[1],

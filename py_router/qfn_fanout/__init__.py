@@ -1481,14 +1481,57 @@ def generate_qfn_fanout(footprint: Footprint,
     from check_drc import _segment_to_rings_distance as _seg_rings_dist
     from check_drc import _point_on_board as _pt_on_board
 
+    # Pre-index foreign pads, existing fanned copper, and neighbour reserves by
+    # layer + conservative AABB (100% exact, avoids O(N_stubs * N_board_pads) scans).
+    _edge_req = track_width / 2 + _edge_clear
+    _fpads_on_layer = []
+    for _fp_p in foreign_pads:
+        if _fp_p.drill <= 0 and layer not in (_fp_p.layers or []):
+            continue
+        _polys_p = getattr(_fp_p, 'polygons', None)
+        if _polys_p:
+            _pxs = [pt[0] for poly in _polys_p for pt in poly]
+            _pys = [pt[1] for poly in _polys_p for pt in poly]
+            if _pxs and _pys:
+                _fpads_on_layer.append((_fp_p, _fp_p.net_id, min(_pxs) - margin, min(_pys) - margin, max(_pxs) + margin, max(_pys) + margin))
+                continue
+        if getattr(_fp_p, 'shape', '') in ('custom', 'trapezoid') or getattr(_fp_p, 'trapezoid_polygons', None):
+            _fpads_on_layer.append((_fp_p, _fp_p.net_id, float('-inf'), float('-inf'), float('inf'), float('inf')))
+            continue
+        _pr = math.hypot(_fp_p.size_x or 0.0, _fp_p.size_y or 0.0) * 0.5 + margin + 0.01
+        _fpads_on_layer.append((_fp_p, _fp_p.net_id, _fp_p.global_x - _pr, _fp_p.global_y - _pr, _fp_p.global_x + _pr, _fp_p.global_y + _pr))
+    _fsegs_on_layer = []
+    for _fs in _fanned_existing_segs:
+        if _fs.layer != layer:
+            continue
+        _req_s = _fs.width / 2 + track_width / 2 + clearance
+        _fsegs_on_layer.append((
+            _fs.net_id, _fs.start_x, _fs.start_y, _fs.end_x, _fs.end_y,
+            min(_fs.start_x, _fs.end_x) - _req_s, min(_fs.start_y, _fs.end_y) - _req_s,
+            max(_fs.start_x, _fs.end_x) + _req_s, max(_fs.start_y, _fs.end_y) + _req_s,
+            _req_s - 1e-6,
+        ))
+    _fvias_bb = [
+        (v.net_id, v.x, v.y, v.size / 2 + track_width / 2 + clearance,
+         v.size / 2 + track_width / 2 + clearance - 1e-6)
+        for v in _fanned_existing_vias
+    ]
+    _nb_req = track_width + clearance
+    _nb_bb = [
+        (rn, a[0], a[1], b[0], b[1],
+         min(a[0], b[0]) - _nb_req, min(a[1], b[1]) - _nb_req,
+         max(a[0], b[0]) + _nb_req, max(a[1], b[1]) + _nb_req)
+        for a, b, rn in _neighbour_reserve
+    ]
+
     def _seg_hits_edge(p1, p2):
         if not _edge_rings:
             return False
         for (x, y) in (p1, p2):
             if not _pt_on_board(x, y, _edge_outer, _edge_cutouts):
                 return True
-        return _seg_rings_dist(p1[0], p1[1], p2[0], p2[1], _edge_rings) \
-            < track_width / 2 + _edge_clear - 1e-6
+        return _seg_rings_dist(p1[0], p1[1], p2[0], p2[1], _edge_rings, max_dist=_edge_req) \
+            < _edge_req - 1e-6
 
     def _seg_grazes(p1, p2, net_id):
         # Board edge first (issue #288) - independent of net.
@@ -1498,38 +1541,47 @@ def generate_qfn_fanout(footprint: Footprint,
         if _obs_layer_idx is not None and not check_line_clearance(
                 _obstacles, p1[0], p1[1], p2[0], p2[1], _obs_layer_idx, _obs_cfg):
             return True
+        sx0 = p1[0] if p1[0] < p2[0] else p2[0]
+        sx1 = p2[0] if p1[0] < p2[0] else p1[0]
+        sy0 = p1[1] if p1[1] < p2[1] else p2[1]
+        sy1 = p2[1] if p1[1] < p2[1] else p1[1]
         # Foreign pads, geometric + rotation-exact (issue #123).
-        for pad in foreign_pads:
-            if pad.net_id == net_id:
+        for pad, pnid, px0, py0, px1, py1 in _fpads_on_layer:
+            if pnid == net_id:
                 continue
-            if pad.drill <= 0 and layer not in (pad.layers or []):
+            if px1 < sx0 or px0 > sx1 or py1 < sy0 or py0 > sy1:
                 continue
             if _seg_hits_pad(p1[0], p1[1], p2[0], p2[1], pad, margin=margin):
                 return True
         # Existing copper of the part's other fanned nets (issue #257).
-        for s in _fanned_existing_segs:
-            if s.net_id == net_id or s.layer != layer:
+        for snid, ax, ay, bx, by, ox0, oy0, ox1, oy1, req_s in _fsegs_on_layer:
+            if snid == net_id:
                 continue
-            if segment_to_segment_distance(
-                    p1[0], p1[1], p2[0], p2[1],
-                    s.start_x, s.start_y, s.end_x, s.end_y) \
-                    < s.width / 2 + track_width / 2 + clearance - 1e-6:
+            if ox1 < sx0 or ox0 > sx1 or oy1 < sy0 or oy0 > sy1:
+                continue
+            if segment_to_segment_distance(p1[0], p1[1], p2[0], p2[1], ax, ay, bx, by) < req_s:
                 return True
-        for v in _fanned_existing_vias:
-            if v.net_id == net_id:
+        for vnid, vx, vy, vrad, vreq in _fvias_bb:
+            if vnid == net_id:
                 continue
-            if point_to_segment_distance(v.x, v.y, p1[0], p1[1], p2[0], p2[1]) \
-                    < v.size / 2 + track_width / 2 + clearance - 1e-6:
+            if vx + vrad < sx0 or vx - vrad > sx1 or vy + vrad < sy0 or vy - vrad > sy1:
+                continue
+            if point_to_segment_distance(vx, vy, p1[0], p1[1], p2[0], p2[1]) < vreq:
                 return True
         return False
 
     def _hits_neighbour_reserve(p1, p2, net_id):
-        for a, b, rn in _neighbour_reserve:
+        sx0 = p1[0] if p1[0] < p2[0] else p2[0]
+        sx1 = p2[0] if p1[0] < p2[0] else p1[0]
+        sy0 = p1[1] if p1[1] < p2[1] else p2[1]
+        sy1 = p2[1] if p1[1] < p2[1] else p1[1]
+        req_nb = _nb_req - 1e-6
+        for rn, ax, ay, bx, by, ox0, oy0, ox1, oy1 in _nb_bb:
             if rn == net_id:
                 continue
-            if segment_to_segment_distance(p1[0], p1[1], p2[0], p2[1],
-                                           a[0], a[1], b[0], b[1]) \
-                    < track_width + clearance - 1e-6:
+            if ox1 < sx0 or ox0 > sx1 or oy1 < sy0 or oy0 > sy1:
+                continue
+            if segment_to_segment_distance(p1[0], p1[1], p2[0], p2[1], ax, ay, bx, by) < req_nb:
                 return True
         return False
 
