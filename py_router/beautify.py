@@ -482,12 +482,35 @@ def _seg_to_aabb_dist(ax, ay, bx, by, cx, cy, hx, hy):
     return best
 
 
-def _seg_pad_edge_dist_exact(seg, pad):
-    """Exact analytical minimum edge distance from segment centerline to pad copper outline."""
+def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=False):
+    """Exact analytical minimum edge distance from segment centerline to pad copper on seg.layer.
+
+    Honors per-layer pad_copper_polygons, real KiCad flash rules (connectivity.pad_unflashed_layers),
+    and slot/offset drill capsules (kicad_parser.pad_drill_capsule) on unflashed TH layers.
+    When fail_closed_contact=True (used to prove physical contact), approximated/unsupported
+    padstack shapes without exact layer polygons return inf (fail closed)."""
     from check_drc import _into_pad_frame, _point_in_poly, pad_copper_polygons
+    from connectivity import pad_unflashed_layers
+    from kicad_parser import pad_is_plated_through, pad_drill_capsule
+    from net_queries import expand_pad_layers
     from pcb_modification import _pt_seg, _seg_seg_min_dist
+    if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+        return float('inf')
     ax, ay, bx, by = seg.start_x, seg.start_y, seg.end_x, seg.end_y
-    polys = pad_copper_polygons(pad, layer=getattr(seg, 'layer', None))
+    lyr = getattr(seg, 'layer', None)
+    if lyr is not None:
+        cu_list = list(copper_layers) if copper_layers else ['F.Cu', 'B.Cu']
+        if lyr not in cu_list:
+            cu_list.append(lyr)
+        exp_lyrs = set(expand_pad_layers(getattr(pad, 'layers', None) or (), cu_list))
+        unflashed = pad_unflashed_layers(pad, exp_lyrs)
+        if lyr not in exp_lyrs or lyr in unflashed:
+            if pad_is_plated_through(pad):
+                p1_d, p2_d, r_d = pad_drill_capsule(pad)
+                if r_d > 0.0:
+                    return max(0.0, _seg_seg_min_dist(ax, ay, bx, by, p1_d[0], p1_d[1], p2_d[0], p2_d[1]) - r_d)
+            return float('inf')
+    polys = pad_copper_polygons(pad, layer=lyr)
     if polys:
         best = float('inf')
         for poly in polys:
@@ -505,6 +528,9 @@ def _seg_pad_edge_dist_exact(seg, pad):
                 if d < best:
                     best = d
         return best
+    if fail_closed_contact and (getattr(pad, 'geometry_approximations', None)
+                                or getattr(pad, 'shape', '') in ('custom', 'trapezoid')):
+        return float('inf')
     shape = getattr(pad, 'shape', '')
     sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
     sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
@@ -1735,26 +1761,9 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             return False
         return True
 
-    def _seg_pad_edge_dist_exact(seg, pad):
-        if getattr(pad, 'polygons', None):
-            n_s = max(2, int(math.hypot(seg.end_x - seg.start_x, seg.end_y - seg.start_y) / 0.1) + 1)
-            return min(_cc_pt_pad_d(seg.start_x + (seg.end_x - seg.start_x) * k / n_s,
-                                    seg.start_y + (seg.end_y - seg.start_y) * k / n_s, pad)
-                       for k in range(n_s + 1))
-        if pad.shape in ('circle', 'oval'):
-            cr = min(pad.size_x, pad.size_y) / 2.0
-        elif pad.shape == 'roundrect':
-            cr = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
-        else:
-            cr = 0.0
-        ax, ay, bx, by = seg.start_x, seg.start_y, seg.end_x, seg.end_y
-        if getattr(pad, 'rect_rotation', 0):
-            rad = math.radians(pad.rect_rotation)
-            c_r, s_r = math.cos(rad), math.sin(rad)
-            ax, ay = _cc_into_pad_frame(ax, ay, pad, c_r, s_r)
-            bx, by = _cc_into_pad_frame(bx, by, pad, c_r, s_r)
-        return _cc_seg_rect_d(ax, ay, bx, by, pad.global_x, pad.global_y,
-                              pad.size_x / 2.0, pad.size_y / 2.0, cr)[0]
+    _mod_seg_pad_d = _seg_pad_edge_dist_exact
+    def _cc_seg_pad_d(seg, pad):
+        return _mod_seg_pad_d(seg, pad, copper_layers=cu_layers)
 
     by_net_layer = defaultdict(list)
     for s in pcb_data.segments:
@@ -2061,7 +2070,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                     for _ci, cs in enumerate(cand_segs):
                                         if (at_p0 and _ci == 0) or (at_p3 and _ci == 2):
                                             continue
-                                        if _seg_pad_edge_dist_exact(cs, _p) <= cs.width * 0.5 + 0.025:
+                                        if _cc_seg_pad_d(cs, _p) <= cs.width * 0.5 + 0.025:
                                             _sweep_bad = True
                                             break
                                     if _sweep_bad:

@@ -1421,26 +1421,38 @@ def beautify_stub_repair(pcb_data,
                                  or layer in expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers))]
         layer_pads_other_bb = [(_op, _get_pad_bbox(_op)) for _op in layer_pads_other]
         # Layer-exact distance from (qx, qy) to pad's actual copper on `layer`
-        # (Codex Blocker 2: honors per-layer pad_copper_polygons & unflashed TH barrels).
+        # (Codex R2 Blocker 2: honors real flash rules via connectivity.pad_unflashed_layers,
+        # slot/offset drill capsules via kicad_parser.pad_drill_capsule, per-layer polygons,
+        # and fails closed on geometry_approximations / unsupported shapes).
         from check_drc import pad_copper_polygons as _bsr_pcp_lyr, _point_to_polys_distance as _bsr_p2polys
+        from connectivity import pad_unflashed_layers as _bsr_unflashed
+        from kicad_parser import pad_drill_capsule as _bsr_drill_cap
+        from pcb_modification import _pt_seg as _bsr_pt_seg_auth
+
+        def _pad_is_flashed_on_layer(p_obj):
+            _exp_p = _expand_pad_layers_fast(getattr(p_obj, 'layers', None), cu_layers)
+            if layer not in _exp_p:
+                return False
+            if layer in _bsr_unflashed(p_obj, _exp_p):
+                return False
+            return True
 
         def _pt_pad_dist_on_layer(qx_, qy_, p_obj):
             if getattr(p_obj, 'pad_type', '') == 'np_thru_hole':
                 return float('inf')
-            _flashed = layer in _expand_pad_layers_fast(getattr(p_obj, 'layers', None), cu_layers)
-            if not _flashed:
-                # Unflashed inner layer of plated TH pad: only the drill barrel carries copper.
+            if not _pad_is_flashed_on_layer(p_obj):
                 if pad_is_plated_through(p_obj):
-                    _dr = float(getattr(p_obj, 'drill', 0.0) or 0.0) * 0.5
+                    _dp1, _dp2, _dr = _bsr_drill_cap(p_obj)
                     if _dr > 0.0:
-                        return max(0.0, math.hypot(qx_ - p_obj.global_x, qy_ - p_obj.global_y) - _dr)
+                        return max(0.0, _bsr_pt_seg_auth(qx_, qy_, _dp1[0], _dp1[1], _dp2[0], _dp2[1]) - _dr)
                 return float('inf')
             _p_polys = _bsr_pcp_lyr(p_obj, layer=layer)
             if _p_polys:
                 return _bsr_p2polys(qx_, qy_, _p_polys)
-            if getattr(p_obj, 'shape', '') in ('custom', 'trapezoid'):
-                return float('inf')  # unsupported polygon shape without layer polys -> fail closed
-            return point_to_pad_distance(qx_, qy_, p_obj)
+            if (getattr(p_obj, 'geometry_approximations', None)
+                    or getattr(p_obj, 'shape', '') in ('custom', 'trapezoid')):
+                return float('inf')
+            return point_to_pad_distance(qx_, qy_, p_obj, layer=layer)
 
         # Physically-overlapping same-layer co-located via<->pad at target:
         # already electrically joined to tgt copper on `layer` (no separate copper island).
@@ -2330,7 +2342,9 @@ def beautify_stub_repair(pcb_data,
         def _disk_in_convex_pad_exact(px_, py_, rad_, p_obj):
             if getattr(p_obj, 'pad_type', '') == 'np_thru_hole':
                 return False
-            if layer not in _expand_pad_layers_fast(getattr(p_obj, 'layers', None), cu_layers):
+            if not _pad_is_flashed_on_layer(p_obj):
+                return False
+            if getattr(p_obj, 'geometry_approximations', None):
                 return False
             if _bsr_pcp_lyr(p_obj, layer=layer):
                 return False

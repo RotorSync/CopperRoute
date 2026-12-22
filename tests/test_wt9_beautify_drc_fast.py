@@ -500,30 +500,75 @@ def test_codex_r1_blockers_regression():
     assert all(s.width >= 0.25 - 1e-4 or math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) <= 0.45
                for s in add_3w), "3-width window must NOT pool intermediate width into w_min!"
 
-    # --- Blocker 6: wide kept same-net trunk (4.0mm wide) centered 1.8mm away must NOT be skipped ---
-    p_w1 = _mk_pad("U1", "1", 1, 5.0, 10.0, sx=0.6, sy=0.6, shape="circle")
-    p_w2 = _mk_pad("U2", "1", 1, 15.0, 10.0, sx=0.6, sy=0.6, shape="circle")
-    p_w3 = _mk_pad("U3", "1", 1, 5.0, 12.2, sx=0.6, sy=0.6, shape="circle")
-    p_w4 = _mk_pad("U4", "1", 1, 15.0, 12.2, sx=0.6, sy=0.6, shape="circle")
+    # --- Blocker 6: wide kept same-net trunk (4.0mm wide) centered 1.8mm away MUST block overlap ---
+    p_w1 = _mk_pad("U1", "1", 1, 5.0, 9.7, sx=0.5, sy=0.5, shape="circle")
+    p_w2 = _mk_pad("U2", "1", 1, 15.0, 9.7, sx=0.5, sy=0.5, shape="circle")
+    p_w3 = _mk_pad("U3", "1", 1, 5.0, 11.9, sx=0.5, sy=0.5, shape="circle")
+    p_w4 = _mk_pad("U4", "1", 1, 15.0, 11.9, sx=0.5, sy=0.5, shape="circle")
+    # 4.0mm trunk at y=11.9 has copper down to y=9.9.
+    # Thin trace starts/ends at y=9.7 (clear by 0.1mm from y=9.9!), detours down to y=9.3,
+    # while a naive upper candidate at y=10.0 (or y=9.95) overlaps the 4mm trunk!
     segs_wide = [
-        # Thin staircase that could try to straighten upward toward y=10.2
-        Segment(start_x=5.0, start_y=10.0, end_x=7.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=7.0, start_y=10.0, end_x=7.3, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=7.3, start_y=9.7, end_x=12.7, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=12.7, start_y=9.7, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=13.0, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        # 4.0mm-wide same-net trunk at y=12.2 (copper bottom edge at y=10.2, within 0.2mm of y=10.0!)
-        Segment(start_x=5.0, start_y=12.2, end_x=15.0, end_y=12.2, width=4.0, layer="F.Cu", net_id=1),
+        Segment(start_x=5.0, start_y=9.7, end_x=6.5, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=6.5, start_y=9.7, end_x=6.9, end_y=9.3, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=6.9, start_y=9.3, end_x=13.1, end_y=9.3, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.1, start_y=9.3, end_x=13.5, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.5, start_y=9.7, end_x=15.0, end_y=9.7, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=5.0, start_y=11.9, end_x=15.0, end_y=11.9, width=4.0, layer="F.Cu", net_id=1),
     ]
     pcb_w = _make_pcb([p_w1, p_w2, p_w3, p_w4], segs_wide)
     rem_w, add_w = beautify_jog_consolidation(pcb_w)
-    # Straightening to y=10.0 would collide with 4mm trunk's copper edge (y=10.2 vs 10.0+0.1=10.1, overlap=0.0 -> check clean)
-    # Specifically verify no added segment overlaps the 4mm trunk (dist < 2.0 + 0.1 = 2.1)
     for ns in add_w:
         if ns.width < 1.0:
-            assert min(abs(ns.start_y - 12.2), abs(ns.end_y - 12.2)) >= 2.099, (
+            assert min(abs(ns.start_y - 11.9), abs(ns.end_y - 11.9)) >= 2.099, (
                 "Added segment overlapped wide kept same-net trunk: %r" % (ns,)
             )
+
+    # --- R2 Blockers 1 & 2: geometry_approximations & remove_except_start_end + pad_drill_capsule ---
+    from beautify import _seg_pad_edge_dist_exact
+    p_approx = _mk_pad("U9", "1", 1, 20.0, 20.0, sx=2.0, sy=2.0, shape="rect")
+    p_approx.geometry_approximations = ("chamfered_rect",)
+    s_in_approx = Segment(start_x=19.8, start_y=20.0, end_x=20.2, end_y=20.0, width=0.2, layer="F.Cu", net_id=1)
+    assert _seg_pad_edge_dist_exact(s_in_approx, p_approx, fail_closed_contact=True) == float("inf")
+
+    # Unflashed inner layer (remove_except_start_end) with oval slot drill:
+    p_slot = _mk_pad("J9", "1", 1, 20.0, 20.0, sx=2.0, sy=2.0, shape="circle",
+                     layers=["*.Cu", "*.Mask"], pad_type="thru_hole", drill=0.4)
+    p_slot.unconnected_layer_mode = "remove_except_start_end"
+    p_slot.drill_w = 0.4
+    p_slot.drill_h = 0.4
+    # Segment on In1.Cu at x=20.6 touches outer 2.0mm annulus (r=1.0) but misses 0.4mm drill (r=0.2)!
+    s_in1 = Segment(start_x=20.6, start_y=19.0, end_x=20.6, end_y=21.0, width=0.2, layer="In1.Cu", net_id=1)
+    d_in1 = _seg_pad_edge_dist_exact(s_in1, p_slot, copper_layers=["F.Cu", "In1.Cu", "B.Cu"])
+    assert abs(d_in1 - 0.4) < 1e-4, "Expected distance to 0.2mm drill radius = 0.4mm on unflashed In1.Cu, got %.4f" % d_in1
+
+    # --- R2 Blocker 3: inclusive (+1e-4) old-contact discovery catches 0.19995mm tap ---
+    p_t3a = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")
+    p_t3b = _mk_pad("U2", "1", 1, 10.8, 13.0, sx=0.6, sy=0.6, shape="circle")
+    p_t3c = _mk_pad("U3", "1", 1, 13.0, 10.2, sx=0.6, sy=0.6, shape="circle")
+    # Tap ends 0.19995mm from seg2 centerline (half-widths 0.1 + 0.1 = 0.2000 -> positive 0.05um overlap!)
+    segs_t3 = [
+        Segment(start_x=10.0, start_y=10.0, end_x=10.4, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.4, start_y=10.0, end_x=10.8, end_y=10.4, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=10.4, end_x=10.8, end_y=11.8, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8, start_y=11.8, end_x=10.8, end_y=13.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.8 + 0.19995, start_y=11.0, end_x=13.0, end_y=11.0, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    pcb_t3 = _make_pcb([p_t3a, p_t3b, p_t3c], segs_t3)
+    rem_t3, add_t3 = beautify_pad_entry_redo(pcb_t3)
+    # Segment 3 (10.8,10.4)-(10.8,11.8) has a 0.19995mm interior tap and MUST NOT be removed!
+    assert not any(s is segs_t3[2] for s in rem_t3), "0.19995mm positive-overlap tap was missed!"
+
+    # --- R2 Blocker 5: strict 5.0mm window cap rejects two 3.0mm legs (6.0mm > 5.0mm) ---
+    p_5a = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")
+    p_5b = _mk_pad("U2", "1", 1, 16.0, 13.0, sx=0.6, sy=0.6, shape="circle")
+    segs_6mm = [
+        Segment(start_x=10.0, start_y=10.0, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=13.0, start_y=10.0, end_x=16.0, end_y=13.0, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    pcb_6mm = _make_pcb([p_5a, p_5b], segs_6mm)
+    rem_6, add_6 = beautify_pad_entry_redo(pcb_6mm)
+    assert len(rem_6) == 0 and len(add_6) == 0, "6.0mm 2-leg window exceeded 5.0mm cap!" 
 
     # --- Test Minor: same _ec_memo key flipped from False -> True AND True -> False across foreign splice ---
     # Initially 100% DRC-clean:

@@ -1158,6 +1158,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             pass_added = []
             pass_added_bb = []
             _cur_dirty_bbs = []
+            _max_lyr_w = (max((_r[6] * 2.0 for _r in cur_layer_bb), default=w)
+                          if _prev_dirty_bbs is not None else w)
 
             for poly, chain_segs in _chain_segments(cur_mod):
                 n = len(poly)
@@ -1168,7 +1170,6 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     c_xs = [p[0] for p in poly]
                     c_ys = [p[1] for p in poly]
                     _max_ch_w = max((s.width or w for s in chain_segs), default=w)
-                    _max_lyr_w = max((_r[6] * 2.0 for _r in cur_layer_bb), default=w)
                     _dirty_halo = 2.6 + _max_ch_w + _max_lyr_w
                     cx0, cx1 = min(c_xs) - _dirty_halo, max(c_xs) + _dirty_halo
                     cy0, cy1 = min(c_ys) - _dirty_halo, max(c_ys) + _dirty_halo
@@ -2194,7 +2195,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             while s_cur > 0 and cnt < 4:
                 _next_l = math.hypot(poly[s_cur][0] - poly[s_cur - 1][0],
                                      poly[s_cur][1] - poly[s_cur - 1][1])
-                if cnt >= 2 and acc + _next_l > 5.0:
+                if acc + _next_l > 5.0:
                     break
                 s_cur -= 1
                 acc += _next_l
@@ -2270,7 +2271,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                     for _idx_w, _ws in enumerate(win_segs):
                         if (_at_a and _idx_w == 0) or (_at_e and _idx_w == len(win_segs) - 1):
                             continue
-                        if _redo_seg_pad_d(_ws, _p2) <= w * 0.5 + 0.025:
+                        if _redo_seg_pad_d(_ws, _p2, copper_layers=_redo_cu_layers) <= w * 0.5 + 0.025:
                             _win_blocked = True
                             break
                     if _win_blocked:
@@ -2404,14 +2405,14 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                     for _iw, _ws in enumerate(win_segs):
                         _wsh = win_ws[_iw] * 0.5
                         if _rd_ss_d(_osg.start_x, _osg.start_y, _osg.end_x, _osg.end_y,
-                                    _ws.start_x, _ws.start_y, _ws.end_x, _ws.end_y) <= _owh + _wsh - 1e-4:
+                                    _ws.start_x, _ws.start_y, _ws.end_x, _ws.end_y) <= _owh + _wsh + 1e-4:
                             _hit_any = True
                             _at_a_os = (_iw == 0
                                         and _redo_pt_seg_d(A[0], A[1], _osg.start_x, _osg.start_y,
-                                                           _osg.end_x, _osg.end_y) <= _owh + _wsh - 1e-4)
+                                                           _osg.end_x, _osg.end_y) <= _owh + _wsh + 1e-4)
                             _at_e_os = (_iw == len(win_segs) - 1
                                         and _redo_pt_seg_d(Ept[0], Ept[1], _osg.start_x, _osg.start_y,
-                                                           _osg.end_x, _osg.end_y) <= _owh + _wsh - 1e-4)
+                                                           _osg.end_x, _osg.end_y) <= _owh + _wsh + 1e-4)
                             if not (_at_a_os or _at_e_os):
                                 _hit_int = True
                                 break
@@ -2420,10 +2421,10 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         break
                     if _hit_any:
                         if _redo_pt_seg_d(A[0], A[1], _osg.start_x, _osg.start_y,
-                                          _osg.end_x, _osg.end_y) <= _owh + w_first * 0.5 - 1e-4:
+                                          _osg.end_x, _osg.end_y) <= _owh + w_first * 0.5 + 1e-4:
                             _term_contacts_A.append((_osg, _owh))
                         if _redo_pt_seg_d(Ept[0], Ept[1], _osg.start_x, _osg.start_y,
-                                          _osg.end_x, _osg.end_y) <= _owh + w_last * 0.5 - 1e-4:
+                                          _osg.end_x, _osg.end_y) <= _owh + w_last * 0.5 + 1e-4:
                             _term_contacts_E.append((_osg, _owh))
                 if _win_t_tap_blocked:
                     continue
@@ -2438,6 +2439,9 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         _elb_ok = True
                         for q in range(1, len(pts) - 1):
                             px_q, py_q = pts[q]
+                            if _redo_pt_pad_d(px_q, py_q, pad, layer=layer) <= 0.02:
+                                _elb_ok = False
+                                break
                             if any(math.hypot(px_q - _v.x, py_q - _v.y) <= _vr + 0.02 for (_v, _vr) in lyr_vias):
                                 _elb_ok = False
                                 break
@@ -2460,7 +2464,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                                 if _exact_clears_tier(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1],
                                                       layer, nid, w_max, _use_desc):
                                     _wq = w_max
-                                elif (_narrow_used + _ql <= _orig_narrow_mm_rd + 0.05
+                                elif (_narrow_used + _ql <= _orig_narrow_mm_rd + 1e-6
                                       and _exact_clears_tier(pts[q][0], pts[q][1], pts[q + 1][0], pts[q + 1][1],
                                                              layer, nid, w_min, _use_desc)):
                                     _wq = w_min
@@ -2500,7 +2504,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         if _sweep_ok:
                             # Codex Blocker 9: require exact physical contact of new terminal
                             # segment capsule with target pad copper on `layer` (no 0.05mm air gap).
-                            if _redo_seg_pad_d(new_segs[-1], pad) > _nwN - 1e-4:
+                            if _redo_seg_pad_d(new_segs[-1], pad, copper_layers=_redo_cu_layers, fail_closed_contact=True) > _nwN - 1e-4:
                                 _sweep_ok = False
                         if _sweep_ok and _term_contacts_A:
                             _ns0 = new_segs[0]
@@ -2527,7 +2531,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                                 for _idx_n, ns in enumerate(new_segs):
                                     if (_at_a and _idx_n == 0) or (_at_e and _idx_n == len(new_segs) - 1):
                                         continue
-                                    if _redo_seg_pad_d(ns, _p2) <= ns.width * 0.5 + 0.025:
+                                    if _redo_seg_pad_d(ns, _p2, copper_layers=_redo_cu_layers) <= ns.width * 0.5 + 0.025:
                                         _sweep_ok = False
                                         break
                                 if not _sweep_ok:
