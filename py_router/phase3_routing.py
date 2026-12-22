@@ -1105,6 +1105,14 @@ def try_phase3_ripup(
     rank_blockers(blockers, getattr(config, 'ripup_blocker_select', 'count'),
                   config=config, pcb_data=pcb_data)
     record_frontier_blocking(state, net_id, blockers, "phase3")
+    if blockers:
+        _p3_hints = getattr(state, '_phase3_blocker_hints', None)
+        if _p3_hints is None:
+            _p3_hints = state._phase3_blocker_hints = {}
+        _hl = _p3_hints.setdefault(net_id, [])
+        for _hb in blockers[:8]:
+            if _hb.net_id not in _hl:
+                _hl.append(_hb.net_id)
 
     if not blockers:
         return None
@@ -1282,7 +1290,7 @@ def try_phase3_ripup(
         # valid tap segments/vias/routed_pad_indices so route_multipoint_taps
         # only routes the remaining failed edges instead of re-routing all
         # hundreds of MST edges from scratch on every N=1,2,3.
-        _ripped_ids_now = {item[0] for item in ripped_items}
+        _ripped_ids_now = {rid for item in ripped_items for rid in (item[2] or (item[0],))}
         _prev_routed_pads = completed_result.get('routed_pad_indices')
         _orig_failed_pads_n = len(completed_result.get('failed_pads_info') or ())
         _use_incremental_retry = (
@@ -1320,16 +1328,99 @@ def try_phase3_ripup(
             tap_input['tap_edges_routed'] = 1  # Phase 1 routed 1 edge
             tap_input['tap_edges_failed'] = 0  # Reset failures for retry
 
+        _vuf_p3_had = hasattr(pcb_data, '_via_unblock_failed')
+        _vuf_p3_orig = getattr(pcb_data, '_via_unblock_failed', None)
+        _vuf_p3_snap = set(_vuf_p3_orig) if _vuf_p3_orig is not None else None
+        _vub_p3_had = hasattr(pcb_data, '_via_unblock_blame')
+        _vub_p3_orig = getattr(pcb_data, '_via_unblock_blame', None)
+        _vub_p3_snap = (
+            {
+                k: (set(v) if isinstance(v, set) else list(v) if isinstance(v, list)
+                    else dict(v) if isinstance(v, dict) else v)
+                for k, v in _vub_p3_orig.items()
+            }
+            if _vub_p3_orig is not None else None
+        )
+        _vuf_p3_touched = ({net_id} | _ripped_ids_now) if _ripped_ids_now else set()
+        if _vuf_p3_touched:
+            if _vuf_p3_snap is not None:
+                pcb_data._via_unblock_failed = {
+                    k for k in _vuf_p3_snap
+                    if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
+                }
+            if _vub_p3_snap is not None:
+                pcb_data._via_unblock_blame = {
+                    k: (set(v) if isinstance(v, set) else list(v) if isinstance(v, list)
+                        else dict(v) if isinstance(v, dict) else v)
+                    for k, v in _vub_p3_snap.items()
+                    if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
+                }
+
+        def _restore_p3_unblock_caches():
+            if _vuf_p3_had:
+                pcb_data._via_unblock_failed = _vuf_p3_snap
+            elif hasattr(pcb_data, '_via_unblock_failed'):
+                delattr(pcb_data, '_via_unblock_failed')
+            if _vub_p3_had:
+                pcb_data._via_unblock_blame = _vub_p3_snap
+            elif hasattr(pcb_data, '_via_unblock_blame'):
+                delattr(pcb_data, '_via_unblock_blame')
+
+        _pre_p3_segs = list(pcb_data.segments)
+        _pre_p3_vias = list(pcb_data.vias)
+        _pre_p3_had_uvs = hasattr(pcb_data, '_unblock_via_sizes')
+        _pre_p3_uvs = (
+            dict(pcb_data._unblock_via_sizes)
+            if _pre_p3_had_uvs and pcb_data._unblock_via_sizes is not None else None
+        )
         try:
             retry_result = route_multipoint_taps(
                 pcb_data, net_id, config, obstacles, tap_input,
                 global_offset=global_tap_offset, global_total=global_tap_total, global_failed=global_tap_failed
             )
+        except Exception:
+            # Strip any trial unblock vias/stubs appended to pcb_data before raising
+            # so restore_net cannot refuse victim restoration on collision.
+            pcb_data.segments[:] = _pre_p3_segs
+            pcb_data.vias[:] = _pre_p3_vias
+            if _pre_p3_had_uvs:
+                pcb_data._unblock_via_sizes = _pre_p3_uvs
+            elif hasattr(pcb_data, '_unblock_via_sizes'):
+                delattr(pcb_data, '_unblock_via_sizes')
+            try:
+                from pcb_modification import bump_copper_epoch as _bce_p3
+                _bce_p3(pcb_data)
+            except Exception:
+                pass
+            if _retained_via_snap:
+                for _rv, _rsz, _rdr in _retained_via_snap:
+                    _rv.size = _rsz
+                    _rv.drill = _rdr
+            _restore_p3_unblock_caches()
+            for _rb_id, _rb_saved, _rb_ids, _rb_in_res in reversed(ripped_items):
+                try:
+                    restore_net(
+                        _rb_id, _rb_saved, _rb_ids, _rb_in_res,
+                        pcb_data, routed_net_ids, routed_net_paths,
+                        routed_results, diff_pair_by_net_id, remaining_net_ids,
+                        results, config, track_proximity_cache, layer_map,
+                        state.working_obstacles, state.net_obstacles_cache,
+                        state.ripped_route_layer_costs, state.ripped_route_via_positions,
+                        refused_sink=state.collision_refused_net_ids,
+                    )
+                except Exception:
+                    pass
+            try:
+                _sink_unrecord(ripped_first_writes, routed_results)
+            except Exception:
+                pass
+            raise
         finally:
             if _retained_via_snap:
                 for _rv, _rsz, _rdr in _retained_via_snap:
                     _rv.size = _rsz
                     _rv.drill = _rdr
+        _restore_p3_unblock_caches()
 
         if retry_result and _use_incremental_retry and _n_retained_vias > 0:
             # Deduplicate any newly-emitted via coincident with a retained
@@ -1593,6 +1684,19 @@ def try_phase3_ripup(
                         pop_inflight_copper(pcb_data, guard_token)
                     return None
 
+                if _vuf_p3_touched:
+                    _cur_vuf = getattr(pcb_data, '_via_unblock_failed', None)
+                    if _cur_vuf is not None:
+                        pcb_data._via_unblock_failed = {
+                            k for k in _cur_vuf
+                            if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
+                        }
+                    _cur_vub = getattr(pcb_data, '_via_unblock_blame', None)
+                    if _cur_vub is not None:
+                        pcb_data._via_unblock_blame = {
+                            k: v for k, v in _cur_vub.items()
+                            if (k[0] if isinstance(k, tuple) else k) not in _vuf_p3_touched
+                        }
                 return retry_result
             else:
                 print(f"    {net_name}: Retry FAILED (N={N}): still {retry_failed} failed edges")

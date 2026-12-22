@@ -29,6 +29,7 @@ emitted results) must be identical.
 """
 from __future__ import annotations
 
+import math
 import os
 import env_knobs
 from dataclasses import dataclass, field
@@ -607,14 +608,18 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         _sm_on = smooth and not getattr(config, 'guide_corridor_enabled', False)
     else:
         _sm_on = _sm_env in ('1', 'true', 'on')
+    _sm_removed_all = []
     if _sm_on:
         _prog("octolinear smoothing")
+        _sm_before_segs = list(pcb_data.segments)
         _sm_n, _sm_nets, _sm_strip, _sm_added, _sm_stats = smooth_octolinear_chains(
             results, pcb_data, _sub_scope, clearance=config.clearance,
             keep_input_copper=keep_input_copper,
             net_clearances=_nc, board_edge_clearance=_bec,
             config=config,
             skip_net_ids=_smooth_skip_net_ids(pcb_data))
+        _sm_after_ids = {id(_s) for _s in pcb_data.segments}
+        _sm_removed_all = [_s for _s in _sm_before_segs if id(_s) not in _sm_after_ids]
         counts['smoothed_spans'] = _sm_stats.get('spans', 0)
         counts['smoothed_saved_mm'] = _sm_stats.get('saved_mm', 0.0)
         _trace('smooth')
@@ -627,15 +632,42 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
 
     # Second quick layer-hop pass AFTER smoothing: smoothing collapses
     # staircases and opens fresh F.Cu corridors, letting B.Cu hops collapse up
-    # onto F.Cu cleanly. If any hop collapses, re-smooth only the changed nets.
-    if _hop_on and _sm_on:
-        _hl2_hops, _hl2_vias, _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = (
-            eliminate_redundant_layer_hops(
-                results, pcb_data, _sub_scope, clearance=config.clearance,
-                keep_input_copper=keep_input_copper,
-                net_clearances=_nc, board_edge_clearance=_bec,
-                config=config,
-                skip_net_ids=_smooth_skip_net_ids(pcb_data)))
+    # onto F.Cu cleanly. Skip completely when smoothing changed zero segments,
+    # and otherwise scope to nets smoothed or spatially near smoothed copper
+    # (+2.0mm) so untouched regions of large boards are not rescanned.
+    _sm_changed_n = counts.get('smoothed_spans', 0) if _sm_on else 0
+    if _hop_on and _sm_on and _sm_changed_n > 0:
+        _hl2_scope = _sub_scope
+        _sm_dirty_segs = list(_sm_added or ()) + list(_sm_strip or ()) + list(_sm_removed_all)
+        if _sub_scope is not None and len(_sub_scope) > 12 and _sm_dirty_segs:
+            _pad_m = 2.0
+            _cell_sz = 4.0
+            _dirty_cells = set()
+            _hl2_dirty = set()
+            for _s_ch in _sm_dirty_segs:
+                _hl2_dirty.add(_s_ch.net_id)
+                _gx0 = int(math.floor((min(_s_ch.start_x, _s_ch.end_x) - _pad_m) / _cell_sz))
+                _gx1 = int(math.floor((max(_s_ch.start_x, _s_ch.end_x) + _pad_m) / _cell_sz))
+                _gy0 = int(math.floor((min(_s_ch.start_y, _s_ch.end_y) - _pad_m) / _cell_sz))
+                _gy1 = int(math.floor((max(_s_ch.start_y, _s_ch.end_y) + _pad_m) / _cell_sz))
+                for _gx in range(_gx0, _gx1 + 1):
+                    for _gy in range(_gy0, _gy1 + 1):
+                        _dirty_cells.add((_gx, _gy))
+            for _v_ch in pcb_data.vias:
+                if _v_ch.net_id in _sub_scope and _v_ch.net_id not in _hl2_dirty:
+                    if (int(math.floor(_v_ch.x / _cell_sz)), int(math.floor(_v_ch.y / _cell_sz))) in _dirty_cells:
+                        _hl2_dirty.add(_v_ch.net_id)
+            _hl2_scope = _sub_scope & _hl2_dirty
+        _hl2_hops = _hl2_vias = 0
+        _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = [], [], [], {}
+        if _hl2_scope is None or _hl2_scope:
+            _hl2_hops, _hl2_vias, _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = (
+                eliminate_redundant_layer_hops(
+                    results, pcb_data, _hl2_scope, clearance=config.clearance,
+                    keep_input_copper=keep_input_copper,
+                    net_clearances=_nc, board_edge_clearance=_bec,
+                    config=config,
+                    skip_net_ids=_smooth_skip_net_ids(pcb_data)))
         if _hl2_hops:
             counts['hops_eliminated'] = counts.get('hops_eliminated', 0) + _hl2_hops
             counts['hop_vias_removed'] = counts.get('hop_vias_removed', 0) + _hl2_vias
@@ -1810,26 +1842,46 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                 else:
                     ep_map[key] = node_s
 
-        # Segment-to-segment exact touching via endpoint proximity / T-junction
-        for si in range(n_segs):
-            s1 = net_segs[si]
-            for sj in range(si + 1, n_segs):
-                s2 = net_segs[sj]
-                if s1.layer != s2.layer:
-                    continue
-                if _find(n_pads + si) == _find(n_pads + sj):
-                    continue
-                tol_ss = 0.5 * (s1.width + s2.width) + 1e-4
-                if (max(s1.start_x, s1.end_x) + tol_ss < min(s2.start_x, s2.end_x)
-                        or max(s2.start_x, s2.end_x) + tol_ss < min(s1.start_x, s1.end_x)
-                        or max(s1.start_y, s1.end_y) + tol_ss < min(s2.start_y, s2.end_y)
-                        or max(s2.start_y, s2.end_y) + tol_ss < min(s1.start_y, s1.end_y)):
-                    continue
-                if (point_to_segment_distance(s1.start_x, s1.start_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
-                        or point_to_segment_distance(s1.end_x, s1.end_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
-                        or point_to_segment_distance(s2.start_x, s2.start_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss
-                        or point_to_segment_distance(s2.end_x, s2.end_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss):
-                    _union(n_pads + si, n_pads + sj)
+        # Segment-to-segment exact touching via per-layer spatial grid
+        _seg_grid = {}
+        _sg_cell = 1.0
+        for si, s1 in enumerate(net_segs):
+            _m1 = 0.5 * s1.width + 0.1
+            _gx0 = int(math.floor((min(s1.start_x, s1.end_x) - _m1) / _sg_cell))
+            _gx1 = int(math.floor((max(s1.start_x, s1.end_x) + _m1) / _sg_cell))
+            _gy0 = int(math.floor((min(s1.start_y, s1.end_y) - _m1) / _sg_cell))
+            _gy1 = int(math.floor((max(s1.start_y, s1.end_y) + _m1) / _sg_cell))
+            for _gx in range(_gx0, _gx1 + 1):
+                for _gy in range(_gy0, _gy1 + 1):
+                    _seg_grid.setdefault((s1.layer, _gx, _gy), []).append(si)
+        _seen_ss = set()
+        for _bucket in _seg_grid.values():
+            _bl = len(_bucket)
+            if _bl < 2:
+                continue
+            for _a in range(_bl):
+                si = _bucket[_a]
+                s1 = net_segs[si]
+                for _b in range(_a + 1, _bl):
+                    sj = _bucket[_b]
+                    _pk = (si, sj) if si < sj else (sj, si)
+                    if _pk in _seen_ss:
+                        continue
+                    _seen_ss.add(_pk)
+                    if _find(n_pads + si) == _find(n_pads + sj):
+                        continue
+                    s2 = net_segs[sj]
+                    tol_ss = 0.5 * (s1.width + s2.width) + 1e-4
+                    if (max(s1.start_x, s1.end_x) + tol_ss < min(s2.start_x, s2.end_x)
+                            or max(s2.start_x, s2.end_x) + tol_ss < min(s1.start_x, s1.end_x)
+                            or max(s1.start_y, s1.end_y) + tol_ss < min(s2.start_y, s2.end_y)
+                            or max(s2.start_y, s2.end_y) + tol_ss < min(s1.start_y, s1.end_y)):
+                        continue
+                    if (point_to_segment_distance(s1.start_x, s1.start_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
+                            or point_to_segment_distance(s1.end_x, s1.end_y, s2.start_x, s2.start_y, s2.end_x, s2.end_y) <= tol_ss
+                            or point_to_segment_distance(s2.start_x, s2.start_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss
+                            or point_to_segment_distance(s2.end_x, s2.end_y, s1.start_x, s1.start_y, s1.end_x, s1.end_y) <= tol_ss):
+                        _union(n_pads + si, n_pads + sj)
 
         # Segment-to-pad via exact segment_pad_gap (physical copper contact)
         for si, s in enumerate(net_segs):
@@ -1859,12 +1911,24 @@ def _bridge_tangent_pad_pairs(results, pcb_data, scope_net_ids, config) -> int:
                     if any(via_on_layer(v, lyr) for lyr in pad_layers[pi_idx]):
                         if point_to_pad_distance(v.x, v.y, p) <= vr:
                             _union(node_v, pi_idx)
-            for si, s in enumerate(net_segs):
-                if not via_on_layer(v, s.layer):
+            _vgx0 = int(math.floor((v.x - vr - 0.1) / _sg_cell))
+            _vgx1 = int(math.floor((v.x + vr + 0.1) / _sg_cell))
+            _vgy0 = int(math.floor((v.y - vr - 0.1) / _sg_cell))
+            _vgy1 = int(math.floor((v.y + vr + 0.1) / _sg_cell))
+            _v_seen = set()
+            for _lyr in copper_layers:
+                if not via_on_layer(v, _lyr):
                     continue
-                if point_to_segment_distance(v.x, v.y, s.start_x, s.start_y,
-                                             s.end_x, s.end_y) <= vr + 0.5 * s.width:
-                    _union(node_v, n_pads + si)
+                for _gx in range(_vgx0, _vgx1 + 1):
+                    for _gy in range(_vgy0, _vgy1 + 1):
+                        for si in _seg_grid.get((_lyr, _gx, _gy), ()):
+                            if si in _v_seen:
+                                continue
+                            _v_seen.add(si)
+                            s = net_segs[si]
+                            if point_to_segment_distance(v.x, v.y, s.start_x, s.start_y,
+                                                         s.end_x, s.end_y) <= vr + 0.5 * s.width:
+                                _union(node_v, n_pads + si)
 
         # Skip bridging tangent pairs on a layer already poured by a same-net zone.
         zone_layers_for_net = {
