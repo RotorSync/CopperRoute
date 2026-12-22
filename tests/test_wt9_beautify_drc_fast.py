@@ -531,16 +531,23 @@ def test_codex_r1_blockers_regression():
     s_in_approx = Segment(start_x=19.8, start_y=20.0, end_x=20.2, end_y=20.0, width=0.2, layer="F.Cu", net_id=1)
     assert _seg_pad_edge_dist_exact(s_in_approx, p_approx, fail_closed_contact=True) == float("inf")
 
-    # Unflashed inner layer (remove_except_start_end) with oval slot drill:
-    p_slot = _mk_pad("J9", "1", 1, 20.0, 20.0, sx=2.0, sy=2.0, shape="circle",
-                     layers=["*.Cu", "*.Mask"], pad_type="thru_hole", drill=0.4)
+    # Unflashed inner layer (remove_except_start_end) with offset oval slot drill (0.8 x 0.4 at hole_x=20.2):
+    p_slot = _mk_pad("J9", "1", 1, 20.0, 20.0, sx=2.4, sy=2.4, shape="circle",
+                     layers=["*.Cu", "*.Mask"], pad_type="thru_hole", drill=0.8)
     p_slot.unconnected_layer_mode = "remove_except_start_end"
-    p_slot.drill_w = 0.4
+    p_slot.drill_w = 0.8
     p_slot.drill_h = 0.4
-    # Segment on In1.Cu at x=20.6 touches outer 2.0mm annulus (r=1.0) but misses 0.4mm drill (r=0.2)!
-    s_in1 = Segment(start_x=20.6, start_y=19.0, end_x=20.6, end_y=21.0, width=0.2, layer="In1.Cu", net_id=1)
+    p_slot.hole_x = 20.2
+    p_slot.hole_y = 20.0
+    # Slot capsule spans x in [20.0, 20.4] with radius 0.2 -> right edge at x=20.6, top edge at y=20.2.
+    # Segment on In1.Cu at x=20.8 (inside 2.4mm outer annulus!) is 0.20mm from slot right edge!
+    s_in1 = Segment(start_x=20.8, start_y=19.0, end_x=20.8, end_y=21.0, width=0.2, layer="In1.Cu", net_id=1)
     d_in1 = _seg_pad_edge_dist_exact(s_in1, p_slot, copper_layers=["F.Cu", "In1.Cu", "B.Cu"])
-    assert abs(d_in1 - 0.4) < 1e-4, "Expected distance to 0.2mm drill radius = 0.4mm on unflashed In1.Cu, got %.4f" % d_in1
+    assert abs(d_in1 - 0.2) < 1e-4, "Expected distance to offset oval slot = 0.2mm on unflashed In1.Cu, got %.4f" % d_in1
+    # Segment on In1.Cu at y=20.6 is 0.40mm from slot top edge (0.20mm radius, NOT 0.40mm round-drill radius!)
+    s_in1_y = Segment(start_x=19.0, start_y=20.6, end_x=21.0, end_y=20.6, width=0.2, layer="In1.Cu", net_id=1)
+    d_in1_y = _seg_pad_edge_dist_exact(s_in1_y, p_slot, copper_layers=["F.Cu", "In1.Cu", "B.Cu"])
+    assert abs(d_in1_y - 0.4) < 1e-4, "Expected distance to oval slot minor edge = 0.4mm, got %.4f" % d_in1_y
 
     # --- R2 Blocker 3: inclusive (+1e-4) old-contact discovery catches 0.19995mm tap ---
     p_t3a = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.5, sy=0.5, shape="rect")

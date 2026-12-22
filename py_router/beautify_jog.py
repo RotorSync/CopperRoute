@@ -2245,12 +2245,12 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 # Reject window if any same-layer via or other pad touches interior of window
                 _win_blocked = False
                 for _v, _vr in lyr_vias:
-                    _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w * 0.5 - 1e-4
-                    _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w * 0.5 - 1e-4
+                    _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w_first * 0.5 + 1e-4
+                    _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w_last * 0.5 + 1e-4
                     for _idx_w, _ws in enumerate(win_segs):
                         if (_at_a and _idx_w == 0) or (_at_e and _idx_w == len(win_segs) - 1):
                             continue
-                        if _redo_pt_seg_d(_v.x, _v.y, _ws.start_x, _ws.start_y, _ws.end_x, _ws.end_y) <= _vr + w * 0.5 + 0.025:
+                        if _redo_pt_seg_d(_v.x, _v.y, _ws.start_x, _ws.start_y, _ws.end_x, _ws.end_y) <= _vr + win_ws[_idx_w] * 0.5 + 0.025:
                             _win_blocked = True
                             break
                     if _win_blocked:
@@ -2263,15 +2263,15 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 for _p2, (_px0, _py0, _px1, _py1) in lyr_pads:
                     if _p2 is pad:
                         continue
-                    _at_a = _redo_pt_pad_d(A[0], A[1], _p2, layer=layer) <= w * 0.5 - 1e-4
+                    _at_a = _redo_pt_pad_d(A[0], A[1], _p2, layer=layer) <= w_first * 0.5 + 1e-4
                     if _at_a and start == 0:
                         _pad_at_A = _p2
-                    _at_e = _redo_pt_pad_d(Ept[0], Ept[1], _p2, layer=layer) <= w * 0.5 - 1e-4
+                    _at_e = _redo_pt_pad_d(Ept[0], Ept[1], _p2, layer=layer) <= w_last * 0.5 + 1e-4
                     _other_pads_near.append((_p2, _at_a, _at_e))
                     for _idx_w, _ws in enumerate(win_segs):
                         if (_at_a and _idx_w == 0) or (_at_e and _idx_w == len(win_segs) - 1):
                             continue
-                        if _redo_seg_pad_d(_ws, _p2, copper_layers=_redo_cu_layers) <= w * 0.5 + 0.025:
+                        if _redo_seg_pad_d(_ws, _p2, copper_layers=_redo_cu_layers) <= win_ws[_idx_w] * 0.5 + 0.025:
                             _win_blocked = True
                             break
                     if _win_blocked:
@@ -2485,8 +2485,8 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         _nw0 = new_segs[0].width * 0.5
                         _nwN = new_segs[-1].width * 0.5
                         for _v, _vr in lyr_vias:
-                            _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w_first * 0.5 - 1e-4
-                            _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w_last * 0.5 - 1e-4
+                            _at_a = math.hypot(_v.x - A[0], _v.y - A[1]) <= _vr + w_first * 0.5 + 1e-4
+                            _at_e = math.hypot(_v.x - Ept[0], _v.y - Ept[1]) <= _vr + w_last * 0.5 + 1e-4
                             if _at_a and math.hypot(_v.x - A[0], _v.y - A[1]) > _vr + _nw0 - 1e-4:
                                 _sweep_ok = False
                                 break

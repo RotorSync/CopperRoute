@@ -510,6 +510,8 @@ def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=F
                 if r_d > 0.0:
                     return max(0.0, _seg_seg_min_dist(ax, ay, bx, by, p1_d[0], p1_d[1], p2_d[0], p2_d[1]) - r_d)
             return float('inf')
+    if fail_closed_contact and getattr(pad, 'geometry_approximations', None):
+        return float('inf')
     polys = pad_copper_polygons(pad, layer=lyr)
     if polys:
         best = float('inf')
@@ -1764,6 +1766,11 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
     _mod_seg_pad_d = _seg_pad_edge_dist_exact
     def _cc_seg_pad_d(seg, pad):
         return _mod_seg_pad_d(seg, pad, copper_layers=cu_layers)
+    def _cc_pt_pad_on_layer(qx, qy, pad, lyr):
+        return _mod_seg_pad_d(
+            Segment(start_x=qx, start_y=qy, end_x=qx, end_y=qy, width=0.0, layer=lyr, net_id=0),
+            pad, copper_layers=cu_layers, fail_closed_contact=True,
+        )
 
     by_net_layer = defaultdict(list)
     for s in pcb_data.segments:
@@ -2065,8 +2072,8 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                         if (_pgx + _lim_p < _c_x0 or _pgx - _lim_p > _c_x1
                                                 or _pgy + _lim_p < _c_y0 or _pgy - _lim_p > _c_y1):
                                             continue
-                                    at_p0 = _cc_pt_pad_d(p0[0], p0[1], _p) <= w_prev * 0.5 - 1e-4
-                                    at_p3 = _cc_pt_pad_d(p3[0], p3[1], _p) <= w_next * 0.5 - 1e-4
+                                    at_p0 = _cc_pt_pad_on_layer(p0[0], p0[1], _p, layer) <= w_prev * 0.5 - 1e-4
+                                    at_p3 = _cc_pt_pad_on_layer(p3[0], p3[1], _p, layer) <= w_next * 0.5 - 1e-4
                                     for _ci, cs in enumerate(cand_segs):
                                         if (at_p0 and _ci == 0) or (at_p3 and _ci == 2):
                                             continue

@@ -1446,11 +1446,12 @@ def beautify_stub_repair(pcb_data,
                     if _dr > 0.0:
                         return max(0.0, _bsr_pt_seg_auth(qx_, qy_, _dp1[0], _dp1[1], _dp2[0], _dp2[1]) - _dr)
                 return float('inf')
+            if getattr(p_obj, 'geometry_approximations', None):
+                return float('inf')
             _p_polys = _bsr_pcp_lyr(p_obj, layer=layer)
             if _p_polys:
                 return _bsr_p2polys(qx_, qy_, _p_polys)
-            if (getattr(p_obj, 'geometry_approximations', None)
-                    or getattr(p_obj, 'shape', '') in ('custom', 'trapezoid')):
+            if getattr(p_obj, 'shape', '') in ('custom', 'trapezoid'):
                 return float('inf')
             return point_to_pad_distance(qx_, qy_, p_obj, layer=layer)
 
