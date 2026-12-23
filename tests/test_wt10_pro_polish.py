@@ -607,20 +607,26 @@ def test_blocker8_no_stale_conn_after_splice():
 
     # R3 B1: Real same-net pour Zone in channel centering — must not crash (_has_pour_cc)
     # and CopperView trials must NEVER mutate original pcb._plane_fill_models!
-    pcb_pour = _make_pcb([p1, p2, p3], list(segs))
+    p_z2 = _mk_pad("U9", "1", 2, 15.0, 10.4, sx=0.5, sy=0.5, shape="circle")
+    pcb_pour = _make_pcb([p1, p2, p3, p_z2], list(segs))
+    # Two overlapping priority-0 / priority-1 pours on F.Cu (net 1 priority=0 outside movable spans,
+    # overlapping net 2 priority=1 covering the movable corridor so foreign copper shifts affect priority=1!)
     z_net1 = Zone(net_id=1, net_name="N1", layer="F.Cu",
                   polygon=[(50.0, 50.0), (70.0, 50.0), (70.0, 70.0), (50.0, 70.0)], priority=0)
-    pcb_pour.zones.append(z_net1)
-    # Seed original board fill cache before running channel centering
+    z_net2 = Zone(net_id=2, net_name="N2", layer="F.Cu",
+                  polygon=[(8.0, 8.0), (60.0, 8.0), (60.0, 60.0), (8.0, 60.0)], priority=1)
+    pcb_pour.zones.extend([z_net1, z_net2])
     from check_connected import check_net_connectivity as _cnc_seed
     _cnc_seed(1, [s for s in pcb_pour.segments if s.net_id == 1], [], pcb_pour.pads_by_net[1], [z_net1], pcb_data=pcb_pour)
     orig_models_snap = dict(getattr(pcb_pour, "_plane_fill_models", {}))
+    assert len(orig_models_snap) >= 2, f"Expected both priority-0 and priority-1 models cached, got {len(orig_models_snap)}"
     rem_p, add_p = beautify_channel_center(pcb_pour, config=GridRouteConfig(clearance=0.15), scope_net_ids={1})
     assert len(rem_p) == 6 and len(add_p) == 6, (len(rem_p), len(add_p))
-    # Verify original board's _plane_fill_models keys/objects were NOT overwritten by CopperView trials!
+    # Verify BOTH cached _plane_fill_models survived 2 successive shifts completely untouched!
     after_models_snap = getattr(pcb_pour, "_plane_fill_models", {})
+    assert len(after_models_snap) == len(orig_models_snap)
     for k_m, v_m in orig_models_snap.items():
-        assert after_models_snap.get(k_m) is v_m, "CopperView trial mutated original board _plane_fill_models!"
+        assert after_models_snap.get(k_m) is v_m, f"Trial/baseline cnc() mutated original _plane_fill_models[{k_m}]!"
     print("  PASS: Blocker #8 & R3 B1 channel centering + same-net pour CopperView isolation")
 
 
@@ -700,25 +706,44 @@ def test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard():
     ra, aa = beautify_pad_entry(pcb_a, config=GridRouteConfig(clearance=0.15))
     assert ra == [] and aa == [], f"Legacy 2-leg rebend accepted geometry_approximations pad: {ra}, {aa}"
 
-    # R3 B6: beautify_pad_entry_redo 2-width guard uses 1e-6 tolerance (0.20000, 0.20005, 0.30000 = 3 widths -> skip!)
-    p_th = _mk_pad("U2", "3", 1, 20.97, 17.63, sx=2.4, sy=1.6, shape="oval", drill=0.8)
-    p_s2 = _mk_pad("U1", "1", 1, 18.0, 21.0, sx=0.8, sy=0.8, shape="circle", drill=0.4)
+    # R3 B6: beautify_pad_entry_redo 2-width guard uses 1e-6 tolerance (98%-split 0.20000/0.20005/0.30000 -> MUST skip!)
+    # Foreign blocker blocks 0.30000mm straight vertical entry so only a narrow-width collapse would fit;
+    # with 3 distinct widths (> 1e-6), redo MUST reject the entire window (r3w == [] and a3w == [])!
+    p_th = _mk_pad("U2", "3", 1, 20.0, 10.0, sx=2.4, sy=1.6, shape="oval", drill=0.8)
+    p_s2 = _mk_pad("U1", "1", 1, 18.0, 14.0, sx=0.8, sy=0.8, shape="circle", drill=0.4)
+    p_bl = _mk_pad("U9", "1", 2, 20.47, 11.5, sx=0.38, sy=0.38, shape="circle")
     segs_3w = [
-        Segment(start_x=18.0, start_y=21.0, end_x=19.30, end_y=20.624, width=0.30000, layer="F.Cu", net_id=1),
-        Segment(start_x=19.30, start_y=20.624, end_x=19.30, end_y=19.30, width=0.20005, layer="F.Cu", net_id=1),
-        Segment(start_x=19.30, start_y=19.30, end_x=20.97, end_y=17.63, width=0.20000, layer="F.Cu", net_id=1),
+        Segment(start_x=18.0, start_y=14.0, end_x=18.0, end_y=12.02, width=0.30000, layer="F.Cu", net_id=1),
+        Segment(start_x=18.0, start_y=12.02, end_x=18.04, end_y=11.96, width=0.20005, layer="F.Cu", net_id=1),
+        Segment(start_x=18.04, start_y=11.96, end_x=20.0, end_y=10.0, width=0.20000, layer="F.Cu", net_id=1),
     ]
-    pcb_3w = _make_pcb([p_th, p_s2], segs_3w)
-    r3w, a3w = beautify_pad_entry_redo(pcb_3w, config=GridRouteConfig(clearance=0.20))
-    final_3w = _apply_edits(pcb_3w, r3w, a3w)
-    # Ensure the 3-width window did NOT collapse all 3 segments into a single narrow width!
-    w20_len = sum(
-        math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-        for s in final_3w if abs(s.width - 0.20000) <= 1e-6
+    pcb_3w = _make_pcb([p_th, p_s2, p_bl], segs_3w)
+    r3w, a3w = beautify_pad_entry_redo(pcb_3w, config=GridRouteConfig(clearance=0.15))
+    assert r3w == [] and a3w == [], f"Redo 3-width (0.20000/0.20005/0.30000) should be skipped, got {r3w}, {a3w}"
+
+    # R4 B2: End-to-end beautify_pad_entry_redo on unflashed In1.Cu offset drill at (12.0, 10.0)!
+    # Pad copper center is at (10.0, 10.0) (2.4x1.2 oval, horizontal long axis -> face normal = 90 deg),
+    # plated drill offset to (12.0, 10.0), acute 45-deg approach into (12.0, 10.0) on unflashed In1.Cu.
+    cu4 = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+    p_off_rd = _mk_pad(
+        "U3", "1", 1, 10.0, 10.0, sx=2.4, sy=1.2, shape="oval",
+        layers=["*.Cu", "*.Mask"], drill=0.5, hole_x=12.0, hole_y=10.0,
+        unconnected_layer_mode="remove_except_start_end",
     )
-    orig_w20 = math.hypot(20.97 - 19.30, 17.63 - 19.30)
-    assert w20_len <= orig_w20 + 1e-6, f"Redo 3-width (0.20000/0.20005/0.30000) expanded w_min: {w20_len:.6f} > {orig_w20:.6f}"
-    print("  PASS: R3 B3 legacy 2-leg fail-closed & R3 B6 redo 1e-6 3-width guard")
+    p_src_rd = _mk_pad("U4", "1", 1, 10.0, 13.0, sx=0.8, sy=0.8, shape="circle", drill=0.4)
+    segs_off_rd = [
+        Segment(start_x=10.0, start_y=13.0, end_x=10.0, end_y=12.0, width=0.2, layer="In1.Cu", net_id=1),
+        Segment(start_x=10.0, start_y=12.0, end_x=12.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1),
+    ]
+    pcb_off_rd = _make_pcb([p_off_rd, p_src_rd], segs_off_rd, copper_layers=cu4)
+    roff, aoff = beautify_pad_entry_redo(pcb_off_rd, config=GridRouteConfig(clearance=0.15))
+    assert len(roff) == 2 and len(aoff) >= 2, f"Expected redo to re-embed unflashed offset drill, got {len(roff)}, {len(aoff)}"
+    final_off = _apply_edits(pcb_off_rd, roff, aoff)
+    assert any(
+        _seg_pad_edge_dist_exact(s, p_off_rd, copper_layers=cu4, fail_closed_contact=True) <= s.width * 0.5 - 1e-4
+        for s in final_off
+    ), f"Unflashed offset drill lost contact after redo: {final_off}"
+    print("  PASS: R3 B3 legacy fail-closed, R3 B6 1e-6 3-width guard & R4 B2 unflashed offset-drill redo")
 
 
 if __name__ == "__main__":
@@ -740,4 +765,4 @@ if __name__ == "__main__":
     test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6()
     test_blocker10_and_r2_b7_strict_check_invalid_fail_closed()
     test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard()
-    print("ALL 18 Wave 10 Track 10D R4 Polish & Blocker Regression tests PASSED!")
+    print("ALL 18 Wave 10 Track 10D R5 Polish & Blocker Regression tests PASSED!")

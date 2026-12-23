@@ -2219,11 +2219,12 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             # Same-net pour-zone connectivity guard (Codex R1 P1 #1)
                             _a_conn = None
                             if pour_on_layer:
+                                from plane_fill_model import CopperView as _cc_CopperView
                                 b_c = _tc.get('conn')
                                 if b_c is None:
-                                    b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+                                    _base_pcb_cc = _cc_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+                                    b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=_base_pcb_cc)
                                     _tc['conn'] = b_c
-                                from plane_fill_model import CopperView as _cc_CopperView
                                 _trial_pcb_cc = _cc_CopperView(
                                     pcb_data,
                                     [s for s in pcb_data.segments if id(s) not in tri_ids] + list(cand_segs),

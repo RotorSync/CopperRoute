@@ -2470,12 +2470,17 @@ def beautify_stub_repair(pcb_data,
                         rem_list, nsegs, layer, other_layer_segs,
                         pads_nid, vias_nid, zones_nid, cu_layers,
                         pad_bbox_fn=_get_pad_bbox):
+                    _has_pour_bsr = bool(_bsr_pour_zones(zones_nid))
                     before_conn = _ncache.get('conn')
                     if before_conn is None:
-                        before_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+                        _bsr_base_pcb = pcb_data
+                        if _has_pour_bsr:
+                            from plane_fill_model import CopperView as _bsr_CopperView_b
+                            _bsr_base_pcb = _bsr_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
+                        before_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_bsr_base_pcb)
                         _ncache['conn'] = before_conn
                     _bsr_trial_pcb = pcb_data
-                    if _bsr_pour_zones(zones_nid):
+                    if _has_pour_bsr:
                         from plane_fill_model import CopperView as _bsr_CopperView
                         _bsr_trial_pcb = _bsr_CopperView(
                             pcb_data,
@@ -2677,8 +2682,12 @@ def beautify_stub_repair(pcb_data,
                     # Check BOTH pad components and strict-fragment copper components
                     _bc_sp = _ncache.get('conn_sf')
                     if _bc_sp is None:
+                        _sp_base_pcb = pcb_data
+                        if _has_pour_sp:
+                            from plane_fill_model import CopperView as _sp_CopperView_b
+                            _sp_base_pcb = _sp_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
                         _bc_sp = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid,
-                                     pcb_data=pcb_data, strict_fragments=True)
+                                     pcb_data=_sp_base_pcb, strict_fragments=True)
                         _ncache['conn_sf'] = _bc_sp
                     _sp_trial_pcb = pcb_data
                     if _has_pour_sp:
@@ -4153,7 +4162,11 @@ def beautify_t_junction_split(pcb_data,
                 pads_nid, vias_nid, zones_nid, cu_layers):
             b_conn = _ncache.get('conn')
             if b_conn is None:
-                b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+                _tj_base_pcb = pcb_data
+                if _has_pour:
+                    from plane_fill_model import CopperView as _tj_CopperView_b
+                    _tj_base_pcb = _tj_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
+                b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_tj_base_pcb)
                 _ncache['conn'] = b_conn
             _tj_trial_pcb = pcb_data
             if _has_pour:

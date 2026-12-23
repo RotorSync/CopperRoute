@@ -998,16 +998,21 @@ def _net_gate_passes(nid,
     via_pts = [(v.x,v.y) for v in vias]
     tol_endpoint = 5e-3   # 5um
 
-    def _anchored(x,y):
-        for (ax_,ay_) in pad_pts:
-            if math.hypot(ax_-x, ay_-y) <= tol_endpoint:
+    _ng_cu_layers = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or ['F.Cu', 'B.Cu']
+    )
+
+    def _anchored(x, y, seg):
+        for (ax_, ay_) in pad_pts:
+            if math.hypot(ax_ - x, ay_ - y) <= tol_endpoint:
                 return True
-        for (vx_,vy_) in via_pts:
-            if math.hypot(vx_-x, vy_-y) <= tol_endpoint:
+        for (vx_, vy_) in via_pts:
+            if math.hypot(vx_ - x, vy_ - y) <= tol_endpoint:
                 return True
         tol_sq = tol_endpoint * tol_endpoint
-        for s in kept_segs:
-            sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+        for ks in kept_segs:
+            sx, sy, ex, ey = ks.start_x, ks.start_y, ks.end_x, ks.end_y
             if ((x < (sx if sx < ex else ex) - tol_endpoint)
                     or (x > (ex if sx < ex else sx) + tol_endpoint)
                     or (y < (sy if sy < ey else ey) - tol_endpoint)
@@ -1015,6 +1020,19 @@ def _net_gate_passes(nid,
                 continue
             if _pt_seg_dist_sq_fast(x, y, sx, sy, ex, ey) <= tol_sq:
                 return True
+        # Layer-aware offset/slot drill anchoring on unflashed TH layers
+        from connectivity import pad_unflashed_layers as _ng_unf
+        from kicad_parser import pad_is_plated_through as _ng_pth, pad_drill_capsule as _ng_cap
+        from geometry_utils import point_to_segment_distance as _ng_p2s
+        from beautify import _seg_pad_edge_dist_exact as _ng_sped
+        _slyr = seg.layer
+        _sw_h = (seg.width or 0.2) * 0.5
+        for p in pads:
+            if _ng_pth(p) and _slyr in _ng_unf(p, _ng_cu_layers):
+                _c0, _c1, _cr = _ng_cap(p)
+                if (max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4
+                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
+                    return True
         return False
 
     # Only PATH ENDPOINTS must land on kept copper: a point shared by two NEW
@@ -1027,10 +1045,10 @@ def _net_gate_passes(nid,
         pt_count[(round(s.start_x,3), round(s.start_y,3))] += 1
         pt_count[(round(s.end_x,3), round(s.end_y,3))] += 1
     for s in net_added:
-        for (x,y) in ((s.start_x,s.start_y),(s.end_x,s.end_y)):
-            if pt_count[(round(x,3), round(y,3))] >= 2:
+        for (x, y) in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
+            if pt_count[(round(x, 3), round(y, 3))] >= 2:
                 continue
-            if not _anchored(x,y):
+            if not _anchored(x, y, s):
                 return False
 
     # Cycle-rank non-increase (SMD-pad-contact aware) + via-support preservation (Codex R1 P1 #6, P2 #2)
