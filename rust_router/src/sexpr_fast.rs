@@ -655,9 +655,86 @@ pub fn strip_vias_fast(
     (out, removed, unmatched)
 }
 
+/// Zero-copy string-aware matching-paren finder over ASCII `bytes`.
+/// Semantics match Python `kicad_parser.find_matching_paren(content, open_idx)`
+/// byte-for-byte on ASCII buffers without copying the whole buffer under
+/// `abi3-py39`. Rejects non-ASCII bytes with `ValueError` and uses `isize`
+/// nesting depth.
+#[pyfunction]
+pub fn find_matching_paren_ascii_bytes(data: &[u8], open_idx: usize) -> PyResult<usize> {
+    if !data.is_ascii() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "find_matching_paren_ascii_bytes requires an ASCII bytes buffer",
+        ));
+    }
+    let n = data.len();
+    if open_idx >= n {
+        return Ok(n);
+    }
+    let mut depth: isize = 0;
+    let mut i = open_idx;
+    while i < n {
+        match data[i] {
+            b'(' => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    pyo3::exceptions::PyOverflowError::new_err("paren nesting depth overflow")
+                })?;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if data[i] == b'"' {
+                        let mut nb = 0usize;
+                        let mut k = i;
+                        while k > 0 && data[k - 1] == b'\\' {
+                            nb += 1;
+                            k -= 1;
+                        }
+                        i += 1;
+                        if (nb & 1) == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_matching_paren_ascii_bytes_handles_strings_escapes_non_ascii() {
+        assert_eq!(find_matching_paren_ascii_bytes(b"(a (b) c)", 0).unwrap(), 9);
+        assert_eq!(find_matching_paren_ascii_bytes(b"(a (b) c)", 3).unwrap(), 6);
+        let s1 = b"(fp \"MPN(1\" (pad))";
+        assert_eq!(find_matching_paren_ascii_bytes(s1, 0).unwrap(), s1.len());
+        let s2 = b"(fp \"a\\\")\" (pad))";
+        assert_eq!(find_matching_paren_ascii_bytes(s2, 0).unwrap(), s2.len());
+        let s3 = b"(fp \"a\\\\\" (pad))";
+        assert_eq!(find_matching_paren_ascii_bytes(s3, 0).unwrap(), s3.len());
+        let s4 = b"(unterminated \"abc\\\"";
+        assert_eq!(find_matching_paren_ascii_bytes(s4, 0).unwrap(), s4.len());
+        assert_eq!(find_matching_paren_ascii_bytes(b"a)b", 0).unwrap(), 3);
+        assert_eq!(find_matching_paren_ascii_bytes(b"()", 5).unwrap(), 2);
+        assert!(find_matching_paren_ascii_bytes("(unicode \"ÂµF\")".as_bytes(), 0).is_err());
+    }
 
     #[test]
     fn balance_checker_handles_strings_escapes_and_errors() {

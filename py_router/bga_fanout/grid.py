@@ -60,6 +60,19 @@ def _cluster_positions(values, tol: float = _COORD_TOL) -> List[float]:
 
 def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
     """Analyze a footprint to extract BGA grid parameters."""
+    # Fast exact-geometry memo on the footprint object (invalidated immediately
+    # if any pad coordinate or pad_type changes).
+    _sig = tuple((p.global_x, p.global_y, p.pad_type) for p in footprint.pads)
+    _cached = getattr(footprint, '_bga_grid_memo', None)
+    if _cached is not None and _cached[0] == _sig:
+        _c = _cached[1]
+        return BGAGrid(
+            pitch_x=_c.pitch_x, pitch_y=_c.pitch_y,
+            rows=list(_c.rows), cols=list(_c.cols),
+            center_x=_c.center_x, center_y=_c.center_y,
+            min_x=_c.min_x, max_x=_c.max_x,
+            min_y=_c.min_y, max_y=_c.max_y,
+        )
     # Mechanical NPTH pads (mounting holes baked into the footprint) carry no
     # copper and are never balls, but their outlier coordinates split the
     # dominant-pitch vote -- granit_cm5's CM4 carrier has 4 corner mounting
@@ -103,7 +116,7 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
     if pitch_x is None or pitch_y is None:
         return None
 
-    return BGAGrid(
+    _res = BGAGrid(
         pitch_x=pitch_x,
         pitch_y=pitch_y,
         rows=y_positions,
@@ -115,6 +128,17 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
         min_y=min(y_positions) - pitch_y / 2,
         max_y=max(y_positions) + pitch_y / 2
     )
+    try:
+        footprint._bga_grid_memo = (_sig, BGAGrid(
+            pitch_x=_res.pitch_x, pitch_y=_res.pitch_y,
+            rows=list(_res.rows), cols=list(_res.cols),
+            center_x=_res.center_x, center_y=_res.center_y,
+            min_x=_res.min_x, max_x=_res.max_x,
+            min_y=_res.min_y, max_y=_res.max_y,
+        ))
+    except Exception:
+        pass
+    return _res
 
 
 
@@ -141,18 +165,26 @@ def staggered_lattice_diagnosis(footprint, grid) -> Optional[str]:
     if lattice <= 0:
         return None
 
-    # True nearest-neighbour spacing, in 2D.
-    near = None
-    for i, a in enumerate(pads):
-        for b in pads[i + 1:]:
-            d = _math.hypot(a.global_x - b.global_x, a.global_y - b.global_y)
-            if d > 1e-6 and (near is None or d < near):
-                near = d
-    if near is None:
-        return None
-
     cells = max(1, len(grid.rows) * len(grid.cols))
     occupancy = len(pads) / cells
+    if occupancy >= 0.35:
+        return None
+
+    # True nearest-neighbour spacing, in 2D (early-exits as soon as any pair
+    # proves near <= lattice * 1.4, using hypot for exact IEEE boundary parity).
+    thresh = lattice * 1.4
+    near = None
+    for i, a in enumerate(pads):
+        ax, ay = a.global_x, a.global_y
+        for b in pads[i + 1:]:
+            d = _math.hypot(ax - b.global_x, ay - b.global_y)
+            if d > 1e-6:
+                if d <= thresh:
+                    return None
+                if near is None or d < near:
+                    near = d
+    if near is None:
+        return None
     # A ball grid fills its lattice; a staggered lattice is a checkerboard, so
     # its nearest neighbour is ~sqrt(2)x or 2x the lattice step and most cells
     # are empty. Require BOTH signals so a sparse-but-true BGA (depopulated
@@ -213,3 +245,49 @@ def is_edge_pad(pad_x: float, pad_y: float, grid: BGAGrid,
     if preferred_dir and preferred_dir in legal:
         return True, preferred_dir
     return True, legal[0]
+
+
+def detect_true_bga_pitch(footprint) -> Optional[float]:
+    """Return average pitch (mm) if `footprint` is a genuine 2D BGA/WLCSP array
+    (>=16 SMD pads, >=4 rows and >=4 cols, near-square pitch, and >=4 interior
+    SMD balls strictly inside the outer perimeter). Rejects SOIC/TSSOP/2-row
+    connectors and perimeter QFN/LQFP packages (even with an exposed pad)."""
+    if footprint is None:
+        return None
+    pads = getattr(footprint, 'pads', None) or ()
+    smd = [
+        p for p in pads
+        if not getattr(p, 'drill', 0)
+        and any(l.endswith('.Cu') for l in (getattr(p, 'layers', None) or ()))
+    ]
+    if len(smd) < 16:
+        return None
+    # Derive pitch, grid bounds, and interior count strictly from the copper
+    # SMD subset so paste-only / mechanical pads can never expand bounds.
+    if len(smd) == len(pads):
+        g = analyze_bga_grid(footprint)
+    else:
+        class _CopperSmdView:
+            __slots__ = ('pads',)
+            def __init__(self, _pads):
+                self.pads = _pads
+        g = analyze_bga_grid(_CopperSmdView(smd))
+    if g is None or len(g.rows) < 4 or len(g.cols) < 4:
+        return None
+    px, py = g.pitch_x, g.pitch_y
+    if px <= 0.0 or py <= 0.0:
+        return None
+    ratio = px / py
+    if ratio < 0.75 or ratio > 1.33:
+        return None
+    max_p = max(px, py)
+    x0, x1 = g.cols[0] + _COORD_TOL, g.cols[-1] - _COORD_TOL
+    y0, y1 = g.rows[0] + _COORD_TOL, g.rows[-1] - _COORD_TOL
+    interior = 0
+    for p in smd:
+        if (x0 < p.global_x < x1 and y0 < p.global_y < y1
+                and max(p.size_x, p.size_y) <= max_p * 0.90):
+            interior += 1
+            if interior >= 4:
+                return 0.5 * (px + py)
+    return None
