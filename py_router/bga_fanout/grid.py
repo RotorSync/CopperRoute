@@ -65,7 +65,14 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
     _sig = tuple((p.global_x, p.global_y, p.pad_type) for p in footprint.pads)
     _cached = getattr(footprint, '_bga_grid_memo', None)
     if _cached is not None and _cached[0] == _sig:
-        return _cached[1]
+        _c = _cached[1]
+        return BGAGrid(
+            pitch_x=_c.pitch_x, pitch_y=_c.pitch_y,
+            rows=list(_c.rows), cols=list(_c.cols),
+            center_x=_c.center_x, center_y=_c.center_y,
+            min_x=_c.min_x, max_x=_c.max_x,
+            min_y=_c.min_y, max_y=_c.max_y,
+        )
     # Mechanical NPTH pads (mounting holes baked into the footprint) carry no
     # copper and are never balls, but their outlier coordinates split the
     # dominant-pitch vote -- granit_cm5's CM4 carrier has 4 corner mounting
@@ -122,7 +129,13 @@ def analyze_bga_grid(footprint: Footprint) -> Optional[BGAGrid]:
         max_y=max(y_positions) + pitch_y / 2
     )
     try:
-        footprint._bga_grid_memo = (_sig, _res)
+        footprint._bga_grid_memo = (_sig, BGAGrid(
+            pitch_x=_res.pitch_x, pitch_y=_res.pitch_y,
+            rows=list(_res.rows), cols=list(_res.cols),
+            center_x=_res.center_x, center_y=_res.center_y,
+            min_x=_res.min_x, max_x=_res.max_x,
+            min_y=_res.min_y, max_y=_res.max_y,
+        ))
     except Exception:
         pass
     return _res
@@ -158,24 +171,20 @@ def staggered_lattice_diagnosis(footprint, grid) -> Optional[str]:
         return None
 
     # True nearest-neighbour spacing, in 2D (early-exits as soon as any pair
-    # proves near <= lattice * 1.4, and checks squared distance before sqrt).
+    # proves near <= lattice * 1.4, using hypot for exact IEEE boundary parity).
     thresh = lattice * 1.4
-    thresh_sq = thresh * thresh
-    near_sq = None
+    near = None
     for i, a in enumerate(pads):
         ax, ay = a.global_x, a.global_y
         for b in pads[i + 1:]:
-            dx = ax - b.global_x
-            dy = ay - b.global_y
-            d2 = dx * dx + dy * dy
-            if d2 > 1e-12:
-                if d2 <= thresh_sq:
+            d = _math.hypot(ax - b.global_x, ay - b.global_y)
+            if d > 1e-6:
+                if d <= thresh:
                     return None
-                if near_sq is None or d2 < near_sq:
-                    near_sq = d2
-    if near_sq is None:
+                if near is None or d < near:
+                    near = d
+    if near is None:
         return None
-    near = _math.sqrt(near_sq)
     # A ball grid fills its lattice; a staggered lattice is a checkerboard, so
     # its nearest neighbour is ~sqrt(2)x or 2x the lattice step and most cells
     # are empty. Require BOTH signals so a sparse-but-true BGA (depopulated
@@ -246,7 +255,11 @@ def detect_true_bga_pitch(footprint) -> Optional[float]:
     if footprint is None:
         return None
     pads = getattr(footprint, 'pads', None) or ()
-    smd = [p for p in pads if not getattr(p, 'drill', 0)]
+    smd = [
+        p for p in pads
+        if not getattr(p, 'drill', 0)
+        and any(l.endswith('.Cu') for l in (getattr(p, 'layers', None) or ()))
+    ]
     if len(smd) < 16:
         return None
     g = analyze_bga_grid(footprint)

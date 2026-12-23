@@ -1925,10 +1925,7 @@ impl GridSearch {
                         .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
                     if let Some(bt) = cur_bga_col_tile {
                         let bc = bt[p_slot];
-                        if bc.cost > 0
-                            && bc.owner_net != bga_exempt_net
-                            && cur_layer_u != (bc.pad_layer as usize)
-                        {
+                        if bc.applies(bga_exempt_net, cur_layer_u) {
                             lp = lp.max(bc.cost);
                         }
                     }
@@ -3743,10 +3740,7 @@ impl GridRouter {
                             let mut lp = cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
                             if let Some(bt) = cur_bga_col_tile {
                                 let bc = bt[p_slot];
-                                if bc.cost > 0
-                                    && bc.owner_net != bga_exempt_net
-                                    && cur_layer_u != (bc.pad_layer as usize)
-                                {
+                                if bc.applies(bga_exempt_net, cur_layer_u) {
                                     lp = lp.max(bc.cost);
                                 }
                             }

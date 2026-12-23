@@ -1052,22 +1052,27 @@ def generate_underpad_escape(footprint: Footprint,
     # segment loop below). This lets the under-pad pass run AFTER diff pairs (or
     # anything else) were fanned first - it fills in only the remaining balls and
     # routes clear of the existing fanout.
-    # Per-pad already-fanned detection: only skip a specific ball that already
-    # has matching-layer same-net copper (segment endpoint or via) touching it.
-    # Previously fanned_net_ids skipped ALL sibling balls of a multi-ball net
-    # whenever any single ball had copper, silently starving bare power/rail
-    # siblings (e.g. rp2350 U2.B6/F7, logicbone VCCAUX/GND).
-    TOL = 0.05
+    # Per-pad already-fanned detection keyed by exact pad identity (`id(p)`):
+    # uses actual board copper stack, via span layers, and `endpoint_reaches_pad`
+    # (honoring off-center contact & unflashed layers) so a front-side pad never
+    # suppresses a coincident back-side pad, and one fanned ball of a multi-ball
+    # net never starves bare sibling rail balls (e.g. rp2350 U2.B6/F7).
+    from connectivity import endpoint_reaches_pad as _ep_reaches_pad, via_copper_layers as _via_cu_layers
+    _board_cu_layers = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or layers
+    )
     bga_pad_entries = {}
     for p in fp_pads:
         if only_pad_keys is None and not is_plane(p) and not is_nc(p):
-            _pl = set(getattr(p, 'layers', None) or ())
-            if 'F&B.Cu' in _pl:
-                _pl.update(('F.Cu', 'B.Cu'))
-            _all_cu = ('*.Cu' in _pl) or (not _pl)
+            _reach_pad = max(
+                float(getattr(p, 'size_x', 0.0) or 0.0),
+                float(getattr(p, 'size_y', 0.0) or 0.0),
+                float(getattr(p, 'drill', 0.0) or 0.0),
+            ) * 0.5 + 0.05
             bga_pad_entries.setdefault(p.net_id, []).append(
-                ((p.global_x, p.global_y), _pl, _all_cu))
-    fanned_pad_keys = set()
+                (id(p), p, p.global_x, p.global_y, _reach_pad))
+    fanned_pad_ids = set()
     fanned_net_ids = set()
     if bga_pad_entries:
         for s in pcb_data.segments:
@@ -1076,16 +1081,21 @@ def generate_underpad_escape(footprint: Footprint,
             if not entries:
                 continue
             sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
-            slayer = s.layer
-            for (pkey, _pl, _all_cu) in entries:
-                if pkey in fanned_pad_keys:
+            s_rad = max(float(getattr(s, 'width', 0.0) or 0.0), 0.0) * 0.5
+            s_layers = (s.layer,)
+            for (pid, p, px, py, pr) in entries:
+                if pid in fanned_pad_ids:
                     continue
-                if not _all_cu and slayer not in _pl:
-                    continue
-                px, py = pkey
-                if ((abs(sx - px) < TOL and abs(sy - py) < TOL)
-                        or (abs(ex - px) < TOL and abs(ey - py) < TOL)):
-                    fanned_pad_keys.add(pkey)
+                lim = pr + s_rad
+                hit = False
+                if abs(sx - px) <= lim and abs(sy - py) <= lim:
+                    if _ep_reaches_pad(sx, sy, s_rad, s_layers, p, unflashed_hole_only=True):
+                        hit = True
+                if not hit and abs(ex - px) <= lim and abs(ey - py) <= lim:
+                    if _ep_reaches_pad(ex, ey, s_rad, s_layers, p, unflashed_hole_only=True):
+                        hit = True
+                if hit:
+                    fanned_pad_ids.add(pid)
                     fanned_net_ids.add(snid)
         for v in (pcb_data.vias or ()):
             vnid = v.net_id
@@ -1093,17 +1103,18 @@ def generate_underpad_escape(footprint: Footprint,
             if not entries:
                 continue
             vx, vy = v.x, v.y
-            vlayers = getattr(v, 'layers', None) or ('F.Cu', 'B.Cu')
-            _is_thru = ('F.Cu' in vlayers and 'B.Cu' in vlayers)
-            for (pkey, _pl, _all_cu) in entries:
-                if pkey in fanned_pad_keys:
+            v_rad = max(float(getattr(v, 'size', 0.0) or 0.0), 0.0) * 0.5
+            v_layers = None
+            for (pid, p, px, py, pr) in entries:
+                if pid in fanned_pad_ids:
                     continue
-                if not _all_cu and not _is_thru and not any(vl in _pl for vl in vlayers):
-                    continue
-                px, py = pkey
-                if abs(vx - px) < TOL and abs(vy - py) < TOL:
-                    fanned_pad_keys.add(pkey)
-                    fanned_net_ids.add(vnid)
+                lim = pr + v_rad
+                if abs(vx - px) <= lim and abs(vy - py) <= lim:
+                    if v_layers is None:
+                        v_layers = _via_cu_layers(v, _board_cu_layers)
+                    if v_layers and _ep_reaches_pad(vx, vy, v_rad, v_layers, p, unflashed_hole_only=True):
+                        fanned_pad_ids.add(pid)
+                        fanned_net_ids.add(vnid)
 
     plane_pads = [p for p in fp_pads if is_plane(p)]
     # only_pad_keys (issue #129 escape priority): when given, membership is
@@ -1115,12 +1126,20 @@ def generate_underpad_escape(footprint: Footprint,
                    and (net_filter_fn is None or net_filter_fn(p.net_name))
                    and ((p.global_x, p.global_y) in only_pad_keys
                         if only_pad_keys is not None
-                        else (p.global_x, p.global_y) not in fanned_pad_keys)]
+                        else id(p) not in fanned_pad_ids)]
 
-    # Early exit before allocating occupancy grids when nothing is eligible.
-    _has_plane_drops = bool(
-        plane_drop_nets and any(p.net_id in plane_drop_nets for p in plane_pads))
-    if not signal_pads and not _has_plane_drops and not joint:
+    # Compute eligible plane-drop pads ONCE using the exact downstream predicate
+    # so the early bailout never skips balls the drop pass would handle.
+    _sig_ids = {id(p) for p in signal_pads}
+    eligible_drop_pads = (
+        [p for p in fp_pads
+         if p.net_id in plane_drop_nets
+         and not (p.drill and p.drill > 0)  # TH barrels already span all layers
+         and id(p) not in _sig_ids
+         and board_net_counts[p.net_id] >= 2]
+        if plane_drop_nets else []
+    )
+    if not signal_pads and not eligible_drop_pads and not joint:
         return [], [], []
 
     _ref = getattr(footprint, 'reference', '?')
@@ -3966,12 +3985,7 @@ def generate_underpad_escape(footprint: Footprint,
     # placed while the under-package space is still claimable. Runs after every
     # signal phase so signals keep first claim (the measured F-plan ordering).
     if plane_drop_nets:
-        _sig_ids = {id(p) for p in signal_pads}
-        drop_pads = [p for p in fp_pads
-                     if p.net_id in plane_drop_nets
-                     and not (p.drill and p.drill > 0)  # TH barrels already span all layers
-                     and id(p) not in _sig_ids
-                     and board_net_counts[p.net_id] >= 2]
+        drop_pads = list(eligible_drop_pads)
         drop_pads.sort(key=depth, reverse=True)
         # Existing same-net connections (re-runs, prior taps): a via whose ring
         # overlaps the pad copper, or a track endpoint on the pad, means this

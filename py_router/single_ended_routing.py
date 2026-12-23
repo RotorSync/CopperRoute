@@ -4404,9 +4404,20 @@ def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
     when phase-3 in-flight copper is pending: pending copper changes
     placement legality WITHOUT an epoch bump, so a failure under inflight
     state must not be trusted later."""
-    from plane_pad_tap import inflight_copper_dicts
+    from plane_pad_tap import inflight_copper_dicts, _ITEM_MARGIN as _TAP_ITEM_MARGIN
     _iv, _isg = inflight_copper_dicts(pcb_data)
-    _inflight = bool(_iv) or bool(_isg)
+    _near_snv = False
+    if same_net_inprogress_vias and pad_obj is not None:
+        _esc_r = max(0.0, env_knobs.ESCAPE_STUB_RADIUS)
+        _win_lim = (_esc_r + max(getattr(pad_obj, 'size_x', 0.0), getattr(pad_obj, 'size_y', 0.0)) * 0.5
+                    + config.via_size + config.clearance + 2.0 * config.grid_step
+                    + _TAP_ITEM_MARGIN + 0.5)
+        _px0, _py0 = pad_obj.global_x, pad_obj.global_y
+        for _v in same_net_inprogress_vias:
+            if abs(_v.x - _px0) <= _win_lim and abs(_v.y - _py0) <= _win_lim:
+                _near_snv = True
+                break
+    _inflight = bool(_iv) or bool(_isg) or _near_snv
     _memo = None
     if not _inflight:
         _memo = getattr(pcb_data, '_via_place_fail_memo', None)
@@ -4720,9 +4731,13 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
         # inflight_vias, avoiding silent suppression of _via_unblock_blame on
         # multi-ball power/signal nets). For non-BGA pads, keep the legacy gate
         # so QFN/resistor-network pads do not trigger unnecessary multipoint rips.
+        # Separate failure-memo caching from blocker attribution: pending
+        # same-net in-progress vias can be rolled back later, so NEVER memoise
+        # a failure when ANY in-flight or pending same-net copper participated.
+        if not (inflight_vias or inflight_segments):
+            cache.add(key)
         _allow_blame = (not _has_transient_inflight) if _is_bga_ball else (not (inflight_vias or inflight_segments))
         if _allow_blame:
-            cache.add(key)
             # #331 item 3 (#189): name the committed copper that boxed this
             # pad. The A* frontier never reaches copper directly under the
             # pad (the ottercast SDC0_D3 In1 trace), so frontier attribution
@@ -4735,34 +4750,34 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 net_id, protected_net_ids={0}, quiet=True)
             if blocker is not None:
                 _blamers.add(blocker)
-            # For boxed 2D BGA balls, also collect EVERY foreign track/via net
-            # intruding on the smallest allowed via-in-pad disk at pad center
-            # (inner-layer tracks passing directly over a boxed BGA ball often
-            # come in pairs on two layers; blaming only one makes N=1 fail and
-            # hides the second from N=2).
+            # For boxed 2D BGA balls, also collect EVERY foreign copper track/via
+            # intruding on the smallest actually-attempted via-in-pad rung at pad
+            # center using that rung's exact per-layer / pairwise / stack rules.
             if _is_bga_ball and via_pairs:
+                from plane_pad_tap import fine_tap_configs as _fine_tap_cfgs
                 _min_vd, _min_dr = min(via_pairs, key=lambda p: p[0])
                 _min_vd, _min_dr = _pure_clamped_via(_min_vd, _min_dr)
+                _via_cfg = replace(config, via_size=_min_vd, via_drill=_min_dr,
+                                   board_edge_clearance=_edge_eff)
+                _att_list = list(_fine_tap_cfgs(_via_cfg, pad_obj, pcb_data))
+                _att_cfg = _att_list[-1] if _att_list else _via_cfg
                 _vr = _min_vd / 2.0
                 _hr = _min_dr / 2.0
                 _px, _py = pad_obj.global_x, pad_obj.global_y
-                _clr_b = float(config.clearance)
-                try:
-                    from plane_pad_tap import fab_floor_clearance_track
-                    _fclr, _ = fab_floor_clearance_track(pcb_data)
-                    _clr_b = min(_clr_b, float(_fclr))
-                except Exception:
-                    pass
-                _r_floors = config.rule_floors(net_id)
-                _clr_b = max(_clr_b, float(_r_floors.get('clearance', 0.0) or 0.0))
-                _h2h_b = float(getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0)
-                _ncl_b = getattr(config, 'net_clearances', None) or {}
+                _h2h_b = float(getattr(_att_cfg, 'hole_to_hole_clearance', 0.0) or 0.0)
+                _copper_set = set(
+                    getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+                    or layer_names
+                )
                 for _s in (pcb_data.segments or ()):
                     _snid = _s.net_id
                     if _snid == 0 or _snid == net_id or _snid in _blamers:
                         continue
-                    _sw = (_s.width if getattr(_s, 'width', 0) > 0 else config.track_width) / 2.0
-                    _sclr = max(_clr_b, float(_ncl_b.get(_snid, 0.0) or 0.0))
+                    _slayer = getattr(_s, 'layer', None)
+                    if _slayer not in _copper_set:
+                        continue
+                    _sw = (_s.width if getattr(_s, 'width', 0) > 0 else _att_cfg.track_width) / 2.0
+                    _sclr = _att_cfg.pair_clearance(net_id, _snid, layer=_slayer, kind='layer')
                     _req = _vr + _sw + _sclr + 1e-6
                     if (max(_s.start_x, _s.end_x) + _req < _px
                             or min(_s.start_x, _s.end_x) - _req > _px
@@ -4787,8 +4802,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                     _vnid = _v.net_id
                     if _vnid == 0 or _vnid == net_id or _vnid in _blamers:
                         continue
-                    _vclr = max(_clr_b, float(_ncl_b.get(_vnid, 0.0) or 0.0))
-                    _req_c = _vr + (getattr(_v, 'size', 0) or config.via_size) / 2.0 + _vclr + 1e-6
+                    _vclr = _att_cfg.pair_clearance(net_id, _vnid, kind='stack')
+                    _req_c = _vr + (getattr(_v, 'size', 0) or _att_cfg.via_size) / 2.0 + _vclr + 1e-6
                     _req_h = (_hr + (getattr(_v, 'drill', 0) or 0.0) / 2.0 + _h2h_b + 1e-6) if _h2h_b > 0 else 0.0
                     _req = max(_req_c, _req_h)
                     if abs(_v.x - _px) <= _req and abs(_v.y - _py) <= _req:

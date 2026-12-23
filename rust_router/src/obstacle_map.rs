@@ -3,8 +3,75 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use pyo3::exceptions::PyValueError;
+use std::mem::align_of;
 use pyo3::prelude::*;
-use numpy::PyReadonlyArray2;
+use pyo3::types::PyAny;
+use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
+use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
+
+#[inline(always)]
+fn is_strictly_aligned_c_i32(untyped: &Bound<'_, PyUntypedArray>) -> bool {
+    let ptr = untyped.as_array_ptr();
+    let (flags, data) = unsafe { ((*ptr).flags, (*ptr).data as usize) };
+    (flags & NPY_ARRAY_ALIGNED) != 0
+        && (flags & NPY_ARRAY_C_CONTIGUOUS) != 0
+        && (data % align_of::<i32>()) == 0
+}
+
+/// Validate and normalize `obj` into a strictly pointer-aligned C-contiguous
+/// 2D `int32` NumPy array with exactly `expected_cols` columns. Returns
+/// `Ok(None)` for empty `(0, expected_cols)` arrays without constructing an
+/// unaligned typed view. Rejects wrong ndim/ncols or non-convertible inputs
+/// with `ValueError`.
+fn as_aligned_c_i32_2d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_cols: usize,
+) -> PyResult<Option<PyReadonlyArray2<'py, i32>>> {
+    if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
+        if untyped.ndim() != 2 || untyped.shape()[1] != expected_cols {
+            return Err(PyValueError::new_err(format!(
+                "{name}: expected shape (N, {expected_cols})"
+            )));
+        }
+        if untyped.shape()[0] == 0 {
+            return Ok(None);
+        }
+        if is_strictly_aligned_c_i32(untyped) {
+            if let Ok(typed) = obj.downcast::<PyArray2<i32>>() {
+                return Ok(Some(typed.readonly()));
+            }
+        }
+    }
+    let np = py.import("numpy")?;
+    let arr = np.call_method1("require", (obj, np.getattr("int32")?, ("C", "A")))?;
+    let untyped = arr
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 2D int32 array")))?;
+    if untyped.ndim() != 2 || untyped.shape()[1] != expected_cols {
+        return Err(PyValueError::new_err(format!(
+            "{name}: expected shape (N, {expected_cols})"
+        )));
+    }
+    if untyped.shape()[0] == 0 {
+        return Ok(None);
+    }
+    let arr_owned = if is_strictly_aligned_c_i32(untyped) {
+        arr
+    } else {
+        arr.call_method0("copy")?
+    };
+    let typed = arr_owned
+        .downcast::<PyArray2<i32>>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 2D int32 array")))?;
+    if !is_strictly_aligned_c_i32(typed.as_untyped()) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: unable to materialize aligned int32 array"
+        )));
+    }
+    Ok(Some(typed.readonly()))
+}
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::types::{pack_xy, unpack_xy};
@@ -947,6 +1014,30 @@ impl TiledRefCount {
         });
     }
 
+    /// Clamp every occupied cell (`count > 0`) to refcount 1 and clear overflows.
+    /// Ensures template-cloned per-net via rungs match the cold `copy_via_rung_from`
+    /// 1-ref-per-occupied-cell contract identically.
+    pub fn normalize_counts_to_one(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        for tile in &mut self.tiles {
+            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) == 0 {
+                continue;
+            }
+            for word_i in 0..4usize {
+                let mut m = tile.mask[word_i];
+                let base = word_i << 6;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    tile.counts[base + b] = 1;
+                }
+            }
+        }
+        self.overflow_counts.clear();
+    }
+
     /// Decrement vertical column span `(gx, lo..=hi)` in-tile (zero hashing per row).
     #[inline]
     pub fn remove_span(&mut self, gx: i32, lo: i32, hi: i32) {
@@ -1538,7 +1629,27 @@ impl ProximityField {
 pub(crate) struct BgaColCell {
     pub cost: i32,
     pub owner_net: i32,
+    pub owner_net2: i32,
     pub pad_layer: u8,
+    pub pad_layer2: u8,
+}
+
+impl BgaColCell {
+    #[inline(always)]
+    pub fn applies(&self, exempt_net: i32, layer: usize) -> bool {
+        if self.cost <= 0 {
+            return false;
+        }
+        if self.owner_net != 0
+            && self.owner_net != exempt_net
+            && layer != (self.pad_layer as usize)
+        {
+            return true;
+        }
+        self.owner_net2 != 0
+            && self.owner_net2 != exempt_net
+            && layer != (self.pad_layer2 as usize)
+    }
 }
 
 /// 16x16 tiled map matching `PROX_TILE_BITS`/`PROX_TILE_CELLS` so A* can hoist
@@ -1578,15 +1689,36 @@ impl TiledBgaColMap {
     }
 
     #[inline]
-    pub fn set_if_empty(&mut self, gx: i32, gy: i32, cost: i32, owner_net: i32, pad_layer: u8) {
-        if cost <= 0 {
+    pub fn insert_ball(&mut self, gx: i32, gy: i32, cost: i32, owner_net: i32, pad_layer: u8) {
+        if cost <= 0 || owner_net == 0 {
             return;
         }
         let t = self.ensure_tile(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS);
         let slot = (((gy & PROX_TILE_MASK) << PROX_TILE_BITS) | (gx & PROX_TILE_MASK)) as usize;
-        if self.tiles[t][slot].cost == 0 {
-            self.tiles[t][slot] = BgaColCell { cost, owner_net, pad_layer };
+        let cell = &mut self.tiles[t][slot];
+        if cell.cost == 0 {
+            *cell = BgaColCell {
+                cost,
+                owner_net,
+                owner_net2: 0,
+                pad_layer,
+                pad_layer2: 0,
+            };
             self.len += 1;
+        } else if cell.owner_net == owner_net && cell.pad_layer == pad_layer {
+            if cost > cell.cost {
+                cell.cost = cost;
+            }
+        } else if cell.owner_net2 == 0 {
+            cell.owner_net2 = owner_net;
+            cell.pad_layer2 = pad_layer;
+            if cost > cell.cost {
+                cell.cost = cost;
+            }
+        } else if cell.owner_net2 == owner_net && cell.pad_layer2 == pad_layer {
+            if cost > cell.cost {
+                cell.cost = cost;
+            }
         }
     }
 
@@ -2205,61 +2337,67 @@ impl GridObstacleMap {
         }
     }
 
-    /// SPAN form of add_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
-    pub fn add_blocked_via_spans_rung_batch(&mut self, rung: usize, spans: PyReadonlyArray2<i32>) {
+    /// Normalize every occupied cell in `rung` to refcount 1.
+    pub fn normalize_via_rung_counts(&mut self, rung: usize) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if rung == 0 {
-            self.add_blocked_via_spans_batch(spans);
-            return;
-        }
-        let arr = spans.as_array();
-        if arr.nrows() == 0 {
-            return;
-        }
-        let m = self.rung_map_mut(rung);
-        if let Some(sl) = arr.as_slice() {
-            if arr.ncols() == 3 {
-                m.add_spans_slice(sl);
-                return;
-            }
-        }
-        for row in arr.rows() {
-            if row[2] >= row[1] {
-                m.add_span(row[0], row[1], row[2]);
-            }
+            self.blocked_vias.normalize_counts_to_one();
+        } else if let Some(m) = self.blocked_vias_rungs.get_mut(rung - 1) {
+            m.normalize_counts_to_one();
         }
     }
 
-    /// SPAN form of remove_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
-    pub fn remove_blocked_via_spans_rung_batch(&mut self, rung: usize, spans: PyReadonlyArray2<i32>) {
+    /// SPAN form of add_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
+    pub fn add_blocked_via_spans_rung_batch(
+        &mut self,
+        py: Python<'_>,
+        rung: usize,
+        spans: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let Some(ro) = as_aligned_c_i32_2d(py, spans, "add_blocked_via_spans_rung_batch", 3)? else {
+            return Ok(());
+        };
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if rung == 0 {
-            self.remove_blocked_via_spans_batch(spans);
-            return;
-        }
-        let arr = spans.as_array();
-        if arr.nrows() == 0 {
-            return;
-        }
-        if rung > self.blocked_vias_rungs.len() {
-            return;
-        }
-        let m = &mut self.blocked_vias_rungs[rung - 1];
-        if let Some(sl) = arr.as_slice() {
-            if arr.ncols() == 3 {
-                for c in sl.chunks_exact(3) {
-                    if c[2] >= c[1] {
-                        m.remove_span(c[0], c[1], c[2]);
-                    }
-                }
-                return;
+        let sl = ro.as_slice().map_err(|_| {
+            PyValueError::new_err("add_blocked_via_spans_rung_batch: expected contiguous int32 spans")
+        })?;
+        let m = if rung == 0 {
+            &mut self.blocked_vias
+        } else {
+            self.rung_map_mut(rung)
+        };
+        m.add_spans_slice(sl);
+        Ok(())
+    }
+
+    /// SPAN form of remove_blocked_vias_rung_batch (shape: N x 3: gx, y_lo, y_hi).
+    pub fn remove_blocked_via_spans_rung_batch(
+        &mut self,
+        py: Python<'_>,
+        rung: usize,
+        spans: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let Some(ro) = as_aligned_c_i32_2d(py, spans, "remove_blocked_via_spans_rung_batch", 3)? else {
+            return Ok(());
+        };
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let sl = ro.as_slice().map_err(|_| {
+            PyValueError::new_err("remove_blocked_via_spans_rung_batch: expected contiguous int32 spans")
+        })?;
+        let m = if rung == 0 {
+            &mut self.blocked_vias
+        } else {
+            if rung > self.blocked_vias_rungs.len() {
+                return Ok(());
+            }
+            &mut self.blocked_vias_rungs[rung - 1]
+        };
+        for c in sl.chunks_exact(3) {
+            if c[2] >= c[1] {
+                m.remove_span(c[0], c[1], c[2]);
             }
         }
-        for row in arr.rows() {
-            if row[2] >= row[1] {
-                m.remove_span(row[0], row[1], row[2]);
-            }
-        }
+        Ok(())
     }
 
     /// Every dynamically blocked via cell at `rung` as a list of (gx, gy) --
@@ -2889,8 +3027,7 @@ impl GridObstacleMap {
     /// so Python handles `#908` own-pad lifts identically.
     /// Atomic: pre-validates ALL segment & via capsule boxes before writing a single cell.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets, via_only=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
     pub fn stamp_segments_direct(
         &mut self,
         py: Python<'_>,
@@ -2910,386 +3047,53 @@ impl GridObstacleMap {
         grid_step: f64,
         tie_eps: f64,
         has_own_pad_nets: bool,
-        via_only: bool,
     ) -> PyResult<Vec<usize>> {
-        let seg_list = segs.downcast::<pyo3::types::PyList>()?;
-        let lp = seg_list.as_ptr();
-        let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        if reserve_widths.len() < layer_names.len() || track_widths.len() < layer_names.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "reserve_widths and track_widths must match layer_names length",
-            ));
-        }
-        if !(grid_step.is_finite()
-            && grid_step > 0.0
-            && (1.0 / grid_step).is_finite()
-            && tie_eps.is_finite()
-            && base_clearance.is_finite()
-            && effective_clearance.is_finite()
-            && extra_clearance.is_finite()
-            && via_size.is_finite()
-            && fallback_track_width.is_finite())
-        {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "stamp_segments_direct: non-finite scalar parameter or grid_step <= 0",
-            ));
-        }
-        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
-        let mut layer_idx_map: FxHashMap<String, usize> = FxHashMap::default();
-        for (i, name) in layer_names.iter().enumerate() {
-            layer_idx_map.entry(name.clone()).or_insert(i);
-        }
-        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
-            return Ok((0..n).collect());
-        };
-        let lc_by_name = lc_opt.unwrap_or_default();
-        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
-            return Ok((0..n).collect());
-        };
-        let nc_map = nc_opt.unwrap_or_default();
-        let Some(tc_opt) = crate::extract_i64_f64_dict_exact(track_clearances)? else {
-            return Ok((0..n).collect());
-        };
-        let tc_map = tc_opt.unwrap_or_default();
-
-        let k_nid = pyo3::intern!(py, "net_id").as_ptr();
-        let k_l = pyo3::intern!(py, "layer").as_ptr();
-        let k_sx = pyo3::intern!(py, "start_x").as_ptr();
-        let k_sy = pyo3::intern!(py, "start_y").as_ptr();
-        let k_ex = pyo3::intern!(py, "end_x").as_ptr();
-        let k_ey = pyo3::intern!(py, "end_y").as_ptr();
-        let k_w = pyo3::intern!(py, "width").as_ptr();
-        let k_g = pyo3::intern!(py, "graphic").as_ptr();
-        let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
-
-        // Layer string pointer cache (exact pinned PyUnicode -> (Option<usize>, bool is_cu, Option<f64> layer_clr))
-        let mut lcache: Vec<(crate::OwnedPyRef, Option<usize>, bool, Option<f64>)> = Vec::with_capacity(16);
-        let mut last_lptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
-        let mut last_linfo: (Option<usize>, bool, Option<f64>) = (None, false, None);
-
-        let num_layers = self.num_layers;
-        let mut skipped: Vec<usize> = Vec::new();
-
-        struct SegWork {
-            x1: f64,
-            y1: f64,
-            x2: f64,
-            y2: f64,
-            em: f64,
-            vb: f64,
-            li: i32, // -1 if non-routing .Cu layer (via block only)
-        }
-        let mut work: Vec<SegWork> = Vec::with_capacity(n);
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-
-        unsafe {
-            for i in 0..n {
-                let Some(item_ref) = crate::OwnedPyRef::borrow_from_list(lp, i as pyo3::ffi::Py_ssize_t) else {
-                    return Err(PyErr::fetch(py));
-                };
-                let item = item_ref.as_ptr();
-
-                let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
-                if nid_obj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let nid = pyo3::ffi::PyLong_AsLongLong(nid_obj);
-                pyo3::ffi::Py_DECREF(nid_obj);
-                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-
-                if has_own_pad_nets {
-                    let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
-                    let is_g = if g_obj.is_null() {
-                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                            pyo3::ffi::PyErr_Clear();
-                            false
-                        } else {
-                            return Err(PyErr::fetch(py));
-                        }
-                    } else {
-                        let rc = pyo3::ffi::PyObject_IsTrue(g_obj);
-                        pyo3::ffi::Py_DECREF(g_obj);
-                        if rc < 0 {
-                            return Err(PyErr::fetch(py));
-                        }
-                        rc > 0
-                    };
-                    if is_g {
-                        let or_obj = pyo3::ffi::PyObject_GetAttr(item, k_or);
-                        let has_or = if or_obj.is_null() {
-                            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                                pyo3::ffi::PyErr_Clear();
-                                false
-                            } else {
-                                return Err(PyErr::fetch(py));
-                            }
-                        } else {
-                            let rc = pyo3::ffi::PyObject_IsTrue(or_obj);
-                            pyo3::ffi::Py_DECREF(or_obj);
-                            if rc < 0 {
-                                return Err(PyErr::fetch(py));
-                            }
-                            rc > 0
-                        };
-                        if has_or {
-                            skipped.push(i);
-                            continue;
-                        }
-                    }
-                }
-                if excl.contains(&nid) {
-                    continue;
-                }
-
-                let lobj = pyo3::ffi::PyObject_GetAttr(item, k_l);
-                if lobj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let (li_opt, is_cu, lclr_opt) = if lobj == last_lptr {
-                    pyo3::ffi::Py_DECREF(lobj);
-                    last_linfo
-                } else {
-                    let mut hit = None;
-                    for (pinned, li, cu, lc) in &lcache {
-                        if pinned.as_ptr() == lobj {
-                            hit = Some((*li, *cu, *lc));
-                            break;
-                        }
-                    }
-                    if let Some(info) = hit {
-                        pyo3::ffi::Py_DECREF(lobj);
-                        last_lptr = lobj;
-                        last_linfo = info;
-                        info
-                    } else {
-                        let b = Bound::from_owned_ptr(py, lobj);
-                        let lname: String = b.extract()?;
-                        let info = (
-                            layer_idx_map.get(&lname).copied(),
-                            lname.ends_with(".Cu"),
-                            lc_by_name.get(&lname).copied(),
-                        );
-                        if lcache.len() < 24 && pyo3::ffi::PyUnicode_CheckExact(b.as_ptr()) != 0 {
-                            let raw = b.into_ptr();
-                            last_lptr = raw;
-                            last_linfo = info;
-                            lcache.push((crate::OwnedPyRef(raw), info.0, info.1, info.2));
-                        }
-                        info
-                    }
-                };
-                if li_opt.is_none() && !is_cu {
-                    continue;
-                }
-
-                let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, attr);
-                    if o.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    let v = pyo3::ffi::PyFloat_AsDouble(o);
-                    pyo3::ffi::Py_DECREF(o);
-                    if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    Ok(v)
-                };
-                let x1 = get_f64(k_sx)?;
-                let y1 = get_f64(k_sy)?;
-                let x2 = get_f64(k_ex)?;
-                let y2 = get_f64(k_ey)?;
-                let w_raw = {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, k_w);
-                    if o.is_null() {
-                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                            pyo3::ffi::PyErr_Clear();
-                            0.0
-                        } else {
-                            return Err(PyErr::fetch(py));
-                        }
-                    } else {
-                        let v = pyo3::ffi::PyFloat_AsDouble(o);
-                        pyo3::ffi::Py_DECREF(o);
-                        if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                            return Err(PyErr::fetch(py));
-                        }
-                        v
-                    }
-                };
-
-                let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
-                let seg_clr = lclr_opt.unwrap_or(obs_clr);
-                if let Some(li) = li_opt {
-                    if li >= num_layers {
-                        continue;
-                    }
-                    let rw = reserve_widths[li];
-                    let sw = if w_raw > 0.0 { w_raw } else { track_widths[li] };
-                    let trk_clr = seg_clr.max(tc_map.get(&nid).copied().unwrap_or(0.0));
-                    let em = rw * 0.5 + sw * 0.5 + trk_clr + extra_clearance;
-                    let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
-                    // Validate BOTH track & via capsule boxes BEFORE any mutation!
-                    if let Some((gx0, gy0, gx1, gy1)) = crate::geometry_kernels::validate_capsule_box(
-                        x1, y1, x2, y2, em, grid_step, tie_eps,
-                    )? {
-                        if gx0 < min_x { min_x = gx0; }
-                        if gx1 > max_x { max_x = gx1; }
-                        if gy0 < min_y { min_y = gy0; }
-                        if gy1 > max_y { max_y = gy1; }
-                    }
-                    let _ = crate::geometry_kernels::validate_capsule_box(
-                        x1, y1, x2, y2, vb, grid_step, tie_eps,
-                    )?;
-                    work.push(SegWork { x1, y1, x2, y2, em, vb, li: li as i32 });
-                } else {
-                    let sw = if w_raw > 0.0 { w_raw } else { fallback_track_width };
-                    let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
-                    let _ = crate::geometry_kernels::validate_capsule_box(
-                        x1, y1, x2, y2, vb, grid_step, tie_eps,
-                    )?;
-                    work.push(SegWork { x1, y1, x2, y2, em: 0.0, vb, li: -1 });
-                }
-            }
-        }
-
-        // All inputs and capsule boxes validated: commit atomically.
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if !via_only && min_x <= max_x {
-            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
-        }
-        let bm = &mut self.blocked_bitmap;
-        let bm_min_x = bm.min_x;
-        let bm_min_y = bm.min_y;
-        let bm_w = bm.width as u32;
-        let bm_h = bm.height as u32;
-        let bm_rw = bm.row_words;
-        let bm_wpl = bm.words_per_layer;
-
-        const MAX_SINGLE_CACHE_SPANS: usize = 8192;
-        struct SpanArenaCache {
-            map: FxHashMap<[u64; 7], (u32, u32)>,
-            arena: Vec<[i32; 3]>,
-            scratch: Vec<[i32; 3]>,
-        }
-        impl SpanArenaCache {
-            fn new() -> Self {
-                Self {
-                    map: FxHashMap::default(),
-                    arena: Vec::with_capacity(65536),
-                    scratch: Vec::with_capacity(256),
-                }
-            }
-            #[inline]
-            fn get_or_compute(
-                &mut self,
-                x1: f64, y1: f64, x2: f64, y2: f64,
-                margin: f64, grid_step: f64, tie_eps: f64,
-            ) -> PyResult<&[[i32; 3]]> {
-                if self.scratch.capacity() > 16384 {
-                    self.scratch = Vec::with_capacity(256);
-                }
-                let key = [
-                    x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
-                    margin.to_bits(), grid_step.to_bits(), tie_eps.to_bits(),
-                ];
-                if let Some(&(s, e)) = self.map.get(&key) {
-                    return Ok(&self.arena[s as usize..e as usize]);
-                }
-                self.scratch.clear();
-                crate::geometry_kernels::for_each_capsule_span(
-                    x1, y1, x2, y2, margin, grid_step, tie_eps,
-                    |gx, lo, hi| {
-                        self.scratch.push([gx, lo, hi]);
-                    },
-                )?;
-                if self.scratch.len() > MAX_SINGLE_CACHE_SPANS {
-                    // Huge single miss: serve from scratch without poisoning TLS arena.
-                    return Ok(&self.scratch);
-                }
-                if self.arena.len().saturating_add(self.scratch.len()) >= 1_000_000
-                    || self.arena.capacity() > 2_000_000
-                    || self.map.len() >= 131_072
-                {
-                    self.map = FxHashMap::default();
-                    self.arena = Vec::with_capacity(65536);
-                }
-                let start = self.arena.len() as u32;
-                self.arena.extend_from_slice(&self.scratch);
-                let end = self.arena.len() as u32;
-                self.map.insert(key, (start, end));
-                Ok(&self.arena[start as usize..end as usize])
-            }
-            fn trim_scratch(&mut self) {
-                if self.scratch.capacity() > 16384 {
-                    self.scratch = Vec::with_capacity(256);
-                }
-            }
-        }
-        thread_local! {
-            static CAPSULE_SPAN_ARENA: std::cell::RefCell<SpanArenaCache> =
-                std::cell::RefCell::new(SpanArenaCache::new());
-        }
-
-        CAPSULE_SPAN_ARENA.with(|cell| -> PyResult<()> {
-            let mut cache = cell.borrow_mut();
-            let has_dense = bm_w > 0 && bm_h > 0;
-            for w in &work {
-                if !via_only && w.li >= 0 {
-                    let li = w.li as usize;
-                    let spans = cache.get_or_compute(
-                        w.x1, w.y1, w.x2, w.y2, w.em, grid_step, tie_eps,
-                    )?;
-                    let bc = &mut self.blocked_cells[li];
-                    let layer_base = li * bm_wpl;
-                    for &[gx, lo, hi] in spans {
-                        let dx = gx.wrapping_sub(bm_min_x) as u32;
-                        let dlo = lo.wrapping_sub(bm_min_y) as u32;
-                        let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                        if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
-                            let col_base = layer_base + ((dx as usize) >> 6);
-                            let bit = 1u64 << (dx & 63);
-                            let bits = bm.bits.as_mut_slice();
-                            bc.add_span_notify(gx, lo, hi, |gy| {
-                                let dy = gy.wrapping_sub(bm_min_y) as usize;
-                                bits[col_base + dy * bm_rw] |= bit;
-                            });
-                        } else {
-                            bc.add_span_notify(gx, lo, hi, |gy| {
-                                bm.set_fast(gx, gy, li);
-                            });
-                        }
-                    }
-                }
-                let vspans = cache.get_or_compute(
-                    w.x1, w.y1, w.x2, w.y2, w.vb, grid_step, tie_eps,
-                )?;
-                let bv = &mut self.blocked_vias;
-                for &[gx, lo, hi] in vspans {
-                    bv.add_span(gx, lo, hi);
-                }
-            }
-            cache.trim_scratch();
-            Ok(())
-        })?;
-
-        Ok(skipped)
+        self.stamp_segments_direct_impl(
+            py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
+            fallback_track_width, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, track_clearances, extra_clearance,
+            via_size, grid_step, tie_eps, has_own_pad_nets, false,
+        )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
+    pub fn stamp_segments_via_only_direct(
+        &mut self,
+        py: Python<'_>,
+        segs: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        layer_names: Vec<String>,
+        reserve_widths: Vec<f64>,
+        track_widths: Vec<f64>,
+        fallback_track_width: f64,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        track_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        extra_clearance: f64,
+        via_size: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        has_own_pad_nets: bool,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_segments_direct_impl(
+            py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
+            fallback_track_width, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, track_clearances, extra_clearance,
+            via_size, grid_step, tie_eps, has_own_pad_nets, true,
+        )
+    }
+
+
 
     /// Direct Rust stamping of through-hole vias for `build_base_obstacle_map`,
     /// matching `_add_via_obstacle` bit-for-bit (`circle_offsets(ceil(r), r*r)`).
     /// Returns indices of any blind/buried vias (or all vias if `routing_layers`
     /// doesn't cover every map layer) for Python fallback.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, via_only=false))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
     pub fn stamp_vias_direct(
         &mut self,
         py: Python<'_>,
@@ -3306,337 +3110,43 @@ impl GridObstacleMap {
         extra_clearance: f64,
         diagonal_margin: f64,
         grid_step: f64,
-        via_only: bool,
     ) -> PyResult<Vec<usize>> {
-        let via_list = vias.downcast::<pyo3::types::PyList>()?;
-        let lp = via_list.as_ptr();
-        let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let num_layers = self.num_layers;
-        if routing_layers.len() != num_layers || reserve_widths.len() < num_layers {
-            return Ok((0..n).collect());
-        }
-        if !(grid_step.is_finite()
-            && grid_step > 0.0
-            && (1.0 / grid_step).is_finite()
-            && default_via_size.is_finite()
-            && base_clearance.is_finite()
-            && effective_clearance.is_finite()
-            && extra_clearance.is_finite()
-            && diagonal_margin.is_finite()
-            && diagonal_margin >= 0.0
-            && max_layer_clearance.map_or(true, |v| v.is_finite()))
-        {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "stamp_vias_direct: invalid scalar parameter (need finite, grid_step > 0, diagonal_margin >= 0)",
-            ));
-        }
-        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
-        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
-            return Ok((0..n).collect());
-        };
-        let lc_by_name = lc_opt.unwrap_or_default();
-        let mut lc_per_li: Vec<Option<f64>> = vec![None; num_layers];
-        for (li, lname) in routing_layers.iter().take(num_layers).enumerate() {
-            lc_per_li[li] = lc_by_name.get(lname).copied();
-        }
-        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
-            return Ok((0..n).collect());
-        };
-        let nc_map = nc_opt.unwrap_or_default();
-        let first_lay = routing_layers.first().cloned().unwrap_or_default();
-        let last_lay = routing_layers.last().cloned().unwrap_or_default();
-
-        let k_nid = pyo3::intern!(py, "net_id").as_ptr();
-        let k_x = pyo3::intern!(py, "x").as_ptr();
-        let k_y = pyo3::intern!(py, "y").as_ptr();
-        let k_sz = pyo3::intern!(py, "size").as_ptr();
-        let k_ls = pyo3::intern!(py, "layers").as_ptr();
-        let k_vt = pyo3::intern!(py, "via_type").as_ptr();
-
-        let mut skipped: Vec<usize> = Vec::new();
-        struct ViaWork {
-            gx: i64,
-            gy: i64,
-            off_cells: f64,
-            via_size: f64,
-            obs_clr: f64,
-            vr: f64,
-        }
-        let mut work: Vec<ViaWork> = Vec::with_capacity(n);
-        let mut min_x = i64::MAX;
-        let mut min_y = i64::MAX;
-        let mut max_x = i64::MIN;
-        let mut max_y = i64::MIN;
-        const MAX_VIA_RADIUS_CELLS: f64 = 100_000.0;
-
-        unsafe {
-            for i in 0..n {
-                let Some(item_ref) = crate::OwnedPyRef::borrow_from_list(lp, i as pyo3::ffi::Py_ssize_t) else {
-                    return Err(PyErr::fetch(py));
-                };
-                let item = item_ref.as_ptr();
-
-                let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
-                if nid_obj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let nid = pyo3::ffi::PyLong_AsLongLong(nid_obj);
-                pyo3::ffi::Py_DECREF(nid_obj);
-                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                if excl.contains(&nid) {
-                    continue;
-                }
-
-                // Check if via is standard through-hole covering all routing layers
-                let mut is_through = true;
-                let vt_obj = pyo3::ffi::PyObject_GetAttr(item, k_vt);
-                if !vt_obj.is_null() {
-                    let b = Bound::from_owned_ptr(py, vt_obj);
-                    if let Ok(vt_s) = b.extract::<String>() {
-                        if !vt_s.is_empty() && vt_s != "through" {
-                            is_through = false;
-                        }
-                    }
-                } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                    pyo3::ffi::PyErr_Clear();
-                } else {
-                    return Err(PyErr::fetch(py));
-                }
-                if is_through {
-                    let ls_obj = pyo3::ffi::PyObject_GetAttr(item, k_ls);
-                    if !ls_obj.is_null() {
-                        let b = Bound::from_owned_ptr(py, ls_obj);
-                        if let Ok(ls_v) = b.extract::<Vec<String>>() {
-                            if ls_v.len() == 1 {
-                                is_through = false;
-                            } else if ls_v.len() >= 2 {
-                                let a = &ls_v[0];
-                                let z = &ls_v[ls_v.len() - 1];
-                                let full_fb = (a == "F.Cu" && z == "B.Cu") || (a == "B.Cu" && z == "F.Cu");
-                                let full_rt = (a == &first_lay && z == &last_lay) || (a == &last_lay && z == &first_lay);
-                                if !full_fb && !full_rt {
-                                    is_through = false;
-                                }
-                            }
-                        }
-                    } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                        pyo3::ffi::PyErr_Clear();
-                    } else {
-                        return Err(PyErr::fetch(py));
-                    }
-                }
-                if !is_through {
-                    skipped.push(i);
-                    continue;
-                }
-
-                let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, attr);
-                    if o.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    let v = pyo3::ffi::PyFloat_AsDouble(o);
-                    pyo3::ffi::Py_DECREF(o);
-                    if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    Ok(v)
-                };
-                let vx = get_f64(k_x)?;
-                let vy = get_f64(k_y)?;
-                let vs_raw = {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, k_sz);
-                    if o.is_null() {
-                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                            pyo3::ffi::PyErr_Clear();
-                            0.0
-                        } else {
-                            return Err(PyErr::fetch(py));
-                        }
-                    } else {
-                        let v = pyo3::ffi::PyFloat_AsDouble(o);
-                        pyo3::ffi::Py_DECREF(o);
-                        if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                            return Err(PyErr::fetch(py));
-                        }
-                        v
-                    }
-                };
-                if !(vx.is_finite() && vy.is_finite() && vs_raw.is_finite()) {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "stamp_vias_direct: non-finite via coordinate or size",
-                    ));
-                }
-                let inv_step = 1.0 / grid_step;
-                let via_size = if vs_raw > 0.0 { vs_raw } else { default_via_size };
-                // Exact `* inv_step` matching `GridCoord.to_grid` (`round(x * inv_step)`).
-                let gx_f = (vx * inv_step).round_ties_even();
-                let gy_f = (vy * inv_step).round_ties_even();
-                if !(gx_f.is_finite()
-                    && gy_f.is_finite()
-                    && gx_f >= (i32::MIN as f64)
-                    && gx_f <= (i32::MAX as f64)
-                    && gy_f >= (i32::MIN as f64)
-                    && gy_f <= (i32::MAX as f64))
-                {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "stamp_vias_direct: via grid coordinate outside i32 range",
-                    ));
-                }
-                let gx = gx_f as i64;
-                let gy = gy_f as i64;
-                // Exact `/ grid_step` matching `_add_via_obstacle` (`hypot(...) / coord.grid_step`).
-                let off_cells = (vx - (gx as f64) * grid_step)
-                    .hypot(vy - (gy as f64) * grid_step)
-                    / grid_step;
-                let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
-                let mut max_exp_f = 1.0f64;
-                for li in 0..num_layers {
-                    let lclr = lc_per_li[li].unwrap_or(obs_clr);
-                    let dist = via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                    // Exact `* inv_step` matching `GridCoord.to_grid_dist_safe`.
-                    let e_f = (dist * inv_step).ceil().max(1.0);
-                    if !e_f.is_finite() || e_f > MAX_VIA_RADIUS_CELLS {
-                        return Err(pyo3::exceptions::PyValueError::new_err(
-                            "stamp_vias_direct: via track expansion exceeds allowed radius",
-                        ));
-                    }
-                    if e_f > max_exp_f { max_exp_f = e_f; }
-                }
-                let max_r_f = (max_exp_f + diagonal_margin + off_cells).ceil();
-                let stack_clr = match max_layer_clearance {
-                    Some(mlc) => obs_clr.max(mlc),
-                    None => obs_clr,
-                };
-                let vvg = ((via_size * 0.5 + default_via_size * 0.5 + stack_clr) * inv_step).max(1.0);
-                let vr = vvg + off_cells;
-                let vr_r_f = vr.ceil();
-                if !(max_r_f.is_finite()
-                    && vr_r_f.is_finite()
-                    && max_r_f <= MAX_VIA_RADIUS_CELLS
-                    && vr_r_f <= MAX_VIA_RADIUS_CELLS)
-                {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "stamp_vias_direct: via block radius exceeds allowed bound",
-                    ));
-                }
-                let max_r = max_r_f.max(0.0) as i64;
-                let vr_r = vr_r_f.max(0.0) as i64;
-                let reach = max_r.max(vr_r);
-                if gx - reach < (i32::MIN as i64)
-                    || gx + reach > (i32::MAX as i64)
-                    || gy - reach < (i32::MIN as i64)
-                    || gy + reach > (i32::MAX as i64)
-                {
-                    return Err(pyo3::exceptions::PyValueError::new_err(
-                        "stamp_vias_direct: via footprint overflows i32 bounds",
-                    ));
-                }
-                if gx - max_r < min_x { min_x = gx - max_r; }
-                if gx + max_r > max_x { max_x = gx + max_r; }
-                if gy - max_r < min_y { min_y = gy - max_r; }
-                if gy + max_r > max_y { max_y = gy + max_r; }
-                work.push(ViaWork { gx, gy, off_cells, via_size, obs_clr, vr });
-            }
-        }
-
-        // All vias validated: commit atomically.
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if !via_only && min_x <= max_x {
-            self.blocked_bitmap
-                .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
-        }
-        let bm = &mut self.blocked_bitmap;
-        let bm_min_x = bm.min_x;
-        let bm_min_y = bm.min_y;
-        let bm_w = bm.width as u32;
-        let bm_h = bm.height as u32;
-        let bm_rw = bm.row_words;
-        let bm_wpl = bm.words_per_layer;
-        let has_dense = bm_w > 0 && bm_h > 0;
-
-        // Exact disk-span helper matching `circle_offsets(ceil(r), r*r)`:
-        // (ex^2 + ey^2) as f64 <= r*r
-        let mut disk_spans: Vec<(i32, i32)> = Vec::with_capacity(64);
-        let fill_disk = |r: f64, out: &mut Vec<(i32, i32)>| {
-            out.clear();
-            if !r.is_finite() || r < 0.0 || r > MAX_VIA_RADIUS_CELLS {
-                return;
-            }
-            let br = r.ceil() as i32;
-            let r_sq = r * r;
-            for ex in -br..=br {
-                let ex_sq = (ex as i64) * (ex as i64);
-                let rem = r_sq - (ex_sq as f64);
-                if rem < 0.0 {
-                    continue;
-                }
-                let mut ey = (rem.sqrt().floor() as i32).min(br);
-                while ey < br && ((ex_sq + ((ey + 1) as i64) * ((ey + 1) as i64)) as f64) <= r_sq {
-                    ey += 1;
-                }
-                while ey >= 0 && ((ex_sq + (ey as i64) * (ey as i64)) as f64) > r_sq {
-                    ey -= 1;
-                }
-                if ey >= 0 {
-                    out.push((ex, ey));
-                }
-            }
-        };
-
-        for w in &work {
-            if !via_only {
-            // Group layers with identical expansion (common 8L case: all layers share 1 expansion)
-            let mut last_exp: i64 = -1;
-            for li in 0..num_layers {
-                let lclr = lc_per_li[li].unwrap_or(w.obs_clr);
-                let dist = w.via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
-                let exp = ((dist * (1.0 / grid_step)).ceil() as i64).max(1);
-                if exp != last_exp {
-                    let r = (exp as f64) + diagonal_margin + w.off_cells;
-                    fill_disk(r, &mut disk_spans);
-                    last_exp = exp;
-                }
-                let bc = &mut self.blocked_cells[li];
-                for &(ex, ey) in &disk_spans {
-                    let gx = (w.gx + (ex as i64)) as i32;
-                    let lo = (w.gy - (ey as i64)) as i32;
-                    let hi = (w.gy + (ey as i64)) as i32;
-                    let dx = gx.wrapping_sub(bm_min_x) as u32;
-                    let dlo = lo.wrapping_sub(bm_min_y) as u32;
-                    let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                    if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
-                        let col_base = li * bm_wpl + ((dx as usize) >> 6);
-                        let bit = 1u64 << (dx & 63);
-                        let bits = bm.bits.as_mut_slice();
-                        bc.add_span_notify(gx, lo, hi, |gy| {
-                            let dy = gy.wrapping_sub(bm_min_y) as usize;
-                            bits[col_base + dy * bm_rw] |= bit;
-                        });
-                    } else {
-                        bc.add_span_notify(gx, lo, hi, |gy| {
-                            bm.set_fast(gx, gy, li);
-                        });
-                    }
-                }
-            }
-            }
-            fill_disk(w.vr, &mut disk_spans);
-            for &(ex, ey) in &disk_spans {
-                self.blocked_vias.add_span(
-                    (w.gx + (ex as i64)) as i32,
-                    (w.gy - (ey as i64)) as i32,
-                    (w.gy + (ey as i64)) as i32,
-                );
-            }
-        }
-        Ok(skipped)
+        self.stamp_vias_direct_impl(
+            py, vias, excluded_nets, routing_layers, default_via_size,
+            reserve_widths, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, max_layer_clearance,
+            extra_clearance, diagonal_margin, grid_step, false,
+        )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
+    pub fn stamp_vias_via_only_direct(
+        &mut self,
+        py: Python<'_>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        routing_layers: Vec<String>,
+        default_via_size: f64,
+        reserve_widths: Vec<f64>,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        max_layer_clearance: Option<f64>,
+        extra_clearance: f64,
+        diagonal_margin: f64,
+        grid_step: f64,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_vias_direct_impl(
+            py, vias, excluded_nets, routing_layers, default_via_size,
+            reserve_widths, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, max_layer_clearance,
+            extra_clearance, diagonal_margin, grid_step, true,
+        )
+    }
+
+
 
     /// Exact Rust rectangular board-edge static keep-out stamper matching
     /// `obstacle_map._add_rectangular_edge_obstacles` bit-for-bit.
@@ -4430,9 +3940,13 @@ impl GridObstacleMap {
         if let Some(ref bga_cols) = self.bga_ball_columns {
             h = h.wrapping_add(item(95, self.bga_ball_exempt_net as u32 as u64, 1));
             bga_cols.for_each_nonzero(|gx, gy, bc| {
-                let packed = ((bc.cost as u32 as u64) << 32)
-                    | ((bc.owner_net as u32 as u64) ^ ((bc.pad_layer as u64) << 24));
-                h = h.wrapping_add(item(96, pack_xy(gx, gy), packed));
+                let xy = pack_xy(gx, gy);
+                let p1 = ((bc.cost as u32 as u64) << 32) | (bc.owner_net as u32 as u64);
+                let p2 = ((bc.owner_net2 as u32 as u64) << 16)
+                    | ((bc.pad_layer2 as u64) << 8)
+                    | (bc.pad_layer as u64);
+                h = h.wrapping_add(item(96, xy, p1));
+                h = h.wrapping_add(item(97, xy, p2));
             });
         }
         for layer in 0..self.num_layers {
@@ -5146,19 +4660,47 @@ impl GridObstacleMap {
     /// `balls` has shape (N, 5) int32: [gx, gy, radius_cells, pad_layer, net_id].
     /// Foreign routes on layers != pad_layer see soft cost `cost` over each ball's
     /// via-in-pad disk, steering inner-layer tracks into ball-row channels.
-    pub fn set_bga_ball_columns(&mut self, balls: PyReadonlyArray2<i32>, cost: i32) {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        let arr = balls.as_array();
-        if arr.nrows() == 0 || arr.ncols() < 5 || cost <= 0 {
+    pub fn set_bga_ball_columns(
+        &mut self,
+        py: Python<'_>,
+        balls: &Bound<'_, PyAny>,
+        cost: i32,
+    ) -> PyResult<()> {
+        let ro_opt = as_aligned_c_i32_2d(py, balls, "set_bga_ball_columns", 5)?;
+        let Some(ro) = ro_opt else {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
             self.bga_ball_columns = None;
-            return;
+            return Ok(());
+        };
+        if cost <= 0 {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            self.bga_ball_columns = None;
+            return Ok(());
+        }
+        let sl = ro.as_slice().map_err(|_| {
+            PyValueError::new_err("set_bga_ball_columns: expected contiguous int32 array")
+        })?;
+        // Pre-validate every row BEFORE mutating self.bga_ball_columns or mutation_rev.
+        for row in sl.chunks_exact(5) {
+            if row[2] < 0 || row[2] > 64 {
+                return Err(PyValueError::new_err(format!(
+                    "set_bga_ball_columns: radius_cells {} out of range [0, 64]",
+                    row[2]
+                )));
+            }
+            if row[3] < 0 || row[3] > 255 {
+                return Err(PyValueError::new_err(format!(
+                    "set_bga_ball_columns: pad_layer {} out of range [0, 255]",
+                    row[3]
+                )));
+            }
         }
         let mut map = TiledBgaColMap::default();
-        for row in arr.rows() {
+        for row in sl.chunks_exact(5) {
             let cx = row[0];
             let cy = row[1];
-            let r = row[2].clamp(0, 64);
-            let pad_layer = (row[3].max(0) as usize).min(255) as u8;
+            let r = row[2];
+            let pad_layer = row[3] as u8;
             let owner_net = row[4];
             if owner_net == 0 {
                 continue;
@@ -5178,11 +4720,13 @@ impl GridObstacleMap {
                         Some(v) => v,
                         None => continue,
                     };
-                    map.set_if_empty(gx, gy, cost, owner_net, pad_layer);
+                    map.insert_ball(gx, gy, cost, owner_net, pad_layer);
                 }
             }
         }
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         self.bga_ball_columns = if map.is_empty() { None } else { Some(Arc::new(map)) };
+        Ok(())
     }
 
     /// Clear all BGA ball via-column soft penalties.
@@ -5219,10 +4763,7 @@ impl GridObstacleMap {
         }
         if let Some(ref bga_cols) = self.bga_ball_columns {
             let bc = bga_cols.get(gx, gy);
-            if bc.cost > 0
-                && bc.owner_net != self.bga_ball_exempt_net
-                && layer != (bc.pad_layer as usize)
-            {
+            if bc.applies(self.bga_ball_exempt_net, layer) {
                 res = res.max(bc.cost);
             }
         }
@@ -5402,6 +4943,748 @@ impl GridObstacleMap {
 // #[pymethods] block: pyo3 wraps every method in that block for Python, and a
 // method returning `&mut FxHashMap` cannot be wrapped.
 impl GridObstacleMap {
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_segments_direct_impl(
+        &mut self,
+        py: Python<'_>,
+        segs: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        layer_names: Vec<String>,
+        reserve_widths: Vec<f64>,
+        track_widths: Vec<f64>,
+        fallback_track_width: f64,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        track_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        extra_clearance: f64,
+        via_size: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        has_own_pad_nets: bool,
+        via_only: bool,
+    ) -> PyResult<Vec<usize>> {
+        let seg_list = segs.downcast::<pyo3::types::PyList>()?;
+        let lp = seg_list.as_ptr();
+        let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if reserve_widths.len() < layer_names.len() || track_widths.len() < layer_names.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "reserve_widths and track_widths must match layer_names length",
+            ));
+        }
+        if !(grid_step.is_finite()
+            && grid_step > 0.0
+            && (1.0 / grid_step).is_finite()
+            && tie_eps.is_finite()
+            && base_clearance.is_finite()
+            && effective_clearance.is_finite()
+            && extra_clearance.is_finite()
+            && via_size.is_finite()
+            && fallback_track_width.is_finite())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_segments_direct: non-finite scalar parameter or grid_step <= 0",
+            ));
+        }
+        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
+        let mut layer_idx_map: FxHashMap<String, usize> = FxHashMap::default();
+        for (i, name) in layer_names.iter().enumerate() {
+            layer_idx_map.entry(name.clone()).or_insert(i);
+        }
+        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let lc_by_name = lc_opt.unwrap_or_default();
+        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let nc_map = nc_opt.unwrap_or_default();
+        let Some(tc_opt) = crate::extract_i64_f64_dict_exact(track_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let tc_map = tc_opt.unwrap_or_default();
+
+        let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+        let k_l = pyo3::intern!(py, "layer").as_ptr();
+        let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+        let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+        let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+        let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+        let k_w = pyo3::intern!(py, "width").as_ptr();
+        let k_g = pyo3::intern!(py, "graphic").as_ptr();
+        let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
+
+        // Layer string pointer cache (exact pinned PyUnicode -> (Option<usize>, bool is_cu, Option<f64> layer_clr))
+        let mut lcache: Vec<(crate::OwnedPyRef, Option<usize>, bool, Option<f64>)> = Vec::with_capacity(16);
+        let mut last_lptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut last_linfo: (Option<usize>, bool, Option<f64>) = (None, false, None);
+
+        let num_layers = self.num_layers;
+        let mut skipped: Vec<usize> = Vec::new();
+
+        struct SegWork {
+            x1: f64,
+            y1: f64,
+            x2: f64,
+            y2: f64,
+            em: f64,
+            vb: f64,
+            li: i32, // -1 if non-routing .Cu layer (via block only)
+        }
+        let mut work: Vec<SegWork> = Vec::with_capacity(n);
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        unsafe {
+            for i in 0..n {
+                let Some(item_ref) = crate::OwnedPyRef::borrow_from_list(lp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+
+                let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
+                if nid_obj.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let nid = pyo3::ffi::PyLong_AsLongLong(nid_obj);
+                pyo3::ffi::Py_DECREF(nid_obj);
+                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+
+                if has_own_pad_nets {
+                    let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
+                    let is_g = if g_obj.is_null() {
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            false
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
+                    } else {
+                        let rc = pyo3::ffi::PyObject_IsTrue(g_obj);
+                        pyo3::ffi::Py_DECREF(g_obj);
+                        if rc < 0 {
+                            return Err(PyErr::fetch(py));
+                        }
+                        rc > 0
+                    };
+                    if is_g {
+                        let or_obj = pyo3::ffi::PyObject_GetAttr(item, k_or);
+                        let has_or = if or_obj.is_null() {
+                            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                                pyo3::ffi::PyErr_Clear();
+                                false
+                            } else {
+                                return Err(PyErr::fetch(py));
+                            }
+                        } else {
+                            let rc = pyo3::ffi::PyObject_IsTrue(or_obj);
+                            pyo3::ffi::Py_DECREF(or_obj);
+                            if rc < 0 {
+                                return Err(PyErr::fetch(py));
+                            }
+                            rc > 0
+                        };
+                        if has_or {
+                            skipped.push(i);
+                            continue;
+                        }
+                    }
+                }
+                if excl.contains(&nid) {
+                    continue;
+                }
+
+                let lobj = pyo3::ffi::PyObject_GetAttr(item, k_l);
+                if lobj.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let (li_opt, is_cu, lclr_opt) = if lobj == last_lptr {
+                    pyo3::ffi::Py_DECREF(lobj);
+                    last_linfo
+                } else {
+                    let mut hit = None;
+                    for (pinned, li, cu, lc) in &lcache {
+                        if pinned.as_ptr() == lobj {
+                            hit = Some((*li, *cu, *lc));
+                            break;
+                        }
+                    }
+                    if let Some(info) = hit {
+                        pyo3::ffi::Py_DECREF(lobj);
+                        last_lptr = lobj;
+                        last_linfo = info;
+                        info
+                    } else {
+                        let b = Bound::from_owned_ptr(py, lobj);
+                        let lname: String = b.extract()?;
+                        let info = (
+                            layer_idx_map.get(&lname).copied(),
+                            lname.ends_with(".Cu"),
+                            lc_by_name.get(&lname).copied(),
+                        );
+                        if lcache.len() < 24 && pyo3::ffi::PyUnicode_CheckExact(b.as_ptr()) != 0 {
+                            let raw = b.into_ptr();
+                            last_lptr = raw;
+                            last_linfo = info;
+                            lcache.push((crate::OwnedPyRef(raw), info.0, info.1, info.2));
+                        }
+                        info
+                    }
+                };
+                if li_opt.is_none() && !is_cu {
+                    continue;
+                }
+
+                let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
+                    let o = pyo3::ffi::PyObject_GetAttr(item, attr);
+                    if o.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    let v = pyo3::ffi::PyFloat_AsDouble(o);
+                    pyo3::ffi::Py_DECREF(o);
+                    if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    Ok(v)
+                };
+                let x1 = get_f64(k_sx)?;
+                let y1 = get_f64(k_sy)?;
+                let x2 = get_f64(k_ex)?;
+                let y2 = get_f64(k_ey)?;
+                let w_raw = {
+                    let o = pyo3::ffi::PyObject_GetAttr(item, k_w);
+                    if o.is_null() {
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            0.0
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
+                    } else {
+                        let v = pyo3::ffi::PyFloat_AsDouble(o);
+                        pyo3::ffi::Py_DECREF(o);
+                        if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                            return Err(PyErr::fetch(py));
+                        }
+                        v
+                    }
+                };
+
+                let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
+                let seg_clr = lclr_opt.unwrap_or(obs_clr);
+                if let Some(li) = li_opt {
+                    if li >= num_layers {
+                        continue;
+                    }
+                    let rw = reserve_widths[li];
+                    let sw = if w_raw > 0.0 { w_raw } else { track_widths[li] };
+                    let trk_clr = seg_clr.max(tc_map.get(&nid).copied().unwrap_or(0.0));
+                    let em = rw * 0.5 + sw * 0.5 + trk_clr + extra_clearance;
+                    let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
+                    // Validate BOTH track & via capsule boxes BEFORE any mutation!
+                    if let Some((gx0, gy0, gx1, gy1)) = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, em, grid_step, tie_eps,
+                    )? {
+                        if gx0 < min_x { min_x = gx0; }
+                        if gx1 > max_x { max_x = gx1; }
+                        if gy0 < min_y { min_y = gy0; }
+                        if gy1 > max_y { max_y = gy1; }
+                    }
+                    let _ = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, vb, grid_step, tie_eps,
+                    )?;
+                    work.push(SegWork { x1, y1, x2, y2, em, vb, li: li as i32 });
+                } else {
+                    let sw = if w_raw > 0.0 { w_raw } else { fallback_track_width };
+                    let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
+                    let _ = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, vb, grid_step, tie_eps,
+                    )?;
+                    work.push(SegWork { x1, y1, x2, y2, em: 0.0, vb, li: -1 });
+                }
+            }
+        }
+
+        // All inputs and capsule boxes validated: commit atomically.
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if !via_only && min_x <= max_x {
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+        }
+        let bm = &mut self.blocked_bitmap;
+        let bm_min_x = bm.min_x;
+        let bm_min_y = bm.min_y;
+        let bm_w = bm.width as u32;
+        let bm_h = bm.height as u32;
+        let bm_rw = bm.row_words;
+        let bm_wpl = bm.words_per_layer;
+
+        const MAX_SINGLE_CACHE_SPANS: usize = 8192;
+        struct SpanArenaCache {
+            map: FxHashMap<[u64; 7], (u32, u32)>,
+            arena: Vec<[i32; 3]>,
+            scratch: Vec<[i32; 3]>,
+        }
+        impl SpanArenaCache {
+            fn new() -> Self {
+                Self {
+                    map: FxHashMap::default(),
+                    arena: Vec::with_capacity(65536),
+                    scratch: Vec::with_capacity(256),
+                }
+            }
+            #[inline]
+            fn get_or_compute(
+                &mut self,
+                x1: f64, y1: f64, x2: f64, y2: f64,
+                margin: f64, grid_step: f64, tie_eps: f64,
+            ) -> PyResult<&[[i32; 3]]> {
+                if self.scratch.capacity() > 16384 {
+                    self.scratch = Vec::with_capacity(256);
+                }
+                let key = [
+                    x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
+                    margin.to_bits(), grid_step.to_bits(), tie_eps.to_bits(),
+                ];
+                if let Some(&(s, e)) = self.map.get(&key) {
+                    return Ok(&self.arena[s as usize..e as usize]);
+                }
+                self.scratch.clear();
+                crate::geometry_kernels::for_each_capsule_span(
+                    x1, y1, x2, y2, margin, grid_step, tie_eps,
+                    |gx, lo, hi| {
+                        self.scratch.push([gx, lo, hi]);
+                    },
+                )?;
+                if self.scratch.len() > MAX_SINGLE_CACHE_SPANS {
+                    // Huge single miss: serve from scratch without poisoning TLS arena.
+                    return Ok(&self.scratch);
+                }
+                if self.arena.len().saturating_add(self.scratch.len()) >= 1_000_000
+                    || self.arena.capacity() > 2_000_000
+                    || self.map.len() >= 131_072
+                {
+                    self.map = FxHashMap::default();
+                    self.arena = Vec::with_capacity(65536);
+                }
+                let start = self.arena.len() as u32;
+                self.arena.extend_from_slice(&self.scratch);
+                let end = self.arena.len() as u32;
+                self.map.insert(key, (start, end));
+                Ok(&self.arena[start as usize..end as usize])
+            }
+            fn trim_scratch(&mut self) {
+                if self.scratch.capacity() > 16384 {
+                    self.scratch = Vec::with_capacity(256);
+                }
+            }
+        }
+        thread_local! {
+            static CAPSULE_SPAN_ARENA: std::cell::RefCell<SpanArenaCache> =
+                std::cell::RefCell::new(SpanArenaCache::new());
+        }
+
+        CAPSULE_SPAN_ARENA.with(|cell| -> PyResult<()> {
+            let mut cache = cell.borrow_mut();
+            let has_dense = bm_w > 0 && bm_h > 0;
+            for w in &work {
+                if !via_only && w.li >= 0 {
+                    let li = w.li as usize;
+                    let spans = cache.get_or_compute(
+                        w.x1, w.y1, w.x2, w.y2, w.em, grid_step, tie_eps,
+                    )?;
+                    let bc = &mut self.blocked_cells[li];
+                    let layer_base = li * bm_wpl;
+                    for &[gx, lo, hi] in spans {
+                        let dx = gx.wrapping_sub(bm_min_x) as u32;
+                        let dlo = lo.wrapping_sub(bm_min_y) as u32;
+                        let dhi = hi.wrapping_sub(bm_min_y) as u32;
+                        if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
+                            let col_base = layer_base + ((dx as usize) >> 6);
+                            let bit = 1u64 << (dx & 63);
+                            let bits = bm.bits.as_mut_slice();
+                            bc.add_span_notify(gx, lo, hi, |gy| {
+                                let dy = gy.wrapping_sub(bm_min_y) as usize;
+                                bits[col_base + dy * bm_rw] |= bit;
+                            });
+                        } else {
+                            bc.add_span_notify(gx, lo, hi, |gy| {
+                                bm.set_fast(gx, gy, li);
+                            });
+                        }
+                    }
+                }
+                let vspans = cache.get_or_compute(
+                    w.x1, w.y1, w.x2, w.y2, w.vb, grid_step, tie_eps,
+                )?;
+                let bv = &mut self.blocked_vias;
+                for &[gx, lo, hi] in vspans {
+                    bv.add_span(gx, lo, hi);
+                }
+            }
+            cache.trim_scratch();
+            Ok(())
+        })?;
+
+        Ok(skipped)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_vias_direct_impl(
+        &mut self,
+        py: Python<'_>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        routing_layers: Vec<String>,
+        default_via_size: f64,
+        reserve_widths: Vec<f64>,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        max_layer_clearance: Option<f64>,
+        extra_clearance: f64,
+        diagonal_margin: f64,
+        grid_step: f64,
+        via_only: bool,
+    ) -> PyResult<Vec<usize>> {
+        let via_list = vias.downcast::<pyo3::types::PyList>()?;
+        let lp = via_list.as_ptr();
+        let n = unsafe { pyo3::ffi::PyList_Size(lp) } as usize;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let num_layers = self.num_layers;
+        if routing_layers.len() != num_layers || reserve_widths.len() < num_layers {
+            return Ok((0..n).collect());
+        }
+        if !(grid_step.is_finite()
+            && grid_step > 0.0
+            && (1.0 / grid_step).is_finite()
+            && default_via_size.is_finite()
+            && base_clearance.is_finite()
+            && effective_clearance.is_finite()
+            && extra_clearance.is_finite()
+            && diagonal_margin.is_finite()
+            && diagonal_margin >= 0.0
+            && max_layer_clearance.map_or(true, |v| v.is_finite()))
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stamp_vias_direct: invalid scalar parameter (need finite, grid_step > 0, diagonal_margin >= 0)",
+            ));
+        }
+        let excl: FxHashSet<i64> = excluded_nets.into_iter().collect();
+        let Some(lc_opt) = crate::extract_str_f64_dict_exact(layer_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let lc_by_name = lc_opt.unwrap_or_default();
+        let mut lc_per_li: Vec<Option<f64>> = vec![None; num_layers];
+        for (li, lname) in routing_layers.iter().take(num_layers).enumerate() {
+            lc_per_li[li] = lc_by_name.get(lname).copied();
+        }
+        let Some(nc_opt) = crate::extract_i64_f64_dict_exact(net_clearances)? else {
+            return Ok((0..n).collect());
+        };
+        let nc_map = nc_opt.unwrap_or_default();
+        let first_lay = routing_layers.first().cloned().unwrap_or_default();
+        let last_lay = routing_layers.last().cloned().unwrap_or_default();
+
+        let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+        let k_x = pyo3::intern!(py, "x").as_ptr();
+        let k_y = pyo3::intern!(py, "y").as_ptr();
+        let k_sz = pyo3::intern!(py, "size").as_ptr();
+        let k_ls = pyo3::intern!(py, "layers").as_ptr();
+        let k_vt = pyo3::intern!(py, "via_type").as_ptr();
+
+        let mut skipped: Vec<usize> = Vec::new();
+        struct ViaWork {
+            gx: i64,
+            gy: i64,
+            off_cells: f64,
+            via_size: f64,
+            obs_clr: f64,
+            vr: f64,
+        }
+        let mut work: Vec<ViaWork> = Vec::with_capacity(n);
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        const MAX_VIA_RADIUS_CELLS: f64 = 100_000.0;
+
+        unsafe {
+            for i in 0..n {
+                let Some(item_ref) = crate::OwnedPyRef::borrow_from_list(lp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+
+                let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
+                if nid_obj.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                let nid = pyo3::ffi::PyLong_AsLongLong(nid_obj);
+                pyo3::ffi::Py_DECREF(nid_obj);
+                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                if excl.contains(&nid) {
+                    continue;
+                }
+
+                // Check if via is standard through-hole covering all routing layers
+                let mut is_through = true;
+                let vt_obj = pyo3::ffi::PyObject_GetAttr(item, k_vt);
+                if !vt_obj.is_null() {
+                    let b = Bound::from_owned_ptr(py, vt_obj);
+                    if let Ok(vt_s) = b.extract::<String>() {
+                        if !vt_s.is_empty() && vt_s != "through" {
+                            is_through = false;
+                        }
+                    }
+                } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                    pyo3::ffi::PyErr_Clear();
+                } else {
+                    return Err(PyErr::fetch(py));
+                }
+                if is_through {
+                    let ls_obj = pyo3::ffi::PyObject_GetAttr(item, k_ls);
+                    if !ls_obj.is_null() {
+                        let b = Bound::from_owned_ptr(py, ls_obj);
+                        if let Ok(ls_v) = b.extract::<Vec<String>>() {
+                            if ls_v.len() == 1 {
+                                is_through = false;
+                            } else if ls_v.len() >= 2 {
+                                let a = &ls_v[0];
+                                let z = &ls_v[ls_v.len() - 1];
+                                let full_fb = (a == "F.Cu" && z == "B.Cu") || (a == "B.Cu" && z == "F.Cu");
+                                let full_rt = (a == &first_lay && z == &last_lay) || (a == &last_lay && z == &first_lay);
+                                if !full_fb && !full_rt {
+                                    is_through = false;
+                                }
+                            }
+                        }
+                    } else if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                        pyo3::ffi::PyErr_Clear();
+                    } else {
+                        return Err(PyErr::fetch(py));
+                    }
+                }
+                if !is_through {
+                    skipped.push(i);
+                    continue;
+                }
+
+                let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
+                    let o = pyo3::ffi::PyObject_GetAttr(item, attr);
+                    if o.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    let v = pyo3::ffi::PyFloat_AsDouble(o);
+                    pyo3::ffi::Py_DECREF(o);
+                    if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    Ok(v)
+                };
+                let vx = get_f64(k_x)?;
+                let vy = get_f64(k_y)?;
+                let vs_raw = {
+                    let o = pyo3::ffi::PyObject_GetAttr(item, k_sz);
+                    if o.is_null() {
+                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                            pyo3::ffi::PyErr_Clear();
+                            0.0
+                        } else {
+                            return Err(PyErr::fetch(py));
+                        }
+                    } else {
+                        let v = pyo3::ffi::PyFloat_AsDouble(o);
+                        pyo3::ffi::Py_DECREF(o);
+                        if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                            return Err(PyErr::fetch(py));
+                        }
+                        v
+                    }
+                };
+                if !(vx.is_finite() && vy.is_finite() && vs_raw.is_finite()) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: non-finite via coordinate or size",
+                    ));
+                }
+                let inv_step = 1.0 / grid_step;
+                let via_size = if vs_raw > 0.0 { vs_raw } else { default_via_size };
+                // Exact `* inv_step` matching `GridCoord.to_grid` (`round(x * inv_step)`).
+                let gx_f = (vx * inv_step).round_ties_even();
+                let gy_f = (vy * inv_step).round_ties_even();
+                if !(gx_f.is_finite()
+                    && gy_f.is_finite()
+                    && gx_f >= (i32::MIN as f64)
+                    && gx_f <= (i32::MAX as f64)
+                    && gy_f >= (i32::MIN as f64)
+                    && gy_f <= (i32::MAX as f64))
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via grid coordinate outside i32 range",
+                    ));
+                }
+                let gx = gx_f as i64;
+                let gy = gy_f as i64;
+                // Exact `/ grid_step` matching `_add_via_obstacle` (`hypot(...) / coord.grid_step`).
+                let off_cells = (vx - (gx as f64) * grid_step)
+                    .hypot(vy - (gy as f64) * grid_step)
+                    / grid_step;
+                let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
+                let mut max_exp_f = 1.0f64;
+                for li in 0..num_layers {
+                    let lclr = lc_per_li[li].unwrap_or(obs_clr);
+                    let dist = via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
+                    // Exact `* inv_step` matching `GridCoord.to_grid_dist_safe`.
+                    let e_f = (dist * inv_step).ceil().max(1.0);
+                    if !e_f.is_finite() || e_f > MAX_VIA_RADIUS_CELLS {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "stamp_vias_direct: via track expansion exceeds allowed radius",
+                        ));
+                    }
+                    if e_f > max_exp_f { max_exp_f = e_f; }
+                }
+                let max_r_f = (max_exp_f + diagonal_margin + off_cells).ceil();
+                let stack_clr = match max_layer_clearance {
+                    Some(mlc) => obs_clr.max(mlc),
+                    None => obs_clr,
+                };
+                let vvg = ((via_size * 0.5 + default_via_size * 0.5 + stack_clr) * inv_step).max(1.0);
+                let vr = vvg + off_cells;
+                let vr_r_f = vr.ceil();
+                if !(max_r_f.is_finite()
+                    && vr_r_f.is_finite()
+                    && max_r_f <= MAX_VIA_RADIUS_CELLS
+                    && vr_r_f <= MAX_VIA_RADIUS_CELLS)
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via block radius exceeds allowed bound",
+                    ));
+                }
+                let max_r = max_r_f.max(0.0) as i64;
+                let vr_r = vr_r_f.max(0.0) as i64;
+                let reach = max_r.max(vr_r);
+                if gx - reach < (i32::MIN as i64)
+                    || gx + reach > (i32::MAX as i64)
+                    || gy - reach < (i32::MIN as i64)
+                    || gy + reach > (i32::MAX as i64)
+                {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "stamp_vias_direct: via footprint overflows i32 bounds",
+                    ));
+                }
+                if gx - max_r < min_x { min_x = gx - max_r; }
+                if gx + max_r > max_x { max_x = gx + max_r; }
+                if gy - max_r < min_y { min_y = gy - max_r; }
+                if gy + max_r > max_y { max_y = gy + max_r; }
+                work.push(ViaWork { gx, gy, off_cells, via_size, obs_clr, vr });
+            }
+        }
+
+        // All vias validated: commit atomically.
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if !via_only && min_x <= max_x {
+            self.blocked_bitmap
+                .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
+        }
+        let bm = &mut self.blocked_bitmap;
+        let bm_min_x = bm.min_x;
+        let bm_min_y = bm.min_y;
+        let bm_w = bm.width as u32;
+        let bm_h = bm.height as u32;
+        let bm_rw = bm.row_words;
+        let bm_wpl = bm.words_per_layer;
+        let has_dense = bm_w > 0 && bm_h > 0;
+
+        // Exact disk-span helper matching `circle_offsets(ceil(r), r*r)`:
+        // (ex^2 + ey^2) as f64 <= r*r
+        let mut disk_spans: Vec<(i32, i32)> = Vec::with_capacity(64);
+        let fill_disk = |r: f64, out: &mut Vec<(i32, i32)>| {
+            out.clear();
+            if !r.is_finite() || r < 0.0 || r > MAX_VIA_RADIUS_CELLS {
+                return;
+            }
+            let br = r.ceil() as i32;
+            let r_sq = r * r;
+            for ex in -br..=br {
+                let ex_sq = (ex as i64) * (ex as i64);
+                let rem = r_sq - (ex_sq as f64);
+                if rem < 0.0 {
+                    continue;
+                }
+                let mut ey = (rem.sqrt().floor() as i32).min(br);
+                while ey < br && ((ex_sq + ((ey + 1) as i64) * ((ey + 1) as i64)) as f64) <= r_sq {
+                    ey += 1;
+                }
+                while ey >= 0 && ((ex_sq + (ey as i64) * (ey as i64)) as f64) > r_sq {
+                    ey -= 1;
+                }
+                if ey >= 0 {
+                    out.push((ex, ey));
+                }
+            }
+        };
+
+        for w in &work {
+            if !via_only {
+            // Group layers with identical expansion (common 8L case: all layers share 1 expansion)
+            let mut last_exp: i64 = -1;
+            for li in 0..num_layers {
+                let lclr = lc_per_li[li].unwrap_or(w.obs_clr);
+                let dist = w.via_size * 0.5 + reserve_widths[li] * 0.5 + lclr + extra_clearance;
+                let exp = ((dist * (1.0 / grid_step)).ceil() as i64).max(1);
+                if exp != last_exp {
+                    let r = (exp as f64) + diagonal_margin + w.off_cells;
+                    fill_disk(r, &mut disk_spans);
+                    last_exp = exp;
+                }
+                let bc = &mut self.blocked_cells[li];
+                for &(ex, ey) in &disk_spans {
+                    let gx = (w.gx + (ex as i64)) as i32;
+                    let lo = (w.gy - (ey as i64)) as i32;
+                    let hi = (w.gy + (ey as i64)) as i32;
+                    let dx = gx.wrapping_sub(bm_min_x) as u32;
+                    let dlo = lo.wrapping_sub(bm_min_y) as u32;
+                    let dhi = hi.wrapping_sub(bm_min_y) as u32;
+                    if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
+                        let col_base = li * bm_wpl + ((dx as usize) >> 6);
+                        let bit = 1u64 << (dx & 63);
+                        let bits = bm.bits.as_mut_slice();
+                        bc.add_span_notify(gx, lo, hi, |gy| {
+                            let dy = gy.wrapping_sub(bm_min_y) as usize;
+                            bits[col_base + dy * bm_rw] |= bit;
+                        });
+                    } else {
+                        bc.add_span_notify(gx, lo, hi, |gy| {
+                            bm.set_fast(gx, gy, li);
+                        });
+                    }
+                }
+            }
+            }
+            fill_disk(w.vr, &mut disk_spans);
+            for &(ex, ey) in &disk_spans {
+                self.blocked_vias.add_span(
+                    (w.gx + (ex as i64)) as i32,
+                    (w.gy - (ey as i64)) as i32,
+                    (w.gy + (ey as i64)) as i32,
+                );
+            }
+        }
+        Ok(skipped)
+    }
+
     fn rung_map_mut(&mut self, rung: usize) -> &mut TiledRefCount {
         // rung 0 is blocked_vias; callers route rung 0 there explicitly
         let idx = rung - 1;

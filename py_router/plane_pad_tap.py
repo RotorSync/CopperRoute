@@ -1700,7 +1700,7 @@ def try_tap_pad(
     # and for the tiny via-in-pad-only window (max_search_radius == 0), whose
     # window-edge band sits close enough to the pad to matter.
     obstacles = None
-    if (shared_via_maps is not None and max_search_radius > 0
+    if (not pour_trace_only and shared_via_maps is not None and max_search_radius > 0
             and shared_via_maps.exclude_net_id == net_id
             and not extra_vias and not extra_segments):
         obstacles = shared_via_maps.get(config, same_net_pad_clearance)
@@ -2044,7 +2044,7 @@ def tap_pad_with_escalation(
                 ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
                 _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache)
             if result.success:
-                if _warn_escalated_tap:
+                if _warn_escalated_tap and result.via is not None:
                     warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
                 result.params_label = 'fine'
                 result.clearance_used = fine_config.clearance

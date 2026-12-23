@@ -409,20 +409,27 @@ def _extract_bga_ball_columns_meta(pcb_data: PCBData):
     fps = getattr(pcb_data, 'footprints', None)
     if not fps:
         return ()
-    _bga_poses = tuple(
-        (ref, len(getattr(fp, 'pads', None) or ()),
-         getattr(fp, 'x', 0.0), getattr(fp, 'y', 0.0),
-         getattr(fp, 'rotation', 0.0))
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    multi_nets = frozenset(nid for nid, ps in pads_by_net.items() if nid != 0 and len(ps) >= 2)
+    _bga_sig = tuple(
+        (
+            ref,
+            tuple(
+                (p.global_x, p.global_y, p.size_x, p.size_y,
+                 getattr(p, 'drill', 0.0), getattr(p, 'net_id', 0),
+                 getattr(p, 'pad_type', ''), tuple(getattr(p, 'layers', None) or ()))
+                for p in pads
+            ),
+        )
         for ref, fp in fps.items()
-        if len(getattr(fp, 'pads', None) or ()) >= 16
+        for pads in (getattr(fp, 'pads', None) or (),)
+        if len(pads) >= 16
     )
-    mkey = (id(fps), len(fps), len(getattr(pcb_data, 'pads_by_net', None) or ()), _bga_poses)
+    mkey = (len(fps), multi_nets, _bga_sig)
     cached = getattr(pcb_data, '_bga_ball_col_meta', None)
     if cached is not None and cached[0] == mkey:
         return cached[1]
     from bga_fanout.grid import detect_true_bga_pitch
-    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
-    multi_nets = {nid for nid, ps in pads_by_net.items() if nid != 0 and len(ps) >= 2}
     if not multi_nets:
         pcb_data._bga_ball_col_meta = (mkey, ())
         return ()
@@ -536,19 +543,23 @@ class _RungTargetProxy:
         pass
 
     def add_via_offset_span_groups(self, groups):
-        # Route (ox, oy, spans_nx3) offset-span via groups into self._rung rather than rung 0.
+        # Route (ox, oy, spans_nx3) offset-span via groups into self._rung atomically.
+        validated = []
         for ox, oy, spans in groups:
-            if len(spans) == 0:
-                continue
             arr = np.asarray(spans, dtype=np.int64)
+            if arr.ndim != 2 or arr.shape[1] != 3:
+                raise ValueError("add_via_offset_span_groups: expected (N, 3) spans")
+            if arr.shape[0] == 0:
+                continue
             shifted = np.empty_like(arr)
             shifted[:, 0] = arr[:, 0] + int(ox)
             shifted[:, 1] = arr[:, 1] + int(oy)
             shifted[:, 2] = arr[:, 2] + int(oy)
             if (shifted.min() < -2147483648) or (shifted.max() > 2147483647):
                 raise ValueError("add_via_offset_span_groups: span coordinate overflows i32")
-            self._real.add_blocked_via_spans_rung_batch(
-                self._rung, np.ascontiguousarray(shifted, dtype=np.int32))
+            validated.append(np.ascontiguousarray(shifted, dtype=np.int32))
+        for arr_i32 in validated:
+            self._real.add_blocked_via_spans_rung_batch(self._rung, arr_i32)
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -560,7 +571,7 @@ def _remove_recorded_ops_rung(obstacles, rung: int, ops):
             obstacles.remove_blocked_vias_rung_batch(rung, data)
         elif kind in ('vs', 'svs'):
             obstacles.remove_blocked_via_spans_rung_batch(rung, data)
-        elif kind == 'v1':
+        elif kind in ('v1', 'sv1'):
             obstacles.remove_blocked_via_rung(rung, data[0], data[1])
 
 
@@ -594,7 +605,9 @@ def _build_or_clone_single_net_template(
         (_r, (_d, _h)) for _r, (_d, _h) in enumerate(_all_rungs, 1)
         if not (_env_small is not None and _r == 1)
     )
-    if _active_rungs and not hasattr(GridObstacleMap, 'remove_blocked_via_spans_rung_batch'):
+    if _active_rungs and (
+            not hasattr(GridObstacleMap, 'remove_blocked_via_spans_rung_batch')
+            or not hasattr(GridObstacleMap, 'normalize_via_rung_counts')):
         return None
 
     # Bail out on boards with net-tie corridors or #441 plated-under-drill pads
@@ -643,7 +656,10 @@ def _build_or_clone_single_net_template(
         bool(getattr(config, 'reserve_layer_widths', False)),
         _safe_dict_sig(getattr(config, 'track_clearances', None)),
         _active_rungs,
-        os.environ.get('KICAD_BGA_COLUMN_PROTECT', '1') != '0',
+        (_extract_bga_ball_columns_meta(pcb_data)
+         if (len(config.layers) >= 6
+             and os.environ.get('KICAD_BGA_COLUMN_PROTECT', '1') != '0')
+         else ()),
     )
 
     is_window = bool(getattr(pcb_data, '_isolated_fill', False))
@@ -1043,6 +1059,9 @@ def _build_or_clone_single_net_template(
                     _remove_recorded_ops_rung(out, _rr, _rops)
 
     _unstamp_net(excluded_nid)
+    if _active_rungs:
+        for _r, _ in _active_rungs:
+            out.normalize_via_rung_counts(_r)
     if _diff_nids:
         _diff_set = set(_diff_nids)
         for _dn in _diff_nids:
@@ -1437,15 +1456,20 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     _own_pad_via_rows: Dict[int, list] = {}
     _n_segs = len(pcb_data.segments)
     _seg_iter_indices = None
+    _seg_direct_fn = (
+        getattr(_real_obstacles, 'stamp_segments_via_only_direct', None)
+        if _rung_pass else
+        getattr(_real_obstacles, 'stamp_segments_direct', None)
+    )
     if ((type(obstacles) is GridObstacleMap or _rung_pass)
             and not _tie_corridors
             and progress_callback is None
-            and hasattr(_real_obstacles, 'stamp_segments_direct')):
+            and _seg_direct_fn is not None):
         _res_ws = [float(config.route_reserve_width(l)) for l in config.layers]
         _trk_ws = [float(config.get_track_width(l)) for l in config.layers]
         _lc_dict = getattr(config, 'layer_clearances', None) or None
         _tc_dict = getattr(config, 'track_clearances', None) or None
-        _skipped_segs = _real_obstacles.stamp_segments_direct(
+        _skipped_segs = _seg_direct_fn(
             pcb_data.segments,
             list(nets_to_route_set),
             list(config.layers),
@@ -1462,7 +1486,6 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             float(coord.grid_step),
             float(GRID_TIE_EPS),
             bool(_own_pad_nets),
-            bool(_rung_pass),
         )
         _seg_iter_indices = _skipped_segs
     for _seg_i, seg in (((_i, pcb_data.segments[_i]) for _i in _seg_iter_indices)
@@ -1629,14 +1652,19 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     _via_via_sink: list = []
     _via_exp_cache: Dict[tuple, list] = {}
     _via_iter_indices = None
+    _via_direct_fn = (
+        getattr(_real_obstacles, 'stamp_vias_via_only_direct', None)
+        if _rung_pass else
+        getattr(_real_obstacles, 'stamp_vias_direct', None)
+    )
     if ((type(obstacles) is GridObstacleMap or _rung_pass)
             and not _tie_corridors
             and progress_callback is None
-            and hasattr(_real_obstacles, 'stamp_vias_direct')):
+            and _via_direct_fn is not None):
         _v_res_ws = [float(config.route_reserve_width(l)) for l in config.layers]
         _v_lc = getattr(config, 'layer_clearances', None) or None
         _v_mlc = max(_v_lc.values()) if _v_lc else None
-        _via_iter_indices = _real_obstacles.stamp_vias_direct(
+        _via_iter_indices = _via_direct_fn(
             pcb_data.vias,
             list(nets_to_route_set),
             list(config.layers),
@@ -1650,7 +1678,6 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             float(extra_clearance),
             float(defaults.DIAGONAL_MARGIN),
             float(coord.grid_step),
-            bool(_rung_pass),
         )
     for _via_i, via in (((_i, pcb_data.vias[_i]) for _i in _via_iter_indices)
                         if _via_iter_indices is not None

@@ -282,19 +282,19 @@ class TestObstacleRungAndTemplateParity(unittest.TestCase):
         m_vo = grid_router.GridObstacleMap(4)
         m_full.stamp_segments_direct(
             pcb.segments, [1], layers, [0.1] * 4, [0.1] * 4,
-            0.1, 0.1, 0.1, None, None, None, 0.0, 0.3, 0.05, 1e-9, False, False,
+            0.1, 0.1, 0.1, None, None, None, 0.0, 0.3, 0.05, 1e-9,
         )
-        m_vo.stamp_segments_direct(
+        m_vo.stamp_segments_via_only_direct(
             pcb.segments, [1], layers, [0.1] * 4, [0.1] * 4,
-            0.1, 0.1, 0.1, None, None, None, 0.0, 0.3, 0.05, 1e-9, False, True,
+            0.1, 0.1, 0.1, None, None, None, 0.0, 0.3, 0.05, 1e-9, False,
         )
         m_full.stamp_vias_direct(
             pcb.vias, [1], layers, 0.3, [0.1] * 4,
-            0.1, 0.1, None, None, None, 0.0, 0.15, 0.05, False,
+            0.1, 0.1, None, None, None, 0.0, 0.15, 0.05,
         )
-        m_vo.stamp_vias_direct(
+        m_vo.stamp_vias_via_only_direct(
             pcb.vias, [1], layers, 0.3, [0.1] * 4,
-            0.1, 0.1, None, None, None, 0.0, 0.15, 0.05, True,
+            0.1, 0.1, None, None, None, 0.0, 0.15, 0.05,
         )
         self.assertEqual(m_vo.get_stats()[0], 0)
         self.assertEqual(m_vo.blocked_via_cells_at_rung(0), m_full.blocked_via_cells_at_rung(0))
@@ -406,11 +406,16 @@ class TestSexprAndTapAndGridParity(unittest.TestCase):
         pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
         g1 = analyze_bga_grid(fp)
         g2 = analyze_bga_grid(fp)
-        self.assertIs(g1, g2)
-        self.assertIsNone(staggered_lattice_diagnosis(fp, g1))
+        self.assertEqual(g1, g2)
+        self.assertIsNot(g1, g2)
+        # Mutating returned copy must not corrupt memo
+        g1.rows.append(999.0)
+        g2b = analyze_bga_grid(fp)
+        self.assertNotIn(999.0, g2b.rows)
+        self.assertIsNone(staggered_lattice_diagnosis(fp, g2))
         fp.pads[0].global_x += 0.2
         g3 = analyze_bga_grid(fp)
-        self.assertIsNot(g1, g3)
+        self.assertNotEqual(g2, g3)
 
 
     def test_frontier_search_invalidates_on_bga_column_mutation(self):
@@ -496,7 +501,8 @@ class TestSexprAndTapAndGridParity(unittest.TestCase):
             segments=[], vias=[], zones=[],
         )
         fail_res = ppt.TapResult(success=False)
-        ok_res = ppt.TapResult(success=True)
+        ok_via_res = ppt.TapResult(success=True, via={"x": 10.0, "y": 10.0, "size": 0.25, "drill": 0.15})
+        ok_reuse_res = ppt.TapResult(success=True, via=None, reused_via_pos=(10.0, 10.0))
         # 1. All rungs fail -> warn_fab_escalation must NOT be called
         with patch.object(ppt, "try_tap_pad", return_value=fail_res), \
              patch("list_nets.warn_fab_escalation") as mock_warn:
@@ -504,7 +510,15 @@ class TestSexprAndTapAndGridParity(unittest.TestCase):
             self.assertFalse(res.success)
             self.assertEqual(mock_warn.call_count, 0)
         # 2. Default fails, escalated rung succeeds -> warn_fab_escalation called once
-        calls = [fail_res, ok_res]
+        # 2. Reused via (via=None) on escalated rung -> NO via escalation warning
+        calls_reuse = [fail_res, ok_reuse_res]
+        with patch.object(ppt, "try_tap_pad", side_effect=lambda *a, **kw: calls_reuse.pop(0)), \
+             patch("list_nets.warn_fab_escalation") as mock_warn:
+            res = ppt.tap_pad_with_escalation(pad, "F.Cu", 1, pcb, cfg, 2.0, 0.4, 0.2)
+            self.assertTrue(res.success)
+            self.assertEqual(mock_warn.call_count, 0)
+        # 3. Default fails, escalated rung emits a new via -> warn_fab_escalation called once
+        calls = [fail_res, ok_via_res]
         with patch.object(ppt, "try_tap_pad", side_effect=lambda *a, **kw: calls.pop(0)), \
              patch("list_nets.warn_fab_escalation") as mock_warn:
             res = ppt.tap_pad_with_escalation(pad, "F.Cu", 1, pcb, cfg, 2.0, 0.4, 0.2)
@@ -581,6 +595,297 @@ class TestSexprAndTapAndGridParity(unittest.TestCase):
         _attach_bga_ball_columns(obs6, pcb, cfg6, GridCoord(0.05),
                                  {"F.Cu": 0, "In1.Cu": 1, "In2.Cu": 2, "In3.Cu": 3, "In4.Cu": 4, "B.Cu": 5})
         self.assertTrue(obs6.has_bga_ball_columns())
+
+
+
+class TestCodexR1BlockerRegressions(unittest.TestCase):
+    def test_blocker1_unaligned_and_invalid_shape_arrays_safe_and_atomic(self):
+        obs = grid_router.GridObstacleMap(4)
+        # Unaligned byte-strided int32 view -> safely normalized without UB
+        raw = bytearray(1 + 3 * 4)
+        np.frombuffer(raw, dtype=np.int32, offset=1, count=3)[:] = [10, 5, 7]
+        unaligned = np.frombuffer(raw, dtype=np.int32, offset=1, count=3).reshape(1, 3)
+        obs.add_blocked_via_spans_rung_batch(1, unaligned)
+        self.assertTrue(obs.is_via_blocked_rung(10, 6, 1))
+        obs.remove_blocked_via_spans_rung_batch(1, unaligned)
+        self.assertFalse(obs.is_via_blocked_rung(10, 6, 1))
+
+        # Wrong-column spans -> ValueError before mutating
+        with self.assertRaises(ValueError):
+            obs.add_blocked_via_spans_rung_batch(1, np.zeros((1, 2), dtype=np.int32))
+        with self.assertRaises(ValueError):
+            obs.remove_blocked_via_spans_rung_batch(0, np.zeros((1, 2), dtype=np.int32))
+
+        # Valid BGA columns installed, then invalid call must raise ValueError & preserve prior map
+        obs.set_bga_ball_columns(np.asarray([[10, 10, 1, 0, 5]], dtype=np.int32), 6000)
+        d_before = obs.content_digest()
+        with self.assertRaises(ValueError):
+            obs.set_bga_ball_columns(np.asarray([[10, 10, 1, 0]], dtype=np.int32), 6000)
+        with self.assertRaises(ValueError):
+            obs.set_bga_ball_columns(np.asarray([[10, 10, 65, 0, 5]], dtype=np.int32), 6000)
+        self.assertTrue(obs.has_bga_ball_columns())
+        self.assertEqual(obs.content_digest(), d_before)
+
+    def test_blocker2_plane_drop_bailout_matches_downstream_predicate(self):
+        from bga_fanout.underpad import generate_underpad_escape
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        # Ensure net 1 has >=2 pads on board (eligible for plane_drop_nets={1})
+        pcb.pads_by_net[1].append(Pad(
+            global_x=30.0, global_y=30.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["F.Cu"],
+            net_id=1, net_name="N1", drill=0.0, pad_number="99", component_ref="R99",
+        ))
+        # only_pad_keys=set() makes signal_pads empty, while plane_drop_nets={1}
+        # is NOT in plane_net_ids (so plane_pads is empty, yet fp_pads has net 1!).
+        segs, vias, failed = generate_underpad_escape(
+            fp, pcb, analyze_bga_grid(fp),
+            exit_margin=0.5,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            track_width=0.1, clearance=0.1, via_size=0.35, via_drill=0.2,
+            only_pad_keys=set(),
+            plane_drop_nets={1},
+            verbose=False,
+        )
+        self.assertGreater(len(vias), 0, "plane_drop_nets ball must not be dropped by early bailout")
+
+    def test_blocker3_fanned_pad_identity_and_inner_via_layer(self):
+        from bga_fanout.underpad import generate_underpad_escape
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        # Coincident B.Cu pad at same XY as F.Cu pad A1 (net 1) on a different net (99)
+        p0 = fp.pads[0]
+        p_back = Pad(
+            global_x=p0.global_x, global_y=p0.global_y,
+            local_x=p0.local_x, local_y=p0.local_y,
+            size_x=0.3, size_y=0.3, shape="circle", layers=["B.Cu"],
+            net_id=99, net_name="BACK_NET", drill=0.0, pad_number="B_COINC",
+            component_ref=fp.reference,
+        )
+        fp.pads.append(p_back)
+        pcb.nets[99] = Net(99, "BACK_NET")
+        p_rback = Pad(
+            global_x=35.0, global_y=35.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["B.Cu"],
+            net_id=99, net_name="BACK_NET", drill=0.0, pad_number="1", component_ref="R_BACK",
+        )
+        pcb.pads_by_net[99] = [p_back, p_rback]
+        pcb.footprints["R_BACK"] = Footprint(
+            reference="R_BACK", footprint_name="R", x=35.0, y=35.0,
+            rotation=0.0, layer="B.Cu", pads=[p_rback],
+        )
+        # Fan ONLY the front pad (net 1 on F.Cu)
+        pcb.segments.append(Segment(
+            p0.global_x, p0.global_y, p0.global_x - 1.0, p0.global_y, 0.1, "F.Cu", 1
+        ))
+        segs, vias, failed = generate_underpad_escape(
+            fp, pcb, analyze_bga_grid(fp),
+            exit_margin=0.5,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            track_width=0.1, clearance=0.1, via_size=0.35, via_drill=0.2,
+            net_filter_fn=lambda n: n == "BACK_NET",
+            verbose=False,
+        )
+        # Must NOT be silently skipped by coincident F.Cu copper (either routed or honestly reported in failed)
+        self.assertGreater(len(segs) + len(vias) + len(failed), 0, "F.Cu copper must not suppress coincident B.Cu pad")
+        # Also verify an In1.Cu pad pierced by an F.Cu-In2.Cu blind via IS detected as already fanned
+        p_in1 = Pad(
+            global_x=15.0, global_y=15.0, local_x=5.0, local_y=5.0,
+            size_x=0.3, size_y=0.3, shape="circle", layers=["In1.Cu"],
+            net_id=98, net_name="IN1_NET", drill=0.0, pad_number="IN1_P",
+            component_ref=fp.reference,
+        )
+        p_in1_r = Pad(
+            global_x=36.0, global_y=36.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["In1.Cu"],
+            net_id=98, net_name="IN1_NET", drill=0.0, pad_number="1", component_ref="R_IN1",
+        )
+        fp.pads.append(p_in1)
+        pcb.nets[98] = Net(98, "IN1_NET")
+        pcb.pads_by_net[98] = [p_in1, p_in1_r]
+        pcb.footprints["R_IN1"] = Footprint(
+            reference="R_IN1", footprint_name="R", x=36.0, y=36.0,
+            rotation=0.0, layer="F.Cu", pads=[p_in1_r],
+        )
+        pcb.vias.append(Via(15.0, 15.0, 0.3, 0.15, ["F.Cu", "In2.Cu"], 98))
+        s2, v2, f2 = generate_underpad_escape(
+            fp, pcb, analyze_bga_grid(fp), exit_margin=0.5,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            track_width=0.1, clearance=0.1, via_size=0.35, via_drill=0.2,
+            net_filter_fn=lambda n: n == "IN1_NET", verbose=False,
+        )
+        self.assertEqual((len(s2), len(v2), f2), (0, 0, []), "F.Cu-In2.Cu blind via must mark In1.Cu pad as fanned")
+
+    def test_blocker4_template_vs_cold_rung_refcount_and_post_removal_parity(self):
+        import os
+        from obstacle_map import build_base_obstacle_map, _BASE_MAP_TEMPLATE_CACHE, _BASE_MAP_SEEN_KEYS
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        # 2 overlapping foreign segments on net 2 so cold vs raw template would differ in refcount
+        pcb.segments.append(Segment(15.0, 15.0, 17.0, 15.0, 0.15, "F.Cu", 2))
+        pcb.segments.append(Segment(15.0, 15.0, 17.0, 15.0, 0.15, "B.Cu", 2))
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.1, via_size=0.5, via_drill=0.25,
+            grid_step=0.1, layers=["F.Cu", "B.Cu"],
+            net_via_sizes={1: (0.6, 0.3)},
+        )
+        _BASE_MAP_TEMPLATE_CACHE.clear()
+        _BASE_MAP_SEEN_KEYS.clear()
+        os.environ["KICAD_BASE_MAP_TEMPLATE"] = "0"
+        try:
+            m_cold = build_base_obstacle_map(pcb, cfg, [1])
+        finally:
+            os.environ["KICAD_BASE_MAP_TEMPLATE"] = "1"
+        # Touch 1 (admit), Touch 2 (build tpl), Touch 3 (clone hit)
+        _ = build_base_obstacle_map(pcb, cfg, [3])
+        _ = build_base_obstacle_map(pcb, cfg, [4])
+        self.assertGreater(len(_BASE_MAP_TEMPLATE_CACHE), 0, "Template cache must be populated")
+        m_tpl = build_base_obstacle_map(pcb, cfg, [1])
+        from obstacle_cache import via_rungs as _vr
+        active_r = [i for i, p in enumerate(_vr(cfg, pcb), 1) if p == (0.6, 0.3)][0]
+        self.assertGreater(m_cold.rung_len(active_r), 0)
+        self.assertEqual(m_cold.content_digest(), m_tpl.content_digest())
+        # Verify post-removal refcount parity at active_r on the overlapping segment center
+        gx, gy = GridCoord(0.1).to_grid(16.0, 15.0)
+        self.assertTrue(m_cold.is_via_blocked_rung(gx, gy, active_r))
+        self.assertTrue(m_tpl.is_via_blocked_rung(gx, gy, active_r))
+        m_cold.remove_blocked_via_rung(active_r, gx, gy)
+        m_tpl.remove_blocked_via_rung(active_r, gx, gy)
+        self.assertEqual(
+            m_cold.is_via_blocked_rung(gx, gy, active_r),
+            m_tpl.is_via_blocked_rung(gx, gy, active_r),
+            "Template and cold maps must have identical rung refcount after 1 removal",
+        )
+        self.assertFalse(m_tpl.is_via_blocked_rung(gx, gy, active_r))
+
+    def test_blocker5_bga_column_cache_invalidates_on_pad_move_and_fp_split(self):
+        from obstacle_map import (
+            _extract_bga_ball_columns_meta, build_base_obstacle_map,
+            _BASE_MAP_TEMPLATE_CACHE, _BASE_MAP_SEEN_KEYS,
+        )
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        pcb.pads_by_net[1].append(Pad(
+            global_x=50.0, global_y=50.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["F.Cu"],
+            net_id=1, net_name="N1", drill=0.0, pad_number="99", component_ref="R99",
+        ))
+        m1 = _extract_bga_ball_columns_meta(pcb)
+        self.assertGreater(len(m1), 0)
+        # Move ONLY one pad by 0.01mm (without changing fp.x/fp.y!)
+        fp.pads[0].global_x += 0.01
+        m2 = _extract_bga_ball_columns_meta(pcb)
+        self.assertNotEqual(m1, m2)
+        # Prime 6L template cache, then split 16-pad BGA into two 8-pad footprints
+        cfg6 = GridRouteConfig(
+            track_width=0.1, clearance=0.09, via_size=0.35, via_drill=0.2,
+            grid_step=0.1, layers=["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"],
+        )
+        _BASE_MAP_TEMPLATE_CACHE.clear()
+        _BASE_MAP_SEEN_KEYS.clear()
+        _ = build_base_obstacle_map(pcb, cfg6, [3])
+        m_before = build_base_obstacle_map(pcb, cfg6, [4])
+        self.assertTrue(m_before.has_bga_ball_columns())
+        fp2 = Footprint(reference="U2_B", footprint_name="BGA_SPLIT",
+                        x=fp.x, y=fp.y, rotation=0.0, layer="F.Cu", pads=fp.pads[8:])
+        fp.pads = fp.pads[:8]
+        pcb.footprints["U2_B"] = fp2
+        m_after = build_base_obstacle_map(pcb, cfg6, [4])
+        self.assertFalse(m_after.has_bga_ball_columns(), "Split 8+8 footprints must not inherit stale BGA columns")
+
+    def test_blocker6_pending_same_net_via_does_not_poison_outer_or_inner_memo(self):
+        from single_ended_routing import _place_shrunk_via_in_pad
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        pad_b2 = [p for p in fp.pads if p.pad_number == "B2"][0]
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.1, via_size=0.3, via_drill=0.15,
+            grid_step=0.05, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            hole_to_hole_clearance=0.2, board_edge_clearance=0.2,
+        )
+        obs = grid_router.GridObstacleMap(4)
+        # Box pad_b2 on F.Cu so only in-pad via can succeed (no off-pad escape stub)
+        px, py = pad_b2.global_x, pad_b2.global_y
+        for sx, sy, ex, ey in [
+            (px - 0.35, py - 0.35, px + 0.35, py - 0.35),
+            (px - 0.35, py + 0.35, px + 0.35, py + 0.35),
+            (px - 0.35, py - 0.35, px - 0.35, py + 0.35),
+            (px + 0.35, py - 0.35, px + 0.35, py + 0.35),
+        ]:
+            pcb.segments.append(Segment(sx, sy, ex, ey, 0.1, "F.Cu", 4))
+        # Put a pending same-net via right on pad_b2 -> placement fails due to hole-to-hole
+        blocking_same_net_via = [Via(px, py, 0.3, 0.15, ["F.Cu", "B.Cu"], 1)]
+        r1 = _place_shrunk_via_in_pad(
+            pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+            ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            same_net_inprogress_vias=blocking_same_net_via,
+        )
+        self.assertIsNone(r1)
+        # Rollback: retry WITHOUT pending same-net via -> MUST succeed (no poisoned memo!)
+        r2 = _place_shrunk_via_in_pad(
+            pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+            ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            same_net_inprogress_vias=None,
+        )
+        self.assertIsNotNone(r2, "Rollback after pending same-net via failure must not hit poisoned memo")
+
+    def test_blocker7_multi_blocker_respects_layer_rules_and_skips_non_copper(self):
+        pcb, fp = _make_bga_pcb(pitch=0.4, rows=4, cols=4)
+        pad_b2 = [p for p in fp.pads if p.pad_number == "B2"][0]
+        # Box pad_b2 on F.Cu + block center on In1.Cu (net 2) and In2.Cu (net 3, distant 0.27mm but ruled 0.30mm on In2.Cu)
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y, pad_b2.global_x + 1.0, pad_b2.global_y, 0.1, "In1.Cu", 2))
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y + 0.27, pad_b2.global_x + 1.0, pad_b2.global_y + 0.27, 0.1, "In2.Cu", 3))
+        # Non-copper silkscreen segment right over center -> MUST NOT be blamed!
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y, pad_b2.global_x + 1.0, pad_b2.global_y, 0.1, "F.SilkS", 77))
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.1, via_size=0.25, via_drill=0.15,
+            grid_step=0.05, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            hole_to_hole_clearance=0.2, board_edge_clearance=0.2,
+            layer_clearances={"In2.Cu": 0.25},
+        )
+        obs = grid_router.GridObstacleMap(4)
+        res = _place_shrunk_via_in_pad_impl(
+            pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+            ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+        )
+        self.assertIsNone(res)
+        blamed = getattr(pcb, "_via_unblock_blame", {}).get(1, set())
+        self.assertIn(2, blamed)
+        self.assertIn(3, blamed, "In2.Cu layer_clearance rule blocker must be attributed")
+        self.assertNotIn(77, blamed, "Non-copper F.SilkS segment must never be blamed")
+
+    def test_blocker9_bytes_paren_finder_and_digest_and_opposite_face_bga(self):
+        # Zero-copy bytes paren finder parity + non-ASCII rejection
+        self.assertEqual(grid_router.find_matching_paren_ascii_bytes(b"(a (b) c)", 0), 9)
+        self.assertEqual(grid_router.find_matching_paren_ascii_bytes(b"(fp \"x)y\" (pad))", 0), 16)
+        with self.assertRaises(ValueError):
+            grid_router.find_matching_paren_ascii_bytes("(unicode \"µ\")".encode("utf-8"), 0)
+
+        # Opposite-face overlapping BGA disks (F.Cu net 1 & B.Cu net 2 at same cell)
+        obs = grid_router.GridObstacleMap(4)
+        obs.set_bga_ball_columns(
+            np.asarray([[10, 10, 0, 0, 1], [10, 10, 0, 3, 2]], dtype=np.int32), 5000
+        )
+        obs.set_bga_ball_exempt_net(1)
+        # Net 1 is exempt from F.Cu ball (1), STILL penalized on F.Cu (layer 0) by opposite-face B.Cu ball (2)!
+        self.assertEqual(obs.get_layer_proximity_cost(10, 10, 0), 5000)
+        self.assertEqual(obs.get_layer_proximity_cost(10, 10, 1), 5000)
+        self.assertEqual(obs.get_layer_proximity_cost(10, 10, 3), 0)
+
+        # Digest distinguishes (owner=1, layer=0) vs (owner=16777217, layer=1)
+        m_a = grid_router.GridObstacleMap(4)
+        m_b = grid_router.GridObstacleMap(4)
+        m_a.set_bga_ball_columns(np.asarray([[5, 5, 0, 0, 1]], dtype=np.int32), 5000)
+        m_b.set_bga_ball_columns(np.asarray([[5, 5, 0, 1, 16777217]], dtype=np.int32), 5000)
+        self.assertNotEqual(m_a.content_digest(), m_b.content_digest())
+
+        # Atomic _RungTargetProxy.add_via_offset_span_groups + sv1 removal
+        from obstacle_map import _RungTargetProxy, _remove_recorded_ops_rung
+        obs2 = grid_router.GridObstacleMap(2)
+        pt = _RungTargetProxy(obs2, 1)
+        g_ok = (10, 10, np.asarray([[0, 0, 1]], dtype=np.int32))
+        g_bad = (2_147_483_640, 0, np.asarray([[100, 0, 1]], dtype=np.int32))
+        with self.assertRaises(ValueError):
+            pt.add_via_offset_span_groups([g_ok, g_bad])
+        self.assertFalse(obs2.is_via_blocked_rung(10, 10, 1), "Overflow in 2nd group must leave 0 cells stamped")
+        obs2.add_blocked_via_rung(1, 3, 4)
+        _remove_recorded_ops_rung(obs2, 1, [("sv1", (3, 4))])
+        self.assertFalse(obs2.is_via_blocked_rung(3, 4, 1))
 
 
 if __name__ == "__main__":

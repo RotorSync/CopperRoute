@@ -2397,7 +2397,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(seg_foreign_pad_min_dist, m)?)?;
     m.add_function(wrap_pyfunction!(drill_via_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
-    m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_ascii, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_ascii_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;
