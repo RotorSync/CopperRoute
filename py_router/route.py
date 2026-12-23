@@ -1077,10 +1077,33 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                                 and abs(_s.end_y - _is.start_y) < 0.015)):
                             _ro_ids.add(id(_s))
                             break
-            _raw_rem, _raw_add = _bsr_pcp(
-                board, config=board_cfg, scope_net_ids=scope,
-                skip_net_ids=_skip_ids, readonly_seg_ids=_ro_ids,
-                phase1_only=True, strict_check=True)
+            _bsr_scope = scope
+            if _bsr_scope:
+                _seg_cnt_pcp = {}
+                for _sc_s in board.segments:
+                    _seg_cnt_pcp[_sc_s.net_id] = _seg_cnt_pcp.get(_sc_s.net_id, 0) + 1
+                _bsr_scope = {
+                    nid for nid in _bsr_scope
+                    if _seg_cnt_pcp.get(nid, 0) <= 400
+                    and len(board.pads_by_net.get(nid, ())) <= 200
+                }
+            if _bsr_scope:
+                from clearance_batch import SpatialClearanceAdapter as _LateSpatialAdapter
+                _late_spatial = _LateSpatialAdapter(
+                    board,
+                    net_clearances=getattr(board_cfg, 'net_clearances', None) or None,
+                    track_clearances=getattr(board_cfg, 'track_clearances', None) if board_cfg else None,
+                    base_clearance=getattr(board_cfg, 'clearance', 0.1) if board_cfg else 0.1,
+                    board_edge_clearance=getattr(board_cfg, 'board_edge_clearance', 0.0) if board_cfg else 0.0,
+                    config=board_cfg,
+                )
+                _raw_rem, _raw_add = _bsr_pcp(
+                    board, config=board_cfg, scope_net_ids=_bsr_scope,
+                    skip_net_ids=_skip_ids, readonly_seg_ids=_ro_ids,
+                    phase1_only=True, strict_check=True,
+                    spatial_adapter=_late_spatial)
+            else:
+                _raw_rem, _raw_add = [], []
             _raw_rem = list(_raw_rem or ())
             _raw_add = list(_raw_add or ())
             _both = {id(s) for s in _raw_rem} & {id(s) for s in _raw_add}
@@ -1904,6 +1927,9 @@ def _late_orphan_sweep659(pcb_data, output_file, return_results, results_data,
 import contextvars as _contextvars
 _RECONCILE_TX_RIP_NAMES: _contextvars.ContextVar = _contextvars.ContextVar(
     '_reconcile_tx_rip_names', default=None
+)
+_RECONCILE_DEADLINE: _contextvars.ContextVar = _contextvars.ContextVar(
+    '_reconcile_deadline', default=None
 )
 
 _NESTED_CALL_LEDGERS = (
@@ -4671,12 +4697,20 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     and _fnid_i not in remaining_net_ids):
                 _ol_res_init.add(_fnid_i)
 
+    _rec_dl = None if final_reconcile else _RECONCILE_DEADLINE.get()
+    def _cap_rec_budget(_base_s):
+        if _rec_dl is None:
+            return _base_s
+        return max(0.0, min(_base_s, _rec_dl - time.time()))
+
     from net_rescue import rescue_failed_nets
-    rescue_summary = None if _ckpt_stop else rescue_failed_nets(
+    _rec_pass_b = _cap_rec_budget(110.0 if final_reconcile else (20.0 if _rec_dl is not None else 40.0))
+    _rec_net_b = min(20.0 if final_reconcile else 10.0, _rec_pass_b) if _rec_dl is not None else (20.0 if final_reconcile else 10.0)
+    rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _rec_pass_b <= 0.5)) else rescue_failed_nets(
         state, single_ended_nets, net_clearances=net_clearances,
         progress_callback=progress_callback, cancel_check=cancel_check,
-        pass_budget_s=(110.0 if final_reconcile else 40.0),
-        per_net_budget_s=(20.0 if final_reconcile else 10.0))
+        pass_budget_s=_rec_pass_b,
+        per_net_budget_s=_rec_net_b)
 
     # Terminal geometry escalation ("better than shipping opens",
     # 2026-08-05): whole-net retry with track width + via size marching down
@@ -4697,12 +4731,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # ITS escalation the same way (the "opens emerged after the escalation"
     # class from the term_ecp5 study -- victims were invisible, not late).
     _esc_scope = _escalation_scope(single_ended_nets, pcb_data)
-    terminal_escalation_summary = None if _ckpt_stop else \
+    _esc_pass_b = _cap_rec_budget(30.0 if final_reconcile else (10.0 if _rec_dl is not None else 15.0))
+    terminal_escalation_summary = None if (_ckpt_stop or (_rec_dl is not None and _esc_pass_b <= 0.5)) else \
         terminal_geometry_escalation(
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check,
-            pass_budget_s=(30.0 if final_reconcile else 15.0),
-            per_net_budget_s=(12.0 if final_reconcile else 8.0))
+            pass_budget_s=_esc_pass_b,
+            per_net_budget_s=min(12.0 if final_reconcile else 8.0, _esc_pass_b))
 
     # Transactional blocker-rip rescue (R2-1): runs ONLY when open/unrouted
     # nets still remain after rescue + terminal escalation. Identifies 1-2
@@ -4711,19 +4746,21 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # committing strictly iff blocking nets drop and every blocker reconnects.
     from net_rescue import rescue_with_blocker_rip
     _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
-    blocker_rip_rescue_summary = None if _ckpt_stop else \
+    _brip_pass_b = _cap_rec_budget(25.0 if (final_reconcile or _rec_dl is not None) else 15.0)
+    blocker_rip_rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _brip_pass_b <= 0.5)) else \
         rescue_with_blocker_rip(
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check,
-            time_budget_s=(25.0 if final_reconcile else 15.0),
-            per_net_budget_s=(10.0 if final_reconcile else 8.0),
-            transactional_rip_names=_tx_rip_names)
+            time_budget_s=_brip_pass_b,
+            per_net_budget_s=min(10.0, _brip_pass_b),
+            transactional_rip_names=_tx_rip_names,
+            hard_budget_cap_s=(_cap_rec_budget(45.0) if _rec_dl is not None else None))
 
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
     # tries bounded single-net rip-and-reroute on top high-via nets with
     # elevated via_cost and relaxed direction_preference_cost.
     from net_rescue import polish_high_via_nets
-    via_polish_summary = None if _ckpt_stop else \
+    via_polish_summary = None if (_ckpt_stop or _rec_dl is not None) else \
         polish_high_via_nets(
             state, single_ended_nets, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check)
@@ -8178,9 +8215,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     or pcb_data.nets[_nid_tx].name in _prot_tx):
                 continue
             _r = _res_tx or {}
-            if (_r.get('is_existing_route') or _r.get('is_diff_pair')
+            if (_r.get('is_diff_pair')
                     or _r.get('hybrid_escape') or _r.get('failed')):
                 continue
+            if _r.get('is_existing_route'):
+                if keep_input_copper or _nid_tx not in _pe_reg_tx:
+                    continue
             if not (_r.get('new_segments') or _r.get('new_vias')):
                 continue
             _had_orig_tx = bool(_orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx))
@@ -8190,7 +8230,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
             if _esc_on_tx else None
         )
+        _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
+        _rec_budget_outer = float(_env_rec_b_outer) if _env_rec_b_outer is not None else 90.0
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)
+        _dl_tok = _RECONCILE_DEADLINE.set(
+            (time.time() + _rec_budget_outer) if _rec_budget_outer > 0 else None
+        )
         try:
             _rk = dict(_reconcile_kwargs)
             # force_reroute must NOT forward: the strip already happened in
@@ -8593,6 +8638,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
         finally:
+            _RECONCILE_DEADLINE.reset(_dl_tok)
             _RECONCILE_TX_RIP_NAMES.reset(_tx_tok)
 
     # POST-RECONCILIATION VIA NUDGE. run_post_route_cleanup (and with it
@@ -8641,7 +8687,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     board_edge_clearance=getattr(config,
                                                  'board_edge_clearance', 0.0),
                     same_net_pad_clearance=getattr(
-                        config, 'same_net_pad_clearance', -1.0))
+                        config, 'same_net_pad_clearance', -1.0),
+                    **({'config': config} if 'config' in __import__('inspect').signature(_ngv9).parameters else {}))
                 if _nv9:
                     print(f"  Post-reconciliation via nudge: moved {_nv9} "
                           f"grazing via(s) on {_nn9} net(s) by their "
