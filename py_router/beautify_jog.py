@@ -1028,8 +1028,7 @@ def _net_gate_passes(nid,
             if _slyr in _drill_only_lyrs:
                 _c0, _c1, _cr = _ng_cap(p)
                 if max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4:
-                    if not getattr(p, 'geometry_approximations', None):
-                        return True
+                    return True
             elif _slyr in _flashed_lyrs:
                 if math.hypot(ax_ - x, ay_ - y) <= tol_endpoint:
                     if _pt_seg is None:
