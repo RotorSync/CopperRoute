@@ -5748,6 +5748,16 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 ripped_segs = [s for s in snap_segs if id(s) in all_rip_s]
                 ripped_vias = [v for v in snap_vias if id(v) in all_rip_v]
 
+                import fab_tiers as _ft_brip
+                import clearance_ledger as _cl_brip
+                _snap_ft_lens = {k: len(rows) for k, rows in _ft_brip._LEDGER.items()}
+                _snap_cl_min = _cl_brip._min_clearance
+                _snap_bi_min = getattr(getattr(pcb_data, 'board_info', None), 'min_clearance_used', None)
+                _rt_brip = getattr(pcb_data, '_route_trace', None)
+                _snap_rt_ev_len = len(_rt_brip.events) if _rt_brip is not None else 0
+                _snap_rt_seq = getattr(_rt_brip, '_seq', 0) if _rt_brip is not None else 0
+                _trial_expired = False
+
                 trial_committed = False
                 try:
                     orig_segs_ref[:] = [s for s in snap_segs if id(s) not in all_rip_s]
@@ -5812,6 +5822,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             max_iterations=min(_retry_iters, _retry_ceil),
                             dynamic_iter_ceiling=_retry_ceil,
                         )
+                    _pre_a_sids = {id(s) for s in pcb_data.segments}
+                    _pre_a_vids = {id(v) for v in pcb_data.vias}
                     _phase_a_cfg = _cfg_forbid_layers(_avoid_a_lyrs)
                     _phase_b_cfg = _cfg_forbid_layers(_avoid_b_lyrs)
                     _phase_a_max = 1 if num_now > 2 else None
@@ -5933,9 +5945,17 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             _split_a_lyrs = set()
                             _split_b_lyrs = set()
                             _mv_p = None
+                            _a_seg_lyrs_p = None
+                            _a_via_lyrs_p = None
+                            _b_seg_lyrs_p = None
+                            _b_via_lyrs_p = None
                             try:
                                 for _vp in (_bv_p, _av_p):
                                     for _zp in _vp.zones:
+                                        if _brip_expired() or time.monotonic() >= _trial_mono_dl:
+                                            all_b_ok = False
+                                            _trial_expired = True
+                                            break
                                         if _zp.net_id in _third_poured:
                                             _zm = _brip_get_zm(_vp, _zp)
                                             if _zm is None or any(_zm.query_component(x, y) is None for x, y in _zp.polygon):
@@ -5945,6 +5965,10 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                         break
                                 if all_b_ok:
                                     for _pnid in _third_poured:
+                                        if _brip_expired() or time.monotonic() >= _trial_mono_dl:
+                                            all_b_ok = False
+                                            _trial_expired = True
+                                            break
                                         _oc_p, _, _op_p = _net_component_info(_bv_p, _pnid)
                                         _nc_p, _, _np_p = _net_component_info(_av_p, _pnid)
                                         _og_p = _pad_groups(_op_p)
@@ -5957,38 +5981,76 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                             }
                                             if _mv_p is None:
                                                 _mv_p = _BripCopperView(pcb_data, _after_a_segs, _after_a_vias)
+                                            if _a_seg_lyrs_p is None:
+                                                _after_a_sids_p = {id(s) for s in _after_a_segs}
+                                                _after_a_vids_p = {id(v) for v in _after_a_vias}
+                                                _a_seg_lyrs_p = {
+                                                    s.layer for s in _after_a_segs
+                                                    if id(s) not in _pre_a_sids and getattr(s, 'layer', None)
+                                                }
+                                                _a_via_lyrs_p = set()
+                                                for _av_v in _after_a_vias:
+                                                    if id(_av_v) not in _pre_a_vids:
+                                                        _a_via_lyrs_p.update(_via_spanned_layers(_av_v))
+                                                _b_seg_lyrs_p = {
+                                                    s.layer for s in pcb_data.segments
+                                                    if id(s) not in _after_a_sids_p and getattr(s, 'layer', None)
+                                                }
+                                                _b_via_lyrs_p = set()
+                                                for _bv_v in pcb_data.vias:
+                                                    if id(_bv_v) not in _after_a_vids_p:
+                                                        _b_via_lyrs_p.update(_via_spanned_layers(_bv_v))
                                             _mc_p, _, _mp_p = _net_component_info(_mv_p, _pnid)
                                             _mg_p = _pad_groups(_mp_p)
                                             _a_broke = (_mc_p > _oc_p or not _groups_preserved(_og_p, _mg_p))
                                             _b_broke = (_nc_p > _mc_p or not _groups_preserved(_mg_p, _ng_p))
                                             if _a_broke:
-                                                _split_a_lyrs.update(_zlyrs_p)
+                                                _a_hit = (_zlyrs_p & _a_seg_lyrs_p) or (_zlyrs_p & _a_via_lyrs_p) or _zlyrs_p
+                                                _split_a_lyrs.update(_a_hit)
                                             if _b_broke or not _a_broke:
-                                                _split_b_lyrs.update(_zlyrs_p)
+                                                _b_hit = (_zlyrs_p & _b_seg_lyrs_p) or (_zlyrs_p & _b_via_lyrs_p) or _zlyrs_p
+                                                _split_b_lyrs.update(_b_hit)
                             except Exception:
                                 all_b_ok = False
-                            _cur_a_p = set(_avoid_a_lyrs)
-                            _cur_b_p = set(_avoid_b_lyrs)
-                            _next_a_p = _cur_a_p | _split_a_lyrs
-                            _next_b_p = _cur_b_p | _split_b_lyrs
-                            if (not all_b_ok and _retry_d < 2
-                                    and (_next_a_p > _cur_a_p or _next_b_p > _cur_b_p)):
-                                # Retry this exact trial with accumulated split pour layer(s) forbidden
-                                # ONLY on the phase(s) that split them, while strictly enforcing Phase C.
+                            if not all_b_ok and not _trial_expired and _retry_d < 2 and (_split_a_lyrs or _split_b_lyrs):
+                                # Retry this exact trial forbidding ONLY the pour layer(s) actually touched
+                                # by the splitting phase(s); fall back to single-layer exclusions if the
+                                # combined exclusion would leave zero routable layers.
                                 _cfg_lyrs_p = list(getattr(config, 'layers', None) or _copper_layers_brip)
                                 _base_lc_p = list(getattr(config, 'layer_costs', None) or [])
                                 _routable_p = {
                                     l for li, l in enumerate(_cfg_lyrs_p)
                                     if (li >= len(_base_lc_p) or _base_lc_p[li] >= 0)
                                 }
-                                if (_routable_p - _next_a_p) and (_routable_p - _next_b_p):
-                                    _pending_trials.insert(
-                                        _t_idx,
-                                        (_prio_t, rip_ids, anchor_pts, _use_local_slice,
-                                         tuple(sorted(_next_a_p)), tuple(sorted(_next_b_p)),
-                                         _retry_d + 1)
-                                    )
+                                _cur_a_p = set(_avoid_a_lyrs)
+                                _cur_b_p = set(_avoid_b_lyrs)
+                                def _phase_forbid_cands(cur_set, split_set):
+                                    if not split_set or split_set.issubset(cur_set):
+                                        return [cur_set]
+                                    comb = cur_set | split_set
+                                    if _routable_p - comb:
+                                        return [comb]
+                                    return [
+                                        cur_set | {lyr}
+                                        for lyr in sorted(split_set - cur_set)
+                                        if _routable_p - (cur_set | {lyr})
+                                    ]
+                                _a_cands = _phase_forbid_cands(_cur_a_p, _split_a_lyrs)
+                                _b_cands = _phase_forbid_cands(_cur_b_p, _split_b_lyrs)
+                                _ins_pos = _t_idx
+                                for _na_p in _a_cands:
+                                    for _nb_p in _b_cands:
+                                        if _na_p > _cur_a_p or _nb_p > _cur_b_p:
+                                            _pending_trials.insert(
+                                                _ins_pos,
+                                                (_prio_t, rip_ids, anchor_pts, _use_local_slice,
+                                                 tuple(sorted(_na_p)), tuple(sorted(_nb_p)),
+                                                 _retry_d + 1)
+                                            )
+                                            _ins_pos += 1
 
+                    if _trial_expired:
+                        break
                     if not all_b_ok:
                         continue
 
@@ -6068,6 +6130,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         _added_segs.extend(s for r in _be for s in (r.get('new_segments') or []))
                         _added_vias.extend(v for r in _be for v in (r.get('new_vias') or []))
 
+                    if _brip_expired() or time.monotonic() >= _trial_mono_dl:
+                        _trial_expired = True
+                        break
                     _rollback_obs = None
                     try:
                         if _has_uncached_donor:
@@ -6339,6 +6404,17 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             pcb_data._via_unblock_blame = _snap_vub
                         elif hasattr(pcb_data, '_via_unblock_blame'):
                             delattr(pcb_data, '_via_unblock_blame')
+                        for _lk_rb, _llen_rb in _snap_ft_lens.items():
+                            _lrows_rb = _ft_brip._LEDGER.get(_lk_rb)
+                            if _lrows_rb is not None and len(_lrows_rb) > _llen_rb:
+                                del _lrows_rb[_llen_rb:]
+                        _cl_brip._min_clearance = _snap_cl_min
+                        if getattr(pcb_data, 'board_info', None) is not None:
+                            pcb_data.board_info.min_clearance_used = _snap_bi_min
+                        if _rt_brip is not None and len(_rt_brip.events) > _snap_rt_ev_len:
+                            del _rt_brip.events[_snap_rt_ev_len:]
+                            if hasattr(_rt_brip, '_seq'):
+                                _rt_brip._seq = _snap_rt_seq
                         _invalidate_pcb_copper_caches(pcb_data)
                         bump_copper_epoch(pcb_data)
                     else:

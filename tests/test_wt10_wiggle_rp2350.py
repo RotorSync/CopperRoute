@@ -1338,6 +1338,229 @@ def test_r3_2_uncached_donor_rollback_obs_registered_before_clear():
     )
 
 
+
+def test_r4_1_pour_split_forbids_only_touched_layer_on_multilayer_pour():
+    """Codex R4 #1: When a split third-net pour exists on BOTH F.Cu and B.Cu
+    but Phase B only drew segments on B.Cu, Phase C must forbid ONLY B.Cu
+    (leaving F.Cu routable!) rather than forbidding both F.Cu and B.Cu."""
+    import net_rescue
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'STRANDED')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_net(pcb, 3, 'DUAL_LAYER_POUR')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'G1', '1', 3, 20.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'G2', '1', 3, 25.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    # Third-net pour has zones on BOTH F.Cu AND B.Cu!
+    pcb.zones.append(Zone(
+        net_id=3, net_name='DUAL_LAYER_POUR', layer='F.Cu',
+        polygon=[(18.0, 18.0), (27.0, 18.0), (27.0, 22.0), (18.0, 22.0)],
+        clearance=0.2,
+    ))
+    pcb.zones.append(Zone(
+        net_id=3, net_name='DUAL_LAYER_POUR', layer='B.Cu',
+        polygon=[(18.0, 18.0), (27.0, 18.0), (27.0, 22.0), (18.0, 22.0)],
+        clearance=0.2,
+    ))
+    s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    seen_b_lc = []
+    def fake_connect(p_data, nid, c, nclr, **kw):
+        lc = list(getattr(c, 'layer_costs', None) or [])
+        bcu_forbid = (len(lc) >= 2 and lc[1] < 0)
+        fcu_forbid = (len(lc) >= 1 and lc[0] < 0)
+        if nid == 1:
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+            p_data.segments.append(s1)
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            seen_b_lc.append((fcu_forbid, bcu_forbid))
+            if not bcu_forbid:
+                sa = Segment(start_x=11.0, start_y=8.0, end_x=22.5, end_y=8.0, width=0.15, layer='B.Cu', net_id=2)
+                sb = Segment(start_x=22.5, start_y=8.0, end_x=22.5, end_y=24.0, width=0.30, layer='B.Cu', net_id=2)
+                sc = Segment(start_x=22.5, start_y=24.0, end_x=11.0, end_y=12.0, width=0.15, layer='B.Cu', net_id=2)
+                va = Via(x=11.0, y=8.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+                vb = Via(x=11.0, y=12.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+                p_data.segments.extend([sa, sb, sc])
+                p_data.vias.extend([va, vb])
+                return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': [va, vb]}], [c], 1
+            else:
+                sa = Segment(start_x=11.0, start_y=8.0, end_x=14.0, end_y=8.0, width=0.15, layer='F.Cu', net_id=2)
+                sb = Segment(start_x=14.0, start_y=8.0, end_x=14.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+                sc = Segment(start_x=14.0, start_y=12.0, end_x=11.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+                p_data.segments.extend([sa, sb, sc])
+                return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': []}], [c], 1
+        return [], [], 2
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+        summary = net_rescue.rescue_with_blocker_rip(
+            state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+    assert seen_b_lc == [(False, False), (False, True)], (
+        f'Must forbid ONLY touched B.Cu (leaving F.Cu routable), got {seen_b_lc}'
+    )
+    assert summary and 'STRANDED' in summary['recovered'], f'Retry on F.Cu must succeed: {summary}'
+
+
+def test_r4_2_rejected_trial_rolls_back_fab_ledger_clearance_and_route_trace():
+    """Codex R4 #2: Rejected Phase B/C trials must roll back fab_tiers._LEDGER,
+    clearance_ledger._min_clearance, board_info.min_clearance_used, and
+    pcb_data._route_trace events/_seq."""
+    import net_rescue
+    import fab_tiers
+    import clearance_ledger
+    from route_trace import RouteTrace
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'STRANDED')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.45, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    rt = RouteTrace(['F.Cu', 'B.Cu'])
+    rt.record_add([s_blk], [], net_id=2, net_name='BLOCKER', event='route')
+    pcb._route_trace = rt
+
+    orig_ft = len(fab_tiers._LEDGER['fab_tier'])
+    orig_nar = len(fab_tiers._LEDGER['narrowed'])
+    orig_cl = clearance_ledger._min_clearance
+    pcb.board_info.min_clearance_used = 0.15
+    orig_ev_len = len(rt.events)
+    orig_seq = rt._seq
+
+    def fake_connect(p_data, nid, c, nclr, **kw):
+        # Emit rejected fab_tier / narrowing / clearance / trace entries, then fail Phase B
+        fab_tiers._LEDGER['fab_tier'].append('rejected trial escalation')
+        fab_tiers.note_narrowing(nid, 'via_diameter', 0.45, 0.25, 'rejected-trial')
+        clearance_ledger._min_clearance = 0.05
+        p_data.board_info.min_clearance_used = 0.05
+        if nid == 1:
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+            p_data.segments.append(s1)
+            rt.record_add([s1], [], net_id=1, net_name='STRANDED', event='route')
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': []}], [c], 1
+        return [], [], 2  # Phase B fails -> rollback!
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+        summary = net_rescue.rescue_with_blocker_rip(
+            state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+
+    assert summary and not summary['recovered']
+    assert len(fab_tiers._LEDGER['fab_tier']) == orig_ft, 'Rejected fab_tier entries leaked'
+    assert len(fab_tiers._LEDGER['narrowed']) == orig_nar, 'Rejected narrowed entries leaked'
+    assert clearance_ledger._min_clearance == orig_cl, 'Rejected clearance_ledger min leaked'
+    assert pcb.board_info.min_clearance_used == 0.15, 'Rejected board_info.min_clearance_used leaked'
+    assert len(rt.events) == orig_ev_len and rt._seq == orig_seq, 'Rejected RouteTrace events leaked'
+
+
+def test_r4_3_expiry_during_pour_grading_and_before_publication_aborts_without_commit():
+    """Codex R4 #3: Expiring during Phase C pour grading OR immediately before
+    publication must roll back cleanly and never commit past deadline."""
+    import net_rescue
+    import plane_fill_model
+
+    # (a) Expiry during pour grading aborts loop without checking remaining pours or committing
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'STRANDED')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_net(pcb, 3, 'POUR_A')
+    _add_net(pcb, 4, 'POUR_B')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'GA1', '1', 3, 20.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'GA2', '1', 3, 25.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'GB1', '1', 4, 30.0, 30.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'GB2', '1', 4, 35.0, 30.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    pcb.zones.append(Zone(net_id=3, net_name='POUR_A', layer='B.Cu',
+                          polygon=[(18.0, 18.0), (27.0, 18.0), (27.0, 22.0), (18.0, 22.0)], clearance=0.2))
+    pcb.zones.append(Zone(net_id=4, net_name='POUR_B', layer='B.Cu',
+                          polygon=[(28.0, 28.0), (37.0, 28.0), (37.0, 32.0), (28.0, 32.0)], clearance=0.2))
+    s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    def fake_connect_ok(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+            p_data.segments.append(s1)
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            sa = Segment(start_x=11.0, start_y=8.0, end_x=14.0, end_y=8.0, width=0.15, layer='F.Cu', net_id=2)
+            sb = Segment(start_x=14.0, start_y=8.0, end_x=14.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+            sc = Segment(start_x=14.0, start_y=12.0, end_x=11.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+            p_data.segments.extend([sa, sb, sc])
+            return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': []}], [c], 1
+        return [], [], 2
+
+    zm_calls = [0]
+    real_get_zm = plane_fill_model.get_zone_model
+    tok_ref = [None]
+    def expire_on_first_zm(v, z):
+        zm_calls[0] += 1
+        res = real_get_zm(v, z)
+        # Expire reconcile deadline after first zone check
+        net_rescue._RECONCILE_DEADLINE.set(time.monotonic() - 1.0)
+        return res
+
+    tok = net_rescue._RECONCILE_DEADLINE.set(time.monotonic() + 30.0)
+    try:
+        with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect_ok),              patch.object(plane_fill_model, 'get_zone_model', side_effect=expire_on_first_zm):
+            sum_a = net_rescue.rescue_with_blocker_rip(
+                state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+    finally:
+        net_rescue._RECONCILE_DEADLINE.reset(tok)
+
+    assert zm_calls[0] == 1, f'Pour grading must abort immediately on expiry, saw {zm_calls[0]} calls'
+    assert sum_a and not sum_a['recovered'], f'Expired pour grading must NOT commit: {sum_a}'
+
+    # (b) Expiry immediately before publication (after Phase C passes, no zones) must NOT commit
+    pcb2 = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb2, 1, 'STRANDED')
+    _add_net(pcb2, 2, 'BLOCKER')
+    _add_pad(pcb2, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    s_blk2 = _add_seg(pcb2, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    r2_b = {'net_id': 2, 'new_segments': [s_blk2], 'new_vias': []}
+    state2 = RoutingState(pcb_data=pcb2, config=cfg, results=[r2_b], routed_results={2: r2_b})
+
+    real_drc_ok = net_rescue._blocker_rip_drc_ok
+    def expire_after_drc(*a, **kw):
+        ok = real_drc_ok(*a, **kw)
+        net_rescue._RECONCILE_DEADLINE.set(time.monotonic() - 1.0)
+        return ok
+
+    tok2 = net_rescue._RECONCILE_DEADLINE.set(time.monotonic() + 30.0)
+    try:
+        with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect_ok),              patch.object(net_rescue, '_blocker_rip_drc_ok', side_effect=expire_after_drc):
+            sum_b = net_rescue.rescue_with_blocker_rip(
+                state2, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+    finally:
+        net_rescue._RECONCILE_DEADLINE.reset(tok2)
+
+    assert sum_b and not sum_b['recovered'], f'Expired trial must NOT publish past deadline: {sum_b}'
+    assert len(pcb2.segments) == 1 and pcb2.segments[0] is s_blk2, 'Board copper must be rolled back on pre-pub expiry'
+
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_') and callable(fn):
