@@ -1007,29 +1007,36 @@ def _net_gate_passes(nid,
 
     _ng_via_info = [(v.x, v.y, _ng_vcl(v, _ng_cu_layers)) for v in vias]
     _ng_pad_info = []
+    _ng_cu_set = set(_ng_cu_layers)
     for p in pads:
         if getattr(p, 'pad_type', '') == 'np_thru_hole':
             continue
         _is_pth = _ng_pth(p)
+        _decl_cu = set(_ng_epl(getattr(p, 'layers', None) or (), _ng_cu_layers))
         _unf_set = _ng_unf(p, _ng_cu_layers) if _is_pth else frozenset()
-        _flashed_lyrs = (set(_ng_cu_layers) - _unf_set) if _is_pth else set(_ng_epl(getattr(p, 'layers', None) or (), _ng_cu_layers))
+        _flashed_lyrs = _decl_cu - _unf_set
+        _drill_only_lyrs = (_ng_cu_set - _flashed_lyrs) if _is_pth else frozenset()
         _ng_pad_info.append((p, getattr(p, 'global_x', getattr(p, 'x', 0.0)),
                              getattr(p, 'global_y', getattr(p, 'y', 0.0)),
-                             _is_pth, _unf_set, _flashed_lyrs))
+                             _drill_only_lyrs, _flashed_lyrs))
 
     def _anchored(x, y, seg):
         _slyr = seg.layer
         _sw_h = (seg.width or 0.2) * 0.5
-        for p, ax_, ay_, _is_pth, _unf_set, _flashed_lyrs in _ng_pad_info:
-            if _slyr in _unf_set:
+        _pt_seg = None
+        for p, ax_, ay_, _drill_only_lyrs, _flashed_lyrs in _ng_pad_info:
+            if _slyr in _drill_only_lyrs:
                 _c0, _c1, _cr = _ng_cap(p)
-                if (max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4
-                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
-                    return True
+                if max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4:
+                    if not getattr(p, 'geometry_approximations', None):
+                        return True
             elif _slyr in _flashed_lyrs:
-                if (math.hypot(ax_ - x, ay_ - y) <= tol_endpoint
-                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
-                    return True
+                if math.hypot(ax_ - x, ay_ - y) <= tol_endpoint:
+                    if _pt_seg is None:
+                        _pt_seg = Segment(start_x=x, start_y=y, end_x=x, end_y=y,
+                                          width=seg.width, layer=_slyr, net_id=seg.net_id)
+                    if _ng_sped(_pt_seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4:
+                        return True
         for vx_, vy_, vlyrs in _ng_via_info:
             if _slyr in vlyrs and math.hypot(vx_ - x, vy_ - y) <= tol_endpoint:
                 return True

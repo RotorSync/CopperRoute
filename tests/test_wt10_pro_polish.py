@@ -759,7 +759,41 @@ def test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard():
         1, pcb_off_rd.segments, [], pcb_off_rd.pads_by_net[1], [],
         {id(s) for s in segs_off_rd}, [s_in1_nom], pcb_off_rd,
     ) is False, "Nominal pad center falsely anchored unflashed In1.Cu endpoint!"
-    print("  PASS: R3 B3 legacy fail-closed, R3 B6 1e-6 3-width, R4 B2 & R5 layer-aware _anchored")
+    # (c) R6 B1: Offset custom pad whose copper sits at x=12..13 while nominal center is (10,10):
+    #     a segment from (10,10)->(13,10) crosses copper at its far half, NOT at endpoint (10,10) -> MUST return False!
+    p_cust_off = _mk_pad(
+        "U5", "1", 1, 10.0, 10.0, sx=0.4, sy=0.4, shape="custom",
+        layers=["F.Cu", "F.Mask"],
+        polygons=[[(11.7, 9.7), (12.5, 9.7), (12.5, 10.3), (11.7, 10.3)]],
+    )
+    p_dst_c = _mk_pad("U6", "1", 1, 13.0, 10.0, sx=0.6, sy=0.6, shape="circle", layers=["F.Cu", "F.Mask"])
+    s_old_c = Segment(start_x=12.0, start_y=10.0, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1)
+    s_bad_c = Segment(start_x=10.0, start_y=10.0, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1)
+    pcb_c = _make_pcb([p_cust_off, p_dst_c], [s_old_c])
+    assert _net_gate_passes(
+        1, pcb_c.segments, [], pcb_c.pads_by_net[1], [],
+        {id(s_old_c)}, [s_bad_c], pcb_c,
+    ) is False, "Far-half crossing falsely anchored floating endpoint (10,10)!"
+
+    # (d) R6 B2: PTH declaring only ['F.Cu', 'B.Cu'] (not '*.Cu') with offset drill at (12, 10):
+    #     on In1.Cu it is drill-only -> (12, 10) anchored (True), (10, 10) rejected (False)!
+    p_pth_fb = _mk_pad(
+        "U7", "1", 1, 10.0, 10.0, sx=2.4, sy=1.2, shape="oval",
+        layers=["F.Cu", "B.Cu", "*.Mask"], drill=0.5, hole_x=12.0, hole_y=10.0,
+    )
+    s_fb_old = Segment(start_x=10.0, start_y=13.0, end_x=12.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
+    s_fb_ok = Segment(start_x=10.0, start_y=13.0, end_x=12.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
+    s_fb_bad = Segment(start_x=10.0, start_y=13.0, end_x=10.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
+    pcb_fb = _make_pcb([p_pth_fb, p_src_rd], [s_fb_old], copper_layers=cu4)
+    assert _net_gate_passes(
+        1, pcb_fb.segments, [], pcb_fb.pads_by_net[1], [],
+        {id(s_fb_old)}, [s_fb_ok], pcb_fb,
+    ) is True, "PTH F.Cu/B.Cu offset drill at (12,10) should be anchored on In1.Cu!"
+    assert _net_gate_passes(
+        1, pcb_fb.segments, [], pcb_fb.pads_by_net[1], [],
+        {id(s_fb_old)}, [s_fb_bad], pcb_fb,
+    ) is False, "PTH F.Cu/B.Cu nominal center (10,10) should NOT be anchored on In1.Cu!"
+    print("  PASS: R3 B3/B6, R4 B2, R5 & R6 layer/endpoint-exact _anchored")
 
 
 if __name__ == "__main__":
@@ -781,4 +815,4 @@ if __name__ == "__main__":
     test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6()
     test_blocker10_and_r2_b7_strict_check_invalid_fail_closed()
     test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard()
-    print("ALL 18 Wave 10 Track 10D R6 Polish & Blocker Regression tests PASSED!")
+    print("ALL 18 Wave 10 Track 10D R7 Polish & Blocker Regression tests PASSED!")
