@@ -1928,9 +1928,7 @@ import contextvars as _contextvars
 _RECONCILE_TX_RIP_NAMES: _contextvars.ContextVar = _contextvars.ContextVar(
     '_reconcile_tx_rip_names', default=None
 )
-_RECONCILE_DEADLINE: _contextvars.ContextVar = _contextvars.ContextVar(
-    '_reconcile_deadline', default=None
-)
+from net_rescue import _RECONCILE_DEADLINE
 
 _NESTED_CALL_LEDGERS = (
     '_preexisting_rips',
@@ -4747,6 +4745,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from net_rescue import rescue_with_blocker_rip
     _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
     _brip_pass_b = _cap_rec_budget(25.0 if (final_reconcile or _rec_dl is not None) else 15.0)
+    _pending_plane_brip = None
+    if final_reconcile and getattr(pcb_data, 'zones', None):
+        _z_nids_brip = {z.net_id for z in pcb_data.zones if getattr(z, 'net_id', 0)}
+        _pending_plane_brip = {nid for _, nid in _esc_scope if nid in _z_nids_brip} or None
     blocker_rip_rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _brip_pass_b <= 0.5)) else \
         rescue_with_blocker_rip(
             state, _esc_scope, net_clearances=net_clearances,
@@ -4754,7 +4756,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             time_budget_s=_brip_pass_b,
             per_net_budget_s=min(10.0, _brip_pass_b),
             transactional_rip_names=_tx_rip_names,
-            hard_budget_cap_s=(_cap_rec_budget(45.0) if _rec_dl is not None else None))
+            hard_budget_cap_s=(_cap_rec_budget(45.0) if _rec_dl is not None else None),
+            pending_plane_net_ids=_pending_plane_brip)
 
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
     # tries bounded single-net rip-and-reroute on top high-via nets with
@@ -8491,11 +8494,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rok = 0
                 _rfail = 0
                 _rt = 0.0
-                _rec_t0 = time.time()
-                _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 90.0
+                _rec_t0 = time.monotonic()
+                _rec_budget_s = _rec_budget_outer
                 for _lap10 in range(3):
-                    if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
+                    if _lap10 > 0 and _rec_budget_s > 0 and (time.monotonic() - _rec_t0) >= _rec_budget_s:
                         print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
                         break
                     # GUI-parity reconciliation (gap-closure): re-invoke against
@@ -8621,11 +8623,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # grading, no snapshots, no temp board files.
                 _rok = 0
                 _rfail, _rt = 0, 0.0
-                _rec_t0 = time.time()
-                _env_rec_b = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-                _rec_budget_s = float(_env_rec_b) if _env_rec_b is not None else 90.0
+                _rec_t0 = time.monotonic()
+                _rec_budget_s = _rec_budget_outer
                 for _lap10 in range(3):
-                    if _lap10 > 0 and _rec_budget_s > 0 and (time.time() - _rec_t0) >= _rec_budget_s:
+                    if _lap10 > 0 and _rec_budget_s > 0 and (time.monotonic() - _rec_t0) >= _rec_budget_s:
                         print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
                         break
                     _lrok, _lrfail, _lrt = batch_route(

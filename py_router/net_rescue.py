@@ -526,8 +526,14 @@ def _net_component_info(pcb_data, net_id):
     return len(comp_pads), comp_points, comp_pads
 
 
-def _padless_island_count(pcb_data, net_id):
-    """Count copper-only connected components of `net_id` detached from all pads/zones."""
+import contextvars as _contextvars
+_RECONCILE_DEADLINE: _contextvars.ContextVar = _contextvars.ContextVar(
+    '_reconcile_deadline', default=None
+)
+
+
+def _padless_copper_ids(pcb_data, net_id):
+    """Return (frozenset(seg_ids), frozenset(via_ids)) of copper detached from all pads/zones."""
     from check_connected import check_net_connectivity
 
     _by_s, _by_v, _by_z = _net_copper_buckets(pcb_data)
@@ -535,7 +541,7 @@ def _padless_island_count(pcb_data, net_id):
     net_vias = _by_v.get(net_id, [])
     net_zones = _by_z.get(net_id, [])
     if not net_segments and not net_vias:
-        return 0
+        return frozenset(), frozenset()
     net_pads = pcb_data.pads_by_net.get(net_id, [])
     res = check_net_connectivity(net_id, net_segments, net_vias, net_pads,
                                  net_zones, return_graph=True,
@@ -548,42 +554,27 @@ def _padless_island_count(pcb_data, net_id):
         {uf.find(rep) for rep in (graph.get('pad_index_repr') or {}).values()}
         | {uf.find(rep) for rep in (graph.get('zone_index_repr') or {}).values()}
     )
-    padless_roots = set()
+    padless_s = set()
     for si, seg in enumerate(net_segments):
         if getattr(seg, 'graphic', False):
             continue
-        root = uf.find(2 * si)
-        if root not in live:
-            padless_roots.add(root)
+        if uf.find(2 * si) not in live:
+            padless_s.add(id(seg))
     via_repr = graph.get('via_index_repr') or {}
-    isolated_vias = 0
-    for vi in range(len(net_vias)):
+    padless_v = set()
+    for vi, v in enumerate(net_vias):
         rep = via_repr.get(vi)
-        if rep is None:
-            isolated_vias += 1
-        else:
-            root = uf.find(rep)
-            if root not in live:
-                padless_roots.add(root)
-    return len(padless_roots) + isolated_vias
+        if rep is None or uf.find(rep) not in live:
+            padless_v.add(id(v))
+    return frozenset(padless_s), frozenset(padless_v)
 
 
 def _reconcile_remaining_s():
-    """Remaining monotonic seconds on route._RECONCILE_DEADLINE, or None if unset."""
-    import sys as _sys
-    _rem = None
-    for _mname in ('route', 'py_router.route'):
-        _rmod = _sys.modules.get(_mname)
-        if _rmod is None:
-            continue
-        _cv = getattr(_rmod, '_RECONCILE_DEADLINE', None)
-        if _cv is None:
-            continue
-        _dl = _cv.get()
-        if _dl is not None:
-            _r = max(0.0, float(_dl) - time.monotonic())
-            _rem = _r if _rem is None else min(_rem, _r)
-    return _rem
+    """Remaining monotonic seconds on _RECONCILE_DEADLINE, or None if unset."""
+    _dl = _RECONCILE_DEADLINE.get()
+    if _dl is None:
+        return None
+    return max(0.0, float(_dl) - time.monotonic())
 
 
 def _main_component(comp_pads):
@@ -4908,7 +4899,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             *,
                             wide_search_radius: float = 2.4,
                             transactional_rip_names=None,
-                            hard_budget_cap_s=None):
+                            hard_budget_cap_s=None,
+                            pending_plane_net_ids=None):
     """Transactional blocker-rip rescue for nets still stranded after
     ``rescue_failed_nets`` and ``terminal_geometry_escalation`` (R2-1).
 
@@ -4956,6 +4948,12 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
         _soft_budget_s = min(_soft_budget_s, _rec_rem_brip)
     if _soft_budget_s <= 0.0:
         return {'attempted': 0, 'recovered': [], 'unrecovered': [], 'time': 0.0}
+
+    def _brip_expired():
+        if (time.monotonic() - pass_start) >= _soft_budget_s:
+            return True
+        _rr_e = _reconcile_remaining_s()
+        return _rr_e is not None and _rr_e <= 0.0
 
     protected_nets = _build_protected_net_ids(state, pcb_data, config)
 
@@ -5042,7 +5040,17 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
     if _brip_rules is not None and hasattr(_brip_rules, 'rules') and hasattr(_brip_rules, 'fab_floor'):
         if _brip_rules.rules:
             from dataclasses import replace as _brip_dc_replace
-            _brip_dru_only = _brip_dc_replace(_brip_rules, board_min={}, fab_floor={})
+            _brip_dru_only = _brip_dc_replace(_brip_rules, board_min={}, fab_floor={}, _cache={})
+
+    def _via_spanned_layers(via_obj):
+        _v_raw = getattr(via_obj, 'layers', None) or ()
+        if (len(_v_raw) == 2 and _v_raw[0] in _copper_layers_brip
+                and _v_raw[1] in _copper_layers_brip):
+            _i0 = _copper_layers_brip.index(_v_raw[0])
+            _i1 = _copper_layers_brip.index(_v_raw[1])
+            return _copper_layers_brip[min(_i0, _i1):max(_i0, _i1) + 1]
+        _v_in = [l for l in _v_raw if l in _copper_layers_brip]
+        return _v_in or list(_copper_layers_brip)
 
     def _binding_size_floors(nid, layer=None):
         _rf = config.rule_floors(nid, layer=layer) if hasattr(config, 'rule_floors') else {}
@@ -5053,10 +5061,10 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
             _dru_vdr = float(_brip_dru_only.floor('hole_size', nid, layer=layer, type='via') or 0.0)
         elif _brip_rules is not None and not (hasattr(_brip_rules, 'rules') and hasattr(_brip_rules, 'fab_floor')):
             _dru_tw = float(_brip_rules.floor('track_width', nid, layer=layer) or 0.0)
-            _dru_vd = float(_brip_rules.floor('via_diameter', nid, type='via') or 0.0)
+            _dru_vd = float(_brip_rules.floor('via_diameter', nid, layer=layer, type='via') or 0.0)
             _dru_vdr = float(
-                _brip_rules.floor('hole_size', nid, type='via')
-                or _brip_rules.floor('via_drill', nid, type='via')
+                _brip_rules.floor('hole_size', nid, layer=layer, type='via')
+                or _brip_rules.floor('via_drill', nid, layer=layer, type='via')
                 or 0.0
             )
         _nv_sz_b, _nv_dr_b = (
@@ -5064,26 +5072,33 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
             else (float(getattr(config, 'via_size', 0.45) or 0.45),
                   float(getattr(config, 'via_drill', 0.2) or 0.2))
         )
-        _cfg_tw_b = float(getattr(config, 'track_width', 0.15) or 0.15)
-        _fab_tw_b = min(_cfg_tw_b, float(_brip_fab_min.get('track_width', 0.0762) or 0.0762))
-        _fab_vd_b = min(float(_nv_sz_b or 0.45), float(_brip_fab_min.get('via_diameter', 0.25) or 0.25))
-        _fab_vdr_b = min(float(_nv_dr_b or 0.2), float(_brip_fab_min.get('via_drill', 0.15) or 0.15))
+        _nv_sz_b = float(_nv_sz_b or getattr(config, 'via_size', 0.45) or 0.45)
+        _nv_dr_b = float(_nv_dr_b or getattr(config, 'via_drill', 0.2) or 0.2)
+        _cfg_tw_b = float(
+            (config.get_track_width(layer) if (layer and hasattr(config, 'get_track_width'))
+             else getattr(config, 'track_width', 0.15)) or 0.15
+        )
+        _fab_tw_min = float(_brip_fab_min.get('track_width', 0.0762) or 0.0762)
+        _fab_tw_b = min(_cfg_tw_b, _fab_tw_min) if _brip_can_narrow else _cfg_tw_b
+        _fab_vd_b = float(_brip_fab_min.get('via_diameter', 0.25) or 0.25)
+        _fab_vdr_b = float(_brip_fab_min.get('via_drill', 0.15) or 0.15)
+        if not _brip_can_narrow:
+            _fab_vd_b = max(_fab_vd_b, _nv_sz_b)
+            _fab_vdr_b = max(_fab_vdr_b, _nv_dr_b)
         _req_tw = max(_fab_tw_b, float(_rf.get('track_width', 0.0) or 0.0), _dru_tw, _brip_bi_tw)
         _req_vd = max(_fab_vd_b, float(_rf.get('via_diameter', 0.0) or 0.0), _dru_vd, _brip_bi_vd)
         _req_vdr = max(_fab_vdr_b, float(_rf.get('via_drill', 0.0) or 0.0), _dru_vdr, _brip_bi_vdr)
         return _req_tw, _req_vd, _req_vdr
 
     def _admissible_via_for_net(nid):
-        _nv_sz, _nv_dr = config.net_via(nid) if hasattr(config, 'net_via') else (
-            float(getattr(config, 'via_size', 0.45) or 0.45),
-            float(getattr(config, 'via_drill', 0.2) or 0.2),
-        )
-        _nv_sz = float(_nv_sz or getattr(config, 'via_size', 0.45) or 0.45)
-        _nv_dr = float(_nv_dr or getattr(config, 'via_drill', 0.2) or 0.2)
-        _, _min_vd, _min_vdr = _binding_size_floors(nid)
-        if not _brip_can_narrow:
-            return max(_nv_sz, _min_vd), max(_nv_dr, _min_vdr)
-        return _min_vd, _min_vdr
+        _max_vd = _max_vdr = 0.0
+        for _vlyr_a in (_copper_layers_brip or [None]):
+            _, _vd_l, _vdr_l = _binding_size_floors(nid, layer=_vlyr_a)
+            if _vd_l > _max_vd:
+                _max_vd = _vd_l
+            if _vdr_l > _max_vdr:
+                _max_vdr = _vdr_l
+        return _max_vd, _max_vdr
 
     def _admissible_clr(nid_a, nid_b, layer=None, kind='layer'):
         _base_c = _min_clr_brip if _brip_can_narrow else float(getattr(config, 'clearance', 0.15) or 0.15)
@@ -5378,7 +5393,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
             _trial_entries = []
             _seen_trial_keys = set()
             for _ap_grp, _gs_grp, _ipads_grp in _island_anchors:
-                if (cancel_check and cancel_check()) or (time.monotonic() - pass_start > _soft_budget_s):
+                if (cancel_check and cancel_check()) or _brip_expired():
                     break
                 blocker_dist = {}
                 same_layer_dist = {}
@@ -5418,7 +5433,11 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 # Track exact via-in-pad footprint blockers for bare SMD/BGA pads
                 _vfp_per_pad = [set() for _ in _pad_meta]
 
+                _scan_expired = False
                 for s in pcb_data.segments:
+                    if _brip_expired():
+                        _scan_expired = True
+                        break
                     bid = s.net_id
                     if bid == 0 or bid == net_id or bid in protected_nets:
                         continue
@@ -5498,7 +5517,12 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 prev_d = blocker_dist.get(bid)
                                 if prev_d is None or _cg_d < prev_d:
                                     blocker_dist[bid] = _cg_d
+                if _scan_expired:
+                    break
                 for v in pcb_data.vias:
+                    if _brip_expired():
+                        _scan_expired = True
+                        break
                     bid = v.net_id
                     if bid == 0 or bid == net_id or bid in protected_nets:
                         continue
@@ -5525,6 +5549,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             if prev_d is None or d < prev_d:
                                 blocker_dist[bid] = d
 
+                if _scan_expired:
+                    break
                 _slice_ok = {}
                 for bid in blocker_dist:
                     _slice_ok[bid] = (_collect_rip_slice(bid, _ap_grp, stranded_net_id=net_id) is not None)
@@ -5677,7 +5703,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     b_num0, _b_pts0, b_cpads0 = _net_component_info(pcb_data, bid)
                     base_b_nums[bid] = b_num0
                     base_b_groups[bid] = _pad_groups(b_cpads0)
-                    base_b_padless[bid] = _padless_island_count(pcb_data, bid)
+                    base_b_padless[bid] = _padless_copper_ids(pcb_data, bid)
                 if not valid_set:
                     continue
 
@@ -5790,9 +5816,11 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             pending_pad_nets=_rem_b or None,
                             parts_goal=base_b_nums[bid])
                         _bn_now, _, _bcp_now = _net_component_info(pcb_data, bid)
+                        _cur_ps_b, _cur_pv_b = _padless_copper_ids(pcb_data, bid)
                         if (_bn_now > base_b_nums[bid]
                                 or not _groups_preserved(base_b_groups[bid], _pad_groups(_bcp_now))
-                                or _padless_island_count(pcb_data, bid) > base_b_padless[bid]):
+                                or not _cur_ps_b.issubset(base_b_padless[bid][0])
+                                or not _cur_pv_b.issubset(base_b_padless[bid][1])):
                             all_b_ok = False
                             break
                         b_outcomes[bid] = (b_edges, b_cfgs)
@@ -5810,9 +5838,11 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 all_b_ok = False
                         for bid in rip_ids:
                             _bv_num, _, _bv_cpads = _net_component_info(pcb_data, bid)
+                            _cur_ps_c, _cur_pv_c = _padless_copper_ids(pcb_data, bid)
                             if (_bv_num > base_b_nums[bid]
                                     or not _groups_preserved(base_b_groups[bid], _pad_groups(_bv_cpads))
-                                    or _padless_island_count(pcb_data, bid) > base_b_padless[bid]):
+                                    or not _cur_ps_c.issubset(base_b_padless[bid][0])
+                                    or not _cur_pv_c.issubset(base_b_padless[bid][1])):
                                 all_b_ok = False
                                 break
                     if all_b_ok:
@@ -5836,13 +5866,15 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                     break
                             if not all_b_ok:
                                 break
-                            if _tvias_fl:
-                                _, _req_vd, _req_vdr = _binding_size_floors(_tid_fl)
-                                for _evia in _tvias_fl:
+                            for _evia in _tvias_fl:
+                                for _vlyr_c in _via_spanned_layers(_evia):
+                                    _, _req_vd, _req_vdr = _binding_size_floors(_tid_fl, layer=_vlyr_c)
                                     if ((_req_vd > 0.0 and (_evia.size or 0.0) + 1e-6 < _req_vd)
                                             or (_req_vdr > 0.0 and (_evia.drill or 0.0) + 1e-6 < _req_vdr)):
                                         all_b_ok = False
                                         break
+                                if not all_b_ok:
+                                    break
                             if not all_b_ok:
                                 break
                     if all_b_ok:
@@ -5852,42 +5884,33 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         from kicad_parser import pour_zones as _brip_pour_zones
                         from plane_fill_model import CopperView as _BripCopperView, get_zone_model as _brip_get_zm
                         _touched_set_p = {net_id} | set(rip_ids)
+                        _pending_pl_set = set(pending_plane_net_ids or ())
                         _third_poured = {
                             z.net_id for z in _brip_pour_zones(getattr(pcb_data, 'zones', ()))
                             if z.net_id not in _touched_set_p
+                            and z.net_id not in _pending_pl_set
                             and len(pcb_data.pads_by_net.get(z.net_id, ())) >= 2
                         }
                         if _third_poured:
                             _bv_p = _BripCopperView(pcb_data, snap_segs, snap_vias)
                             _av_p = _BripCopperView(pcb_data, pcb_data.segments, pcb_data.vias)
                             try:
-                                _live_poured = set()
-                                _before_poured_info = {}
-                                for _pnid in _third_poured:
-                                    _oc_p, _, _op_p = _net_component_info(_bv_p, _pnid)
-                                    # Guard already-connected third-net pours (_oc_p <= 1) so no
-                                    # blocker-rip commit can split a connected pour; skip unfinished
-                                    # pre-plane nets (_oc_p > 1) that Plane Finalize has not unified yet.
-                                    if _oc_p <= 1:
-                                        _live_poured.add(_pnid)
-                                        _before_poured_info[_pnid] = (_oc_p, _op_p)
-                                if _live_poured:
-                                    for _vp in (_bv_p, _av_p):
-                                        for _zp in _vp.zones:
-                                            if _zp.net_id in _live_poured:
-                                                _zm = _brip_get_zm(_vp, _zp)
-                                                if _zm is None or any(_zm.query_component(x, y) is None for x, y in _zp.polygon):
-                                                    all_b_ok = False
-                                                    break
-                                        if not all_b_ok:
-                                            break
-                                    if all_b_ok:
-                                        for _pnid in _live_poured:
-                                            _oc_p, _op_p = _before_poured_info[_pnid]
-                                            _nc_p, _, _np_p = _net_component_info(_av_p, _pnid)
-                                            if _nc_p > _oc_p or not _groups_preserved(_pad_groups(_op_p), _pad_groups(_np_p)):
+                                for _vp in (_bv_p, _av_p):
+                                    for _zp in _vp.zones:
+                                        if _zp.net_id in _third_poured:
+                                            _zm = _brip_get_zm(_vp, _zp)
+                                            if _zm is None or any(_zm.query_component(x, y) is None for x, y in _zp.polygon):
                                                 all_b_ok = False
                                                 break
+                                    if not all_b_ok:
+                                        break
+                                if all_b_ok:
+                                    for _pnid in _third_poured:
+                                        _oc_p, _, _op_p = _net_component_info(_bv_p, _pnid)
+                                        _nc_p, _, _np_p = _net_component_info(_av_p, _pnid)
+                                        if _nc_p > _oc_p or not _groups_preserved(_pad_groups(_op_p), _pad_groups(_np_p)):
+                                            all_b_ok = False
+                                            break
                             except Exception:
                                 all_b_ok = False
 
@@ -5919,18 +5942,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             or (isinstance(_noc_r21, dict) and any(_tid not in _noc_r21 for _tid in _check_uncached_ids))
                         )
                     )
-                    if _has_uncached_donor:
-                        _saved_wo_r21 = state.working_obstacles
-                        state.working_obstacles = None
-                        def _rollback_obs(_wo=_saved_wo_r21):
-                            state.working_obstacles = _wo
-                    else:
-                        _rollback_obs = _atomic_refresh_obstacles(
-                            getattr(state, 'working_obstacles', None),
-                            _noc_r21, pcb_data, config, _touched_ids)
-
-                    # Snapshot all mutable writer/bookkeeping objects so any error
-                    # during publication leaves board, map, and writer identical.
+                    # Snapshot all mutable writer/bookkeeping objects BEFORE any
+                    # persistent mutation (including working_obstacles) so a
+                    # BaseException at any point rolls back board, map, and writer.
                     _saved_results = list(state.results)
                     _saved_remaining = (
                         list(state.remaining_net_ids)
@@ -5979,7 +5993,17 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         _added_segs.extend(s for r in _be for s in (r.get('new_segments') or []))
                         _added_vias.extend(v for r in _be for v in (r.get('new_vias') or []))
 
+                    _rollback_obs = None
                     try:
+                        if _has_uncached_donor:
+                            _saved_wo_r21 = state.working_obstacles
+                            state.working_obstacles = None
+                            def _rollback_obs(_wo=_saved_wo_r21):
+                                state.working_obstacles = _wo
+                        else:
+                            _rollback_obs = _atomic_refresh_obstacles(
+                                getattr(state, 'working_obstacles', None),
+                                _noc_r21, pcb_data, config, _touched_ids)
                         # COMMIT transaction into routed_results / state.results!
                         for bid in rip_ids:
                             rs_ids, rv_ids = rip_slices[bid]
@@ -6145,7 +6169,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         _invalidate_pcb_copper_caches(pcb_data)
                         trial_committed = True
                     except BaseException:
-                        _rollback_obs()
+                        if _rollback_obs is not None:
+                            _rollback_obs()
                         state.results[:] = _saved_results
                         if _saved_remaining is not None:
                             state.remaining_net_ids[:] = _saved_remaining

@@ -824,6 +824,293 @@ def test_binding_size_floors_allows_auto_tier_advanced_via_rejects_below_fab_min
         f'Below-fab-min 0.12/0.05mm via must be REJECTED, got {bad_res}'
     )
 
+
+def test_r2_1_design_rules_dru_copy_does_not_poison_live_cache():
+    """Codex R2 #1: dataclasses.replace(rules, ..., _cache={}) must isolate the
+    alternate DRU-only resolver cache so live DesignRules._cache is never poisoned."""
+    import net_rescue
+    from design_rules import DesignRules, parse_dru
+
+    pcb = _make_board(('F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'STRANDED')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+
+    # Custom rule on an unrelated net (net 99) so _brip_dru_only is constructed,
+    # while board_min declares 0.50mm via diameter on the live DesignRules object.
+    dummy_rules = parse_dru('(version 1) (rule "other_net_rule" (condition "A.NetName == \'OTHER\'") (constraint track_width (min 0.20mm)))')[0]
+    dr = DesignRules(
+        board_min={'min_via_diameter': 0.50, 'min_via_drill': 0.25},
+        classes={'Default': {'priority': 2147483647}},
+        memberships={},
+        net_names={1: 'STRANDED', 2: 'BLOCKER'},
+        rules=dummy_rules,
+        copper_layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+        fab_floor={'clearance': 0.1, 'track_width': 0.0889,
+                   'via_diameter': 0.45, 'via_drill': 0.20},
+    )
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.10, via_size=0.50, via_drill=0.25,
+                          grid_step=0.05, layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+                          max_rip_up_count=2, rules=dr)
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    with patch.object(net_rescue, '_rescue_connect_net', return_value=([], [], 2)):
+        net_rescue.rescue_with_blocker_rip(
+            state, [('STRANDED', 1)], time_budget_s=2.0, per_net_budget_s=2.0)
+
+    # Live DesignRules._cache MUST NOT have been poisoned with None/0.0 from _brip_dru_only!
+    assert dr.floor('via_diameter', 1, layer='F.Cu', type='via') == 0.50, (
+        f'Live DesignRules._cache was poisoned! Got {dr.floor("via_diameter", 1, layer="F.Cu", type="via")}'
+    )
+
+
+def test_r2_2_shared_reconcile_deadline_and_discovery_sweep_polling():
+    """Codex R2 #2: route._RECONCILE_DEADLINE is net_rescue._RECONCILE_DEADLINE
+    (works when route.py runs as CLI __main__), and discovery sweep stops
+    immediately when the deadline expires mid-scan."""
+    import route
+    import net_rescue
+
+    assert route._RECONCILE_DEADLINE is net_rescue._RECONCILE_DEADLINE
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'OPEN')
+    _add_net(pcb, 2, 'SEG_CLOUD')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    segs = [_add_seg(pcb, 2, 11.0 + i * 0.01, 8.0, 11.0 + i * 0.01, 12.0) for i in range(205)]
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2 = {'net_id': 2, 'new_segments': list(segs), 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    visited = [0]
+    orig_pt_seg = None
+    from geometry_utils import point_to_segment_distance as _orig_pt_seg
+    orig_pt_seg = _orig_pt_seg
+
+    # Deadline starts at t=100.0 + 1.0 = 101.0; after 12 monotonic checks, clock jumps to 105.0 (expired)
+    ticks = [0]
+    def fake_mono():
+        ticks[0] += 1
+        return 100.0 if ticks[0] <= 12 else 105.0
+
+    def counting_pt_seg(*a, **kw):
+        visited[0] += 1
+        return orig_pt_seg(*a, **kw)
+
+    tok = net_rescue._RECONCILE_DEADLINE.set(101.0)
+    try:
+        with patch.object(net_rescue.time, 'monotonic', side_effect=fake_mono),              patch('geometry_utils.point_to_segment_distance', side_effect=counting_pt_seg),              patch.object(net_rescue, '_rescue_connect_net', return_value=([], [], 2)):
+            net_rescue.rescue_with_blocker_rip(
+                state, [('OPEN', 1)], time_budget_s=60.0, per_net_budget_s=60.0)
+    finally:
+        net_rescue._RECONCILE_DEADLINE.reset(tok)
+
+    assert visited[0] < 50, f'Discovery sweep must abort on deadline expiry, visited {visited[0]} >= 50'
+
+
+def test_r2_3_phase_c_via_floor_no_min_lowering_no_narrow_and_per_layer_rule():
+    """Codex R2 #3:
+    (a) Low net_via=(0.12, 0.05) never lowers fab_floor_min (0.25/0.15) -> 0.12/0.05 via REJECTED;
+    (b) may_narrow()=False (escalation='off') enforces nominal net_via=(0.60, 0.30) -> 0.25/0.15 via REJECTED;
+    (c) Through-via (0.35mm) spanning a B.Cu 0.55mm via rule is REJECTED."""
+    import net_rescue
+    from design_rules import DesignRules, parse_dru
+
+    def _run_case(via_sz, via_dr, cfg_via_sz, cfg_via_dr, rules=None, narrow_allowed=True):
+        layers = ('F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu')
+        pcb = _make_board(layers)
+        _add_net(pcb, 1, 'STRANDED')
+        _add_net(pcb, 2, 'BLOCKER')
+        _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+        s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+        cfg = GridRouteConfig(
+            track_width=0.15, clearance=0.10,
+            via_size=cfg_via_sz, via_drill=cfg_via_dr,
+            net_via_sizes={1: (cfg_via_sz, cfg_via_dr)},
+            grid_step=0.05, layers=list(layers), max_rip_up_count=2, rules=rules,
+        )
+        r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+        state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+        s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+        v1 = Via(x=10.5, y=10.0, size=via_sz, drill=via_dr, layers=['F.Cu', 'B.Cu'], net_id=1)
+        s2 = Segment(start_x=11.0, start_y=8.0, end_x=11.0, end_y=12.0, width=0.15, layer='B.Cu', net_id=2)
+        v2a = Via(x=11.0, y=8.0, size=max(cfg_via_sz, 0.60), drill=max(cfg_via_dr, 0.30), layers=['F.Cu', 'B.Cu'], net_id=2)
+        v2b = Via(x=11.0, y=12.0, size=max(cfg_via_sz, 0.60), drill=max(cfg_via_dr, 0.30), layers=['F.Cu', 'B.Cu'], net_id=2)
+
+        def fake_connect(p_data, nid, c, nclr, **kw):
+            if nid == 1:
+                p_data.segments.append(s1)
+                p_data.vias.append(v1)
+                return [{'net_id': 1, 'new_segments': [s1], 'new_vias': [v1]}], [c], 1
+            if nid == 2:
+                p_data.segments.append(s2)
+                p_data.vias.extend([v2a, v2b])
+                return [{'net_id': 2, 'new_segments': [s2], 'new_vias': [v2a, v2b]}], [c], 1
+            return [], [], 2
+
+        import fab_tiers
+        with patch.object(fab_tiers, 'may_narrow', return_value=narrow_allowed),              patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+            return net_rescue.rescue_with_blocker_rip(
+                state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+
+    # (a) net_via below fab floor cannot lower fab_floor_min -> 0.12/0.05 via REJECTED
+    res_a = _run_case(0.12, 0.05, cfg_via_sz=0.12, cfg_via_dr=0.05, narrow_allowed=True)
+    assert res_a and not res_a['recovered'], f'(a) 0.12/0.05 via must be rejected even if net_via=0.12/0.05: {res_a}'
+
+    # (b) may_narrow()=False enforces nominal net_via=(0.60, 0.30) -> 0.25/0.15 via REJECTED
+    res_b = _run_case(0.25, 0.15, cfg_via_sz=0.60, cfg_via_dr=0.30, narrow_allowed=False)
+    assert res_b and not res_b['recovered'], f'(b) 0.25/0.15 via must be rejected when may_narrow=False & net_via=0.60/0.30: {res_b}'
+
+    # (c) B.Cu-only 0.55mm via rule rejects 0.35mm through-via spanning F.Cu..B.Cu
+    bcu_via_rules = parse_dru('(version 1) (rule "bcu_big_via" (layer "B.Cu") (constraint via_diameter (min 0.55mm)))')[0]
+    dr_bcu = DesignRules(
+        board_min={},
+        classes={'Default': {'priority': 2147483647}},
+        memberships={},
+        net_names={1: 'STRANDED', 2: 'BLOCKER'},
+        rules=bcu_via_rules,
+        copper_layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+        fab_floor={'clearance': 0.1, 'track_width': 0.0889, 'via_diameter': 0.45, 'via_drill': 0.20},
+    )
+    res_c = _run_case(0.35, 0.20, cfg_via_sz=0.45, cfg_via_dr=0.20, rules=dr_bcu, narrow_allowed=True)
+    assert res_c and not res_c['recovered'], f'(c) 0.35mm through-via crossing B.Cu 0.55mm rule must be rejected: {res_c}'
+
+
+def test_r2_4_orphan_identity_swap_and_partial_third_net_pour_rejected():
+    """Codex R2 #4:
+    (a) Replacing 1 pre-existing padless segment with a NEW detached segment elsewhere
+        (1 -> 1 count, new identity) must be rejected;
+    (b) Splitting a connected pair on an already-partial 3-pad third-net pour (2 -> 3)
+        must be rejected."""
+    import net_rescue
+
+    # (a) Pre-existing padless segment replaced by a NEW detached segment elsewhere
+    pcb_a, cfg_a, state_a, b_res_a, _, (new_s1, new_s2_a, new_s2_b, new_v2_a, new_v2_b) = _make_preexisting_commit_fixture()
+    old_orphan = _add_seg(pcb_a, 2, 11.0, 10.0, 11.2, 10.0, layer='B.Cu', width=0.15)  # inside local rip window!
+    b_res_a['new_segments'].append(old_orphan)
+    new_orphan = Segment(start_x=46.0, start_y=46.0, end_x=48.0, end_y=46.0, width=0.15, layer='B.Cu', net_id=2)
+
+    def fake_swap_orphan(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            p_data.segments.append(new_s1)
+            return [{'net_id': 1, 'new_segments': [new_s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            p_data.segments.extend([new_s2_a, new_s2_b, new_orphan])
+            p_data.vias.extend([new_v2_a, new_v2_b])
+            return [{'net_id': 2, 'new_segments': [new_s2_a, new_s2_b, new_orphan], 'new_vias': [new_v2_a, new_v2_b]}], [c], 1
+        return [], [], 2
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_swap_orphan):
+        sum_a = net_rescue.rescue_with_blocker_rip(
+            state_a, [('STRANDED', 1)],
+            time_budget_s=5.0, per_net_budget_s=5.0,
+            transactional_rip_names={'PRE_BLOCKER'},
+        )
+    assert sum_a and not sum_a['recovered'], (
+        f'Replacing old padless island with a NEW detached segment must be rejected: {sum_a}'
+    )
+
+    # (b) Already-partial 3-pad third-net pour (2 parts: G1+G2 connected in zone, G3 outside -> split 2 -> 3)
+    pcb_p = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb_p, 1, 'STRANDED')
+    _add_net(pcb_p, 2, 'BLOCKER')
+    _add_net(pcb_p, 3, 'PARTIAL_POUR')
+    _add_pad(pcb_p, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'G1', '1', 3, 20.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb_p, 'G2', '1', 3, 25.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb_p, 'G3', '1', 3, 40.0, 40.0, sx=0.4, sy=0.4, layers=('B.Cu',))  # outside zone -> already 2 parts!
+    pcb_p.zones.append(Zone(
+        net_id=3, net_name='PARTIAL_POUR', layer='B.Cu',
+        polygon=[(18.0, 18.0), (27.0, 18.0), (27.0, 22.0), (18.0, 22.0)],
+        clearance=0.2,
+    ))
+    s_blk_p = _add_seg(pcb_p, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    cfg_p = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                            grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2_p = {'net_id': 2, 'new_segments': [s_blk_p], 'new_vias': []}
+    state_p = RoutingState(pcb_data=pcb_p, config=cfg_p, results=[r2_p], routed_results={2: r2_p})
+
+    s1_p = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+    s2_p1 = Segment(start_x=11.0, start_y=8.0, end_x=22.5, end_y=8.0, width=0.15, layer='B.Cu', net_id=2)
+    s2_p2 = Segment(start_x=22.5, start_y=8.0, end_x=22.5, end_y=24.0, width=0.30, layer='B.Cu', net_id=2)
+    s2_p3 = Segment(start_x=22.5, start_y=24.0, end_x=11.0, end_y=12.0, width=0.15, layer='B.Cu', net_id=2)
+    v2_p1 = Via(x=11.0, y=8.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+    v2_p2 = Via(x=11.0, y=12.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+
+    def fake_split_partial(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            p_data.segments.append(s1_p)
+            return [{'net_id': 1, 'new_segments': [s1_p], 'new_vias': []}], [c], 1
+        if nid == 2:
+            p_data.segments.extend([s2_p1, s2_p2, s2_p3])
+            p_data.vias.extend([v2_p1, v2_p2])
+            return [{'net_id': 2, 'new_segments': [s2_p1, s2_p2, s2_p3], 'new_vias': [v2_p1, v2_p2]}], [c], 1
+        return [], [], 2
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_split_partial):
+        sum_p = net_rescue.rescue_with_blocker_rip(
+            state_p, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+    assert sum_p and not sum_p['recovered'], (
+        f'Splitting connected pair on already-partial 3-pad third-net pour (2 -> 3) must be rejected: {sum_p}'
+    )
+
+
+def test_r2_6_pre_journal_interrupt_does_not_null_working_obstacles():
+    """Codex R2 #6: KeyboardInterrupt during pre-publication snapshot copy must
+    NOT leave state.working_obstacles cleared to None on the uncached-donor path."""
+    import copy as _copy
+    import net_rescue
+
+    pcb, cfg, state, b_res, _, (new_s1, new_s2_a, new_s2_b, new_v2_a, new_v2_b) = _make_preexisting_commit_fixture()
+    wo_sentinel = object()
+    state.working_obstacles = wo_sentinel
+    state._base_map_exclusions = set()  # forces _has_uncached_donor = True
+
+    def fake_connect(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            p_data.segments.append(new_s1)
+            return [{'net_id': 1, 'new_segments': [new_s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            p_data.segments.extend([new_s2_a, new_s2_b])
+            p_data.vias.extend([new_v2_a, new_v2_b])
+            return [{'net_id': 2, 'new_segments': [new_s2_a, new_s2_b], 'new_vias': [new_v2_a, new_v2_b]}], [c], 1
+        return [], [], 2
+
+    def interrupt_copy(obj):
+        raise KeyboardInterrupt('interrupt during snapshot copy')
+
+    raised = False
+    try:
+        with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect),              patch.object(_copy, 'copy', side_effect=interrupt_copy):
+            net_rescue.rescue_with_blocker_rip(
+                state, [('STRANDED', 1)],
+                time_budget_s=5.0, per_net_budget_s=5.0,
+                transactional_rip_names={'PRE_BLOCKER'},
+            )
+    except KeyboardInterrupt:
+        raised = True
+
+    assert raised, 'KeyboardInterrupt must propagate'
+    assert state.working_obstacles is wo_sentinel, (
+        'state.working_obstacles must NOT be nulled before entering try/except BaseException'
+    )
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_') and callable(fn):
