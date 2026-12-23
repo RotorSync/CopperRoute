@@ -940,7 +940,8 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
                 _c0 = [Segment(start_x=fx, start_y=fy, end_x=ex, end_y=ey,
                                width=w, layer=layer, net_id=net_id)]
                 _c0_pres = {id(p) for p in (preserved_pads or ())}
-                _c0_ok = (_seg_pad_edge_dist_exact(_c0[0], pad) <= (w or 0.2) / 2.0 - 1e-4)
+                _c0_cu = copper_layers if 'copper_layers' in locals() else None
+                _c0_ok = (_seg_pad_edge_dist_exact(_c0[0], pad, copper_layers=_c0_cu, fail_closed_contact=True) <= (w or 0.2) / 2.0 - 1e-4)
                 if _c0_ok and preserved_branches:
                     from pcb_modification import _seg_seg_min_dist as _ss_c0
                     for pb in preserved_branches:
@@ -949,10 +950,10 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
                 if _c0_ok and other_pads:
                     for op in other_pads:
                         if id(op) in _c0_pres:
-                            if _seg_pad_edge_dist_exact(_c0[0], op) > (w or 0.2) / 2.0 - 1e-4:
+                            if _seg_pad_edge_dist_exact(_c0[0], op, copper_layers=_c0_cu, fail_closed_contact=True) > (w or 0.2) / 2.0 - 1e-4:
                                 _c0_ok = False; break
                         else:
-                            if _seg_pad_edge_dist_exact(_c0[0], op) <= (w or 0.2) / 2.0 + 0.025:
+                            if _seg_pad_edge_dist_exact(_c0[0], op, copper_layers=_c0_cu) <= (w or 0.2) / 2.0 + 0.025:
                                 _c0_ok = False; break
                 if _c0_ok and other_vias:
                     from pcb_modification import _pt_seg as _pt_seg_c0
@@ -2221,7 +2222,13 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 if b_c is None:
                                     b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
                                     _tc['conn'] = b_c
-                                _a_conn = _cc_cnc(nid, _trial_cc, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
+                                _trial_pcb_cc = pcb_data
+                                if _has_pour_cc:
+                                    import copy as _cc_copy
+                                    _trial_pcb_cc = _cc_copy.copy(pcb_data)
+                                    _trial_pcb_cc.__dict__.pop('_zone_fill_model_cache', None)
+                                    _trial_pcb_cc.segments = [s for s in pcb_data.segments if id(s) not in tri_ids] + list(cand_segs)
+                                _a_conn = _cc_cnc(nid, _trial_cc, vias_nid, pads_nid, zones_nid, pcb_data=_trial_pcb_cc)
                                 if (len(_a_conn.get('disconnected_pads') or []) > len(b_c.get('disconnected_pads') or [])
                                         or (_a_conn.get('num_components') or 1) > (b_c.get('num_components') or 1)
                                         or (b_c.get('connected') and not _a_conn.get('connected'))):

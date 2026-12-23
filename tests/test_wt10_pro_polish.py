@@ -3,6 +3,7 @@
 import math
 import os
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "py_router"))
@@ -17,9 +18,10 @@ from beautify_stub_repair import (
     beautify_t_junction_split,
     _fast_net_cyclomatic,
     _net_cycle_rank,
+    _local_splice_preserves_connectivity,
 )
 from check_cycles import net_cyclomatic
-from check_drc import _segment_to_rings_distance, check_via_segment_overlap, run_drc
+from check_drc import _segment_to_rings_distance, check_via_segment_overlap, check_segment_overlap
 from qfn_fanout import generate_qfn_fanout
 from geometry_utils import point_to_segment_distance
 
@@ -63,15 +65,18 @@ def _make_pcb(pads, segs, vias=None, copper_layers=None):
     )
 
 
+def _apply_edits(pcb, rem, add):
+    rids = {id(s) for s in rem}
+    return [s for s in pcb.segments if id(s) not in rids] + list(add)
+
+
 def test_fast_net_cyclomatic_exact_parity():
-    # Synthetic multi-layer + T-junction + close-endpoint graph (exact 2 independent cycles)
     p1 = _mk_pad("U1", "1", 1, 10.0, 10.0, drill=0.4)
     p2 = _mk_pad("U2", "1", 1, 20.0, 10.0, drill=0.4)
     v1 = Via(x=15.0, y=10.0, size=0.6, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=1)
     segs = [
         Segment(start_x=10.0, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=15.0, start_y=10.0, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        # T-junction branch and loop back through B.Cu
         Segment(start_x=12.5, start_y=10.0, end_x=12.5, end_y=14.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=12.5, start_y=14.0, end_x=15.0, end_y=14.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=15.0, start_y=14.0, end_x=15.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
@@ -81,7 +86,6 @@ def test_fast_net_cyclomatic_exact_parity():
     got = _fast_net_cyclomatic(segs, [v1], [p1, p2])
     rank = _net_cycle_rank(segs, [v1], [p1, p2], copper_layers=["F.Cu", "B.Cu"])
     assert ref == 2 and got == ref and rank == ref, (ref, got, rank)
-    # Also test parity on a real board if present
     watchy = os.path.join(ROOT, "kicad_files", "watchy.kicad_pcb")
     if os.path.exists(watchy):
         pcb = parse_kicad_pcb(watchy)
@@ -106,7 +110,6 @@ def test_stub_repair_isolated_c2c_and_wide_tjunc():
     assert any(math.hypot(x - p1.global_x, y - p1.global_y) <= 0.01 for x, y in eps), eps
     assert any(math.hypot(x - v1.x, y - v1.y) <= 0.01 for x, y in eps), eps
 
-    # Case 2: Wide-track T-junction gap (0.20mm > 0.16mm, w=0.50mm -> cap overlap!)
     pa = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.0, sy=1.0, shape="circle")
     pb = _mk_pad("U2", "1", 1, 10.0, 20.0, sx=1.0, sy=1.0, shape="circle")
     pc = _mk_pad("U3", "1", 1, 20.0, 25.0, sx=1.0, sy=1.0, shape="circle")
@@ -119,7 +122,6 @@ def test_stub_repair_isolated_c2c_and_wide_tjunc():
 
 
 def test_jog_boundary_bends_and_named_netclass_mid_clr():
-    # Case 1: Named non-Default netclass MUST NOT descend to _mid_clr, while Default DOES!
     def _mk_detour_pcb():
         p1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=0.6, sy=0.6, shape="circle")
         p2 = _mk_pad("U2", "1", 1, 20.0, 10.0, sx=0.6, sy=0.6, shape="circle")
@@ -135,11 +137,13 @@ def test_jog_boundary_bends_and_named_netclass_mid_clr():
     clearance_ledger.reset()
     try:
         clearance_ledger.record(0.10)
-        # 1a) Named netclass (0.40mm) -> strictly protected on EVERY final net-1 segment!
+        # 1a) Named netclass (0.40mm) -> strictly protected on EVERY applied net-1 segment!
         pcb_named, p3_named = _mk_detour_pcb()
         cfg_named = GridRouteConfig(clearance=0.25, net_clearances={1: 0.40})
-        beautify_jog_consolidation(pcb_named, config=cfg_named)
-        for ns in pcb_named.segments:
+        rem_n, add_n = beautify_jog_consolidation(pcb_named, config=cfg_named)
+        final_named = _apply_edits(pcb_named, rem_n, add_n)
+        assert rem_n == [] and add_n == [], (rem_n, add_n)
+        for ns in final_named:
             if ns.net_id == 1:
                 d_edge = _seg_pad_edge_dist_exact(ns, p3_named, copper_layers=["F.Cu", "B.Cu"]) - ns.width * 0.5
                 assert d_edge >= 0.40 - 1e-4, f"Named netclass (0.40mm) violated: gap={d_edge:.4f}mm"
@@ -148,7 +152,8 @@ def test_jog_boundary_bends_and_named_netclass_mid_clr():
         pcb_def, _ = _mk_detour_pcb()
         cfg_def = GridRouteConfig(clearance=0.25)
         rem_d, add_d = beautify_jog_consolidation(pcb_def, config=cfg_def)
-        assert len(add_d) == 1 and len(rem_d) == 3, (len(rem_d), len(add_d))
+        final_def = _apply_edits(pcb_def, rem_d, add_d)
+        assert len(add_d) == 1 and len(rem_d) == 3 and len(final_def) == 1, (len(rem_d), len(add_d), len(final_def))
     finally:
         clearance_ledger.reset()
 
@@ -162,13 +167,14 @@ def test_jog_boundary_bends_and_named_netclass_mid_clr():
         Segment(start_x=11.5, start_y=13.0, end_x=11.5, end_y=14.5, width=0.2, layer="F.Cu", net_id=1),
     ]
     pcb_pe = _make_pcb([pe1, pe2], segs_pe)
-    beautify_jog_consolidation(pcb_pe, config=GridRouteConfig(clearance=0.15))
+    rem_pe, add_pe = beautify_jog_consolidation(pcb_pe, config=GridRouteConfig(clearance=0.15))
+    final_pe = _apply_edits(pcb_pe, rem_pe, add_pe)
     long_from_pad = [
-        s for s in pcb_pe.segments
+        s for s in final_pe
         if math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) >= 0.30
         and min(math.hypot(s.start_x - 10.0, s.start_y - 10.0), math.hypot(s.end_x - 10.0, s.end_y - 10.0)) <= 0.25
     ]
-    assert long_from_pad, pcb_pe.segments
+    assert long_from_pad, final_pe
     s0 = long_from_pad[0]
     ang = math.degrees(math.atan2(s0.end_y - s0.start_y, s0.end_x - s0.start_x)) % 180.0
     assert abs(ang - 90.0) <= 30.0, f"Pad entry degraded to {ang:.1f} deg!"
@@ -289,75 +295,75 @@ def test_poly_dir_dev_check_unrolled_parity():
 
 
 # =========================================================================
-# Codex R1 Blocker Regressions (#1 - #10)
+# Codex R1 & R2 Blocker Regressions
 # =========================================================================
 
-def test_blocker1_cyclomatic_per_axis_proximity_and_interior_split():
-    # 4-seg loop where closing gap is dx=0.015, dy=0.015 (< 0.02 per-axis, hypot=0.0212 > 0.02!)
+def test_blocker1_and_r2_b3_cyclomatic_exact_parity():
+    # R1 Blocker #1: 4-seg F.Cu loop with per-axis dx=0.015, dy=0.015 (hypot=0.0212 > 0.02)
     segs = [
         Segment(start_x=0.0, start_y=0.0, end_x=1.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=1.0, start_y=0.0, end_x=1.0, end_y=-1.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=1.0, start_y=-1.0, end_x=-0.015, end_y=-1.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=-0.015, start_y=-1.0, end_x=-0.015, end_y=-0.015, width=0.2, layer="F.Cu", net_id=1),
     ]
-    ref = net_cyclomatic(segs, [], [])[0]
-    fast = _fast_net_cyclomatic(segs, [], [])
-    rank = _net_cycle_rank(segs, [], [], copper_layers=["F.Cu"])
-    assert ref == 1 and fast == 1 and rank == 1, (ref, fast, rank)
+    assert net_cyclomatic(segs, [], [])[0] == _fast_net_cyclomatic(segs, [], []) == _net_cycle_rank(segs, [], [], copper_layers=["F.Cu"]) == 1
 
-    # Interior-split boundary: branch endpoint near host endpoint with dx=0.012, dy=0.012
-    # (per-axis < 0.015, hypot = 0.01697 > 0.015) — must match net_cyclomatic exactly!
-    segs_t = [
-        Segment(start_x=0.0, start_y=0.0, end_x=2.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=0.012, start_y=0.012, end_x=0.012, end_y=2.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=0.012, start_y=2.0, end_x=2.0, end_y=2.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=2.0, start_y=2.0, end_x=2.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1),
+    # R2 Blocker #3a: clamped projection interior split
+    s3a = [
+        Segment(start_x=0.0, start_y=0.0, end_x=1.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=1.0, start_y=0.0, end_x=1.0, end_y=1.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=1.0, start_y=1.0, end_x=-0.02, end_y=0.0, width=0.2, layer="F.Cu", net_id=1),
     ]
-    ref_t = net_cyclomatic(segs_t, [], [])[0]
-    fast_t = _fast_net_cyclomatic(segs_t, [], [])
-    rank_t = _net_cycle_rank(segs_t, [], [], copper_layers=["F.Cu"])
-    assert ref_t == fast_t == rank_t, (ref_t, fast_t, rank_t)
-    print("  PASS: Blocker #1 cyclomatic per-axis proximity & interior-split parity")
+    r3a = (net_cyclomatic(s3a, [], [])[0], _fast_net_cyclomatic(s3a, [], []), _net_cycle_rank(s3a, [], [], copper_layers=["F.Cu"]))
+    assert r3a == (2, 2, 2), r3a
+
+    # R2 Blocker #3b: short host inclusive boundary rounding
+    s3b = [
+        Segment(start_x=-0.04, start_y=-0.04, end_x=0.1, end_y=0.03, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=0.1, start_y=0.05, end_x=0.06, end_y=0.008, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    r3b = (net_cyclomatic(s3b, [], [])[0], _fast_net_cyclomatic(s3b, [], []), _net_cycle_rank(s3b, [], [], copper_layers=["F.Cu"]))
+    assert r3b == (2, 2, 2), r3b
+    print("  PASS: R1 B1 & R2 B3 cyclomatic per-axis & interior-split exact parity")
 
 
 def test_blocker2_pad_entry_redo_clears_mid_checker_slot():
-    # Two Default nets with descended min_clearance_used < clearance, spatial_adapter=None.
-    # Net 1 redo requires _mid_clr (priming slot 1 of _exact_clears_eff_holder) and moves
-    # copper into the corridor of Net 2 redo candidate; Net 2 MUST rebuild slot 1 and
-    # avoid colliding with Net 1 newly spliced copper!
+    # Two Default nets with descended clearance, spatial_adapter=None.
+    # Net 1 redo runs (must produce edits!) and primes _mid_clr slot 1; Net 2 must see
+    # Net 1's newly spliced copper and produce ZERO DRC violations on APPLIED segments!
     p1_th = _mk_pad("U1", "1", 1, 20.0, 10.0, sx=2.0, sy=1.2, shape="oval", drill=0.6)
     p1_src = _mk_pad("U1", "2", 1, 18.0, 13.0, sx=0.6, sy=0.6, shape="circle")
-    p1_blk = _mk_pad("U9", "1", 9, 19.55, 11.20, sx=0.38, sy=0.38, shape="circle")
-    p2_th = _mk_pad("U2", "1", 2, 20.42, 14.0, sx=2.0, sy=1.2, shape="oval", drill=0.6)
-    p2_src = _mk_pad("U2", "2", 2, 22.0, 11.0, sx=0.6, sy=0.6, shape="circle")
+    p1_blk = _mk_pad("U9", "1", 9, 20.47, 11.0, sx=0.40, sy=0.40, shape="circle")
+    p2_th = _mk_pad("U2", "1", 2, 19.40, 13.80, sx=2.0, sy=1.2, shape="oval", drill=0.6)
+    p2_src = _mk_pad("U2", "2", 2, 21.40, 10.80, sx=0.6, sy=0.6, shape="circle")
     segs = [
         Segment(start_x=18.0, start_y=13.0, end_x=18.0, end_y=12.0, width=0.2, layer="F.Cu", net_id=1),
         Segment(start_x=18.0, start_y=12.0, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=22.0, start_y=11.0, end_x=22.0, end_y=12.42, width=0.2, layer="F.Cu", net_id=2),
-        Segment(start_x=22.0, start_y=12.42, end_x=20.42, end_y=14.0, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=21.40, start_y=10.80, end_x=21.40, end_y=11.80, width=0.2, layer="F.Cu", net_id=2),
+        Segment(start_x=21.40, start_y=11.80, end_x=19.40, end_y=13.80, width=0.2, layer="F.Cu", net_id=2),
     ]
     pcb = _make_pcb([p1_th, p1_src, p1_blk, p2_th, p2_src], segs)
     import clearance_ledger
-    from check_drc import check_segment_overlap
     clearance_ledger.reset()
     try:
         clearance_ledger.record(0.09)  # _mid_clr = 0.15
         cfg = GridRouteConfig(clearance=0.20)
-        beautify_pad_entry_redo(pcb, config=cfg, spatial_adapter=None)
+        rem, add = beautify_pad_entry_redo(pcb, config=cfg, spatial_adapter=None)
     finally:
         clearance_ledger.reset()
-    for i in range(len(pcb.segments)):
-        for j in range(i + 1, len(pcb.segments)):
-            s1, s2 = pcb.segments[i], pcb.segments[j]
+    assert len(add) >= 2 and any(s.net_id == 1 for s in add), f"Expected Net 1 redo to fire, got rem={len(rem)} add={len(add)}"
+    final_segs = _apply_edits(pcb, rem, add)
+    for i in range(len(final_segs)):
+        for j in range(i + 1, len(final_segs)):
+            s1, s2 = final_segs[i], final_segs[j]
             if s1.net_id == s2.net_id or s1.layer != s2.layer:
                 continue
             hit, gap = check_segment_overlap(s1, s2, 0.14, clearance_margin=0.0)[:2]
             assert not hit, f"Stale mid checker allowed segment DRC violation: gap={gap:.4f}mm ({s1} vs {s2})"
-    print("  PASS: Blocker #2 beautify_pad_entry_redo clears _mid_clr checker slot on rebuild")
+    print("  PASS: Blocker #2 beautify_pad_entry_redo clears _mid_clr slot (applied segments DRC-clean)")
 
 
 def test_blocker3_seg_pad_edge_dist_trapezoid_layer_specs():
-    # Shape="rect" pad with a narrower trapezoid on F.Cu (trapezoid_layer_specs).
     p = _mk_pad(
         "U1", "1", 1, 10.0, 10.0, sx=2.0, sy=2.0, shape="rect",
         layers=["F.Cu", "B.Cu"],
@@ -369,42 +375,43 @@ def test_blocker3_seg_pad_edge_dist_trapezoid_layer_specs():
     print("  PASS: Blocker #3 _seg_pad_edge_dist_exact respects trapezoid_layer_specs on rect pad")
 
 
-def test_blocker4_unflashed_th_drill_capsule_discovery_and_fail_closed():
-    # Plated TH pad on 4-layer board with remove_except_start_end: In1.Cu is unflashed!
+def test_blocker4_and_r2_b1_unflashed_offset_drill_contact_and_stub_repair():
+    # Live Codex R2 B1 reproducer: 0.26mm plated drill at (10.7, 10) inside 2mm pad at (10, 10),
+    # unflashed on In1.Cu, track (10.7, 10)->(10, 12) (w=0.20mm).
+    # Must NEVER move track to (10, 10) leaving 0.47mm of air!
+    cu4 = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
     p_unf = _mk_pad(
         "U1", "1", 1, 10.0, 10.0, sx=2.0, sy=2.0, shape="circle",
-        layers=["*.Cu", "*.Mask"], drill=0.4,
+        layers=["*.Cu", "*.Mask"], drill=0.26, hole_x=10.7, hole_y=10.0,
         unconnected_layer_mode="remove_except_start_end",
     )
-    seg_ann = Segment(start_x=10.7, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
-    d_ann = _seg_pad_edge_dist_exact(
-        seg_ann, p_unf, copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], fail_closed_contact=True
-    )
-    assert d_ann > 0.45, f"Unflashed In1.Cu annulus falsely treated as contact: d={d_ann}"
+    p_dst = _mk_pad("U2", "1", 1, 10.0, 12.0, sx=0.8, sy=0.8, shape="circle", drill=0.4)
+    s_old = Segment(start_x=10.7, start_y=10.0, end_x=10.0, end_y=12.0, width=0.20, layer="In1.Cu", net_id=1)
+    pcb = _make_pcb([p_unf, p_dst], [s_old], copper_layers=cu4)
+    rem, add = beautify_stub_repair(pcb, config=GridRouteConfig(clearance=0.15))
+    final = _apply_edits(pcb, rem, add)
+    assert any(
+        _seg_pad_edge_dist_exact(s, p_unf, copper_layers=cu4, fail_closed_contact=True) <= s.width * 0.5 - 1e-4
+        for s in final
+    ), f"Unflashed offset drill opened after stub repair: {final}"
 
-    seg_hit = Segment(start_x=10.1, start_y=10.0, end_x=15.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
-    d_hit = _seg_pad_edge_dist_exact(
-        seg_hit, p_unf, copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], fail_closed_contact=True
-    )
-    assert d_hit <= 1e-6, f"Drill barrel contact should be 0.0, got {d_hit}"
+    # Direct check on _local_splice_preserves_connectivity: moving to (10, 10) MUST return False!
+    s_bad = Segment(start_x=10.0, start_y=10.0, end_x=10.0, end_y=12.0, width=0.20, layer="In1.Cu", net_id=1)
+    assert _local_splice_preserves_connectivity([s_old], [s_bad], "In1.Cu", [], [p_unf], [], None, cu4) is False
 
-    # Offset drill slot extending outside copper bbox: discovery must still find it!
-    p_off = _mk_pad(
-        "U2", "1", 1, 10.0, 10.0, sx=0.8, sy=0.8, shape="circle",
+    # Offset drill slot extending outside copper bbox: fail-closed contact detects barrel, rejects annulus
+    p_slot = _mk_pad(
+        "U3", "1", 1, 10.0, 10.0, sx=0.8, sy=0.8, shape="circle",
         layers=["*.Cu", "*.Mask"], drill=0.4, drill_w=2.4, drill_h=0.4,
         hole_x=11.0, hole_y=10.0,
         unconnected_layer_mode="remove_except_start_end",
     )
     seg_slot = Segment(start_x=12.1, start_y=10.0, end_x=16.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
-    d_slot = _seg_pad_edge_dist_exact(
-        seg_slot, p_off, copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], fail_closed_contact=True
-    )
-    assert d_slot <= 1e-6, f"Offset drill slot contact missed: d={d_slot}"
-    print("  PASS: Blocker #4 unflashed TH pad & offset drill capsule exact contact/discovery")
+    assert _seg_pad_edge_dist_exact(seg_slot, p_slot, copper_layers=cu4, fail_closed_contact=True) <= 1e-6
+    print("  PASS: R1 B4 & R2 B1 unflashed offset drill contact proof & stub repair")
 
 
 def test_blocker5_npth_and_unflashed_cycle_rank():
-    # 5a) 2mm NPTH pad around 1 open segment -> _fast_net_cyclomatic MUST be 0 (not 1!)
     p_npth = _mk_pad(
         "H1", "1", 1, 10.0, 10.0, sx=2.0, sy=2.0, shape="circle",
         layers=["*.Cu", "*.Mask"], drill=1.5, pad_type="np_thru_hole",
@@ -414,7 +421,6 @@ def test_blocker5_npth_and_unflashed_cycle_rank():
     assert _fast_net_cyclomatic(s_open, [], [p_npth]) == 0
     assert _net_cycle_rank(s_open, [], [p_npth], copper_layers=["F.Cu", "B.Cu"]) == 0
 
-    # 5b) Plated TH pad with unflashed In1.Cu: outer annulus MUST NOT bridge a cycle on In1.Cu!
     p_unf = _mk_pad(
         "U1", "1", 1, 10.0, 10.0, sx=2.0, sy=2.0, shape="circle",
         layers=["*.Cu", "*.Mask"], drill=0.4,
@@ -425,20 +431,17 @@ def test_blocker5_npth_and_unflashed_cycle_rank():
         Segment(start_x=9.2, start_y=13.0, end_x=10.8, end_y=13.0, width=0.2, layer="In1.Cu", net_id=1),
         Segment(start_x=10.8, start_y=13.0, end_x=10.8, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1),
     ]
-    r_in1 = _net_cycle_rank(segs_in1, [], [p_unf], copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
-    assert r_in1 == 0, f"Unflashed In1.Cu annulus falsely closed cycle: rank={r_in1}"
+    assert _net_cycle_rank(segs_in1, [], [p_unf], copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]) == 0
     segs_fcu = [
         Segment(start_x=s.start_x, start_y=s.start_y, end_x=s.end_x, end_y=s.end_y,
                 width=s.width, layer="F.Cu", net_id=1)
         for s in segs_in1
     ]
-    r_fcu = _net_cycle_rank(segs_fcu, [], [p_unf], copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
-    assert r_fcu == 1, f"Flashed F.Cu should close cycle: rank={r_fcu}"
+    assert _net_cycle_rank(segs_fcu, [], [p_unf], copper_layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]) == 1
     print("  PASS: Blocker #5 NPTH exclusion & unflashed layer cycle rank")
 
 
-def test_blocker6_qfn_fanout_rotated_margin_wildcard_and_custom_padstack():
-    # Build a proper 4-sided 8-pin QFN centered at (20.0, 20.0), 4x4mm body
+def test_blocker6_and_r2_b2_qfn_fanout_outer_rotated_wildcard_mixed():
     q_specs = [
         ("1", 1, 19.5, 18.0, -0.5, -2.0, 0.3, 0.8),
         ("2", 2, 20.5, 18.0,  0.5, -2.0, 0.3, 0.8),
@@ -449,63 +452,105 @@ def test_blocker6_qfn_fanout_rotated_margin_wildcard_and_custom_padstack():
         ("7", 7, 18.0, 20.5, -2.0,  0.5, 0.8, 0.3),
         ("8", 8, 18.0, 19.5, -2.0, -0.5, 0.8, 0.3),
     ]
-    qpads = []
-    for pnum, nid, gx, gy, lx, ly, sx, sy in q_specs:
-        p = _mk_pad("U1", pnum, nid, gx, gy, sx=sx, sy=sy, shape="rect")
-        p.local_x = lx
-        p.local_y = ly
-        qpads.append(p)
-    # Case A: 1.0x1.0 square foreign pad rotated 45 deg at (20.46, 17.1) with margin=0.20
-    f_rot = _mk_pad("X1", "1", 9, 20.46, 17.1, sx=1.0, sy=1.0, shape="rect", rect_rotation=45.0)
-    # Case B: Undrilled F&B.Cu wildcard foreign pad directly in front of pin 5 (20.5, 22.8)
+    def _mk_qfn_pads():
+        out = []
+        for pnum, nid, gx, gy, lx, ly, sx, sy in q_specs:
+            p = _mk_pad("U1", pnum, nid, gx, gy, sx=sx, sy=sy, shape="rect")
+            p.local_x, p.local_y = lx, ly
+            out.append(p)
+        return out
+
+    # Probe unconstrained outermost stub endpoint on +X side
+    pcb0 = _make_pcb(_mk_qfn_pads(), [])
+    pcb0.footprints["U1"].x, pcb0.footprints["U1"].y = 20.0, 20.0
+    t0, _, _ = generate_qfn_fanout(pcb0.footprints["U1"], pcb0, track_width=0.10, clearance=0.15, layer="F.Cu", extension=0.5)
+    max_x0 = max(max(t["start"][0], t["end"][0]) for t in t0)
+    tgt_stub = [t for t in t0 if abs(t["end"][0] - max_x0) < 1e-3][0]
+    y_at_max = tgt_stub["end"][1]
+    tgt_nid = tgt_stub["net_id"]
+
+    # R2 B2 live reproducer: 1mm 45-deg rotated square 0.96mm BEYOND outermost stub endpoint!
+    f_rot = _mk_pad("X1", "1", 9, max_x0 + 0.96, y_at_max, sx=1.0, sy=1.0, shape="rect", rect_rotation=45.0)
+    # Undrilled F&B.Cu wildcard foreign pad directly in front of pin 5 (20.5, 22.8)
     f_wild = _mk_pad("X2", "1", 10, 20.5, 22.8, sx=0.5, sy=0.5, shape="rect", layers=["F&B.Cu"], drill=0.0)
-    # Case C: Mixed padstack (shape="rect" with polygons offset in front of pin 6 at 19.5, 22.8)
-    f_mix = _mk_pad(
-        "X3", "1", 11, 25.0, 25.0, sx=0.3, sy=0.3, shape="rect",
+    # Custom polygon pad with center far outside _pad_near bbox (at x=30, y=30) whose copper sits in front of pin 6!
+    f_cust = _mk_pad(
+        "X3", "1", 11, 30.0, 30.0, sx=0.3, sy=0.3, shape="custom",
         polygons=[[(19.2, 22.6), (19.8, 22.6), (19.8, 23.1), (19.2, 23.1)]],
     )
-    pcb = _make_pcb(qpads + [f_rot, f_wild, f_mix], [])
-    fp = pcb.footprints["U1"]
-    fp.x, fp.y = 20.0, 20.0
-    segs, _vias, _failed = generate_qfn_fanout(fp, pcb, track_width=0.10, clearance=0.15, layer="F.Cu", extension=0.5)
-    assert segs, "Expected QFN fanout to generate stubs on unblocked pins!"
+    pcb = _make_pcb(_mk_qfn_pads() + [f_rot, f_wild, f_cust], [])
+    pcb.footprints["U1"].x, pcb.footprints["U1"].y = 20.0, 20.0
+    segs, _vias, _failed = generate_qfn_fanout(pcb.footprints["U1"], pcb, track_width=0.10, clearance=0.15, layer="F.Cu", extension=0.5)
+    assert segs, "Expected unblocked QFN pins to fan out!"
+    # Prove rotated outer pad ACTUALLY shortened/blocked the +X stub!
+    tgt_segs1 = [t for t in segs if t["net_id"] == tgt_nid]
+    max_x1 = max(max(t["start"][0], t["end"][0]) for t in tgt_segs1) if tgt_segs1 else 0.0
+    assert max_x1 < max_x0 - 1e-3, f"Outer rotated pad did not affect pin net {tgt_nid}: {max_x1} vs {max_x0}"
     from bga_fanout.reroute import _seg_hits_pad
     for s in segs:
         (x1, y1), (x2, y2) = s["start"], s["end"]
-        assert not _seg_hits_pad(x1, y1, x2, y2, f_rot, margin=0.20), (
-            f"Rotated 45-deg foreign pad missed by shortlist: {s}"
-        )
-        assert not _seg_hits_pad(x1, y1, x2, y2, f_wild, margin=0.20), (
-            f"F&B.Cu wildcard foreign pad missed by shortlist: {s}"
-        )
-    print("  PASS: Blocker #6 qfn_fanout rotated margin, F&B.Cu wildcard & mixed padstack")
+        assert not _seg_hits_pad(x1, y1, x2, y2, f_rot, margin=0.20), f"Rotated outer pad grazed: {s}"
+        assert not _seg_hits_pad(x1, y1, x2, y2, f_wild, margin=0.20), f"F&B.Cu wildcard pad grazed: {s}"
+        assert not _seg_hits_pad(x1, y1, x2, y2, f_cust, margin=0.20), f"Offset custom pad grazed: {s}"
+    print("  PASS: R1 B6 & R2 B2 qfn_fanout outer rotated pad, F&B.Cu wildcard & custom polygon")
 
 
-def test_blocker7_timeout_atomic_rollback():
-    pa = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.0, sy=1.0, shape="circle")
-    pb = _mk_pad("U2", "1", 1, 10.0, 20.0, sx=1.0, sy=1.0, shape="circle")
-    pc = _mk_pad("U3", "1", 1, 20.0, 25.0, sx=1.0, sy=1.0, shape="circle")
-    s_host = Segment(start_x=10.0, start_y=10.0, end_x=10.0, end_y=20.0, width=0.5, layer="F.Cu", net_id=1)
-    s_br = Segment(start_x=10.2, start_y=15.2, end_x=20.0, end_y=25.0, width=0.5, layer="F.Cu", net_id=1)
-    pcb_tj = _make_pcb([pa, pb, pc], [s_host, s_br])
+def test_blocker7_and_r2_b4_midrun_timeout_atomic_rollback_and_epoch():
+    # Mid-run timeout test: expire AFTER the first commit, BEFORE the second/final return!
+    # Verify atomic rollback returns ([], []), restores pcb.segments, and bumps _copper_epoch!
+    pa1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.0, sy=1.0, shape="circle")
+    pb1 = _mk_pad("U2", "1", 1, 10.0, 20.0, sx=1.0, sy=1.0, shape="circle")
+    pc1 = _mk_pad("U3", "1", 1, 20.0, 25.0, sx=1.0, sy=1.0, shape="circle")
+    pa2 = _mk_pad("U4", "1", 2, 40.0, 10.0, sx=1.0, sy=1.0, shape="circle")
+    pb2 = _mk_pad("U5", "1", 2, 40.0, 20.0, sx=1.0, sy=1.0, shape="circle")
+    pc2 = _mk_pad("U6", "1", 2, 50.0, 25.0, sx=1.0, sy=1.0, shape="circle")
+    segs_tj = [
+        Segment(start_x=10.0, start_y=10.0, end_x=10.0, end_y=20.0, width=0.5, layer="F.Cu", net_id=1),
+        Segment(start_x=10.2, start_y=15.2, end_x=20.0, end_y=25.0, width=0.5, layer="F.Cu", net_id=1),
+        Segment(start_x=40.0, start_y=10.0, end_x=40.0, end_y=20.0, width=0.5, layer="F.Cu", net_id=2),
+        Segment(start_x=40.2, start_y=15.2, end_x=50.0, end_y=25.0, width=0.5, layer="F.Cu", net_id=2),
+    ]
+    pcb_tj = _make_pcb([pa1, pb1, pc1, pa2, pb2, pc2], segs_tj)
     orig_tj = list(pcb_tj.segments)
-    rtj, atj = beautify_t_junction_split(pcb_tj, config=GridRouteConfig(clearance=0.15), max_time_s=1e-9)
+    ep_before = getattr(pcb_tj, "_copper_epoch", 0)
+    # Fake monotonic clock: stays at 0.0 for the first 4 polls (allowing edit 1 to commit!),
+    # then jumps to 999.0 so timeout fires mid-run!
+    _real_mono = time.monotonic
+    _cnt = [0]
+    def _fake_mono_tj():
+        _cnt[0] += 1
+        return 0.0 if _cnt[0] <= 5 else 999.0
+    time.monotonic = _fake_mono_tj
+    try:
+        rtj, atj = beautify_t_junction_split(pcb_tj, config=GridRouteConfig(clearance=0.15), max_time_s=1.0)
+    finally:
+        time.monotonic = _real_mono
+    ep_after = getattr(pcb_tj, "_copper_epoch", 0)
     assert rtj == [] and atj == [] and pcb_tj.segments == orig_tj, (rtj, atj)
+    assert ep_after > ep_before, f"Expected _copper_epoch bump across splice+rollback, got {ep_before}->{ep_after}"
 
+    # Mid-run timeout on beautify_jog_consolidation (expires during validation before commit!)
     p1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=0.6, sy=0.6, shape="circle")
     p2 = _mk_pad("U2", "1", 1, 20.0, 10.0, sx=0.6, sy=0.6, shape="circle")
     segs_j = [
-        Segment(start_x=10.0, start_y=10.0, end_x=13.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=13.0, start_y=10.0, end_x=14.0, end_y=9.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=14.0, start_y=9.0, end_x=16.0, end_y=9.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=16.0, start_y=9.0, end_x=17.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
-        Segment(start_x=17.0, start_y=10.0, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.0, start_y=10.0, end_x=10.45, end_y=9.55, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=10.45, start_y=9.55, end_x=19.55, end_y=9.55, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=19.55, start_y=9.55, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
     ]
     pcb_j = _make_pcb([p1, p2], segs_j)
     orig_j = list(pcb_j.segments)
-    rj, aj = beautify_jog_consolidation(pcb_j, config=GridRouteConfig(clearance=0.15), max_time_s=1e-9)
+    _cnt2 = [0]
+    def _fake_mono_j():
+        _cnt2[0] += 1
+        # Call 1: deadline init; Call 2: entry check; Call 3: loop entry -> still 0.0; Call 4 (pre-commit): expires!
+        return 0.0 if _cnt2[0] <= 3 else 999.0
+    time.monotonic = _fake_mono_j
+    try:
+        rj, aj = beautify_jog_consolidation(pcb_j, config=GridRouteConfig(clearance=0.15), max_time_s=1.0)
+    finally:
+        time.monotonic = _real_mono
     assert rj == [] and aj == [] and pcb_j.segments == orig_j, (rj, aj)
-    print("  PASS: Blocker #7 timeout atomic rollback in t_junction_split & jog_consolidation")
+    print("  PASS: R1 B7 & R2 B4 mid-run timeout atomic rollback & _copper_epoch bump")
 
 
 def test_blocker8_no_stale_conn_after_splice():
@@ -527,14 +572,17 @@ def test_blocker8_no_stale_conn_after_splice():
     pcb = _make_pcb([p1, p2, p3], segs)
     rem, add = beautify_channel_center(pcb, config=GridRouteConfig(clearance=0.15), scope_net_ids={1})
     assert len(rem) == 6 and len(add) == 6, (len(rem), len(add))
+    final_segs = _apply_edits(pcb, rem, add)
+    n1_final = [s for s in final_segs if s.net_id == 1]
+    horiz_ys = [s.start_y for s in n1_final if abs(s.start_y - s.end_y) < 1e-4]
+    assert len(horiz_ys) == 2 and all(y > 11.4 for y in horiz_ys), horiz_ys
     from check_connected import check_net_connectivity
-    n1_segs = [s for s in pcb.segments if s.net_id == 1]
-    res = check_net_connectivity(1, n1_segs, [], pcb.pads_by_net[1])
+    res = check_net_connectivity(1, n1_final, [], pcb.pads_by_net[1])
     assert res.get("connected"), f"Net 1 disconnected after sequential channel-center splices: {res}"
-    print("  PASS: Blocker #8 no stale _cc_topo_cache conn after sequential splices")
+    print("  PASS: Blocker #8 no stale _cc_topo_cache conn (applied segments shifted & connected)")
 
 
-def test_blocker9_jog_consolidation_narrow_width_budget_and_two_width_guard():
+def test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6():
     p1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=0.5, sy=0.5, shape="circle")
     p2 = _mk_pad("U2", "1", 1, 20.0, 10.0, sx=0.5, sy=0.5, shape="circle")
     p_obs = _mk_pad("U9", "1", 2, 15.0, 10.475, sx=0.4, sy=0.4, shape="circle")
@@ -545,42 +593,56 @@ def test_blocker9_jog_consolidation_narrow_width_budget_and_two_width_guard():
         Segment(start_x=18.0, start_y=8.5, end_x=20.0, end_y=10.0, width=0.30, layer="F.Cu", net_id=1),
     ]
     pcb = _make_pcb([p1, p2, p_obs], segs)
-    beautify_jog_consolidation(pcb, config=GridRouteConfig(clearance=0.15))
+    rem1, add1 = beautify_jog_consolidation(pcb, config=GridRouteConfig(clearance=0.15))
+    final1 = _apply_edits(pcb, rem1, add1)
     narrow_len = sum(
         math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-        for s in pcb.segments if s.net_id == 1 and s.width < 0.25
+        for s in final1 if s.net_id == 1 and s.width < 0.25
     )
-    assert narrow_len <= 0.5 + 1e-5, f"Narrow-width budget violated: narrow_len={narrow_len:.4f}mm > 0.5mm"
+    assert narrow_len <= 0.5 + 1e-6, f"Narrow-width budget violated: narrow_len={narrow_len:.6f}mm > 0.5mm"
 
-    segs3 = [
-        Segment(start_x=10.0, start_y=10.0, end_x=11.0, end_y=10.0, width=0.15, layer="F.Cu", net_id=1),
-        Segment(start_x=11.0, start_y=10.0, end_x=12.0, end_y=9.0, width=0.20, layer="F.Cu", net_id=1),
-        Segment(start_x=12.0, start_y=9.0, end_x=18.0, end_y=9.0, width=0.30, layer="F.Cu", net_id=1),
-        Segment(start_x=18.0, start_y=9.0, end_x=20.0, end_y=10.0, width=0.30, layer="F.Cu", net_id=1),
+    # R2 B6 live reproducer: collinear 0.20000mm + 0.20005mm tracks MUST NOT merge into 2mm @ 0.20000mm!
+    p6a = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=0.6, sy=0.6, shape="circle")
+    p6b = _mk_pad("U2", "1", 1, 12.0, 10.0, sx=0.6, sy=0.6, shape="circle")
+    segs_col = [
+        Segment(start_x=10.0, start_y=10.0, end_x=11.0, end_y=10.0, width=0.20000, layer="F.Cu", net_id=1),
+        Segment(start_x=11.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.20005, layer="F.Cu", net_id=1),
     ]
-    pcb3 = _make_pcb([p1, p2, p_obs], segs3)
-    beautify_jog_consolidation(pcb3, config=GridRouteConfig(clearance=0.15))
-    narrow3 = sum(
+    pcb_col = _make_pcb([p6a, p6b], segs_col)
+    rc, ac = beautify_jog_consolidation(pcb_col, config=GridRouteConfig(clearance=0.15))
+    final_col = _apply_edits(pcb_col, rc, ac)
+    min_w_len = sum(
         math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-        for s in pcb3.segments if s.net_id == 1 and s.width < 0.25
+        for s in final_col if abs(s.width - 0.20000) <= 1e-6
     )
-    assert narrow3 <= 1.0 + math.hypot(1.0, 1.0) + 1e-5, f"3-width span expanded narrow copper: {narrow3:.4f}mm"
-    print("  PASS: Blocker #9 jog_consolidation +1e-6 narrow-width budget & 2-width guard")
+    assert min_w_len <= 1.0 + 1e-6, f"Collinear merge bypassed +1e-6 budget: min_w_len={min_w_len:.6f}mm"
+    print("  PASS: R1 B9 & R2 B6 +1e-6 narrow-width budget & collinear merge consistency")
 
 
-def test_blocker10_tjunc_strict_check_invalid_fail_closed():
+def test_blocker10_and_r2_b7_strict_check_invalid_fail_closed():
+    # 10a) beautify_t_junction_split(strict_check=True) with invalid StrictRemovalModel fails closed
     pa = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=1.0, sy=1.0, shape="circle")
     pb = _mk_pad("U2", "1", 1, 10.0, 20.0, sx=1.0, sy=1.0, shape="circle")
     pc = _mk_pad("U3", "1", 1, 20.0, 25.0, sx=1.0, sy=1.0, shape="circle")
     pd = _mk_pad("U4", "1", 1, 80.0, 80.0, sx=1.0, sy=1.0, shape="circle")
-    pd.geometry_approximations = ("unsupported_shape",)
     s_host = Segment(start_x=10.0, start_y=10.0, end_x=10.0, end_y=20.0, width=0.5, layer="F.Cu", net_id=1)
     s_br = Segment(start_x=10.2, start_y=15.2, end_x=20.0, end_y=25.0, width=0.5, layer="F.Cu", net_id=1)
     pcb_inv = _make_pcb([pa, pb, pc, pd], [s_host, s_br])
     orig = list(pcb_inv.segments)
     rem, add = beautify_t_junction_split(pcb_inv, config=GridRouteConfig(clearance=0.15), strict_check=True)
     assert rem == [] and add == [] and pcb_inv.segments == orig, (rem, add)
-    print("  PASS: Blocker #10 beautify_t_junction_split strict_check fails closed on invalid connectivity")
+
+    # 10b) R2 B7: main beautify_stub_repair(strict_check=True) with disconnected pad fails closed
+    pb1 = _mk_pad("R1", "1", 1, 20.54, 20.55, sx=0.64, sy=0.54, shape="roundrect")
+    vb1 = Via(x=19.975, y=20.60, size=0.5, drill=0.3, layers=["F.Cu", "B.Cu"], net_id=1)
+    sb_br = Segment(start_x=20.30, start_y=20.525, end_x=20.05, end_y=20.525, width=0.3, layer="F.Cu", net_id=1)
+    sb_bc = Segment(start_x=19.975, start_y=20.60, end_x=19.975, end_y=15.0, width=0.3, layer="B.Cu", net_id=1)
+    pb2 = _mk_pad("U1", "1", 1, 19.975, 15.0, sx=0.6, sy=0.6, shape="circle", layers=["B.Cu", "B.Mask"])
+    pb3 = _mk_pad("U9", "1", 1, 80.0, 80.0, sx=0.6, sy=0.6, shape="circle")
+    pcb_main = _make_pcb([pb1, pb2, pb3], [sb_br, sb_bc], vias=[vb1])
+    rm, am = beautify_stub_repair(pcb_main, config=GridRouteConfig(clearance=0.15), strict_check=True)
+    assert rm == [] and am == [], (rm, am)
+    print("  PASS: R1 B10 & R2 B7 strict_check fails closed on invalid connectivity in both passes")
 
 
 if __name__ == "__main__":
@@ -591,14 +653,14 @@ if __name__ == "__main__":
     test_channel_center_paired_asymmetry()
     test_check_drc_max_dist_and_via_seg_aabb_parity()
     test_poly_dir_dev_check_unrolled_parity()
-    test_blocker1_cyclomatic_per_axis_proximity_and_interior_split()
+    test_blocker1_and_r2_b3_cyclomatic_exact_parity()
     test_blocker2_pad_entry_redo_clears_mid_checker_slot()
     test_blocker3_seg_pad_edge_dist_trapezoid_layer_specs()
-    test_blocker4_unflashed_th_drill_capsule_discovery_and_fail_closed()
+    test_blocker4_and_r2_b1_unflashed_offset_drill_contact_and_stub_repair()
     test_blocker5_npth_and_unflashed_cycle_rank()
-    test_blocker6_qfn_fanout_rotated_margin_wildcard_and_custom_padstack()
-    test_blocker7_timeout_atomic_rollback()
+    test_blocker6_and_r2_b2_qfn_fanout_outer_rotated_wildcard_mixed()
+    test_blocker7_and_r2_b4_midrun_timeout_atomic_rollback_and_epoch()
     test_blocker8_no_stale_conn_after_splice()
-    test_blocker9_jog_consolidation_narrow_width_budget_and_two_width_guard()
-    test_blocker10_tjunc_strict_check_invalid_fail_closed()
-    print("ALL 17 Wave 10 Track 10D Pro-PCB Polish & Blocker Regression tests PASSED!")
+    test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6()
+    test_blocker10_and_r2_b7_strict_check_invalid_fail_closed()
+    print("ALL 17 Wave 10 Track 10D R3 Polish & Blocker Regression tests PASSED!")

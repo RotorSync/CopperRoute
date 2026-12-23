@@ -1442,7 +1442,12 @@ def generate_qfn_fanout(footprint: Footprint,
         _lo_y, _hi_y = min(_sys), max(_sys)
 
         def _pad_near(p):
-            r = 0.5 * math.hypot(p.size_x or 0.0, p.size_y or 0.0) + margin
+            if (getattr(p, 'shape', '') in ('custom', 'trapezoid')
+                    or getattr(p, 'polygons', None)
+                    or getattr(p, 'trapezoid_polygons', None)
+                    or getattr(p, 'trapezoid_layer_specs', None)):
+                return True
+            r = math.hypot((p.size_x or 0.0) * 0.5 + margin, (p.size_y or 0.0) * 0.5 + margin) + 0.01
             return (_lo_x - r <= p.global_x <= _hi_x + r
                     and _lo_y - r <= p.global_y <= _hi_y + r)
 

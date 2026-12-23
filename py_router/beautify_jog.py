@@ -953,6 +953,15 @@ def _net_gate_passes(nid,
                      pcb_data,
                      before_cache=None):
     from check_connected import check_net_connectivity
+    from kicad_parser import pour_zones as _ng_pour_zones
+    _ng_has_pour = bool(_ng_pour_zones(zones))
+    _ng_pcb_base = pcb_data
+    if _ng_has_pour and pcb_data is not None:
+        import copy as _ng_copy
+        _ng_other_segs = [s for s in pcb_data.segments if s.net_id != nid]
+        _ng_pcb_base = _ng_copy.copy(pcb_data)
+        _ng_pcb_base.__dict__.pop('_zone_fill_model_cache', None)
+        _ng_pcb_base.segments = _ng_other_segs + list(net_segs_all)
     before = before_cache.get('conn') if before_cache is not None else None
     if before is None:
         before = check_net_connectivity(nid,
@@ -960,16 +969,21 @@ def _net_gate_passes(nid,
                                         vias,
                                         pads,
                                         zones or None,
-                                        pcb_data=pcb_data)
+                                        pcb_data=_ng_pcb_base)
         if before_cache is not None:
             before_cache['conn'] = before
     trial = [s for s in net_segs_all if id(s) not in net_removed_ids] + net_added
+    _ng_pcb_trial = pcb_data
+    if _ng_has_pour and pcb_data is not None:
+        _ng_pcb_trial = _ng_copy.copy(pcb_data)
+        _ng_pcb_trial.__dict__.pop('_zone_fill_model_cache', None)
+        _ng_pcb_trial.segments = _ng_other_segs + trial
     after = check_net_connectivity(nid,
                                    trial,
                                    vias,
                                    pads,
                                    zones or None,
-                                   pcb_data=pcb_data)
+                                   pcb_data=_ng_pcb_trial)
     b_disc = len(before.get('disconnected_pads') or [])
     a_disc = len(after.get('disconnected_pads') or [])
     b_comp = before.get('num_components') or 1
@@ -1103,6 +1117,11 @@ def _pad_exact_bbox(p):
 def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                skip_net_ids=None, readonly_seg_ids=None,
                                spatial_adapter=None, max_time_s=None):
+    import time as _bj_time
+    _bj_deadline = (_bj_time.monotonic() + float(max_time_s)) if (max_time_s is not None and max_time_s > 0.0) else None
+    _bj_timed_out = False
+    if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
+        return [], []
     from pcb_modification import _seg_seg_min_dist as _bj_ss_d
     from check_drc import (point_to_pad_distance as _bj_pt_pad_d,
                            filled_graphic_shapes as _bj_fg_shapes)
@@ -1122,9 +1141,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     pcb_data._beautify_clr = nom_clr
     pcb_data._beautify_nc = _nc_nom
 
-    import time as _bj_time
-    _bj_deadline = (_bj_time.monotonic() + float(max_time_s)) if (max_time_s is not None and max_time_s > 0.0) else None
-    _bj_timed_out = False
+
     removed = []
     added = []
     nets_changed = set()
@@ -1444,11 +1461,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         span_ws = [s.width if s.width > 0 else w for s in span_segs]
                         w_max = max(span_ws)
                         w_min = min(span_ws)
-                        _is_mixed_w_sp = abs(w_max - w_min) > 1e-4
+                        _is_mixed_w_sp = abs(w_max - w_min) > 1e-6
                         if _is_mixed_w_sp:
                             _uniq_ws_sp = []
                             for _sw in span_ws:
-                                if not any(abs(_sw - _uw) <= 1e-4 for _uw in _uniq_ws_sp):
+                                if not any(abs(_sw - _uw) <= 1e-6 for _uw in _uniq_ws_sp):
                                     _uniq_ws_sp.append(_sw)
                             if len(_uniq_ws_sp) > 2:
                                 continue
@@ -1907,12 +1924,12 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         geo_cands_meta = [(item[0], item[2], item[4]) for item in geo_cands]
 
                         # Exhaust ALL nominal candidates before trying descended tier (Codex R1 P2 #1)
-                        _is_mixed_w = abs(w_max - w_min) > 1e-4
+                        _is_mixed_w = abs(w_max - w_min) > 1e-6
                         _orig_narrow_mm = (
                             sum(
                                 math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
                                 for s, sw in zip(span_segs, span_ws)
-                                if abs(sw - w_min) <= 1e-4
+                                if abs(sw - w_min) <= 1e-6
                             )
                             if _is_mixed_w else 0.0
                         )
@@ -2149,7 +2166,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     if _vk in via_pts or _vk in pad_pts or _vk in _cm_branch or _vk in protected_pts:
                         break
                     _sj = _csegs[_cj]
-                    if abs(_sj.width - _w0) > 1e-4:
+                    if abs(_sj.width - _w0) > 1e-6:
                         break
                     _pC = _cpoly[_cj + 1]
                     _dxj = _pC[0] - _cpoly[_cj][0]
@@ -2274,12 +2291,17 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             net_added = [s for s in _work_all if id(s) not in _orig_all_ids]
             if not rem_segs or not net_added:
                 continue
+        if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
+            _bj_timed_out = True
+            break
         removed.extend(rem_segs)
         added.extend(net_added)
         _r_ids_n = {id(s) for s in rem_segs}
         _live_segs_by_net[nid] = [s for s in _live_segs_by_net.get(nid, ()) if id(s) not in _r_ids_n] + net_added
         _live_splice_jog(rem_segs, net_added)
         nets_changed.add(nid)
+      if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
+        _bj_timed_out = True
     finally:
         if _mutated_pcb:
             from pcb_modification import bump_copper_epoch as _bj_bump_ep
@@ -2478,11 +2500,25 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             if min(_sx_p, _sy_p) <= 0.0 or max(_sx_p, _sy_p) / min(_sx_p, _sy_p) < 1.2:
                 continue
 
-            reach = max(_sx_p, _sy_p) * 0.75 + 0.1
-            _gx0 = int(math.floor((pad.global_x - reach - 0.1) / _ep_cell))
-            _gx1 = int(math.floor((pad.global_x + reach + 0.1) / _ep_cell))
-            _gy0 = int(math.floor((pad.global_y - reach - 0.1) / _ep_cell))
-            _gy1 = int(math.floor((pad.global_y + reach + 0.1) / _ep_cell))
+            reach = max(_sx_p, _sy_p) * 0.75 + 0.2
+            _rd_x0 = pad.global_x - reach
+            _rd_x1 = pad.global_x + reach
+            _rd_y0 = pad.global_y - reach
+            _rd_y1 = pad.global_y + reach
+            if getattr(pad, 'drill', 0.0) or getattr(pad, 'drill_w', 0.0) or getattr(pad, 'drill_h', 0.0):
+                from kicad_parser import pad_drill_capsule as _rd_cap_fn
+                _rc0, _rc1, _rcr = _rd_cap_fn(pad)
+                _rd_m = _rcr + 0.25
+                _rd_x0 = min(_rd_x0, _rc0[0] - _rd_m, _rc1[0] - _rd_m)
+                _rd_x1 = max(_rd_x1, _rc0[0] + _rd_m, _rc1[0] + _rd_m)
+                _rd_y0 = min(_rd_y0, _rc0[1] - _rd_m, _rc1[1] - _rd_m)
+                _rd_y1 = max(_rd_y1, _rc0[1] + _rd_m, _rc1[1] + _rd_m)
+            _gx0 = int(math.floor(_rd_x0 / _ep_cell))
+            _gx1 = int(math.floor(_rd_x1 / _ep_cell))
+            _gy0 = int(math.floor(_rd_y0 / _ep_cell))
+            _gy1 = int(math.floor(_rd_y1 / _ep_cell))
+            from connectivity import pad_unflashed_layers as _rd_unf_fn
+            _rd_unf_pad = _rd_unf_fn(pad, list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ['F.Cu', 'B.Cu']))
             best_d = 1e9
             best_E = None
             best_poly = None
@@ -2496,7 +2532,14 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                         _s = _csegs[_si]
                         if id(_s) in net_removed_ids:
                             continue
-                        if _redo_pt_pad_d(_px, _py, pad, layer=_lyr_c) > ((_s.width or 0.2) * 0.5 + 0.05):
+                        if _lyr_c in _rd_unf_pad:
+                            from kicad_parser import pad_drill_capsule as _rd_cap2
+                            from geometry_utils import point_to_segment_distance as _rd_pt_seg
+                            _c0u, _c1u, _cru = _rd_cap2(pad)
+                            _d_rd_pt = max(0.0, _rd_pt_seg(_px, _py, _c0u[0], _c0u[1], _c1u[0], _c1u[1]) - _cru)
+                        else:
+                            _d_rd_pt = _redo_pt_pad_d(_px, _py, pad, layer=_lyr_c)
+                        if _d_rd_pt > ((_s.width or 0.2) * 0.5 + 0.05):
                             continue
                         d = math.hypot(_px - pad.global_x, _py - pad.global_y)
                         if d < best_d:
