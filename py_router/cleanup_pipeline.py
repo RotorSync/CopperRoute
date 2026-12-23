@@ -279,6 +279,12 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if progress_callback:
             progress_callback(0, 0, f"{label}Cleanup: {stage}...")
 
+    if scope_net_ids is None:
+        scope_net_ids = (
+            {nid for nid in (getattr(pcb_data, 'nets', None) or ()) if nid}
+            | {s.net_id for s in (getattr(pcb_data, 'segments', None) or ()) if s.net_id}
+            | {v.net_id for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id}
+        )
     _trace('start')
     if snap:
         _prog("stub-gap snap")

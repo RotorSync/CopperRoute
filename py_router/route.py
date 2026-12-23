@@ -4701,7 +4701,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     def _cap_rec_budget(_base_s):
         if _rec_dl is None:
             return _base_s
-        return max(0.0, min(_base_s, _rec_dl - time.time()))
+        return max(0.0, min(_base_s, _rec_dl - time.monotonic()))
 
     from net_rescue import rescue_failed_nets
     _rec_pass_b = _cap_rec_budget(110.0 if final_reconcile else (20.0 if _rec_dl is not None else 40.0))
@@ -4802,7 +4802,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                         _saved_route_colliders as _pe_colliders)
             for _rid in sorted(_pe_ripped_reg):
                 _r_pe = routed_results.get(_rid)
-                if _r_pe is not None and _r_pe.get('is_existing_route'):
+                if (_r_pe is not None and _r_pe.get('is_existing_route')
+                        and not _r_pe.get('locally_modified')):
                     continue  # already-restored intact original
                 _orig_pe = (getattr(pcb_data, '_rip_saved', None)
                             or {}).get(_rid)
@@ -4816,6 +4817,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # partial vias never trigger a false same-net drill veto.
                 _own_par_s = {id(s) for s in ((_r_pe or {}).get('new_segments') or [])}
                 _own_par_v = {id(v) for v in ((_r_pe or {}).get('new_vias') or [])}
+                if _r_pe is not None:
+                    for _er_pe in results:
+                        if _er_pe.get('extends') is _r_pe:
+                            _own_par_s.update(id(s) for s in (_er_pe.get('new_segments') or ()))
+                            _own_par_v.update(id(v) for v in (_er_pe.get('new_vias') or ()))
                 _pre_segs = pcb_data.segments
                 _pre_vias = pcb_data.vias
                 try:
@@ -4985,6 +4991,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         state.ripped_route_via_positions, layer_map)
                     if _wir_par:
                         successful -= 1
+                    if any(r.get('extends') is _r_pe for r in results):
+                        results[:] = [r for r in results if r.get('extends') is not _r_pe]
+                    if _own_par_s:
+                        pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _own_par_s]
+                    if _own_par_v:
+                        pcb_data.vias = [v for v in pcb_data.vias if id(v) not in _own_par_v]
                 _pe_restore(
                     _rid, _orig_pe[0], list(_orig_pe[1]), _orig_pe[2],
                     pcb_data, routed_net_ids, routed_net_paths,
@@ -5014,7 +5026,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             if _r_pe is None:
                 _out_pe = ('NOT RECOVERED (still open; see '
                            'terminal_restores/reconciliation)')
-            elif _r_pe.get('is_existing_route'):
+            elif _r_pe.get('is_existing_route') and not _r_pe.get('locally_modified'):
                 _out_pe = 'original copper restored'
                 if any(r.get('extends') is _r_pe for r in results):
                     _out_pe += ', joined by rescue/escalation copper'
@@ -5026,6 +5038,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _out_pe = ('rerouted PARTIAL (pads still disconnected; '
                            'original corridor taken -- reconciliation '
                            'retries it)')
+            elif _r_pe.get('locally_modified'):
+                _out_pe = 'locally rerouted (blocker-rip)'
             else:
                 _out_pe = 'rerouted'
             _pe_outcomes[_rname] = _out_pe + (
@@ -8230,13 +8244,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
             if _esc_on_tx else None
         )
-        _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-        _rec_budget_outer = float(_env_rec_b_outer) if _env_rec_b_outer is not None else 90.0
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)
-        _dl_tok = _RECONCILE_DEADLINE.set(
-            (time.time() + _rec_budget_outer) if _rec_budget_outer > 0 else None
-        )
+        _dl_tok = None
         try:
+            _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
+            try:
+                _rec_budget_outer = float(_env_rec_b_outer) if _env_rec_b_outer is not None else 90.0
+            except (TypeError, ValueError):
+                _rec_budget_outer = 90.0
+            _dl_tok = _RECONCILE_DEADLINE.set(
+                (time.monotonic() + _rec_budget_outer) if _rec_budget_outer > 0 else None
+            )
             _rk = dict(_reconcile_kwargs)
             # force_reroute must NOT forward: the strip already happened in
             # THIS run; a forwarded flag would re-strip the retried nets'
@@ -8638,7 +8656,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
         finally:
-            _RECONCILE_DEADLINE.reset(_dl_tok)
+            if _dl_tok is not None:
+                _RECONCILE_DEADLINE.reset(_dl_tok)
             _RECONCILE_TX_RIP_NAMES.reset(_tx_tok)
 
     # POST-RECONCILIATION VIA NUDGE. run_post_route_cleanup (and with it
