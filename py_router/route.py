@@ -4745,10 +4745,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from net_rescue import rescue_with_blocker_rip
     _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
     _brip_pass_b = _cap_rec_budget(25.0 if (final_reconcile or _rec_dl is not None) else 15.0)
-    _pending_plane_brip = None
-    if final_reconcile and getattr(pcb_data, 'zones', None):
-        _z_nids_brip = {z.net_id for z in pcb_data.zones if getattr(z, 'net_id', 0)}
-        _pending_plane_brip = {nid for _, nid in _esc_scope if nid in _z_nids_brip} or None
     blocker_rip_rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _brip_pass_b <= 0.5)) else \
         rescue_with_blocker_rip(
             state, _esc_scope, net_clearances=net_clearances,
@@ -4756,8 +4752,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             time_budget_s=_brip_pass_b,
             per_net_budget_s=min(10.0, _brip_pass_b),
             transactional_rip_names=_tx_rip_names,
-            hard_budget_cap_s=(_cap_rec_budget(45.0) if _rec_dl is not None else None),
-            pending_plane_net_ids=_pending_plane_brip)
+            hard_budget_cap_s=(_cap_rec_budget(45.0) if _rec_dl is not None else None))
 
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
     # tries bounded single-net rip-and-reroute on top high-via nets with

@@ -1111,6 +1111,233 @@ def test_r2_6_pre_journal_interrupt_does_not_null_working_obstacles():
         'state.working_obstacles must NOT be nulled before entering try/except BaseException'
     )
 
+
+def test_r3_1_pour_split_retries_with_split_layer_forbidden_and_never_bypasses():
+    """Codex R3 #1: Third-net partial pours are NEVER bypassed; when a trial
+    splits a B.Cu partial pour (2 -> 3), Phase C rejects it and retries ONCE
+    with B.Cu forbidden (-1.0), committing only if the pour-safe retry preserves
+    the pour."""
+    import net_rescue
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'STRANDED')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_net(pcb, 3, 'PARTIAL_POUR')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'G1', '1', 3, 20.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'G2', '1', 3, 25.0, 20.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    _add_pad(pcb, 'G3', '1', 3, 40.0, 40.0, sx=0.4, sy=0.4, layers=('B.Cu',))
+    pcb.zones.append(Zone(
+        net_id=3, net_name='PARTIAL_POUR', layer='B.Cu',
+        polygon=[(18.0, 18.0), (27.0, 18.0), (27.0, 22.0), (18.0, 22.0)],
+        clearance=0.2,
+    ))
+    s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=0.15)
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+    seen_a_forbid = []
+    seen_b_forbid = []
+    def fake_connect(p_data, nid, c, nclr, **kw):
+        lc = list(getattr(c, 'layer_costs', None) or [])
+        bcu_forbid = (len(lc) >= 2 and lc[1] < 0)
+        if nid == 1:
+            seen_a_forbid.append(bcu_forbid)
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=0.15, layer='F.Cu', net_id=1)
+            p_data.segments.append(s1)
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            seen_b_forbid.append(bcu_forbid)
+            if not bcu_forbid:
+                # Attempt 1: splits B.Cu pour (2 -> 3)
+                sa = Segment(start_x=11.0, start_y=8.0, end_x=22.5, end_y=8.0, width=0.15, layer='B.Cu', net_id=2)
+                sb = Segment(start_x=22.5, start_y=8.0, end_x=22.5, end_y=24.0, width=0.30, layer='B.Cu', net_id=2)
+                sc = Segment(start_x=22.5, start_y=24.0, end_x=11.0, end_y=12.0, width=0.15, layer='B.Cu', net_id=2)
+                va = Via(x=11.0, y=8.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+                vb = Via(x=11.0, y=12.0, size=0.35, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+                p_data.segments.extend([sa, sb, sc])
+                p_data.vias.extend([va, vb])
+                return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': [va, vb]}], [c], 1
+            else:
+                # Retry with B.Cu forbidden: routes cleanly around U1.2 on F.Cu without touching B.Cu pour!
+                sa = Segment(start_x=11.0, start_y=8.0, end_x=14.0, end_y=8.0, width=0.15, layer='F.Cu', net_id=2)
+                sb = Segment(start_x=14.0, start_y=8.0, end_x=14.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+                sc = Segment(start_x=14.0, start_y=12.0, end_x=11.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+                p_data.segments.extend([sa, sb, sc])
+                return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': []}], [c], 1
+        return [], [], 2
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+        summary = net_rescue.rescue_with_blocker_rip(
+            state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+    assert seen_a_forbid == [False, False], f'Phase A did not split pour, must stay unrestricted: {seen_a_forbid}'
+    assert seen_b_forbid == [False, True], f'Phase B split B.Cu pour, must retry with B.Cu forbidden: {seen_b_forbid}'
+    assert summary and 'STRANDED' in summary['recovered'], f'Pour-safe retry must commit, got {summary}'
+    assert not any(s.layer == 'B.Cu' and s.net_id == 2 for s in pcb.segments), 'Splitting B.Cu copper must NOT ship'
+
+
+def test_r3_3_donor_slice_ranking_loop_aborts_on_expiry():
+    """Codex R3 #3: Expiring immediately after the segment scan must abort the
+    donor-slice ranking loop without running 200+ _collect_rip_slice checks."""
+    import net_rescue
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'OPEN')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+    results = []
+    routed = {}
+    # 120 distinct donor nets clustered near U1.1
+    for i in range(120):
+        nid = 10 + i
+        _add_net(pcb, nid, f'D{i}')
+        _add_pad(pcb, f'P{i}', '1', nid, 10.2 + (i % 10) * 0.05, 9.5, sx=0.2, sy=0.2)
+        _add_pad(pcb, f'P{i}', '2', nid, 10.2 + (i % 10) * 0.05, 10.5, sx=0.2, sy=0.2)
+        s = _add_seg(pcb, nid, 10.2 + (i % 10) * 0.05, 9.5, 10.2 + (i % 10) * 0.05, 10.5)
+        r = {'net_id': nid, 'new_segments': [s], 'new_vias': []}
+        results.append(r)
+        routed[nid] = r
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2)
+    state = RoutingState(pcb_data=pcb, config=cfg, results=results, routed_results=routed)
+
+    # Expire deadline right after the 120-segment scan completes (entering donor-slice loop)
+    calls = [0]
+    def fake_mono():
+        calls[0] += 1
+        # Enough checks for setup + 120 segs, then jump past deadline inside donor-slice loop
+        return 100.0 if calls[0] <= 260 else 200.0
+
+    slice_buckets_calls = [0]
+    orig_buckets = net_rescue._net_copper_buckets
+    def count_buckets(pd):
+        slice_buckets_calls[0] += 1
+        return orig_buckets(pd)
+
+    tok = net_rescue._RECONCILE_DEADLINE.set(110.0)
+    try:
+        with patch.object(net_rescue.time, 'monotonic', side_effect=fake_mono),              patch.object(net_rescue, '_net_copper_buckets', side_effect=count_buckets),              patch.object(net_rescue, '_rescue_connect_net', return_value=([], [], 2)):
+            net_rescue.rescue_with_blocker_rip(
+                state, [('OPEN', 1)], time_budget_s=60.0, per_net_budget_s=60.0)
+    finally:
+        net_rescue._RECONCILE_DEADLINE.reset(tok)
+
+    assert slice_buckets_calls[0] < 40, (
+        f'Donor-slice loop must abort on expiry, saw {slice_buckets_calls[0]} bucket calls'
+    )
+
+
+def test_r3_4_per_net_nominal_track_width_when_narrowing_disabled():
+    """Codex R3 #4: When may_narrow()=False (escalation='off'), Phase C must use
+    per-net get_net_track_width(nid, layer):
+    - accepts a valid 0.15mm net-class repair on a 0.25mm global board;
+    - rejects a 0.15mm track on a 0.25mm net-class net."""
+    import net_rescue
+    import fab_tiers
+
+    def _run_tw(net_cls_w, global_w, emitted_w):
+        pcb = _make_board(('F.Cu', 'B.Cu'))
+        _add_net(pcb, 1, 'STRANDED')
+        _add_net(pcb, 2, 'BLOCKER')
+        _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U1', '2', 1, 12.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '1', 2, 11.0, 8.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '2', 2, 11.0, 12.0, sx=0.3, sy=0.3)
+        s_blk = _add_seg(pcb, 2, 11.0, 8.0, 11.0, 12.0, layer='F.Cu', width=global_w)
+        cfg = GridRouteConfig(
+            track_width=global_w, clearance=0.10, via_size=0.45, via_drill=0.20,
+            net_track_widths={1: net_cls_w, 2: global_w},
+            grid_step=0.05, layers=['F.Cu', 'B.Cu'], max_rip_up_count=2,
+        )
+        r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+        state = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+
+        s1 = Segment(start_x=10.0, start_y=10.0, end_x=12.0, end_y=10.0, width=emitted_w, layer='F.Cu', net_id=1)
+        s2 = Segment(start_x=11.0, start_y=8.0, end_x=11.0, end_y=12.0, width=global_w, layer='B.Cu', net_id=2)
+        v2a = Via(x=11.0, y=8.0, size=0.45, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+        v2b = Via(x=11.0, y=12.0, size=0.45, drill=0.20, layers=['F.Cu', 'B.Cu'], net_id=2)
+
+        def fake_connect(p_data, nid, c, nclr, **kw):
+            if nid == 1:
+                p_data.segments.append(s1)
+                return [{'net_id': 1, 'new_segments': [s1], 'new_vias': []}], [c], 1
+            if nid == 2:
+                p_data.segments.append(s2)
+                p_data.vias.extend([v2a, v2b])
+                return [{'net_id': 2, 'new_segments': [s2], 'new_vias': [v2a, v2b]}], [c], 1
+            return [], [], 2
+
+        with patch.object(fab_tiers, 'may_narrow', return_value=False),              patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+            return net_rescue.rescue_with_blocker_rip(
+                state, [('STRANDED', 1)], time_budget_s=5.0, per_net_budget_s=5.0)
+
+    # (a) 0.15mm net-class on 0.25mm global board: 0.15mm track ACCEPTED
+    ok = _run_tw(net_cls_w=0.15, global_w=0.25, emitted_w=0.15)
+    assert ok and 'STRANDED' in ok['recovered'], f'0.15mm net-class repair on 0.25mm board must be accepted: {ok}'
+
+    # (b) 0.25mm net-class on 0.15mm global board: 0.15mm track REJECTED
+    bad = _run_tw(net_cls_w=0.25, global_w=0.15, emitted_w=0.15)
+    assert bad and not bad['recovered'], f'0.15mm track on 0.25mm net-class must be rejected when may_narrow=False: {bad}'
+
+
+def test_r3_2_uncached_donor_rollback_obs_registered_before_clear():
+    """Codex R3 #2: On the uncached-donor publication path, _rollback_obs must
+    be registered BEFORE state.working_obstacles = None so a BaseException
+    immediately after clearing working_obstacles restores the original object."""
+    import net_rescue
+
+    pcb, cfg, base_state, b_res, _, (new_s1, new_s2_a, new_s2_b, new_v2_a, new_v2_b) = _make_preexisting_commit_fixture()
+    wo_sentinel = object()
+    fired = [False]
+
+    class _InterruptOnClearState(RoutingState):
+        def __setattr__(self, name, value):
+            object.__setattr__(self, name, value)
+            if name == 'working_obstacles' and value is None and not fired[0]:
+                fired[0] = True
+                raise KeyboardInterrupt('interrupt immediately after working_obstacles = None')
+
+    state = _InterruptOnClearState(
+        pcb_data=base_state.pcb_data,
+        config=base_state.config,
+        results=base_state.results,
+        routed_results=base_state.routed_results,
+        working_obstacles=wo_sentinel,
+    )
+    state._base_map_exclusions = set()  # forces _has_uncached_donor = True
+
+    def fake_connect(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            p_data.segments.append(new_s1)
+            return [{'net_id': 1, 'new_segments': [new_s1], 'new_vias': []}], [c], 1
+        if nid == 2:
+            p_data.segments.extend([new_s2_a, new_s2_b])
+            p_data.vias.extend([new_v2_a, new_v2_b])
+            return [{'net_id': 2, 'new_segments': [new_s2_a, new_s2_b], 'new_vias': [new_v2_a, new_v2_b]}], [c], 1
+        return [], [], 2
+
+    raised = False
+    try:
+        with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_connect):
+            net_rescue.rescue_with_blocker_rip(
+                state, [('STRANDED', 1)],
+                time_budget_s=5.0, per_net_budget_s=5.0,
+                transactional_rip_names={'PRE_BLOCKER'},
+            )
+    except KeyboardInterrupt:
+        raised = True
+
+    assert raised and fired[0], 'KeyboardInterrupt must trigger on working_obstacles = None'
+    assert state.working_obstacles is wo_sentinel, (
+        'working_obstacles must be restored by _rollback_obs when interrupted right after clearing'
+    )
+
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_') and callable(fn):
