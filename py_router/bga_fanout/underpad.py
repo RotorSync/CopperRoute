@@ -1070,16 +1070,17 @@ def generate_underpad_escape(footprint: Footprint,
                     or getattr(p, 'trapezoid_layer_specs', None)):
                 _reach_pad = math.inf
             else:
+                from kicad_parser import pad_drill_capsule as _pad_drill_capsule
                 _sx = float(getattr(p, 'size_x', 0.0) or 0.0)
                 _sy = float(getattr(p, 'size_y', 0.0) or 0.0)
-                _drx = float(getattr(p, 'drill', 0.0) or 0.0)
-                _dry = float(getattr(p, 'drill_y', 0.0) or 0.0)
-                _dox = float(getattr(p, 'drill_offset_x', 0.0) or 0.0)
-                _doy = float(getattr(p, 'drill_offset_y', 0.0) or 0.0)
-                _reach_pad = max(
-                    math.hypot(_sx, _sy) * 0.5,
-                    math.hypot(_dox, _doy) + math.hypot(_drx, _dry) * 0.5,
-                ) + 0.1
+                _drill_reach = 0.0
+                if (getattr(p, 'drill', 0.0) or 0.0) > 0.0 or (getattr(p, 'drill_w', 0.0) or 0.0) > 0.0 or (getattr(p, 'drill_h', 0.0) or 0.0) > 0.0:
+                    (_c1x, _c1y), (_c2x, _c2y), _cr = _pad_drill_capsule(p)
+                    _drill_reach = max(
+                        math.hypot(_c1x - p.global_x, _c1y - p.global_y),
+                        math.hypot(_c2x - p.global_x, _c2y - p.global_y),
+                    ) + _cr
+                _reach_pad = max(math.hypot(_sx, _sy) * 0.5, _drill_reach) + 0.1
             bga_pad_entries.setdefault(p.net_id, []).append(
                 (id(p), p, p.global_x, p.global_y, _reach_pad))
     fanned_pad_ids = set()

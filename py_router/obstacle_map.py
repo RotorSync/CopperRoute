@@ -551,6 +551,8 @@ class _RungTargetProxy:
                 raise ValueError("add_via_offset_span_groups: ox/oy must be integers")
             ox_i = int(ox)
             oy_i = int(oy)
+            if not (-2147483648 <= ox_i <= 2147483647 and -2147483648 <= oy_i <= 2147483647):
+                raise ValueError("add_via_offset_span_groups: ox/oy out of i32 range")
             raw = np.asarray(spans)
             if raw.ndim != 2 or raw.shape[1] != 3:
                 raise ValueError("add_via_offset_span_groups: expected (N, 3) spans")
@@ -558,8 +560,8 @@ class _RungTargetProxy:
                 raise ValueError("add_via_offset_span_groups: spans must have integer dtype")
             if raw.shape[0] == 0:
                 continue
-            if raw.dtype.kind == 'u' and int(raw.max()) > 2147483647:
-                raise ValueError("add_via_offset_span_groups: span coordinate overflows i32")
+            if int(raw.min()) < -2147483648 or int(raw.max()) > 2147483647:
+                raise ValueError("add_via_offset_span_groups: span operand out of i32 range")
             arr = raw.astype(np.int64, copy=False)
             shifted = np.empty_like(arr)
             shifted[:, 0] = arr[:, 0] + ox_i

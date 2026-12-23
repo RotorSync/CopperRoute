@@ -646,7 +646,9 @@ class TestCodexR1BlockerRegressions(unittest.TestCase):
             plane_drop_nets={1},
             verbose=False,
         )
+        self.assertEqual(failed, [])
         self.assertGreater(len(vias), 0, "plane_drop_nets ball must not be dropped by early bailout")
+        self.assertEqual(len(segs), len(vias))
 
     def test_blocker3_fanned_pad_identity_and_inner_via_layer(self):
         from bga_fanout.underpad import generate_underpad_escape
@@ -729,19 +731,20 @@ class TestCodexR1BlockerRegressions(unittest.TestCase):
         _BASE_MAP_TEMPLATE_CACHE.clear()
         _BASE_MAP_SEEN_KEYS.clear()
         _prev_tpl = os.environ.get("KICAD_BASE_MAP_TEMPLATE")
-        os.environ["KICAD_BASE_MAP_TEMPLATE"] = "0"
         try:
+            os.environ["KICAD_BASE_MAP_TEMPLATE"] = "0"
             m_cold = build_base_obstacle_map(pcb, cfg, [1])
+            os.environ["KICAD_BASE_MAP_TEMPLATE"] = "1"
+            # Touch 1 (admit), Touch 2 (build tpl), Touch 3 (clone hit)
+            _ = build_base_obstacle_map(pcb, cfg, [3])
+            _ = build_base_obstacle_map(pcb, cfg, [4])
+            self.assertGreater(len(_BASE_MAP_TEMPLATE_CACHE), 0, "Template cache must be populated")
+            m_tpl = build_base_obstacle_map(pcb, cfg, [1])
         finally:
             if _prev_tpl is None:
                 os.environ.pop("KICAD_BASE_MAP_TEMPLATE", None)
             else:
                 os.environ["KICAD_BASE_MAP_TEMPLATE"] = _prev_tpl
-        # Touch 1 (admit), Touch 2 (build tpl), Touch 3 (clone hit)
-        _ = build_base_obstacle_map(pcb, cfg, [3])
-        _ = build_base_obstacle_map(pcb, cfg, [4])
-        self.assertGreater(len(_BASE_MAP_TEMPLATE_CACHE), 0, "Template cache must be populated")
-        m_tpl = build_base_obstacle_map(pcb, cfg, [1])
         from obstacle_cache import via_rungs as _vr
         active_r = [i for i, p in enumerate(_vr(cfg, pcb), 1) if p == (0.6, 0.3)][0]
         self.assertGreater(m_cold.rung_len(active_r), 0)
@@ -1052,6 +1055,110 @@ class TestCodexR2BlockerRegressions(unittest.TestCase):
             pt.add_via_offset_span_groups([(1.5, 0, np.asarray([[0, 0, 1]], dtype=np.int32))])
         with self.assertRaises(ValueError):
             pt.add_via_offset_span_groups([(0, 0, np.asarray([[0.0, 0.0, 1.0]], dtype=np.float64))])
+
+
+    def test_r3_1_seal_probe_retry_forwards_attempted_configs(self):
+        from unittest.mock import patch
+        import single_ended_routing as ser
+        import plane_pad_tap as ppt
+        pcb, fp = _make_bga_pcb(pitch=0.4, rows=4, cols=4)
+        pad_b2 = [p for p in fp.pads if p.pad_number == "B2"][0]
+        # Track at +0.39mm: blocked at 0.325mm (0.125+0.05+0.325=0.50), CLEAR at 0.10mm (0.125+0.05+0.10=0.275)
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y + 0.39, pad_b2.global_x + 1.0, pad_b2.global_y + 0.39, 0.1, "In1.Cu", 9))
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.325, via_size=0.25, via_drill=0.15,
+            grid_step=0.05, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            same_net_pad_clearance=0.2,
+        )
+        obs = grid_router.GridObstacleMap(4)
+        call_n = [0]
+        def fake_tap(*args, **kwargs):
+            call_n[0] += 1
+            out = kwargs.get("_attempted_configs_out")
+            if out is not None:
+                # Initial off-pad pass tries 0.325mm; seal-probe retry (max_search_radius=0.0) reaches 0.10mm
+                if kwargs.get("max_search_radius", 0.0) == 0.0:
+                    out.append(replace(cfg, clearance=0.10))
+                else:
+                    out.append(replace(cfg, clearance=0.325))
+            return ppt.TapResult(success=False)
+        from dataclasses import replace
+        with patch("plane_pad_tap.tap_pad_with_escalation", side_effect=fake_tap):
+            # Force _sealed=True by blocking pad_b2 cell on F.Cu
+            gx, gy = GridCoord(0.05).to_grid(pad_b2.global_x, pad_b2.global_y)
+            obs.add_blocked_cell(gx, gy, 0)
+            res = _place_shrunk_via_in_pad_impl(
+                pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+                ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            )
+            self.assertIsNone(res)
+        # Because seal-probe retry forwarded _attempted_configs_out (0.10mm), track at 0.39mm MUST NOT be blamed!
+        self.assertNotIn(9, getattr(pcb, "_via_unblock_blame", {}).get(1, set()))
+
+    def test_r3_2_underpad_offset_drill_hole_x_contact(self):
+        from bga_fanout.underpad import generate_underpad_escape
+        pcb, fp = _make_bga_pcb(pitch=1.0, rows=4, cols=4)
+        p0 = fp.pads[0]
+        p0.net_id = 78
+        p0.net_name = "OFF_DRILL"
+        p0.pad_type = "thru_hole"
+        p0.layers = ["*.Cu"]
+        p0.drill = 0.2
+        p0.drill_w = 0.2
+        p0.drill_h = 0.2
+        p0.hole_x = p0.global_x + 0.65
+        p0.hole_y = p0.global_y
+        p0.unconnected_layer_mode = "remove_except_start_end"
+        pcb.nets[78] = Net(78, "OFF_DRILL")
+        p_ext = Pad(
+            global_x=30.0, global_y=30.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["F.Cu"],
+            net_id=78, net_name="OFF_DRILL", drill=0.0, pad_number="1", component_ref="R_OD",
+        )
+        pcb.pads_by_net[78] = [p0, p_ext]
+        pcb.footprints["R_OD"] = Footprint(
+            reference="R_OD", footprint_name="R", x=30.0, y=30.0,
+            rotation=0.0, layer="F.Cu", pads=[p_ext],
+        )
+        # In1.Cu segment hits the offset drill at +0.65mm (outside nominal pad center!)
+        pcb.segments.append(Segment(
+            p0.global_x + 0.65, p0.global_y, p0.global_x + 2.0, p0.global_y, 0.1, "In1.Cu", 78
+        ))
+        segs, vias, failed = generate_underpad_escape(
+            fp, pcb, analyze_bga_grid(fp), exit_margin=0.5,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            track_width=0.1, clearance=0.1, via_size=0.35, via_drill=0.2,
+            net_filter_fn=lambda n: n == "OFF_DRILL", verbose=False,
+        )
+        self.assertEqual((len(segs), len(vias), failed), (0, 0, []))
+
+    def test_r3_3_translated_qfn_and_proxy_operand_range(self):
+        from bga_fanout.grid import detect_true_bga_pitch
+        from obstacle_map import _RungTargetProxy
+        for ox, oy in ((10.0, 10.0), (10.2, 10.2), (137.13, 88.77)):
+            qfn_pads = []
+            pid = 1
+            for r in range(5):
+                for c in range(5):
+                    if r in (0, 4) or c in (0, 4):
+                        qfn_pads.append(Pad(
+                            global_x=ox + c * 0.8, global_y=oy + r * 0.8,
+                            local_x=c * 0.8, local_y=r * 0.8,
+                            size_x=0.3, size_y=0.3, shape="rect", layers=["F.Cu"],
+                            net_id=pid, net_name=f"N{pid}", drill=0.0,
+                            pad_number=str(pid), component_ref="U_QFN_T",
+                        ))
+                        pid += 1
+            fp = Footprint(reference="U_QFN_T", footprint_name="QFN5x5",
+                           x=ox, y=oy, rotation=0.0, layer="F.Cu", pads=qfn_pads)
+            self.assertIsNone(detect_true_bga_pitch(fp), f"Translated QFN at {(ox, oy)} misclassified as BGA")
+        # Operand range check before addition
+        obs = grid_router.GridObstacleMap(2)
+        pt = _RungTargetProxy(obs, 1)
+        with self.assertRaises(ValueError):
+            pt.add_via_offset_span_groups([(3_000_000_000, 0, np.asarray([[0, 0, 1]], dtype=np.int32))])
+        with self.assertRaises(ValueError):
+            pt.add_via_offset_span_groups([(0, 0, np.asarray([[3_000_000_000, 0, 1]], dtype=np.int64))])
 
 
 if __name__ == "__main__":

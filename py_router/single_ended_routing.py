@@ -4702,7 +4702,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                     max_search_radius=0.0, via_size=vd, via_drill=dr,
                     extra_vias=inflight_vias, extra_segments=inflight_segments,
                     try_default=False, fine_for_all=True,
-                    distant_trace_radius=0.0, disable_reuse=True)
+                    distant_trace_radius=0.0, disable_reuse=True,
+                    _attempted_configs_out=_attempted_cfgs)
                 if tap_res.success and tap_res.via is not None:
                     _tv2 = tap_res.via
                     from si_enforce import via_violates_mounting_hole, segment_violates_mounting_hole

@@ -281,8 +281,8 @@ def detect_true_bga_pitch(footprint) -> Optional[float]:
     if ratio < 0.75 or ratio > 1.33:
         return None
     max_p = max(px, py)
-    x0, x1 = g.min_x + 0.5 * px, g.max_x - 0.5 * px
-    y0, y1 = g.min_y + 0.5 * py, g.max_y - 0.5 * py
+    x0, x1 = g.cols[0] + _COORD_TOL, g.cols[-1] - _COORD_TOL
+    y0, y1 = g.rows[0] + _COORD_TOL, g.rows[-1] - _COORD_TOL
     interior = 0
     for p in smd:
         if (x0 < p.global_x < x1 and y0 < p.global_y < y1
