@@ -1408,7 +1408,8 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
 def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                        strict_endpoints: bool = False, island_points=None,
                        pending_pad_nets=None, deadline=None, cancel_check=None,
-                       fit_gap=False, fast_ladder: bool = False):
+                       fit_gap=False, fast_ladder: bool = False,
+                       _window_box=None):
     """Try to route one gap inside a scoped window. Returns (result, cfg_used)
     or (None, None). Routes through free space only - no rip-up.
 
@@ -1426,27 +1427,30 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
     from single_ended_routing import route_net_with_obstacles
 
     d, ax, ay, bx, by = gap
-    cx, cy = (ax + bx) / 2, (ay + by) / 2
-    half = max(d / 2 + defaults.RESCUE_WINDOW_MARGIN,
-               defaults.RESCUE_MIN_WINDOW_HALF)
-    half_y = half
-    if fit_gap:
-        half = max(abs(bx - ax) / 2 + defaults.RESCUE_WINDOW_MARGIN,
+    if _window_box is not None:
+        cx, cy, half, half_y = _window_box
+    else:
+        cx, cy = (ax + bx) / 2, (ay + by) / 2
+        half = max(d / 2 + defaults.RESCUE_WINDOW_MARGIN,
                    defaults.RESCUE_MIN_WINDOW_HALF)
-        half_y = max(abs(by - ay) / 2 + defaults.RESCUE_WINDOW_MARGIN,
-                     defaults.RESCUE_MIN_WINDOW_HALF)
-        grid = min(config.grid_step, defaults.RESCUE_GRID_STEP)
-        budget = defaults.RESCUE_MAX_WINDOW_CELLS * grid * grid / 4
-        # Solve (half + extra) * (half_y + extra) <= budget in whole cells.
-        if half * half_y < budget:
-            extra = (math.sqrt((half - half_y)**2 + 4 * budget) - half - half_y) / 2
-            cells = math.floor(extra / grid)
-            while (half + (cells + 1)*grid) * (half_y + (cells + 1)*grid) <= budget:
-                cells += 1
-            while (half + cells*grid) * (half_y + cells*grid) > budget:
-                cells -= 1
-            half += cells * grid
-            half_y += cells * grid
+        half_y = half
+        if fit_gap:
+            half = max(abs(bx - ax) / 2 + defaults.RESCUE_WINDOW_MARGIN,
+                       defaults.RESCUE_MIN_WINDOW_HALF)
+            half_y = max(abs(by - ay) / 2 + defaults.RESCUE_WINDOW_MARGIN,
+                         defaults.RESCUE_MIN_WINDOW_HALF)
+            grid = min(config.grid_step, defaults.RESCUE_GRID_STEP)
+            budget = defaults.RESCUE_MAX_WINDOW_CELLS * grid * grid / 4
+            # Solve (half + extra) * (half_y + extra) <= budget in whole cells.
+            if half * half_y < budget:
+                extra = (math.sqrt((half - half_y)**2 + 4 * budget) - half - half_y) / 2
+                cells = math.floor(extra / grid)
+                while (half + (cells + 1)*grid) * (half_y + (cells + 1)*grid) <= budget:
+                    cells += 1
+                while (half + cells*grid) * (half_y + cells*grid) > budget:
+                    cells -= 1
+                half += cells * grid
+                half_y += cells * grid
     fine_grid = _choose_grid(config, half, half_y)
     window = make_local_window(pcb_data, cx, cy, half, half_y=half_y)
 
@@ -1645,6 +1649,75 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
             if rows is not None and narrowing:
                 result['_rescue_narrowing'] = narrowing
             return result, cfg
+    # Compact-net starved-pad window fallback: when a gap-centered window fails
+    # and clips the board close to another pad/point of this compact net (< margin),
+    # expand once to cover the net's pads + breathing room (capped to fine-grid
+    # cell budget) so an escape via off a non-gap pad is visible.
+    if (_window_box is None and not strict_endpoints and not fast_ladder
+            and not fit_gap and not (cancel_check and cancel_check())
+            and (deadline is None or time.time() <= deadline)):
+        _bb = getattr(getattr(pcb_data, 'board_info', None), 'board_bounds', None)
+        _wb = getattr(getattr(window, 'board_info', None), 'board_bounds', None)
+        if _bb and _wb and 2 <= len(_all_net_pads) <= 16:
+            _bx0, _by0, _bx1, _by1 = _bb
+            _wx0, _wy0, _wx1, _wy1 = _wb
+            _ix0 = min(ax, bx)
+            _ix1 = max(ax, bx)
+            _iy0 = min(ay, by)
+            _iy1 = max(ay, by)
+            for _p in _all_net_pads:
+                if _p.global_x < _ix0:
+                    _ix0 = _p.global_x
+                if _p.global_x > _ix1:
+                    _ix1 = _p.global_x
+                if _p.global_y < _iy0:
+                    _iy0 = _p.global_y
+                if _p.global_y > _iy1:
+                    _iy1 = _p.global_y
+            if island_points:
+                for _ptx, _pty in island_points:
+                    if _ptx < _ix0:
+                        _ix0 = _ptx
+                    if _ptx > _ix1:
+                        _ix1 = _ptx
+                    if _pty < _iy0:
+                        _iy0 = _pty
+                    if _pty > _iy1:
+                        _iy1 = _pty
+            _m = defaults.RESCUE_WINDOW_MARGIN
+            _starved = (
+                (_ix0 - _wx0 < _m and _wx0 > _bx0 + 1e-6)
+                or (_wx1 - _ix1 < _m and _wx1 < _bx1 - 1e-6)
+                or (_iy0 - _wy0 < _m and _wy0 > _by0 + 1e-6)
+                or (_wy1 - _iy1 < _m and _wy1 < _by1 - 1e-6)
+            )
+            if _starved:
+                _pad = defaults.RESCUE_MIN_WINDOW_HALF
+                _ex0 = max(_bx0, min(_wx0, _ix0 - _pad))
+                _ex1 = min(_bx1, max(_wx1, _ix1 + _pad))
+                _ey0 = max(_by0, min(_wy0, _iy0 - _pad))
+                _ey1 = min(_by1, max(_wy1, _iy1 + _pad))
+                _ehx = (_ex1 - _ex0) * 0.5
+                _ehy = (_ey1 - _ey0) * 0.5
+                _grid_f = min(config.grid_step, defaults.RESCUE_GRID_STEP)
+                _budget_f = defaults.RESCUE_MAX_WINDOW_CELLS * _grid_f * _grid_f * 0.25
+                _exp_gc = GridCoord(_choose_grid(config, _ehx, _ehy))
+                _old_gc = GridCoord(fine_grid)
+                _grid_grew = (
+                    _exp_gc.to_grid(_ex0, _ey0) != _old_gc.to_grid(_wx0, _wy0)
+                    or _exp_gc.to_grid(_ex1, _ey1) != _old_gc.to_grid(_wx1, _wy1)
+                )
+                if (0.5 < _ehx <= 18.0 and 0.5 < _ehy <= 18.0
+                        and _ehx * _ehy <= _budget_f
+                        and _grid_grew):
+                    return _attempt_edge_impl(
+                        pcb_data, net_id, gap, config, net_clearances,
+                        strict_endpoints=strict_endpoints,
+                        island_points=island_points,
+                        pending_pad_nets=pending_pad_nets,
+                        deadline=deadline, cancel_check=cancel_check,
+                        fit_gap=fit_gap, fast_ladder=fast_ladder,
+                        _window_box=((_ex0 + _ex1) * 0.5, (_ey0 + _ey1) * 0.5, _ehx, _ehy))
     return None, None
 
 

@@ -1561,6 +1561,145 @@ def test_r4_3_expiry_during_pour_grading_and_before_publication_aborts_without_c
     assert len(pcb2.segments) == 1 and pcb2.segments[0] is s_blk2, 'Board copper must be rolled back on pre-pub expiry'
 
 
+
+
+def test_starved_pad_compact_window_fallback():
+    """When a gap-centered rescue window clips the board close to another pad
+    or island vertex of a compact (<=16-pad) net (< RESCUE_WINDOW_MARGIN) and
+    fails, _attempt_edge_impl retries once with an expanded window covering
+    all net pads and island vertices + breathing room (capped to fine-grid
+    cell budget). Covers >=65 island points, small (<0.5mm) edge growth that
+    widens routable grid bounds, strict_endpoints guard, and >16-pad guard."""
+    import math
+    import net_rescue
+    import single_ended_routing as ser
+
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    pcb.board_info.board_bounds = (90.0, 40.0, 112.0, 62.0)
+    _add_net(pcb, 1, 'COMPACT')
+    _add_pad(pcb, 'U1', '1', 1, 94.0, 48.0, sx=0.4, sy=0.4)
+    _add_pad(pcb, 'U1', '2', 1, 97.8, 53.5, sx=0.4, sy=0.4)
+    _add_pad(pcb, 'R1', '1', 1, 102.0, 54.6, sx=0.4, sy=0.4)
+    _add_pad(pcb, 'R2', '1', 1, 96.7, 44.5, sx=0.4, sy=0.4)
+    _add_seg(pcb, 1, 97.8, 53.5, 102.0, 54.6, layer='F.Cu', width=0.15)
+    cfg = GridRouteConfig(
+        track_width=0.15, clearance=0.10, grid_step=0.1,
+        via_size=0.45, via_drill=0.2, layers=['F.Cu', 'B.Cu'],
+    )
+    gap = (math.hypot(97.8 - 94.0, 53.5 - 48.0), 97.8, 53.5, 94.0, 48.0)
+
+    # (a) Initial gap-centered window clips at x~103.2 (<4mm past R1 at 102.0) and fails;
+    #     expanded retry covers >= 107.5 and succeeds cleanly.
+    seen_bounds = []
+    def fake_route(window, nid, c, obs, bounds=None, **kw):
+        wb = window.board_info.board_bounds
+        seen_bounds.append(wb)
+        if wb[2] >= 107.0:
+            seg = Segment(start_x=97.8, start_y=53.5, end_x=94.0, end_y=48.0,
+                          width=c.track_width, layer='F.Cu', net_id=nid)
+            return {'net_id': nid, 'new_segments': [seg], 'new_vias': [], 'iterations': 1}
+        return {'failed': True}
+
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route):
+        res, used = net_rescue._attempt_edge(pcb, 1, gap, cfg, None)
+    assert res is not None and used is not None, 'Expected expanded-window retry to succeed'
+    assert any(b[2] < 104.0 for b in seen_bounds), f'Initial window should be gap-centered: {seen_bounds}'
+    assert seen_bounds[-1][2] >= 107.0, f'Expanded retry must cover R1 + margin: {seen_bounds[-1]}'
+
+    # (b) >=65 island_points where ONLY an island vertex is near the clipped edge still triggers expansion
+    pcb_isl = _make_board(('F.Cu', 'B.Cu'))
+    pcb_isl.board_info.board_bounds = (90.0, 40.0, 112.0, 62.0)
+    _add_net(pcb_isl, 1, 'ISL65')
+    _add_pad(pcb_isl, 'U1', '1', 1, 95.0, 50.0, sx=0.4, sy=0.4)
+    _add_pad(pcb_isl, 'U1', '2', 1, 97.0, 50.0, sx=0.4, sy=0.4)
+    gap_isl = (2.0, 95.0, 50.0, 97.0, 50.0)  # cx=96.0, half=6.0 -> wx1=102.0
+    isl_pts = [(95.0 + 0.03 * i, 50.0) for i in range(65)] + [(101.0, 50.0)]  # ordered: decisive vertex at index 65
+    seen_isl = []
+    def fake_route_isl(window, nid, c, obs, bounds=None, **kw):
+        wb = window.board_info.board_bounds
+        seen_isl.append(wb)
+        if wb[2] >= 106.5:
+            seg = Segment(start_x=95.0, start_y=50.0, end_x=97.0, end_y=50.0,
+                          width=c.track_width, layer='F.Cu', net_id=nid)
+            return {'net_id': nid, 'new_segments': [seg], 'new_vias': [], 'iterations': 1}
+        return {'failed': True}
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route_isl):
+        res_i, _ = net_rescue._attempt_edge(pcb_isl, 1, gap_isl, cfg, None, island_points=isl_pts)
+    assert res_i is not None and seen_isl[-1][2] >= 106.5, (
+        f'>=65 island_points must still expand when island vertex is starved: {seen_isl}'
+    )
+
+    # (c) Small 0.4mm expansion to board edge (widening routable grid bounds) still runs
+    pcb_sm = _make_board(('F.Cu', 'B.Cu'))
+    pcb_sm.board_info.board_bounds = (90.0, 44.0, 102.4, 56.0)  # wx1=102.0, bx1=102.4 (+0.4mm)
+    _add_net(pcb_sm, 1, 'SMALLGROW')
+    _add_pad(pcb_sm, 'U1', '1', 1, 95.0, 50.0, sx=0.4, sy=0.4)
+    _add_pad(pcb_sm, 'U1', '2', 1, 97.0, 50.0, sx=0.4, sy=0.4)
+    _add_pad(pcb_sm, 'R1', '1', 1, 98.3, 50.0, sx=0.4, sy=0.4)  # 3.7mm from wx1=102.0 (<4.0mm)
+    seen_sm = []
+    def fake_route_sm(window, nid, c, obs, bounds=None, **kw):
+        wb = window.board_info.board_bounds
+        seen_sm.append(wb)
+        if wb[2] >= 102.39:
+            seg = Segment(start_x=95.0, start_y=50.0, end_x=97.0, end_y=50.0,
+                          width=c.track_width, layer='F.Cu', net_id=nid)
+            return {'net_id': nid, 'new_segments': [seg], 'new_vias': [], 'iterations': 1}
+        return {'failed': True}
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route_sm):
+        res_sm, _ = net_rescue._attempt_edge(pcb_sm, 1, gap_isl, cfg, None)
+    assert res_sm is not None and seen_sm[-1][2] >= 102.39, (
+        f'0.4mm expansion to board edge must run when grid bounds widen: {seen_sm}'
+    )
+
+    # (c2) 0.20mm clipping variant (below old 0.25mm cutoff) also expands to x=102.20
+    pcb_sm2 = _make_board(('F.Cu', 'B.Cu'))
+    pcb_sm2.board_info.board_bounds = (90.0, 44.0, 102.20, 56.0)
+    _add_net(pcb_sm2, 1, 'SMALLGROW2')
+    _add_pad(pcb_sm2, 'U1', '1', 1, 95.0, 50.0, sx=0.4, sy=0.4)
+    _add_pad(pcb_sm2, 'U1', '2', 1, 97.0, 50.0, sx=0.4, sy=0.4)
+    _add_pad(pcb_sm2, 'R1', '1', 1, 98.0005, 50.0, sx=0.4, sy=0.4)  # 3.9995mm from wx1=102.0 (< 4.0mm)
+    seen_sm2 = []
+    def fake_route_sm2(window, nid, c, obs, bounds=None, **kw):
+        wb = window.board_info.board_bounds
+        seen_sm2.append(wb)
+        if wb[2] >= 102.19:
+            seg = Segment(start_x=95.0, start_y=50.0, end_x=97.0, end_y=50.0,
+                          width=c.track_width, layer='F.Cu', net_id=nid)
+            return {'net_id': nid, 'new_segments': [seg], 'new_vias': [], 'iterations': 1}
+        return {'failed': True}
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route_sm2):
+        res_sm2, _ = net_rescue._attempt_edge(pcb_sm2, 1, gap_isl, cfg, None)
+    assert res_sm2 is not None and seen_sm2[-1][2] >= 102.19, (
+        f'0.20mm clipping variant (margin 3.9995mm) must expand to board edge: {seen_sm2}'
+    )
+
+    # (d) strict_endpoints=True must NOT trigger expanded retry
+    seen_strict = []
+    def fake_route_fail(window, nid, c, obs, bounds=None, **kw):
+        seen_strict.append(window.board_info.board_bounds)
+        return {'failed': True}
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route_fail):
+        res_s, _ = net_rescue._attempt_edge(pcb, 1, gap, cfg, None, strict_endpoints=True)
+    assert res_s is None and all(b[2] < 104.0 for b in seen_strict), (
+        f'strict_endpoints must not expand window: {seen_strict}'
+    )
+
+    # (e) >16-pad net must NOT trigger expanded retry
+    pcb_big = _make_board(('F.Cu', 'B.Cu'))
+    pcb_big.board_info.board_bounds = (90.0, 40.0, 112.0, 62.0)
+    _add_net(pcb_big, 1, 'BIG')
+    for idx in range(17):
+        _add_pad(pcb_big, f'P{idx}', '1', 1, 94.0 + 0.5 * idx, 48.0 + 0.4 * idx, sx=0.3, sy=0.3)
+    seen_big = []
+    def fake_route_big(window, nid, c, obs, bounds=None, **kw):
+        seen_big.append(window.board_info.board_bounds)
+        return {'failed': True}
+    with patch.object(ser, 'route_net_with_obstacles', side_effect=fake_route_big):
+        res_b, _ = net_rescue._attempt_edge(pcb_big, 1, gap, cfg, None)
+    assert res_b is None and all(b[2] < 104.0 for b in seen_big), (
+        f'>16-pad net must not expand window: {seen_big}'
+    )
+
 if __name__ == '__main__':
     for name, fn in list(globals().items()):
         if name.startswith('test_') and callable(fn):
