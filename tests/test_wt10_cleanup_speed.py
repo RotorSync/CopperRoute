@@ -1150,6 +1150,69 @@ def test_codex_r3_typeerror_failclosed_and_two_signal_results():
     assert out['placed'] == 1, f'expected exactly 1 placed via (sv1 ok, sv2 fail-closed), got {out}'
     assert len(results) == 1 and len(results[0]['new_vias']) == 1, f'results lost committed via: {results}'
     assert abs(results[0]['new_vias'][0].x - 5.0) <= 2.5
+    # R4 Edge Case 1: _pair_floor raising ValueError on (1, 1) on signal 2 still preserves signal 1 in results!
+    import copy as _copy
+    import numpy as _np
+    calls_11 = [0]
+    @dataclass
+    class _StCfg11:
+        clearance: float = 0.2
+        hole_to_hole_clearance: float = 0.2
+        board_edge_clearance: float = 0.3
+        via_size: float = 0.5
+        via_drill: float = 0.25
+        track_width: float = 0.2
+        layers: list = field(default_factory=lambda: ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'])
+        net_clearances: dict = field(default_factory=lambda: {1: 0.2, 2: 0.2, 3: 0.2})
+        def max_pair_clearance(self, base):
+            return base
+        def pair_clearance(self, a, b, layer=None):
+            if a == 1 and b == 1 and len(pcb_11.vias) > 2:
+                calls_11[0] += 1
+                raise ValueError('late (1,1) pair_floor failure')
+            return 0.2
+    pcb_11 = _copy.deepcopy(pcb_st)
+    # Remove already-placed via from pcb_st? pcb_st has 1 placed via -> use clean 2-signal board
+    pcb_11.vias = [Via(x=5.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=2),
+                   Via(x=15.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=3)]
+    res_11 = []
+    out_11 = stitch_return_vias(pcb_11, _StCfg11(), results=res_11, enabled=True, selective=False, distance_mm=2.5)
+    assert out_11['placed'] == 1 and calls_11[0] >= 1 and len(res_11) == 1 and len(res_11[0]['new_vias']) == 1
+
+    # R4 Edge Case 2: uninspectable 2-arg C/ufunc callback (np.minimum / np.maximum) works cleanly!
+    v_uf = Via(x=0.0, y=0.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+    pcb_uf = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/V'), 2: Net(2, '/L'), 3: Net(3, '/R')},
+        pads_by_net={}, segments=[s_l, s_r], vias=[v_uf],
+    )
+    class _UfuncCfg:
+        pair_clearance = staticmethod(_np.maximum)  # returns max(1, 3) = 3.0mm -> blocks nudge into x=2.33!
+    nudge_grazing_vias([{'new_vias': [v_uf], 'new_segments': []}], pcb_uf, {1},
+                       clearance=0.1, max_shift=0.05, config=_UfuncCfg())
+    assert v_uf.x == 0.0, f'uninspectable ufunc 2-arg callback failed to block move: {v_uf.x}'
+    # Also verify uninspectable 2-arg ufunc in stitch_return_vias (minimum(1,2)=1mm places; maximum(1,2)=2mm blocks within 2.0mm)
+    @dataclass
+    class _StUfuncCfg:
+        clearance: float = 0.2
+        hole_to_hole_clearance: float = 0.2
+        board_edge_clearance: float = 0.3
+        via_size: float = 0.5
+        via_drill: float = 0.25
+        track_width: float = 0.2
+        layers: list = field(default_factory=lambda: ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'])
+        net_clearances: dict = field(default_factory=lambda: {1: 0.2, 2: 0.2})
+        pair_clearance: object = _np.minimum
+        def max_pair_clearance(self, base):
+            return 2.0
+    pcb_uf_ok = _copy.deepcopy(pcb_st)
+    pcb_uf_ok.vias = [Via(x=5.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=2)]
+    out_uf_ok = stitch_return_vias(pcb_uf_ok, _StUfuncCfg(pair_clearance=_np.minimum), results=[], enabled=True, selective=False, distance_mm=2.0)
+    assert out_uf_ok['placed'] == 1, f'ufunc np.minimum should place 1 via, got {out_uf_ok}'
+    pcb_uf_blk = _copy.deepcopy(pcb_st)
+    pcb_uf_blk.vias = [Via(x=5.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=2)]
+    out_uf_blk = stitch_return_vias(pcb_uf_blk, _StUfuncCfg(pair_clearance=_np.maximum), results=[], enabled=True, selective=False, distance_mm=2.0)
+    assert out_uf_blk['placed'] == 0, f'ufunc np.maximum (2mm clr) should block placement within 2.0mm, got {out_uf_blk}'
     print('  PASS test_codex_r3_typeerror_failclosed_and_two_signal_results')
 
 

@@ -1232,36 +1232,53 @@ def stitch_return_vias(
     class _PairClearanceError(Exception):
         pass
 
+    def _safe_pair_floor(rnid: int, layer: Optional[str]):
+        try:
+            return _pair_floor(eff_cfg, rnid, layer)
+        except Exception as _exc:
+            raise _PairClearanceError(str(_exc))
+
     _rv_has_pair_fn = hasattr(eff_cfg, "pair_clearance")
-    _rv_pair_takes_layer = False
+    _rv_pair_takes_layer = [False]
+    import numbers as _rv_numbers
     if _rv_has_pair_fn:
         import inspect as _rv_inspect
         try:
             _rv_psig = _rv_inspect.signature(eff_cfg.pair_clearance)
-            _rv_pair_takes_layer = (
+            _rv_pair_takes_layer[0] = (
                 "layer" in _rv_psig.parameters
                 or any(p.kind == _rv_inspect.Parameter.VAR_KEYWORD for p in _rv_psig.parameters.values())
             )
         except (ValueError, TypeError):
-            _rv_pair_takes_layer = True
+            _rv_pair_takes_layer[0] = None
 
     def _pair_clearance_for(rnid: int, other_nid: int, layer: Optional[str] = None) -> float:
         ck = (rnid, other_nid, layer)
         cached = _pair_clr_cache.get(ck)
         if cached is not None:
             return cached
-        base_clr, ncl = _pair_floor(eff_cfg, rnid, layer)
+        base_clr, ncl = _safe_pair_floor(rnid, layer)
         other_c = ncl.get(other_nid, base_clr) if ncl else base_clr
         c = max(base_clr, other_c)
         if _rv_has_pair_fn:
             try:
-                if _rv_pair_takes_layer:
+                if _rv_pair_takes_layer[0] is True:
                     pc = eff_cfg.pair_clearance(rnid, other_nid, layer=layer)
-                else:
+                elif _rv_pair_takes_layer[0] is False:
                     pc = eff_cfg.pair_clearance(rnid, other_nid)
+                else:
+                    try:
+                        pc = eff_cfg.pair_clearance(rnid, other_nid, layer=layer)
+                        _rv_pair_takes_layer[0] = True
+                    except TypeError as _te:
+                        if _te.__traceback__ is not None and _te.__traceback__.tb_next is None:
+                            pc = eff_cfg.pair_clearance(rnid, other_nid)
+                            _rv_pair_takes_layer[0] = False
+                        else:
+                            raise
             except Exception as _exc:
                 raise _PairClearanceError(str(_exc))
-            if isinstance(pc, (int, float)):
+            if isinstance(pc, _rv_numbers.Real) and not isinstance(pc, bool):
                 if not math.isfinite(pc):
                     raise _PairClearanceError("non-finite pair_clearance")
                 if pc > c:
@@ -1360,7 +1377,7 @@ def stitch_return_vias(
         ent = _eff_seg_ncl_cache.get(ck)
         if ent is not None:
             return ent
-        l_base, l_ncl = _pair_floor(eff_cfg, rnid, layer)
+        l_base, l_ncl = _safe_pair_floor(rnid, layer)
         has_pair_fn = hasattr(eff_cfg, "pair_clearance")
         if has_pair_fn:
             eff_ncl = dict(l_ncl) if l_ncl else {}
@@ -1405,7 +1422,7 @@ def stitch_return_vias(
 
     def _via_candidate_clear_uncached(vx: float, vy: float, rnid: int,
                                       r_cu: float, r_drill: float) -> bool:
-        base_clr, _ = _pair_floor(eff_cfg, rnid, None)
+        base_clr, _ = _safe_pair_floor(rnid, None)
         tcl = getattr(eff_cfg, "track_clearances", None) or None
 
         # 1. Board outline / cutouts / NPTH slots
