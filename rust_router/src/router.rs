@@ -1925,7 +1925,9 @@ impl GridSearch {
                         .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
                     if let Some(bt) = cur_bga_col_tile {
                         let bc = bt[p_slot];
-                        if bc.applies(bga_exempt_net, cur_layer_u) {
+                        if bc.has_overflow != 0 {
+                            lp = lp.max(obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u));
+                        } else if bc.applies_inline(bga_exempt_net, cur_layer_u) {
                             lp = lp.max(bc.cost);
                         }
                     }
@@ -3740,7 +3742,9 @@ impl GridRouter {
                             let mut lp = cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
                             if let Some(bt) = cur_bga_col_tile {
                                 let bc = bt[p_slot];
-                                if bc.applies(bga_exempt_net, cur_layer_u) {
+                                if bc.has_overflow != 0 {
+                                    lp = lp.max(obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u));
+                                } else if bc.applies_inline(bga_exempt_net, cur_layer_u) {
                                     lp = lp.max(bc.cost);
                                 }
                             }

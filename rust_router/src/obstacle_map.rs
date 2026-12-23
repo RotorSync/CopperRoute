@@ -7,7 +7,7 @@ use std::mem::align_of;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
 use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
-use numpy::{PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 
 #[inline(always)]
 fn is_strictly_aligned_c_i32(untyped: &Bound<'_, PyUntypedArray>) -> bool {
@@ -18,37 +18,33 @@ fn is_strictly_aligned_c_i32(untyped: &Bound<'_, PyUntypedArray>) -> bool {
         && (data % align_of::<i32>()) == 0
 }
 
+#[inline(always)]
+fn is_signed_int32_dtype(untyped: &Bound<'_, PyUntypedArray>) -> bool {
+    let dt = untyped.dtype();
+    let ptr = dt.as_dtype_ptr();
+    let kind = unsafe { (*ptr).kind };
+    kind == (b'i' as std::os::raw::c_char) && dt.itemsize() == 4
+}
+
 /// Validate and normalize `obj` into a strictly pointer-aligned C-contiguous
-/// 2D `int32` NumPy array with exactly `expected_cols` columns. Returns
-/// `Ok(None)` for empty `(0, expected_cols)` arrays without constructing an
-/// unaligned typed view. Rejects wrong ndim/ncols or non-convertible inputs
-/// with `ValueError`.
+/// native-endian 2D `int32` NumPy array with exactly `expected_cols` columns.
+/// Strictly requires signed 32-bit integer dtype (no silent narrowing from
+/// int64/uint64 or float/NaN casts). Returns `Ok(None)` for empty
+/// `(0, expected_cols)` arrays without constructing an unaligned typed view.
 fn as_aligned_c_i32_2d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
     expected_cols: usize,
 ) -> PyResult<Option<PyReadonlyArray2<'py, i32>>> {
-    if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
-        if untyped.ndim() != 2 || untyped.shape()[1] != expected_cols {
-            return Err(PyValueError::new_err(format!(
-                "{name}: expected shape (N, {expected_cols})"
-            )));
-        }
-        if untyped.shape()[0] == 0 {
-            return Ok(None);
-        }
-        if is_strictly_aligned_c_i32(untyped) {
-            if let Ok(typed) = obj.downcast::<PyArray2<i32>>() {
-                return Ok(Some(typed.readonly()));
-            }
-        }
+    let untyped = obj.downcast::<PyUntypedArray>().map_err(|_| {
+        PyValueError::new_err(format!("{name}: expected a 2D int32 numpy array"))
+    })?;
+    if !is_signed_int32_dtype(untyped) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: expected int32 dtype (refusing narrowing/float cast)"
+        )));
     }
-    let np = py.import("numpy")?;
-    let arr = np.call_method1("require", (obj, np.getattr("int32")?, ("C", "A")))?;
-    let untyped = arr
-        .downcast::<PyUntypedArray>()
-        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 2D int32 array")))?;
     if untyped.ndim() != 2 || untyped.shape()[1] != expected_cols {
         return Err(PyValueError::new_err(format!(
             "{name}: expected shape (N, {expected_cols})"
@@ -57,7 +53,18 @@ fn as_aligned_c_i32_2d<'py>(
     if untyped.shape()[0] == 0 {
         return Ok(None);
     }
-    let arr_owned = if is_strictly_aligned_c_i32(untyped) {
+    if is_strictly_aligned_c_i32(untyped) {
+        if let Ok(typed) = obj.downcast::<PyArray2<i32>>() {
+            return Ok(Some(typed.readonly()));
+        }
+    }
+    // Lossless normalization of endianness/striding/alignment for verified int32 arrays.
+    let np = py.import("numpy")?;
+    let arr = np.call_method1("require", (obj, np.getattr("int32")?, ("C", "A")))?;
+    let u2 = arr
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 2D int32 array")))?;
+    let arr_owned = if is_strictly_aligned_c_i32(u2) {
         arr
     } else {
         arr.call_method0("copy")?
@@ -1625,6 +1632,9 @@ impl ProximityField {
 }
 
 /// Soft inner-layer via-column protection entry for a bare BGA ball.
+/// Fast inline path holds up to 2 distinct `(owner_net, pad_layer)` entries
+/// directly in the 16x16 tile; cells with >=3 overlapping contributors set
+/// `has_overflow = 1` and spill all entries to `TiledBgaColMap::overflow`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BgaColCell {
     pub cost: i32,
@@ -1632,11 +1642,13 @@ pub(crate) struct BgaColCell {
     pub owner_net2: i32,
     pub pad_layer: u8,
     pub pad_layer2: u8,
+    pub has_overflow: u8,
 }
 
 impl BgaColCell {
+    /// Fast inline evaluation when `has_overflow == 0`.
     #[inline(always)]
-    pub fn applies(&self, exempt_net: i32, layer: usize) -> bool {
+    pub fn applies_inline(&self, exempt_net: i32, layer: usize) -> bool {
         if self.cost <= 0 {
             return false;
         }
@@ -1658,6 +1670,7 @@ impl BgaColCell {
 pub(crate) struct TiledBgaColMap {
     dir: DenseTileDir,
     tiles: Vec<[BgaColCell; PROX_TILE_CELLS]>,
+    overflow: FxHashMap<u64, Vec<(i32, u8, i32)>>,
     len: usize,
 }
 
@@ -1666,6 +1679,7 @@ impl Default for TiledBgaColMap {
         Self {
             dir: DenseTileDir::new(),
             tiles: Vec::new(),
+            overflow: FxHashMap::default(),
             len: 0,
         }
     }
@@ -1703,35 +1717,84 @@ impl TiledBgaColMap {
                 owner_net2: 0,
                 pad_layer,
                 pad_layer2: 0,
+                has_overflow: 0,
             };
             self.len += 1;
-        } else if cell.owner_net == owner_net && cell.pad_layer == pad_layer {
+            return;
+        }
+        if cell.has_overflow != 0 {
+            let v = self.overflow.entry(pack_xy(gx, gy)).or_default();
+            if let Some(e) = v.iter_mut().find(|e| e.0 == owner_net && e.1 == pad_layer) {
+                if cost > e.2 {
+                    e.2 = cost;
+                }
+            } else {
+                v.push((owner_net, pad_layer, cost));
+            }
             if cost > cell.cost {
                 cell.cost = cost;
             }
-        } else if cell.owner_net2 == 0 {
+            return;
+        }
+        if cell.owner_net == owner_net && cell.pad_layer == pad_layer {
+            if cost > cell.cost {
+                cell.cost = cost;
+            }
+            return;
+        }
+        if cell.owner_net2 == 0 {
             cell.owner_net2 = owner_net;
             cell.pad_layer2 = pad_layer;
             if cost > cell.cost {
                 cell.cost = cost;
             }
-        } else if cell.owner_net2 == owner_net && cell.pad_layer2 == pad_layer {
+            return;
+        }
+        if cell.owner_net2 == owner_net && cell.pad_layer2 == pad_layer {
             if cost > cell.cost {
                 cell.cost = cost;
             }
+            return;
         }
+        // >= 3 distinct (owner_net, pad_layer) contributors: spill all to overflow
+        let prev1 = (cell.owner_net, cell.pad_layer, cell.cost);
+        let prev2 = (cell.owner_net2, cell.pad_layer2, cell.cost);
+        cell.has_overflow = 1;
+        if cost > cell.cost {
+            cell.cost = cost;
+        }
+        let v = self.overflow.entry(pack_xy(gx, gy)).or_default();
+        v.clear();
+        v.push(prev1);
+        v.push(prev2);
+        v.push((owner_net, pad_layer, cost));
     }
 
     #[inline]
-    pub fn get(&self, gx: i32, gy: i32) -> BgaColCell {
+    pub fn get_cost(&self, gx: i32, gy: i32, exempt_net: i32, layer: usize) -> i32 {
         if self.len == 0 {
-            return BgaColCell::default();
+            return 0;
         }
         if let Some(idx) = self.dir.get(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS) {
             let slot = (((gy & PROX_TILE_MASK) << PROX_TILE_BITS) | (gx & PROX_TILE_MASK)) as usize;
-            return self.tiles[idx as usize][slot];
+            let c = self.tiles[idx as usize][slot];
+            if c.cost <= 0 {
+                return 0;
+            }
+            if c.has_overflow == 0 {
+                return if c.applies_inline(exempt_net, layer) { c.cost } else { 0 };
+            }
+            if let Some(entries) = self.overflow.get(&pack_xy(gx, gy)) {
+                let mut best = 0i32;
+                for &(owner, pl, cost) in entries {
+                    if owner != 0 && owner != exempt_net && layer != (pl as usize) && cost > best {
+                        best = cost;
+                    }
+                }
+                return best;
+            }
         }
-        BgaColCell::default()
+        0
     }
 
     #[inline]
@@ -1742,10 +1805,13 @@ impl TiledBgaColMap {
         self.dir.get(tx, ty).map(|idx| &self.tiles[idx as usize])
     }
 
-    pub fn for_each_nonzero<F: FnMut(i32, i32, BgaColCell)>(&self, mut f: F) {
+    /// Canonicalize per-cell contributors in sorted `(owner_net, pad_layer, cost)`
+    /// order so digest is completely independent of ball insertion order.
+    pub fn for_each_canonical_contributor<F: FnMut(i32, i32, usize, i32, u8, i32)>(&self, mut f: F) {
         if self.len == 0 {
             return;
         }
+        let mut buf: Vec<(i32, u8, i32)> = Vec::with_capacity(4);
         self.dir.for_each(|tx, ty, idx| {
             let bx = tx << PROX_TILE_BITS;
             let by = ty << PROX_TILE_BITS;
@@ -1754,8 +1820,27 @@ impl TiledBgaColMap {
                 let row = (ly << PROX_TILE_BITS) as usize;
                 for lx in 0..16i32 {
                     let c = tile[row | (lx as usize)];
-                    if c.cost > 0 {
-                        f(bx | lx, by | ly, c);
+                    if c.cost <= 0 {
+                        continue;
+                    }
+                    let gx = bx | lx;
+                    let gy = by | ly;
+                    buf.clear();
+                    if c.has_overflow != 0 {
+                        if let Some(entries) = self.overflow.get(&pack_xy(gx, gy)) {
+                            buf.extend_from_slice(entries);
+                        }
+                    } else {
+                        if c.owner_net != 0 {
+                            buf.push((c.owner_net, c.pad_layer, c.cost));
+                        }
+                        if c.owner_net2 != 0 {
+                            buf.push((c.owner_net2, c.pad_layer2, c.cost));
+                        }
+                    }
+                    buf.sort_unstable();
+                    for (rank, &(owner, pl, cost)) in buf.iter().enumerate() {
+                        f(gx, gy, rank, owner, pl, cost);
                     }
                 }
             }
@@ -3939,14 +4024,13 @@ impl GridObstacleMap {
         });
         if let Some(ref bga_cols) = self.bga_ball_columns {
             h = h.wrapping_add(item(95, self.bga_ball_exempt_net as u32 as u64, 1));
-            bga_cols.for_each_nonzero(|gx, gy, bc| {
+            bga_cols.for_each_canonical_contributor(|gx, gy, rank, owner, pl, cost| {
                 let xy = pack_xy(gx, gy);
-                let p1 = ((bc.cost as u32 as u64) << 32) | (bc.owner_net as u32 as u64);
-                let p2 = ((bc.owner_net2 as u32 as u64) << 16)
-                    | ((bc.pad_layer2 as u64) << 8)
-                    | (bc.pad_layer as u64);
-                h = h.wrapping_add(item(96, xy, p1));
-                h = h.wrapping_add(item(97, xy, p2));
+                let tag_a = 96u64.wrapping_add((rank as u64) * 2);
+                let tag_b = tag_a.wrapping_add(1);
+                let p1 = ((cost as u32 as u64) << 32) | (owner as u32 as u64);
+                h = h.wrapping_add(item(tag_a, xy, p1));
+                h = h.wrapping_add(item(tag_b, xy, pl as u64));
             });
         }
         for layer in 0..self.num_layers {
@@ -4672,15 +4756,11 @@ impl GridObstacleMap {
             self.bga_ball_columns = None;
             return Ok(());
         };
-        if cost <= 0 {
-            self.mutation_rev = self.mutation_rev.wrapping_add(1);
-            self.bga_ball_columns = None;
-            return Ok(());
-        }
         let sl = ro.as_slice().map_err(|_| {
             PyValueError::new_err("set_bga_ball_columns: expected contiguous int32 array")
         })?;
-        // Pre-validate every row BEFORE mutating self.bga_ball_columns or mutation_rev.
+        // Pre-validate every row BEFORE mutating self.bga_ball_columns, checking
+        // cost <= 0, or bumping mutation_rev.
         for row in sl.chunks_exact(5) {
             if row[2] < 0 || row[2] > 64 {
                 return Err(PyValueError::new_err(format!(
@@ -4694,6 +4774,11 @@ impl GridObstacleMap {
                     row[3]
                 )));
             }
+        }
+        if cost <= 0 {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            self.bga_ball_columns = None;
+            return Ok(());
         }
         let mut map = TiledBgaColMap::default();
         for row in sl.chunks_exact(5) {
@@ -4762,10 +4847,7 @@ impl GridObstacleMap {
             res = res.max(bm.get(gx, gy));
         }
         if let Some(ref bga_cols) = self.bga_ball_columns {
-            let bc = bga_cols.get(gx, gy);
-            if bc.applies(self.bga_ball_exempt_net, layer) {
-                res = res.max(bc.cost);
-            }
+            res = res.max(bga_cols.get_cost(gx, gy, self.bga_ball_exempt_net, layer));
         }
         res
     }

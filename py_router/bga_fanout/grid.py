@@ -262,7 +262,16 @@ def detect_true_bga_pitch(footprint) -> Optional[float]:
     ]
     if len(smd) < 16:
         return None
-    g = analyze_bga_grid(footprint)
+    # Derive pitch, grid bounds, and interior count strictly from the copper
+    # SMD subset so paste-only / mechanical pads can never expand bounds.
+    if len(smd) == len(pads):
+        g = analyze_bga_grid(footprint)
+    else:
+        class _CopperSmdView:
+            __slots__ = ('pads',)
+            def __init__(self, _pads):
+                self.pads = _pads
+        g = analyze_bga_grid(_CopperSmdView(smd))
     if g is None or len(g.rows) < 4 or len(g.cols) < 4:
         return None
     px, py = g.pitch_x, g.pitch_y

@@ -1953,6 +1953,7 @@ def tap_pad_with_escalation(
     corridor_ghosts=None,
     ghost_exclude_ids=(),
     plane_tap: bool = False,
+    _attempted_configs_out: Optional[List] = None,
 ) -> TapResult:
     """Tap a pad, escalating to scoped fine parameters for fine-pitch pads.
 
@@ -1971,6 +1972,8 @@ def tap_pad_with_escalation(
     # after return; handle is local and never escapes this call).
     _ladder_sidx = _tap_spatial_index(pcb_data)
     if try_default:
+        if _attempted_configs_out is not None:
+            _attempted_configs_out.append(config)
         result = try_tap_pad(
             pad, pad_layer, net_id, pcb_data, config, max_search_radius,
             via_size, via_drill, same_net_pad_clearance,
@@ -2032,6 +2035,8 @@ def tap_pad_with_escalation(
         via_config = replace(config, via_size=fine_via_size, via_drill=fine_via_drill)
         _fine_local_cache = {}
         for fine_config in fine_tap_configs(via_config, pad, pcb_data):
+            if _attempted_configs_out is not None:
+                _attempted_configs_out.append(fine_config)
             result = try_tap_pad(
                 pad, pad_layer, net_id, pcb_data, fine_config,
                 min(max_search_radius, FINE_TAP_SEARCH_RADIUS),

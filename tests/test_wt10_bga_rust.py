@@ -728,11 +728,15 @@ class TestCodexR1BlockerRegressions(unittest.TestCase):
         )
         _BASE_MAP_TEMPLATE_CACHE.clear()
         _BASE_MAP_SEEN_KEYS.clear()
+        _prev_tpl = os.environ.get("KICAD_BASE_MAP_TEMPLATE")
         os.environ["KICAD_BASE_MAP_TEMPLATE"] = "0"
         try:
             m_cold = build_base_obstacle_map(pcb, cfg, [1])
         finally:
-            os.environ["KICAD_BASE_MAP_TEMPLATE"] = "1"
+            if _prev_tpl is None:
+                os.environ.pop("KICAD_BASE_MAP_TEMPLATE", None)
+            else:
+                os.environ["KICAD_BASE_MAP_TEMPLATE"] = _prev_tpl
         # Touch 1 (admit), Touch 2 (build tpl), Touch 3 (clone hit)
         _ = build_base_obstacle_map(pcb, cfg, [3])
         _ = build_base_obstacle_map(pcb, cfg, [4])
@@ -827,11 +831,11 @@ class TestCodexR1BlockerRegressions(unittest.TestCase):
     def test_blocker7_multi_blocker_respects_layer_rules_and_skips_non_copper(self):
         pcb, fp = _make_bga_pcb(pitch=0.4, rows=4, cols=4)
         pad_b2 = [p for p in fp.pads if p.pad_number == "B2"][0]
-        # Box pad_b2 on F.Cu + block center on In1.Cu (net 2) and In2.Cu (net 3, distant 0.27mm but ruled 0.30mm on In2.Cu)
-        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y, pad_b2.global_x + 1.0, pad_b2.global_y, 0.1, "In1.Cu", 2))
-        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y + 0.27, pad_b2.global_x + 1.0, pad_b2.global_y + 0.27, 0.1, "In2.Cu", 3))
-        # Non-copper silkscreen segment right over center -> MUST NOT be blamed!
+        # Put non-copper silkscreen segment FIRST at exact center -> MUST NOT be blamed!
         pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y, pad_b2.global_x + 1.0, pad_b2.global_y, 0.1, "F.SilkS", 77))
+        # Copper blockers: In1.Cu at center (net 2), In2.Cu at +0.30mm (CLEAR at 0.10mm default 0.275mm, BLOCKED at 0.25mm layer rule 0.425mm)
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y, pad_b2.global_x + 1.0, pad_b2.global_y, 0.1, "In1.Cu", 2))
+        pcb.segments.append(Segment(pad_b2.global_x - 1.0, pad_b2.global_y + 0.30, pad_b2.global_x + 1.0, pad_b2.global_y + 0.30, 0.1, "In2.Cu", 3))
         cfg = GridRouteConfig(
             track_width=0.1, clearance=0.1, via_size=0.25, via_drill=0.15,
             grid_step=0.05, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
@@ -886,6 +890,168 @@ class TestCodexR1BlockerRegressions(unittest.TestCase):
         obs2.add_blocked_via_rung(1, 3, 4)
         _remove_recorded_ops_rung(obs2, 1, [("sv1", (3, 4))])
         self.assertFalse(obs2.is_via_blocked_rung(3, 4, 1))
+
+
+
+class TestCodexR2BlockerRegressions(unittest.TestCase):
+    def test_r2_1_and_2_strict_int32_dtype_and_cost0_validation(self):
+        obs = grid_router.GridObstacleMap(4)
+        obs.set_bga_ball_columns(np.asarray([[10, 10, 1, 0, 5]], dtype=np.int32), 6000)
+        d0 = obs.content_digest()
+        # int64 narrowing (4294967297 -> 1) and float64 NaN must raise ValueError and preserve prior map
+        with self.assertRaises(ValueError):
+            obs.set_bga_ball_columns(np.asarray([[10, 10, 4294967297, 0, 5]], dtype=np.int64), 6000)
+        with self.assertRaises(ValueError):
+            obs.set_bga_ball_columns(np.asarray([[float("nan"), 10.0, 1.0, 0.0, 5.0]], dtype=np.float64), 6000)
+        with self.assertRaises(ValueError):
+            obs.add_blocked_via_spans_rung_batch(1, np.asarray([[10, 5, 7]], dtype=np.int64))
+        # cost <= 0 with invalid radius=65 must STILL raise ValueError and preserve prior map
+        with self.assertRaises(ValueError):
+            obs.set_bga_ball_columns(np.asarray([[10, 10, 65, 0, 5]], dtype=np.int32), 0)
+        self.assertTrue(obs.has_bga_ball_columns())
+        self.assertEqual(obs.content_digest(), d0)
+
+    def test_r2_3_three_overlapping_disks_order_independent_cost_and_digest(self):
+        rows_fwd = np.asarray([[10, 10, 0, 3, 1], [10, 10, 0, 0, 2], [10, 10, 0, 0, 3]], dtype=np.int32)
+        rows_rev = rows_fwd[::-1].copy()
+        m1 = grid_router.GridObstacleMap(4)
+        m2 = grid_router.GridObstacleMap(4)
+        m1.set_bga_ball_columns(rows_fwd, 5000)
+        m2.set_bga_ball_columns(rows_rev, 5000)
+        self.assertEqual(m1.content_digest(), m2.content_digest())
+        for exempt in (0, 1, 2, 3, 99):
+            m1.set_bga_ball_exempt_net(exempt)
+            m2.set_bga_ball_exempt_net(exempt)
+            for lyr in range(4):
+                c1 = m1.get_layer_proximity_cost(10, 10, lyr)
+                c2 = m2.get_layer_proximity_cost(10, 10, lyr)
+                self.assertEqual(c1, c2, f"Mismatch at exempt={exempt} lyr={lyr}")
+        # Specifically verify net 2 exempt on layer 3 still sees contributor (3, 0) -> 5000
+        m1.set_bga_ball_exempt_net(2)
+        self.assertEqual(m1.get_layer_proximity_cost(10, 10, 3), 5000)
+
+    def test_r2_4_fine_grid_6l_bga_caps_radius_cells_without_crash(self):
+        from obstacle_map import build_base_obstacle_map
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        pcb.pads_by_net[1].append(Pad(
+            global_x=15.0, global_y=15.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["F.Cu"],
+            net_id=1, net_name="N1", drill=0.0, pad_number="99", component_ref="R99",
+        ))
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.09, via_size=0.25, via_drill=0.15,
+            grid_step=0.004,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "B.Cu"],
+        )
+        obs = build_base_obstacle_map(pcb, cfg, [1])
+        self.assertTrue(obs.has_bga_ball_columns())
+
+    def test_r2_5_outer_memo_not_poisoned_by_48mm_pending_same_net_via(self):
+        from unittest.mock import patch
+        from single_ended_routing import _place_shrunk_via_in_pad
+        import single_ended_routing as ser
+        pcb, fp = _make_bga_pcb(pitch=0.8, rows=4, cols=4)
+        pad_b2 = [p for p in fp.pads if p.pad_number == "B2"][0]
+        cfg = GridRouteConfig(
+            track_width=0.1, clearance=0.1, via_size=0.3, via_drill=0.15,
+            grid_step=0.05, layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            hole_to_hole_clearance=0.2, board_edge_clearance=0.2,
+        )
+        obs = grid_router.GridObstacleMap(4)
+        # Pending via 4.8mm away (inside 6.0mm off-pad tap window)
+        far_in_win = [Via(pad_b2.global_x + 4.8, pad_b2.global_y, 0.3, 0.15, ["F.Cu", "B.Cu"], 1)]
+        with patch.object(ser, "_place_shrunk_via_in_pad_impl", return_value=None) as m_impl:
+            r1 = _place_shrunk_via_in_pad(
+                pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+                ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+                same_net_inprogress_vias=far_in_win,
+            )
+            self.assertIsNone(r1)
+            self.assertEqual(m_impl.call_count, 1)
+            # Retry without pending via must NOT hit poisoned outer memo
+            _place_shrunk_via_in_pad(
+                pad_b2, obs, cfg, pcb, 1, GridCoord(0.05),
+                ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+                same_net_inprogress_vias=None,
+            )
+            self.assertEqual(m_impl.call_count, 2)
+
+    def test_r2_7_underpad_rotated_square_contact_and_report_reset(self):
+        from bga_fanout.underpad import generate_underpad_escape
+        pcb, fp = _make_bga_pcb(pitch=1.0, rows=4, cols=4)
+        p0 = fp.pads[0]
+        p0.net_id = 77
+        p0.net_name = "ROT_ONLY"
+        pcb.nets[77] = Net(77, "ROT_ONLY")
+        p_ext = Pad(
+            global_x=30.0, global_y=30.0, local_x=0.0, local_y=0.0,
+            size_x=0.4, size_y=0.4, shape="circle", layers=["F.Cu"],
+            net_id=77, net_name="ROT_ONLY", drill=0.0, pad_number="1", component_ref="R_ROT",
+        )
+        pcb.pads_by_net[77] = [p0, p_ext]
+        pcb.footprints["R_ROT"] = Footprint(
+            reference="R_ROT", footprint_name="R", x=30.0, y=30.0,
+            rotation=0.0, layer="F.Cu", pads=[p_ext],
+        )
+        # 0.8mm square rotated 45 deg -> corner reaches 0.8 * sqrt(2) / 2 = 0.5657mm along +X
+        p0.shape = "rect"
+        p0.size_x = 0.8
+        p0.size_y = 0.8
+        p0.rotation = 45.0
+        p0.rect_rotation = 45.0
+        # Segment endpoint 0.55mm from center touches the rotated corner!
+        pcb.segments.append(Segment(
+            p0.global_x + 0.55, p0.global_y, p0.global_x + 2.0, p0.global_y, 0.1, "F.Cu", 77
+        ))
+        report = {"gap_vias": 9, "pad_vias": 9, "failed": 3}
+        segs, vias, failed = generate_underpad_escape(
+            fp, pcb, analyze_bga_grid(fp), exit_margin=0.5,
+            layers=["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            track_width=0.1, clearance=0.1, via_size=0.35, via_drill=0.2,
+            net_filter_fn=lambda n: n == p0.net_name,
+            plane_drop_report=report,
+            verbose=False,
+        )
+        self.assertEqual((len(segs), len(vias), failed), (0, 0, []))
+        self.assertEqual(report["gap_vias"], 0)
+        self.assertEqual(report["pad_vias"], 0)
+        self.assertEqual(report["failed"], 0)
+
+    def test_r2_8_paste_only_pads_cannot_trick_detect_true_bga_pitch(self):
+        from bga_fanout.grid import detect_true_bga_pitch
+        # 5x5 perimeter QFN (16 perimeter copper pads, 0 interior copper pads)
+        qfn_pads = []
+        pid = 1
+        for r in range(5):
+            for c in range(5):
+                if r in (0, 4) or c in (0, 4):
+                    qfn_pads.append(Pad(
+                        global_x=10.0 + c * 0.8, global_y=10.0 + r * 0.8,
+                        local_x=c * 0.8, local_y=r * 0.8,
+                        size_x=0.3, size_y=0.3, shape="rect", layers=["F.Cu"],
+                        net_id=pid, net_name=f"N{pid}", drill=0.0,
+                        pad_number=str(pid), component_ref="U_QFN5",
+                    ))
+                    pid += 1
+        # Add 2 F.Paste-only pads outside the perimeter to try expanding bounds!
+        for gx, gy in [(8.0, 8.0), (15.0, 15.0)]:
+            qfn_pads.append(Pad(
+                global_x=gx, global_y=gy, local_x=gx - 10.0, local_y=gy - 10.0,
+                size_x=0.3, size_y=0.3, shape="rect", layers=["F.Paste"],
+                net_id=0, net_name="", drill=0.0, pad_number="", component_ref="U_QFN5",
+            ))
+        fp = Footprint(reference="U_QFN5", footprint_name="QFN5x5",
+                       x=10.0, y=10.0, rotation=0.0, layer="F.Cu", pads=qfn_pads)
+        self.assertIsNone(detect_true_bga_pitch(fp))
+
+    def test_r2_note_rung_target_proxy_validates_operands(self):
+        from obstacle_map import _RungTargetProxy
+        obs = grid_router.GridObstacleMap(2)
+        pt = _RungTargetProxy(obs, 1)
+        with self.assertRaises(ValueError):
+            pt.add_via_offset_span_groups([(1.5, 0, np.asarray([[0, 0, 1]], dtype=np.int32))])
+        with self.assertRaises(ValueError):
+            pt.add_via_offset_span_groups([(0, 0, np.asarray([[0.0, 0.0, 1.0]], dtype=np.float64))])
 
 
 if __name__ == "__main__":

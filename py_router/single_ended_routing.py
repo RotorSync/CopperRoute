@@ -4404,14 +4404,21 @@ def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
     when phase-3 in-flight copper is pending: pending copper changes
     placement legality WITHOUT an epoch bump, so a failure under inflight
     state must not be trusted later."""
-    from plane_pad_tap import inflight_copper_dicts, _ITEM_MARGIN as _TAP_ITEM_MARGIN
+    from plane_pad_tap import (
+        inflight_copper_dicts,
+        _ITEM_MARGIN as _TAP_ITEM_MARGIN,
+        _WINDOW_MARGIN as _TAP_WINDOW_MARGIN,
+    )
     _iv, _isg = inflight_copper_dicts(pcb_data)
     _near_snv = False
     if same_net_inprogress_vias and pad_obj is not None:
         _esc_r = max(0.0, env_knobs.ESCAPE_STUB_RADIUS)
-        _win_lim = (_esc_r + max(getattr(pad_obj, 'size_x', 0.0), getattr(pad_obj, 'size_y', 0.0)) * 0.5
-                    + config.via_size + config.clearance + 2.0 * config.grid_step
-                    + _TAP_ITEM_MARGIN + 0.5)
+        _off_pad_half = (_esc_r + _TAP_WINDOW_MARGIN) if _esc_r > 0.0 else 0.0
+        _in_pad_half = (
+            max(getattr(pad_obj, 'size_x', 0.0), getattr(pad_obj, 'size_y', 0.0)) * 0.5
+            + config.via_size + config.clearance + 2.0 * config.grid_step
+        )
+        _win_lim = max(_off_pad_half, _in_pad_half) + _TAP_ITEM_MARGIN + 1e-6
         _px0, _py0 = pad_obj.global_x, pad_obj.global_y
         for _v in same_net_inprogress_vias:
             if abs(_v.x - _px0) <= _win_lim and abs(_v.y - _py0) <= _win_lim:
@@ -4602,6 +4609,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
              ([0.0] if _allow_in_pad else [])
     tap_res = None
     _used_radius = 0.0
+    _attempted_cfgs = []
     for _radius in _radii:
         _post_tap_rejected = False
         for vd, dr in via_pairs:
@@ -4618,7 +4626,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 max_search_radius=_radius, via_size=vd, via_drill=dr,
                 extra_vias=inflight_vias, extra_segments=inflight_segments,
                 try_default=False, fine_for_all=True,
-                distant_trace_radius=0.0, disable_reuse=True)
+                distant_trace_radius=0.0, disable_reuse=True,
+                _attempted_configs_out=_attempted_cfgs)
             if tap_res.success and tap_res.via is not None:
                 # mm-exact re-check at FULL clearance vs CURRENT copper (#339): the
                 # tap's fine pass places at capped clearance, which approved a 0.45
@@ -4743,24 +4752,20 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
             # pad (the ottercast SDC0_D3 In1 trace), so frontier attribution
             # blames adjacent bystanders while the decisive blocker stays
             # invisible. The rip-up ladder consumes this to rip the keystone.
-            from plane_blocker_detection import find_via_position_blocker
             _blamers = set()
-            blocker = find_via_position_blocker(
-                pad_obj.global_x, pad_obj.global_y, pcb_data, config,
-                net_id, protected_net_ids={0}, quiet=True)
-            if blocker is not None:
-                _blamers.add(blocker)
-            # For boxed 2D BGA balls, also collect EVERY foreign copper track/via
-            # intruding on the smallest actually-attempted via-in-pad rung at pad
-            # center using that rung's exact per-layer / pairwise / stack rules.
-            if _is_bga_ball and via_pairs:
-                from plane_pad_tap import fine_tap_configs as _fine_tap_cfgs
-                _min_vd, _min_dr = min(via_pairs, key=lambda p: p[0])
-                _min_vd, _min_dr = _pure_clamped_via(_min_vd, _min_dr)
-                _via_cfg = replace(config, via_size=_min_vd, via_drill=_min_dr,
-                                   board_edge_clearance=_edge_eff)
-                _att_list = list(_fine_tap_cfgs(_via_cfg, pad_obj, pcb_data))
-                _att_cfg = _att_list[-1] if _att_list else _via_cfg
+            if _is_bga_ball and (_attempted_cfgs or via_pairs):
+                # For boxed 2D BGA balls, collect EVERY foreign COPPER track/via
+                # intruding on the smallest actually-attempted via-in-pad rung at
+                # pad center using that exact attempted rung's per-layer/pairwise/stack
+                # clearance rules (never blaming non-copper layers or unattempted rungs).
+                if _attempted_cfgs:
+                    _att_cfg = min(_attempted_cfgs, key=lambda c: (c.via_size, c.clearance))
+                    _min_vd, _min_dr = _att_cfg.via_size, _att_cfg.via_drill
+                else:
+                    _min_vd, _min_dr = min(via_pairs, key=lambda p: p[0])
+                    _min_vd, _min_dr = _pure_clamped_via(_min_vd, _min_dr)
+                    _att_cfg = replace(config, via_size=_min_vd, via_drill=_min_dr,
+                                       board_edge_clearance=_edge_eff)
                 _vr = _min_vd / 2.0
                 _hr = _min_dr / 2.0
                 _px, _py = pad_obj.global_x, pad_obj.global_y
@@ -4809,6 +4814,13 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                     if abs(_v.x - _px) <= _req and abs(_v.y - _py) <= _req:
                         if (_v.x - _px) ** 2 + (_v.y - _py) ** 2 < _req * _req:
                             _blamers.add(_vnid)
+            else:
+                from plane_blocker_detection import find_via_position_blocker
+                blocker = find_via_position_blocker(
+                    pad_obj.global_x, pad_obj.global_y, pcb_data, config,
+                    net_id, protected_net_ids={0}, quiet=True)
+                if blocker is not None:
+                    _blamers.add(blocker)
             if _blamers:
                 blame = getattr(pcb_data, '_via_unblock_blame', None)
                 if blame is None:

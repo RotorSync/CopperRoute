@@ -480,7 +480,7 @@ def _attach_bga_ball_columns(obstacles, pcb_data: PCBData, config: GridRouteConf
         if li is None:
             continue
         r_mm = min(base_pad_r, pitch * 0.42)
-        r_cells = max(1, int(round(r_mm * inv_step)))
+        r_cells = min(64, max(1, int(round(r_mm * inv_step))))
         gx, gy = coord.to_grid(x, y)
         rows.append((gx, gy, r_cells, li, nid))
     if not rows:
@@ -546,16 +546,26 @@ class _RungTargetProxy:
         # Route (ox, oy, spans_nx3) offset-span via groups into self._rung atomically.
         validated = []
         for ox, oy, spans in groups:
-            arr = np.asarray(spans, dtype=np.int64)
-            if arr.ndim != 2 or arr.shape[1] != 3:
+            if (isinstance(ox, bool) or not isinstance(ox, (int, np.integer))
+                    or isinstance(oy, bool) or not isinstance(oy, (int, np.integer))):
+                raise ValueError("add_via_offset_span_groups: ox/oy must be integers")
+            ox_i = int(ox)
+            oy_i = int(oy)
+            raw = np.asarray(spans)
+            if raw.ndim != 2 or raw.shape[1] != 3:
                 raise ValueError("add_via_offset_span_groups: expected (N, 3) spans")
-            if arr.shape[0] == 0:
+            if raw.dtype.kind not in ('i', 'u'):
+                raise ValueError("add_via_offset_span_groups: spans must have integer dtype")
+            if raw.shape[0] == 0:
                 continue
+            if raw.dtype.kind == 'u' and int(raw.max()) > 2147483647:
+                raise ValueError("add_via_offset_span_groups: span coordinate overflows i32")
+            arr = raw.astype(np.int64, copy=False)
             shifted = np.empty_like(arr)
-            shifted[:, 0] = arr[:, 0] + int(ox)
-            shifted[:, 1] = arr[:, 1] + int(oy)
-            shifted[:, 2] = arr[:, 2] + int(oy)
-            if (shifted.min() < -2147483648) or (shifted.max() > 2147483647):
+            shifted[:, 0] = arr[:, 0] + ox_i
+            shifted[:, 1] = arr[:, 1] + oy_i
+            shifted[:, 2] = arr[:, 2] + oy_i
+            if (int(shifted.min()) < -2147483648) or (int(shifted.max()) > 2147483647):
                 raise ValueError("add_via_offset_span_groups: span coordinate overflows i32")
             validated.append(np.ascontiguousarray(shifted, dtype=np.int32))
         for arr_i32 in validated:

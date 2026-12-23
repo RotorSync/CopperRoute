@@ -1065,11 +1065,21 @@ def generate_underpad_escape(footprint: Footprint,
     bga_pad_entries = {}
     for p in fp_pads:
         if only_pad_keys is None and not is_plane(p) and not is_nc(p):
-            _reach_pad = max(
-                float(getattr(p, 'size_x', 0.0) or 0.0),
-                float(getattr(p, 'size_y', 0.0) or 0.0),
-                float(getattr(p, 'drill', 0.0) or 0.0),
-            ) * 0.5 + 0.05
+            if (getattr(p, 'polygons', None)
+                    or getattr(p, 'trapezoid_polygons', None)
+                    or getattr(p, 'trapezoid_layer_specs', None)):
+                _reach_pad = math.inf
+            else:
+                _sx = float(getattr(p, 'size_x', 0.0) or 0.0)
+                _sy = float(getattr(p, 'size_y', 0.0) or 0.0)
+                _drx = float(getattr(p, 'drill', 0.0) or 0.0)
+                _dry = float(getattr(p, 'drill_y', 0.0) or 0.0)
+                _dox = float(getattr(p, 'drill_offset_x', 0.0) or 0.0)
+                _doy = float(getattr(p, 'drill_offset_y', 0.0) or 0.0)
+                _reach_pad = max(
+                    math.hypot(_sx, _sy) * 0.5,
+                    math.hypot(_dox, _doy) + math.hypot(_drx, _dry) * 0.5,
+                ) + 0.1
             bga_pad_entries.setdefault(p.net_id, []).append(
                 (id(p), p, p.global_x, p.global_y, _reach_pad))
     fanned_pad_ids = set()
@@ -1140,6 +1150,13 @@ def generate_underpad_escape(footprint: Footprint,
         if plane_drop_nets else []
     )
     if not signal_pads and not eligible_drop_pads and not joint:
+        if plane_drop_report is not None:
+            plane_drop_report.update({
+                'nets': {}, 'gap_vias': 0, 'pad_vias': 0,
+                'skipped_existing': 0, 'skipped_pour': 0,
+                'track_connects': 0, 'pour_tracks': 0,
+                'failed': 0, 'pour_served_pads': {},
+            })
         return [], [], []
 
     _ref = getattr(footprint, 'reference', '?')
