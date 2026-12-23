@@ -279,6 +279,12 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if progress_callback:
             progress_callback(0, 0, f"{label}Cleanup: {stage}...")
 
+    if scope_net_ids is None:
+        scope_net_ids = (
+            {nid for nid in (getattr(pcb_data, 'nets', None) or ()) if nid}
+            | {s.net_id for s in (getattr(pcb_data, 'segments', None) or ()) if s.net_id}
+            | {v.net_id for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id}
+        )
     _trace('start')
     if snap:
         _prog("stub-gap snap")
@@ -415,7 +421,8 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             max_shift=config.grid_step,
             net_clearances=_nc, board_edge_clearance=_bec,
             same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
-                                           -1.0))  # #581
+                                           -1.0),  # #581
+            **({'config': config} if 'config' in __import__('inspect').signature(nudge_grazing_vias).parameters else {}))
         _ct_end(_t)
         counts['vias_nudged'] = _vn_moved
         _trace('via_nudge')
@@ -696,6 +703,8 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     # They run AFTER smoothing (so they see the final copper shape) but BEFORE
     # close_soft_joints (PASS A removes copper; close must stay the last copper
     # step per #319 ordering). Default-ON; KICAD_BEAUTIFY=0 disables for A/B.
+    _b_t0 = 0.0
+    _b_lim_s = 0.0
     _beautify_env = (env_knobs.BEAUTIFY or '').strip().lower()
     _beautify_on = bool(beautify) and (_beautify_env in ('', '1', 'true', 'on'))
     if _beautify_on:
@@ -1082,7 +1091,8 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             max_shift=config.grid_step,
             net_clearances=_nc, board_edge_clearance=_bec,
             same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
-                                           -1.0))
+                                           -1.0),
+            **({'config': config} if 'config' in __import__('inspect').signature(nudge_grazing_vias).parameters else {}))
         if _vn2_moved:
             counts['vias_nudged'] = counts.get('vias_nudged', 0) + _vn2_moved
             _trace('via_nudge_post')
@@ -1164,11 +1174,20 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if _beautify_spatial is not None and _beautify_spatial.available:
             _beautify_spatial.sync_from_pcb(pcb_data, force=True)
         _prev_b_rem, _prev_b_add = _total_b_removed, _total_b_added
+        _seg_cnt_bsr = {}
+        for _sc_s in pcb_data.segments:
+            _seg_cnt_bsr[_sc_s.net_id] = _seg_cnt_bsr.get(_sc_s.net_id, 0) + 1
+        _cand_bsr = (_sub_scope if _sub_scope is not None else set(_seg_cnt_bsr.keys()))
+        _post_bsr_scope = {
+            _nid_b for _nid_b in _cand_bsr
+            if _seg_cnt_bsr.get(_nid_b, 0) <= 400
+            and len(pcb_data.pads_by_net.get(_nid_b, ())) <= 200
+        }
         _rp, _ap = _bsr_post(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
+            pcb_data, config=config, scope_net_ids=_post_bsr_scope,
             skip_net_ids=_skip, readonly_seg_ids=_ro_post,
             phase1_only=True, strict_check=True,
-            spatial_adapter=_beautify_spatial)
+            spatial_adapter=_beautify_spatial) if _post_bsr_scope else ([], [])
         _apply_beautify_step(_rp, _ap)
         if _total_b_removed != _prev_b_rem or _total_b_added != _prev_b_add:
             counts['beautify_removed'] = _total_b_removed
@@ -1208,11 +1227,20 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if _beautify_spatial is not None and _beautify_spatial.available:
             _beautify_spatial.sync_from_pcb(pcb_data, force=True)
         _prev_tj_rem, _prev_tj_add = _total_b_removed, _total_b_added
+        _seg_cnt_tj = {}
+        for _sc_s in pcb_data.segments:
+            _seg_cnt_tj[_sc_s.net_id] = _seg_cnt_tj.get(_sc_s.net_id, 0) + 1
+        _cand_tj = (_sub_scope if _sub_scope is not None else set(_seg_cnt_tj.keys()))
+        _post_tj_scope = {
+            _nid_t for _nid_t in _cand_tj
+            if _seg_cnt_tj.get(_nid_t, 0) <= 400
+            and len(pcb_data.pads_by_net.get(_nid_t, ())) <= 200
+        }
         _rtj, _atj = _btj_post(
-            pcb_data, config=config, scope_net_ids=_sub_scope,
+            pcb_data, config=config, scope_net_ids=_post_tj_scope,
             skip_net_ids=_skip, readonly_seg_ids=_ro_tj,
             strict_check=True,
-            spatial_adapter=_beautify_spatial)
+            spatial_adapter=_beautify_spatial) if _post_tj_scope else ([], [])
         _apply_beautify_step(_rtj, _atj)
         if _total_b_removed != _prev_tj_rem or _total_b_added != _prev_tj_add:
             counts['beautify_removed'] = _total_b_removed
