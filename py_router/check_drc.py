@@ -540,9 +540,14 @@ def check_via_segment_overlap(via: Via, seg: Segment, clearance: float, clearanc
         return False, 0.0
 
     required_dist = via.size / 2 + seg.width / 2 + clearance
-    actual_dist = point_to_segment_distance(via.x, via.y,
-                                            seg.start_x, seg.start_y,
-                                            seg.end_x, seg.end_y)
+    vx = via.x; vy = via.y
+    sx = seg.start_x; ex = seg.end_x
+    if vx + required_dist < (sx if sx < ex else ex) or vx - required_dist > (ex if sx < ex else sx):
+        return False, 0.0
+    sy = seg.start_y; ey = seg.end_y
+    if vy + required_dist < (sy if sy < ey else ey) or vy - required_dist > (ey if sy < ey else sy):
+        return False, 0.0
+    actual_dist = point_to_segment_distance(vx, vy, sx, sy, ex, ey)
     overlap = required_dist - actual_dist
 
     tolerance = _grade_tol(clearance, clearance_margin)
@@ -3699,13 +3704,32 @@ def _point_to_rings_distance(x: float, y: float,
 
 
 def _segment_to_rings_distance(x1: float, y1: float, x2: float, y2: float,
-                               rings: List[List[Tuple[float, float]]]) -> float:
+                               rings: List[List[Tuple[float, float]]],
+                               max_dist: Optional[float] = None) -> float:
     """Min distance from a track segment to any edge ring's boundary (0 if it
-    crosses an edge)."""
+    crosses an edge). When ``max_dist`` is provided, edges strictly farther than
+    ``max_dist`` from the segment's AABB may be skipped (returning inf if none
+    are within ``max_dist``)."""
     if sum(len(r) for r in rings) >= _RINGS_VECTOR_MIN_EDGES:
         ex1, ey1, ex2, ey2, dx, dy, len_sq = _rings_edge_arrays(rings)
         if not len(ex1):
             return float('inf')
+        if max_dist is not None:
+            sx0 = (x1 if x1 < x2 else x2) - max_dist
+            sx1 = (x2 if x1 < x2 else x1) + max_dist
+            sy0 = (y1 if y1 < y2 else y2) - max_dist
+            sy1 = (y2 if y1 < y2 else y1) + max_dist
+            mask = (
+                ((ex1 >= sx0) | (ex2 >= sx0))
+                & ((ex1 <= sx1) | (ex2 <= sx1))
+                & ((ey1 >= sy0) | (ey2 >= sy0))
+                & ((ey1 <= sy1) | (ey2 <= sy1))
+            )
+            if not mask.any():
+                return float('inf')
+            ex1 = ex1[mask]; ey1 = ey1[mask]
+            ex2 = ex2[mask]; ey2 = ey2[mask]
+            dx = dx[mask]; dy = dy[mask]; len_sq = len_sq[mask]
         # segments_intersect, vectorized: the same four ccw() comparisons.
         def _ccw(ax, ay, bx, by, cx, cy):
             return (cy - ay) * (bx - ax) > (by - ay) * (cx - ax)
@@ -3813,7 +3837,7 @@ def check_segment_board_edge_poly(seg: Segment, rings, outer, cutouts,
         if not _point_on_board(x, y, outer, cutouts):
             dist = _point_to_rings_distance(x, y, rings)
             return True, required + dist, "off-board"
-    dist = _segment_to_rings_distance(seg.start_x, seg.start_y, seg.end_x, seg.end_y, rings)
+    dist = _segment_to_rings_distance(seg.start_x, seg.start_y, seg.end_x, seg.end_y, rings, max_dist=required)
     overlap = required - dist
     if overlap > tolerance:
         return True, overlap, "edge"
@@ -4331,8 +4355,23 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         # layer -> max over the rules, same formula the router stamps with.
         return max([eff] + list(_lcl.values())) if _lcl else eff
 
+    _pad_copper_cache = {}
     def _pad_copper(pad):
-        return pad_copper_layers(pad, _board_copper)
+        pid = id(pad)
+        v = _pad_copper_cache.get(pid)
+        if v is None:
+            v = pad_copper_layers(pad, _board_copper)
+            _pad_copper_cache[pid] = v
+        return v
+
+    _pad_no_cu_cache = {}
+    def _pad_no_cu(pad):
+        pid = id(pad)
+        v = _pad_no_cu_cache.get(pid)
+        if v is None:
+            v = _pad_has_no_copper(pad)
+            _pad_no_cu_cache[pid] = v
+        return v
 
     def _pads_cl(eff: float, pad, other_pad=None) -> float:
         # Pad-vs-via / pad-vs-pad meet on their SHARED copper layers; TH
@@ -4423,7 +4462,9 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 _other_cu = set(_pad_copper(other_pad))
                 cu_layers = [l for l in cu_layers if l in _other_cu]
             if via is not None:
-                cu_layers = [l for l in cu_layers if via_on_layer(via, l)]
+                _vl = getattr(via, 'layers', None)
+                if _vl and not (len(_vl) == 2 and _vl[0] == 'F.Cu' and _vl[1] == 'B.Cu'):
+                    cu_layers = [l for l in cu_layers if via_on_layer(via, l)]
             if other_type is not None and _coupled_dr is not None and cu_layers:
                 vals = []
                 for l in cu_layers:
@@ -4904,7 +4945,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         _vxy = (np.array([(v.x, v.y) for v in pcb_data.vias], dtype=np.float64)
                 if pcb_data.vias else np.empty((0, 2)))
         _pad_list = [_p for _fp in (pcb_data.footprints or {}).values()
-                     for _p in (_fp.pads or ()) if not _pad_has_no_copper(_p)]
+                     for _p in (_fp.pads or ()) if not _pad_no_cu(_p)]
         _pxy = (np.array([(_p.global_x, _p.global_y) for _p in _pad_list],
                          dtype=np.float64) if _pad_list else np.empty((0, 2)))
         _tracks_by_layer = defaultdict(list)
@@ -5172,7 +5213,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         for pad, pad_net in spatial_idx.get_nearby_pads_for_segment(seg):
             if pad_net == seg_net:
                 continue  # Same net
-            if _pad_has_no_copper(pad):
+            if _pad_no_cu(pad):
                 continue  # NPTH hole: covered by the copper-to-hole check
             # Net-tie exemption (footprint net_tie_pad_groups): KiCad permits
             # the tied net's copper to contact the partner pad where the
@@ -5233,7 +5274,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             for pad, pad_net in spatial_idx.get_nearby_pads(via.x, via.y, layer):
                 if pad_net == via_net:
                     continue  # Same net
-                if _pad_has_no_copper(pad):
+                if _pad_no_cu(pad):
                     continue  # NPTH hole: covered by the drill-to-drill check
                 _pv_key = (id(pad), id(via))
                 if _pv_key in _pv_seen:
@@ -5274,7 +5315,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     for pad_net, pads in pads_by_net.items():
         net1_matches = matching_net_ids is None or pad_net in matching_net_ids
         for pad1 in pads:
-            if _pad_has_no_copper(pad1):
+            if _pad_no_cu(pad1):
                 continue  # NPTH hole: no copper to short/graze
             for layer in _expand_cu(pad1.layers, routing_layers):
                 if not layer.endswith('.Cu'):
@@ -5284,7 +5325,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                         continue
                     if pad2_net == pad_net:
                         continue  # Same net -- allowed to touch
-                    if _pad_has_no_copper(pad2):
+                    if _pad_no_cu(pad2):
                         continue  # NPTH hole: no copper to short/graze
                     # Skip pads of the SAME footprint: a component's own adjacent
                     # pins are fixed library geometry (a fine-pitch part can have
@@ -5478,7 +5519,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             if pad.drill <= 0:
                 continue
             lc = getattr(pad, 'local_clearance', 0.0) or 0.0
-            if _pad_has_no_copper(pad):
+            if _pad_no_cu(pad):
                 hp1, hp2, hr = pad_drill_capsule(pad)
                 holes.append((hp1, hp2, hr, pad_net,
                               f"{pad.component_ref}.{pad.pad_number}",
@@ -6082,7 +6123,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 if matching_pad_nets is not None and pad_net not in matching_pad_nets:
                     continue
                 for pad in pads:
-                    if _pad_has_no_copper(pad):
+                    if _pad_no_cu(pad):
                         continue  # No copper on this pad (pure NPTH)
                     has_violation, overlap, edge = check_pad_board_edge(
                         pad, edge_rings, edge_outer, edge_cutouts,
