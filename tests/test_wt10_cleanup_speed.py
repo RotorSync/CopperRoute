@@ -764,13 +764,15 @@ def test_codex_b9_b10_stitcher_trust_leak_and_pair_clearance():
     def boom_meta(_pcb):
         raise RuntimeError('meta boom')
     ser._ensure_pad_bounds_meta = boom_meta
+    raised_meta = False
     try:
         try:
             stitch_return_vias(pcb, _Cfg(hv_rule=True), enabled=True, selective=False, distance_mm=2.5)
         except RuntimeError:
-            pass
+            raised_meta = True
     finally:
         ser._ensure_pad_bounds_meta = orig_meta
+    assert raised_meta, 'expected boom_meta RuntimeError to be raised during setup!'
     assert not getattr(pcb, '_foreign_seg_arr_trust', False), 'stitcher leaked _foreign_seg_arr_trust'
     assert not getattr(pcb, '_foreign_pad_arr_trust', False), 'stitcher leaked _foreign_pad_arr_trust'
     print('  PASS test_codex_b9_b10_stitcher_trust_leak_and_pair_clearance')
@@ -779,13 +781,13 @@ def test_codex_b9_b10_stitcher_trust_leak_and_pair_clearance():
 
 
 def test_codex_multitile_tied_min_offender_parity():
-    """Non-blocking note: _seg_worst_offender across >65536 cells breaks exact distance
-    ties in favor of the earliest sample/offender identically to scalar evaluation."""
+    """Non-blocking note: _seg_worst_offender across >65536 cells breaks exact equal-distance
+    ties across different tiles identically to scalar first-min evaluation."""
     from kicad_parser import PCBData, BoardInfo, Net, Segment
     from pcb_modification import _seg_worst_offender
 
-    # 200mm horizontal segment (~40,000 samples) with 4 foreign segments -> >160,000 cells (3 tiles!)
-    # Two identical-distance blockers: one at x=10.0 (tile 0, y=+0.30) and one at x=180.0 (tile 2, y=-0.30)
+    # 200mm horizontal segment (40,001 exact 0.005mm samples) with 4 foreign segs -> 160,004 cells (3 tiles!)
+    # Exact equal distance 0.30mm at exact sample grid points x=10.0 (tile 0, +y) and x=180.0 (tile 2, -y)
     s = Segment(start_x=0.0, start_y=0.0, end_x=200.0, end_y=0.0, width=0.2, layer='F.Cu', net_id=1)
     f1 = Segment(start_x=10.0, start_y=0.30, end_x=10.0, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
     f2 = Segment(start_x=180.0, start_y=-1.0, end_x=180.0, end_y=-0.30, width=0.2, layer='F.Cu', net_id=2)
@@ -796,13 +798,286 @@ def test_codex_multitile_tied_min_offender_parity():
         footprints={}, nets={1: Net(1, '/A'), 2: Net(2, '/B')},
         pads_by_net={}, segments=[s, f1, f2, f3, f4], vias=[],
     )
+    # _seg_worst_offender returns (shortfall, t_hit, awx, awy)
+    # 200mm segment with n_samp = int(200/0.005) + 1 = 40001 -> exact sample at t=0.05 (x=10.0) & t=0.90 (x=180.0)
     res = _seg_worst_offender(pcb, 1, s, clearance=0.15)
     assert res is not None
-    t_hit, gap, awx, awy = res
-    # Strict < tie-break must pick f1 (first offender / tile 0, away direction -y)
-    assert abs(t_hit - 10.0 / 200.0) < 1e-3, f'wrong tie-break t={t_hit}'
-    assert awy < -0.9, f'wrong away dir ({awx},{awy})'
+    shortfall, t_hit, awx, awy = res
+    assert abs(shortfall - 0.05) < 1e-4, f'unexpected shortfall={shortfall}'
+    assert abs(t_hit - 0.05) < 1e-3 and awy < -0.99, f'wrong tie-break: ({shortfall},{t_hit},{awx},{awy})'
+    # Swap f1 and f2 so tile-0 has -y offender (t=0.05) and tile-2 has +y offender (t=0.90) -> away dir flips to +y
+    f1_sw = Segment(start_x=10.0, start_y=-1.0, end_x=10.0, end_y=-0.30, width=0.2, layer='F.Cu', net_id=2)
+    f2_sw = Segment(start_x=180.0, start_y=0.30, end_x=180.0, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
+    pcb_sw = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/A'), 2: Net(2, '/B')},
+        pads_by_net={}, segments=[s, f2_sw, f1_sw, f3, f4], vias=[],
+    )
+    sf2, t2, awx2, awy2 = _seg_worst_offender(pcb_sw, 1, s, clearance=0.15)
+    assert abs(sf2 - 0.05) < 1e-4 and abs(t2 - 0.05) < 1e-3 and awy2 > 0.99, f'flipped tie-break wrong: ({sf2},{t2},{awx2},{awy2})'
     print('  PASS test_codex_multitile_tied_min_offender_parity')
+
+
+
+
+def test_codex_r2_b1_b2_inner_plated_slot_and_unflashed_snap():
+    """R2 Blockers 1 & 2: In1.Cu connector through foreign F&B.Cu plated slot is blocked,
+    and snap_stub_gaps on an unflashed inner layer targets the drill capsule (not empty annulus)."""
+    from types import SimpleNamespace
+    from kicad_parser import PCBData, BoardInfo, Net, Pad, Segment
+    from pcb_modification import _connector_clear, _build_connector_clear_index, snap_stub_gaps
+    from connectivity import endpoint_reaches_pad
+
+    # Blocker 1: Foreign 0.8x0.4mm plated slot on pad declaring F&B.Cu at (5,5)
+    slot_pad = Pad(
+        component_ref='J1', pad_number='1', global_x=5.0, global_y=5.0,
+        local_x=0.0, local_y=0.0, size_x=1.4, size_y=1.0,
+        shape='oval', pad_type='thru_hole', layers=['F&B.Cu'],
+        net_id=2, net_name='/F', drill=0.4, drill_w=0.8, drill_h=0.4,
+    )
+    pcb1 = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'In1.Cu': 1, 'B.Cu': 31},
+                             copper_layers=['F.Cu', 'In1.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/A'), 2: Net(2, '/F')},
+        pads_by_net={2: [slot_pad]}, segments=[], vias=[],
+    )
+    idx1 = _build_connector_clear_index(pcb1, None)
+    assert _connector_clear(4.0, 5.0, 6.0, 5.0, 0.2, 'In1.Cu', 1, pcb1, 0.15) is False
+    assert _connector_clear(4.0, 5.0, 6.0, 5.0, 0.2, 'In1.Cu', 1, pcb1, 0.15, _idx=idx1) is False
+
+    # Blocker 2: Same-net remove_except_start_end pad at (0,0) (size=3.0 -> annulus edge x=1.5,
+    # drill=0.6 -> barrel edge x=0.3); stub on In1.Cu ends at x=0.45 -> must snap into barrel (<=0.3),
+    # NOT onto empty annulus at x=1.5!
+    unfl_pad = Pad(
+        component_ref='P1', pad_number='1', global_x=0.0, global_y=0.0,
+        local_x=0.0, local_y=0.0, size_x=3.0, size_y=3.0,
+        shape='circle', pad_type='thru_hole', layers=['*.Cu'],
+        net_id=1, net_name='/A', drill=0.6, unconnected_layer_mode='remove_except_start_end',
+    )
+    stub = Segment(start_x=0.45, start_y=0.0, end_x=5.0, end_y=0.0, width=0.25, layer='In1.Cu', net_id=1)
+    pcb2 = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'In1.Cu': 1, 'B.Cu': 31},
+                             copper_layers=['F.Cu', 'In1.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/A')},
+        pads_by_net={1: [unfl_pad]}, segments=[stub], vias=[],
+    )
+    cfg2 = SimpleNamespace(clearance=0.1, net_clearances=None, board_edge_clearance=0.0)
+    res2 = []
+    added = snap_stub_gaps(res2, pcb2, [1], cfg2, max_gap_factor=2.0)
+    assert added == 1, f'expected 1 barrel snap connector, got {added}'
+    conn = res2[0]['new_segments'][0]
+    assert endpoint_reaches_pad(conn.end_x, conn.end_y, conn.width / 2.0, ('In1.Cu',), unfl_pad, unflashed_hole_only=True), \
+        f'snap target ({conn.end_x:.3f},{conn.end_y:.3f}) missed unflashed barrel!'
+    print('  PASS test_codex_r2_b1_b2_inner_plated_slot_and_unflashed_snap')
+
+
+def test_codex_r2_b3_b4_via_nudge_config_layer_clr_and_slot_capsule():
+    """R2 Blockers 3 & 4: nudge_grazing_vias honors config.layer_clearances (2.0mm on F.Cu)
+    and uses exact pad_drill_capsule distance against a 2x4mm slotted drill."""
+    from types import SimpleNamespace
+    from kicad_parser import PCBData, BoardInfo, Net, Pad, Segment, Via, Footprint
+    from pcb_modification import nudge_grazing_vias
+
+    # Blocker 3: 0.45mm via at (0,0) pushed +x by left trace, while F.Cu has 2.0mm layer clearance
+    # and foreign 0.2mm trace at x=2.33 clears by 2.33 - 0.1 - 0.225 = 2.005mm!
+    v1 = Via(x=0.0, y=0.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+    s_l = Segment(start_x=-0.415, start_y=-2.0, end_x=-0.415, end_y=2.0, width=0.2, layer='B.Cu', net_id=2)
+    s_r = Segment(start_x=2.33, start_y=-2.0, end_x=2.33, end_y=2.0, width=0.2, layer='F.Cu', net_id=3)
+    pcb3 = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/V'), 2: Net(2, '/L'), 3: Net(3, '/R')},
+        pads_by_net={}, segments=[s_l, s_r], vias=[v1],
+    )
+    cfg3 = SimpleNamespace(layer_clearances={'F.Cu': 2.0})
+    nudge_grazing_vias([{'new_vias': [v1], 'new_segments': []}], pcb3, {1},
+                       clearance=0.1, max_shift=0.05, config=cfg3)
+    assert (2.33 - 0.1) - (v1.x + 0.225) >= 2.0 - 1e-4, f'via violated F.Cu 2.0mm layer rule: v.x={v1.x}'
+
+    # Blocker 4: Same-net 2x4mm vertical slot centered at (1.305, 0.0) (capsule radius=1.0,
+    # half-span=1.0 along y: axis (1.305,-1)..(1.305,1)); via drill=0.2 (r=0.1) at (0, 0) has
+    # exact capsule clearance 1.305 - 1.0 - 0.1 = 0.205mm (>= 0.200mm h2h), while nudging +x
+    # by 0.012mm would violate 0.200mm h2h (0.193mm)!
+    slot_p = Pad(
+        component_ref='J1', pad_number='1', global_x=1.305, global_y=0.0,
+        local_x=0.0, local_y=0.0, size_x=2.2, size_y=4.2,
+        shape='oval', pad_type='thru_hole', layers=['*.Cu'],
+        net_id=1, net_name='/V', drill=2.0, drill_w=2.0, drill_h=4.0,
+    )
+    v2 = Via(x=0.0, y=0.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+    pcb4 = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={'J1': Footprint(reference='J1', footprint_name='J', x=1.305, y=0.0,
+                                    rotation=0.0, layer='F.Cu', pads=[slot_p])},
+        nets={1: Net(1, '/V'), 2: Net(2, '/L')},
+        pads_by_net={1: [slot_p]}, segments=[s_l], vias=[v2],
+    )
+    nudge_grazing_vias([{'new_vias': [v2], 'new_segments': []}], pcb4, {1},
+                       clearance=0.1, hole_to_hole=0.20, max_shift=0.05)
+    assert 1.305 - 1.0 - (v2.x + 0.1) >= 0.20 - 1e-4, f'via nudged into 2x4mm slot capsule: v.x={v2.x}'
+    print('  PASS test_codex_r2_b3_b4_via_nudge_config_layer_clr_and_slot_capsule')
+
+
+def test_codex_r2_b5_b6_smooth_trust_and_weld_atomic():
+    """R2 Blockers 5 & 6: smooth_octolinear_chains restores trust flags on pad-meta error
+    and clears _gopn_cache/_foreign_via_arr_cache; weld_redundant_grazing_detours commits
+    net 1 atomically even if net 2 raises in connectivity oracle."""
+    import single_ended_routing as ser
+    import check_connected as cc
+    from kicad_parser import PCBData, BoardInfo, Net, Segment
+    from pcb_modification import smooth_octolinear_chains, weld_redundant_grazing_detours
+
+    # Blocker 5: smooth_octolinear_chains routes through shared trust helper
+    pcb_s = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/A')}, pads_by_net={},
+        segments=[Segment(start_x=0.0, start_y=0.0, end_x=5.0, end_y=0.0, width=0.2, layer='F.Cu', net_id=1)],
+        vias=[],
+    )
+    pcb_s._gopn_cache = {'stale': 1}
+    orig_meta = ser._ensure_pad_bounds_meta
+    def boom_meta(_pcb):
+        raise RuntimeError('smooth meta boom')
+    ser._ensure_pad_bounds_meta = boom_meta
+    raised_s = False
+    try:
+        try:
+            smooth_octolinear_chains([], pcb_s, {1}, clearance=0.15)
+        except RuntimeError:
+            raised_s = True
+    finally:
+        ser._ensure_pad_bounds_meta = orig_meta
+    assert raised_s
+    assert not getattr(pcb_s, '_foreign_seg_arr_trust', False)
+    assert not getattr(pcb_s, '_foreign_pad_arr_trust', False)
+    assert pcb_s._gopn_cache is None
+
+    # Blocker 6: Net 1 welds atomically before net 2 raises -> pcb.segments & epoch stay consistent!
+    # Net 1: mainA (0,0)-(5,0), detour s1 (5,0)-(5,0.4), s2 (5,0.4)-(5.1,0), mainC (5.1,0)-(10,0),
+    # foreign blocker grazing B=(5,0.4) at (5,0.65). Same pattern on Net 2 at y=10.
+    n1_mA = Segment(start_x=0.0, start_y=0.0, end_x=5.0, end_y=0.0, width=0.25, layer='F.Cu', net_id=1)
+    n1_s1 = Segment(start_x=5.0, start_y=0.0, end_x=5.0, end_y=0.4, width=0.25, layer='F.Cu', net_id=1)
+    n1_s2 = Segment(start_x=5.0, start_y=0.4, end_x=5.1, end_y=0.0, width=0.25, layer='F.Cu', net_id=1)
+    n1_mC = Segment(start_x=5.1, start_y=0.0, end_x=10.0, end_y=0.0, width=0.25, layer='F.Cu', net_id=1)
+    f1 = Segment(start_x=4.0, start_y=0.65, end_x=6.0, end_y=0.65, width=0.25, layer='F.Cu', net_id=9)
+    n2_mA = Segment(start_x=0.0, start_y=10.0, end_x=5.0, end_y=10.0, width=0.25, layer='F.Cu', net_id=2)
+    n2_s1 = Segment(start_x=5.0, start_y=10.0, end_x=5.0, end_y=10.4, width=0.25, layer='F.Cu', net_id=2)
+    n2_s2 = Segment(start_x=5.0, start_y=10.4, end_x=5.1, end_y=10.0, width=0.25, layer='F.Cu', net_id=2)
+    n2_mC = Segment(start_x=5.1, start_y=10.0, end_x=10.0, end_y=10.0, width=0.25, layer='F.Cu', net_id=2)
+    f2 = Segment(start_x=4.0, start_y=10.65, end_x=6.0, end_y=10.65, width=0.25, layer='F.Cu', net_id=9)
+    pcb_w = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/N1'), 2: Net(2, '/N2'), 9: Net(9, '/F')},
+        pads_by_net={}, segments=[n1_mA, n1_s1, n1_s2, n1_mC, f1, n2_mA, n2_s1, n2_s2, n2_mC, f2], vias=[],
+    )
+    ep0 = getattr(pcb_w, '_copper_epoch', 0)
+    res_w = [{'new_segments': [n1_mA, n1_s1, n1_s2, n1_mC, n2_mA, n2_s1, n2_s2, n2_mC], 'new_vias': []}]
+    orig_cnc = cc.check_net_connectivity
+    def boom_on_net2(nid, *a, **kw):
+        if nid == 2:
+            raise RuntimeError('net 2 boom')
+        return orig_cnc(nid, *a, **kw)
+    cc.check_net_connectivity = boom_on_net2
+    raised_w = False
+    try:
+        try:
+            weld_redundant_grazing_detours(res_w, pcb_w, {1, 2}, clearance=0.15)
+        except RuntimeError:
+            raised_w = True
+    finally:
+        cc.check_net_connectivity = orig_cnc
+    assert raised_w
+    # Net 1's weld was committed atomically: s1 & s2 removed from pcb_w.segments AND epoch bumped!
+    assert n1_s1 not in pcb_w.segments and n1_s2 not in pcb_w.segments
+    assert getattr(pcb_w, '_copper_epoch', 0) > ep0
+    # Net 2 was untouched (rolled back cleanly)
+    assert n2_mC.start_x == 5.1 and n2_s1 in pcb_w.segments
+    assert not getattr(pcb_w, '_foreign_seg_arr_trust', False)
+    print('  PASS test_codex_r2_b5_b6_smooth_trust_and_weld_atomic')
+
+
+def test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed():
+    """R2 Blockers 7, 8, 9: proxy setup/exit flushes original pcb_data._foreign_via_arr_cache;
+    tie stub honors pair-specific 4.2mm F.Cu GND-HV clearance; pair_clearance callback ValueError
+    fails closed instead of caching lower floor."""
+    from dataclasses import dataclass, field
+    import copy as _copy
+    import single_ended_routing as ser
+    from kicad_parser import PCBData, BoardInfo, Net, Pad, Segment, Via, Zone
+    from return_via_stitcher import stitch_return_vias
+
+    # Blocker 8: Non-poured 4L board where GND anchor track is at (20, 20.4), signal via at (20, 19.0),
+    # HV F.Cu track at y=24.4. A GND via at (20, 19.7) clears HV by 4.7mm (via ok!),
+    # while tie stub (20, 19.7)->(20, 20.4) reaches y=20.4 (4.0mm < 4.2mm + 0.1 + 0.1 = 4.4mm)!
+    gnd_pad = Pad(component_ref='U1', pad_number='1', global_x=20.0, global_y=20.4,
+                  local_x=0.0, local_y=0.0, size_x=0.6, size_y=0.6,
+                  shape='rect', pad_type='smd', layers=['F.Cu'], net_id=1, net_name='GND')
+    sig_via = Via(x=20.0, y=19.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=2)
+    hv_seg = Segment(start_x=10.0, start_y=24.4, end_x=30.0, end_y=24.4, width=0.2, layer='F.Cu', net_id=3)
+    pcb_tie = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'In1.Cu': 1, 'In2.Cu': 2, 'B.Cu': 31},
+                             copper_layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+                             board_bounds=(0.0, 0.0, 40.0, 40.0)),
+        footprints={}, nets={1: Net(1, 'GND'), 2: Net(2, '/SIG'), 3: Net(3, '/HV')},
+        pads_by_net={1: [gnd_pad]}, segments=[hv_seg], vias=[sig_via], zones=[],
+    )
+    @dataclass
+    class _Cfg:
+        clearance: float = 0.2
+        hole_to_hole_clearance: float = 0.2
+        board_edge_clearance: float = 0.3
+        via_size: float = 0.5
+        via_drill: float = 0.25
+        track_width: float = 0.2
+        layers: list = field(default_factory=lambda: ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'])
+        net_clearances: dict = field(default_factory=lambda: {1: 0.2, 2: 0.2, 3: 0.2})
+        mode: str = 'hv'
+        def pair_clearance(self, a, b, layer=None):
+            if self.mode == 'boom' and {a, b} == {1, 3} and layer == 'F.Cu':
+                raise ValueError('custom rule boom')
+            if self.mode == 'hv' and {a, b} == {1, 3} and layer == 'F.Cu':
+                return 4.2
+            return 0.2
+
+    # Positive control without HV rule: tie stub + via placed
+    r_ctrl = stitch_return_vias(_copy.deepcopy(pcb_tie), _Cfg(mode='plain'), enabled=True, selective=False, distance_mm=2.5)
+    assert r_ctrl['placed'] >= 1, f'tie control placed 0 vias: {r_ctrl}'
+
+    # With 4.2mm F.Cu GND-HV rule: NO tie stub may come within 4.3mm of y=24.4!
+    r_hv = stitch_return_vias(_copy.deepcopy(pcb_tie), _Cfg(mode='hv'), enabled=True, selective=False, distance_mm=2.5)
+    for ts in r_hv.get('segments', ()):
+        if ts.layer == 'F.Cu':
+            assert 24.4 - max(ts.start_y, ts.end_y) >= 4.2 + ts.width / 2.0 + 0.1 - 1e-3, \
+                f'tie stub violated 4.2mm F.Cu GND-HV rule: {ts}'
+
+    # Blocker 9: ValueError in pair_clearance fails closed (0 vias placed, not falling back to 0.2mm!)
+    r_boom = stitch_return_vias(_copy.deepcopy(pcb_tie), _Cfg(mode='boom'), enabled=True, selective=False, distance_mm=2.5)
+    assert r_boom['placed'] == 0, f'callback ValueError fell back to lower floor and placed via: {r_boom}'
+
+    # Blocker 7: Transformed board proxy setup exception still flushes original pcb_data._foreign_via_arr_cache!
+    import mounting_holes as mh
+    pcb_tr = _copy.deepcopy(pcb_tie)
+    pcb_tr._foreign_via_arr_cache = ('stale_epoch', {'F.Cu': 'stale'})
+    orig_norm = mh._normalized_pcb_for_transforms
+    class _Proxy:
+        def __init__(self, inner):
+            self._inner = inner
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+    mh._normalized_pcb_for_transforms = lambda p: _Proxy(p)
+    orig_meta = ser._ensure_pad_bounds_meta
+    ser._ensure_pad_bounds_meta = lambda _p: (_ for _ in ()).throw(RuntimeError('proxy boom'))
+    raised_tr = False
+    try:
+        try:
+            stitch_return_vias(pcb_tr, _Cfg(mode='plain'), enabled=True, selective=False, distance_mm=2.5)
+        except RuntimeError:
+            raised_tr = True
+    finally:
+        mh._normalized_pcb_for_transforms = orig_norm
+        ser._ensure_pad_bounds_meta = orig_meta
+    assert raised_tr
+    assert pcb_tr._foreign_via_arr_cache is None, 'original pcb_data._foreign_via_arr_cache stayed stale!'
+    print('  PASS test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed')
 
 
 if __name__ == '__main__':
@@ -823,4 +1098,8 @@ if __name__ == '__main__':
     test_codex_b8_flatten_preserves_input_seg_order()
     test_codex_b9_b10_stitcher_trust_leak_and_pair_clearance()
     test_codex_multitile_tied_min_offender_parity()
+    test_codex_r2_b1_b2_inner_plated_slot_and_unflashed_snap()
+    test_codex_r2_b3_b4_via_nudge_config_layer_clr_and_slot_capsule()
+    test_codex_r2_b5_b6_smooth_trust_and_weld_atomic()
+    test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed()
     print('ALL WT10 CLEANUP SPEED TESTS PASSED!')

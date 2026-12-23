@@ -669,22 +669,36 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
             sy1 = sa.end_y if sa.start_y <= sa.end_y else sa.start_y
             if _use_cas_grid:
                 _rs = haw + _cas_max_hw + tol
-                _s_cands = set()
-                for gx in range(int(math.floor((sx0 - _rs) * _inv_cc)), int(math.floor((sx1 + _rs) * _inv_cc)) + 1):
-                    for gy in range(int(math.floor((sy0 - _rs) * _inv_cc)), int(math.floor((sy1 + _rs) * _inv_cc)) + 1):
-                        for i in _cas_sgrid.get((sa.layer, gx, gy), ()):
-                            if not visited_s[i]:
-                                _s_cands.add(i)
-                for i in _cas_long_segs.get(sa.layer, ()):
-                    if not visited_s[i]:
-                        _s_cands.add(i)
+                _gx0_s = int(math.floor((sx0 - _rs) * _inv_cc))
+                _gx1_s = int(math.floor((sx1 + _rs) * _inv_cc))
+                _gy0_s = int(math.floor((sy0 - _rs) * _inv_cc))
+                _gy1_s = int(math.floor((sy1 + _rs) * _inv_cc))
+                if (_gx1_s - _gx0_s + 1) * (_gy1_s - _gy0_s + 1) > 64:
+                    _s_cands = range(len(segs))
+                else:
+                    _s_cands = set()
+                    for gx in range(_gx0_s, _gx1_s + 1):
+                        for gy in range(_gy0_s, _gy1_s + 1):
+                            for i in _cas_sgrid.get((sa.layer, gx, gy), ()):
+                                if not visited_s[i]:
+                                    _s_cands.add(i)
+                    for i in _cas_long_segs.get(sa.layer, ()):
+                        if not visited_s[i]:
+                            _s_cands.add(i)
                 _rv = haw + _cas_max_vr + tol
-                _v_cands = set()
-                for gx in range(int(math.floor((sx0 - _rv) * _inv_cc)), int(math.floor((sx1 + _rv) * _inv_cc)) + 1):
-                    for gy in range(int(math.floor((sy0 - _rv) * _inv_cc)), int(math.floor((sy1 + _rv) * _inv_cc)) + 1):
-                        for j in _cas_vgrid.get((gx, gy), ()):
-                            if not visited_v[j]:
-                                _v_cands.add(j)
+                _gx0_v = int(math.floor((sx0 - _rv) * _inv_cc))
+                _gx1_v = int(math.floor((sx1 + _rv) * _inv_cc))
+                _gy0_v = int(math.floor((sy0 - _rv) * _inv_cc))
+                _gy1_v = int(math.floor((sy1 + _rv) * _inv_cc))
+                if (_gx1_v - _gx0_v + 1) * (_gy1_v - _gy0_v + 1) > 64:
+                    _v_cands = range(len(vias))
+                else:
+                    _v_cands = set()
+                    for gx in range(_gx0_v, _gx1_v + 1):
+                        for gy in range(_gy0_v, _gy1_v + 1):
+                            for j in _cas_vgrid.get((gx, gy), ()):
+                                if not visited_v[j]:
+                                    _v_cands.add(j)
             else:
                 _s_cands = range(len(segs))
                 _v_cands = range(len(vias))
@@ -1201,6 +1215,9 @@ def stitch_return_vias(
     _pair_clr_all_layers_cache: Dict[Tuple[int, int], float] = {}
     _pad_pclr_cache: Dict[Tuple[int, int], float] = {}
 
+    class _PairClearanceError(Exception):
+        pass
+
     def _pair_clearance_for(rnid: int, other_nid: int, layer: Optional[str] = None) -> float:
         ck = (rnid, other_nid, layer)
         cached = _pair_clr_cache.get(ck)
@@ -1212,17 +1229,18 @@ def stitch_return_vias(
         if hasattr(eff_cfg, "pair_clearance"):
             try:
                 pc = eff_cfg.pair_clearance(rnid, other_nid, layer=layer)
-                if isinstance(pc, (int, float)) and pc > c:
-                    c = float(pc)
             except TypeError:
                 try:
                     pc = eff_cfg.pair_clearance(rnid, other_nid)
-                    if isinstance(pc, (int, float)) and pc > c:
-                        c = float(pc)
-                except Exception:
-                    pass
-            except Exception:
-                pass
+                except Exception as _exc:
+                    raise _PairClearanceError(str(_exc))
+            except Exception as _exc:
+                raise _PairClearanceError(str(_exc))
+            if isinstance(pc, (int, float)):
+                if not math.isfinite(pc):
+                    raise _PairClearanceError("non-finite pair_clearance")
+                if pc > c:
+                    c = float(pc)
         _pair_clr_cache[ck] = c
         return c
 
@@ -1353,7 +1371,10 @@ def stitch_return_vias(
         _cached = _rv_vcc_cache.get(_vcc_key)
         if _cached is not None:
             return _cached
-        _ans = _via_candidate_clear_uncached(vx, vy, rnid, r_cu, r_drill)
+        try:
+            _ans = _via_candidate_clear_uncached(vx, vy, rnid, r_cu, r_drill)
+        except _PairClearanceError:
+            return False
         _rv_vcc_cache[_vcc_key] = _ans
         return _ans
 
@@ -1800,13 +1821,17 @@ def stitch_return_vias(
     _prev_seg_trust = getattr(norm_pcb, "_foreign_seg_arr_trust", False)
     _prev_pad_trust = getattr(norm_pcb, "_foreign_pad_arr_trust", False)
     _rv_pad_trusted = False
+    def _rv_flush_transient_caches():
+        for _target in ((norm_pcb, pcb_data) if norm_pcb is not pcb_data else (norm_pcb,)):
+            if hasattr(_target, "_foreign_seg_arr_cache"):
+                _target._foreign_seg_arr_cache = None
+            if hasattr(_target, "_foreign_via_arr_cache"):
+                _target._foreign_via_arr_cache = None
+            if hasattr(_target, "_gopn_cache"):
+                _target._gopn_cache = None
+
     try:
-        if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
-            norm_pcb._foreign_seg_arr_cache = None
-        if hasattr(norm_pcb, "_foreign_via_arr_cache"):
-            norm_pcb._foreign_via_arr_cache = None
-        if hasattr(norm_pcb, "_gopn_cache"):
-            norm_pcb._gopn_cache = None
+        _rv_flush_transient_caches()
         _enable_rv_pad = False
         if not _prev_pad_trust and getattr(norm_pcb, "pads_by_net", None) is not None:
             _rv_ensure_pad_meta(norm_pcb)
@@ -2014,8 +2039,54 @@ def stitch_return_vias(
                     if _tie_stub_creates_cycle_or_crossing(norm_pcb, rnid, qx, qy, ax, ay, tlayer):
                         continue
                     tie_w = _board_min_track_width(norm_pcb, eff_cfg, rnid, tlayer)
-                    if (not _pour_barrier_hit_seg(qx, qy, ax, ay, tlayer, rnid, tie_w / 2.0)
-                            and _exact_seg_clear_pro(norm_pcb, rnid, qx, qy, ax, ay, tlayer, tie_w, tie_cfg)):
+                    try:
+                        _tie_ok = (
+                            not _pour_barrier_hit_seg(qx, qy, ax, ay, tlayer, rnid, tie_w / 2.0)
+                            and _exact_seg_clear_pro(norm_pcb, rnid, qx, qy, ax, ay, tlayer, tie_w, tie_cfg)
+                        )
+                        if _tie_ok and hasattr(eff_cfg, "pair_clearance"):
+                            # Enforce pair-specific per-layer clearances (e.g. GND-HV rules)
+                            # on the full proposed tie stub before committing either via or tie!
+                            _tl_base, _tl_ncl, _tl_max_c = _effective_seg_clearances(rnid, tlayer)
+                            _t_hw = tie_w * 0.5
+                            _t_req = _tl_base + _t_hw + _SAFETY_MM
+                            _pm_cap_t, _pm_ext_t = _rv_ensure_pad_meta(norm_pcb)
+                            _tw_cap = _pm_cap_t if _pm_cap_t >= _tl_max_c else _tl_max_c
+                            _t_win = _t_req + 0.05 + _tw_cap + _pm_ext_t + _seg_max_hw_by_layer.get(tlayer, 0.0)
+                            if _seg_foreign_seg_dist(
+                                    norm_pcb, rnid, qx, qy, ax, ay, tlayer,
+                                    base_clearance=_tl_base, net_clearances=_tl_ncl,
+                                    track_clearances=getattr(eff_cfg, "track_clearances", None),
+                                    window=_t_win, exact=True) < _t_req:
+                                _tie_ok = False
+                            if _tie_ok:
+                                from geometry_utils import point_to_segment_distance as _rv_p2s_tie
+                                for _ov in all_vias:
+                                    if _ov.net_id == rnid:
+                                        continue
+                                    _opc = _pair_clearance_for(rnid, _ov.net_id, tlayer)
+                                    if _rv_p2s_tie(_ov.x, _ov.y, qx, qy, ax, ay) < _opc + _t_hw + (_ov.size or 0.0) * 0.5 + _SAFETY_MM:
+                                        _tie_ok = False
+                                        break
+                            if _tie_ok:
+                                from pcb_modification import _segment_to_pad_copper_distance as _rv_s2pad_tie
+                                for _p_ent in all_pads_info:
+                                    _pd_t, _pnid_t, _pl_t, _is_npth_t, _cap_t, _pr_t, _lclr_t = _p_ent
+                                    if _pnid_t == rnid or not _pl_t or tlayer not in _pl_t:
+                                        continue
+                                    _ppc = max(_pair_clearance_for(rnid, _pnid_t, tlayer), _lclr_t)
+                                    _plim_t = _ppc + _t_hw + _SAFETY_MM
+                                    if (max(qx, ax) < _pd_t.global_x - _pr_t - _plim_t
+                                            or min(qx, ax) > _pd_t.global_x + _pr_t + _plim_t
+                                            or max(qy, ay) < _pd_t.global_y - _pr_t - _plim_t
+                                            or min(qy, ay) > _pd_t.global_y + _pr_t + _plim_t):
+                                        continue
+                                    if _rv_s2pad_tie(qx, qy, ax, ay, _pd_t, layer=tlayer) < _plim_t:
+                                        _tie_ok = False
+                                        break
+                    except _PairClearanceError:
+                        _tie_ok = False
+                    if _tie_ok:
                         tie_seg = Segment(
                             start_x=qx, start_y=qy, end_x=ax, end_y=ay,
                             width=tie_w, layer=tlayer, net_id=rnid,
@@ -2052,10 +2123,7 @@ def stitch_return_vias(
                 if _thw > _seg_max_hw_by_layer.get(tie_seg.layer, 0.0):
                     _seg_max_hw_by_layer[tie_seg.layer] = _thw
                 _eff_seg_ncl_cache.clear()
-                if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
-                    norm_pcb._foreign_seg_arr_cache = None
-                if hasattr(norm_pcb, "_gopn_cache"):
-                    norm_pcb._gopn_cache = None
+                _rv_flush_transient_caches()
                 placed_segs.append(tie_seg)
                 by_rnid_segs.setdefault(rnid, []).append(tie_seg)
                 conn_s.add(id(tie_seg))
@@ -2077,12 +2145,7 @@ def stitch_return_vias(
     finally:
         norm_pcb._foreign_seg_arr_trust = _prev_seg_trust
         norm_pcb._foreign_pad_arr_trust = _prev_pad_trust
-        if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
-            norm_pcb._foreign_seg_arr_cache = None
-        if hasattr(norm_pcb, "_foreign_via_arr_cache"):
-            norm_pcb._foreign_via_arr_cache = None
-        if hasattr(norm_pcb, "_gopn_cache"):
-            norm_pcb._gopn_cache = None
+        _rv_flush_transient_caches()
 
     if results is not None and placed_vias:
         for rnid in sorted(by_rnid_vias):
