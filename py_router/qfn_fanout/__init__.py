@@ -1489,6 +1489,8 @@ def generate_qfn_fanout(footprint: Footprint,
     # Pre-index foreign pads, existing fanned copper, and neighbour reserves by
     # layer + conservative AABB (100% exact, avoids O(N_stubs * N_board_pads) scans).
     from net_queries import expand_pad_layers as _qfn_expand_layers
+    from kicad_parser import pad_copper_polygons as _qfn_pcp
+    from check_drc import _segment_to_polys_distance as _qfn_seg_polys_d
     _qfn_cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or ['F.Cu', 'B.Cu']
@@ -1502,16 +1504,18 @@ def generate_qfn_fanout(footprint: Footprint,
             _raw_lyrs = getattr(_fp_p, 'layers', None) or ()
             if layer not in _raw_lyrs and layer not in _qfn_expand_layers(_raw_lyrs, _qfn_cu_layers):
                 continue
+        _fp_polys = _qfn_pcp(_fp_p, layer=layer)
         # Bypass AABB shortlist for any custom/trapezoid/polygon/mixed padstack
-        if (getattr(_fp_p, 'shape', '') in ('custom', 'trapezoid')
+        if (_fp_polys
+                or getattr(_fp_p, 'shape', '') in ('custom', 'trapezoid')
                 or getattr(_fp_p, 'polygons', None)
                 or getattr(_fp_p, 'trapezoid_polygons', None)
                 or getattr(_fp_p, 'trapezoid_layer_specs', None)):
-            _fpads_on_layer.append((_fp_p, _fp_p.net_id, float('-inf'), float('-inf'), float('inf'), float('inf')))
+            _fpads_on_layer.append((_fp_p, _fp_p.net_id, float('-inf'), float('-inf'), float('inf'), float('inf'), _fp_polys))
             continue
         # Match narrow-phase geometry: add margin to each axis BEFORE rotation!
         _pr = math.hypot((_fp_p.size_x or 0.0) * 0.5 + margin, (_fp_p.size_y or 0.0) * 0.5 + margin) + 0.01
-        _fpads_on_layer.append((_fp_p, _fp_p.net_id, _fp_p.global_x - _pr, _fp_p.global_y - _pr, _fp_p.global_x + _pr, _fp_p.global_y + _pr))
+        _fpads_on_layer.append((_fp_p, _fp_p.net_id, _fp_p.global_x - _pr, _fp_p.global_y - _pr, _fp_p.global_x + _pr, _fp_p.global_y + _pr, None))
     _fsegs_on_layer = []
     for _fs in _fanned_existing_segs:
         if _fs.layer != layer:
@@ -1557,13 +1561,15 @@ def generate_qfn_fanout(footprint: Footprint,
         sx1 = p2[0] if p1[0] < p2[0] else p1[0]
         sy0 = p1[1] if p1[1] < p2[1] else p2[1]
         sy1 = p2[1] if p1[1] < p2[1] else p1[1]
-        # Foreign pads, geometric + rotation-exact (issue #123).
-        for pad, pnid, px0, py0, px1, py1 in _fpads_on_layer:
+        # Foreign pads, geometric + rotation-exact + polygon-exact for mixed/trapezoid stacks (issue #123).
+        for pad, pnid, px0, py0, px1, py1, p_polys in _fpads_on_layer:
             if pnid == net_id:
                 continue
             if px1 < sx0 or px0 > sx1 or py1 < sy0 or py0 > sy1:
                 continue
             if _seg_hits_pad(p1[0], p1[1], p2[0], p2[1], pad, margin=margin):
+                return True
+            if p_polys and _qfn_seg_polys_d(p1[0], p1[1], p2[0], p2[1], p_polys)[0] < margin - 1e-9:
                 return True
         # Existing copper of the part's other fanned nets (issue #257).
         for snid, ax, ay, bx, by, ox0, oy0, ox1, oy1, req_s in _fsegs_on_layer:

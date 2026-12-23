@@ -9,7 +9,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "py_router"))
 sys.path.insert(0, os.path.join(ROOT, "py_tools"))
 
-from kicad_parser import PCBData, BoardInfo, Net, Footprint, Pad, Segment, Via, parse_kicad_pcb
+from kicad_parser import PCBData, BoardInfo, Net, Footprint, Pad, Segment, Via, Zone, parse_kicad_pcb, pad_copper_polygons
 from routing_config import GridRouteConfig
 from beautify import beautify_channel_center, beautify_pad_entry, _seg_pad_edge_dist_exact
 from beautify_jog import beautify_jog_consolidation, beautify_pad_entry_redo, _poly_dir_dev_check, _precompute_poly_segs
@@ -21,7 +21,7 @@ from beautify_stub_repair import (
     _local_splice_preserves_connectivity,
 )
 from check_cycles import net_cyclomatic
-from check_drc import _segment_to_rings_distance, check_via_segment_overlap, check_segment_overlap
+from check_drc import _segment_to_rings_distance, check_via_segment_overlap, check_segment_overlap, _segment_to_polys_distance
 from qfn_fanout import generate_qfn_fanout
 from geometry_utils import point_to_segment_distance
 
@@ -324,7 +324,15 @@ def test_blocker1_and_r2_b3_cyclomatic_exact_parity():
     ]
     r3b = (net_cyclomatic(s3b, [], [])[0], _fast_net_cyclomatic(s3b, [], []), _net_cycle_rank(s3b, [], [], copper_layers=["F.Cu"]))
     assert r3b == (2, 2, 2), r3b
-    print("  PASS: R1 B1 & R2 B3 cyclomatic per-axis & interior-split exact parity")
+    # R3 B4: near-pair hypot vs sqrt tie-breaking parity (12,000-case random reproducer)
+    s3c = [
+        Segment(start_x=-0.05, start_y=0.0, end_x=0.01, end_y=0.02, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=0.03, start_y=0.05, end_x=-0.04, end_y=0.01, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=0.02, start_y=0.01, end_x=0.0, end_y=0.03, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    r3c = (net_cyclomatic(s3c, [], [])[0], _fast_net_cyclomatic(s3c, [], []), _net_cycle_rank(s3c, [], [], copper_layers=["F.Cu"]))
+    assert r3c == (1, 1, 1), r3c
+    print("  PASS: R1 B1, R2 B3 & R3 B4 cyclomatic per-axis, interior-split & hypot ordering parity")
 
 
 def test_blocker2_pad_entry_redo_clears_mid_checker_slot():
@@ -492,7 +500,24 @@ def test_blocker6_and_r2_b2_qfn_fanout_outer_rotated_wildcard_mixed():
         assert not _seg_hits_pad(x1, y1, x2, y2, f_rot, margin=0.20), f"Rotated outer pad grazed: {s}"
         assert not _seg_hits_pad(x1, y1, x2, y2, f_wild, margin=0.20), f"F&B.Cu wildcard pad grazed: {s}"
         assert not _seg_hits_pad(x1, y1, x2, y2, f_cust, margin=0.20), f"Offset custom pad grazed: {s}"
-    print("  PASS: R1 B6 & R2 B2 qfn_fanout outer rotated pad, F&B.Cu wildcard & custom polygon")
+
+    # R3 B2: Mixed padstack (shape="rect" with offset F.Cu trapezoid_layer_specs right in front of pin 8 at x=17.1, y=19.5)
+    f_trap = _mk_pad(
+        "X4", "1", 12, 15.0, 19.5, sx=0.3, sy=0.3, shape="rect",
+        layers=["F.Cu", "B.Cu"],
+        trapezoid_layer_specs=(("F.Cu", 0.6, 0.6, 0.0, 0.0, 2.2, 0.0),),
+    )
+    trap_polys = pad_copper_polygons(f_trap, layer="F.Cu")
+    assert trap_polys, "Expected F.Cu trapezoid polygons on mixed padstack"
+    pcb_t = _make_pcb(_mk_qfn_pads() + [f_trap], [])
+    pcb_t.footprints["U1"].x, pcb_t.footprints["U1"].y = 20.0, 20.0
+    segs_t, _, _ = generate_qfn_fanout(pcb_t.footprints["U1"], pcb_t, track_width=0.10, clearance=0.15, layer="F.Cu", extension=0.5)
+    margin_t = 0.127 / 2.0 + 0.15
+    for s in segs_t:
+        (x1, y1), (x2, y2) = s["start"], s["end"]
+        dt = _segment_to_polys_distance(x1, y1, x2, y2, trap_polys)[0]
+        assert dt >= margin_t - 1e-5, f"Mixed-padstack offset F.Cu trapezoid shorted: d={dt:.4f} < {margin_t:.4f}"
+    print("  PASS: R1 B6, R2 B2 & R3 B2 qfn_fanout outer rotated, wildcard, custom & mixed trapezoid")
 
 
 def test_blocker7_and_r2_b4_midrun_timeout_atomic_rollback_and_epoch():
@@ -527,7 +552,7 @@ def test_blocker7_and_r2_b4_midrun_timeout_atomic_rollback_and_epoch():
         time.monotonic = _real_mono
     ep_after = getattr(pcb_tj, "_copper_epoch", 0)
     assert rtj == [] and atj == [] and pcb_tj.segments == orig_tj, (rtj, atj)
-    assert ep_after > ep_before, f"Expected _copper_epoch bump across splice+rollback, got {ep_before}->{ep_after}"
+    assert ep_after >= ep_before + 2, f"Expected >=2 _copper_epoch bumps (commit+rollback), got {ep_before}->{ep_after}"
 
     # Mid-run timeout on beautify_jog_consolidation (expires during validation before commit!)
     p1 = _mk_pad("U1", "1", 1, 10.0, 10.0, sx=0.6, sy=0.6, shape="circle")
@@ -579,7 +604,24 @@ def test_blocker8_no_stale_conn_after_splice():
     from check_connected import check_net_connectivity
     res = check_net_connectivity(1, n1_final, [], pcb.pads_by_net[1])
     assert res.get("connected"), f"Net 1 disconnected after sequential channel-center splices: {res}"
-    print("  PASS: Blocker #8 no stale _cc_topo_cache conn (applied segments shifted & connected)")
+
+    # R3 B1: Real same-net pour Zone in channel centering — must not crash (_has_pour_cc)
+    # and CopperView trials must NEVER mutate original pcb._plane_fill_models!
+    pcb_pour = _make_pcb([p1, p2, p3], list(segs))
+    z_net1 = Zone(net_id=1, net_name="N1", layer="F.Cu",
+                  polygon=[(50.0, 50.0), (70.0, 50.0), (70.0, 70.0), (50.0, 70.0)], priority=0)
+    pcb_pour.zones.append(z_net1)
+    # Seed original board fill cache before running channel centering
+    from check_connected import check_net_connectivity as _cnc_seed
+    _cnc_seed(1, [s for s in pcb_pour.segments if s.net_id == 1], [], pcb_pour.pads_by_net[1], [z_net1], pcb_data=pcb_pour)
+    orig_models_snap = dict(getattr(pcb_pour, "_plane_fill_models", {}))
+    rem_p, add_p = beautify_channel_center(pcb_pour, config=GridRouteConfig(clearance=0.15), scope_net_ids={1})
+    assert len(rem_p) == 6 and len(add_p) == 6, (len(rem_p), len(add_p))
+    # Verify original board's _plane_fill_models keys/objects were NOT overwritten by CopperView trials!
+    after_models_snap = getattr(pcb_pour, "_plane_fill_models", {})
+    for k_m, v_m in orig_models_snap.items():
+        assert after_models_snap.get(k_m) is v_m, "CopperView trial mutated original board _plane_fill_models!"
+    print("  PASS: Blocker #8 & R3 B1 channel centering + same-net pour CopperView isolation")
 
 
 def test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6():
@@ -645,6 +687,40 @@ def test_blocker10_and_r2_b7_strict_check_invalid_fail_closed():
     print("  PASS: R1 B10 & R2 B7 strict_check fails closed on invalid connectivity in both passes")
 
 
+def test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard():
+    # R3 B3: legacy beautify_pad_entry 2-leg rebend must fail closed when geometry_approximations is set!
+    p_approx = _mk_pad("U1", "1", 1, 20.0, 10.0, sx=2.0, sy=0.8, shape="rect")
+    p_approx.geometry_approximations = ("unsupported_pad_feature",)
+    p_src = _mk_pad("U2", "1", 1, 16.0, 14.0, sx=0.6, sy=0.6, shape="circle")
+    segs_a = [
+        Segment(start_x=16.0, start_y=14.0, end_x=16.0, end_y=13.5, width=0.2, layer="F.Cu", net_id=1),
+        Segment(start_x=16.0, start_y=13.5, end_x=20.0, end_y=10.0, width=0.2, layer="F.Cu", net_id=1),
+    ]
+    pcb_a = _make_pcb([p_approx, p_src], segs_a)
+    ra, aa = beautify_pad_entry(pcb_a, config=GridRouteConfig(clearance=0.15))
+    assert ra == [] and aa == [], f"Legacy 2-leg rebend accepted geometry_approximations pad: {ra}, {aa}"
+
+    # R3 B6: beautify_pad_entry_redo 2-width guard uses 1e-6 tolerance (0.20000, 0.20005, 0.30000 = 3 widths -> skip!)
+    p_th = _mk_pad("U2", "3", 1, 20.97, 17.63, sx=2.4, sy=1.6, shape="oval", drill=0.8)
+    p_s2 = _mk_pad("U1", "1", 1, 18.0, 21.0, sx=0.8, sy=0.8, shape="circle", drill=0.4)
+    segs_3w = [
+        Segment(start_x=18.0, start_y=21.0, end_x=19.30, end_y=20.624, width=0.30000, layer="F.Cu", net_id=1),
+        Segment(start_x=19.30, start_y=20.624, end_x=19.30, end_y=19.30, width=0.20005, layer="F.Cu", net_id=1),
+        Segment(start_x=19.30, start_y=19.30, end_x=20.97, end_y=17.63, width=0.20000, layer="F.Cu", net_id=1),
+    ]
+    pcb_3w = _make_pcb([p_th, p_s2], segs_3w)
+    r3w, a3w = beautify_pad_entry_redo(pcb_3w, config=GridRouteConfig(clearance=0.20))
+    final_3w = _apply_edits(pcb_3w, r3w, a3w)
+    # Ensure the 3-width window did NOT collapse all 3 segments into a single narrow width!
+    w20_len = sum(
+        math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+        for s in final_3w if abs(s.width - 0.20000) <= 1e-6
+    )
+    orig_w20 = math.hypot(20.97 - 19.30, 17.63 - 19.30)
+    assert w20_len <= orig_w20 + 1e-6, f"Redo 3-width (0.20000/0.20005/0.30000) expanded w_min: {w20_len:.6f} > {orig_w20:.6f}"
+    print("  PASS: R3 B3 legacy 2-leg fail-closed & R3 B6 redo 1e-6 3-width guard")
+
+
 if __name__ == "__main__":
     test_fast_net_cyclomatic_exact_parity()
     test_stub_repair_isolated_c2c_and_wide_tjunc()
@@ -663,4 +739,5 @@ if __name__ == "__main__":
     test_blocker8_no_stale_conn_after_splice()
     test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6()
     test_blocker10_and_r2_b7_strict_check_invalid_fail_closed()
-    print("ALL 17 Wave 10 Track 10D R3 Polish & Blocker Regression tests PASSED!")
+    test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard()
+    print("ALL 18 Wave 10 Track 10D R4 Polish & Blocker Regression tests PASSED!")

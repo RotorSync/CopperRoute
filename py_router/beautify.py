@@ -970,8 +970,9 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
     _pres_ids = {id(p) for p in (preserved_pads or ())}
     def _cand_anchors_ok(c_segs):
         from pcb_modification import _pt_seg, _seg_seg_min_dist
+        _ca_cu = copper_layers if 'copper_layers' in locals() else None
         # Target pad must keep physical copper contact with the replacement (Codex F)
-        if _seg_pad_edge_dist_exact(c_segs[-1], pad) > (c_segs[-1].width or 0.2) / 2.0 - 1e-4:
+        if _seg_pad_edge_dist_exact(c_segs[-1], pad, copper_layers=_ca_cu, fail_closed_contact=True) > (c_segs[-1].width or 0.2) / 2.0 - 1e-4:
             return False
         if preserved_branches:
             for pb in preserved_branches:
@@ -983,15 +984,15 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
         if other_pads:
             for op in other_pads:
                 if id(op) in _pres_ids:
-                    if _seg_pad_edge_dist_exact(c_segs[0], op) > (c_segs[0].width or 0.2) / 2.0 - 1e-4:
+                    if _seg_pad_edge_dist_exact(c_segs[0], op, copper_layers=_ca_cu, fail_closed_contact=True) > (c_segs[0].width or 0.2) / 2.0 - 1e-4:
                         return False
                     for cs in c_segs[1:]:
                         d_b = point_to_pad_distance(cs.start_x, cs.start_y, op)
-                        d_cs = _seg_pad_edge_dist_exact(cs, op)
+                        d_cs = _seg_pad_edge_dist_exact(cs, op, copper_layers=_ca_cu)
                         if d_cs < d_b and d_cs <= (cs.width or 0.2) / 2.0 + 0.025:
                             return False
                 else:
-                    if any(_seg_pad_edge_dist_exact(cs, op) <= (cs.width or 0.2) / 2.0 + 0.025
+                    if any(_seg_pad_edge_dist_exact(cs, op, copper_layers=_ca_cu) <= (cs.width or 0.2) / 2.0 + 0.025
                            for cs in c_segs):
                         return False
         if other_vias:
@@ -2222,12 +2223,12 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 if b_c is None:
                                     b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=pcb_data)
                                     _tc['conn'] = b_c
-                                _trial_pcb_cc = pcb_data
-                                if _has_pour_cc:
-                                    import copy as _cc_copy
-                                    _trial_pcb_cc = _cc_copy.copy(pcb_data)
-                                    _trial_pcb_cc.__dict__.pop('_zone_fill_model_cache', None)
-                                    _trial_pcb_cc.segments = [s for s in pcb_data.segments if id(s) not in tri_ids] + list(cand_segs)
+                                from plane_fill_model import CopperView as _cc_CopperView
+                                _trial_pcb_cc = _cc_CopperView(
+                                    pcb_data,
+                                    [s for s in pcb_data.segments if id(s) not in tri_ids] + list(cand_segs),
+                                    pcb_data.vias,
+                                )
                                 _a_conn = _cc_cnc(nid, _trial_cc, vias_nid, pads_nid, zones_nid, pcb_data=_trial_pcb_cc)
                                 if (len(_a_conn.get('disconnected_pads') or []) > len(b_c.get('disconnected_pads') or [])
                                         or (_a_conn.get('num_components') or 1) > (b_c.get('num_components') or 1)

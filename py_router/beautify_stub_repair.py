@@ -912,7 +912,7 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         dy = -dy
                     if dy >= tol:
                         continue
-                    d = math.sqrt(dx * dx + dy * dy)
+                    d = math.hypot(dx, dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -939,7 +939,7 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
                         dy = -dy
                     if dy >= tol:
                         continue
-                    d = math.sqrt(dx * dx + dy * dy)
+                    d = math.hypot(dx, dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -2476,10 +2476,12 @@ def beautify_stub_repair(pcb_data,
                         _ncache['conn'] = before_conn
                     _bsr_trial_pcb = pcb_data
                     if _bsr_pour_zones(zones_nid):
-                        import copy as _bsr_copy
-                        _bsr_trial_pcb = _bsr_copy.copy(pcb_data)
-                        _bsr_trial_pcb.__dict__.pop('_zone_fill_model_cache', None)
-                        _bsr_trial_pcb.segments = [s for s in pcb_data.segments if id(s) not in rem_local_ids] + list(nsegs)
+                        from plane_fill_model import CopperView as _bsr_CopperView
+                        _bsr_trial_pcb = _bsr_CopperView(
+                            pcb_data,
+                            [s for s in pcb_data.segments if id(s) not in rem_local_ids] + list(nsegs),
+                            pcb_data.vias,
+                        )
                     after_conn = cnc(nid, trial_net_segs, vias_nid, pads_nid, zones_nid, pcb_data=_bsr_trial_pcb)
                     bd = len(before_conn.get('disconnected_pads') or [])
                     ad = len(after_conn.get('disconnected_pads') or [])
@@ -2678,8 +2680,16 @@ def beautify_stub_repair(pcb_data,
                         _bc_sp = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid,
                                      pcb_data=pcb_data, strict_fragments=True)
                         _ncache['conn_sf'] = _bc_sp
+                    _sp_trial_pcb = pcb_data
+                    if _has_pour_sp:
+                        from plane_fill_model import CopperView as _sp_CopperView
+                        _sp_trial_pcb = _sp_CopperView(
+                            pcb_data,
+                            [s for s in pcb_data.segments if id(s) not in _spur_rem_ids],
+                            pcb_data.vias,
+                        )
                     _ac_sp = cnc(nid, _trial_sp, vias_nid, pads_nid, zones_nid,
-                                 pcb_data=pcb_data, strict_fragments=True)
+                                 pcb_data=_sp_trial_pcb, strict_fragments=True)
                     if (len(_ac_sp.get('disconnected_pads') or []) > len(_bc_sp.get('disconnected_pads') or [])
                             or (_ac_sp.get('num_components') or 1) > (_bc_sp.get('num_components') or 1)
                             or (_bc_sp.get('connected') and not _ac_sp.get('connected'))):
@@ -3467,7 +3477,7 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                     dy = yb - ya
                     if dy < 0.0: dy = -dy
                     if dy >= tol: continue
-                    d = math.sqrt(dx * dx + dy * dy)
+                    d = math.hypot(dx, dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -3487,7 +3497,7 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
                     dy = yb - ya
                     if dy < 0.0: dy = -dy
                     if dy >= tol: continue
-                    d = math.sqrt(dx * dx + dy * dy)
+                    d = math.hypot(dx, dy)
                     if d <= 1e-4:
                         if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
                             ra, rb = find(a), find(b)
@@ -4147,10 +4157,12 @@ def beautify_t_junction_split(pcb_data,
                 _ncache['conn'] = b_conn
             _tj_trial_pcb = pcb_data
             if _has_pour:
-                import copy as _tj_copy
-                _tj_trial_pcb = _tj_copy.copy(pcb_data)
-                _tj_trial_pcb.__dict__.pop('_zone_fill_model_cache', None)
-                _tj_trial_pcb.segments = [s for s in pcb_data.segments if id(s) not in rem_pair] + [h1, h2, nb]
+                from plane_fill_model import CopperView as _tj_CopperView
+                _tj_trial_pcb = _tj_CopperView(
+                    pcb_data,
+                    [s for s in pcb_data.segments if id(s) not in rem_pair] + [h1, h2, nb],
+                    pcb_data.vias,
+                )
             a_conn = cnc(nid, trial_net, vias_nid, pads_nid, zones_nid, pcb_data=_tj_trial_pcb)
             if (len(a_conn.get('disconnected_pads') or []) > len(b_conn.get('disconnected_pads') or [])
                     or (a_conn.get('num_components') or 1) > (b_conn.get('num_components') or 1)
@@ -4344,13 +4356,16 @@ def beautify_t_junction_split(pcb_data,
         pcb_data._foreign_seg_arr_trust = _trust_prev
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        if not _tj_timed_out and _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+            _tj_timed_out = True
+            _aborted_tj = True
         if not _owned_adapter and spatial_adapter is not None:
             if _aborted_tj:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
             elif spatial_adapter.available and (added_dedup or removed_dedup):
                 spatial_adapter.apply_splice(added_dedup, removed_dedup)
 
-    if _tj_timed_out:
+    if _tj_timed_out or (_tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline):
         return [], []
     return removed_dedup, added_dedup
 

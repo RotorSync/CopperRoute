@@ -957,11 +957,9 @@ def _net_gate_passes(nid,
     _ng_has_pour = bool(_ng_pour_zones(zones))
     _ng_pcb_base = pcb_data
     if _ng_has_pour and pcb_data is not None:
-        import copy as _ng_copy
+        from plane_fill_model import CopperView as _ng_CopperView
         _ng_other_segs = [s for s in pcb_data.segments if s.net_id != nid]
-        _ng_pcb_base = _ng_copy.copy(pcb_data)
-        _ng_pcb_base.__dict__.pop('_zone_fill_model_cache', None)
-        _ng_pcb_base.segments = _ng_other_segs + list(net_segs_all)
+        _ng_pcb_base = _ng_CopperView(pcb_data, _ng_other_segs + list(net_segs_all), pcb_data.vias)
     before = before_cache.get('conn') if before_cache is not None else None
     if before is None:
         before = check_net_connectivity(nid,
@@ -975,9 +973,7 @@ def _net_gate_passes(nid,
     trial = [s for s in net_segs_all if id(s) not in net_removed_ids] + net_added
     _ng_pcb_trial = pcb_data
     if _ng_has_pour and pcb_data is not None:
-        _ng_pcb_trial = _ng_copy.copy(pcb_data)
-        _ng_pcb_trial.__dict__.pop('_zone_fill_model_cache', None)
-        _ng_pcb_trial.segments = _ng_other_segs + trial
+        _ng_pcb_trial = _ng_CopperView(pcb_data, _ng_other_segs + trial, pcb_data.vias)
     after = check_net_connectivity(nid,
                                    trial,
                                    vias,
@@ -2316,7 +2312,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             pcb_data.__dict__.pop('_beautify_nc', None)
         except AttributeError:
             pass
-    if _bj_timed_out:
+    if _bj_timed_out or (_bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline):
         return [], []
     return removed, added
 
@@ -2541,7 +2537,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                             _d_rd_pt = _redo_pt_pad_d(_px, _py, pad, layer=_lyr_c)
                         if _d_rd_pt > ((_s.width or 0.2) * 0.5 + 0.05):
                             continue
-                        d = math.hypot(_px - pad.global_x, _py - pad.global_y)
+                        d = _d_rd_pt if (_lyr_c in _rd_unf_pad) else math.hypot(_px - pad.global_x, _py - pad.global_y)
                         if d < best_d:
                             best_d = d
                             best_E = (_px, _py)
@@ -2631,10 +2627,10 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 w_first = win_ws[0]
                 w_last = win_ws[-1]
                 w = w_max
-                _is_mixed_w_rd = abs(w_max - w_min) > 1e-4
+                _is_mixed_w_rd = abs(w_max - w_min) > 1e-6
                 _uniq_ws_rd = []
                 for _sw in win_ws:
-                    if not any(abs(_sw - _uw) <= 1e-4 for _uw in _uniq_ws_rd):
+                    if not any(abs(_sw - _uw) <= 1e-6 for _uw in _uniq_ws_rd):
                         _uniq_ws_rd.append(_sw)
                 # Codex Blocker 8: allow narrow w_min fallback ONLY for 2-width windows
                 # counting strictly the original length at w_min (skip 3+ distinct widths).
@@ -2642,7 +2638,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                     continue
                 _orig_narrow_mm_rd = (
                     sum(math.hypot(ws.end_x - ws.start_x, ws.end_y - ws.start_y)
-                        for ws, sw in zip(win_segs, win_ws) if abs(sw - w_min) <= 1e-4)
+                        for ws, sw in zip(win_segs, win_ws) if abs(sw - w_min) <= 1e-6)
                     if _is_mixed_w_rd else 0.0
                 )
                 # No interior branch point
