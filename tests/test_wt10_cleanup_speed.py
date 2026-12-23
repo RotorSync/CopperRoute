@@ -786,11 +786,14 @@ def test_codex_multitile_tied_min_offender_parity():
     from kicad_parser import PCBData, BoardInfo, Net, Segment
     from pcb_modification import _seg_worst_offender
 
-    # 200mm horizontal segment (40,001 exact 0.005mm samples) with 4 foreign segs -> 160,004 cells (3 tiles!)
-    # Exact equal distance 0.30mm at exact sample grid points x=10.0 (tile 0, +y) and x=180.0 (tile 2, -y)
+    # 200mm horizontal segment: n = max(4, int(200/0.005) + 1) = 40001, ts = linspace(0, 1, n+1)
+    # Exact sample coordinates: k=2000 (tile 0) -> x_a, k=36000 (tile 2) -> x_b (bit-exact equal 0.30mm dist!)
+    n_s = max(4, int(200.0 / 0.005) + 1)
+    x_a = 200.0 * (2000.0 / n_s)
+    x_b = 200.0 * (36000.0 / n_s)
     s = Segment(start_x=0.0, start_y=0.0, end_x=200.0, end_y=0.0, width=0.2, layer='F.Cu', net_id=1)
-    f1 = Segment(start_x=10.0, start_y=0.30, end_x=10.0, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
-    f2 = Segment(start_x=180.0, start_y=-1.0, end_x=180.0, end_y=-0.30, width=0.2, layer='F.Cu', net_id=2)
+    f1 = Segment(start_x=x_a, start_y=0.30, end_x=x_a, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
+    f2 = Segment(start_x=x_b, start_y=-0.30, end_x=x_b, end_y=-1.0, width=0.2, layer='F.Cu', net_id=2)
     f3 = Segment(start_x=90.0, start_y=5.0, end_x=95.0, end_y=5.0, width=0.2, layer='F.Cu', net_id=2)
     f4 = Segment(start_x=120.0, start_y=-5.0, end_x=125.0, end_y=-5.0, width=0.2, layer='F.Cu', net_id=2)
     pcb = PCBData(
@@ -798,16 +801,14 @@ def test_codex_multitile_tied_min_offender_parity():
         footprints={}, nets={1: Net(1, '/A'), 2: Net(2, '/B')},
         pads_by_net={}, segments=[s, f1, f2, f3, f4], vias=[],
     )
-    # _seg_worst_offender returns (shortfall, t_hit, awx, awy)
-    # 200mm segment with n_samp = int(200/0.005) + 1 = 40001 -> exact sample at t=0.05 (x=10.0) & t=0.90 (x=180.0)
     res = _seg_worst_offender(pcb, 1, s, clearance=0.15)
     assert res is not None
     shortfall, t_hit, awx, awy = res
-    assert abs(shortfall - 0.05) < 1e-4, f'unexpected shortfall={shortfall}'
-    assert abs(t_hit - 0.05) < 1e-3 and awy < -0.99, f'wrong tie-break: ({shortfall},{t_hit},{awx},{awy})'
-    # Swap f1 and f2 so tile-0 has -y offender (t=0.05) and tile-2 has +y offender (t=0.90) -> away dir flips to +y
-    f1_sw = Segment(start_x=10.0, start_y=-1.0, end_x=10.0, end_y=-0.30, width=0.2, layer='F.Cu', net_id=2)
-    f2_sw = Segment(start_x=180.0, start_y=0.30, end_x=180.0, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
+    assert abs(shortfall - 0.05) < 1e-9, f'unexpected shortfall={shortfall}'
+    assert abs(t_hit - 2000.0 / n_s) < 1e-9 and awy < -0.999, f'wrong tie-break: ({shortfall},{t_hit},{awx},{awy})'
+    # Swap f1 and f2 so tile-0 has -y offender and tile-2 has +y offender -> away dir flips to +y
+    f1_sw = Segment(start_x=x_a, start_y=-0.30, end_x=x_a, end_y=-1.0, width=0.2, layer='F.Cu', net_id=2)
+    f2_sw = Segment(start_x=x_b, start_y=0.30, end_x=x_b, end_y=1.0, width=0.2, layer='F.Cu', net_id=2)
     pcb_sw = PCBData(
         board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
         footprints={}, nets={1: Net(1, '/A'), 2: Net(2, '/B')},
@@ -1080,6 +1081,78 @@ def test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed():
     print('  PASS test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed')
 
 
+
+
+def test_codex_r3_typeerror_failclosed_and_two_signal_results():
+    """R3 Blockers 1 & 2: TypeError raised INSIDE a layer-aware pair_clearance callback fails
+    closed (never retries without layer=) in both nudge_grazing_vias and stitch_return_vias;
+    and a 2-signal stitch replay where signal 2 raises _PairClearanceError preserves signal 1 in results."""
+    from dataclasses import dataclass, field
+    from kicad_parser import PCBData, BoardInfo, Net, Pad, Segment, Via, Zone
+    from pcb_modification import nudge_grazing_vias
+    from return_via_stitcher import stitch_return_vias
+
+    # R3 Blocker 1a: layer-aware pair_clearance raises TypeError inside body -> nudge_grazing_vias declines move
+    v1 = Via(x=0.0, y=0.0, size=0.45, drill=0.2, layers=['F.Cu', 'B.Cu'], net_id=1)
+    s_l = Segment(start_x=-0.415, start_y=-2.0, end_x=-0.415, end_y=2.0, width=0.2, layer='B.Cu', net_id=2)
+    s_r = Segment(start_x=2.33, start_y=-2.0, end_x=2.33, end_y=2.0, width=0.2, layer='F.Cu', net_id=3)
+    pcb_vn = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'B.Cu': 31}, copper_layers=['F.Cu', 'B.Cu']),
+        footprints={}, nets={1: Net(1, '/V'), 2: Net(2, '/L'), 3: Net(3, '/R')},
+        pads_by_net={}, segments=[s_l, s_r], vias=[v1],
+    )
+    class _TypeErrCfg:
+        def pair_clearance(self, a, b, layer=None):
+            if layer == 'F.Cu' and {a, b} == {1, 3}:
+                raise TypeError('internal bug inside layer-aware callback')
+            return 0.1
+    nudge_grazing_vias([{'new_vias': [v1], 'new_segments': []}], pcb_vn, {1},
+                       clearance=0.1, max_shift=0.05, config=_TypeErrCfg())
+    assert v1.x == 0.0 and v1.y == 0.0, f'TypeError inside layer-aware callback failed open: ({v1.x},{v1.y})'
+
+    # R3 Blocker 1b & 2: 2-signal replay where signal 1 (net 2) stitches cleanly, and signal 2 (net 3)
+    # raises TypeError inside layer-aware pair_clearance -> signal 2 skipped fail-closed AND signal 1's
+    # committed via is STILL recorded in results!
+    gnd_pad = Pad(component_ref='U1', pad_number='1', global_x=0.0, global_y=0.0,
+                  local_x=0.0, local_y=0.0, size_x=0.8, size_y=0.8,
+                  shape='rect', pad_type='thru_hole', layers=['*.Cu'], net_id=1, net_name='GND', drill=0.4)
+    sv1 = Via(x=5.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=2)
+    sv2 = Via(x=15.0, y=0.0, size=0.5, drill=0.25, layers=['F.Cu', 'B.Cu'], net_id=3)
+    z1 = Zone(net_id=1, net_name='GND', layer='In1.Cu',
+              polygon=[(-5.0, -10.0), (25.0, -10.0), (25.0, 10.0), (-5.0, 10.0)])
+    z2 = Zone(net_id=1, net_name='GND', layer='In2.Cu',
+              polygon=[(-5.0, -10.0), (25.0, -10.0), (25.0, 10.0), (-5.0, 10.0)])
+    pcb_st = PCBData(
+        board_info=BoardInfo(layers={'F.Cu': 0, 'In1.Cu': 1, 'In2.Cu': 2, 'B.Cu': 31},
+                             copper_layers=['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'],
+                             board_bounds=(-5.0, -10.0, 25.0, 10.0)),
+        footprints={}, nets={1: Net(1, 'GND'), 2: Net(2, '/S1'), 3: Net(3, '/S2')},
+        pads_by_net={1: [gnd_pad]}, segments=[], vias=[sv1, sv2], zones=[z1, z2],
+    )
+    @dataclass
+    class _StCfg:
+        clearance: float = 0.2
+        hole_to_hole_clearance: float = 0.2
+        board_edge_clearance: float = 0.3
+        via_size: float = 0.5
+        via_drill: float = 0.25
+        track_width: float = 0.2
+        layers: list = field(default_factory=lambda: ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu'])
+        net_clearances: dict = field(default_factory=lambda: {1: 0.2, 2: 0.2, 3: 0.2})
+        def max_pair_clearance(self, base):
+            return base
+        def pair_clearance(self, a, b, layer=None):
+            if layer == 'F.Cu' and {a, b} == {1, 3}:
+                raise TypeError('internal bug for net 3 on F.Cu')
+            return 0.2
+    results = []
+    out = stitch_return_vias(pcb_st, _StCfg(), results=results, enabled=True, selective=False, distance_mm=2.5)
+    assert out['placed'] == 1, f'expected exactly 1 placed via (sv1 ok, sv2 fail-closed), got {out}'
+    assert len(results) == 1 and len(results[0]['new_vias']) == 1, f'results lost committed via: {results}'
+    assert abs(results[0]['new_vias'][0].x - 5.0) <= 2.5
+    print('  PASS test_codex_r3_typeerror_failclosed_and_two_signal_results')
+
+
 if __name__ == '__main__':
     test_nudge_grazing_vias_sequential_drill_update_and_epoch()
     test_nudge_grazing_vias_offset_custom_pad_bbox()
@@ -1102,4 +1175,5 @@ if __name__ == '__main__':
     test_codex_r2_b3_b4_via_nudge_config_layer_clr_and_slot_capsule()
     test_codex_r2_b5_b6_smooth_trust_and_weld_atomic()
     test_codex_r2_b7_b8_b9_stitcher_proxy_tie_and_callback_failclosed()
+    test_codex_r3_typeerror_failclosed_and_two_signal_results()
     print('ALL WT10 CLEANUP SPEED TESTS PASSED!')

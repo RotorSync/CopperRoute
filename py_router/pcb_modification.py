@@ -12557,6 +12557,17 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
                 _vn_layer_clrs[_cl_k] = _lc_k
     _vn_max_layer_clr = max((float(val) for val in _vn_layer_clrs.values() if val is not None), default=0.0)
     _vn_has_pair_fn = (config is not None and hasattr(config, 'pair_clearance'))
+    _vn_pair_takes_layer = False
+    if _vn_has_pair_fn:
+        import inspect as _vn_inspect
+        try:
+            _vn_psig = _vn_inspect.signature(config.pair_clearance)
+            _vn_pair_takes_layer = (
+                'layer' in _vn_psig.parameters
+                or any(p.kind == _vn_inspect.Parameter.VAR_KEYWORD for p in _vn_psig.parameters.values())
+            )
+        except (ValueError, TypeError):
+            _vn_pair_takes_layer = True
     _vn_has_unbounded_custom = bool(
         config is not None
         and (getattr(config, 'custom_rules', None) or getattr(config, 'design_rules', None))
@@ -12583,12 +12594,10 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
         if cached is not None:
             return cached
         try:
-            pc = config.pair_clearance(own_nid, foreign_nid, layer=lyr)
-        except TypeError:
-            try:
+            if _vn_pair_takes_layer:
+                pc = config.pair_clearance(own_nid, foreign_nid, layer=lyr)
+            else:
                 pc = config.pair_clearance(own_nid, foreign_nid)
-            except Exception as _exc:
-                raise _VnCustomRuleError(str(_exc))
         except Exception as _exc:
             raise _VnCustomRuleError(str(_exc))
         val = float(pc) if isinstance(pc, (int, float)) else 0.0

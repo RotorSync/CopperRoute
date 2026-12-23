@@ -735,23 +735,37 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
             vr = va.size / 2.0
             if _use_cas_grid:
                 _rs = vr + _cas_max_hw + tol
-                _s_cands = set()
-                for lyr in va_ls:
-                    for gx in range(int(math.floor((va.x - _rs) * _inv_cc)), int(math.floor((va.x + _rs) * _inv_cc)) + 1):
-                        for gy in range(int(math.floor((va.y - _rs) * _inv_cc)), int(math.floor((va.y + _rs) * _inv_cc)) + 1):
-                            for i in _cas_sgrid.get((lyr, gx, gy), ()):
-                                if not visited_s[i]:
-                                    _s_cands.add(i)
-                    for i in _cas_long_segs.get(lyr, ()):
-                        if not visited_s[i]:
-                            _s_cands.add(i)
+                _gx0_vs = int(math.floor((va.x - _rs) * _inv_cc))
+                _gx1_vs = int(math.floor((va.x + _rs) * _inv_cc))
+                _gy0_vs = int(math.floor((va.y - _rs) * _inv_cc))
+                _gy1_vs = int(math.floor((va.y + _rs) * _inv_cc))
+                if (_gx1_vs - _gx0_vs + 1) * (_gy1_vs - _gy0_vs + 1) > 64:
+                    _s_cands = range(len(segs))
+                else:
+                    _s_cands = set()
+                    for lyr in va_ls:
+                        for gx in range(_gx0_vs, _gx1_vs + 1):
+                            for gy in range(_gy0_vs, _gy1_vs + 1):
+                                for i in _cas_sgrid.get((lyr, gx, gy), ()):
+                                    if not visited_s[i]:
+                                        _s_cands.add(i)
+                        for i in _cas_long_segs.get(lyr, ()):
+                            if not visited_s[i]:
+                                _s_cands.add(i)
                 _rv = vr + _cas_max_vr + tol
-                _v_cands = set()
-                for gx in range(int(math.floor((va.x - _rv) * _inv_cc)), int(math.floor((va.x + _rv) * _inv_cc)) + 1):
-                    for gy in range(int(math.floor((va.y - _rv) * _inv_cc)), int(math.floor((va.y + _rv) * _inv_cc)) + 1):
-                        for j in _cas_vgrid.get((gx, gy), ()):
-                            if not visited_v[j]:
-                                _v_cands.add(j)
+                _gx0_vv = int(math.floor((va.x - _rv) * _inv_cc))
+                _gx1_vv = int(math.floor((va.x + _rv) * _inv_cc))
+                _gy0_vv = int(math.floor((va.y - _rv) * _inv_cc))
+                _gy1_vv = int(math.floor((va.y + _rv) * _inv_cc))
+                if (_gx1_vv - _gx0_vv + 1) * (_gy1_vv - _gy0_vv + 1) > 64:
+                    _v_cands = range(len(vias))
+                else:
+                    _v_cands = set()
+                    for gx in range(_gx0_vv, _gx1_vv + 1):
+                        for gy in range(_gy0_vv, _gy1_vv + 1):
+                            for j in _cas_vgrid.get((gx, gy), ()):
+                                if not visited_v[j]:
+                                    _v_cands.add(j)
             else:
                 _s_cands = range(len(segs))
                 _v_cands = range(len(vias))
@@ -1218,6 +1232,19 @@ def stitch_return_vias(
     class _PairClearanceError(Exception):
         pass
 
+    _rv_has_pair_fn = hasattr(eff_cfg, "pair_clearance")
+    _rv_pair_takes_layer = False
+    if _rv_has_pair_fn:
+        import inspect as _rv_inspect
+        try:
+            _rv_psig = _rv_inspect.signature(eff_cfg.pair_clearance)
+            _rv_pair_takes_layer = (
+                "layer" in _rv_psig.parameters
+                or any(p.kind == _rv_inspect.Parameter.VAR_KEYWORD for p in _rv_psig.parameters.values())
+            )
+        except (ValueError, TypeError):
+            _rv_pair_takes_layer = True
+
     def _pair_clearance_for(rnid: int, other_nid: int, layer: Optional[str] = None) -> float:
         ck = (rnid, other_nid, layer)
         cached = _pair_clr_cache.get(ck)
@@ -1226,14 +1253,12 @@ def stitch_return_vias(
         base_clr, ncl = _pair_floor(eff_cfg, rnid, layer)
         other_c = ncl.get(other_nid, base_clr) if ncl else base_clr
         c = max(base_clr, other_c)
-        if hasattr(eff_cfg, "pair_clearance"):
+        if _rv_has_pair_fn:
             try:
-                pc = eff_cfg.pair_clearance(rnid, other_nid, layer=layer)
-            except TypeError:
-                try:
+                if _rv_pair_takes_layer:
+                    pc = eff_cfg.pair_clearance(rnid, other_nid, layer=layer)
+                else:
                     pc = eff_cfg.pair_clearance(rnid, other_nid)
-                except Exception as _exc:
-                    raise _PairClearanceError(str(_exc))
             except Exception as _exc:
                 raise _PairClearanceError(str(_exc))
             if isinstance(pc, (int, float)):
@@ -1925,7 +1950,11 @@ def stitch_return_vias(
             r_cu = v_size / 2.0
             r_drill = v_drill / 2.0
 
-            pclr_sv = max(_pair_clearance_for(rnid, sv.net_id, L) for L in copper_layers)
+            try:
+                pclr_sv = max(_pair_clearance_for(rnid, sv.net_id, L) for L in copper_layers)
+            except _PairClearanceError:
+                skipped += 1
+                continue
             min_d = max(sv.size / 2.0 + r_cu + pclr_sv,
                         sv.drill / 2.0 + r_drill + h2h_clr) + _SAFETY_MM
             if min_d > dist_max:
