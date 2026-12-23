@@ -993,25 +993,50 @@ def _net_gate_passes(nid,
     # miss but the authoritative check_connected CLI grades as disconnected).
     kept_ids = {id(s) for s in net_segs_all if id(s) not in net_removed_ids}
     kept_segs = [s for s in net_segs_all if id(s) in kept_ids]
-    pad_pts = [(getattr(p,'global_x',getattr(p,'x',0)),
-                getattr(p,'global_y',getattr(p,'y',0))) for p in pads]
-    via_pts = [(v.x,v.y) for v in vias]
     tol_endpoint = 5e-3   # 5um
 
     _ng_cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or ['F.Cu', 'B.Cu']
     )
+    from connectivity import pad_unflashed_layers as _ng_unf, via_copper_layers as _ng_vcl
+    from kicad_parser import pad_is_plated_through as _ng_pth, pad_drill_capsule as _ng_cap
+    from net_queries import expand_pad_layers as _ng_epl
+    from geometry_utils import point_to_segment_distance as _ng_p2s
+    from beautify import _seg_pad_edge_dist_exact as _ng_sped
+
+    _ng_via_info = [(v.x, v.y, _ng_vcl(v, _ng_cu_layers)) for v in vias]
+    _ng_pad_info = []
+    for p in pads:
+        if getattr(p, 'pad_type', '') == 'np_thru_hole':
+            continue
+        _is_pth = _ng_pth(p)
+        _unf_set = _ng_unf(p, _ng_cu_layers) if _is_pth else frozenset()
+        _flashed_lyrs = (set(_ng_cu_layers) - _unf_set) if _is_pth else set(_ng_epl(getattr(p, 'layers', None) or (), _ng_cu_layers))
+        _ng_pad_info.append((p, getattr(p, 'global_x', getattr(p, 'x', 0.0)),
+                             getattr(p, 'global_y', getattr(p, 'y', 0.0)),
+                             _is_pth, _unf_set, _flashed_lyrs))
 
     def _anchored(x, y, seg):
-        for (ax_, ay_) in pad_pts:
-            if math.hypot(ax_ - x, ay_ - y) <= tol_endpoint:
-                return True
-        for (vx_, vy_) in via_pts:
-            if math.hypot(vx_ - x, vy_ - y) <= tol_endpoint:
+        _slyr = seg.layer
+        _sw_h = (seg.width or 0.2) * 0.5
+        for p, ax_, ay_, _is_pth, _unf_set, _flashed_lyrs in _ng_pad_info:
+            if _slyr in _unf_set:
+                _c0, _c1, _cr = _ng_cap(p)
+                if (max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4
+                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
+                    return True
+            elif _slyr in _flashed_lyrs:
+                if (math.hypot(ax_ - x, ay_ - y) <= tol_endpoint
+                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
+                    return True
+        for vx_, vy_, vlyrs in _ng_via_info:
+            if _slyr in vlyrs and math.hypot(vx_ - x, vy_ - y) <= tol_endpoint:
                 return True
         tol_sq = tol_endpoint * tol_endpoint
         for ks in kept_segs:
+            if ks.layer != _slyr:
+                continue
             sx, sy, ex, ey = ks.start_x, ks.start_y, ks.end_x, ks.end_y
             if ((x < (sx if sx < ex else ex) - tol_endpoint)
                     or (x > (ex if sx < ex else sx) + tol_endpoint)
@@ -1020,19 +1045,6 @@ def _net_gate_passes(nid,
                 continue
             if _pt_seg_dist_sq_fast(x, y, sx, sy, ex, ey) <= tol_sq:
                 return True
-        # Layer-aware offset/slot drill anchoring on unflashed TH layers
-        from connectivity import pad_unflashed_layers as _ng_unf
-        from kicad_parser import pad_is_plated_through as _ng_pth, pad_drill_capsule as _ng_cap
-        from geometry_utils import point_to_segment_distance as _ng_p2s
-        from beautify import _seg_pad_edge_dist_exact as _ng_sped
-        _slyr = seg.layer
-        _sw_h = (seg.width or 0.2) * 0.5
-        for p in pads:
-            if _ng_pth(p) and _slyr in _ng_unf(p, _ng_cu_layers):
-                _c0, _c1, _cr = _ng_cap(p)
-                if (max(0.0, _ng_p2s(x, y, _c0[0], _c0[1], _c1[0], _c1[1]) - _cr) <= _sw_h - 1e-4
-                        and _ng_sped(seg, p, copper_layers=_ng_cu_layers, fail_closed_contact=True) <= _sw_h - 1e-4):
-                    return True
         return False
 
     # Only PATH ENDPOINTS must land on kept copper: a point shared by two NEW

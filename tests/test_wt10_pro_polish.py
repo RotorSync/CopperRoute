@@ -743,7 +743,23 @@ def test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard():
         _seg_pad_edge_dist_exact(s, p_off_rd, copper_layers=cu4, fail_closed_contact=True) <= s.width * 0.5 - 1e-4
         for s in final_off
     ), f"Unflashed offset drill lost contact after redo: {final_off}"
-    print("  PASS: R3 B3 legacy fail-closed, R3 B6 1e-6 3-width guard & R4 B2 unflashed offset-drill redo")
+    # R5 negative cases on _net_gate_passes._anchored:
+    # (a) B.Cu kept segment at (12.0, 9.62) MUST NOT anchor an In1.Cu endpoint missing the 0.5mm drill by 0.03mm!
+    from beautify_jog import _net_gate_passes
+    s_bcu_decoy = Segment(start_x=12.0, start_y=9.62, end_x=15.0, end_y=9.62, width=0.2, layer="B.Cu", net_id=1)
+    s_in1_miss = Segment(start_x=10.0, start_y=13.0, end_x=12.0, end_y=9.62, width=0.2, layer="In1.Cu", net_id=1)
+    pcb_neg = _make_pcb([p_off_rd, p_src_rd], segs_off_rd + [s_bcu_decoy], copper_layers=cu4)
+    assert _net_gate_passes(
+        1, pcb_neg.segments, [], pcb_neg.pads_by_net[1], [],
+        {id(s) for s in segs_off_rd}, [s_in1_miss], pcb_neg,
+    ) is False, "B.Cu kept segment falsely anchored In1.Cu endpoint missing drill!"
+    # (b) Nominal pad center (10.0, 10.0) on unflashed In1.Cu (drill at 12.0, 10.0) MUST NOT anchor!
+    s_in1_nom = Segment(start_x=10.0, start_y=13.0, end_x=10.0, end_y=10.0, width=0.2, layer="In1.Cu", net_id=1)
+    assert _net_gate_passes(
+        1, pcb_off_rd.segments, [], pcb_off_rd.pads_by_net[1], [],
+        {id(s) for s in segs_off_rd}, [s_in1_nom], pcb_off_rd,
+    ) is False, "Nominal pad center falsely anchored unflashed In1.Cu endpoint!"
+    print("  PASS: R3 B3 legacy fail-closed, R3 B6 1e-6 3-width, R4 B2 & R5 layer-aware _anchored")
 
 
 if __name__ == "__main__":
@@ -765,4 +781,4 @@ if __name__ == "__main__":
     test_blocker9_and_r2_b6_narrow_width_budget_and_collinear_1e6()
     test_blocker10_and_r2_b7_strict_check_invalid_fail_closed()
     test_r3_b3_and_b6_legacy_2leg_fail_closed_and_redo_1e6_width_guard()
-    print("ALL 18 Wave 10 Track 10D R5 Polish & Blocker Regression tests PASSED!")
+    print("ALL 18 Wave 10 Track 10D R6 Polish & Blocker Regression tests PASSED!")
