@@ -6113,7 +6113,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     ]
                     _had_pe_rips = hasattr(pcb_data, '_preexisting_rips')
                     _pe_rips_ref = getattr(pcb_data, '_preexisting_rips', None) if _had_pe_rips else None
-                    _saved_pe_rips = dict(_pe_rips_ref) if _pe_rips_ref is not None else None
+                    _saved_pe_rips = None if _pe_rips_ref is None else dict(_pe_rips_ref)
                     _had_rip_saved = hasattr(pcb_data, '_rip_saved')
                     _rip_saved_ref = getattr(pcb_data, '_rip_saved', None) if _had_rip_saved else None
                     _saved_rip_saved = dict(_rip_saved_ref) if _rip_saved_ref is not None else None

@@ -46,11 +46,15 @@ ROWS = [
    "        d = d - np.maximum(0.0, hlc[near] - base_clearance)",
    "        d = d - 0.0 * np.maximum(0.0, hlc[near] - base_clearance)"),
   ('detector-drops-the-excess', PCM,
-   "            d = d - hex_[None, :]  # #760 per-hole local_clearance excess",
-   "            d = d - 0.0 * hex_[None, :]"),
+   "                d = np.hypot(sxc[:, None] - qx, syc[:, None] - qy) - rr[None, :] - hex_[None, :]",
+   "                d = np.hypot(sxc[:, None] - qx, syc[:, None] - qy) - rr[None, :] - 0.0 * hex_[None, :]"),
   ('microshift-acceptance-reverted', PCM,
-   "                                    base_clearance=npth_clr)  # #760",
-   "                                    base_clearance=None)  # #760"),
+   "        hd = (_seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,\n"
+   "                                     base_clearance=npth_clr)\n"
+   "              if _may_hit_hole(net_id, x1, y1, x2, y2, hole_thr + 0.05) else 1e9)  # #760",
+   "        hd = (_seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,\n"
+   "                                     base_clearance=None)\n"
+   "              if _may_hit_hole(net_id, x1, y1, x2, y2, hole_thr + 0.05) else 1e9)  # #760"),
   ('microshift-prefilter-reverted', PCM,
    "                                      base_clearance=npth_clr) < hole_thr",
    "                                      base_clearance=None) < hole_thr"),

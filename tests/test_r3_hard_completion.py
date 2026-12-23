@@ -105,17 +105,48 @@ def test_joint_k2_blocker_rip_and_preexisting_promotion():
                     Segment(2.5, 2.0, 1.2, 2.0, 0.2, 'B.Cu', 3)]
             vias = [Via(1.2, -2.0, 0.45, 0.25, ['F.Cu', 'B.Cu'], 3),
                     Via(1.2, 2.0, 0.45, 0.25, ['F.Cu', 'B.Cu'], 3)]
+            repl_net3['segs'] = list(segs)
+            repl_net3['vias'] = list(vias)
             return {'net_id': 3, 'new_segments': segs, 'new_vias': vias, 'iterations': 6}, cfg
         return None, None
 
+    repl_net3 = {}
     with patch.object(net_rescue, '_attempt_edge', side_effect=fake_attempt):
         out = rescue_with_blocker_rip(state, [('/N1', 1), ('/N2', 2), ('/N3_PRE', 3)])
 
     assert out is not None and out['recovered'] == ['/N1'], f"expected k=2 recovery, got {out}"
-    # Verify pre-existing net 3 was promoted to a writable result + registered in _preexisting_rips!
-    assert not res3.get('is_existing_route'), "pre-existing blocker must be promoted out of is_existing_route"
-    assert any(r is res3 for r in state.results), "promoted pre-existing blocker must be on state.results"
-    assert 3 in getattr(pcb, '_preexisting_rips', {}), "promoted pre-existing blocker must register in _preexisting_rips"
+    # Verify pre-existing net 3 stays OFF state.results (is_existing_route=True, locally_modified=True,
+    # original_copper_intact=False) and emits ONLY newly routed copper via an extends carrier while
+    # registering in _preexisting_rips / _rip_saved (Wave 10 Track 10C custody contract, prevents #284 dupes).
+    assert res3.get('is_existing_route') is True, "pre-existing blocker stays is_existing_route=True"
+    assert res3.get('locally_modified') is True, "pre-existing blocker must be marked locally_modified=True"
+    assert res3.get('original_copper_intact') is False, "pre-existing blocker must mark original_copper_intact=False"
+    assert all(r is not res3 for r in state.results), "pre-existing blocker must stay OFF state.results"
+    n3_emitters = [
+        r for r in state.results
+        if any(s.net_id == 3 for s in (r.get('new_segments') or []))
+        or any(v.net_id == 3 for v in (r.get('new_vias') or []))
+    ]
+    assert n3_emitters and all(r.get('extends') is res3 for r in n3_emitters), (
+        "every writable result emitting net-3 copper must be an extends carrier of res3"
+    )
+    emitted_n3_segs = [s for r in state.results for s in (r.get('new_segments') or []) if s.net_id == 3]
+    emitted_n3_vias = [v for r in state.results for v in (r.get('new_vias') or []) if v.net_id == 3]
+    assert len(emitted_n3_segs) == len(repl_net3['segs']) == 3 and {id(s) for s in emitted_n3_segs} == {id(s) for s in repl_net3['segs']}, (
+        "state.results must emit each of the 3 replacement net-3 segments exactly once"
+    )
+    assert len(emitted_n3_vias) == len(repl_net3['vias']) == 2 and {id(v) for v in emitted_n3_vias} == {id(v) for v in repl_net3['vias']}, (
+        "state.results must emit each of the 2 replacement net-3 vias exactly once"
+    )
+    assert 3 in getattr(pcb, '_preexisting_rips', {}), "pre-existing blocker must register in _preexisting_rips"
+    saved_entry = getattr(pcb, '_rip_saved', {}).get(3)
+    assert saved_entry is not None, "pre-existing blocker must preserve original payload in _rip_saved"
+    saved_orig, saved_ids, saved_was_in = saved_entry
+    assert saved_orig is not res3, "_rip_saved must store a snapshot distinct from mutated res3"
+    assert saved_orig.get('is_existing_route') is True and not saved_orig.get('locally_modified') and 'original_copper_intact' not in saved_orig
+    assert [id(s) for s in saved_orig.get('new_segments', [])] == [id(s3), id(s3b)]
+    assert [id(v) for v in saved_orig.get('new_vias', [])] == [id(v3a), id(v3b)]
+    assert saved_ids == [3] and saved_was_in is False
     assert net_rescue._net_component_info(pcb, 1)[0] == 1
     assert net_rescue._net_component_info(pcb, 2)[0] == 1
     assert net_rescue._net_component_info(pcb, 3)[0] == 1
