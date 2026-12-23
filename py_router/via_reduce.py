@@ -852,9 +852,10 @@ def absorb_th_pad_via_leaves(
             changed_this = False
             by_layer: Dict[str, List[Segment]] = defaultdict(list)
             _abs_use_grid = len(net_segs) > 24
-            _abs_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _abs_sgrid: Dict[Tuple[int, int], List[Tuple[int, Segment]]] = defaultdict(list)
+            _abs_long_segs: List[Tuple[int, Segment]] = []
             _abs_max_hw = 0.0
-            for s in net_segs:
+            for _ord_a, s in enumerate(net_segs):
                 by_layer[s.layer].append(s)
                 if _abs_use_grid:
                     hw = (s.width or 0.0) * 0.5
@@ -864,9 +865,16 @@ def absorb_th_pad_via_leaves(
                     sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
                     sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
                     sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
-                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
-                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
-                            _abs_sgrid[(gx, gy)].append(s)
+                    gx0 = int(math.floor(sx0 * 0.5))
+                    gx1 = int(math.floor(sx1 * 0.5))
+                    gy0 = int(math.floor(sy0 * 0.5))
+                    gy1 = int(math.floor(sy1 * 0.5))
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                        _abs_long_segs.append((_ord_a, s))
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                _abs_sgrid[(gx, gy)].append((_ord_a, s))
 
             for v in list(net_vias):
                 if locked_fn(v) or (keep_input_copper and id(v) not in routed_via_ids):
@@ -877,14 +885,21 @@ def absorb_th_pad_via_leaves(
                 if _abs_use_grid:
                     _qr = vr + _abs_max_hw + tol
                     _seen_s: Set[int] = set()
-                    _cand_segs = []
+                    _cand_ord: List[Tuple[int, Segment]] = []
                     for gx in range(int(math.floor((vx - _qr) * 0.5)), int(math.floor((vx + _qr) * 0.5)) + 1):
                         for gy in range(int(math.floor((vy - _qr) * 0.5)), int(math.floor((vy + _qr) * 0.5)) + 1):
-                            for s in _abs_sgrid.get((gx, gy), ()):
+                            for _oa, s in _abs_sgrid.get((gx, gy), ()):
                                 sid = id(s)
                                 if sid not in _seen_s:
                                     _seen_s.add(sid)
-                                    _cand_segs.append(s)
+                                    _cand_ord.append((_oa, s))
+                    for _oa, s in _abs_long_segs:
+                        sid = id(s)
+                        if sid not in _seen_s:
+                            _seen_s.add(sid)
+                            _cand_ord.append((_oa, s))
+                    _cand_ord.sort(key=lambda it: it[0])
+                    _cand_segs = [s for _oa, s in _cand_ord]
                 else:
                     _cand_segs = net_segs
                 for s in _cand_segs:
@@ -1272,6 +1287,7 @@ def consolidate_close_same_net_vias(
             }
             _con_use_sgrid = len(net_segs) > 24
             _con_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _con_long_segs: List[Segment] = []
             _con_max_hw = 0.0
             if _con_use_sgrid:
                 for s in net_segs:
@@ -1282,9 +1298,16 @@ def consolidate_close_same_net_vias(
                     sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
                     sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
                     sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
-                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
-                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
-                            _con_sgrid[(gx, gy)].append(s)
+                    gx0 = int(math.floor(sx0 * 0.5))
+                    gx1 = int(math.floor(sx1 * 0.5))
+                    gy0 = int(math.floor(sy0 * 0.5))
+                    gy1 = int(math.floor(sy1 * 0.5))
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                        _con_long_segs.append(s)
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                _con_sgrid[(gx, gy)].append(s)
 
             via_layers: Dict[int, Tuple[str, ...]] = {}
             via_widths: Dict[Tuple[int, str], float] = {}
@@ -1304,6 +1327,11 @@ def consolidate_close_same_net_vias(
                                 if sid not in _seen_cs:
                                     _seen_cs.add(sid)
                                     _cand_cs.append(s)
+                    for s in _con_long_segs:
+                        sid = id(s)
+                        if sid not in _seen_cs:
+                            _seen_cs.add(sid)
+                            _cand_cs.append(s)
                 else:
                     _cand_cs = net_segs
                 for s in _cand_cs:
@@ -1344,8 +1372,10 @@ def consolidate_close_same_net_vias(
                 for i, va, la in _elig_vias:
                     cx = int(math.floor(va.x * _inv_vc))
                     cy = int(math.floor(va.y * _inv_vc))
-                    for dx in (-1, 0, 1):
-                        for dy in (-1, 0, 1):
+                    # +/-2 cell neighborhood prevents floating-point reciprocal floor
+                    # drift from skipping inclusive-limit pairs (d == max_pair_dist_mm).
+                    for dx in (-2, -1, 0, 1, 2):
+                        for dy in (-2, -1, 0, 1, 2):
                             for j, vb, lb in _vgrid_c.get((cx + dx, cy + dy), ()):
                                 if j <= i:
                                     continue
@@ -1860,10 +1890,12 @@ def flatten_via_branches(
             changed_this = False
             by_layer: Dict[str, List[Segment]] = defaultdict(list)
             _fl_use_sgrid = len(net_segs) > 24
-            _fl_sgrid: Dict[Tuple[str, int, int], List[Segment]] = defaultdict(list)
-            _fl_all_sgrid: Dict[Tuple[int, int], List[Segment]] = defaultdict(list)
+            _fl_sgrid: Dict[Tuple[str, int, int], List[Tuple[int, Segment]]] = defaultdict(list)
+            _fl_all_sgrid: Dict[Tuple[int, int], List[Tuple[int, Segment]]] = defaultdict(list)
+            _fl_long_sgrid: Dict[str, List[Tuple[int, Segment]]] = defaultdict(list)
+            _fl_all_long: List[Tuple[int, Segment]] = []
             _fl_max_hw = 0.0
-            for s in net_segs:
+            for _ord_fl, s in enumerate(net_segs):
                 by_layer[s.layer].append(s)
                 if _fl_use_sgrid:
                     hw = (s.width or 0.0) * 0.5
@@ -1873,10 +1905,19 @@ def flatten_via_branches(
                     sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
                     sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
                     sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
-                    for gx in range(int(math.floor(sx0 * 0.5)), int(math.floor(sx1 * 0.5)) + 1):
-                        for gy in range(int(math.floor(sy0 * 0.5)), int(math.floor(sy1 * 0.5)) + 1):
-                            _fl_sgrid[(s.layer, gx, gy)].append(s)
-                            _fl_all_sgrid[(gx, gy)].append(s)
+                    gx0 = int(math.floor(sx0 * 0.5))
+                    gx1 = int(math.floor(sx1 * 0.5))
+                    gy0 = int(math.floor(sy0 * 0.5))
+                    gy1 = int(math.floor(sy1 * 0.5))
+                    _item_fl = (_ord_fl, s)
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                        _fl_long_sgrid[s.layer].append(_item_fl)
+                        _fl_all_long.append(_item_fl)
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                _fl_sgrid[(s.layer, gx, gy)].append(_item_fl)
+                                _fl_all_sgrid[(gx, gy)].append(_item_fl)
 
             def _pads_at(x: float, y: float, L: str, hw: float):
                 hits = []
@@ -1891,13 +1932,13 @@ def flatten_via_branches(
                 return hits
 
             def _segs_at_pt(x: float, y: float, L: str, exclude_ids: Set[int], radius: float = tol):
-                hits = []
                 if _fl_use_sgrid:
                     _qr = radius + _fl_max_hw
                     _seen_f: Set[int] = set()
+                    _hits_ord: List[Tuple[int, Segment]] = []
                     for gx in range(int(math.floor((x - _qr) * 0.5)), int(math.floor((x + _qr) * 0.5)) + 1):
                         for gy in range(int(math.floor((y - _qr) * 0.5)), int(math.floor((y + _qr) * 0.5)) + 1):
-                            for s in _fl_sgrid.get((L, gx, gy), ()):
+                            for _ord_s, s in _fl_sgrid.get((L, gx, gy), ()):
                                 sid = id(s)
                                 if sid in exclude_ids or sid in _seen_f:
                                     continue
@@ -1912,8 +1953,26 @@ def flatten_via_branches(
                                 if point_to_segment_distance(
                                     x, y, s.start_x, s.start_y, s.end_x, s.end_y
                                 ) <= lim:
-                                    hits.append(s)
-                    return hits
+                                    _hits_ord.append((_ord_s, s))
+                    for _ord_s, s in _fl_long_sgrid.get(L, ()):
+                        sid = id(s)
+                        if sid in exclude_ids or sid in _seen_f:
+                            continue
+                        _seen_f.add(sid)
+                        hw = (s.width or 0.0) * 0.5
+                        lim = radius + hw
+                        if (x < (s.start_x if s.start_x <= s.end_x else s.end_x) - lim
+                                or x > (s.end_x if s.start_x <= s.end_x else s.start_x) + lim
+                                or y < (s.start_y if s.start_y <= s.end_y else s.end_y) - lim
+                                or y > (s.end_y if s.start_y <= s.end_y else s.start_y) + lim):
+                            continue
+                        if point_to_segment_distance(
+                            x, y, s.start_x, s.start_y, s.end_x, s.end_y
+                        ) <= lim:
+                            _hits_ord.append((_ord_s, s))
+                    _hits_ord.sort(key=lambda item: item[0])
+                    return [s for _o, s in _hits_ord]
+                hits = []
                 for s in by_layer.get(L, ()):
                     if id(s) in exclude_ids:
                         continue
@@ -1942,14 +2001,21 @@ def flatten_via_branches(
                 if _fl_use_sgrid:
                     _qr0 = vr0 + _fl_max_hw + tol
                     _seen0: Set[int] = set()
-                    _cand0 = []
+                    _cand0_ord: List[Tuple[int, Segment]] = []
                     for gx in range(int(math.floor((svx - _qr0) * 0.5)), int(math.floor((svx + _qr0) * 0.5)) + 1):
                         for gy in range(int(math.floor((svy - _qr0) * 0.5)), int(math.floor((svy + _qr0) * 0.5)) + 1):
-                            for s in _fl_all_sgrid.get((gx, gy), ()):
+                            for _ord_s, s in _fl_all_sgrid.get((gx, gy), ()):
                                 sid = id(s)
                                 if sid not in _seen0:
                                     _seen0.add(sid)
-                                    _cand0.append(s)
+                                    _cand0_ord.append((_ord_s, s))
+                    for _ord_s, s in _fl_all_long:
+                        sid = id(s)
+                        if sid not in _seen0:
+                            _seen0.add(sid)
+                            _cand0_ord.append((_ord_s, s))
+                    _cand0_ord.sort(key=lambda item: item[0])
+                    _cand0 = [s for _o, s in _cand0_ord]
                 else:
                     _cand0 = net_segs
                 inc0 = [

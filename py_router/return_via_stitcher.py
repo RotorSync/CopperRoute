@@ -578,10 +578,15 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                     ys_s.append(s.start_y); ys_s.append(s.end_y)
                 try:
                     vals_s = fill_reader.nets_at(pl, xs_s, ys_s)
-                    for k_s, i in enumerate(s_idxs):
-                        if vals_s[2 * k_s] in accepted or vals_s[2 * k_s + 1] in accepted:
-                            visited_s[i] = True
-                            queue.append(("s", i))
+                    if len(vals_s) != 2 * len(s_idxs):
+                        raise ValueError("short fill_reader.nets_at segment batch")
+                    _staged_s = [
+                        i for k_s, i in enumerate(s_idxs)
+                        if vals_s[2 * k_s] in accepted or vals_s[2 * k_s + 1] in accepted
+                    ]
+                    for i in _staged_s:
+                        visited_s[i] = True
+                        queue.append(("s", i))
                 except Exception:
                     for i in s_idxs:
                         s = segs[i]
@@ -598,10 +603,15 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                 ys_v = [vias[j].y for j in v_idxs]
                 try:
                     vals_v = fill_reader.nets_at(pl, xs_v, ys_v)
-                    for k_v, j in enumerate(v_idxs):
-                        if vals_v[k_v] in accepted:
-                            visited_v[j] = True
-                            queue.append(("v", j))
+                    if len(vals_v) != len(v_idxs):
+                        raise ValueError("short fill_reader.nets_at via batch")
+                    _staged_v = [
+                        j for k_v, j in enumerate(v_idxs)
+                        if vals_v[k_v] in accepted
+                    ]
+                    for j in _staged_v:
+                        visited_v[j] = True
+                        queue.append(("v", j))
                 except Exception:
                     for j in v_idxs:
                         v = vias[j]
@@ -619,6 +629,7 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
     if _use_cas_grid:
         _inv_cc = 0.5
         _cas_sgrid: Dict[Tuple[str, int, int], List[int]] = {}
+        _cas_long_segs: Dict[str, List[int]] = {}
         _cas_vgrid: Dict[Tuple[int, int], List[int]] = {}
         _cas_max_hw = 0.0
         _cas_max_vr = 0.0
@@ -630,9 +641,16 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
             sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
             sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
             sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
-            for gx in range(int(math.floor(sx0 * _inv_cc)), int(math.floor(sx1 * _inv_cc)) + 1):
-                for gy in range(int(math.floor(sy0 * _inv_cc)), int(math.floor(sy1 * _inv_cc)) + 1):
-                    _cas_sgrid.setdefault((s.layer, gx, gy), []).append(i)
+            gx0 = int(math.floor(sx0 * _inv_cc))
+            gx1 = int(math.floor(sx1 * _inv_cc))
+            gy0 = int(math.floor(sy0 * _inv_cc))
+            gy1 = int(math.floor(sy1 * _inv_cc))
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                _cas_long_segs.setdefault(s.layer, []).append(i)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        _cas_sgrid.setdefault((s.layer, gx, gy), []).append(i)
         for j, v in enumerate(vias):
             vr_j = (getattr(v, "size", 0.6) or 0.6) * 0.5
             if vr_j > _cas_max_vr:
@@ -657,6 +675,9 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                         for i in _cas_sgrid.get((sa.layer, gx, gy), ()):
                             if not visited_s[i]:
                                 _s_cands.add(i)
+                for i in _cas_long_segs.get(sa.layer, ()):
+                    if not visited_s[i]:
+                        _s_cands.add(i)
                 _rv = haw + _cas_max_vr + tol
                 _v_cands = set()
                 for gx in range(int(math.floor((sx0 - _rv) * _inv_cc)), int(math.floor((sx1 + _rv) * _inv_cc)) + 1):
@@ -707,6 +728,9 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                             for i in _cas_sgrid.get((lyr, gx, gy), ()):
                                 if not visited_s[i]:
                                     _s_cands.add(i)
+                    for i in _cas_long_segs.get(lyr, ()):
+                        if not visited_s[i]:
+                            _s_cands.add(i)
                 _rv = vr + _cas_max_vr + tol
                 _v_cands = set()
                 for gx in range(int(math.floor((va.x - _rv) * _inv_cc)), int(math.floor((va.x + _rv) * _inv_cc)) + 1):
@@ -1278,6 +1302,50 @@ def stitch_return_vias(
     from single_ended_routing import _ensure_pad_bounds_meta as _rv_ensure_pad_meta
     _rv_ncl_max_cache: Dict[int, float] = {}
     _rv_vcc_cache: Dict[Tuple, bool] = {}
+    _seg_nids_by_layer: Dict[str, Set[int]] = {}
+    _seg_max_hw_by_layer: Dict[str, float] = {}
+    for _sg_0 in (getattr(norm_pcb, "segments", None) or ()):
+        _sl_0 = _sg_0.layer
+        _seg_nids_by_layer.setdefault(_sl_0, set()).add(_sg_0.net_id)
+        _hw_0 = (_sg_0.width or 0.0) * 0.5
+        if _hw_0 > _seg_max_hw_by_layer.get(_sl_0, 0.0):
+            _seg_max_hw_by_layer[_sl_0] = _hw_0
+    _eff_seg_ncl_cache: Dict[Tuple[int, str], Tuple[float, Optional[Dict[int, float]], float]] = {}
+
+    def _effective_seg_clearances(rnid: int, layer: str):
+        ck = (rnid, layer)
+        ent = _eff_seg_ncl_cache.get(ck)
+        if ent is not None:
+            return ent
+        l_base, l_ncl = _pair_floor(eff_cfg, rnid, layer)
+        has_pair_fn = hasattr(eff_cfg, "pair_clearance")
+        if has_pair_fn:
+            eff_ncl = dict(l_ncl) if l_ncl else {}
+            max_c = l_base
+            for _fnid in _seg_nids_by_layer.get(layer, ()):
+                if _fnid == rnid:
+                    continue
+                pc = _pair_clearance_for(rnid, _fnid, layer)
+                if pc > eff_ncl.get(_fnid, l_base):
+                    eff_ncl[_fnid] = pc
+                if pc > max_c:
+                    max_c = pc
+            for _v in eff_ncl.values():
+                if _v > max_c:
+                    max_c = float(_v)
+            ent = (l_base, eff_ncl if eff_ncl else None, max_c)
+        else:
+            max_c = l_base
+            if l_ncl:
+                _m_l = _rv_ncl_max_cache.get(id(l_ncl))
+                if _m_l is None:
+                    _m_l = max((float(v) for v in l_ncl.values() if v is not None), default=0.0)
+                    _rv_ncl_max_cache[id(l_ncl)] = _m_l
+                if _m_l > max_c:
+                    max_c = _m_l
+            ent = (l_base, l_ncl, max_c)
+        _eff_seg_ncl_cache[ck] = ent
+        return ent
 
     def _via_candidate_clear(vx: float, vy: float, rnid: int,
                              r_cu: float, r_drill: float) -> bool:
@@ -1415,21 +1483,17 @@ def stitch_return_vias(
                     if pdist < pclr_pad + r_cu + _SAFETY_MM:
                         return False
 
-        # 6. Foreign copper segments on EVERY copper layer (via-to-track: do NOT apply
-        # track-to-track-only `track_clearances`!)
+        # 6. Foreign copper segments on EVERY copper layer (via-to-track: honors
+        # pair-specific clearances e.g. GND-HV rules, without track-to-track-only rules!)
         _rv_pm_cap, _rv_pm_ext = _rv_ensure_pad_meta(norm_pcb)
         for layer in copper_layers:
-            l_base, l_ncl = _pair_floor(eff_cfg, rnid, layer)
+            l_base, eff_l_ncl, eff_max_c = _effective_seg_clearances(rnid, layer)
             l_req = l_base + r_cu + _SAFETY_MM
-            _l_nc_max = _rv_ncl_max_cache.get(id(l_ncl)) if l_ncl else 0.0
-            if l_ncl and _l_nc_max is None:
-                _l_nc_max = max((float(v) for v in l_ncl.values()), default=0.0)
-                _rv_ncl_max_cache[id(l_ncl)] = _l_nc_max
-            _w_cap = _rv_pm_cap if _rv_pm_cap >= (_l_nc_max or 0.0) else _l_nc_max
-            win = l_req + 0.05 + _w_cap + _rv_pm_ext
+            _w_cap = _rv_pm_cap if _rv_pm_cap >= eff_max_c else eff_max_c
+            win = l_req + 0.05 + _w_cap + _rv_pm_ext + _seg_max_hw_by_layer.get(layer, 0.0)
             if _seg_foreign_seg_dist(norm_pcb, rnid, vx, vy, vx, vy, layer,
                                      base_clearance=l_base,
-                                     net_clearances=l_ncl,
+                                     net_clearances=eff_l_ncl,
                                      track_clearances=None,
                                      window=win, exact=True) < l_req:
                 return False
@@ -1736,21 +1800,26 @@ def stitch_return_vias(
     _prev_seg_trust = getattr(norm_pcb, "_foreign_seg_arr_trust", False)
     _prev_pad_trust = getattr(norm_pcb, "_foreign_pad_arr_trust", False)
     _rv_pad_trusted = False
-    if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
-        norm_pcb._foreign_seg_arr_cache = None
-    if hasattr(norm_pcb, "_gopn_cache"):
-        norm_pcb._gopn_cache = None
-    norm_pcb._foreign_seg_arr_trust = True
-    if not _prev_pad_trust and getattr(norm_pcb, "pads_by_net", None) is not None:
-        _rv_ensure_pad_meta(norm_pcb)
-        _rv_pmeta = getattr(norm_pcb, "_board_pad_bounds_meta", None)
-        _rv_pcache = getattr(norm_pcb, "_foreign_pad_arr_cache", None)
-        if isinstance(_rv_pmeta, tuple):
-            if _rv_pcache is None or not isinstance(_rv_pcache, tuple) or _rv_pcache[0] != _rv_pmeta[0]:
-                norm_pcb._foreign_pad_arr_cache = (_rv_pmeta[0], {})
+    try:
+        if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
+            norm_pcb._foreign_seg_arr_cache = None
+        if hasattr(norm_pcb, "_foreign_via_arr_cache"):
+            norm_pcb._foreign_via_arr_cache = None
+        if hasattr(norm_pcb, "_gopn_cache"):
+            norm_pcb._gopn_cache = None
+        _enable_rv_pad = False
+        if not _prev_pad_trust and getattr(norm_pcb, "pads_by_net", None) is not None:
+            _rv_ensure_pad_meta(norm_pcb)
+            _rv_pmeta = getattr(norm_pcb, "_board_pad_bounds_meta", None)
+            _rv_pcache = getattr(norm_pcb, "_foreign_pad_arr_cache", None)
+            if isinstance(_rv_pmeta, tuple):
+                if _rv_pcache is None or not isinstance(_rv_pcache, tuple) or _rv_pcache[0] != _rv_pmeta[0]:
+                    norm_pcb._foreign_pad_arr_cache = (_rv_pmeta[0], {})
+                _enable_rv_pad = True
+        norm_pcb._foreign_seg_arr_trust = True
+        if _enable_rv_pad:
             norm_pcb._foreign_pad_arr_trust = True
             _rv_pad_trusted = True
-    try:
         for _sv_idx, sv in enumerate(uncovered_vias):
             if _rv_deadline is not None and _rv_time.monotonic() > _rv_deadline:
                 skipped += len(uncovered_vias) - _sv_idx
@@ -1978,6 +2047,11 @@ def stitch_return_vias(
             if tie_seg is not None:
                 pcb_data.segments.append(tie_seg)
                 _index_rnid_seg(tie_seg)
+                _seg_nids_by_layer.setdefault(tie_seg.layer, set()).add(tie_seg.net_id)
+                _thw = (tie_seg.width or 0.0) * 0.5
+                if _thw > _seg_max_hw_by_layer.get(tie_seg.layer, 0.0):
+                    _seg_max_hw_by_layer[tie_seg.layer] = _thw
+                _eff_seg_ncl_cache.clear()
                 if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
                     norm_pcb._foreign_seg_arr_cache = None
                 if hasattr(norm_pcb, "_gopn_cache"):
@@ -1992,17 +2066,21 @@ def stitch_return_vias(
 
             # On split-ground boards, an added via/tie in domain A can narrow a neck
             # feeding domain B's pour -- invalidate FillReader so subsequent checks
-            # evaluate against the live copper!
+            # evaluate against the live copper! On single-domain pours, evict the
+            # affected net's anchor cache so newly added vias/ties stay synchronized.
             if multi_domain and pours_by_net:
                 _invalidate_fill_reader()
                 anchor_cache.clear()
+            elif pours_by_net.get(rnid):
+                anchor_cache.pop(rnid, None)
 
     finally:
         norm_pcb._foreign_seg_arr_trust = _prev_seg_trust
-        if _rv_pad_trusted:
-            norm_pcb._foreign_pad_arr_trust = _prev_pad_trust
+        norm_pcb._foreign_pad_arr_trust = _prev_pad_trust
         if hasattr(norm_pcb, "_foreign_seg_arr_cache"):
             norm_pcb._foreign_seg_arr_cache = None
+        if hasattr(norm_pcb, "_foreign_via_arr_cache"):
+            norm_pcb._foreign_via_arr_cache = None
         if hasattr(norm_pcb, "_gopn_cache"):
             norm_pcb._gopn_cache = None
 
