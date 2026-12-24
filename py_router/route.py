@@ -4024,7 +4024,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pe_net = pcb_data.nets.get(_nid)
                 if not _pe_net or not _pe_net.name:
                     continue
-                _is_mp_tx = len(pcb_data.pads_by_net.get(_nid, ())) > 4
+                _n_pads_tx = len(pcb_data.pads_by_net.get(_nid, ()))
+                if _n_pads_tx < 2:
+                    continue
+                _is_mp_tx = _n_pads_tx > 4
                 if (not _is_mp_tx
                         and (_pe_seg_count[_nid] > 80 or _pe_via_count.get(_nid, 0) > 20)):
                     continue
@@ -4802,7 +4805,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from net_rescue import rescue_with_blocker_rip
     _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
     if _tx_pe_names_auto and not keep_input_copper:
-        _tx_rip_names = (frozenset(_tx_rip_names) | _tx_pe_names_auto) if _tx_rip_names else _tx_pe_names_auto
+        _late_bus_ids = (
+            set(getattr(config, 'bus_member_net_ids', None) or ())
+            | set(getattr(state, 'bus_net_to_group', None) or ())
+        )
+        _late_bus_names = {
+            pcb_data.nets[_bid].name for _bid in _late_bus_ids
+            if _bid in pcb_data.nets and pcb_data.nets[_bid].name
+        }
+        _tx_pe_eff = _tx_pe_names_auto - _late_bus_names if _late_bus_names else _tx_pe_names_auto
+        if _tx_pe_eff:
+            _tx_rip_names = (frozenset(_tx_rip_names) | _tx_pe_eff) if _tx_rip_names else _tx_pe_eff
     _brip_pass_b = _cap_rec_budget(25.0 if (final_reconcile or _rec_dl is not None) else 15.0)
     blocker_rip_rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _brip_pass_b <= 0.5)) else \
         rescue_with_blocker_rip(
@@ -8297,9 +8310,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _had_orig_tx = bool(_orig_seg_by_net.get(_nid_tx) or _orig_via_by_net.get(_nid_tx))
             if not _had_orig_tx or _nid_tx in _pe_reg_tx:
                 _outer_tx_ids.add(_nid_tx)
+        _bus_names_tx = {
+            pcb_data.nets[_bid].name for _bid in _bus_ids_tx
+            if _bid in pcb_data.nets and pcb_data.nets[_bid].name
+        }
+        _outer_tx_pe = (
+            (_tx_pe_names_auto - _bus_names_tx)
+            if (not keep_input_copper and _tx_pe_names_auto) else frozenset()
+        )
         _outer_tx_set = (
             (frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
-             | (_tx_pe_names_auto if not keep_input_copper else frozenset()))
+             | _outer_tx_pe)
             if _esc_on_tx else None
         )
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)

@@ -1749,21 +1749,30 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                 _probe_lim = int(getattr(_last_cfg, 'max_probe_iterations', 5000) or 5000)
                 _ifwd = int((_last_res or {}).get('iterations_forward', 0) or 0)
                 _ibwd = int((_last_res or {}).get('iterations_backward', 0) or 0)
-                _hit_clip = (_ifwd >= _probe_lim and _ibwd >= _probe_lim)
+                _fwd_ok = _ifwd >= _probe_lim
+                _bwd_ok = _ibwd >= _probe_lim
+                _hit_clip = (_fwd_ok and _bwd_ok)
                 if not _hit_clip:
-                    _bcells = (_last_res or {}).get('blocked_cells') or ()
-                    if _bcells:
-                        _lg = float(getattr(_last_cfg, 'grid_step', fine_grid) or fine_grid)
-                        _tol_mm = max(1.0, 6.0 * _lg)
-                        for _bc in _bcells:
+                    _lg = float(getattr(_last_cfg, 'grid_step', fine_grid) or fine_grid)
+                    _tol_mm = max(1.0, 6.0 * _lg)
+                    def _hits_clip_edge(_cells):
+                        for _bc in (_cells or ()):
                             _bcx = _bc[0] * _lg
                             _bcy = _bc[1] * _lg
                             if ((_clip_x0 and _bcx <= _wx0 + _tol_mm)
                                     or (_clip_x1 and _bcx >= _wx1 - _tol_mm)
                                     or (_clip_y0 and _bcy <= _wy0 + _tol_mm)
                                     or (_clip_y1 and _bcy >= _wy1 - _tol_mm)):
-                                _hit_clip = True
-                                break
+                                return True
+                        return False
+                    _fwd_bc = (_last_res or {}).get('blocked_cells_forward') or ()
+                    _bwd_bc = (_last_res or {}).get('blocked_cells_backward') or ()
+                    _leg_bc = (_last_res or {}).get('blocked_cells') or ()
+                    # Expanding to full-board only helps if every locally-stopped
+                    # direction itself hit a clipped window boundary (not a local pocket).
+                    _fwd_edge = _fwd_ok or _hits_clip_edge(_fwd_bc) or _hits_clip_edge(_leg_bc)
+                    _bwd_edge = _bwd_ok or _hits_clip_edge(_bwd_bc) or _hits_clip_edge(_leg_bc)
+                    _hit_clip = _fwd_edge and _bwd_edge
                 if _hit_clip:
                     _fb_grid = min(float(getattr(config, 'grid_step', 0.1) or 0.1),
                                    max(float(fine_grid), 0.05))
@@ -5915,9 +5924,14 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 _s_dead_has_pe = False
                 if len(_all_net_pads) == 2 and num_now == 2:
                     _s_res_cur = routed_results.get(net_id)
-                    _s_owned_s = {id(s) for s in ((_s_res_cur or {}).get('new_segments') or ())}
-                    _s_owned_v = {id(v) for v in ((_s_res_cur or {}).get('new_vias') or ())}
+                    _s_owned_s = set()
+                    _s_owned_v = set()
+                    if _s_res_cur is not None and not _s_res_cur.get('is_existing_route'):
+                        _s_owned_s.update(id(s) for s in (_s_res_cur.get('new_segments') or ()))
+                        _s_owned_v.update(id(v) for v in (_s_res_cur.get('new_vias') or ()))
                     for _er_s in state.results:
+                        if _er_s.get('is_existing_route'):
+                            continue
                         if _er_s.get('net_id') == net_id or (_s_res_cur is not None and _er_s.get('extends') is _s_res_cur):
                             _s_owned_s.update(id(s) for s in (_er_s.get('new_segments') or ()))
                             _s_owned_v.update(id(v) for v in (_er_s.get('new_vias') or ()))
@@ -6050,18 +6064,44 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             return _base_c
                         from dataclasses import replace as _c_rep
                         from fab_tiers import escalation_rungs as _c_erungs
-                        _req_tw_c, _req_vd_c, _req_vdr_c = _binding_size_floors(_target_nid)
-                        _elad = _c_erungs(len(_copper_layers_brip),
-                                          extra_floors=config.rule_floors(_target_nid))
-                        _cv_d = float(getattr(_base_c, 'via_size', 0.45) or 0.45)
-                        _cv_dr = float(getattr(_base_c, 'via_drill', 0.20) or 0.20)
-                        if _elad:
-                            _cand_d = max(float(_elad[-1]['via_diameter']), _req_vd_c)
-                            _cand_dr = max(float(_elad[-1]['via_drill']), _req_vdr_c)
-                            if _cand_d < _cv_d - 1e-6:
-                                _cv_d = _cand_d
-                                _cv_dr = min(_cand_dr, _cv_dr)
-                        _nom_tw_c = _base_c.get_net_track_width(_target_nid, _copper_layers_brip[0])
+                        _req_vd_c, _req_vdr_c = _admissible_via_for_net(_target_nid)
+                        _req_tw_c = max(
+                            _binding_size_floors(_target_nid, layer=_l_c)[0]
+                            for _l_c in (_copper_layers_brip or [None])
+                        )
+                        _nom_vd_c, _nom_vdr_c = (
+                            _base_c.net_via(_target_nid) if hasattr(_base_c, 'net_via')
+                            else (float(getattr(_base_c, 'via_size', 0.45) or 0.45),
+                                  float(getattr(_base_c, 'via_drill', 0.20) or 0.20))
+                        )
+                        _nom_vd_c = float(_nom_vd_c or getattr(_base_c, 'via_size', 0.45) or 0.45)
+                        _nom_vdr_c = float(_nom_vdr_c or getattr(_base_c, 'via_drill', 0.20) or 0.20)
+                        _is_pwr_c = _target_nid in (getattr(_base_c, 'power_net_widths', None) or {})
+                        _rf_m = dict(_base_c.rule_floors(_target_nid) if hasattr(_base_c, 'rule_floors') else {})
+                        for _l_rf in (_copper_layers_brip or ()):
+                            _rfl = _base_c.rule_floors(_target_nid, layer=_l_rf) if hasattr(_base_c, 'rule_floors') else {}
+                            for _rk, _rv in (_rfl or {}).items():
+                                if _rv is not None and float(_rv) > float(_rf_m.get(_rk, 0.0) or 0.0):
+                                    _rf_m[_rk] = float(_rv)
+                        _rf_m['via_diameter'] = max(float(_rf_m.get('via_diameter', 0.0) or 0.0), _req_vd_c)
+                        _rf_m['via_drill'] = max(float(_rf_m.get('via_drill', 0.0) or 0.0), _req_vdr_c)
+                        _rf_m['track_width'] = max(float(_rf_m.get('track_width', 0.0) or 0.0), _req_tw_c)
+                        _elad = _c_erungs(len(_copper_layers_brip), extra_floors=_rf_m)
+                        if _is_pwr_c:
+                            _cv_d, _cv_dr = _nom_vd_c, _nom_vdr_c
+                        else:
+                            _cv_d = max(_req_vd_c, _nom_vd_c)
+                            _cv_dr = max(_req_vdr_c, _nom_vdr_c)
+                            if _elad:
+                                _cand_d = max(float(_elad[-1]['via_diameter']), _req_vd_c)
+                                _cand_dr = max(float(_elad[-1]['via_drill']), _req_vdr_c)
+                                if _cand_d < _cv_d - 1e-6:
+                                    _cv_d = _cand_d
+                                    _cv_dr = max(_req_vdr_c, min(_cand_dr, _cv_dr))
+                        _nom_tw_c = max(
+                            _base_c.get_net_track_width(_target_nid, _l_c)
+                            for _l_c in (_copper_layers_brip or ['F.Cu'])
+                        )
                         _ctw = max(
                             _req_tw_c,
                             min(
@@ -6073,15 +6113,23 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             ),
                         )
                         _nvs_c = dict(getattr(_base_c, 'net_via_sizes', None) or {})
-                        _nvs_c.pop(_target_nid, None)
+                        if not _is_pwr_c:
+                            _nvs_c[_target_nid] = (_cv_d, _cv_dr)
                         _ntw_c = dict(getattr(_base_c, 'net_track_widths', None) or {})
-                        _is_pwr_c = _target_nid in (getattr(_base_c, 'power_net_widths', None) or {})
                         if not _is_pwr_c:
                             _ntw_c[_target_nid] = _ctw
                         return _c_rep(
                             _base_c,
-                            via_size=_cv_d,
-                            via_drill=_cv_dr,
+                            via_size=(
+                                float(getattr(_base_c, 'via_size', _cv_d) or _cv_d)
+                                if _is_pwr_c
+                                else max(_req_vd_c, min(float(getattr(_base_c, 'via_size', _cv_d) or _cv_d), _cv_d))
+                            ),
+                            via_drill=(
+                                float(getattr(_base_c, 'via_drill', _cv_dr) or _cv_dr)
+                                if _is_pwr_c
+                                else max(_req_vdr_c, min(float(getattr(_base_c, 'via_drill', _cv_dr) or _cv_dr), _cv_dr))
+                            ),
                             track_width=(
                                 float(getattr(_base_c, 'track_width', _ctw) or _ctw)
                                 if _is_pwr_c
@@ -6156,17 +6204,22 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     #     Phase A used a fat via/track or high 2L via_cost that starved Phase B.
                     # (2) For a 1-blocker trial [B1], enqueue Phase-B-guided cascade pairs
                     #     [B1, B2] from B1's own closest rippable neighbor pads (shove-and-rip).
-                    if not all_b_ok and not _trial_expired and time.monotonic() < _trial_mono_dl:
+                    if not all_b_ok and not _trial_expired and not _brip_expired() and time.monotonic() < _trial_mono_dl:
                         _ins_b = _t_idx
-                        if not _compact_geom and _brip_can_narrow and len(_round_queue) <= 4:
+                        if not _compact_geom and _brip_can_narrow and (len(_round_queue) <= 4 or len(_copper_layers_brip) <= 2):
                             _ckey = (tuple(sorted(rip_ids)), bool(_use_local_slice), _avoid_a_lyrs, _avoid_b_lyrs)
                             if _ckey not in _seen_compact_keys:
                                 _cmp_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id)
                                 _a_new_v = [v for r in s_edges for v in (r.get('new_vias') or ())]
                                 _a_new_s = [s for r in s_edges for s in (r.get('new_segments') or ())]
+                                _cmp_a_vd = (
+                                    _cmp_a_cfg.net_via(net_id)[0]
+                                    if hasattr(_cmp_a_cfg, 'net_via')
+                                    else (_cmp_a_cfg.via_size or 0.0)
+                                )
                                 _cmp_a_tw = _cmp_a_cfg.get_net_track_width(net_id, _copper_layers_brip[0])
                                 _can_shrink = (
-                                    any((v.size or 0.0) > (_cmp_a_cfg.via_size or 0.0) + 1e-6 for v in _a_new_v)
+                                    any((v.size or 0.0) > (_cmp_a_vd or 0.0) + 1e-6 for v in _a_new_v)
                                     or any((s.width or 0.0) > (_cmp_a_tw or 0.0) + 1e-6 for s in _a_new_s)
                                 )
                                 if _can_shrink:
@@ -6367,7 +6420,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                                 all_b_ok = False
                                                 break
                                 if all_b_ok:
-                                    for _pnid in _third_poured_active:
+                                    for _pnid in sorted(_third_poured_active):
                                         if _brip_expired() or time.monotonic() >= _trial_mono_dl:
                                             all_b_ok = False
                                             _trial_expired = True
@@ -6512,10 +6565,14 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         id(routed_results[nid]) for nid in _touched_ids
                         if nid in routed_results
                     }
-                    _saved_extends = [
-                        (r, _snap_res_dict(r)) for r in state.results
-                        if id(r.get('extends')) in _touched_res_objs
-                    ]
+                    _seen_ext_ids = set()
+                    _saved_extends = []
+                    for r in state.results:
+                        if (id(r.get('extends')) in _touched_res_objs
+                                or ((_s_dead_s or _s_dead_v) and r.get('net_id') == net_id)):
+                            if id(r) not in _seen_ext_ids:
+                                _seen_ext_ids.add(id(r))
+                                _saved_extends.append((r, _snap_res_dict(r)))
                     _had_pe_rips = hasattr(pcb_data, '_preexisting_rips')
                     _pe_rips_ref = getattr(pcb_data, '_preexisting_rips', None) if _had_pe_rips else None
                     _saved_pe_rips = None if _pe_rips_ref is None else dict(_pe_rips_ref)
@@ -6688,43 +6745,60 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
 
                         prev = routed_results.get(net_id)
                         if _s_dead_s or _s_dead_v:
-                            if prev is None:
-                                _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
-                                if _pe_rm_s is None:
-                                    pcb_data._preexisting_rips = _pe_rm_s = {}
-                                _pe_rm_s.setdefault(net_id, net_name)
-                                state.results.append(merged)
-                                routed_results[net_id] = merged
-                                target_res = merged
-                            elif prev.get('is_existing_route'):
-                                _was_in_res_s = any(r is prev for r in state.results)
-                                _orig_s = copy.copy(prev)
-                                _orig_s['new_segments'] = list(prev.get('new_segments') or [])
-                                _orig_s['new_vias'] = list(prev.get('new_vias') or [])
-                                _rs_reg_s = getattr(pcb_data, '_rip_saved', None)
-                                if _rs_reg_s is None:
-                                    pcb_data._rip_saved = _rs_reg_s = {}
-                                _rs_reg_s.setdefault(net_id, (_orig_s, [net_id], _was_in_res_s))
-                                _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
-                                if _pe_rm_s is None:
-                                    pcb_data._preexisting_rips = _pe_rm_s = {}
-                                _pe_rm_s.setdefault(net_id, net_name)
-                                prev['locally_modified'] = True
-                                prev['original_copper_intact'] = False
-                                prev['new_segments'] = [
-                                    s for s in (prev.get('new_segments') or []) if id(s) not in _s_dead_s
-                                ]
-                                prev['new_vias'] = [
-                                    v for v in (prev.get('new_vias') or []) if id(v) not in _s_dead_v
-                                ]
+                            def _strip_dead_from_results(_prev_ref):
                                 for _er_s2 in state.results:
-                                    if _er_s2.get('extends') is prev:
+                                    if (_er_s2 is _prev_ref
+                                            or _er_s2.get('net_id') == net_id
+                                            or (_prev_ref is not None and _er_s2.get('extends') is _prev_ref)):
                                         _er_s2['new_segments'] = [
                                             s for s in (_er_s2.get('new_segments') or []) if id(s) not in _s_dead_s
                                         ]
                                         _er_s2['new_vias'] = [
                                             v for v in (_er_s2.get('new_vias') or []) if id(v) not in _s_dead_v
                                         ]
+                            if prev is None:
+                                if _s_dead_has_pe:
+                                    _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
+                                    if _pe_rm_s is None:
+                                        pcb_data._preexisting_rips = _pe_rm_s = {}
+                                    _pe_rm_s.setdefault(net_id, net_name)
+                                _strip_dead_from_results(None)
+                                state.results.append(merged)
+                                routed_results[net_id] = merged
+                                target_res = merged
+                            elif prev.get('is_existing_route'):
+                                if _s_dead_has_pe:
+                                    _was_in_res_s = any(r is prev for r in state.results)
+                                    _orig_s = copy.copy(prev)
+                                    _orig_s['new_segments'] = list(prev.get('new_segments') or [])
+                                    _orig_s['new_vias'] = list(prev.get('new_vias') or [])
+                                    _ext_copies_s = []
+                                    for _er_c in state.results:
+                                        if _er_c.get('extends') is prev:
+                                            _ec_s = copy.copy(_er_c)
+                                            _ec_s['new_segments'] = list(_er_c.get('new_segments') or [])
+                                            _ec_s['new_vias'] = list(_er_c.get('new_vias') or [])
+                                            _ec_s['extends'] = _orig_s
+                                            _ext_copies_s.append(_ec_s)
+                                    if _ext_copies_s:
+                                        _orig_s['_saved_extends'] = _ext_copies_s
+                                    _rs_reg_s = getattr(pcb_data, '_rip_saved', None)
+                                    if _rs_reg_s is None:
+                                        pcb_data._rip_saved = _rs_reg_s = {}
+                                    _rs_reg_s.setdefault(net_id, (_orig_s, [net_id], _was_in_res_s))
+                                    _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
+                                    if _pe_rm_s is None:
+                                        pcb_data._preexisting_rips = _pe_rm_s = {}
+                                    _pe_rm_s.setdefault(net_id, net_name)
+                                    prev['locally_modified'] = True
+                                    prev['original_copper_intact'] = False
+                                prev['new_segments'] = [
+                                    s for s in (prev.get('new_segments') or []) if id(s) not in _s_dead_s
+                                ]
+                                prev['new_vias'] = [
+                                    v for v in (prev.get('new_vias') or []) if id(v) not in _s_dead_v
+                                ]
+                                _strip_dead_from_results(prev)
                                 _fold_into_result(state, prev, merged)
                                 target_res = prev
                             else:
@@ -6739,14 +6813,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 prev['new_vias'] = [
                                     v for v in (prev.get('new_vias') or []) if id(v) not in _s_dead_v
                                 ]
-                                for _er_s2 in state.results:
-                                    if _er_s2.get('extends') is prev:
-                                        _er_s2['new_segments'] = [
-                                            s for s in (_er_s2.get('new_segments') or []) if id(s) not in _s_dead_s
-                                        ]
-                                        _er_s2['new_vias'] = [
-                                            v for v in (_er_s2.get('new_vias') or []) if id(v) not in _s_dead_v
-                                        ]
+                                _strip_dead_from_results(prev)
                                 _fold_into_result(state, prev, merged)
                                 target_res = prev
                         elif prev is None:

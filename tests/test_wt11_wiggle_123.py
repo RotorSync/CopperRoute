@@ -26,7 +26,7 @@ Covers all Track 11A fixes and invariants:
    `get_zone_model` ONCE across repeated failed trials on the same net, skips
    `_av_p` re-grading for third-net pours on untouched copper layers, and still
    rejects any third-net pour split on touched layers + aborts on expiry.
-7. `cleanup_pipeline.run_post_route_cleanup` forwards remaining `max_time_s`
+7. `_cfg_compact_brip` preserves per-netclass `track_width`/`via_diameter`/`via_drill` floors
    budget into `beautify_jog_consolidation` and `beautify_t_junction_split`.
 """
 import os
@@ -606,6 +606,279 @@ def test_7_route_transactional_preexisting_candidacy_and_keep_input_copper_guard
     print("PASS test_7_route_transactional_preexisting_candidacy_and_keep_input_copper_guard")
 
 
+
+
+def test_8_is_existing_route_dead_stub_respects_keep_input_copper_and_preexisting_ok():
+    """Codex R1 Blocker 1: an is_existing_route entry in routed_results[net_id]
+    must NOT seed _s_owned_s/_s_owned_v with pre-existing input copper, so
+    _keep_input_copper=True or net_id not in preexisting_ok preserves it."""
+    import net_rescue
+
+    for mode in ('keep_in', 'not_pe_ok'):
+        pcb = _make_board(('F.Cu', 'B.Cu'))
+        _add_net(pcb, 1, 'EX_STUB')
+        _add_net(pcb, 2, 'BLOCKER')
+        _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U1', '2', 1, 16.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '1', 2, 13.0, 8.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '2', 2, 13.0, 12.0, sx=0.3, sy=0.3)
+        s_in = _add_seg(pcb, 1, 10.0, 10.0, 10.5, 10.0, width=0.2, layer='F.Cu')
+        s_blk = _add_seg(pcb, 2, 13.0, 8.0, 13.0, 12.0, width=0.2, layer='F.Cu')
+        cfg = GridRouteConfig(track_width=0.2, clearance=0.15, via_size=0.35, via_drill=0.20,
+                              grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=1)
+        if mode == 'keep_in':
+            object.__setattr__(cfg, '_keep_input_copper', True)
+        r1 = {'net_id': 1, 'new_segments': [s_in], 'new_vias': [], 'is_existing_route': True}
+        r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+        st = RoutingState(pcb_data=pcb, config=cfg, results=[r1, r2], routed_results={1: r1, 2: r2})
+        st.preexisting_registered = {1} if mode == 'keep_in' else set()
+
+        saw = []
+        def spy(p_data, nid, c, nclr, **kw):
+            if nid == 1:
+                saw.append(any(s is s_in for s in p_data.segments))
+            return [], [], 2
+
+        with patch.object(net_rescue, '_rescue_connect_net', side_effect=spy):
+            net_rescue.rescue_with_blocker_rip(st, [('EX_STUB', 1)], time_budget_s=5.0)
+        assert saw and saw[0] is True, f"mode={mode}: is_existing_route stub must NOT be stripped!"
+    print("PASS test_8_is_existing_route_dead_stub_respects_keep_input_copper_and_preexisting_ok")
+
+
+def test_9_dead_stub_state_results_strip_rollback_and_saved_extends():
+    """Codex R1 Blocker 2: extra state.results entries with net_id==1 are
+    stripped on commit, restored verbatim on BaseException rollback, prev=None
+    with owned-only stubs does not pollute _preexisting_rips, and
+    is_existing_route commit preserves _saved_extends on _orig_s."""
+    import net_rescue
+
+    # (a) prev=None with extra state.results entry owning the dead stub -> stripped on commit,
+    #     NO _preexisting_rips entry; AND BaseException during commit restores extra_r verbatim.
+    for abort in (True, False):
+        pcb = _make_board(('F.Cu', 'B.Cu'))
+        _add_net(pcb, 1, 'STRANDED')
+        _add_net(pcb, 2, 'BLOCKER')
+        _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U1', '2', 1, 16.0, 10.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '1', 2, 13.0, 8.0, sx=0.3, sy=0.3)
+        _add_pad(pcb, 'U2', '2', 2, 13.0, 12.0, sx=0.3, sy=0.3)
+        s_dead = _add_seg(pcb, 1, 10.0, 10.0, 10.5, 10.0, width=0.2, layer='F.Cu')
+        s_blk = _add_seg(pcb, 2, 13.0, 8.0, 13.0, 12.0, width=0.2, layer='F.Cu')
+        cfg = GridRouteConfig(track_width=0.2, clearance=0.15, via_size=0.35, via_drill=0.20,
+                              grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=1)
+        extra_r = {'net_id': 1, 'new_segments': [s_dead], 'new_vias': []}
+        r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+        st = RoutingState(pcb_data=pcb, config=cfg, results=[extra_r, r2], routed_results={2: r2})
+
+        def ok_c(p_data, nid, c, nclr, **kw):
+            if nid == 1:
+                sn = Segment(start_x=10.0, start_y=10.0, end_x=16.0, end_y=10.0, width=0.2, layer='F.Cu', net_id=1)
+                p_data.segments.append(sn)
+                return [{'net_id': 1, 'new_segments': [sn], 'new_vias': []}], [c], 1
+            if nid == 2:
+                sa = Segment(start_x=13.0, start_y=8.0, end_x=18.0, end_y=8.0, width=0.2, layer='F.Cu', net_id=2)
+                sb = Segment(start_x=18.0, start_y=8.0, end_x=18.0, end_y=12.0, width=0.2, layer='F.Cu', net_id=2)
+                sc = Segment(start_x=18.0, start_y=12.0, end_x=13.0, end_y=12.0, width=0.2, layer='F.Cu', net_id=2)
+                p_data.segments.extend([sa, sb, sc])
+                return [{'net_id': 2, 'new_segments': [sa, sb, sc], 'new_vias': []}], [c], 1
+            return [], [], 2
+
+        if abort:
+            class _Abort(BaseException):
+                pass
+            with patch.object(net_rescue, '_rescue_connect_net', side_effect=ok_c), \
+                 patch.object(net_rescue, '_reconcile_net_bookkeeping', side_effect=_Abort()):
+                try:
+                    net_rescue.rescue_with_blocker_rip(st, [('STRANDED', 1)], time_budget_s=5.0)
+                    assert False, "Expected _Abort"
+                except _Abort:
+                    pass
+            assert s_dead in extra_r['new_segments'], "BaseException rollback must restore extra_r dead stub"
+            assert s_dead in pcb.segments, "BaseException rollback must restore pcb.segments"
+        else:
+            with patch.object(net_rescue, '_rescue_connect_net', side_effect=ok_c):
+                sm = net_rescue.rescue_with_blocker_rip(st, [('STRANDED', 1)], time_budget_s=5.0)
+            assert sm and 'STRANDED' in sm['recovered']
+            assert s_dead not in extra_r['new_segments'], "Commit must strip dead stub from extra_r in state.results"
+            assert 1 not in (getattr(pcb, '_preexisting_rips', None) or {}), "Owned-only stub must not pollute _preexisting_rips"
+
+    # (b) is_existing_route with an extends carrier -> _orig_s in _rip_saved captures _saved_extends
+    pcb2 = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb2, 1, 'EX1')
+    _add_net(pcb2, 2, 'BLK')
+    _add_pad(pcb2, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U1', '2', 1, 16.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U2', '1', 2, 13.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb2, 'U2', '2', 2, 13.0, 12.0, sx=0.3, sy=0.3)
+    s_ex = _add_seg(pcb2, 1, 10.0, 10.0, 10.4, 10.0, width=0.2, layer='F.Cu')
+    s_ext = _add_seg(pcb2, 1, 10.4, 10.0, 10.7, 10.0, width=0.2, layer='F.Cu')
+    s_b2 = _add_seg(pcb2, 2, 13.0, 8.0, 13.0, 12.0, width=0.2, layer='F.Cu')
+    cfg2 = GridRouteConfig(track_width=0.2, clearance=0.15, via_size=0.35, via_drill=0.20,
+                           grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=1)
+    r1_ex = {'net_id': 1, 'new_segments': [s_ex], 'new_vias': [], 'is_existing_route': True}
+    r1_ext = {'net_id': 1, 'new_segments': [s_ext], 'new_vias': [], 'extends': r1_ex}
+    r2_ex = {'net_id': 2, 'new_segments': [s_b2], 'new_vias': []}
+    st2 = RoutingState(pcb_data=pcb2, config=cfg2, results=[r1_ext, r2_ex], routed_results={1: r1_ex, 2: r2_ex})
+    st2.preexisting_registered = {1}
+
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=ok_c):
+        sm2 = net_rescue.rescue_with_blocker_rip(st2, [('EX1', 1)], time_budget_s=5.0)
+    assert sm2 and 'EX1' in sm2['recovered']
+    orig_saved = pcb2._rip_saved[1][0]
+    assert '_saved_extends' in orig_saved and len(orig_saved['_saved_extends']) == 1
+    assert orig_saved['_saved_extends'][0]['extends'] is orig_saved
+    print("PASS test_9_dead_stub_state_results_strip_rollback_and_saved_extends")
+
+
+def test_10_compact_geometry_preserves_net_via_floors_per_layer_dru_and_power_vias():
+    """Codex R1 Blocker 3: _cfg_compact_brip preserves per-net net_via_sizes
+    floors (no pop-to-default), thicker per-layer track floors on B.Cu, and
+    leaves power-net vias untouched."""
+    import net_rescue
+
+    # (a) Signal net with net_via_sizes=(0.80,0.40), binding floor (0.60,0.30) while default is (0.45,0.20),
+    #     and thicker B.Cu track floor 0.25 vs F.Cu 0.15
+    pcb = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb, 1, 'BIG_VIA')
+    _add_net(pcb, 2, 'BLOCKER')
+    _add_pad(pcb, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 14.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '1', 2, 12.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U2', '2', 2, 12.0, 12.0, sx=0.3, sy=0.3)
+    s_blk = _add_seg(pcb, 2, 12.0, 8.0, 12.0, 12.0, width=0.15, layer='F.Cu')
+    cfg = GridRouteConfig(
+        track_width=0.15, clearance=0.15, via_size=0.45, via_drill=0.20,
+        grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=1,
+        net_via_sizes={1: (0.80, 0.40)}, net_track_widths={1: 0.35},
+    )
+    orig_rf = cfg.rule_floors
+    def custom_rf(nid, layer=None):
+        rf = dict(orig_rf(nid, layer=layer) or {})
+        if nid == 1:
+            rf['via_diameter'] = 0.60
+            rf['via_drill'] = 0.30
+            if layer == 'B.Cu':
+                rf['track_width'] = 0.25
+        return rf
+
+    r2 = {'net_id': 2, 'new_segments': [s_blk], 'new_vias': []}
+    st = RoutingState(pcb_data=pcb, config=cfg, results=[r2], routed_results={2: r2})
+    seen = []
+    def fake_c(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            vd, vdr = c.net_via(1)
+            tw = c.get_net_track_width(1, 'B.Cu')
+            seen.append((round(vd, 4), round(vdr, 4), round(tw, 4)))
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=14.0, end_y=10.0, width=tw, layer='F.Cu', net_id=1)
+            v1 = Via(x=11.0, y=10.0, size=vd, drill=vdr, layers=['F.Cu', 'B.Cu'], net_id=1)
+            p_data.segments.append(s1)
+            p_data.vias.append(v1)
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': [v1]}], [c], 1
+        if nid == 2:
+            if len(seen) == 1:
+                return [], [], 2
+            s2a = Segment(start_x=12.0, start_y=8.0, end_x=16.0, end_y=8.0, width=0.15, layer='F.Cu', net_id=2)
+            s2b = Segment(start_x=16.0, start_y=8.0, end_x=16.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+            s2c = Segment(start_x=16.0, start_y=12.0, end_x=12.0, end_y=12.0, width=0.15, layer='F.Cu', net_id=2)
+            p_data.segments.extend([s2a, s2b, s2c])
+            return [{'net_id': 2, 'new_segments': [s2a, s2b, s2c], 'new_vias': []}], [c], 1
+        return [], [], 2
+
+    with patch.object(GridRouteConfig, 'rule_floors', side_effect=custom_rf), \
+         patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_c):
+        sm = net_rescue.rescue_with_blocker_rip(st, [('BIG_VIA', 1)], time_budget_s=5.0)
+    assert sm and 'BIG_VIA' in sm['recovered']
+    assert len(seen) == 2, f"Expected nominal + compact retry, got {seen}"
+    assert seen[1][0] >= 0.60 - 1e-6 and seen[1][1] >= 0.30 - 1e-6, f"Via floor violated: {seen}"
+    assert seen[1][2] >= 0.25 - 1e-6, f"Per-layer B.Cu track floor violated: {seen}"
+
+    # (b) Power net with power_net_widths + net_via_sizes=(0.80,0.40) must NOT shrink via!
+    pcb_p = _make_board(('F.Cu', 'B.Cu'))
+    _add_net(pcb_p, 1, 'PWR5V')
+    _add_net(pcb_p, 2, 'BLOCKER')
+    _add_pad(pcb_p, 'U1', '1', 1, 10.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U1', '2', 1, 14.0, 10.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U2', '1', 2, 12.0, 8.0, sx=0.3, sy=0.3)
+    _add_pad(pcb_p, 'U2', '2', 2, 12.0, 12.0, sx=0.3, sy=0.3)
+    s_blkp = _add_seg(pcb_p, 2, 12.0, 8.0, 12.0, 12.0, width=0.15, layer='F.Cu')
+    cfg_p = GridRouteConfig(
+        track_width=0.15, clearance=0.15, via_size=0.45, via_drill=0.20,
+        grid_step=0.1, layers=['F.Cu', 'B.Cu'], max_rip_up_count=1,
+        net_via_sizes={1: (0.80, 0.40)}, power_net_widths={1: 0.50},
+    )
+    r2p = {'net_id': 2, 'new_segments': [s_blkp], 'new_vias': []}
+    stp = RoutingState(pcb_data=pcb_p, config=cfg_p, results=[r2p], routed_results={2: r2p})
+    seen_p = []
+    def fake_p(p_data, nid, c, nclr, **kw):
+        if nid == 1:
+            vd, vdr = c.net_via(1)
+            seen_p.append((round(vd, 4), round(vdr, 4)))
+            s1 = Segment(start_x=10.0, start_y=10.0, end_x=14.0, end_y=10.0, width=0.50, layer='F.Cu', net_id=1)
+            v1 = Via(x=11.0, y=10.0, size=vd, drill=vdr, layers=['F.Cu', 'B.Cu'], net_id=1)
+            p_data.segments.append(s1)
+            p_data.vias.append(v1)
+            return [{'net_id': 1, 'new_segments': [s1], 'new_vias': [v1]}], [c], 1
+        return [], [], 2
+    with patch.object(net_rescue, '_rescue_connect_net', side_effect=fake_p):
+        net_rescue.rescue_with_blocker_rip(stp, [('PWR5V', 1)], time_budget_s=5.0)
+    assert seen_p and all(vd >= 0.80 - 1e-6 for vd, _ in seen_p), f"Power-net via shrunk: {seen_p}"
+    print("PASS test_10_compact_geometry_preserves_net_via_floors_per_layer_dru_and_power_vias")
+
+
+def test_11_full_board_fallback_reads_blocked_cells_forward_and_backward():
+    """Codex R1 Blocker 4: boundary-hitting cells in blocked_cells_forward /
+    blocked_cells_backward trigger full-board detour expansion even when
+    iterations_forward < max_probe_iterations."""
+    import net_rescue
+    import single_ended_routing
+
+    pcb = _make_board(('F.Cu', 'B.Cu'), bounds=(0.0, 0.0, 100.0, 100.0))
+    _add_net(pcb, 1, 'EDGE_HIT')
+    _add_pad(pcb, 'U1', '1', 1, 30.0, 50.0, sx=0.3, sy=0.3)
+    _add_pad(pcb, 'U1', '2', 1, 60.0, 50.0, sx=0.3, sy=0.3)
+    cfg = GridRouteConfig(track_width=0.15, clearance=0.15, via_size=0.35, via_drill=0.20,
+                          grid_step=0.1, layers=['F.Cu', 'B.Cu'], via_cost=50)
+    gap = (30.0, 30.0, 50.0, 60.0, 50.0)
+    seen_bounds = []
+    def fake_route(w_pcb, nid, c, *a, **kw):
+        bb = w_pcb.board_info.board_bounds
+        seen_bounds.append(bb)
+        if bb[0] <= 0.1 and bb[2] >= 99.9 and bb[1] <= 0.1 and bb[3] >= 99.9:
+            s = Segment(start_x=30.0, start_y=50.0, end_x=60.0, end_y=50.0, width=0.15, layer='F.Cu', net_id=1)
+            return {'new_segments': [s], 'new_vias': [], 'iterations': 100}
+        # Forward stopped below probe_lim hitting clipped bottom edge bb[1]; backward reached probe_lim!
+        lg = c.grid_step
+        return {
+            'failed': True, 'iterations_forward': 120, 'iterations_backward': 5000,
+            'blocked_cells_forward': [(int(round(45.0 / lg)), int(round((bb[1] + 0.1) / lg)), 0)],
+            'blocked_cells_backward': [],
+        }
+
+    with patch.object(single_ended_routing, 'route_net_with_obstacles', side_effect=fake_route):
+        res, _ = net_rescue._attempt_edge(
+            pcb, 1, gap, cfg, {}, allow_full_board_fallback=True, fast_ladder=True)
+    assert res is not None, f"Expected full-board expansion via blocked_cells_forward; seen={seen_bounds}"
+    assert any(bb[0] <= 0.1 and bb[2] >= 99.9 for bb in seen_bounds)
+
+    # Opposite case: backward trapped in interior pocket (not at clipped edge) while forward hit edge -> MUST NOT expand!
+    seen_trapped = []
+    def fake_trapped(w_pcb, nid, c, *a, **kw):
+        bb = w_pcb.board_info.board_bounds
+        seen_trapped.append(bb)
+        lg = c.grid_step
+        return {
+            'failed': True, 'iterations_forward': 5000, 'iterations_backward': 120,
+            'blocked_cells_forward': [(int(round(45.0 / lg)), int(round((bb[1] + 0.1) / lg)), 0)],
+            'blocked_cells_backward': [(int(round(60.0 / lg)), int(round(50.0 / lg)), 0)],
+        }
+    with patch.object(single_ended_routing, 'route_net_with_obstacles', side_effect=fake_trapped):
+        res_t, _ = net_rescue._attempt_edge(
+            pcb, 1, gap, cfg, {}, allow_full_board_fallback=True, fast_ladder=True)
+    assert res_t is None and not any(bb[0] <= 0.1 and bb[2] >= 99.9 for bb in seen_trapped), \
+        f"Trapped interior backward probe must not trigger full-board expansion: {seen_trapped}" 
+    print("PASS test_11_full_board_fallback_reads_blocked_cells_forward_and_backward")
+
+
 if __name__ == '__main__':
     for fn in [
         test_1_compact_geometry_retry_respects_board_floor_and_via_cost,
@@ -615,6 +888,10 @@ if __name__ == '__main__':
         test_5_hoisted_third_net_pour_baseline_and_untouched_layer_skip,
         test_6_compact_geometry_respects_netclass_wide_track_floor,
         test_7_route_transactional_preexisting_candidacy_and_keep_input_copper_guard,
+        test_8_is_existing_route_dead_stub_respects_keep_input_copper_and_preexisting_ok,
+        test_9_dead_stub_state_results_strip_rollback_and_saved_extends,
+        test_10_compact_geometry_preserves_net_via_floors_per_layer_dru_and_power_vias,
+        test_11_full_board_fallback_reads_blocked_cells_forward_and_backward,
     ]:
         fn()
-    print("ALL 7 Track 11A tests PASSED")
+    print("ALL 11 Track 11A tests PASSED")
