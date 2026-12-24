@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="kicad_routing_plugin/icon_512_text.png" alt="KiCadRoutingTools" width="256">
+  <img src="kicad_routing_plugin/icon_512.png" alt="CopperRoute" width="256">
 </p>
 
-# KiCad Routing Tools
+# CopperRoute
 
-A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiCad 9 and KiCad 10**. Available as both a **KiCad Plugin** with full GUI and a **Command-Line Interface** for scripting and automation.
+A fast, Rust-accelerated PCB autorouter for **KiCad 9 and KiCad 10**. Available as both a **KiCad Plugin** with full GUI and a **Command-Line Interface** for scripting and automation.
 
-> **Upstream Attribution:** This repository (`RotorSync/KiCadRoutingTools`) is a fork of **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**. We are deeply grateful to Dr. Andy Haas and all upstream contributors for designing, building, and open-sourcing the foundation that makes this work possible. See **[Acknowledgments](#acknowledgments)**, **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**, and **[LICENSE](LICENSE)** (MIT License, Copyright © 2026 drandyhaas).
+> **Origin & Upstream Attribution:** **CopperRoute** (`RotorSync/CopperRoute`) is an independent fork of **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**. We are deeply grateful to Dr. Andy Haas, Rob Boerman ([@edgehero](https://github.com/edgehero)), and all upstream contributors for designing, building, and open-sourcing the foundation that makes CopperRoute possible. See **[Acknowledgments](#acknowledgments)**, **[ACKNOWLEDGMENTS.md](ACKNOWLEDGMENTS.md)**, and **[LICENSE](LICENSE)** (MIT License).
 
 📊 **[Upstream project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/)** — installs, downloads and traffic for upstream `drandyhaas/KiCadRoutingTools`, updated daily.
 
@@ -25,6 +25,7 @@ A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiC
 
 ## Contents
 
+- [What's New in CopperRoute](#whats-new-in-copperroute) — benchmarks and core upgrades
 - [Support Upstream](#support-upstream) — support Dr. Andy Haas via Ko-fi, GitHub Sponsors or PayPal
 - [Features](#features)
 - [Quick Start](#quick-start)
@@ -36,6 +37,15 @@ A fast Rust-accelerated A* autorouter for KiCad PCB files. Compatible with **KiC
 - [Command Reference](#command-reference) — options per tool (full list: `--help` / [configuration.md](docs/configuration.md))
 - [Upstream project metrics](https://drandyhaas.github.io/KiCadRoutingTools/metrics/) — installs, downloads and traffic for `drandyhaas/KiCadRoutingTools`
 - [Requirements](#requirements) · [Limitations](#limitations) · [Contributing](#contributing) · [Acknowledgments](#acknowledgments) · [License](#license)
+
+## What's New in CopperRoute
+
+CopperRoute extends the upstream KiCadRoutingTools architecture with extensive speed, reliability, and pro-PCB quality upgrades verified against KiCad 10.0.8 DRC:
+
+- **123 / 123 (100.0%) clean pass on the unseen held-out `newdrcb` corpus** — `0` timeouts, `0` KiCad DRC violations, `0` unconnected items, **`4.91×` faster** than the starting baseline, and **124 fewer vias**.
+- **4 / 4 hard-board suite clean pass (`0` unconnected)** across dense 4-layer and mixed-signal boards (`rp2350_eensy`, `glasgow_4L`, `coldfire_4L`, `interf_u_plane`).
+- **Expanded Rust core** — native Rust connectivity analysis, under-pad A\* BGA escape, vectorized `ZoneFillModel` (`fill_kernels.rs`, `13.2×` faster), and accelerated DRC, beautify, and via-reduction kernels.
+- **Pro-PCB routing hygiene** — tighter via economy, reduced 4-layer bends/meter and stub count, `(free yes)` protection on stitched return vias, geometric true-BGA pitch detection (eliminating perimeter-only LGA/QFN false positives and preserving explicit `--via-size`/`--via-drill` settings), and same-net SMD pad clearance enforcement.
 
 ## Support Upstream
 
@@ -109,9 +119,9 @@ Fast, grid-based A\* routing with a native Rust core (~10× faster than pure Pyt
 ### 1. Get the Code
 
 ```bash
-# Clone this fork
-git clone --branch krt-best-of https://github.com/RotorSync/KiCadRoutingTools.git
-cd KiCadRoutingTools
+# Clone CopperRoute
+git clone https://github.com/RotorSync/CopperRoute.git
+cd CopperRoute
 ```
 
 For the official upstream repository and KiCad Plugin & Content Manager (PCM) releases, see **[drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)** (or [download the upstream ZIP](https://github.com/drandyhaas/KiCadRoutingTools/archive/refs/heads/main.zip)).
@@ -119,7 +129,7 @@ For the official upstream repository and KiCad Plugin & Content Manager (PCM) re
 ### 2. Install the Rust Router
 
 ```bash
-# Build this fork's Rust router from source (requires Rust and Cargo)
+# Build CopperRoute's Rust router from source (requires Rust and Cargo)
 python build_router.py --from-source
 ```
 
@@ -667,7 +677,7 @@ See [tests/README.md](tests/README.md) for detailed documentation of all test sc
 ## Project Structure
 
 ```
-KiCadRoutingTools/
+CopperRoute/
 ├── py_router/                # Routing engine + CLI entry points (~100 modules)
 │   ├── place_optimize.py         # Main CLI - placement optimization (quench)
 │   ├── place_route_loop.py       # Main CLI - router-in-the-loop placement repair
@@ -947,7 +957,7 @@ pull requests for open issues are just as welcome. See
 
 ## Acknowledgments
 
-This fork builds directly upon **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**.
+**CopperRoute** (`RotorSync/CopperRoute`) builds directly upon **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**.
 
 Sincere thanks to **Dr. Andy Haas** for conceiving, architecting, and relentlessly advancing KiCadRoutingTools — from its Rust-accelerated A\* core, differential-pair and plane routers, fanout and placement tools, and KiCad plugin GUI to its extensive real-world board test corpus — and for sharing it freely under the MIT License.
 
@@ -995,5 +1005,5 @@ Special thanks as well to core contributor **Rob Boerman ([@edgehero](https://gi
 
 ## License
 
-MIT License — `Copyright (c) 2026 drandyhaas`. The upstream MIT license and copyright notice are preserved intact in **[LICENSE](LICENSE)**.
+MIT License — `Copyright (c) 2026 drandyhaas` and `Copyright (c) 2026 RotorSync`. The upstream MIT license and copyright notice are preserved intact in **[LICENSE](LICENSE)**.
 

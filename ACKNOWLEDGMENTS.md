@@ -1,16 +1,16 @@
 # Acknowledgments & Upstream Attribution
 
-This repository (`RotorSync/KiCadRoutingTools`) is a fork of **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**.
+**CopperRoute** (`RotorSync/CopperRoute`) is an independent fork of **[KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)**, created and led by **Dr. Andy Haas ([@drandyhaas](https://github.com/drandyhaas))**.
 
-We are deeply grateful to **Dr. Andy Haas** for conceiving, architecting, and building KiCadRoutingTools — including its Rust-accelerated A\* routing core, differential-pair and plane routers, BGA/QFN fanout and placement tools, DRC/verification suite, KiCad plugin GUI, and real-world open-hardware test corpus — and for releasing it openly under the MIT License. Without that foundation, this fork would not exist.
+We are deeply grateful to **Dr. Andy Haas** for conceiving, architecting, and building KiCadRoutingTools — including its Rust-accelerated A\* routing core, differential-pair and plane routers, BGA/QFN fanout and placement tools, DRC/verification suite, KiCad plugin GUI, and real-world open-hardware test corpus — and for releasing it openly under the MIT License. Without that foundation, CopperRoute would not exist.
 
 ## License Preservation
 
-This project retains the original **MIT License** and copyright notice (`Copyright (c) 2026 drandyhaas`) verbatim in [LICENSE](LICENSE). Upstream git history through this fork's merge-base (`61bde44be`) is preserved intact in this repository; ongoing upstream development continues at [drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools).
+CopperRoute retains the original **MIT License** and copyright notice (`Copyright (c) 2026 drandyhaas`, alongside `Copyright (c) 2026 RotorSync`) verbatim in [LICENSE](LICENSE). Upstream git history through the fork's merge-base (`61bde44be`) is preserved intact in this repository; ongoing upstream development continues at [drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools).
 
 ## Supporting Upstream
 
-If you find KiCadRoutingTools useful, please consider supporting **Dr. Andy Haas's upstream project**:
+If you find CopperRoute or KiCadRoutingTools useful, please consider supporting **Dr. Andy Haas's upstream project**:
 
 - Upstream repository: https://github.com/drandyhaas/KiCadRoutingTools
 - Ko-fi: https://ko-fi.com/drandyhaas
