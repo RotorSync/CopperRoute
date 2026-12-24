@@ -1,6 +1,10 @@
 # Sub-passes 1 (jog consolidation) + 3 (pad-entry redo) for beautify.
 # Ported from carrier_lab/beautify2/jog_final2.py (pass 2b).
 import math
+try:
+    from grid_router import poly_dir_dev_check_rs as _rust_poly_dir_dev_check
+except Exception:
+    _rust_poly_dir_dev_check = None
 from collections import defaultdict
 from kicad_parser import Segment
 
@@ -350,6 +354,8 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints=F
     deviation <= ``limit``, and ``exceeds_early_ok`` is True iff some sample
     had squared distance > ``early_ok_sq``.
     """
+    if _rust_poly_dir_dev_check is not None:
+        return _rust_poly_dir_dev_check(src_poly, tgt_segs, float(limit), float(early_ok_sq), bool(skip_endpoints))
     limit_sq = limit * limit
     exceeds_early = False
     n_src = len(src_poly)
@@ -2883,8 +2889,15 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
 
                 _other_pads_near = []
                 _pad_at_A = None
+                _w_xs = [pt[0] for pt in span_poly]
+                _w_ys = [pt[1] for pt in span_poly]
+                _w_m = w_max * 0.5 + 0.05
+                _wx0, _wx1 = min(_w_xs) - _w_m, max(_w_xs) + _w_m
+                _wy0, _wy1 = min(_w_ys) - _w_m, max(_w_ys) + _w_m
                 for _p2, (_px0, _py0, _px1, _py1) in lyr_pads:
                     if _p2 is pad:
+                        continue
+                    if _px1 < _wx0 or _px0 > _wx1 or _py1 < _wy0 or _py0 > _wy1:
                         continue
                     _at_a = _redo_pt_pad_d(A[0], A[1], _p2, layer=layer) <= w_first * 0.5 + 1e-4
                     if _at_a and start == 0:

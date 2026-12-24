@@ -22,6 +22,10 @@ consumed by `pcb_modification.eliminate_redundant_layer_hops`:
 from __future__ import annotations
 
 import math
+try:
+    from grid_router import fast_net_components_rs as _rust_fast_net_components
+except Exception:
+    _rust_fast_net_components = None
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -1660,8 +1664,16 @@ def consolidate_close_same_net_vias(
                                 break
                         if chosen_extra is None:
                             bridges: Dict[str, Optional[List[Segment]]] = {}
-                            # Try single-layer bridges (cheapest layer first)
+                            # Try single-layer bridges (cheapest layer first), skipping
+                            # layers statically vetoed by _cost_gate_trial before running 2D A*.
                             for L in drop_layers:
+                                _c_L_pre = float(lc_map.get(L, 1.0))
+                                if _c_L_pre > c_min_ab + 1e-9 and not (_con_th_2l and L == "B.Cu" and _c_L_pre <= 3.5 + 1e-9 and not _pours.get(L)):
+                                    bridges[L] = None
+                                    continue
+                                if len(copper_layers) == 2 and _pours.get("B.Cu") and L == "B.Cu":
+                                    bridges[L] = None
+                                    continue
                                 br = _bridge_on_layer(L)
                                 bridges[L] = br
                                 if br is None:
@@ -2678,6 +2690,72 @@ def _fast_net_components(
     tot = np_ + ns + nv
     if tot == 0:
         return [], 0
+    if _rust_fast_net_components is not None and len(copper_layers) <= 64 and not any(
+        getattr(p, "polygons", None) or getattr(p, "trapezoid_layer_specs", None)
+        or getattr(p, "trapezoid_polygons", None)
+        or getattr(p, "shape", "") in ("custom", "trapezoid")
+        for p in active_pads
+    ):
+        _lmap = {L: i for i, L in enumerate(copper_layers)}
+        _r_segs = [
+            (s.start_x, s.start_y, s.end_x, s.end_y, (s.width or 0.2) * 0.5, _lmap.get(s.layer, 63))
+            for s in segs
+        ]
+        _r_vias = []
+        for v in vias:
+            vm = 0
+            for L in via_copper_layers(v, copper_layers):
+                li = _lmap.get(L)
+                if li is not None:
+                    vm |= (1 << li)
+            _r_vias.append((v.x, v.y, (getattr(v, "size", 0.6) or 0.6) * 0.5, vm))
+        _r_pads = []
+        for pd in active_pads:
+            _unfl = _fnc_unfl(pd, copper_layers)
+            pls = set(pad_copper_layers(pd, copper_layers)) - _unfl
+            fm = 0
+            for L in pls:
+                li = _lmap.get(L)
+                if li is not None:
+                    fm |= (1 << li)
+            is_th_p = _fnc_is_th(pd)
+            dr_r = (getattr(pd, "drill", 0.0) or 0.0) * 0.5
+            if is_th_p and dr_r > 0.0:
+                _ca, _cb, _cr = _fnc_drill_cap(pd)
+            else:
+                _ca = _cb = (pd.global_x, pd.global_y)
+                _cr = 0.0
+            pr = _pad_conservative_radius(pd, _ca, _cb, _cr) + 0.30
+            sh = getattr(pd, "shape", "rect")
+            sc = 1 if sh == "circle" else (2 if sh == "oval" else (3 if sh == "roundrect" else 0))
+            _r_pads.append((
+                (pd.global_x, pd.global_y, float(pd.size_x), float(pd.size_y), sc,
+                 float(getattr(pd, "roundrect_rratio", 0.0) or 0.0),
+                 float(getattr(pd, "rect_rotation", 0.0) or 0.0), float(pr)),
+                (fm, bool(is_th_p), float(_ca[0]), float(_ca[1]), float(_cb[0]), float(_cb[1]), float(_cr)),
+            ))
+        p_roots, s_roots, v_roots = _rust_fast_net_components(_r_segs, _r_vias, _r_pads, float(tol))
+        comps_r: Dict[int, Tuple[List, List[Segment], List]] = {}
+        for pd, r in zip(active_pads, p_roots):
+            c = comps_r.get(r)
+            if c is None:
+                comps_r[r] = ([pd], [], [])
+            else:
+                c[0].append(pd)
+        padless_r = set()
+        for s, r in zip(segs, s_roots):
+            c = comps_r.get(r)
+            if c is not None:
+                c[1].append(s)
+            else:
+                padless_r.add(r)
+        for v, r in zip(vias, v_roots):
+            c = comps_r.get(r)
+            if c is not None:
+                c[2].append(v)
+            else:
+                padless_r.add(r)
+        return list(comps_r.values()), len(padless_r)
 
     par = list(range(tot))
 
@@ -4406,6 +4484,9 @@ def _steiner_zero_via_bridge_cut(
                             hw = (cur_s.width or 0.2) / 2.0
                             if any(
                                 cur_s.layer in pad_layers_map.get(id(pd), ())
+                                and (getattr(pd, "polygons", None) is not None
+                                     or (abs(nx - pd.global_x) <= max(pd.size_x, pd.size_y) * 0.75 + hw + tol + 0.05
+                                         and abs(ny - pd.global_y) <= max(pd.size_x, pd.size_y) * 0.75 + hw + tol + 0.05))
                                 and point_to_pad_distance(nx, ny, pd) <= hw + tol
                                 for pd in net_pads
                             ):
@@ -4485,13 +4566,22 @@ def _steiner_zero_via_bridge_cut(
                 # Pad-leaf via cuts: walk from each pad through 1..3 droppable vias up to a junction/pad
                 for pd in net_pads:
                     p_ls = pad_layers_map.get(id(pd), ())
-                    inc_p = [
-                        s for s in net_segs
-                        if s.layer in p_ls and _modifiable_seg(s)
-                        and point_to_pad_distance(s.start_x, s.start_y, pd) <= (s.width or 0.2) / 2.0 + tol + 0.02
-                        or (s.layer in p_ls and _modifiable_seg(s)
-                            and point_to_pad_distance(s.end_x, s.end_y, pd) <= (s.width or 0.2) / 2.0 + tol + 0.02)
-                    ]
+                    _pd_is_poly = bool(getattr(pd, "polygons", None))
+                    _pd_r = max(pd.size_x, pd.size_y) * 0.75 + tol + 0.5
+                    _pdx, _pdy = pd.global_x, pd.global_y
+                    inc_p = []
+                    for s in net_segs:
+                        if s.layer not in p_ls or not _modifiable_seg(s):
+                            continue
+                        _shw = (s.width or 0.2) * 0.5
+                        if not _pd_is_poly:
+                            _mr = _pd_r + _shw
+                            if (max(s.start_x, s.end_x) < _pdx - _mr or min(s.start_x, s.end_x) > _pdx + _mr
+                                    or max(s.start_y, s.end_y) < _pdy - _mr or min(s.start_y, s.end_y) > _pdy + _mr):
+                                continue
+                        if (point_to_pad_distance(s.start_x, s.start_y, pd) <= _shw + tol + 0.02
+                                or point_to_pad_distance(s.end_x, s.end_y, pd) <= _shw + tol + 0.02):
+                            inc_p.append(s)
                     if len(inc_p) == 1:
                         ls_p: Set[int] = set()
                         lv_p: Set[int] = set()

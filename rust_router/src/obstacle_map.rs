@@ -6,6 +6,7 @@ use pyo3::exceptions::PyValueError;
 use std::mem::align_of;
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
+use numpy::IntoPyArray;
 use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
 use numpy::{PyArray2, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 
@@ -3218,6 +3219,856 @@ impl GridObstacleMap {
                 });
             }
         }
+    }
+
+    /// Bulk Rust twin of `plane_obstacle_builder.py` via-to-via blocking loop:
+    /// takes `(x, y, r_mm)` tuples and stamps all grid cells `(gx, gy)` whose
+    /// true float center satisfies `(gx*step - x)^2 + (gy*step - y)^2 <= (r_mm - tie_eps)^2`
+    /// directly as vertical column spans into `self.blocked_vias`.
+    pub fn stamp_plane_vias_exact(
+        &mut self,
+        vias_xyr: Vec<(f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+    ) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if vias_xyr.is_empty() || grid_step <= 0.0 {
+            return;
+        }
+        let inv_step = 1.0 / grid_step;
+        for (vx, vy, r_mm) in vias_xyr {
+            let eff = r_mm - tie_eps;
+            if eff <= 0.0 {
+                continue;
+            }
+            let r_sq = eff * eff;
+            let gx_c = (vx / grid_step).round_ties_even() as i32;
+            let gy_c = (vy / grid_step).round_ties_even() as i32;
+            let rg = (r_mm * inv_step).ceil() as i32 + 1;
+            for ex in -rg..=rg {
+                let gx = gx_c + ex;
+                let dx = (gx as f64) * grid_step - vx;
+                let rem = r_sq - dx * dx;
+                if rem < 0.0 {
+                    continue;
+                }
+                let dy_max = rem.sqrt();
+                let mut y_lo = ((vy - dy_max) * inv_step).floor() as i32 - 1;
+                let mut y_hi = ((vy + dy_max) * inv_step).ceil() as i32 + 1;
+                // Clamp to exact [-rg..=rg] box around gy_c and verify float inequality
+                let box_lo = gy_c - rg;
+                let box_hi = gy_c + rg;
+                if y_lo < box_lo { y_lo = box_lo; }
+                if y_hi > box_hi { y_hi = box_hi; }
+                while y_lo <= y_hi {
+                    let dy = (y_lo as f64) * grid_step - vy;
+                    if dx * dx + dy * dy <= r_sq { break; }
+                    y_lo += 1;
+                }
+                while y_hi >= y_lo {
+                    let dy = (y_hi as f64) * grid_step - vy;
+                    if dx * dx + dy * dy <= r_sq { break; }
+                    y_hi -= 1;
+                }
+                if y_lo <= y_hi {
+                    self.blocked_vias.add_span(gx, y_lo, y_hi);
+                }
+            }
+        }
+    }
+
+    /// Bulk Rust capsule-span stamper into `self.blocked_vias` for plane via maps.
+    /// Exact twin of calling `segment_blocked_spans(x1,y1,x2,y2,margin,step)` +
+    /// `add_blocked_via_spans_batch` for every segment in `(x1, y1, x2, y2, margin)`.
+    pub fn stamp_plane_seg_capsules_via_direct(
+        &mut self,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+    ) -> PyResult<()> {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if segs_xyr.is_empty() {
+            return Ok(());
+        }
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span(
+                x1, y1, x2, y2, margin, grid_step, tie_eps,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        self.blocked_vias.add_span(gx, lo, hi);
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Bulk Rust capsule-span stamper into `self.blocked_cells[layer]` for plane
+    /// single-layer routing maps.
+    pub fn stamp_plane_seg_capsules_layer_direct(
+        &mut self,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+        layer: usize,
+    ) -> PyResult<()> {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if layer >= self.num_layers || segs_xyr.is_empty() {
+            return Ok(());
+        }
+        let mut spans: Vec<(i32, i32, i32)> = Vec::with_capacity(segs_xyr.len() * 8);
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span(
+                x1, y1, x2, y2, margin, grid_step, tie_eps,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        if gx < min_x { min_x = gx; }
+                        if gx > max_x { max_x = gx; }
+                        if lo < min_y { min_y = lo; }
+                        if hi > max_y { max_y = hi; }
+                        spans.push((gx, lo, hi));
+                    }
+                },
+            )?;
+        }
+        if min_x <= max_x {
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            let bm = &mut self.blocked_bitmap;
+            for (gx, lo, hi) in spans {
+                self.blocked_cells[layer].add_span_notify(gx, lo, hi, |gy| {
+                    bm.set_fast(gx, gy, layer);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Bulk Rust exact twin of `routing_utils.pad_blocked_cells_array` stamping
+    /// directly into `self.blocked_vias` (when `layer` is None) or
+    /// `self.blocked_cells[layer]` (when `layer` is Some(li)).
+    /// Each tuple is `(gx, gy, half_w, half_h, margin, corner_radius, off_x, off_y, rot_deg)`.
+    #[pyo3(signature = (pads, grid_step, layer=None))]
+    pub fn stamp_plane_pads_exact(
+        &mut self,
+        pads: Vec<(i32, i32, f64, f64, f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        layer: Option<usize>,
+    ) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if pads.is_empty() || grid_step <= 0.0 {
+            return;
+        }
+        if let Some(li) = layer {
+            if li >= self.num_layers {
+                return;
+            }
+        }
+        let corner_buffer = grid_step * 0.5;
+        let mut cell_spans: Vec<(i32, i32, i32)> = Vec::new();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+
+        for (pad_gx, pad_gy, half_w, half_h, margin, corner_radius, raw_ox, raw_oy, rot_deg) in pads {
+            let off_x = raw_ox;
+            let off_y = raw_oy;
+            let rotated = rot_deg.abs() > 1e-9 && (rot_deg.abs() - 180.0).abs() > 1e-9;
+            let (rc, rs, gext_x, gext_y) = if rotated {
+                let rad = rot_deg.to_radians();
+                let c = rad.cos();
+                let s = rad.sin();
+                (c, s, (half_w * c).abs() + (half_h * s).abs(), (half_w * s).abs() + (half_h * c).abs())
+            } else {
+                (1.0, 0.0, half_w, half_h)
+            };
+            let expand_x = ((gext_x + margin + corner_buffer) / grid_step).ceil() as i32 + 1;
+            let expand_y = ((gext_y + margin + corner_buffer) / grid_step).ceil() as i32 + 1;
+            let margin_sq = margin * margin;
+            let buffered_margin_sq = (margin + corner_buffer) * (margin + corner_buffer);
+            let corner_threshold = if corner_radius == 0.0 { grid_step * 0.5 } else { 0.0 };
+            let inner_half_w = half_w - corner_radius - corner_threshold;
+            let inner_half_h = half_h - corner_radius - corner_threshold;
+            let cr_inner_w = half_w - corner_radius;
+            let cr_inner_h = half_h - corner_radius;
+
+            for ex in -expand_x..=expand_x {
+                let gx = pad_gx + ex;
+                let cx0 = (ex as f64) * grid_step - off_x;
+                let mut run_lo: Option<i32> = None;
+                for ey in -expand_y..=expand_y {
+                    let cy0 = (ey as f64) * grid_step - off_y;
+                    let (lx, ly) = if rotated {
+                        (cx0 * rc + cy0 * rs, -cx0 * rs + cy0 * rc)
+                    } else {
+                        (cx0, cy0)
+                    };
+                    let ax = lx.abs();
+                    let ay = ly.abs();
+                    let eff_sq = if ax > inner_half_w && ay > inner_half_h {
+                        buffered_margin_sq
+                    } else {
+                        margin_sq
+                    };
+                    let dist_sq = if corner_radius > 0.0 && ax > cr_inner_w && ay > cr_inner_h {
+                        let dxc = ax - cr_inner_w;
+                        let dyc = ay - cr_inner_h;
+                        let d = (dxc * dxc + dyc * dyc).sqrt() - corner_radius;
+                        if d > 0.0 { d * d } else { 0.0 }
+                    } else {
+                        let clx = lx.clamp(-half_w, half_w);
+                        let cly = ly.clamp(-half_h, half_h);
+                        let dx = lx - clx;
+                        let dy = ly - cly;
+                        dx * dx + dy * dy
+                    };
+                    let gy = pad_gy + ey;
+                    if dist_sq < eff_sq {
+                        if run_lo.is_none() {
+                            run_lo = Some(gy);
+                        }
+                    } else if let Some(lo) = run_lo.take() {
+                        let hi = gy - 1;
+                        if layer.is_none() {
+                            self.blocked_vias.add_span(gx, lo, hi);
+                        } else {
+                            if gx < min_x { min_x = gx; }
+                            if gx > max_x { max_x = gx; }
+                            if lo < min_y { min_y = lo; }
+                            if hi > max_y { max_y = hi; }
+                            cell_spans.push((gx, lo, hi));
+                        }
+                    }
+                }
+                if let Some(lo) = run_lo {
+                    let hi = pad_gy + expand_y;
+                    if layer.is_none() {
+                        self.blocked_vias.add_span(gx, lo, hi);
+                    } else {
+                        if gx < min_x { min_x = gx; }
+                        if gx > max_x { max_x = gx; }
+                        if lo < min_y { min_y = lo; }
+                        if hi > max_y { max_y = hi; }
+                        cell_spans.push((gx, lo, hi));
+                    }
+                }
+            }
+        }
+        if let Some(li) = layer {
+            if min_x <= max_x {
+                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+                let bm = &mut self.blocked_bitmap;
+                for (gx, lo, hi) in cell_spans {
+                    self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
+                        bm.set_fast(gx, gy, li);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Bulk Rust stamper for `pcb_modification._local_single_layer_route`:
+    /// stamps border fence + clipped segments/vias/pads into layer 0 in ONE call,
+    /// replacing hundreds of thousands of per-segment PyO3 `capsule_spans` calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stamp_local_2d_obstacles(
+        &mut self,
+        segs: Vec<(f64, f64, f64, f64, f64)>,
+        vias: Vec<(f64, f64, f64)>,
+        pads: Vec<(f64, f64, f64, f64)>,
+        x0: f64,
+        y0: f64,
+        nx: i32,
+        ny: i32,
+        step: f64,
+    ) -> PyResult<()> {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if self.num_layers == 0 || nx <= 0 || ny <= 0 || step <= 0.0 {
+            return Ok(());
+        }
+        let inv_step = 1.0 / step;
+        let mut spans: Vec<(i32, i32, i32)> = Vec::with_capacity((nx as usize) * 2 + segs.len() * 6 + vias.len() * 4 + pads.len() * 4);
+        // 1-cell border fence around [0..nx-1, 0..ny-1]
+        for gx in 0..nx {
+            spans.push((gx, -1, -1));
+            spans.push((gx, ny, ny));
+        }
+        spans.push((-1, -1, ny));
+        spans.push((nx, -1, ny));
+
+        // Segments (shifted by x0, y0 into local grid, clipped to [0..nx-1, 0..ny-1])
+        for (ax, ay, bx, by, r) in segs {
+            if r <= 1e-6 {
+                continue;
+            }
+            let lax = ax - x0;
+            let lay = ay - y0;
+            let lbx = bx - x0;
+            let lby = by - y0;
+            let s_min_x = lax.min(lbx) - r;
+            let s_max_x = lax.max(lbx) + r;
+            let s_min_y = lay.min(lby) - r;
+            let s_max_y = lay.max(lby) + r;
+            let win_w = ((nx - 1) as f64) * step;
+            let win_h = ((ny - 1) as f64) * step;
+            if s_max_x < 0.0 || s_min_x > win_w || s_max_y < 0.0 || s_min_y > win_h {
+                continue;
+            }
+            let unclipped_cols = ((s_max_x - s_min_x) * inv_step) + 4.0;
+            let unclipped_rows = ((s_max_y - s_min_y) * inv_step) + 4.0;
+            if unclipped_cols * unclipped_rows <= 500_000.0 {
+                crate::geometry_kernels::for_each_capsule_span(
+                    lax, lay, lbx, lby, r, step, 1e-9,
+                    |gx, mut lo, mut hi| {
+                        if gx >= 0 && gx < nx && hi >= 0 && lo < ny {
+                            if lo < 0 { lo = 0; }
+                            if hi >= ny { hi = ny - 1; }
+                            if lo <= hi {
+                                spans.push((gx, lo, hi));
+                            }
+                        }
+                    },
+                )?;
+            } else {
+                let eff = r - 1e-9;
+                if eff <= 0.0 { continue; }
+                let eff_sq = eff * eff;
+                let svx = lbx - lax;
+                let svy = lby - lay;
+                let l2 = svx * svx + svy * svy;
+                let ix0 = ((s_min_x * inv_step).floor() as i32).max(0);
+                let ix1 = ((s_max_x * inv_step).ceil() as i32).min(nx - 1);
+                let iy0 = ((s_min_y * inv_step).floor() as i32).max(0);
+                let iy1 = ((s_max_y * inv_step).ceil() as i32).min(ny - 1);
+                for gx in ix0..=ix1 {
+                    let px = (gx as f64) * step;
+                    let mut run_lo: Option<i32> = None;
+                    for gy in iy0..=iy1 {
+                        let py = (gy as f64) * step;
+                        let d2 = if l2 <= 0.0 {
+                            let rx = px - lax; let ry = py - lay; rx * rx + ry * ry
+                        } else {
+                            let t = (((px - lax) * svx + (py - lay) * svy) / l2).clamp(0.0, 1.0);
+                            let rx = px - (lax + t * svx); let ry = py - (lay + t * svy);
+                            rx * rx + ry * ry
+                        };
+                        if d2 <= eff_sq {
+                            if run_lo.is_none() { run_lo = Some(gy); }
+                        } else if let Some(lo) = run_lo.take() {
+                            spans.push((gx, lo, gy - 1));
+                        }
+                    }
+                    if let Some(lo) = run_lo {
+                        spans.push((gx, lo, iy1));
+                    }
+                }
+            }
+        }
+
+        // Vias (discs in local grid)
+        for (vx, vy, r) in vias {
+            if r <= 1e-6 {
+                continue;
+            }
+            let lvx = vx - x0;
+            let lvy = vy - y0;
+            let r_sq = r * r;
+            let mut ix0 = ((lvx - r) * inv_step).floor() as i32;
+            let mut ix1 = ((lvx + r) * inv_step).ceil() as i32;
+            if ix0 < 0 { ix0 = 0; }
+            if ix1 >= nx { ix1 = nx - 1; }
+            for gx in ix0..=ix1 {
+                let dx = (gx as f64) * step - lvx;
+                let rem = r_sq - dx * dx;
+                if rem <= 0.0 {
+                    continue;
+                }
+                let dy_max = rem.sqrt();
+                let mut lo = ((lvy - dy_max) * inv_step).floor() as i32 - 1;
+                let mut hi = ((lvy + dy_max) * inv_step).ceil() as i32 + 1;
+                if lo < 0 { lo = 0; }
+                if hi >= ny { hi = ny - 1; }
+                while lo <= hi && { let dy = (lo as f64) * step - lvy; dx * dx + dy * dy >= r_sq } {
+                    lo += 1;
+                }
+                while hi >= lo && { let dy = (hi as f64) * step - lvy; dx * dx + dy * dy >= r_sq } {
+                    hi -= 1;
+                }
+                if lo <= hi {
+                    spans.push((gx, lo, hi));
+                }
+            }
+        }
+
+        // Pads (axis-aligned rectangles in local grid: |gx*step - (cx-x0)| < rx and |gy*step - (cy-y0)| < ry)
+        for (cx, cy, rx, ry) in pads {
+            let lcx = cx - x0;
+            let lcy = cy - y0;
+            let mut ix0 = ((lcx - rx) * inv_step).floor() as i32;
+            let mut ix1 = ((lcx + rx) * inv_step).ceil() as i32;
+            let mut iy0 = ((lcy - ry) * inv_step).floor() as i32;
+            let mut iy1 = ((lcy + ry) * inv_step).ceil() as i32;
+            if ix0 < 0 { ix0 = 0; }
+            if ix1 >= nx { ix1 = nx - 1; }
+            if iy0 < 0 { iy0 = 0; }
+            if iy1 >= ny { iy1 = ny - 1; }
+            while iy0 <= iy1 && ((iy0 as f64) * step - lcy).abs() >= ry { iy0 += 1; }
+            while iy1 >= iy0 && ((iy1 as f64) * step - lcy).abs() >= ry { iy1 -= 1; }
+            if iy0 > iy1 {
+                continue;
+            }
+            for gx in ix0..=ix1 {
+                if ((gx as f64) * step - lcx).abs() < rx {
+                    spans.push((gx, iy0, iy1));
+                }
+            }
+        }
+
+        self.blocked_bitmap.ensure_bounds(-1, -1, nx, ny);
+        let bm = &mut self.blocked_bitmap;
+        for (gx, lo, hi) in spans {
+            self.blocked_cells[0].add_span_notify(gx, lo, hi, |gy| {
+                bm.set_fast(gx, gy, 0);
+            });
+        }
+        Ok(())
+    }
+
+    /// Bulk Rust exact twin of `obstacle_map.py:add_rule_area_keepout_obstacles`
+    /// (for non-keep_in polygons, including rings with holes).
+    /// Stamps blocked cells directly into `blocked_cells[li]` and `blocked_vias`
+    /// using scanline ray-cast + Y-banded edge distance with zero NumPy allocations.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (outer_poly, holes, track_clear, via_clear, grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None))]
+    pub fn stamp_keepout_polygon(
+        &mut self,
+        outer_poly: Vec<(f64, f64)>,
+        holes: Vec<Vec<(f64, f64)>>,
+        track_clear: f64,
+        via_clear: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        layer_idxs: Vec<usize>,
+        block_tracks: bool,
+        block_vias: bool,
+        clip: Option<(f64, f64, f64, f64)>,
+    ) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if outer_poly.len() < 3 || grid_step <= 0.0 || (!block_tracks && !block_vias) {
+            return;
+        }
+        let margin = track_clear.max(via_clear) + grid_step;
+        let mut o_min_x = f64::INFINITY;
+        let mut o_max_x = f64::NEG_INFINITY;
+        let mut o_min_y = f64::INFINITY;
+        let mut o_max_y = f64::NEG_INFINITY;
+        for &(x, y) in &outer_poly {
+            if x < o_min_x { o_min_x = x; }
+            if x > o_max_x { o_max_x = x; }
+            if y < o_min_y { o_min_y = y; }
+            if y > o_max_y { o_max_y = y; }
+        }
+        let mut cmin_x = o_min_x - margin;
+        let mut cmax_x = o_max_x + margin;
+        let mut cmin_y = o_min_y - margin;
+        let mut cmax_y = o_max_y + margin;
+        if let Some((cx0, cy0, cx1, cy1)) = clip {
+            if cx0 > cmin_x { cmin_x = cx0; }
+            if cy0 > cmin_y { cmin_y = cy0; }
+            if cx1 < cmax_x { cmax_x = cx1; }
+            if cy1 < cmax_y { cmax_y = cy1; }
+            if cmin_x > cmax_x || cmin_y > cmax_y {
+                return;
+            }
+        }
+        let gx_lo = (cmin_x / grid_step).round_ties_even() as i32;
+        let gx_hi = (cmax_x / grid_step).round_ties_even() as i32;
+        let gy_lo = (cmin_y / grid_step).round_ties_even() as i32;
+        let gy_hi = (cmax_y / grid_step).round_ties_even() as i32;
+        if gx_hi < gx_lo || gy_hi < gy_lo {
+            return;
+        }
+        let nx = (gx_hi - gx_lo + 1) as usize;
+        let t_thr = track_clear - tie_eps;
+        let v_thr = via_clear - tie_eps;
+        let t_thr_sq = if t_thr > 0.0 { t_thr * t_thr } else { -1.0 };
+        let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
+        let max_thr = t_thr.max(v_thr).max(0.0);
+
+        struct Edge {
+            x1: f64, y1: f64, x2: f64, y2: f64,
+            dx: f64, dy: f64, len_sq: f64,
+            min_x: f64, max_x: f64, min_y: f64, max_y: f64,
+        }
+        fn build_edges(poly: &[(f64, f64)]) -> (Vec<Edge>, f64, f64, f64, f64) {
+            let n = poly.len();
+            let mut edges = Vec::with_capacity(n);
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for i in 0..n {
+                let (x1, y1) = poly[i];
+                let (x2, y2) = poly[(i + 1) % n];
+                let dx = x2 - x1;
+                let dy = y2 - y1;
+                let ex0 = x1.min(x2);
+                let ex1 = x1.max(x2);
+                let ey0 = y1.min(y2);
+                let ey1 = y1.max(y2);
+                if ex0 < min_x { min_x = ex0; }
+                if ex1 > max_x { max_x = ex1; }
+                if ey0 < min_y { min_y = ey0; }
+                if ey1 > max_y { max_y = ey1; }
+                edges.push(Edge {
+                    x1, y1, x2, y2, dx, dy,
+                    len_sq: dx * dx + dy * dy,
+                    min_x: ex0, max_x: ex1, min_y: ey0, max_y: ey1,
+                });
+            }
+            (edges, min_x, max_x, min_y, max_y)
+        }
+        #[inline]
+        fn pt_edge_dist_sq(px: f64, py: f64, e: &Edge) -> f64 {
+            if e.len_sq < 1e-10 {
+                let rx = px - e.x1;
+                let ry = py - e.y1;
+                return rx * rx + ry * ry;
+            }
+            let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+            let cx = e.x1 + t * e.dx;
+            let cy = e.y1 + t * e.dy;
+            let rx = px - cx;
+            let ry = py - cy;
+            rx * rx + ry * ry
+        }
+
+        let (o_edges, _, _, _, _) = build_edges(&outer_poly);
+        let hole_data: Vec<(Vec<Edge>, f64, f64, f64, f64)> = holes
+            .iter()
+            .filter(|h| h.len() >= 3)
+            .map(|h| build_edges(h))
+            .collect();
+
+        // Track per-column active vertical runs so we emit minimal vertical spans.
+        let mut t_run_lo: Vec<Option<i32>> = if block_tracks { vec![None; nx] } else { Vec::new() };
+        let mut v_run_lo: Vec<Option<i32>> = if block_vias { vec![None; nx] } else { Vec::new() };
+        let mut t_spans: Vec<(i32, i32, i32)> = Vec::new();
+        let mut v_spans: Vec<(i32, i32, i32)> = Vec::new();
+        let mut x_cross: Vec<f64> = Vec::with_capacity(16);
+        let mut row_o_edges: Vec<usize> = Vec::with_capacity(o_edges.len());
+        let mut h_cross: Vec<f64> = Vec::with_capacity(16);
+
+        for gy in gy_lo..=gy_hi {
+            let py = (gy as f64) * grid_step;
+            x_cross.clear();
+            row_o_edges.clear();
+            for (ei, e) in o_edges.iter().enumerate() {
+                if (e.y1 > py) != (e.y2 > py) {
+                    x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                }
+                if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                    row_o_edges.push(ei);
+                }
+            }
+            x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+            let n_cross = x_cross.len();
+
+            // Pre-filter holes whose y-extent overlaps py
+            let mut active_holes: Vec<(usize, Vec<f64>, Vec<usize>)> = Vec::new();
+            for (hi_idx, (he, _, _, hmin_y, hmax_y)) in hole_data.iter().enumerate() {
+                if py < *hmin_y || py > *hmax_y {
+                    continue;
+                }
+                h_cross.clear();
+                let mut h_row_edges = Vec::new();
+                for (ei, e) in he.iter().enumerate() {
+                    if (e.y1 > py) != (e.y2 > py) {
+                        h_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                    }
+                    if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                        h_row_edges.push(ei);
+                    }
+                }
+                if !h_cross.is_empty() {
+                    h_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+                    active_holes.push((hi_idx, h_cross.clone(), h_row_edges));
+                }
+            }
+
+            let mut cidx = 0usize;
+            for col in 0..nx {
+                let gx = gx_lo + col as i32;
+                let px = (gx as f64) * grid_step;
+                while cidx < n_cross && x_cross[cidx] <= px {
+                    cidx += 1;
+                }
+                let inside = ((n_cross - cidx) & 1) == 1;
+                let (mut tb, mut vb) = if inside {
+                    (block_tracks, block_vias)
+                } else if row_o_edges.is_empty() {
+                    (false, false)
+                } else {
+                    let mut min_d2 = f64::INFINITY;
+                    for &ei in &row_o_edges {
+                        let e = &o_edges[ei];
+                        if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                            continue;
+                        }
+                        let d2 = pt_edge_dist_sq(px, py, e);
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                        }
+                    }
+                    (block_tracks && min_d2 < t_thr_sq, block_vias && min_d2 < v_thr_sq)
+                };
+
+                if (tb || vb) && !active_holes.is_empty() {
+                    for (hi_idx, hc, hre) in &active_holes {
+                        let (he, hmin_x, hmax_x, _, _) = &hole_data[*hi_idx];
+                        if px < *hmin_x || px > *hmax_x {
+                            continue;
+                        }
+                        // Count crossings strictly > px
+                        let pos = hc.partition_point(|&xc| xc <= px);
+                        if ((hc.len() - pos) & 1) == 1 {
+                            let mut h_min_d2 = f64::INFINITY;
+                            for &ei in hre {
+                                let e = &he[ei];
+                                if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                                    continue;
+                                }
+                                let d2 = pt_edge_dist_sq(px, py, e);
+                                if d2 < h_min_d2 {
+                                    h_min_d2 = d2;
+                                }
+                            }
+                            if tb && h_min_d2 >= t_thr_sq {
+                                tb = false;
+                            }
+                            if vb && h_min_d2 >= v_thr_sq {
+                                vb = false;
+                            }
+                            if !tb && !vb {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if block_tracks {
+                    if tb {
+                        if t_run_lo[col].is_none() {
+                            t_run_lo[col] = Some(gy);
+                        }
+                    } else if let Some(lo) = t_run_lo[col].take() {
+                        t_spans.push((gx, lo, gy - 1));
+                    }
+                }
+                if block_vias {
+                    if vb {
+                        if v_run_lo[col].is_none() {
+                            v_run_lo[col] = Some(gy);
+                        }
+                    } else if let Some(lo) = v_run_lo[col].take() {
+                        v_spans.push((gx, lo, gy - 1));
+                    }
+                }
+            }
+        }
+        if block_tracks {
+            for col in 0..nx {
+                if let Some(lo) = t_run_lo[col].take() {
+                    t_spans.push((gx_lo + col as i32, lo, gy_hi));
+                }
+            }
+            if !t_spans.is_empty() {
+                let mut min_x = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut min_y = i32::MAX;
+                let mut max_y = i32::MIN;
+                for &(gx, lo, hi) in &t_spans {
+                    if gx < min_x { min_x = gx; }
+                    if gx > max_x { max_x = gx; }
+                    if lo < min_y { min_y = lo; }
+                    if hi > max_y { max_y = hi; }
+                }
+                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+                let bm = &mut self.blocked_bitmap;
+                for &li in &layer_idxs {
+                    if li < self.num_layers {
+                        for &(gx, lo, hi) in &t_spans {
+                            self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
+                                bm.set_fast(gx, gy, li);
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if block_vias {
+            for col in 0..nx {
+                if let Some(lo) = v_run_lo[col].take() {
+                    v_spans.push((gx_lo + col as i32, lo, gy_hi));
+                }
+            }
+            for &(gx, lo, hi) in &v_spans {
+                self.blocked_vias.add_span(gx, lo, hi);
+            }
+        }
+    }
+
+    /// Exact Rust twin of `pcb_modification.py:_local_single_layer_route`
+    /// fallback 2D A* (8-connected, turn_penalty=0.05, corner-squeeze guard,
+    /// octile heuristic, exact `max_g_cost` & `max_exp`). Operates directly on
+    /// layer 0 of `self` after `stamp_local_2d_obstacles` with zero NumPy/heapq overhead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_local_2d_exact(
+        &self,
+        sx: i32,
+        sy: i32,
+        gx: i32,
+        gy: i32,
+        nx: i32,
+        ny: i32,
+        max_g_cost: f64,
+        max_exp: usize,
+    ) -> Option<Vec<(i32, i32)>> {
+        if nx <= 0 || ny <= 0 || sx < 0 || sx >= nx || sy < 0 || sy >= ny || gx < 0 || gx >= nx || gy < 0 || gy >= ny {
+            return None;
+        }
+        if sx == gx && sy == gy {
+            return Some(vec![(sx, sy)]);
+        }
+        let n_cells = (nx as usize).checked_mul(ny as usize)?;
+        if n_cells > 4_000_000 {
+            return None;
+        }
+        #[derive(Copy, Clone)]
+        struct Node {
+            f: f64,
+            g: f64,
+            idx: u32,
+            pdir: i8,
+        }
+        impl PartialEq for Node {
+            fn eq(&self, other: &Self) -> bool {
+                self.f.to_bits() == other.f.to_bits() && self.g.to_bits() == other.g.to_bits() && self.idx == other.idx
+            }
+        }
+        impl Eq for Node {}
+        impl PartialOrd for Node {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Node {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.f.total_cmp(&self.f)
+                    .then_with(|| other.g.total_cmp(&self.g))
+                    .then_with(|| other.idx.cmp(&self.idx))
+            }
+        }
+        #[inline]
+        fn oct_h(x: i32, y: i32, gx: i32, gy: i32) -> f64 {
+            let dx = (x - gx).abs() as f64;
+            let dy = (y - gy).abs() as f64;
+            dx.max(dy) + 0.41421356 * dx.min(dy)
+        }
+        // Snapshot local [0..nx, 0..ny] occupancy once into a flat byte grid
+        // so inner loop is a single L1 array lookup.
+        let mut blk = vec![0u8; n_cells];
+        for x in 0..nx {
+            let base = (x as usize) * (ny as usize);
+            for y in 0..ny {
+                if self.is_blocked(x, y, 0) {
+                    blk[base + (y as usize)] = 1;
+                }
+            }
+        }
+        let s_idx = (sx as usize) * (ny as usize) + (sy as usize);
+        let g_idx = (gx as usize) * (ny as usize) + (gy as usize);
+        blk[s_idx] = 0;
+        blk[g_idx] = 0;
+
+        let mut best_g = vec![1e18f64; n_cells];
+        let mut came = vec![u32::MAX; n_cells];
+        best_g[s_idx] = 0.0;
+
+        let mut pq: std::collections::BinaryHeap<Node> = std::collections::BinaryHeap::with_capacity(256);
+        pq.push(Node { f: oct_h(sx, sy, gx, gy), g: 0.0, idx: s_idx as u32, pdir: -1 });
+
+        const DIRS: [(i32, i32, f64); 8] = [
+            (1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0),
+            (1, 1, 1.41421356), (1, -1, 1.41421356), (-1, 1, 1.41421356), (-1, -1, 1.41421356),
+        ];
+
+        let mut expansions = 0usize;
+        let mut found = false;
+        let ny_u = ny as usize;
+        while let Some(cur) = pq.pop() {
+            if expansions >= max_exp {
+                break;
+            }
+            let cidx = cur.idx as usize;
+            if cur.g > best_g[cidx] + 1e-6 {
+                continue;
+            }
+            if cidx == g_idx {
+                found = true;
+                break;
+            }
+            expansions += 1;
+            let cx = (cidx / ny_u) as i32;
+            let cy = (cidx % ny_u) as i32;
+            for (di, &(dx, dy, dc)) in DIRS.iter().enumerate() {
+                let nbx = cx + dx;
+                let nby = cy + dy;
+                if nbx < 0 || nbx >= nx || nby < 0 || nby >= ny {
+                    continue;
+                }
+                let nidx = (nbx as usize) * ny_u + (nby as usize);
+                if blk[nidx] != 0 {
+                    continue;
+                }
+                if dx != 0 && dy != 0 {
+                    let b1 = blk[((cx + dx) as usize) * ny_u + (cy as usize)] != 0;
+                    let b2 = blk[(cx as usize) * ny_u + ((cy + dy) as usize)] != 0;
+                    if b1 && b2 {
+                        continue;
+                    }
+                }
+                let ng = cur.g + dc + if cur.pdir >= 0 && cur.pdir != di as i8 { 0.05 } else { 0.0 };
+                if ng > max_g_cost {
+                    continue;
+                }
+                if ng + 1e-6 < best_g[nidx] {
+                    best_g[nidx] = ng;
+                    came[nidx] = cur.idx;
+                    pq.push(Node { f: ng + oct_h(nbx, nby, gx, gy), g: ng, idx: nidx as u32, pdir: di as i8 });
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        let mut path: Vec<(i32, i32)> = Vec::new();
+        let mut node = g_idx as u32;
+        while node != s_idx as u32 {
+            let nu = node as usize;
+            path.push(((nu / ny_u) as i32, (nu % ny_u) as i32));
+            node = came[nu];
+            if node == u32::MAX {
+                return None;
+            }
+        }
+        path.push((sx, sy));
+        path.reverse();
+        Some(path)
     }
 
     /// SPAN form of add_blocked_vias_batch (shape: N x 3: gx, y_lo, y_hi).
@@ -7859,5 +8710,668 @@ impl GridObstacleMap {
             }
         }
         BitsetReachability::Unreachable(perim)
+    }
+}
+
+/// Fast exact Rust twin of `clearance_batch.py` keepout sampling check:
+/// checks `n_samp = max(2, int(hypot(dx, dy) / 0.1) + 1)` samples along `(x1,y1)-(x2,y2)`
+/// against `rings` (even-odd inside OR `point_to_polygon_edge_distance < margin`).
+#[pyfunction]
+pub fn segment_hits_keepout_rings(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    margin: f64,
+    rings: Vec<Vec<(f64, f64)>>,
+) -> bool {
+    if rings.is_empty() {
+        return false;
+    }
+    let dx_s = x2 - x1;
+    let dy_s = y2 - y1;
+    let seg_len = dx_s.hypot(dy_s);
+    let n_samp = (2usize).max((seg_len / 0.1) as usize + 1);
+    let inv_n = 1.0 / (n_samp as f64);
+    let margin_sq = if margin > 0.0 { margin * margin } else { -1.0 };
+
+    // Precompute ring bounding boxes & edge data once per segment call
+    let mut ring_info: Vec<(f64, f64, f64, f64, Vec<(f64, f64, f64, f64, f64, f64, f64, f64, f64)>)> =
+        Vec::with_capacity(rings.len());
+    for ring in &rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        let mut rmin_x = f64::INFINITY;
+        let mut rmax_x = f64::NEG_INFINITY;
+        let mut rmin_y = f64::INFINITY;
+        let mut rmax_y = f64::NEG_INFINITY;
+        let mut edges = Vec::with_capacity(n);
+        for i in 0..n {
+            let (ax, ay) = ring[i];
+            let (bx, by) = ring[(i + 1) % n];
+            let edx = bx - ax;
+            let edy = by - ay;
+            let ex0 = ax.min(bx);
+            let ex1 = ax.max(bx);
+            let ey0 = ay.min(by);
+            let ey1 = ay.max(by);
+            if ex0 < rmin_x { rmin_x = ex0; }
+            if ex1 > rmax_x { rmax_x = ex1; }
+            if ey0 < rmin_y { rmin_y = ey0; }
+            if ey1 > rmax_y { rmax_y = ey1; }
+            edges.push((ax, ay, bx, by, edx, edy, edx * edx + edy * edy, ex0, ey0));
+        }
+        ring_info.push((rmin_x, rmax_x, rmin_y, rmax_y, edges));
+    }
+    if ring_info.is_empty() {
+        return false;
+    }
+
+    for q in 0..=n_samp {
+        let t = (q as f64) * inv_n;
+        let px = x1 + t * dx_s;
+        let py = y1 + t * dy_s;
+        let mut inside = false;
+        for (rmin_x, rmax_x, rmin_y, rmax_y, edges) in &ring_info {
+            if px < *rmin_x || px > *rmax_x || py < *rmin_y || py > *rmax_y {
+                continue;
+            }
+            let mut r_in = false;
+            for &(ax, ay, _bx, by, edx, edy, _, _, _) in edges {
+                if (ay > py) != (by > py) && px < ax + (py - ay) * edx / edy {
+                    r_in = !r_in;
+                }
+            }
+            if r_in {
+                inside = !inside;
+            }
+        }
+        if inside {
+            return true;
+        }
+        if margin_sq > 0.0 {
+            for (rmin_x, rmax_x, rmin_y, rmax_y, edges) in &ring_info {
+                if px < *rmin_x - margin || px > *rmax_x + margin || py < *rmin_y - margin || py > *rmax_y + margin {
+                    continue;
+                }
+                for &(ax, ay, bx, by, edx, edy, len_sq, ex0, ey0) in edges {
+                    let ex1 = ax.max(bx);
+                    let ey1 = ay.max(by);
+                    if px < ex0 - margin || px > ex1 + margin || py < ey0 - margin || py > ey1 + margin {
+                        continue;
+                    }
+                    let d2 = if len_sq < 1e-10 {
+                        let rx = px - ax;
+                        let ry = py - ay;
+                        rx * rx + ry * ry
+                    } else {
+                        let u = (((px - ax) * edx + (py - ay) * edy) / len_sq).clamp(0.0, 1.0);
+                        let rx = px - (ax + u * edx);
+                        let ry = py - (ay + u * edy);
+                        rx * rx + ry * ry
+                    };
+                    if d2 < margin_sq {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn pt_seg_dist_f64(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let l2 = dx * dx + dy * dy;
+    if l2 < 1e-12 {
+        return (px - ax).hypot(py - ay);
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / l2).clamp(0.0, 1.0);
+    (px - (ax + t * dx)).hypot(py - (ay + t * dy))
+}
+
+#[inline]
+pub(crate) fn seg_seg_dist_f64(
+    ax: f64, ay: f64, bx: f64, by: f64,
+    cx: f64, cy: f64, dx: f64, dy: f64,
+) -> f64 {
+    let r1x = bx - ax;
+    let r1y = by - ay;
+    let r2x = dx - cx;
+    let r2y = dy - cy;
+    let denom = r1x * r2y - r1y * r2x;
+    if denom.abs() > 1e-12 {
+        let qpx = cx - ax;
+        let qpy = cy - ay;
+        let t = (qpx * r2y - qpy * r2x) / denom;
+        let u = (qpx * r1y - qpy * r1x) / denom;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            return 0.0;
+        }
+    }
+    let d1 = pt_seg_dist_f64(ax, ay, cx, cy, dx, dy);
+    let d2 = pt_seg_dist_f64(bx, by, cx, cy, dx, dy);
+    let d3 = pt_seg_dist_f64(cx, cy, ax, ay, bx, by);
+    let d4 = pt_seg_dist_f64(dx, dy, ax, ay, bx, by);
+    d1.min(d2).min(d3).min(d4)
+}
+
+#[inline]
+pub(crate) fn seg_to_aabb_dist_f64(
+    ax: f64, ay: f64, bx: f64, by: f64,
+    cx: f64, cy: f64, hx: f64, hy: f64,
+) -> f64 {
+    let min_x = cx - hx;
+    let max_x = cx + hx;
+    let min_y = cy - hy;
+    let max_y = cy + hy;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let slabs = [(-dx, ax - min_x), (dx, max_x - ax), (-dy, ay - min_y), (dy, max_y - ay)];
+    for &(p, q) in &slabs {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                t0 = 2.0;
+                break;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 { t0 = 2.0; break; }
+                if r > t0 { t0 = r; }
+            } else {
+                if r < t0 { t0 = 2.0; break; }
+                if r < t1 { t1 = r; }
+            }
+        }
+    }
+    if t0 <= t1 {
+        return 0.0;
+    }
+    let d_a = ((ax - cx).abs() - hx).max(0.0).hypot(((ay - cy).abs() - hy).max(0.0));
+    let d_b = ((bx - cx).abs() - hx).max(0.0).hypot(((by - cy).abs() - hy).max(0.0));
+    let mut best = d_a.min(d_b);
+    let corners = [(min_x, min_y), (min_x, max_y), (max_x, min_y), (max_x, max_y)];
+    for &(kx, ky) in &corners {
+        let d = pt_seg_dist_f64(kx, ky, ax, ay, bx, by);
+        if d < best { best = d; }
+    }
+    best
+}
+
+/// Exact analytical minimum edge distance from segment `(ax,ay)-(bx,by)` to an
+/// analytic pad (`shape_code`: 0=rect, 1=circle, 2=oval, 3=roundrect).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+pub fn seg_pad_edge_dist_analytic(
+    mut ax: f64,
+    mut ay: f64,
+    mut bx: f64,
+    mut by: f64,
+    gx: f64,
+    gy: f64,
+    sx: f64,
+    sy: f64,
+    shape_code: u8,
+    rratio: f64,
+    rot_deg: f64,
+) -> f64 {
+    if shape_code == 1 {
+        let r = sx.min(sy) * 0.5;
+        return (pt_seg_dist_f64(gx, gy, ax, ay, bx, by) - r).max(0.0);
+    }
+    if rot_deg != 0.0 {
+        let rad = rot_deg.to_radians();
+        let (s_r, c_r) = rad.sin_cos();
+        let dax = ax - gx;
+        let day = ay - gy;
+        ax = gx + dax * c_r + day * s_r;
+        ay = gy - dax * s_r + day * c_r;
+        let dbx = bx - gx;
+        let dby = by - gy;
+        bx = gx + dbx * c_r + dby * s_r;
+        by = gy - dbx * s_r + dby * c_r;
+    }
+    if shape_code == 2 {
+        let r = sx.min(sy) * 0.5;
+        let d_sp = if sx >= sy {
+            let h = (sx - sy) * 0.5;
+            seg_seg_dist_f64(ax, ay, bx, by, gx - h, gy, gx + h, gy)
+        } else {
+            let h = (sy - sx) * 0.5;
+            seg_seg_dist_f64(ax, ay, bx, by, gx, gy - h, gx, gy + h)
+        };
+        return (d_sp - r).max(0.0);
+    }
+    if shape_code == 3 {
+        let ms = sx.min(sy);
+        let hx = sx * 0.5;
+        let hy = sy * 0.5;
+        let cr = (rratio * ms).min(hx).min(hy);
+        let ihx = (hx - cr).max(0.0);
+        let ihy = (hy - cr).max(0.0);
+        return (seg_to_aabb_dist_f64(ax, ay, bx, by, gx, gy, ihx, ihy) - cr).max(0.0);
+    }
+    seg_to_aabb_dist_f64(ax, ay, bx, by, gx, gy, sx * 0.5, sy * 0.5)
+}
+
+/// Exact Rust twin of `si_enforce.py:_rasterize_layer_sources` for a single layer.
+#[pyfunction]
+pub fn rasterize_slot_field_rs<'py>(
+    py: Python<'py>,
+    lidx: i32,
+    segs: Vec<(i32, i32, i32, i32, usize)>,
+    offsets_list: Vec<Vec<(i32, i32, i32)>>,
+    sample_every: usize,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let step_every = sample_every.max(1);
+    let mut cell_max: rustc_hash::FxHashMap<u64, i32> = rustc_hash::FxHashMap::default();
+    let mut est = 0usize;
+    for &(gx1, gy1, gx2, gy2, bi) in &segs {
+        if bi < offsets_list.len() {
+            let steps = ((gx2 - gx1).abs().max((gy2 - gy1).abs()) as usize) / step_every + 1;
+            est = est.saturating_add(steps.saturating_mul(offsets_list[bi].len()));
+        }
+    }
+    cell_max.reserve((est / 2).min(2_000_000));
+
+    for &(gx1, gy1, gx2, gy2, bi) in &segs {
+        if bi >= offsets_list.len() {
+            continue;
+        }
+        let offs = &offsets_list[bi];
+        if offs.is_empty() {
+            continue;
+        }
+        let dx = (gx2 - gx1).abs();
+        let dy = (gy2 - gy1).abs();
+        let sx = if gx1 < gx2 { 1 } else { -1 };
+        let sy = if gy1 < gy2 { 1 } else { -1 };
+        let mut err = dx - dy;
+        let mut gx = gx1;
+        let mut gy = gy1;
+        let mut idx = 0usize;
+        loop {
+            if idx % step_every == 0 {
+                for &(odx, ody, ov) in offs {
+                    let cx = gx + odx;
+                    let cy = gy + ody;
+                    let k = (((cx as i64) & 0xFFFF_FFFF) as u64) << 32 | (((cy as i64) & 0xFFFF_FFFF) as u64);
+                    cell_max
+                        .entry(k)
+                        .and_modify(|e| {
+                            if ov > *e {
+                                *e = ov;
+                            }
+                        })
+                        .or_insert(ov);
+                }
+            }
+            if gx == gx2 && gy == gy2 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 > -dy {
+                err -= dy;
+                gx += sx;
+            }
+            if e2 < dx {
+                err += dx;
+                gy += sy;
+            }
+            idx += 1;
+        }
+    }
+    let n = cell_max.len();
+    let mut flat = Vec::with_capacity(n * 4);
+    let mut items: Vec<(u64, i32)> = cell_max.into_iter().collect();
+    items.sort_unstable_by_key(|&(k, _)| k);
+    for (k, v) in items {
+        let cx = ((k >> 32) as u32) as i32;
+        let cy = (k as u32) as i32;
+        flat.push(lidx);
+        flat.push(cx);
+        flat.push(cy);
+        flat.push(v);
+    }
+    let arr = numpy::ndarray::Array2::from_shape_vec((n, 4), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+/// Fast Rust twin of `plane_fragility.py:_dedup_max`: reduces `(N, 4)` int32
+/// `[layer, gx, gy, cost]` to one row per `(layer, gx, gy)` keeping max cost.
+#[pyfunction]
+pub fn dedup_max_lxyc_rs<'py>(
+    py: Python<'py>,
+    arr: PyReadonlyArray2<i32>,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let view = arr.as_array();
+    let nrows = view.nrows();
+    if nrows == 0 {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, 4));
+        return Ok(empty.into_pyarray(py));
+    }
+    let mut map: rustc_hash::FxHashMap<(i32, i32, i32), i32> = rustc_hash::FxHashMap::default();
+    map.reserve(nrows);
+    if let Some(sl) = view.as_slice() {
+        for chunk in sl.chunks_exact(4) {
+            let key = (chunk[0], chunk[1], chunk[2]);
+            let cost = chunk[3];
+            map.entry(key)
+                .and_modify(|c| {
+                    if cost > *c {
+                        *c = cost;
+                    }
+                })
+                .or_insert(cost);
+        }
+    } else {
+        for row in view.rows() {
+            let key = (row[0], row[1], row[2]);
+            let cost = row[3];
+            map.entry(key)
+                .and_modify(|c| {
+                    if cost > *c {
+                        *c = cost;
+                    }
+                })
+                .or_insert(cost);
+        }
+    }
+    let mut items: Vec<((i32, i32, i32), i32)> = map.into_iter().collect();
+    items.sort_unstable_by_key(|&(k, _)| k);
+    let n = items.len();
+    let mut flat = Vec::with_capacity(n * 4);
+    for ((l, x, y), c) in items {
+        flat.push(l);
+        flat.push(x);
+        flat.push(y);
+        flat.push(c);
+    }
+    let out = numpy::ndarray::Array2::from_shape_vec((n, 4), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py))
+}
+
+/// Fast Rust twin of `si_enforce.py:_filter_own_pad_exempt`.
+#[pyfunction]
+pub fn filter_own_pad_exempt_rs<'py>(
+    py: Python<'py>,
+    arr: PyReadonlyArray2<i32>,
+    exempt_by_layer: Vec<(i32, PyReadonlyArray2<i32>)>,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let view = arr.as_array();
+    let nrows = view.nrows();
+    if nrows == 0 || exempt_by_layer.is_empty() {
+        return Ok(view.to_owned().into_pyarray(py));
+    }
+    struct LayerEx {
+        lidx: i32,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+        set: rustc_hash::FxHashSet<(i32, i32)>,
+    }
+    let mut ex_layers: Vec<LayerEx> = Vec::with_capacity(exempt_by_layer.len());
+    for (lidx, pts_arr) in &exempt_by_layer {
+        let pv = pts_arr.as_array();
+        if pv.nrows() == 0 {
+            continue;
+        }
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        let mut set = rustc_hash::FxHashSet::default();
+        set.reserve(pv.nrows());
+        for row in pv.rows() {
+            let x = row[0];
+            let y = row[1];
+            if x < min_x { min_x = x; }
+            if x > max_x { max_x = x; }
+            if y < min_y { min_y = y; }
+            if y > max_y { max_y = y; }
+            set.insert((x, y));
+        }
+        ex_layers.push(LayerEx { lidx: *lidx, min_x, max_x, min_y, max_y, set });
+    }
+    if ex_layers.is_empty() {
+        return Ok(view.to_owned().into_pyarray(py));
+    }
+    let mut flat = Vec::with_capacity(nrows * 4);
+    let mut kept = 0usize;
+    if let Some(sl) = view.as_slice() {
+        for chunk in sl.chunks_exact(4) {
+            let l = chunk[0];
+            let x = chunk[1];
+            let y = chunk[2];
+            let mut drop = false;
+            for ex in &ex_layers {
+                if ex.lidx == l {
+                    if x >= ex.min_x && x <= ex.max_x && y >= ex.min_y && y <= ex.max_y && ex.set.contains(&(x, y)) {
+                        drop = true;
+                    }
+                    break;
+                }
+            }
+            if !drop {
+                flat.extend_from_slice(chunk);
+                kept += 1;
+            }
+        }
+    } else {
+        for row in view.rows() {
+            let l = row[0];
+            let x = row[1];
+            let y = row[2];
+            let mut drop = false;
+            for ex in &ex_layers {
+                if ex.lidx == l {
+                    if x >= ex.min_x && x <= ex.max_x && y >= ex.min_y && y <= ex.max_y && ex.set.contains(&(x, y)) {
+                        drop = true;
+                    }
+                    break;
+                }
+            }
+            if !drop {
+                flat.push(l);
+                flat.push(x);
+                flat.push(y);
+                flat.push(row[3]);
+                kept += 1;
+            }
+        }
+    }
+    let out = numpy::ndarray::Array2::from_shape_vec((kept, 4), flat)
+        .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py))
+}
+
+/// Exact Rust twin of `beautify_jog.py:_poly_dir_dev_check`.
+#[pyfunction]
+pub fn poly_dir_dev_check_rs(
+    src_poly: Vec<(f64, f64)>,
+    tgt_segs: Vec<(f64, f64, f64, f64, f64)>,
+    limit: f64,
+    early_ok_sq: f64,
+    skip_endpoints: bool,
+) -> (bool, bool) {
+    let limit_sq = limit * limit;
+    let mut exceeds_early = false;
+    let n_src = src_poly.len();
+    let n_tgt = tgt_segs.len();
+    if n_tgt == 0 {
+        return (false, true);
+    }
+    let k0 = if skip_endpoints && n_src >= 2 { 1 } else { 0 };
+    let k1 = if skip_endpoints && n_src >= 2 { n_src - 1 } else { n_src };
+
+    #[inline]
+    fn min_dist_sq(px: f64, py: f64, tgt: &[(f64, f64, f64, f64, f64)], early_ok_sq: f64) -> f64 {
+        let mut best = f64::INFINITY;
+        for &(ax, ay, dx, dy, inv) in tgt {
+            let (rx, ry) = if inv == 0.0 {
+                (px - ax, py - ay)
+            } else {
+                let t = ((px - ax) * dx + (py - ay) * dy) * inv;
+                if t <= 0.0 {
+                    (px - ax, py - ay)
+                } else if t >= 1.0 {
+                    (px - (ax + dx), py - (ay + dy))
+                } else {
+                    (px - (ax + t * dx), py - (ay + t * dy))
+                }
+            };
+            let d2 = rx * rx + ry * ry;
+            if d2 < best {
+                best = d2;
+                if best <= early_ok_sq {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    for k in k0..k1 {
+        let (px, py) = src_poly[k];
+        let d2 = min_dist_sq(px, py, &tgt_segs, early_ok_sq);
+        if d2 > limit_sq {
+            return (false, true);
+        }
+        if d2 > early_ok_sq {
+            exceeds_early = true;
+        }
+    }
+    if n_src >= 2 {
+        for qi in 0..(n_src - 1) {
+            let (x0s, y0s) = src_poly[qi];
+            let (x1s, y1s) = src_poly[qi + 1];
+            let sdx = x1s - x0s;
+            let sdy = y1s - y0s;
+            let ls = sdx.hypot(sdy);
+            let n_sub = ((ls / 0.4) as usize + 1).min(16);
+            if n_sub <= 1 {
+                continue;
+            }
+            let inv_n = 1.0 / (n_sub as f64);
+            for sk in 1..n_sub {
+                let tf = (sk as f64) * inv_n;
+                let px = x0s + tf * sdx;
+                let py = y0s + tf * sdy;
+                let d2 = min_dist_sq(px, py, &tgt_segs, early_ok_sq);
+                if d2 > limit_sq {
+                    return (false, true);
+                }
+                if d2 > early_ok_sq {
+                    exceeds_early = true;
+                }
+            }
+        }
+    }
+    (true, exceeds_early)
+}
+
+/// Fast Rust even-odd ray-cast `point_in_poly` for a batch of points against one polygon.
+#[pyfunction]
+pub fn points_in_poly_batch_rs(
+    pts: Vec<(f64, f64)>,
+    poly: Vec<(f64, f64)>,
+) -> Vec<bool> {
+    let n_pts = pts.len();
+    let n = poly.len();
+    if n_pts == 0 || n < 3 {
+        return vec![false; n_pts];
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &poly {
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    let mut out = vec![false; n_pts];
+    for (pi, &(x, y)) in pts.iter().enumerate() {
+        if x < min_x || x > max_x || y < min_y || y > max_y {
+            continue;
+        }
+        let mut inside = false;
+        for i in 0..n {
+            let (x1, y1) = poly[i];
+            let (x2, y2) = poly[(i + 1) % n];
+            if (y1 > y) != (y2 > y) {
+                let xc = x1 + (y - y1) * (x2 - x1) / (y2 - y1);
+                if x < xc {
+                    inside = !inside;
+                }
+            }
+        }
+        out[pi] = inside;
+    }
+    out
+}
+
+#[cfg(test)]
+mod wave12_tests {
+    use super::*;
+
+    #[test]
+    fn test_wave12_keepout_and_seg_pad_and_local_2d() {
+        let d_rect = seg_pad_edge_dist_analytic(2.0, 0.0, 3.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0, 0.0, 0.0);
+        assert!((d_rect - 1.0).abs() < 1e-9, "rect dist={}", d_rect);
+        let d_circ = seg_pad_edge_dist_analytic(2.0, 0.0, 3.0, 0.0, 0.0, 0.0, 2.0, 2.0, 1, 0.0, 0.0);
+        assert!((d_circ - 1.0).abs() < 1e-9, "circ dist={}", d_circ);
+        let d_hit = seg_pad_edge_dist_analytic(-0.5, 0.0, 0.5, 0.0, 0.0, 0.0, 2.0, 1.0, 0, 0.0, 0.0);
+        assert_eq!(d_hit, 0.0);
+
+        let sq = vec![vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]];
+        assert!(segment_hits_keepout_rings(0.5, 0.5, 1.5, 1.5, 0.1, sq.clone()));
+        assert!(!segment_hits_keepout_rings(5.0, 5.0, 6.0, 6.0, 0.1, sq.clone()));
+        assert!(segment_hits_keepout_rings(-0.05, 0.5, -0.05, 1.5, 0.1, sq));
+
+        let mut om = GridObstacleMap::new(1);
+        for gy in 0..8 {
+            om.add_blocked_cell(5, gy, 0);
+        }
+        let path = om.route_local_2d_exact(2, 2, 8, 2, 12, 12, 50.0, 5000).expect("path");
+        assert_eq!(path[0], (2, 2));
+        assert_eq!(*path.last().unwrap(), (8, 2));
+        for &(x, y) in &path {
+            assert!(!om.is_blocked(x, y, 0), "hit wall at ({},{})", x, y);
+        }
+
+        let (ok, ex) = poly_dir_dev_check_rs(
+            vec![(0.0, 0.0), (1.0, 0.1), (2.0, 0.0)],
+            vec![(0.0, 0.0, 2.0, 0.0, 0.25)],
+            0.2,
+            0.0025,
+            false,
+        );
+        assert!(ok && ex);
+        let (ok2, _) = poly_dir_dev_check_rs(
+            vec![(0.0, 0.0), (1.0, 0.5), (2.0, 0.0)],
+            vec![(0.0, 0.0, 2.0, 0.0, 0.25)],
+            0.2,
+            0.0025,
+            false,
+        );
+        assert!(!ok2);
+
+        let res = points_in_poly_batch_rs(
+            vec![(1.0, 1.0), (3.0, 1.0), (0.1, 0.1)],
+            vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+        );
+        assert_eq!(res, vec![true, false, true]);
     }
 }

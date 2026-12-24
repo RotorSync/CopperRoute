@@ -90,6 +90,12 @@ def without_own_fragility(cache, net_ids):
     return {k: v for k, v in cache.items() if k not in own}
 
 
+try:
+    from grid_router import dedup_max_lxyc_rs as _rust_dedup_max_lxyc
+except Exception:
+    _rust_dedup_max_lxyc = None
+
+
 def _dedup_max(out: np.ndarray) -> np.ndarray:
     """Rows of `out` reduced to one per (layer, gx, gy) cell, keeping the
     largest cost: overlapping same-layer pours of one net emit the shared
@@ -100,6 +106,8 @@ def _dedup_max(out: np.ndarray) -> np.ndarray:
     # produce the identical permutation a 4-key lexsort does, at a fraction
     # of the cost; the lexsort fallback covers a grid so large the packing
     # would overflow.
+    if _rust_dedup_max_lxyc is not None and out.ndim == 2 and out.shape[1] == 4:
+        return _rust_dedup_max_lxyc(np.ascontiguousarray(out, dtype=np.int32))
     o64 = out.astype(np.int64)
     mins = o64.min(axis=0)
     spans = o64.max(axis=0) - mins + 1

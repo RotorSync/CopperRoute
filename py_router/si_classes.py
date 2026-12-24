@@ -395,18 +395,34 @@ def classify_board(pcb,
         assignments = design_rules.get('assignments') or {}
         patterns = design_rules.get('patterns') or []
 
+    _sc_compiled = []
+    _sc_lit_first = {}
+    _sc_has_glob_before_lit = False
+    for pat, cls in patterns:
+        if not pat:
+            continue
+        if '*' in pat or '?' in pat or '[' in pat:
+            _sc_has_glob_before_lit = True
+            try:
+                _sc_compiled.append((re.compile(fnmatch.translate(pat)).match, cls))
+            except Exception:
+                continue
+        else:
+            if not _sc_has_glob_before_lit:
+                _sc_lit_first.setdefault(pat, cls)
+            _sc_compiled.append((pat, cls))
+
     def netclass_for(name: str) -> str:
         if name in assignments:
             return assignments[name]
-        for pat, cls in patterns:
-            try:
-                # #1208: fnmatchcase, not fnmatch -- fnmatch normcases both
-                # sides, so a netclass pattern selected different nets on
-                # Windows than on POSIX.
-                if fnmatch.fnmatchcase(name, pat):
+        if not _sc_has_glob_before_lit:
+            return _sc_lit_first.get(name, '')
+        for matcher, cls in _sc_compiled:
+            if isinstance(matcher, str):
+                if name == matcher:
                     return cls
-            except Exception:
-                continue
+            elif matcher(name):
+                return cls
         return ''
 
     result: Dict[int, dict] = {}

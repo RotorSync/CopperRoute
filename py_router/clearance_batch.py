@@ -10,6 +10,10 @@ instead of one clears() call per candidate from Python.
 """
 
 import math
+try:
+    from grid_router import segment_hits_keepout_rings as _rust_seg_hits_ko
+except Exception:
+    _rust_seg_hits_ko = None
 import numpy as np
 
 from single_ended_routing import (
@@ -1549,6 +1553,10 @@ class SpatialClearanceAdapter:
                             return False
                         continue
                     if maxx < kx0 - margin or minx > kx1 + margin or maxy < ky0 - margin or miny > ky1 + margin:
+                        continue
+                    if _rust_seg_hits_ko is not None:
+                        if _rust_seg_hits_ko(x1, y1, x2, y2, margin, rings):
+                            return False
                         continue
                     n_samp = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.1) + 1)
                     for q in range(n_samp + 1):

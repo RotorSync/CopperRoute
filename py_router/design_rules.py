@@ -1037,16 +1037,26 @@ class DesignRules:
                 pass
         # memberships: explicit assignment UNION every matching pattern (KiCad
         # merges), the same rule list_nets.net_class_memberships applies.
-        for nid, name in self.net_names.items():
-            cand = set(assignments.get(name, []))
-            for pat, cname in patterns:
-                if not pat:
-                    continue
+        _lit_pat_map: Dict[str, List[str]] = {}
+        _glob_pats = []
+        for pat, cname in patterns:
+            if not pat:
+                continue
+            if '*' in pat or '?' in pat or '[' in pat:
                 try:
-                    if fnmatch.fnmatchcase(name, pat):
-                        cand.add(cname)
+                    _glob_pats.append((re.compile(fnmatch.translate(pat)).match, cname))
                 except Exception:                              # noqa: BLE001
                     pass
+            else:
+                _lit_pat_map.setdefault(pat, []).append(cname)
+        for nid, name in self.net_names.items():
+            cand = set(assignments.get(name, []))
+            _lits = _lit_pat_map.get(name)
+            if _lits:
+                cand.update(_lits)
+            for _mfn, cname in _glob_pats:
+                if _mfn(name):
+                    cand.add(cname)
             cand = {c for c in cand if c in self.classes or c == 'Default'}
             if cand:
                 self.memberships[nid] = frozenset(cand)

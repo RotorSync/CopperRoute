@@ -1214,8 +1214,8 @@ def _fab_floor_disclosure(output_pcb: str, rules_before: dict, proj: dict,
             # `objects` is {rule key: [object sizes, mm]}. The live-board twin
             # passes it, measured off pcbnew's own objects; the file writers
             # measure the board they just wrote.
-            from kicad_parser import parse_kicad_pcb
-            pcb = parse_kicad_pcb(output_pcb)
+            from kicad_parser import parse_kicad_pcb_readonly
+            pcb = parse_kicad_pcb_readonly(output_pcb)
             objects = {
                 # Graphic copper is a shape, not a track (#908, #337) -- the
                 # same exclusion `scan_board_minima` makes below. Counting a
@@ -1272,8 +1272,8 @@ def scan_board_minima(pcb_path: str):
     if not os.path.isfile(pcb_path):
         return {}
     try:
-        from kicad_parser import parse_kicad_pcb
-        pcb = parse_kicad_pcb(pcb_path)
+        from kicad_parser import parse_kicad_pcb_readonly
+        pcb = parse_kicad_pcb_readonly(pcb_path)
     except Exception as e:  # pragma: no cover - parser is robust, but stay safe
         print(f"warning: could not scan board minima ({e})", file=sys.stderr)
         return {}

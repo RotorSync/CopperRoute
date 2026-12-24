@@ -1874,19 +1874,36 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
     # per-call subsets just index the dict. The vectorized retire test below
     # runs the same float64 ops elementwise, so decisions are bit-identical
     # to the scalar genexpr it replaces.
+    _chip_nids_memo = getattr(pcb_data, '_chip_nids_memo', None)
+    if _chip_nids_memo is None:
+        _chip_nids_memo = pcb_data._chip_nids_memo = {}
+    _chip_nids = _chip_nids_memo.get(_rk)
+    if _chip_nids is None:
+        _chip_nids = _chip_nids_memo[_rk] = frozenset(
+            pad.net_id for ref in chip_refs for pad in pcb_data.footprints[ref].pads if pad.net_id
+        )
     _epoch = getattr(pcb_data, '_copper_epoch', 0)
     _apm = getattr(pcb_data, '_attach_pts_memo', None)
-    if _apm is None or _apm[0] != _epoch:
+    if _apm is None or _apm[0] != _epoch or _apm[2] != _rk:
         _raw: dict = {}
         for seg in pcb_data.segments:
-            _raw.setdefault(seg.net_id, []).append((seg.start_x, seg.start_y))
-            _raw[seg.net_id].append((seg.end_x, seg.end_y))
+            sn = seg.net_id
+            if sn in _chip_nids:
+                lst = _raw.get(sn)
+                if lst is None:
+                    _raw[sn] = [(seg.start_x, seg.start_y), (seg.end_x, seg.end_y)]
+                else:
+                    lst.append((seg.start_x, seg.start_y))
+                    lst.append((seg.end_x, seg.end_y))
         for via in pcb_data.vias:
-            _raw.setdefault(via.net_id, []).append((via.x, via.y))
-        _apm = pcb_data._attach_pts_memo = (
-            _epoch,
-            {nid: _np.array(pts, dtype=_np.float64)
-             for nid, pts in _raw.items()})
+            vn = via.net_id
+            if vn in _chip_nids:
+                lst = _raw.get(vn)
+                if lst is None:
+                    _raw[vn] = [(via.x, via.y)]
+                else:
+                    lst.append((via.x, via.y))
+        _apm = pcb_data._attach_pts_memo = (_epoch, _raw, _rk)
     attach_points = _apm[1]
 
     chip_pads = []
@@ -1911,10 +1928,22 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
                 reach = max(pad.size_x, pad.size_y) / 2.0 + 0.05
                 reach_sq = reach * reach
                 px, py = pad.global_x, pad.global_y
-                dx = pts[:, 0] - px
-                dy = pts[:, 1] - py
-                if bool((dx * dx + dy * dy <= reach_sq).any()):
-                    continue
+                if isinstance(pts, list):
+                    if len(pts) >= 32:
+                        pts = _np.array(pts, dtype=_np.float64)
+                        attach_points[pad.net_id] = pts
+                        dx = pts[:, 0] - px
+                        dy = pts[:, 1] - py
+                        if bool((dx * dx + dy * dy <= reach_sq).any()):
+                            continue
+                    else:
+                        if any((ax - px) * (ax - px) + (ay - py) * (ay - py) <= reach_sq for ax, ay in pts):
+                            continue
+                else:
+                    dx = pts[:, 0] - px
+                    dy = pts[:, 1] - py
+                    if bool((dx * dx + dy * dy <= reach_sq).any()):
+                        continue
             chip_pads.append((pad.global_x, pad.global_y, pad_layer))
 
     return chip_pads

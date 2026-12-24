@@ -390,8 +390,8 @@ def tightest_true_bga_info(pcb_path):
     """Parse ``pcb_path`` and return ``(pitch_mm, ball_mm, ref, footprint_name)``
     for its tightest genuine BGA array, or ``None``."""
     try:
-        from kicad_parser import parse_kicad_pcb
-        pcb = parse_kicad_pcb(pcb_path)
+        from kicad_parser import parse_kicad_pcb_readonly
+        pcb = parse_kicad_pcb_readonly(pcb_path)
         return _tightest_true_bga_array(pcb)
     except Exception:
         return None
@@ -426,8 +426,8 @@ def fine_pitch_track_ceiling(pcb_path, clearance, fab_min_track):
     interior-ball BGA validation as :func:`fine_pitch_via_ceiling`.
     """
     try:
-        from kicad_parser import parse_kicad_pcb
-        pcb = parse_kicad_pcb(pcb_path)
+        from kicad_parser import parse_kicad_pcb_readonly
+        pcb = parse_kicad_pcb_readonly(pcb_path)
     except Exception:
         return None
     try:
@@ -840,6 +840,19 @@ def net_class_memberships(pcb_path, nets, design_rules=None):
     assignments = dr.get('assignments') or {}
     patterns = dr.get('patterns') or []
     out = {}
+    import re as _ln_re
+    _lit_pat_map = {}
+    _glob_pats = []
+    for pat, cname in patterns:
+        if not pat:
+            continue  # empty pattern = the Default catch-all
+        if '*' in pat or '?' in pat or '[' in pat:
+            try:
+                _glob_pats.append((_ln_re.compile(fnmatch.translate(pat)).match, cname))
+            except Exception:
+                pass
+        else:
+            _lit_pat_map.setdefault(pat, []).append(cname)
     for nid, name in nets.items():
         if not name:
             continue
@@ -847,14 +860,12 @@ def net_class_memberships(pcb_path, nets, design_rules=None):
         a = assignments.get(name)
         if a:
             cand.add(a)
-        for pat, cname in patterns:
-            if not pat:
-                continue  # empty pattern = the Default catch-all
-            try:
-                if fnmatch.fnmatchcase(name, pat):
-                    cand.add(cname)
-            except Exception:
-                pass
+        _lits = _lit_pat_map.get(name)
+        if _lits:
+            cand.update(_lits)
+        for _mfn, cname in _glob_pats:
+            if _mfn(name):
+                cand.add(cname)
         if cand:
             out[nid] = cand
     return out

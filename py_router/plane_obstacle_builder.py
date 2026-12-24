@@ -513,27 +513,39 @@ def build_via_obstacle_map(
     # snapped cell) so diagonally off-grid vias cannot under-block by up to
     # grid_step/sqrt(2) - grid_step/2. Mirrors precompute_via_placement_obstacles
     # cell-for-cell so SharedViaMaps reference counting stays exact.
-    _via_via_chunks = []
-    for via in pcb_data.vias:
-        _clr = (config.clearance if via.net_id == exclude_net_id
-                else config.obstacle_clearance(via.net_id))
-        _clr = config.stack_clearance(_clr)  # #498: barrels meet on every layer
-        gx, gy = coord.to_grid(via.x, via.y)
-        r_mm = via.size / 2 + config.via_size / 2 + _clr + grid_cushion
-        rg = coord.to_grid_dist_safe(r_mm) + 1
-        r_sq = (r_mm - GRID_TIE_EPS) ** 2
-        off = np.arange(-rg, rg + 1, dtype=np.int32)
-        exg, eyg = np.meshgrid(off, off, indexing="ij")
-        ddx = (gx + exg) * config.grid_step - via.x
-        ddy = (gy + eyg) * config.grid_step - via.y
-        mask = (ddx * ddx + ddy * ddy) <= r_sq
-        if mask.any():
-            _via_via_chunks.append(
-                np.column_stack([(gx + exg)[mask], (gy + eyg)[mask]]).astype(np.int32))
-    if _via_via_chunks:
-        _vv_all = (np.concatenate(_via_via_chunks) if len(_via_via_chunks) > 1
-                   else _via_via_chunks[0])
-        obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vv_all, dtype=np.int32))
+    if hasattr(obstacles, "stamp_plane_vias_exact"):
+        _half_cfg_via = config.via_size / 2
+        _v_xyr = [
+            (via.x, via.y,
+             via.size / 2 + _half_cfg_via + config.stack_clearance(
+                 config.clearance if via.net_id == exclude_net_id
+                 else config.obstacle_clearance(via.net_id)) + grid_cushion)
+            for via in pcb_data.vias
+        ]
+        if _v_xyr:
+            obstacles.stamp_plane_vias_exact(_v_xyr, config.grid_step, GRID_TIE_EPS)
+    else:
+        _via_via_chunks = []
+        for via in pcb_data.vias:
+            _clr = (config.clearance if via.net_id == exclude_net_id
+                    else config.obstacle_clearance(via.net_id))
+            _clr = config.stack_clearance(_clr)
+            gx, gy = coord.to_grid(via.x, via.y)
+            r_mm = via.size / 2 + config.via_size / 2 + _clr + grid_cushion
+            rg = coord.to_grid_dist_safe(r_mm) + 1
+            r_sq = (r_mm - GRID_TIE_EPS) ** 2
+            off = np.arange(-rg, rg + 1, dtype=np.int32)
+            exg, eyg = np.meshgrid(off, off, indexing="ij")
+            ddx = (gx + exg) * config.grid_step - via.x
+            ddy = (gy + eyg) * config.grid_step - via.y
+            mask = (ddx * ddx + ddy * ddy) <= r_sq
+            if mask.any():
+                _via_via_chunks.append(
+                    np.column_stack([(gx + exg)[mask], (gy + eyg)[mask]]).astype(np.int32))
+        if _via_via_chunks:
+            _vv_all = (np.concatenate(_via_via_chunks) if len(_via_via_chunks) > 1
+                       else _via_via_chunks[0])
+            obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vv_all, dtype=np.int32))
     if verbose:
         print(f"  Vias: {len(pcb_data.vias)} vias in {time.time() - t0:.2f}s")
 
@@ -541,42 +553,51 @@ def build_via_obstacle_map(
     # Since vias span all layers, we must check segments on all copper layers, not just config.layers
     t0 = time.time()
     seg_count = 0
-    _seg_via_arrs = []
-    for seg in pcb_data.segments:
-        if seg.net_id == exclude_net_id:
-            continue
-        # Include any copper layer (*.Cu)
-        if not seg.layer.endswith('.Cu'):
-            continue
-        # Use actual segment width for clearance calculation (not config.track_width)
-        # Include grid cushion for discretization; price the segment's net at its
-        # netclass clearance (#434 cross-class).
-        seg_expansion_mm = (config.via_size / 2 + seg.width / 2
-                            + config.layer_clearance(  # #498: meet on seg.layer
-                                seg.layer, config.obstacle_clearance(seg.net_id))
-                            + grid_cushion)
-        # FFI batching (2026-08-14): accumulate the memoized capsule arrays
-        # and stamp once after the loop -- concatenation preserves the exact
-        # row multiset/order and the batch inserts commute, so the map state
-        # is byte-identical to the per-segment calls this replaces.
-        # #815: SPAN form. Measured on glasgow_revC this single line was
-        # 2,698,062 of 7,585,865 capsule calls (35.6%) -- the largest consumer
-        # in the whole router, and all of it landing in the CELL memo, which
-        # sat pinned at 101% of its budget with 97% of its misses being
-        # evictions. Spans are 5.2x denser for identical membership, and Rust
-        # expands them. Pure accumulate-then-stamp: no removal twin and no
-        # cell iteration, so nothing here has to balance.
-        _va = segment_blocked_spans(seg.start_x, seg.start_y,
-                                    seg.end_x, seg.end_y,
-                                    seg_expansion_mm, coord.grid_step)
-        if len(_va):
-            _seg_via_arrs.append(_va)
-        seg_count += 1
-    if _seg_via_arrs:
-        _vall = (np.concatenate(_seg_via_arrs) if len(_seg_via_arrs) > 1
-                 else _seg_via_arrs[0])
-        obstacles.add_blocked_via_spans_batch(
-            np.ascontiguousarray(_vall.astype(np.int32)))
+    if hasattr(obstacles, "stamp_plane_seg_capsules_via_direct"):
+        _obs_clr = config.obstacle_clearance
+        _lay_clr = config.layer_clearance
+        _has_lc = bool(getattr(config, "layer_clearances", None))
+        _has_nc = bool(getattr(config, "net_clearances", None))
+        _ncf = getattr(config, "net_clearance_floor", None)
+        _base_c = max(_ncf, config.clearance) if _ncf is not None else config.clearance
+        _v_half = config.via_size / 2
+        if not _has_lc and not _has_nc:
+            _s_xyr = [
+                (s.start_x, s.start_y, s.end_x, s.end_y,
+                 _v_half + s.width / 2 + _base_c + grid_cushion)
+                for s in pcb_data.segments
+                if s.net_id != exclude_net_id and s.layer.endswith(".Cu")
+            ]
+        else:
+            _s_xyr = [
+                (s.start_x, s.start_y, s.end_x, s.end_y,
+                 _v_half + s.width / 2 + _lay_clr(s.layer, _obs_clr(s.net_id)) + grid_cushion)
+                for s in pcb_data.segments
+                if s.net_id != exclude_net_id and s.layer.endswith(".Cu")
+            ]
+        seg_count = len(_s_xyr)
+        if _s_xyr:
+            obstacles.stamp_plane_seg_capsules_via_direct(_s_xyr, coord.grid_step, GRID_TIE_EPS)
+    else:
+        _seg_via_arrs = []
+        for seg in pcb_data.segments:
+            if seg.net_id == exclude_net_id or not seg.layer.endswith(".Cu"):
+                continue
+            seg_expansion_mm = (config.via_size / 2 + seg.width / 2
+                                + config.layer_clearance(
+                                    seg.layer, config.obstacle_clearance(seg.net_id))
+                                + grid_cushion)
+            _va = segment_blocked_spans(seg.start_x, seg.start_y,
+                                        seg.end_x, seg.end_y,
+                                        seg_expansion_mm, coord.grid_step)
+            if len(_va):
+                _seg_via_arrs.append(_va)
+            seg_count += 1
+        if _seg_via_arrs:
+            _vall = (np.concatenate(_seg_via_arrs) if len(_seg_via_arrs) > 1
+                     else _seg_via_arrs[0])
+            obstacles.add_blocked_via_spans_batch(
+                np.ascontiguousarray(_vall.astype(np.int32)))
     # #1545: a filled graphic's interior; a via spans the stack, so a shape
     # on any copper layer blocks it.
     for _layer, _runs in _foreign_filled_graphic_interiors(
@@ -589,14 +610,61 @@ def build_via_obstacle_map(
     # Add pads as obstacles (excluding target net pads, unless same_net_pad_clearance >= 0)
     t0 = time.time()
     pad_count = 0
-    for net_id, pads in pcb_data.pads_by_net.items():
-        is_target_net = (net_id == exclude_net_id)
-        if is_target_net and same_net_pad_clearance < 0:
-            continue
-        pad_clearance = same_net_pad_clearance if is_target_net else None
-        for pad in pads:
-            _add_pad_via_obstacle(obstacles, pad, coord, config, clearance_override=pad_clearance)
-            pad_count += 1
+    if hasattr(obstacles, "stamp_plane_pads_exact"):
+        _rust_pads = []
+        _gstep = config.grid_step
+        _v_half_p = config.via_size / 2
+        _half_gs = _gstep / 2
+        _has_lc_p = bool(getattr(config, "layer_clearances", None))
+        _to_grid = coord.to_grid
+        for net_id, pads in pcb_data.pads_by_net.items():
+            is_target_net = (net_id == exclude_net_id)
+            if is_target_net and same_net_pad_clearance < 0:
+                continue
+            pad_clearance = same_net_pad_clearance if is_target_net else None
+            _base_net_clr = (pad_clearance if pad_clearance is not None
+                             else config.obstacle_clearance(net_id))
+            for pad in pads:
+                pad_count += 1
+                clr = _base_net_clr
+                if pad_clearance is None:
+                    if _has_lc_p:
+                        _pls = [l for l in (pad.layers or ()) if l.endswith(".Cu") and l != "*.Cu"]
+                        if "*.Cu" in (pad.layers or ()) or not _pls:
+                            clr = config.stack_clearance(clr)
+                        else:
+                            clr = max(config.layer_clearance(l, clr) for l in _pls)
+                    clr = config.pad_override_clearance(clr, pad)
+                margin = _v_half_p + clr + _half_gs
+                if getattr(pad, "polygons", None):
+                    _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode=True)
+                    continue
+                gx, gy = _to_grid(pad.global_x, pad.global_y)
+                hw = pad.size_x / 2
+                hh = pad.size_y / 2
+                sh = pad.shape
+                if sh == "circle" or sh == "oval":
+                    cr = hw if hw < hh else hh
+                elif sh == "roundrect":
+                    cr = (pad.roundrect_rratio or 0.0) * (pad.size_x if pad.size_x < pad.size_y else pad.size_y)
+                else:
+                    cr = 0.0
+                _rust_pads.append((
+                    gx, gy, hw, hh, margin, cr,
+                    round(pad.global_x - gx * _gstep, 9), round(pad.global_y - gy * _gstep, 9),
+                    (pad.rect_rotation or 0.0),
+                ))
+        if _rust_pads:
+            obstacles.stamp_plane_pads_exact(_rust_pads, _gstep, None)
+    else:
+        for net_id, pads in pcb_data.pads_by_net.items():
+            is_target_net = (net_id == exclude_net_id)
+            if is_target_net and same_net_pad_clearance < 0:
+                continue
+            pad_clearance = same_net_pad_clearance if is_target_net else None
+            for pad in pads:
+                _add_pad_via_obstacle(obstacles, pad, coord, config, clearance_override=pad_clearance)
+                pad_count += 1
     # #962: the target net's solder-paste OPENINGS, at the same clearance its
     # pads get. The pad loop above sees the declared pad; the opening can be
     # larger (esp_prog U2's F.Paste tab around an F.Cu-only pad 2) and a tap
@@ -1304,21 +1372,32 @@ def build_routing_obstacle_map(
                     # Vectorized (bit-identical twin + batch), mirroring route.py's
                     # obstacle builder; the plane routing map had kept the scalar
                     # per-cell loop (#225).
-                    cells = pad_blocked_cells_array(gx, gy, half_width, half_height, margin,
-                                                    config.grid_step, corner_radius,
-                                                    off_x=pad.global_x - gx * coord.grid_step,
-                                                    off_y=pad.global_y - gy * coord.grid_step,
-                                                    rotation_deg=pad.rect_rotation)
-                    if len(cells):
-                        _pad_cell_arrs.append(cells)
+                    if hasattr(obstacles, "stamp_plane_pads_exact"):
+                        _pad_cell_arrs.append((
+                            gx, gy, half_width, half_height, margin, corner_radius,
+                            round(pad.global_x - gx * coord.grid_step, 9),
+                            round(pad.global_y - gy * coord.grid_step, 9),
+                            (pad.rect_rotation or 0.0),
+                        ))
+                    else:
+                        cells = pad_blocked_cells_array(gx, gy, half_width, half_height, margin,
+                                                        config.grid_step, corner_radius,
+                                                        off_x=pad.global_x - gx * coord.grid_step,
+                                                        off_y=pad.global_y - gy * coord.grid_step,
+                                                        rotation_deg=pad.rect_rotation)
+                        if len(cells):
+                            _pad_cell_arrs.append(cells)
                     pad_count += 1
     if _pad_cell_arrs:
-        _pall = (np.concatenate(_pad_cell_arrs) if len(_pad_cell_arrs) > 1
-                 else _pad_cell_arrs[0])
-        _rows = np.empty((len(_pall), 3), dtype=np.int32)
-        _rows[:, :2] = _pall
-        _rows[:, 2] = layer_idx
-        obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
+        if hasattr(obstacles, "stamp_plane_pads_exact"):
+            obstacles.stamp_plane_pads_exact(_pad_cell_arrs, config.grid_step, layer_idx)
+        else:
+            _pall = (np.concatenate(_pad_cell_arrs) if len(_pad_cell_arrs) > 1
+                     else _pad_cell_arrs[0])
+            _rows = np.empty((len(_pall), 3), dtype=np.int32)
+            _rows[:, :2] = _pall
+            _rows[:, 2] = layer_idx
+            obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
     if verbose:
         print(f"  Pads: {pad_count} pads in {time.time() - t0:.2f}s")
 
@@ -1326,40 +1405,43 @@ def build_routing_obstacle_map(
     # Use actual segment width for proper clearance calculation
     t0 = time.time()
     seg_count = 0
-    _seg_cell_arrs = []
-    for seg in pcb_data.segments:
-        if seg.net_id == exclude_net_id:
-            continue
-        if seg.layer != route_layer:
-            continue
-        # Clearance needed: our track half-width + existing segment half-width + clearance.
-        # The exact capsule keep-out measures from the real segment, so the blocked
-        # halo matches the true clearance envelope without the grid-rounding that used
-        # to leave connection traces within clearance of signal copper (#146/#173).
-        # #498 layer rule (#434 cross-class), then the #735 track-to-track
-        # rule (#1135): the route is a track, and so is this segment
-        seg_expansion_mm = (route_track_w / 2 + seg.width / 2
-                            + config.track_obstacle_clearance(
-                                seg.net_id, config.layer_clearance(
-                                    route_layer,
-                                    config.obstacle_clearance(seg.net_id))))
-        # FFI batching (2026-08-14): same pattern as the via loop above --
-        # accumulate, then one Rust call for the whole (single-layer) set.
-        # #815: SPAN form (789,803 calls / 10.4% on glasgow_revC). Same
-        # accumulate-then-stamp shape as the via loop above.
-        _ca = segment_blocked_spans(seg.start_x, seg.start_y,
-                                    seg.end_x, seg.end_y,
-                                    seg_expansion_mm, coord.grid_step)
-        if len(_ca):
-            _seg_cell_arrs.append(_ca)
-        seg_count += 1
-    if _seg_cell_arrs:
-        _call = (np.concatenate(_seg_cell_arrs) if len(_seg_cell_arrs) > 1
-                 else _seg_cell_arrs[0])
-        _rows = np.empty((len(_call), 4), dtype=np.int32)
-        _rows[:, :3] = _call
-        _rows[:, 3] = layer_idx
-        obstacles.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
+    if hasattr(obstacles, "stamp_plane_seg_capsules_layer_direct"):
+        _tw_half = route_track_w / 2
+        _s_xyr = [
+            (s.start_x, s.start_y, s.end_x, s.end_y,
+             _tw_half + s.width / 2 + config.track_obstacle_clearance(
+                 s.net_id, config.layer_clearance(
+                     route_layer, config.obstacle_clearance(s.net_id))))
+            for s in pcb_data.segments
+            if s.net_id != exclude_net_id and s.layer == route_layer
+        ]
+        seg_count = len(_s_xyr)
+        if _s_xyr:
+            obstacles.stamp_plane_seg_capsules_layer_direct(
+                _s_xyr, coord.grid_step, GRID_TIE_EPS, layer_idx)
+    else:
+        _seg_cell_arrs = []
+        for seg in pcb_data.segments:
+            if seg.net_id == exclude_net_id or seg.layer != route_layer:
+                continue
+            seg_expansion_mm = (route_track_w / 2 + seg.width / 2
+                                + config.track_obstacle_clearance(
+                                    seg.net_id, config.layer_clearance(
+                                        route_layer,
+                                        config.obstacle_clearance(seg.net_id))))
+            _ca = segment_blocked_spans(seg.start_x, seg.start_y,
+                                        seg.end_x, seg.end_y,
+                                        seg_expansion_mm, coord.grid_step)
+            if len(_ca):
+                _seg_cell_arrs.append(_ca)
+            seg_count += 1
+        if _seg_cell_arrs:
+            _call = (np.concatenate(_seg_cell_arrs) if len(_seg_cell_arrs) > 1
+                     else _seg_cell_arrs[0])
+            _rows = np.empty((len(_call), 4), dtype=np.int32)
+            _rows[:, :3] = _call
+            _rows[:, 3] = layer_idx
+            obstacles.add_blocked_cell_spans_batch(np.ascontiguousarray(_rows))
     # #1545: a filled graphic's interior on this layer.
     from obstacle_map import _interior_run_rows
     for _layer, _runs in _foreign_filled_graphic_interiors(

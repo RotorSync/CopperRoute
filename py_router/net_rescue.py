@@ -852,7 +852,7 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
         for k in [k for k in cache if k[2] != epoch]:
             del cache[k]
         cache[key] = entry
-        while len(cache) > 4:
+        while len(cache) > 12:
             cache.popitem(last=False)
     else:
         cache.move_to_end(key)
@@ -1954,9 +1954,51 @@ def _find_cap_relocation(pcb_data, fp, extra_avoid_vias, extra_avoid_segs,
         r += step
     cands.sort(key=lambda c: c[0])
 
+    # Pre-filter segments, vias, and foreign pads ONCE to the footprint's
+    # reachable bounding box (eliminates O(cands * full_board) scans).
+    _fp_pad_xs = [p.global_x for p in fp.pads] or [fp.x]
+    _fp_pad_ys = [p.global_y for p in fp.pads] or [fp.y]
+    _fp_pad_max_h = max((max(p.size_x, p.size_y) * 0.5 for p in fp.pads), default=1.0)
+    _max_c_est = config.max_pair_clearance(clearance) if (config is not None and hasattr(config, 'max_pair_clearance')) else clearance
+    _max_c_est = max(_max_c_est, 1.0)
+    _reach_m = max_disp + _fp_pad_max_h + _max_c_est + 2.0
+    _bx0 = min(_fp_pad_xs) - _reach_m
+    _bx1 = max(_fp_pad_xs) + _reach_m
+    _by0 = min(_fp_pad_ys) - _reach_m
+    _by1 = max(_fp_pad_ys) + _reach_m
+    _fp_layers = {l for p in fp.pads for l in (p.layers or ())}
+    _fp_has_th = any(bool(p.drill and p.drill > 0) for p in fp.pads)
+
+    _all_segs = list(pcb_data.segments)
+    if extra_avoid_segs:
+        _all_segs.extend(extra_avoid_segs)
+    _near_segs = [
+        s for s in _all_segs
+        if (_fp_has_th or s.layer in _fp_layers)
+        and (max(s.start_x, s.end_x) + s.width * 0.5 >= _bx0)
+        and (min(s.start_x, s.end_x) - s.width * 0.5 <= _bx1)
+        and (max(s.start_y, s.end_y) + s.width * 0.5 >= _by0)
+        and (min(s.start_y, s.end_y) - s.width * 0.5 <= _by1)
+    ]
+    _all_vias = list(pcb_data.vias)
+    if extra_avoid_vias:
+        _all_vias.extend(extra_avoid_vias)
+    _near_vias = [
+        v for v in _all_vias
+        if (_bx0 - v.size * 0.5 <= v.x <= _bx1 + v.size * 0.5)
+        and (_by0 - v.size * 0.5 <= v.y <= _by1 + v.size * 0.5)
+    ]
+    _near_fp_pads = [
+        p2 for fp2 in pcb_data.footprints.values()
+        if fp2.reference != fp.reference
+        for p2 in fp2.pads
+        if (_bx0 - p2.size_x * 0.5 <= p2.global_x <= _bx1 + p2.size_x * 0.5)
+        and (_by0 - p2.size_y * 0.5 <= p2.global_y <= _by1 + p2.size_y * 0.5)
+    ]
+
     def _pad_ok(px, py, pad):
         half = max(pad.size_x, pad.size_y) / 2.0
-        for s in pcb_data.segments + list(extra_avoid_segs or []):
+        for s in _near_segs:
             if s.net_id in own_ids and s.net_id == pad.net_id:
                 continue
             if s.layer not in pad.layers and not (pad.drill and pad.drill > 0):
@@ -1964,29 +2006,26 @@ def _find_cap_relocation(pcb_data, fp, extra_avoid_vias, extra_avoid_segs,
             if _p2s(px, py, s.start_x, s.start_y, s.end_x, s.end_y) \
                     < half + s.width / 2.0 + _clr(pad, s.net_id, s.layer):
                 return False
-        for v in list(pcb_data.vias) + list(extra_avoid_vias or []):
+        for v in _near_vias:
             if v.net_id == pad.net_id:
                 continue
             if _m.hypot(v.x - px, v.y - py) < \
                     half + v.size / 2.0 + _clr(pad, v.net_id):
                 return False
-        for fp2 in pcb_data.footprints.values():
-            if fp2.reference == fp.reference:
+        for p2 in _near_fp_pads:
+            if p2.net_id == pad.net_id and p2.net_id != 0 \
+                    and not (p2.drill and p2.drill > 0):
                 continue
-            for p2 in fp2.pads:
-                if p2.net_id == pad.net_id and p2.net_id != 0 \
-                        and not (p2.drill and p2.drill > 0):
-                    continue
-                # Axis-aligned rect-rect gap (a circumscribed-radius test
-                # over-blocks the whole under-BGA decap field: two 0.46mm
-                # pads at 0.5mm pitch read as grazing when 0.24mm apart).
-                _gx = abs(p2.global_x - px) - (p2.size_x + pad.size_x) / 2.0
-                _gy = abs(p2.global_y - py) - (p2.size_y + pad.size_y) / 2.0
-                # a same-net (through-hole) pad keeps the flat value
-                _c2 = (clearance if p2.net_id == pad.net_id and p2.net_id
-                       else _clr(pad, p2.net_id, other_pad=p2))
-                if _m.hypot(max(_gx, 0.0), max(_gy, 0.0)) < _c2:
-                    return False
+            # Axis-aligned rect-rect gap (a circumscribed-radius test
+            # over-blocks the whole under-BGA decap field: two 0.46mm
+            # pads at 0.5mm pitch read as grazing when 0.24mm apart).
+            _gx = abs(p2.global_x - px) - (p2.size_x + pad.size_x) / 2.0
+            _gy = abs(p2.global_y - py) - (p2.size_y + pad.size_y) / 2.0
+            # a same-net (through-hole) pad keeps the flat value
+            _c2 = (clearance if p2.net_id == pad.net_id and p2.net_id
+                   else _clr(pad, p2.net_id, other_pad=p2))
+            if _m.hypot(max(_gx, 0.0), max(_gy, 0.0)) < _c2:
+                return False
         bb = pcb_data.board_info.board_bounds
         if bb and not (bb[0] + 0.55 <= px <= bb[2] - 0.55
                        and bb[1] + 0.55 <= py <= bb[3] - 0.55):

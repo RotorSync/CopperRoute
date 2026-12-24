@@ -15,6 +15,14 @@ are exempted so strong SI costs never block mandatory pin approaches.
 from __future__ import annotations
 
 import math
+try:
+    from grid_router import (
+        rasterize_slot_field_rs as _rust_rasterize_slot_field,
+        filter_own_pad_exempt_rs as _rust_filter_own_pad_exempt,
+    )
+except Exception:
+    _rust_rasterize_slot_field = None
+    _rust_filter_own_pad_exempt = None
 import os as _si_os
 import re
 from collections import defaultdict
@@ -510,6 +518,12 @@ def _filter_own_pad_exempt(arr: np.ndarray, pcb_data, config, net_id: int) -> np
     exempt_by_layer = _own_pad_exempt_layer_cells(pcb_data, config, net_id)
     if not exempt_by_layer:
         return arr
+    if _rust_filter_own_pad_exempt is not None:
+        return _rust_filter_own_pad_exempt(
+            np.ascontiguousarray(arr, dtype=np.int32),
+            [(int(lidx), np.ascontiguousarray(ex_pts, dtype=np.int32))
+             for lidx, ex_pts in exempt_by_layer.items() if len(ex_pts)],
+        )
     keep = np.ones(len(arr), dtype=bool)
     for lidx, ex_pts in exempt_by_layer.items():
         layer_idx = np.nonzero(arr[:, 0] == lidx)[0]
@@ -1526,6 +1540,39 @@ def _dynamic_ref_slot_field(pcb_data, config, cost_mm: float,
         sig_layer_arr, poured_layer_arr = cache[1]
     else:
         def _rasterize_layer_sources(dest_sources: Dict[int, List[Tuple[object, float, float]]]) -> np.ndarray:
+            if _rust_rasterize_slot_field is not None:
+                parts = []
+                for lidx in sorted(dest_sources):
+                    if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
+                        continue
+                    lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
+                    scale = max(1.0, min(lc, 6.0))
+                    by_bucket: Dict[Tuple[int, int, int], List] = defaultdict(list)
+                    for seg, rad_mm, mult in dest_sources[lidx]:
+                        hw_g = coord.to_grid_dist((seg.width or 0.0) / 2.0)
+                        r_g = max(1, int(math.ceil(rad_mm / gs)))
+                        c_g = int(round(cost_grid * mult * scale))
+                        if c_g > 0:
+                            by_bucket[(hw_g, r_g, c_g)].append(seg)
+                    offsets_list = []
+                    r_segs = []
+                    for (hw_g, r_g, c_g), slist in by_bucket.items():
+                        offsets_np = _get_proximity_offsets_np(r_g, c_g, hw_g)
+                        if len(offsets_np) == 0:
+                            continue
+                        bi = len(offsets_list)
+                        offsets_list.append([(int(r[0]), int(r[1]), int(r[2])) for r in offsets_np.tolist()])
+                        for seg in slist:
+                            gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
+                            gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
+                            r_segs.append((gx1, gy1, gx2, gy2, bi))
+                    if r_segs:
+                        part = _rust_rasterize_slot_field(int(lidx), r_segs, offsets_list, int(sample_every))
+                        if len(part):
+                            parts.append(part)
+                if not parts:
+                    return np.empty((0, 4), dtype=np.int32)
+                return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
             out_l, out_c, out_v = [], [], []
             for lidx in sorted(dest_sources):
                 if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:

@@ -832,6 +832,39 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
     return True
 
 
+try:
+    from grid_router import fast_net_cyclomatic as _rust_fast_net_cyclomatic
+except Exception:
+    _rust_fast_net_cyclomatic = None
+
+
+def _run_rust_net_cyclomatic(segs, vias, pads, tol: float) -> int:
+    lmap = {}
+    nxt = 0
+    r_segs = []
+    for s in segs:
+        ly = s.layer
+        li = lmap.get(ly)
+        if li is None:
+            li = nxt
+            lmap[ly] = li
+            nxt += 1
+        r_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, li))
+    vth = []
+    if vias:
+        for v in vias:
+            vr = (v.size if v.size else 0.6) * 0.25
+            vth.append((v.x, v.y, vr if vr > tol else tol))
+    if pads:
+        for p in pads:
+            if getattr(p, 'pad_type', '') != 'np_thru_hole' and (getattr(p, 'drill', 0.0) or 0.0) > 0:
+                _sx_p = getattr(p, 'size_x', 0.0) or 0.0
+                _sy_p = getattr(p, 'size_y', 0.0) or 0.0
+                pr = (_sx_p if _sx_p > _sy_p else _sy_p) * 0.25
+                vth.append((p.global_x, p.global_y, pr if pr > tol else tol))
+    return int(_rust_fast_net_cyclomatic(r_segs, vth, float(tol)))
+
+
 def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
     """Spatially-indexed exact twin of py_tools/check_cycles.py::net_cyclomatic()[0].
 
@@ -840,6 +873,8 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
     n_segs = len(segs)
     if not n_segs:
         return 0
+    if _rust_fast_net_cyclomatic is not None:
+        return _run_rust_net_cyclomatic(segs, vias, pads, tol)
     _floor = math.floor
     _hypot = math.hypot
 
@@ -3850,6 +3885,7 @@ def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None
     n_segs = len(segs)
     if not n_segs:
         return 0
+
     _floor = math.floor
 
     n = 2 * n_segs

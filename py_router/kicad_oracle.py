@@ -2046,11 +2046,20 @@ def oracle_reconnect(board_file: str, net_names, config,
         # clusters its fill truth reproducibly and anchors each link at the
         # true nearest approach. KICAD_LEGACY_ORACLE=1 restores kicad-cli.
         _links_from_exact = False
+        _cli648_pre = None
         if not env_knobs.LEGACY_ORACLE:
             try:
                 from kicad_exact_fill import exact_unconnected
-                links = exact_unconnected(board_file, names,
-                                          project_from=project_from)
+                if env_knobs.ORACLE_UNION and kicad_cli:
+                    import concurrent.futures as _cf_ko
+                    with _cf_ko.ThreadPoolExecutor(max_workers=2) as _ex_ko:
+                        _f_ex = _ex_ko.submit(exact_unconnected, board_file, names, project_from=project_from)
+                        _f_cl = _ex_ko.submit(kicad_unconnected, board_file, kicad_cli, timed_out=_timed_out)
+                        links = _f_ex.result()
+                        _cli648_pre = _f_cl.result()
+                else:
+                    links = exact_unconnected(board_file, names,
+                                              project_from=project_from)
                 _links_from_exact = links is not None
                 if links is not None and rnd == 0:
                     print("  KiCad-oracle recheck: deterministic exact-fill "
@@ -2077,8 +2086,9 @@ def oracle_reconnect(board_file: str, net_names, config,
         # KICAD_ORACLE_UNION=0 restores the pure exact source for A/B.
         if links is not None and _links_from_exact \
                 and env_knobs.ORACLE_UNION:
-            _cli648 = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+            _cli648 = (_cli648_pre if _cli648_pre is not None
+                       else kicad_unconnected(board_file, kicad_cli,
+                                              timed_out=_timed_out))
             if _cli648 is not None:
                 # Out-of-scope links from BOTH sources (#659 audit). The
                 # exact source's foreign links were already kept here, but

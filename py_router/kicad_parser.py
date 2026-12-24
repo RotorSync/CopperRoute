@@ -1624,8 +1624,14 @@ def pad_copper_polygons(pad, layer: Optional[str] = None) -> Optional[Sequence[S
     (e.g. ``py_placer``'s ``_PosedPad`` / ``Recorder``) never see an
     unexpected attribute lookup on analytic/custom pads.
     """
-    base_polys = getattr(pad, 'polygons', None)
-    trap_polys = None
+    if type(pad) is Pad:
+        base_polys = pad.polygons
+        if not pad.trapezoid_layer_specs and not pad.trapezoid_polygons:
+            return base_polys or None
+        trap_polys = None
+    else:
+        base_polys = getattr(pad, 'polygons', None)
+        trap_polys = None
     if type(pad) is Pad or getattr(pad, 'shape', '') == 'trapezoid':
         specs = getattr(pad, 'trapezoid_layer_specs', None)
         if specs:
@@ -2390,6 +2396,12 @@ def footprint_at_match(fp_text: str):
     return None if j < 0 else AT_NODE_RE.match(fp_text, j)
 
 
+try:
+    from grid_router import find_matching_paren_ascii_unchecked as _rust_find_matching_paren_ascii_bytes
+except Exception:
+    _rust_find_matching_paren_ascii_bytes = None
+
+
 def find_matching_paren(content: str, open_idx: int) -> int:
     """Return the index just past the ``)`` matching the ``(`` at ``open_idx``.
 
@@ -2400,11 +2412,22 @@ def find_matching_paren(content: str, open_idx: int) -> int:
     following footprints' pads (issue #113). Returns ``len(content)`` if no match
     is found.
     """
-    # Hot path for every block extraction: instead of a per-character state
-    # machine, jump between the only characters that matter (quote/parens)
-    # with C-level scans. Semantics are identical to the classic loop: a
-    # quote toggles string mode, and inside a string a quote only closes it
-    # when preceded by an even run of backslashes (\" and \\ escapes).
+    # Zero-copy Rust ASCII fast path: cache content.encode("ascii") ONCE per
+    # string id inside _PARSE_MEMO (PyO3 abi3 &str copies the whole 2MB+ buffer
+    # per call, whereas PyBytes::as_bytes is zero-copy).
+    if _rust_find_matching_paren_ascii_bytes is not None and _PARSE_MEMO is not None:
+        _ab = _PARSE_MEMO.setdefault("ascii_bytes", {})
+        _cid = id(content)
+        _raw = _ab.get(_cid)
+        if _raw is None:
+            if content.isascii():
+                _raw = content.encode("ascii")
+                _PARSE_MEMO["live"][_cid] = content
+            else:
+                _raw = False
+            _ab[_cid] = _raw
+        if _raw is not False:
+            return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
     depth = 0
     i = open_idx
     n = len(content)
@@ -7560,6 +7583,44 @@ def release_text_caches() -> None:
     _mask_pad_primitives.cache_clear()
     _footprint_blocks_by_key_cached.cache_clear()
     _footprint_edge_points_by_ref_cached.cache_clear()
+
+
+_READONLY_PARSE_CACHE: "OrderedDict[tuple, PCBData]" = OrderedDict()
+
+
+def invalidate_readonly_parse_cache(filepath: Optional[str] = None) -> None:
+    if filepath is None:
+        _READONLY_PARSE_CACHE.clear()
+        return
+    try:
+        rp = os.path.realpath(filepath)
+    except OSError:
+        _READONLY_PARSE_CACHE.clear()
+        return
+    for k in [k for k in _READONLY_PARSE_CACHE if k[0] == rp]:
+        _READONLY_PARSE_CACHE.pop(k, None)
+
+
+def parse_kicad_pcb_readonly(filepath: str, guide_layer: str = "User.1",
+                             keepout_layer: str = "User.2") -> PCBData:
+    """Parse a KiCad PCB file for strictly read-only inspection, caching the
+    parsed PCBData by ``(realpath, st_mtime_ns, st_size, guide_layer, keepout_layer)``.
+    Eliminates redundant full-file re-parses during pre-flight BGA / floor / DRC scans."""
+    try:
+        rp = os.path.realpath(filepath)
+        st = os.stat(rp)
+        key = (rp, st.st_ino, st.st_mtime_ns, st.st_size, guide_layer, keepout_layer)
+    except OSError:
+        return parse_kicad_pcb(filepath, guide_layer=guide_layer, keepout_layer=keepout_layer)
+    hit = _READONLY_PARSE_CACHE.get(key)
+    if hit is not None:
+        _READONLY_PARSE_CACHE.move_to_end(key)
+        return hit
+    pcb = parse_kicad_pcb(filepath, guide_layer=guide_layer, keepout_layer=keepout_layer)
+    _READONLY_PARSE_CACHE[key] = pcb
+    while len(_READONLY_PARSE_CACHE) > 4:
+        _READONLY_PARSE_CACHE.popitem(last=False)
+    return pcb
 
 
 def parse_kicad_pcb(filepath: str, guide_layer: str = "User.1",

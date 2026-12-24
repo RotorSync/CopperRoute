@@ -8428,134 +8428,17 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return _pts_to_segs(wpts, w, L_dst, net_id)
 
         gpath = None
+        _om_local_2d = None
 
-        # Fast Rust span-rasterized 1-layer A* backend (avoids per-segment 2D NumPy grids)
+        # Fast Rust span-rasterized 1-layer A* backend (single bulk FFI call)
         if use_rust and _RustLocalOM is not None and _RustLocalGR is not None and _rust_capsule_spans is not None:
             try:
                 om = _RustLocalOM(1)
-                span_parts = []
-                # 1-cell border fence around [0..nx-1, 0..ny-1] as compact column spans
-                xs_f = np.arange(0, nx, dtype=np.int32)
-                top_sp = np.empty((nx, 3), dtype=np.int32)
-                top_sp[:, 0] = xs_f
-                top_sp[:, 1] = -1
-                top_sp[:, 2] = -1
-                bot_sp = np.empty((nx, 3), dtype=np.int32)
-                bot_sp[:, 0] = xs_f
-                bot_sp[:, 1] = ny
-                bot_sp[:, 2] = ny
-                side_sp = np.array([[-1, -1, ny], [nx, -1, ny]], dtype=np.int32)
-                span_parts.append(top_sp)
-                span_parts.append(bot_sp)
-                span_parts.append(side_sp)
-
-                _MAX_CAPSULE_CELLS = 500000
-                _oversized_mask = None
-                _gx_c = None
-                _gy_c = None
-                _raw_caps_parts = []
-
-                for vx, vy, r in loc_vias:
-                    if r <= 1e-6:
-                        continue
-                    _est_v = ((2.0 * r) * inv_step + 2.0) ** 2
-                    if _est_v > _MAX_CAPSULE_CELLS:
-                        if _oversized_mask is None:
-                            _oversized_mask = np.zeros((nx, ny), dtype=bool)
-                            _gx_c = x0 + np.arange(nx, dtype=np.float64) * step
-                            _gy_c = y0 + np.arange(ny, dtype=np.float64) * step
-                        ix0 = max(0, int(math.floor((vx - r - x0) * inv_step)))
-                        ix1 = min(nx, int(math.ceil((vx + r - x0) * inv_step)) + 1)
-                        iy0 = max(0, int(math.floor((vy - r - y0) * inv_step)))
-                        iy1 = min(ny, int(math.ceil((vy + r - y0) * inv_step)) + 1)
-                        if ix0 < ix1 and iy0 < iy1:
-                            dx_v = _gx_c[ix0:ix1] - vx
-                            dy_v = _gy_c[iy0:iy1] - vy
-                            _oversized_mask[ix0:ix1, iy0:iy1] |= (dx_v[:, None] * dx_v[:, None] + dy_v[None, :] * dy_v[None, :]) < (r * r)
-                    else:
-                        sp = _rust_capsule_spans(vx - x0, vy - y0, vx - x0, vy - y0, r, step, 1e-9)
-                        if len(sp):
-                            _raw_caps_parts.append(sp)
-
-                for cx, cy, rx, ry in loc_pads:
-                    # Exact strict inequality abs(x0 + gx*step - cx) < rx (bit-exact with legacy NumPy)
-                    ix0 = max(0, int(math.floor((cx - rx - x0) * inv_step)))
-                    ix1 = min(nx - 1, int(math.ceil((cx + rx - x0) * inv_step)))
-                    while ix0 <= ix1 and abs((x0 + ix0 * step) - cx) >= rx:
-                        ix0 += 1
-                    while ix1 >= ix0 and abs((x0 + ix1 * step) - cx) >= rx:
-                        ix1 -= 1
-                    iy0 = max(0, int(math.floor((cy - ry - y0) * inv_step)))
-                    iy1 = min(ny - 1, int(math.ceil((cy + ry - y0) * inv_step)))
-                    while iy0 <= iy1 and abs((y0 + iy0 * step) - cy) >= ry:
-                        iy0 += 1
-                    while iy1 >= iy0 and abs((y0 + iy1 * step) - cy) >= ry:
-                        iy1 -= 1
-                    if ix0 <= ix1 and iy0 <= iy1:
-                        c_cnt = ix1 - ix0 + 1
-                        psp = np.empty((c_cnt, 3), dtype=np.int32)
-                        psp[:, 0] = np.arange(ix0, ix1 + 1, dtype=np.int32)
-                        psp[:, 1] = iy0
-                        psp[:, 2] = iy1
-                        span_parts.append(psp)
-
-                for ax, ay, bx, by, r in loc_segs:
-                    if r <= 1e-6:
-                        continue
-                    _est_w = (abs(bx - ax) + 2.0 * r) * inv_step + 2.0
-                    _est_h = (abs(by - ay) + 2.0 * r) * inv_step + 2.0
-                    if _est_w * _est_h > _MAX_CAPSULE_CELLS:
-                        if _oversized_mask is None:
-                            _oversized_mask = np.zeros((nx, ny), dtype=bool)
-                            _gx_c = x0 + np.arange(nx, dtype=np.float64) * step
-                            _gy_c = y0 + np.arange(ny, dtype=np.float64) * step
-                        ix0 = max(0, int(math.floor((min(ax, bx) - r - x0) * inv_step)))
-                        ix1 = min(nx, int(math.ceil((max(ax, bx) + r - x0) * inv_step)) + 1)
-                        iy0 = max(0, int(math.floor((min(ay, by) - r - y0) * inv_step)))
-                        iy1 = min(ny, int(math.ceil((max(ay, by) + r - y0) * inv_step)) + 1)
-                        if ix0 < ix1 and iy0 < iy1:
-                            s_dx = bx - ax
-                            s_dy = by - ay
-                            l2 = s_dx * s_dx + s_dy * s_dy
-                            px_s = _gx_c[ix0:ix1, None] - ax
-                            py_s = _gy_c[None, iy0:iy1] - ay
-                            if l2 < 1e-12:
-                                d2_s = px_s * px_s + py_s * py_s
-                            else:
-                                t_s = (px_s * s_dx + py_s * s_dy) / l2
-                                np.clip(t_s, 0.0, 1.0, out=t_s)
-                                rx_s = px_s - t_s * s_dx
-                                ry_s = py_s - t_s * s_dy
-                                d2_s = rx_s * rx_s + ry_s * ry_s
-                            _oversized_mask[ix0:ix1, iy0:iy1] |= d2_s < (r * r)
-                    else:
-                        sp = _rust_capsule_spans(ax - x0, ay - y0, bx - x0, by - y0, r, step, 1e-9)
-                        if len(sp):
-                            _raw_caps_parts.append(sp)
-
-                if _raw_caps_parts:
-                    _clipped_caps = _clip_spans_to_win(np.concatenate(_raw_caps_parts, axis=0))
-                    if len(_clipped_caps):
-                        span_parts.append(_clipped_caps)
-
-                if _oversized_mask is not None and np.any(_oversized_mask):
-                    _ov_rows = []
-                    for _ox in range(nx):
-                        _col = _oversized_mask[_ox]
-                        if not np.any(_col):
-                            continue
-                        _padded = np.concatenate(([False], _col, [False]))
-                        _diff = np.flatnonzero(_padded[1:] != _padded[:-1])
-                        for _k_o in range(0, len(_diff), 2):
-                            _ov_rows.append((_ox, int(_diff[_k_o]), int(_diff[_k_o + 1] - 1)))
-                    if _ov_rows:
-                        span_parts.append(np.asarray(_ov_rows, dtype=np.int32))
-
-                all_sp3 = np.concatenate(span_parts, axis=0)
-                all_sp4 = np.empty((len(all_sp3), 4), dtype=np.int32)
-                all_sp4[:, :3] = all_sp3
-                all_sp4[:, 3] = 0
-                om.add_blocked_cell_spans_batch(all_sp4)
+                _om_local_2d = om
+                if hasattr(om, 'stamp_local_2d_obstacles'):
+                    om.stamp_local_2d_obstacles(loc_segs, loc_vias, loc_pads, x0, y0, nx, ny, step)
+                else:
+                    raise RuntimeError("legacy fallback")
                 om.set_source_target_cells_batch([(sg[0], sg[1], 0), (gg[0], gg[1], 0)])
 
                 # Quick trapped-endpoint check via Rust O(1) lookup (other_pt is exempt as source/target)
@@ -8626,6 +8509,14 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                         # to legacy Python A* (0.050-turn) instead of dropping the candidate!
             except Exception:
                 gpath = None
+
+        if gpath is None and _om_local_2d is not None and hasattr(_om_local_2d, 'route_local_2d_exact'):
+            gpath = _om_local_2d.route_local_2d_exact(
+                int(sg[0]), int(sg[1]), int(gg[0]), int(gg[1]),
+                int(nx), int(ny), float(max_g_cost), int(max_exp),
+            )
+            if gpath is None:
+                return None
 
         if gpath is None:
             blocked_arr = np.zeros((nx, ny), dtype=bool)
@@ -9200,8 +9091,17 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                         # 2. Check all same-net pads touched by comp on L_src
                         p_touch = []
                         blocked_by_smd = False
+                        _c_x0 = min(min(s.start_x, s.end_x) for s in comp)
+                        _c_x1 = max(max(s.start_x, s.end_x) for s in comp)
+                        _c_y0 = min(min(s.start_y, s.end_y) for s in comp)
+                        _c_y1 = max(max(s.start_y, s.end_y) for s in comp)
+                        _c_hw_max = max(((s.width or 0.0) * 0.5 for s in comp), default=0.0) + tol + 0.05
                         for pad in net_pads:
                             if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+                                continue
+                            _pr_b = (max(pad.size_x, pad.size_y) * 0.75 if not getattr(pad, 'polygons', None) else 1e6) + _c_hw_max
+                            if (pad.global_x + _pr_b < _c_x0 or pad.global_x - _pr_b > _c_x1
+                                    or pad.global_y + _pr_b < _c_y0 or pad.global_y - _pr_b > _c_y1):
                                 continue
                             p_layers = expand_pad_layers(getattr(pad, 'layers', None) or (), copper_layers)
                             if L_src not in p_layers:

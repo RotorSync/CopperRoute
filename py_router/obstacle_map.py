@@ -326,23 +326,31 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
             for pad in fp.pads:
                 if getattr(pad, 'pad_type', '') == 'np_thru_hole':
                     continue
-                half = math.hypot(pad.size_x * 0.5, pad.size_y * 0.5)
-                polys = pad_copper_polygons(pad)
-                if polys:
-                    for poly in polys:
-                        for px, py in poly:
-                            half = max(half, abs(px - pad.global_x), abs(py - pad.global_y))
-                if (has_non_rect
-                        or pad.global_x - half < min_x + edge_clr
-                        or pad.global_x + half > max_x - edge_clr
-                        or pad.global_y - half < min_y + edge_clr
-                        or pad.global_y + half > max_y - edge_clr):
+                _is_cust = (pad.shape in ('custom', 'trapezoid') or bool(getattr(pad, 'polygons', None)))
+                polys = pad_copper_polygons(pad) if _is_cust else None
+                if has_non_rect:
                     psig = tuple(_poly_sig(p) for p in polys) if polys else ()
                     edge_pads.append((
                         pad.global_x, pad.global_y, pad.size_x, pad.size_y,
                         pad.shape, tuple(pad.layers), pad.rect_rotation,
                         pad.roundrect_rratio, psig,
                     ))
+                else:
+                    half = math.hypot(pad.size_x * 0.5, pad.size_y * 0.5)
+                    if polys:
+                        for poly in polys:
+                            for px, py in poly:
+                                half = max(half, abs(px - pad.global_x), abs(py - pad.global_y))
+                    if (pad.global_x - half < min_x + edge_clr
+                            or pad.global_x + half > max_x - edge_clr
+                            or pad.global_y - half < min_y + edge_clr
+                            or pad.global_y + half > max_y - edge_clr):
+                        psig = tuple(_poly_sig(p) for p in polys) if polys else ()
+                        edge_pads.append((
+                            pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+                            pad.shape, tuple(pad.layers), pad.rect_rotation,
+                            pad.roundrect_rratio, psig,
+                        ))
     layers = tuple(config.layers)
     _rules = getattr(config, 'rules', None)
     _rules_bm_min_clr = float(
@@ -2947,6 +2955,36 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
             if block_vias and via_mask.any():
                 v_gx, v_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, via_mask)
                 obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
+            continue
+
+        # Fast Rust exact polygon keepout stamper (zero NumPy allocations; exact
+        # scanline ray-cast + banded edge distance including holes).
+        if hasattr(obstacles, "stamp_keepout_polygon"):
+            _kcache = ko.get("_rust_poly_cache")
+            if _kcache is None:
+                _op_f = [(float(p[0]), float(p[1])) for p in poly]
+                _hl_f = [[(float(p[0]), float(p[1])) for p in h] for h in (ko.get("holes") or []) if len(h) >= 3]
+                _xs_k = [p[0] for p in _op_f]
+                _ys_k = [p[1] for p in _op_f]
+                _kcache = (_op_f, _hl_f, min(_xs_k), max(_xs_k), min(_ys_k), max(_ys_k))
+                ko["_rust_poly_cache"] = _kcache
+            _op_f, _hl_f, _kx0, _kx1, _ky0, _ky1 = _kcache
+            if clip is not None:
+                _km = max(track_clear, via_clear) + coord.grid_step
+                if _kx1 + _km < clip[0] or _kx0 - _km > clip[2] or _ky1 + _km < clip[1] or _ky0 - _km > clip[3]:
+                    continue
+            obstacles.stamp_keepout_polygon(
+                _op_f,
+                _hl_f,
+                float(track_clear),
+                float(via_clear),
+                float(coord.grid_step),
+                float(GRID_TIE_EPS),
+                list(layer_idxs),
+                bool(block_tracks),
+                bool(block_vias),
+                (float(clip[0]), float(clip[1]), float(clip[2]), float(clip[3])) if clip is not None else None,
+            )
             continue
 
         # Bounding box gets a clearance margin so we also catch cells just outside

@@ -244,6 +244,64 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     Do NOT set it on the plane fronts' file-round-trip (results=[] makes
     every segment read as input and would freeze all plane copper).
     """
+    prev_pad_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
+    pad_trusted_here = False
+    if not prev_pad_trust and getattr(pcb_data, 'pads_by_net', None) is not None:
+        try:
+            from single_ended_routing import _ensure_pad_bounds_meta
+            _ensure_pad_bounds_meta(pcb_data)
+            _meta = getattr(pcb_data, '_board_pad_bounds_meta', None)
+            _pcache = getattr(pcb_data, '_foreign_pad_arr_cache', None)
+            if isinstance(_meta, tuple):
+                if _pcache is None or not isinstance(_pcache, tuple) or _pcache[0] != _meta[0]:
+                    pcb_data._foreign_pad_arr_cache = (_meta[0], {})
+                pcb_data._foreign_pad_arr_trust = True
+                pad_trusted_here = True
+        except Exception:
+            pass
+    try:
+        return _run_post_route_cleanup_impl(
+            results, pcb_data, scope_net_ids, config,
+            protect_net_ids=protect_net_ids, label=label, snap=snap,
+            phantom=phantom, graze=graze, octolinear=octolinear,
+            via_nudge=via_nudge, cycles=cycles, neck=neck,
+            microshift_max_shift=microshift_max_shift,
+            freeze_hook=freeze_hook,
+            original_segment_ids=original_segment_ids,
+            original_via_ids=original_via_ids,
+            keep_input_copper=keep_input_copper,
+            progress_callback=progress_callback,
+            smooth=smooth, merge_collinear=merge_collinear,
+            strict_collapse=strict_collapse,
+            stitch_return=stitch_return, beautify=beautify,
+        )
+    finally:
+        if pad_trusted_here:
+            pcb_data._foreign_pad_arr_trust = prev_pad_trust
+
+
+def _run_post_route_cleanup_impl(results, pcb_data, scope_net_ids, config, *,
+                           protect_net_ids=None,
+                           label: str = '',
+                           snap: bool = True,
+                           phantom: bool = True,
+                           graze: bool = True,
+                           octolinear: bool = True,
+                           via_nudge: bool = True,
+                           cycles: bool = True,
+                           neck: bool = True,
+                           microshift_max_shift: Optional[float] = None,
+                           freeze_hook: Optional[Callable[[], None]] = None,
+                           original_segment_ids=None,
+                           original_via_ids=None,
+                           keep_input_copper: bool = False,
+                           progress_callback=None,
+                           smooth: bool = False,
+                           merge_collinear: bool = True,
+                           strict_collapse: bool = True,
+                           stitch_return: bool = True,
+                           beautify: bool = True,
+                           ) -> CleanupOutcome:
     out = CleanupOutcome()
     counts = out.counts
     strip = out.input_strip_segments
@@ -1362,9 +1420,9 @@ def file_only_copper(output_file, pcb_data, scope_net_ids):
     re-parsed -- an audit must never break a run.
     """
     from collections import Counter
-    from kicad_parser import parse_kicad_pcb
+    from kicad_parser import parse_kicad_pcb_readonly
     try:
-        written = parse_kicad_pcb(output_file)
+        written = parse_kicad_pcb_readonly(output_file)
     except Exception:                                  # noqa: BLE001
         return [], []
     scope = {pcb_data.nets[nid].name for nid in (scope_net_ids or [])

@@ -20,6 +20,10 @@ hand-routed without changing connectivity or adding DRC violations:
 from __future__ import annotations
 
 import math
+try:
+    from grid_router import seg_pad_edge_dist_analytic as _rust_seg_pad_edge_dist_analytic
+except Exception:
+    _rust_seg_pad_edge_dist_analytic = None
 from collections import defaultdict
 from typing import List, Optional, Tuple
 
@@ -570,6 +574,13 @@ def _seg_pad_edge_dist_exact(seg, pad, copper_layers=None, fail_closed_contact=F
         return float('inf')
     sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
     sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
+    if _rust_seg_pad_edge_dist_analytic is not None:
+        _sc = 1 if shape == 'circle' else (2 if shape == 'oval' else (3 if shape == 'roundrect' else 0))
+        return _rust_seg_pad_edge_dist_analytic(
+            ax, ay, bx, by, pad.global_x, pad.global_y, sx, sy, _sc,
+            float(getattr(pad, 'roundrect_rratio', 0.0) or 0.0),
+            float(getattr(pad, 'rect_rotation', 0.0) or 0.0),
+        )
     if shape == 'circle':
         r = (sx if sx < sy else sy) * 0.5
         d_c = _pt_seg(pad.global_x, pad.global_y, ax, ay, bx, by) - r

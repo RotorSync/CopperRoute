@@ -1017,6 +1017,9 @@ except ImportError:
     _rust_fast_net_connectivity = None
 
 
+_MOD_CONN_PAD_PACK_CACHE = {}
+
+
 def _check_net_connectivity_rust(
     net_id, segments, vias, pads, zones, all_copper_layers,
     tolerance, return_graph, zone_credit_validator, pcb_data,
@@ -1047,75 +1050,117 @@ def _check_net_connectivity_rust(
             vias_data.append((float(via.x), float(via.y), float(vsize), l_idxs, first_pid, via_idx))
             point_id += len(l_idxs)
 
-    # Prepare pads
-    pad_ids = []
-    pad_locations = []
-    pad_repr_id = {}
-    pad_copper_layers = {}
-    pad_id_to_pidx = []
-    pad_hole_only = {}
+    # Prepare pads (cached per immutable pad list on pcb_data — eliminates
+    # repeated expand_pad_layers / pad_copper_polygons / trig across 10k+ calls).
     if unflashed_hole_only:
         from connectivity import pad_unflashed_layers, copper_reaches_pad_hole
     else:
         pad_unflashed_layers = None
         copper_reaches_pad_hole = None
 
-    pads_data = []
-    has_any_custom = False
-    for pad_idx, pad in enumerate(pads):
-        expanded_layers = expand_pad_layers(pad.layers, all_copper_layers)
-        l_idxs = []
-        this_pad_layers = set()
-        first_pid = point_id
-        for layer in expanded_layers:
-            if layer not in copper_layers:
+    _pc_cache = pcb_data.__dict__.setdefault('_conn_pad_pack_cache', {}) if pcb_data is not None else _MOD_CONN_PAD_PACK_CACHE
+    _pads_sig = (
+        net_id, tuple(all_copper_layers), bool(unflashed_hole_only),
+        tuple(
+            (p.global_x, p.global_y, p.size_x, p.size_y,
+             getattr(p, 'shape', 'rect'),
+             getattr(p, 'pad_type', ''),
+             getattr(p, 'rect_rotation', 0.0) or 0.0,
+             getattr(p, 'drill', 0.0) or 0.0,
+             getattr(p, 'drill_w', 0.0) or 0.0,
+             getattr(p, 'drill_h', 0.0) or 0.0,
+             getattr(p, 'drill_offset_x', 0.0) or 0.0,
+             getattr(p, 'drill_offset_y', 0.0) or 0.0,
+             getattr(p, 'roundrect_rratio', 0.0) or 0.0,
+             getattr(p, 'unconnected_layer_mode', 'keep_all'),
+             p.component_ref,
+             tuple(p.layers) if p.layers else (),
+             bool(getattr(p, 'polygons', None)),
+             bool(getattr(p, 'trapezoid_layer_specs', None)),
+             bool(getattr(p, 'trapezoid_polygons', None)))
+            for p in pads
+        ),
+    )
+    _cached = _pc_cache.get(_pads_sig) if _pc_cache is not None else None
+    if _cached is None:
+        _rel_pid = 0
+        _c_pad_locations = []
+        _c_pad_id_to_pidx = []
+        _c_pad_repr_rel = {}
+        _c_pad_copper_layers = {}
+        _c_pad_hole_only = {}
+        _c_pads_tmpl = []
+        _c_has_any_custom = False
+        for pad_idx, pad in enumerate(pads):
+            expanded_layers = expand_pad_layers(pad.layers, all_copper_layers)
+            l_idxs = []
+            this_pad_layers = set()
+            first_rel = _rel_pid
+            for layer in expanded_layers:
+                if layer not in copper_layers:
+                    continue
+                l_idxs.append(layer_to_idx[layer])
+                _c_pad_locations.append((pad.global_x, pad.global_y, layer, pad.component_ref))
+                _c_pad_id_to_pidx.append(pad_idx)
+                this_pad_layers.add(layer)
+                _rel_pid += 1
+            if not l_idxs:
                 continue
-            l_idxs.append(layer_to_idx[layer])
-            pad_ids.append(point_id)
-            pad_locations.append((pad.global_x, pad.global_y, layer, pad.component_ref))
-            pad_id_to_pidx.append(pad_idx)
-            this_pad_layers.add(layer)
-            point_id += 1
-        if not l_idxs:
-            continue
-        pad_repr_id[pad_idx] = first_pid
-        pad_copper_layers[pad_idx] = this_pad_layers
-        ho_mask = 0
-        drill_ax = drill_ay = drill_bx = drill_by = drill_r = 0.0
-        if unflashed_hole_only:
-            _h = pad_unflashed_layers(pad, this_pad_layers)
-            if _h:
-                pad_hole_only[pad_idx] = _h
-                for hl in _h:
-                    if hl in layer_to_idx:
-                        ho_mask |= (1 << layer_to_idx[hl])
-                (drill_ax, drill_ay), (drill_bx, drill_by), drill_r = pad_drill_capsule(pad)
+            _c_pad_repr_rel[pad_idx] = first_rel
+            _c_pad_copper_layers[pad_idx] = this_pad_layers
+            ho_mask = 0
+            drill_ax = drill_ay = drill_bx = drill_by = drill_r = 0.0
+            if unflashed_hole_only:
+                _h = pad_unflashed_layers(pad, this_pad_layers)
+                if _h:
+                    _c_pad_hole_only[pad_idx] = _h
+                    for hl in _h:
+                        if hl in layer_to_idx:
+                            ho_mask |= (1 << layer_to_idx[hl])
+                    (drill_ax, drill_ay), (drill_bx, drill_by), drill_r = pad_drill_capsule(pad)
 
-        pad_polys = pad_copper_polygons(pad)
-        shape = getattr(pad, 'shape', 'rect')
-        has_custom = bool(pad_polys) or (shape not in ('rect', 'roundrect', 'circle', 'oval', '', None))
-        if has_custom:
-            has_any_custom = True
-        hx = float(pad.size_x) * 0.5
-        hy = float(pad.size_y) * 0.5
-        if shape in ('circle', 'oval'):
-            corner_r = min(hx, hy)
-        elif shape == 'roundrect':
-            corner_r = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) * min(pad.size_x, pad.size_y)
-        else:
-            corner_r = 0.0
-        rot = getattr(pad, 'rect_rotation', 0.0) or 0.0
-        if rot:
-            rad = math.radians(rot)
-            cos_r, sin_r = math.cos(rad), math.sin(rad)
-        else:
-            cos_r, sin_r = 1.0, 0.0
-        is_drilled = bool((getattr(pad, 'drill', 0.0) or 0.0) > 0)
-        pads_data.append((
-            (float(pad.global_x), float(pad.global_y), hx, hy, float(corner_r), cos_r, sin_r),
-            (l_idxs, ho_mask, has_custom, is_drilled, first_pid, pad_idx),
-            (float(drill_ax), float(drill_ay), float(drill_bx), float(drill_by), float(drill_r)),
-        ))
+            pad_polys = pad_copper_polygons(pad)
+            shape = getattr(pad, 'shape', 'rect')
+            has_custom = bool(pad_polys) or (shape not in ('rect', 'roundrect', 'circle', 'oval', '', None))
+            if has_custom:
+                _c_has_any_custom = True
+            hx = float(pad.size_x) * 0.5
+            hy = float(pad.size_y) * 0.5
+            if shape in ('circle', 'oval'):
+                corner_r = min(hx, hy)
+            elif shape == 'roundrect':
+                corner_r = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) * min(pad.size_x, pad.size_y)
+            else:
+                corner_r = 0.0
+            rot = getattr(pad, 'rect_rotation', 0.0) or 0.0
+            if rot:
+                rad = math.radians(rot)
+                cos_r, sin_r = math.cos(rad), math.sin(rad)
+            else:
+                cos_r, sin_r = 1.0, 0.0
+            is_drilled = bool((getattr(pad, 'drill', 0.0) or 0.0) > 0)
+            _c_pads_tmpl.append((
+                (float(pad.global_x), float(pad.global_y), hx, hy, float(corner_r), cos_r, sin_r),
+                l_idxs, ho_mask, has_custom, is_drilled, first_rel, pad_idx,
+                (float(drill_ax), float(drill_ay), float(drill_bx), float(drill_by), float(drill_r)),
+            ))
+        _cached = (_rel_pid, _c_pad_locations, _c_pad_id_to_pidx, _c_pad_repr_rel,
+                   _c_pad_copper_layers, _c_pad_hole_only, _c_pads_tmpl, _c_has_any_custom)
+        if _pc_cache is not None:
+            if len(_pc_cache) > 1024:
+                _pc_cache.clear()
+            _pc_cache[_pads_sig] = _cached
+
+    (_rel_pid, pad_locations, pad_id_to_pidx, _c_pad_repr_rel,
+     pad_copper_layers, pad_hole_only, _c_pads_tmpl, has_any_custom) = _cached
+    base_pid = point_id
+    pad_ids = list(range(base_pid, base_pid + _rel_pid))
+    pad_repr_id = {pidx: base_pid + rel for pidx, rel in _c_pad_repr_rel.items()}
+    pads_data = [
+        (geom, (l_idxs, ho_mask, has_custom, is_drilled, base_pid + first_rel, pidx), drill)
+        for (geom, l_idxs, ho_mask, has_custom, is_drilled, first_rel, pidx, drill) in _c_pads_tmpl
+    ]
+    point_id = base_pid + _rel_pid
 
     # Check if we need the full edge list back from Rust
     emit_edges = bool(return_graph or zones or has_any_custom)
@@ -1149,14 +1194,25 @@ def _check_net_connectivity_rust(
         for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
             root_by_pidx[pidx] = r
         if pad_pad_cands:
-            uf_p = UnionFind()
-            for r in root_by_pidx.values():
-                uf_p.find(r)
-            for pi, pj in pad_pad_cands:
-                if _pads_join(pads[pi], pads[pj], tolerance):
+            _ppj_key = ("ppj", _pads_sig, float(tolerance)) if (_pc_cache is not None and not has_any_custom) else None
+            _joined_pairs = _pc_cache.get(_ppj_key) if _ppj_key is not None else None
+            if _joined_pairs is None:
+                _joined_pairs = tuple(
+                    (pi, pj) for pi, pj in pad_pad_cands
+                    if _pads_join(pads[pi], pads[pj], tolerance)
+                )
+                if _ppj_key is not None:
+                    if len(_pc_cache) > 1024:
+                        _pc_cache.clear()
+                    _pc_cache[_ppj_key] = _joined_pairs
+            if _joined_pairs:
+                uf_p = UnionFind()
+                for r in root_by_pidx.values():
+                    uf_p.find(r)
+                for pi, pj in _joined_pairs:
                     uf_p.union(root_by_pidx[pi], root_by_pidx[pj])
-            for pidx, r in list(root_by_pidx.items()):
-                root_by_pidx[pidx] = uf_p.find(r)
+                for pidx, r in list(root_by_pidx.items()):
+                    root_by_pidx[pidx] = uf_p.find(r)
         if not pad_ids:
             return {
                 'connected': True,
@@ -1298,7 +1354,7 @@ def _check_net_connectivity_rust(
         edges.extend(extra_edges)
 
     graph = ({'num_points': point_id, 'pad_ids': list(pad_ids),
-              'pad_locations': list(pad_locations), 'edges': edges,
+              'pad_locations': list(pad_locations), 'edges': edges, '_edges_init_snap': list(edges),
               'pad_index_repr': dict(pad_repr_id),
               'via_index_repr': dict(via_repr_id),
               'via_point_ids': dict(via_point_ids),
@@ -1331,7 +1387,7 @@ def _check_net_connectivity_rust(
             import numpy as _np
             from grid_router import component_labels as _cl
             if point_id <= max(65536, 4 * (len(edges) + len(pad_ids) + 1)):
-                _earr = _edges_array(edges, _np)
+                _earr = _edges_array(edges, _np, trusted_tuples=True)
                 pad_roots = _cl(
                     point_id,
                     _earr,
@@ -1987,7 +2043,7 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     # per-pad components in the same id space (segment i's endpoints are point
     # ids 2i / 2i+1). Used by the multipoint component grouping (issue #317).
     graph = ({'num_points': point_id, 'pad_ids': list(pad_ids),
-              'pad_locations': list(pad_locations), 'edges': edges,
+              'pad_locations': list(pad_locations), 'edges': edges, '_edges_init_snap': list(edges),
               'pad_index_repr': dict(pad_repr_id),
               'via_index_repr': dict(via_repr_id),
               'via_point_ids': dict(via_point_ids),
@@ -2089,7 +2145,7 @@ _EDGES_NP_CACHE: "_OrderedDict[int, tuple]" = _OrderedDict()
 _EDGES_NP_CAP = 32
 
 
-def _edges_array(edges, np_mod):
+def _edges_array(edges, np_mod, trusted_tuples: bool = False):
     if isinstance(edges, np_mod.ndarray):
         if edges.size == 0:
             return np_mod.empty((0, 2), dtype=np_mod.int64)
@@ -2110,11 +2166,15 @@ def _edges_array(edges, np_mod):
         arr = np_mod.asarray(edges, dtype=np_mod.int64)
     # Only cache when every row is an immutable tuple of 2 ints so in-place
     # mutation of mutable inner rows (e.g. edges=[[0, 1]]) can never return a
-    # stale array.
-    if isinstance(edges, (list, tuple)) and all(
-        type(row) is tuple and len(row) == 2
-        and type(row[0]) is int and type(row[1]) is int
-        for row in edges
+    # stale array. Internal check_connected graphs pass trusted_tuples=True
+    # when edges still equals its construction-time snapshot.
+    if isinstance(edges, (list, tuple)) and (
+        trusted_tuples
+        or all(
+            type(row) is tuple and len(row) == 2
+            and type(row[0]) is int and type(row[1]) is int
+            for row in edges
+        )
     ):
         snap = tuple(edges) if isinstance(edges, tuple) else list(edges)
         if eid not in _EDGES_NP_CACHE and len(_EDGES_NP_CACHE) >= _EDGES_NP_CAP:
@@ -2146,7 +2206,7 @@ def _analyze_conn_labels(graph, excl, excluded, excluded_vias,
         if i_ not in excluded:
             queries.append(2 * i_)
     try:
-        edges_arr = _edges_array(graph['edges'], np_mod)
+        _e_snap = graph.get('_edges_init_snap'); _e_raw = graph['edges']; edges_arr = _edges_array(_e_raw, np_mod, trusted_tuples=(_e_snap is not None and len(_e_snap) == len(_e_raw) and _e_snap == _e_raw))
     except OverflowError:
         return None
     num_points = graph.get('num_points')

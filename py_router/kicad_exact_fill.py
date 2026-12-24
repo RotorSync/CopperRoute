@@ -857,23 +857,62 @@ def exact_clusters(pcb_data, net_id: int, islands,
                 return True
         return False
 
+    try:
+        from grid_router import points_in_poly_batch_rs as _rust_pip_batch
+    except Exception:
+        _rust_pip_batch = None
+    _island_bboxes = []
+    for _ii_b, (_ly_b, _pl_b) in enumerate(islands):
+        if _pl_b and len(_pl_b) >= 3:
+            _xs_b = [_pt[0] for _pt in _pl_b]
+            _ys_b = [_pt[1] for _pt in _pl_b]
+            _island_bboxes.append((min(_xs_b), max(_xs_b), min(_ys_b), max(_ys_b)))
+        else:
+            _island_bboxes.append(None)
+
     # Island <-> copper components.
     for ii, (layer, poly) in enumerate(islands):
-        if not poly or len(poly) < 3:
+        bb_i = _island_bboxes[ii]
+        if bb_i is None:
             continue
+        ix0, ix1, iy0, iy1 = bb_i
         inode = ('i', ii)
         parent.setdefault(inode, inode)
-        for i, s in enumerate(segs):
-            if s.layer != layer:
-                continue
-            if point_in_poly(s.start_x, s.start_y, poly) \
-                    or point_in_poly(s.end_x, s.end_y, poly):
-                union(inode, ('c', comp_of_seg[i]))
-        for j, v in enumerate(vias):
-            if not via_on_layer(v, layer):
-                continue
-            if point_in_poly(v.x, v.y, poly):
-                union(inode, ('c', comp_of_via[j]))
+        if _rust_pip_batch is not None:
+            cand_pts = []
+            cand_targets = []
+            for i, s in enumerate(segs):
+                if s.layer != layer:
+                    continue
+                if ix0 <= s.start_x <= ix1 and iy0 <= s.start_y <= iy1:
+                    cand_pts.append((s.start_x, s.start_y))
+                    cand_targets.append(('c', comp_of_seg[i]))
+                if ix0 <= s.end_x <= ix1 and iy0 <= s.end_y <= iy1:
+                    cand_pts.append((s.end_x, s.end_y))
+                    cand_targets.append(('c', comp_of_seg[i]))
+            for j, v in enumerate(vias):
+                if not via_on_layer(v, layer):
+                    continue
+                if ix0 <= v.x <= ix1 and iy0 <= v.y <= iy1:
+                    cand_pts.append((v.x, v.y))
+                    cand_targets.append(('c', comp_of_via[j]))
+            if cand_pts:
+                hits = _rust_pip_batch(cand_pts, poly)
+                for h_flag, tgt in zip(hits, cand_targets):
+                    if h_flag:
+                        union(inode, tgt)
+        else:
+            for i, s in enumerate(segs):
+                if s.layer != layer:
+                    continue
+                if ((ix0 <= s.start_x <= ix1 and iy0 <= s.start_y <= iy1 and point_in_poly(s.start_x, s.start_y, poly))
+                        or (ix0 <= s.end_x <= ix1 and iy0 <= s.end_y <= iy1 and point_in_poly(s.end_x, s.end_y, poly))):
+                    union(inode, ('c', comp_of_seg[i]))
+            for j, v in enumerate(vias):
+                if not via_on_layer(v, layer):
+                    continue
+                if ix0 <= v.x <= ix1 and iy0 <= v.y <= iy1 and point_in_poly(v.x, v.y, poly):
+                    union(inode, ('c', comp_of_via[j]))
 
     # Pads <-> copper (shape-accurate contact against segments & vias) and
     # pads <-> islands (containment / edge touch on a shared layer or plated barrel).
@@ -917,13 +956,19 @@ def exact_clusters(pcb_data, net_id: int, islands,
             if point_to_pad_distance(v.x, v.y, p) - vr <= _direct_tol:
                 union(pnode, ('c', comp_of_via[j]))
         for ii, (layer, poly) in enumerate(islands):
-            if not poly or len(poly) < 3:
+            bb_i = _island_bboxes[ii]
+            if bb_i is None:
                 continue
             if not (_th or layer in cu_set):
                 continue
-            if point_in_poly(px, py, poly):
-                union(pnode, ('i', ii))
+            ix0, ix1, iy0, iy1 = bb_i
+            if px + _pr < ix0 or px - _pr > ix1 or py + _pr < iy0 or py - _pr > iy1:
                 continue
+            if ix0 <= px <= ix1 and iy0 <= py <= iy1:
+                _in_p = _rust_pip_batch([(px, py)], poly)[0] if _rust_pip_batch is not None else point_in_poly(px, py, poly)
+                if _in_p:
+                    union(pnode, ('i', ii))
+                    continue
             if _island_touches_pad(ii, p, _pr):
                 union(pnode, ('i', ii))
 

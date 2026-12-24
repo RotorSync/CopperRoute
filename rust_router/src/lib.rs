@@ -2392,6 +2392,16 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
+    m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::segment_hits_keepout_rings, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::seg_pad_edge_dist_analytic, m)?)?;
+    m.add_function(wrap_pyfunction!(connectivity::fast_net_components_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_ascii_unchecked, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::rasterize_slot_field_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::dedup_max_lxyc_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::filter_own_pad_exempt_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::poly_dir_dev_check_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::points_in_poly_batch_rs, m)?)?;
     m.add_class::<underpad::UnderpadAstar>()?;
     m.add_function(wrap_pyfunction!(seg_foreign_seg_min_dist, m)?)?;
     m.add_function(wrap_pyfunction!(seg_foreign_seg_min_dist_pair, m)?)?;
@@ -2399,6 +2409,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(drill_via_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_ascii_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_str, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;

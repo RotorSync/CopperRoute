@@ -715,6 +715,60 @@ pub fn find_matching_paren_ascii_bytes(data: &[u8], open_idx: usize) -> PyResult
     Ok(n)
 }
 
+
+/// Zero-copy ASCII paren matcher WITHOUT re-scanning byte 0..len for ASCII:
+/// caller MUST pass bytes already guaranteed ASCII (e.g. from `str.encode("ascii")`).
+/// Strictly O(block_len), avoiding the O(num_blocks * file_len) quadratic blowup.
+#[pyfunction]
+pub fn find_matching_paren_ascii_unchecked(data: &[u8], open_idx: usize) -> PyResult<usize> {
+    let n = data.len();
+    if open_idx >= n {
+        return Ok(n);
+    }
+    let mut depth: isize = 0;
+    let mut i = open_idx;
+    while i < n {
+        match data[i] {
+            b'(' => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    pyo3::exceptions::PyOverflowError::new_err("paren nesting depth overflow")
+                })?;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < n {
+                    if data[i] == b'"' {
+                        let mut nb = 0usize;
+                        let mut k = i;
+                        while k > 0 && data[k - 1] == b'\\' {
+                            nb += 1;
+                            k -= 1;
+                        }
+                        i += 1;
+                        if (nb & 1) == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,4 +853,75 @@ mod tests {
         assert!(!out2.contains("v1"));
         assert!(assert_balanced_sexpr_fast(&out2).0);
     }
+}
+
+
+/// Fast `find_matching_paren(content: str, open_idx: int) -> int` for Python `str`.
+/// Uses the zero-copy byte scanner directly on ASCII strings (99.99% of KiCad files)
+/// and handles UTF-8 char-index conversion cleanly on non-ASCII strings.
+#[pyfunction]
+pub fn find_matching_paren_str(content: &str, open_idx: usize) -> PyResult<usize> {
+    if content.is_ascii() {
+        return find_matching_paren_ascii_bytes(content.as_bytes(), open_idx);
+    }
+    let bytes = content.as_bytes();
+    let n_bytes = bytes.len();
+    // Convert Python char index `open_idx` -> UTF-8 byte offset.
+    let mut byte_idx = n_bytes;
+    let mut char_idx = 0usize;
+    for (bi, _) in content.char_indices() {
+        if char_idx == open_idx {
+            byte_idx = bi;
+            break;
+        }
+        char_idx += 1;
+    }
+    if byte_idx >= n_bytes {
+        return Ok(content.chars().count());
+    }
+    let mut depth: isize = 0;
+    let mut i = byte_idx;
+    while i < n_bytes {
+        match bytes[i] {
+            b'(' => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    pyo3::exceptions::PyOverflowError::new_err("paren nesting depth overflow")
+                })?;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    let end_byte = i + 1;
+                    // Count chars in [byte_idx..end_byte] and add open_idx
+                    let delta = content[byte_idx..end_byte].chars().count();
+                    return Ok(open_idx + delta);
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                while i < n_bytes {
+                    if bytes[i] == b'"' {
+                        let mut nb = 0usize;
+                        let mut k = i;
+                        while k > 0 && bytes[k - 1] == b'\\' {
+                            nb += 1;
+                            k -= 1;
+                        }
+                        i += 1;
+                        if (nb & 1) == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(content.chars().count())
 }

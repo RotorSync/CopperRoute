@@ -1204,3 +1204,578 @@ mod tests {
         );
     }
 }
+
+
+/// Exact Rust twin of `beautify_stub_repair._fast_net_cyclomatic` / `_net_cycle_rank`:
+/// computes the cyclomatic number `E - V + C` over one net's `(segs, vias, th_pads)`
+/// with exact endpoint clustering (`tol`), via/TH-pad joining, and interior T-junction splits.
+///
+/// `segs`: list of `(sx, sy, ex, ey, layer_idx)`
+/// `vias_and_th`: list of `(cx, cy, reach_mm)` (pre-filtered vias & TH pads)
+#[pyfunction]
+pub fn fast_net_cyclomatic(
+    segs: Vec<(f64, f64, f64, f64, i32)>,
+    vias_and_th: Vec<(f64, f64, f64)>,
+    tol: f64,
+) -> i64 {
+    let n_segs = segs.len();
+    if n_segs == 0 {
+        return 0;
+    }
+    let n = 2 * n_segs;
+    let mut px = vec![0.0f64; n];
+    let mut py = vec![0.0f64; n];
+    let mut pl = vec![0i32; n];
+    let mut seg_lens = vec![0.0f64; n_segs];
+    let mut seg_dx = vec![0.0f64; n_segs];
+    let mut seg_dy = vec![0.0f64; n_segs];
+    let mut seg_l2 = vec![0.0f64; n_segs];
+
+    let ep_cell = if 2.0 * tol < 0.04 { 0.04 } else { 2.0 * tol };
+    let inv_ep_cell = 1.0 / ep_cell;
+    let mut ep_grid: FxHashMap<(i32, i32, i32), Vec<(usize, f64, f64)>> = FxHashMap::default();
+
+    for (si, &(sx, sy, ex, ey, ly)) in segs.iter().enumerate() {
+        let i = si << 1;
+        let j = i | 1;
+        px[i] = sx; py[i] = sy; pl[i] = ly;
+        px[j] = ex; py[j] = ey; pl[j] = ly;
+        let dx = ex - sx;
+        let dy = ey - sy;
+        seg_dx[si] = dx;
+        seg_dy[si] = dy;
+        let l2 = dx * dx + dy * dy;
+        seg_l2[si] = l2;
+        seg_lens[si] = if l2 > 0.0 { l2.sqrt() } else { 0.0 };
+        let k1 = (ly, (sx * inv_ep_cell).floor() as i32, (sy * inv_ep_cell).floor() as i32);
+        ep_grid.entry(k1).or_default().push((i, sx, sy));
+        let k2 = (ly, (ex * inv_ep_cell).floor() as i32, (ey * inv_ep_cell).floor() as i32);
+        ep_grid.entry(k2).or_default().push((j, ex, ey));
+    }
+
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn uf_find(par: &mut [usize], mut x: usize) -> usize {
+        while par[x] != x {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        x
+    }
+
+    let mut near_pairs: Vec<(f64, usize, usize)> = Vec::new();
+    let keys: Vec<(i32, i32, i32)> = ep_grid.keys().copied().collect();
+    for &(la, gx, gy) in &keys {
+        let bkt = &ep_grid[&(la, gx, gy)];
+        let blen = bkt.len();
+        if blen > 1 {
+            for idx1 in 0..(blen - 1) {
+                let (a, xa, ya) = bkt[idx1];
+                for idx2 in (idx1 + 1)..blen {
+                    let (b, xb, yb) = bkt[idx2];
+                    let dx = (xb - xa).abs();
+                    if dx >= tol { continue; }
+                    let dy = (yb - ya).abs();
+                    if dy >= tol { continue; }
+                    let d = dx.hypot(dy);
+                    if d <= 1e-4 {
+                        if (a ^ 1) != b || seg_lens[a >> 1] <= 1e-6 {
+                            let ra = uf_find(&mut parent, a);
+                            let rb = uf_find(&mut parent, b);
+                            if ra != rb { parent[ra] = rb; }
+                        }
+                    } else if a < b {
+                        near_pairs.push((d, a, b));
+                    } else {
+                        near_pairs.push((d, b, a));
+                    }
+                }
+            }
+        }
+        for (dgx, dgy) in [(1, 0), (-1, 1), (0, 1), (1, 1)] {
+            if let Some(nbkt) = ep_grid.get(&(la, gx + dgx, gy + dgy)) {
+                for &(a, xa, ya) in bkt {
+                    for &(b, xb, yb) in nbkt {
+                        let dx = (xb - xa).abs();
+                        if dx >= tol { continue; }
+                        let dy = (yb - ya).abs();
+                        if dy >= tol { continue; }
+                        let d = dx.hypot(dy);
+                        if d <= 1e-4 {
+                            if (a ^ 1) != b || seg_lens[a >> 1] <= 1e-6 {
+                                let ra = uf_find(&mut parent, a);
+                                let rb = uf_find(&mut parent, b);
+                                if ra != rb { parent[ra] = rb; }
+                            }
+                        } else if a < b {
+                            near_pairs.push((d, a, b));
+                        } else {
+                            near_pairs.push((d, b, a));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !near_pairs.is_empty() {
+        near_pairs.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+        let mut comp_adj: FxHashMap<usize, rustc_hash::FxHashSet<usize>> = FxHashMap::default();
+        for (si, &l) in seg_lens.iter().enumerate() {
+            if l <= 1e-6 { continue; }
+            let ru = uf_find(&mut parent, si << 1);
+            let rv = uf_find(&mut parent, (si << 1) | 1);
+            if ru != rv {
+                comp_adj.entry(ru).or_default().insert(rv);
+                comp_adj.entry(rv).or_default().insert(ru);
+            }
+        }
+        for &(_d, a, b) in &near_pairs {
+            let ra = uf_find(&mut parent, a);
+            let rb = uf_find(&mut parent, b);
+            if ra == rb { continue; }
+            if comp_adj.get(&ra).map_or(false, |s| s.contains(&rb)) {
+                continue;
+            }
+            let len_a = comp_adj.get(&ra).map_or(0, |s| s.len());
+            let len_b = comp_adj.get(&rb).map_or(0, |s| s.len());
+            let (small, big) = if len_a < len_b { (ra, rb) } else { (rb, ra) };
+            parent[small] = big;
+            if let Some(s_nbrs) = comp_adj.remove(&small) {
+                for &nb in &s_nbrs {
+                    if nb == big { continue; }
+                    if let Some(nb_set) = comp_adj.get_mut(&nb) {
+                        nb_set.remove(&small);
+                        nb_set.insert(big);
+                    }
+                }
+                let b_nbrs = comp_adj.entry(big).or_default();
+                for nb in s_nbrs {
+                    if nb != big && nb != small {
+                        b_nbrs.insert(nb);
+                    }
+                }
+                b_nbrs.remove(&small);
+                b_nbrs.remove(&big);
+            }
+        }
+    }
+
+    if !vias_and_th.is_empty() {
+        let inv_pcell = 0.5f64;
+        let mut pt_grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+        for i in 0..n {
+            let k = ((px[i] * inv_pcell).floor() as i32, (py[i] * inv_pcell).floor() as i32);
+            pt_grid.entry(k).or_default().push(i);
+        }
+        for &(cx, cy, reach) in &vias_and_th {
+            let reach_sq = reach * reach;
+            let gx0 = ((cx - reach) * inv_pcell).floor() as i32;
+            let gx1 = ((cx + reach) * inv_pcell).floor() as i32;
+            let gy0 = ((cy - reach) * inv_pcell).floor() as i32;
+            let gy1 = ((cy + reach) * inv_pcell).floor() as i32;
+            let mut r0: Option<usize> = None;
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    if let Some(bkt) = pt_grid.get(&(gx, gy)) {
+                        for &idx_p in bkt {
+                            let dx = px[idx_p] - cx;
+                            let dy = py[idx_p] - cy;
+                            if dx * dx + dy * dy < reach_sq {
+                                if let Some(root0) = r0 {
+                                    let rk = uf_find(&mut parent, idx_p);
+                                    if rk != root0 {
+                                        parent[rk] = root0;
+                                    }
+                                } else {
+                                    r0 = Some(uf_find(&mut parent, idx_p));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect distinct endpoint cluster representatives
+    let mut ep_roots = vec![0usize; n];
+    let mut rep_idx_map: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut rep_xy: Vec<(f64, f64)> = Vec::new();
+    let mut rep_layers: Vec<u64> = Vec::new();
+    let mut rep_extra_layers: FxHashMap<usize, Vec<i32>> = FxHashMap::default();
+    for i in 0..n {
+        let r = uf_find(&mut parent, i);
+        ep_roots[i] = r;
+        let ly = pl[i];
+        let ridx = *rep_idx_map.entry(r).or_insert_with(|| {
+            let k = rep_xy.len();
+            rep_xy.push((px[i], py[i]));
+            rep_layers.push(0u64);
+            k
+        });
+        if (0..64).contains(&ly) {
+            rep_layers[ridx] |= 1u64 << (ly as u32);
+        } else {
+            let v = rep_extra_layers.entry(ridx).or_default();
+            if !v.contains(&ly) { v.push(ly); }
+        }
+    }
+
+    let v_count = rep_xy.len();
+    let mut rep_grid: FxHashMap<(i32, i32, i32), Vec<(usize, f64, f64)>> = FxHashMap::default();
+    let mut rep_by_layer: FxHashMap<i32, Vec<(usize, f64, f64)>> = FxHashMap::default();
+    for k in 0..v_count {
+        let (cx, cy) = rep_xy[k];
+        let rgx = cx.floor() as i32;
+        let rgy = cy.floor() as i32;
+        let mut mask = rep_layers[k];
+        while mask != 0 {
+            let ly = mask.trailing_zeros() as i32;
+            mask &= mask - 1;
+            rep_grid.entry((ly, rgx, rgy)).or_default().push((k, cx, cy));
+            rep_by_layer.entry(ly).or_default().push((k, cx, cy));
+        }
+        if let Some(exl) = rep_extra_layers.get(&k) {
+            for &ly in exl {
+                rep_grid.entry((ly, rgx, rgy)).or_default().push((k, cx, cy));
+                rep_by_layer.entry(ly).or_default().push((k, cx, cy));
+            }
+        }
+    }
+
+    // Match check_connected.point_on_segment + points_match (Chebyshev < end_tol)
+    #[inline]
+    fn point_on_seg(cx: f64, cy: f64, sx: f64, sy: f64, ex: f64, ey: f64, seg_tol: f64) -> bool {
+        let dx = ex - sx;
+        let dy = ey - sy;
+        let l2 = dx * dx + dy * dy;
+        let d = if l2 < 1e-12 {
+            (cx - sx).hypot(cy - sy)
+        } else {
+            let t = (((cx - sx) * dx + (cy - sy) * dy) / l2).clamp(0.0, 1.0);
+            let px = sx + t * dx;
+            let py = sy + t * dy;
+            (cx - px).hypot(cy - py)
+        };
+        d <= seg_tol
+    }
+    #[inline]
+    fn pts_match(ax: f64, ay: f64, bx: f64, by: f64, t: f64) -> bool {
+        (ax - bx).abs() < t && (ay - by).abs() < t
+    }
+
+    let mut cpar: Vec<usize> = (0..v_count).collect();
+    let mut extra_e: i64 = 0;
+    let mut seen_splits: Vec<usize> = Vec::new();
+
+    for (si, &(sx, sy, ex, ey, ly)) in segs.iter().enumerate() {
+        let i2 = si << 1;
+        let ra_idx = rep_idx_map[&ep_roots[i2]];
+        let rb_idx = rep_idx_map[&ep_roots[i2 | 1]];
+        let mut u = uf_find(&mut cpar, ra_idx);
+        let v = uf_find(&mut cpar, rb_idx);
+        if u != v {
+            cpar[u] = v;
+            u = v;
+        }
+        let l = seg_lens[si];
+        if l <= 1e-6 {
+            continue;
+        }
+        let Some(layer_reps) = rep_by_layer.get(&ly) else {
+            continue;
+        };
+        let seg_tol = if tol < 0.45 * l { tol } else { 0.45 * l };
+        let end_tol = if seg_tol > 1e-4 { seg_tol } else { 1e-4 };
+        let sminx = sx.min(ex) - seg_tol;
+        let smaxx = sx.max(ex) + seg_tol;
+        let sminy = sy.min(ey) - seg_tol;
+        let smaxy = sy.max(ey) + seg_tol;
+        let gx0 = sminx.floor() as i32;
+        let gx1 = smaxx.floor() as i32;
+        let gy0 = sminy.floor() as i32;
+        let gy1 = smaxy.floor() as i32;
+        let n_cells = ((gx1 as i64 - gx0 as i64 + 1) * (gy1 as i64 - gy0 as i64 + 1)) as usize;
+        seen_splits.clear();
+        if n_cells > layer_reps.len() {
+            for &(rk, cx, cy) in layer_reps {
+                if rk == ra_idx || rk == rb_idx { continue; }
+                if cx < sminx || cx > smaxx || cy < sminy || cy > smaxy { continue; }
+                if point_on_seg(cx, cy, sx, sy, ex, ey, seg_tol)
+                    && !pts_match(cx, cy, sx, sy, end_tol)
+                    && !pts_match(cx, cy, ex, ey, end_tol)
+                {
+                    if !seen_splits.contains(&rk) {
+                        seen_splits.push(rk);
+                    }
+                }
+            }
+        } else {
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    if let Some(bkt) = rep_grid.get(&(ly, gx, gy)) {
+                        for &(rk, cx, cy) in bkt {
+                            if rk == ra_idx || rk == rb_idx { continue; }
+                            if cx < sminx || cx > smaxx || cy < sminy || cy > smaxy { continue; }
+                            if point_on_seg(cx, cy, sx, sy, ex, ey, seg_tol)
+                                && !pts_match(cx, cy, sx, sy, end_tol)
+                                && !pts_match(cx, cy, ex, ey, end_tol)
+                            {
+                                if !seen_splits.contains(&rk) {
+                                    seen_splits.push(rk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !seen_splits.is_empty() {
+            extra_e += seen_splits.len() as i64;
+            for &rk in &seen_splits {
+                let wr = uf_find(&mut cpar, rk);
+                if u != wr {
+                    cpar[wr] = u;
+                }
+            }
+        }
+    }
+
+    let mut comp_roots = rustc_hash::FxHashSet::default();
+    for k in 0..v_count {
+        comp_roots.insert(uf_find(&mut cpar, k));
+    }
+    let e_total = (n_segs as i64) + extra_e;
+    let c_total = comp_roots.len() as i64;
+    e_total - (v_count as i64) + c_total
+}
+
+/// Exact Rust twin of `via_reduce.py:_fast_net_components` for analytic pads.
+/// Inputs:
+/// - `segs`: `(x1, y1, x2, y2, hw, layer_idx)`
+/// - `vias`: `(x, y, vr, layer_mask)`
+/// - `pads`: `(gx, gy, sx, sy, shape_code, rratio, rot_deg, flashed_mask, is_th, drill_ax, drill_ay, drill_bx, drill_by, drill_r, cons_r)`
+/// - `tol`: tolerance mm
+/// Returns `(pad_roots, seg_roots, via_roots)` where roots are canonical indices in `0..(np+ns+nv)`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn fast_net_components_rs(
+    segs: Vec<(f64, f64, f64, f64, f64, u32)>,
+    vias: Vec<(f64, f64, f64, u64)>,
+    pads: Vec<((f64, f64, f64, f64, u8, f64, f64, f64), (u64, bool, f64, f64, f64, f64, f64))>,
+    tol: f64,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let np = pads.len();
+    let ns = segs.len();
+    let nv = vias.len();
+    let tot = np + ns + nv;
+    if tot == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut par: Vec<usize> = (0..tot).collect();
+    #[inline]
+    fn uf_find(par: &mut [usize], mut x: usize) -> usize {
+        while par[x] != x {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        x
+    }
+    #[inline]
+    fn uf_union(par: &mut [usize], a: usize, b: usize) {
+        let ra = uf_find(par, a);
+        let rb = uf_find(par, b);
+        if ra != rb {
+            par[ra] = rb;
+        }
+    }
+    let inv_cell = 0.5f64;
+    let mut seg_grid: rustc_hash::FxHashMap<(u32, i32, i32), Vec<usize>> = rustc_hash::FxHashMap::default();
+    let mut seg_boxes: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(ns);
+    for (i, &(x1, y1, x2, y2, hw_s, sl)) in segs.iter().enumerate() {
+        let hw = hw_s + tol + 0.05;
+        let sx0 = x1.min(x2);
+        let sx1 = x1.max(x2);
+        let sy0 = y1.min(y2);
+        let sy1 = y1.max(y2);
+        seg_boxes.push((sx0, sx1, sy0, sy1, hw_s));
+        let gx0 = ((sx0 - hw) * inv_cell).floor() as i32;
+        let gx1 = ((sx1 + hw) * inv_cell).floor() as i32;
+        let gy0 = ((sy0 - hw) * inv_cell).floor() as i32;
+        let gy1 = ((sy1 + hw) * inv_cell).floor() as i32;
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                seg_grid.entry((sl, gx, gy)).or_default().push(i);
+            }
+        }
+    }
+    // 1. Segment-segment contacts on same layer
+    for (i, &(x1, y1, x2, y2, hwi, sl)) in segs.iter().enumerate() {
+        for &(px, py) in &[(x1, y1), (x2, y2)] {
+            let bx = (px * inv_cell).floor() as i32;
+            let by = (py * inv_cell).floor() as i32;
+            if let Some(bucket) = seg_grid.get(&(sl, bx, by)) {
+                for &j in bucket {
+                    if j == i || uf_find(&mut par, np + i) == uf_find(&mut par, np + j) {
+                        continue;
+                    }
+                    let (bx0, bx1, by0, by1, hwj) = seg_boxes[j];
+                    let r = hwi + hwj + tol;
+                    if px < bx0 - r || px > bx1 + r || py < by0 - r || py > by1 + r {
+                        continue;
+                    }
+                    let (jx1, jy1, jx2, jy2, _, _) = segs[j];
+                    if crate::obstacle_map::pt_seg_dist_f64(px, py, jx1, jy1, jx2, jy2) <= r {
+                        uf_union(&mut par, np + i, np + j);
+                    }
+                }
+            }
+        }
+    }
+    // Pad spatial grid if np > 16
+    let use_pgrid = np > 16;
+    let mut pgrid: rustc_hash::FxHashMap<(i32, i32), Vec<usize>> = rustc_hash::FxHashMap::default();
+    if use_pgrid {
+        for (pi, p) in pads.iter().enumerate() {
+            let (pdx, pdy, pr) = ((p.0).0, (p.0).1, (p.0).7);
+            let gx0 = ((pdx - pr) * inv_cell).floor() as i32;
+            let gx1 = ((pdx + pr) * inv_cell).floor() as i32;
+            let gy0 = ((pdy - pr) * inv_cell).floor() as i32;
+            let gy1 = ((pdy + pr) * inv_cell).floor() as i32;
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    pgrid.entry((gx, gy)).or_default().push(pi);
+                }
+            }
+        }
+    }
+    // 2. Via-segment and via-pad contacts
+    let mut seen_vp: Vec<usize> = Vec::new();
+    let mut seen_mark: Vec<u32> = if use_pgrid { vec![0u32; np] } else { Vec::new() };
+    let mut mark_gen: u32 = 0;
+    for (k, &(vx, vy, vr, v_mask)) in vias.iter().enumerate() {
+        let vk_idx = np + ns + k;
+        let bx = (vx * inv_cell).floor() as i32;
+        let by = (vy * inv_cell).floor() as i32;
+        let mut m = v_mask;
+        while m != 0 {
+            let lyr = m.trailing_zeros();
+            m &= m - 1;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if let Some(bucket) = seg_grid.get(&(lyr, bx + dx, by + dy)) {
+                        for &i in bucket {
+                            if uf_find(&mut par, vk_idx) == uf_find(&mut par, np + i) {
+                                continue;
+                            }
+                            let (bx0, bx1, by0, by1, hw_s) = seg_boxes[i];
+                            let r = vr + hw_s + tol;
+                            if vx < bx0 - r || vx > bx1 + r || vy < by0 - r || vy > by1 + r {
+                                continue;
+                            }
+                            let (sx1, sy1, sx2, sy2, _, _) = segs[i];
+                            if crate::obstacle_map::pt_seg_dist_f64(vx, vy, sx1, sy1, sx2, sy2) <= r {
+                                uf_union(&mut par, vk_idx, np + i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let check_pad = |pi: usize, par: &mut [usize]| {
+            let ((pdx, pdy, sx, sy, sh, rr, rot, pr), (fl_mask, is_th, dax, day, dbx, dby, dr)) = pads[pi];
+            if (vx - pdx).abs() > pr + vr || (vy - pdy).abs() > pr + vr {
+                return;
+            }
+            if (v_mask & fl_mask) != 0 {
+                let d = crate::obstacle_map::seg_pad_edge_dist_analytic(vx, vy, vx, vy, pdx, pdy, sx, sy, sh, rr, rot);
+                if d <= vr + 1e-4 {
+                    uf_union(par, vk_idx, pi);
+                }
+            } else if is_th && dr > 0.0 {
+                let d = crate::obstacle_map::pt_seg_dist_f64(vx, vy, dax, day, dbx, dby) - dr;
+                if d <= vr + 1e-4 {
+                    uf_union(par, vk_idx, pi);
+                }
+            }
+        };
+        if use_pgrid {
+            mark_gen = mark_gen.wrapping_add(1);
+            seen_vp.clear();
+            let gx0 = ((vx - vr) * inv_cell).floor() as i32;
+            let gx1 = ((vx + vr) * inv_cell).floor() as i32;
+            let gy0 = ((vy - vr) * inv_cell).floor() as i32;
+            let gy1 = ((vy + vr) * inv_cell).floor() as i32;
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    if let Some(pb) = pgrid.get(&(gx, gy)) {
+                        for &pi in pb {
+                            if seen_mark[pi] != mark_gen {
+                                seen_mark[pi] = mark_gen;
+                                seen_vp.push(pi);
+                            }
+                        }
+                    }
+                }
+            }
+            for &pi in &seen_vp {
+                check_pad(pi, &mut par);
+            }
+        } else {
+            for pi in 0..np {
+                check_pad(pi, &mut par);
+            }
+        }
+    }
+    // 3. Pad-segment contacts
+    // Collect active segment layers mask so TH pads only scan layers that actually have segments
+    let mut all_seg_layers: u64 = 0;
+    for &(_, _, _, _, _, sl) in &segs {
+        if sl < 64 {
+            all_seg_layers |= 1u64 << sl;
+        }
+    }
+    for (pi, &((pdx, pdy, sx, sy, sh, rr, rot, pr), (fl_mask, is_th, dax, day, dbx, dby, dr))) in pads.iter().enumerate() {
+        let scan_mask = if is_th && dr > 0.0 { all_seg_layers } else { fl_mask & all_seg_layers };
+        if scan_mask == 0 {
+            continue;
+        }
+        let gx0 = ((pdx - pr) * inv_cell).floor() as i32;
+        let gx1 = ((pdx + pr) * inv_cell).floor() as i32;
+        let gy0 = ((pdy - pr) * inv_cell).floor() as i32;
+        let gy1 = ((pdy + pr) * inv_cell).floor() as i32;
+        let mut m = scan_mask;
+        while m != 0 {
+            let lyr = m.trailing_zeros();
+            m &= m - 1;
+            let is_fl = ((fl_mask >> lyr) & 1) != 0;
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    if let Some(bucket) = seg_grid.get(&(lyr, gx, gy)) {
+                        for &i in bucket {
+                            if uf_find(&mut par, pi) == uf_find(&mut par, np + i) {
+                                continue;
+                            }
+                            let (bx0, bx1, by0, by1, hw) = seg_boxes[i];
+                            if pdx < bx0 - pr - hw || pdx > bx1 + pr + hw || pdy < by0 - pr - hw || pdy > by1 + pr + hw {
+                                continue;
+                            }
+                            let (sx1, sy1, sx2, sy2, _, _) = segs[i];
+                            if is_fl {
+                                if crate::obstacle_map::seg_pad_edge_dist_analytic(sx1, sy1, sx2, sy2, pdx, pdy, sx, sy, sh, rr, rot) <= hw + 1e-4 {
+                                    uf_union(&mut par, pi, np + i);
+                                }
+                            } else if crate::obstacle_map::seg_seg_dist_f64(sx1, sy1, sx2, sy2, dax, day, dbx, dby) <= dr + hw + 1e-4 {
+                                uf_union(&mut par, pi, np + i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let pad_roots = (0..np).map(|i| uf_find(&mut par, i)).collect();
+    let seg_roots = (0..ns).map(|i| uf_find(&mut par, np + i)).collect();
+    let via_roots = (0..nv).map(|i| uf_find(&mut par, np + ns + i)).collect();
+    (pad_roots, seg_roots, via_roots)
+}
