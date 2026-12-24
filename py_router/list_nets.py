@@ -312,131 +312,169 @@ def board_default_netclass_clearance(pcb_path, design_rules=None):
     return board_default_netclass_param(pcb_path, 'clearance', design_rules)
 
 
-def fine_pitch_via_ceiling(pcb_path, track_width, clearance, fab_min_via):
-    """Largest via that still threads the TIGHTEST fine-pitch BGA array on the
-    board (mm), or ``None`` when no array is tight enough to matter.
+_PERIMETER_PKG_TOKENS = (
+    'QFN', 'DFN', 'QFP', 'LCC', 'CLCC', 'PLCC', 'MLF',
+    'WSON', 'VSON', 'SOIC', 'TSSOP', 'SSOP', 'MSOP', 'SOT',
+)
 
-    A via must fit between two neighbouring balls with a track's worth of room
-    on each side: ``via <= pitch - 2*track - 2*clearance``. When the requested
-    via is larger, the escape engines cannot place it at all and every ball on
-    that array silently fails -- glasgow's U30 (0.80mm pitch) printed "via
-    0.45mm is large for 0.80mm pitch ... Try via <= 0.22mm" and then escaped
-    with ZERO vias, leaving a surface stub that cannot reach an inner layer and
-    shipping as an unrouted net (/IO_Banks/QB6).
 
-    Returns the ceiling floored at ``fab_min_via`` (a via below the fab floor is
-    unmanufacturable, so the best legal size is the larger of the two), or
-    ``None`` when every array already fits the requested via. Callers use this
-    to lower the EFFECTIVE via for the whole run, which is what actually fixes
-    the class: an escape-only clamp still routes into the congestion the
-    oversized via created earlier.
+def _is_perimeter_pkg_name(name):
+    upper = (name or '').upper()
+    if not upper:
+        return False
+    for tok in _PERIMETER_PKG_TOKENS:
+        if tok in upper:
+            return True
+    return False
 
-    ONLY genuine BGA arrays count. ``analyze_bga_grid`` happily returns a grid
-    for any pad cluster, and a DFN/QFN's thermal-pad-to-pin gap reads as a
-    0.10mm "pitch" -- glasgow's U8/U36 (DFN-6, 0.65mm) did exactly that and
-    dragged the whole board to a 0.25mm via it did not need. A real ball array
-    is a 2-D lattice: at least 3 distinct rows AND 3 distinct columns, with a
-    pitch no finer than 0.2mm (the same floor ``_COORD_TOL`` assumes).
+
+def _tightest_true_bga_array(pcb):
+    """Return ``(pitch_mm, ball_mm, ref, footprint_name)`` for the tightest
+    genuine 2-D interior-ball SMD BGA/WLCSP/array-LGA footprint on ``pcb``,
+    or ``None`` when no genuine ball array exists.
+
+    Perimeter-only packages (LGA-14 like LSM6DS3TR-C, QFN/DFN/QFP/LCC/PLCC/
+    WSON/SOIC/SOT, connectors, modules, and packages whose only interior pads
+    are an exposed/segmented thermal pad) return ``None``.
     """
-    try:
-        from kicad_parser import parse_kicad_pcb
-        from bga_fanout.grid import analyze_bga_grid
-    except Exception:
-        return None
-    try:
-        pcb = parse_kicad_pcb(pcb_path)
-    except Exception:
-        return None
-    tightest = None
-    for fp in pcb.footprints.values():
-        if len(fp.pads) < 12:
+    from bga_fanout.grid import analyze_bga_grid, detect_true_bga_pitch
+    tightest_pitch = None
+    tightest_info = None
+    for ref, fp in pcb.footprints.items():
+        if len(fp.pads) < 16:
+            continue
+        _name = getattr(fp, 'footprint_name', '') or ''
+        if _is_perimeter_pkg_name(_name):
             continue
         try:
-            g = analyze_bga_grid(fp)
+            if detect_true_bga_pitch(fp) is None:
+                continue
         except Exception:
             continue
-        if g is None:
+        smd = [
+            pp for pp in fp.pads
+            if not getattr(pp, 'drill', 0)
+            and any(l.endswith('.Cu') for l in (getattr(pp, 'layers', None) or ()))
+        ]
+        if len(smd) < 16:
             continue
-        # A BALL ARRAY is a dense 2-D lattice. A connector (USB-C: 14 rows x
-        # 3 cols) or a QFN (7x7 with a thermal pad) also yields a grid, and
-        # their 0.5mm "pitch" is a pin pitch, not a ball pitch -- clamping the
-        # whole board's via for one of those is what regressed haasoscope
-        # (GND 2 -> 19 disconnected components). Require a square-ish lattice
-        # with enough rows AND columns to be a real array.
-        if len(g.rows) < 5 or len(g.cols) < 5:
+        if len(smd) == len(fp.pads):
+            g_src = fp
+        else:
+            class _SmdView:
+                __slots__ = ('pads',)
+                def __init__(self, _pads):
+                    self.pads = _pads
+            g_src = _SmdView(smd)
+        try:
+            g = analyze_bga_grid(g_src)
+        except Exception:
             continue
-        # A QFN/DFN is NOT a ball array: its pins form a perimeter lattice
-        # that reads as a dense grid (haasoscope U2, QFN-76 at 0.4mm, reports
-        # 23x23), and clamping the board's via for it regressed GND 2 -> 19
-        # disconnected components. The footprint NAME is the reliable signal
-        # -- a real array says BGA (or the vendor's own ball-array name).
-        _name = (getattr(fp, 'footprint_name', '') or '').upper()
-        if 'QFN' in _name or 'DFN' in _name or 'QFP' in _name:
+        if g is None or len(g.rows) < 5 or len(g.cols) < 5:
             continue
         p = min(g.pitch_x, g.pitch_y)
         if p < 0.2:
             continue
-        if tightest is None or p < tightest:
-            tightest = p
-    if tightest is None:
+        max_p = max(g.pitch_x, g.pitch_y)
+        ball_pads = [pp for pp in smd if max(pp.size_x, pp.size_y) <= max_p * 0.95]
+        if not ball_pads:
+            ball_pads = smd
+        ball = max(max(pp.size_x, pp.size_y) for pp in ball_pads)
+        if tightest_pitch is None or p < tightest_pitch:
+            tightest_pitch = p
+            tightest_info = (p, ball, getattr(fp, 'reference', None) or ref, _name)
+    return tightest_info
+
+
+def tightest_true_bga_info(pcb_path):
+    """Parse ``pcb_path`` and return ``(pitch_mm, ball_mm, ref, footprint_name)``
+    for its tightest genuine BGA array, or ``None``."""
+    try:
+        from kicad_parser import parse_kicad_pcb
+        pcb = parse_kicad_pcb(pcb_path)
+        return _tightest_true_bga_array(pcb)
+    except Exception:
         return None
+
+
+def fine_pitch_via_ceiling(pcb_path, track_width, clearance, fab_min_via):
+    """Largest via that still threads the TIGHTEST fine-pitch BGA array on the
+    board (mm), or ``None`` when no genuine ball array exists.
+
+    A via must fit between two neighbouring balls with a track's worth of room
+    on each side: ``via <= pitch - 2*track - 2*clearance``.
+
+    ONLY genuine 2-D interior-ball SMD BGA arrays count (validated via
+    :func:`bga_fanout.grid.detect_true_bga_pitch` + >=5x5 lattice). Perimeter-
+    only packages (LGA-14 like LSM6DS3TR-C, QFN/DFN/QFP/LCC, modules, headers,
+    and exposed thermal pads) have zero interior signal balls and are ignored.
+    """
+    info = tightest_true_bga_info(pcb_path)
+    if info is None:
+        return None
+    tightest = info[0]
     ideal = tightest - 2 * track_width - 2 * clearance
     return max(fab_min_via, ideal)
 
 
 def fine_pitch_track_ceiling(pcb_path, clearance, fab_min_track):
     """Largest track width that still escapes the TIGHTEST fine-pitch BGA array
-    on the board (mm), or ``None`` when no array is tight enough to matter.
+    on the board (mm), or ``None`` when no genuine ball array exists.
 
     A track must fit between two neighbouring balls with clearance on each
-    side: ``track <= pitch - ball - 2*clearance``. When the requested track is
-    larger, the escape engines cannot place it at all and every ball on that
-    array fails. Measured on haasoscope_pro_max_test (0.8mm-pitch G529, 0.4mm
-    pads, 0.300mm channel): at the default 0.3mm track the router spent 61868
-    iterations, routed 0 of 11 single-ended nets, and left the board with MORE
-    disconnected nets (9) than it started with (4). At 0.15mm it routed 222 of
-    223 and left 3. The router already printed a hint naming the fix; this
-    makes it actionable, exactly as ``fine_pitch_via_ceiling`` does for vias.
-
-    Returns the ceiling floored at ``fab_min_track`` (a track below the fab
-    floor is unmanufacturable), or ``None`` when every array already fits.
-    Uses the same BGA-array validation as ``fine_pitch_via_ceiling``: a QFN/DFN
-    perimeter lattice and a connector are not ball arrays, and clamping the
-    whole board for one of those regressed haasoscope (GND 2 -> 19).
+    side: ``track <= pitch - ball - 2*clearance``. Uses the same genuine
+    interior-ball BGA validation as :func:`fine_pitch_via_ceiling`.
     """
     try:
         from kicad_parser import parse_kicad_pcb
-        from bga_fanout.grid import analyze_bga_grid
+        pcb = parse_kicad_pcb(pcb_path)
     except Exception:
         return None
     try:
-        pcb = parse_kicad_pcb(pcb_path)
+        from bga_fanout.grid import analyze_bga_grid, detect_true_bga_pitch
     except Exception:
         return None
     tightest = None
     for fp in pcb.footprints.values():
-        if len(fp.pads) < 12:
+        if len(fp.pads) < 16:
+            continue
+        _name = getattr(fp, 'footprint_name', '') or ''
+        if _is_perimeter_pkg_name(_name):
             continue
         try:
-            g = analyze_bga_grid(fp)
+            if detect_true_bga_pitch(fp) is None:
+                continue
         except Exception:
             continue
-        if g is None:
+        smd = [
+            pp for pp in fp.pads
+            if not getattr(pp, 'drill', 0)
+            and any(l.endswith('.Cu') for l in (getattr(pp, 'layers', None) or ()))
+        ]
+        if len(smd) < 16:
             continue
-        if len(g.rows) < 5 or len(g.cols) < 5:
+        if len(smd) == len(fp.pads):
+            g_src = fp
+        else:
+            class _SmdView:
+                __slots__ = ('pads',)
+                def __init__(self, _pads):
+                    self.pads = _pads
+            g_src = _SmdView(smd)
+        try:
+            g = analyze_bga_grid(g_src)
+        except Exception:
             continue
-        _name = (getattr(fp, 'footprint_name', '') or '').upper()
-        if 'QFN' in _name or 'DFN' in _name or 'QFP' in _name:
+        if g is None or len(g.rows) < 5 or len(g.cols) < 5:
             continue
         p = min(g.pitch_x, g.pitch_y)
         if p < 0.2:
             continue
-        # Ball diameter: the largest pad on the array. A BGA ball is round,
-        # so its pad is the ball size; the channel is pitch - ball.
-        try:
-            ball = max(max(pp.size_x, pp.size_y) for pp in fp.pads)
-        except Exception:
-            continue
+        max_p = max(g.pitch_x, g.pitch_y)
+        ball_pads = [pp for pp in smd if max(pp.size_x, pp.size_y) <= max_p * 0.95]
+        if not ball_pads:
+            ball_pads = smd
+        ball = max(max(pp.size_x, pp.size_y) for pp in ball_pads)
         channel = p - ball
         if channel <= 0:
             continue

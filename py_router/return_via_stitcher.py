@@ -1494,7 +1494,8 @@ def stitch_return_vias(
             _nearby_pads = [(_i, _p[0], _p[1], _p[2], _p[3], _p[4], _p[5], _p[6])
                             for _i, _p in enumerate(all_pads_info)]
         else:
-            _pq_r = r_cu + max(_max_any_clr, npth_hole_clr, h2h_clr) + 0.55
+            _snpc_q = max(0.05, float(getattr(eff_cfg, "same_net_pad_clearance", -1.0) or -1.0))
+            _pq_r = r_cu + max(_max_any_clr, npth_hole_clr, h2h_clr, _snpc_q) + 0.55
             _pgx0 = int(math.floor((vx - _pq_r) * _INV_SP_CELL))
             _pgx1 = int(math.floor((vx + _pq_r) * _INV_SP_CELL))
             _pgy0 = int(math.floor((vy - _pq_r) * _INV_SP_CELL))
@@ -1519,7 +1520,8 @@ def stitch_return_vias(
                 else:
                     pclr_pad = max(base_clr, local_clr)
                 _pad_pclr_cache[_pk] = pclr_pad
-            max_r = pr + r_cu + max(pclr_pad, npth_hole_clr, h2h_clr) + 0.5
+            _snpc_r = max(0.05, float(getattr(eff_cfg, "same_net_pad_clearance", -1.0) or -1.0))
+            max_r = pr + r_cu + max(pclr_pad, npth_hole_clr, h2h_clr, _snpc_r) + 0.5
             if abs(vx - pad.global_x) > max_r or abs(vy - pad.global_y) > max_r:
                 continue
             if cap is not None:
@@ -1540,7 +1542,11 @@ def stitch_return_vias(
             if pl:
                 pdist = point_to_pad_distance(vx, vy, pad)
                 if pnid == rnid:
-                    if pdist < r_cu + 0.05:
+                    _sn_clr = 0.05
+                    _cfg_snpc = getattr(eff_cfg, "same_net_pad_clearance", -1.0)
+                    if _cfg_snpc is not None and float(_cfg_snpc) > _sn_clr and not getattr(pad, "drill", 0):
+                        _sn_clr = float(_cfg_snpc)
+                    if pdist < r_cu + _sn_clr:
                         return False
                 else:
                     if pdist < pclr_pad + r_cu + _SAFETY_MM:

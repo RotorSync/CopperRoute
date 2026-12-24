@@ -284,10 +284,16 @@ def detect_true_bga_pitch(footprint) -> Optional[float]:
     x0, x1 = g.cols[0] + _COORD_TOL, g.cols[-1] - _COORD_TOL
     y0, y1 = g.rows[0] + _COORD_TOL, g.rows[-1] - _COORD_TOL
     interior = 0
+    interior_pnums = set()
+    has_named_interior = False
     for p in smd:
         if (x0 < p.global_x < x1 and y0 < p.global_y < y1
                 and max(p.size_x, p.size_y) <= max_p * 0.90):
             interior += 1
-            if interior >= 4:
+            pn = str(getattr(p, 'pad_number', '') or '').strip()
+            if pn:
+                has_named_interior = True
+                interior_pnums.add(pn)
+            if interior >= 4 and (not has_named_interior or len(interior_pnums) >= 4):
                 return 0.5 * (px + py)
     return None

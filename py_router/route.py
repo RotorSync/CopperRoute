@@ -10283,17 +10283,18 @@ For differential pair routing, use route_diff.py:
         # to 0.25, while at the routed 0.092 track the same array fits 0.416
         # and the 0.45 asked is legal. Resolve the same ceiling here so the
         # two agree; a board that keeps its track width is unaffected.
-        try:
-            from list_nets import fine_pitch_track_ceiling as _fptc
-            from fab_tiers import fab_floor_ladder as _ffl
-            _fabmin_tw = min(f.get('track_width', 0.0889)
-                             for f in _ffl(_ncu))
-            _tceil = _fptc(args.input_file, _clr_eff, _fabmin_tw)
-            if (_tceil is not None and _tceil < _tw_eff - 1e-9
-                    and (_tw_eff - _tceil) >= 0.05):
-                _tw_eff = _tceil
-        except Exception:
-            pass
+        if not _tw_explicit:
+            try:
+                from list_nets import fine_pitch_track_ceiling as _fptc
+                from fab_tiers import fab_floor_ladder as _ffl
+                _fabmin_tw = min(f.get('track_width', 0.0889)
+                                 for f in _ffl(_ncu))
+                _tceil = _fptc(args.input_file, _clr_eff, _fabmin_tw)
+                if (_tceil is not None and _tceil < _tw_eff - 1e-9
+                        and (_tw_eff - _tceil) >= 0.05):
+                    _tw_eff = _tceil
+            except Exception:
+                pass
         _ceil = fine_pitch_via_ceiling(args.input_file, _tw_eff,
                                        _clr_eff, _fabmin)
         # Only clamp when the requested via is SUBSTANTIALLY too large. A
@@ -10310,31 +10311,60 @@ For differential pair routing, use route_diff.py:
         # (undersized 6318, drc 1489). The track ceiling has the same guard
         # (track_width_from_class); this one never did, and because the call
         # above raised TypeError on every run the guard was never missed.
+        _bga_label = "the tightest BGA array"
+        if _ceil is not None:
+            try:
+                from list_nets import tightest_true_bga_info as _ttbi
+                _binfo = _ttbi(args.input_file)
+                if _binfo is not None:
+                    _bga_label = f"{_binfo[2]} ({_binfo[0]:g}mm BGA)"
+            except Exception:
+                pass
         _declared_via = None
+        _board_min_via = None
+        _board_min_drill = None
         if not _vs_explicit:
             try:
-                from list_nets import board_default_netclass_param as _bdp
+                from list_nets import (board_default_netclass_param as _bdp,
+                                       board_constraint as _bc_via)
                 _declared_via = _bdp(args.input_file, 'via_diameter')
+                _board_min_via = _bc_via(args.input_file, 'min_via_diameter')
+                _board_min_drill = _bc_via(args.input_file, 'min_via_drill')
             except Exception:
                 _declared_via = None
-        if (_declared_via is not None and _ceil is not None
-                and _ceil < _declared_via - 1e-9):
-            print(f"Fine-pitch via ceiling: the tightest BGA array fits "
-                  f"{_ceil}mm, but the board's Default net class declares "
-                  f"{_declared_via}mm -- keeping the declared via (pass "
+        if _vs_explicit and _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
+            # Explicit --via-size / --via-drill is an operator/fab decision
+            # (matching fine_pitch_track_ceiling's _track_width_explicit guard):
+            # warn with the exact BGA ref/pitch instead of overriding every via
+            # on the board below the caller's explicit specification.
+            print(f"Fine-pitch via ceiling: {_bga_label} fits {_ceil:g}mm vias, "
+                  f"smaller than explicit --via-size {args.via_size:g}mm -- "
+                  f"keeping explicit --via-size/--via-drill (omit --via-size "
+                  f"to allow auto-scaling, or lower --via-size if BGA escapes stall).")
+            _ceil = None
+        _via_floor_decl = max(
+            [v for v in (_declared_via, _board_min_via) if v is not None],
+            default=None,
+        )
+        if (_via_floor_decl is not None and _ceil is not None
+                and _ceil < _via_floor_decl - 1e-9):
+            _src_desc = ("the board's Default net class / min_via_diameter constraint"
+                         if (_declared_via is not None and _board_min_via is not None)
+                         else ("the board's min_via_diameter constraint"
+                               if _declared_via is None else "the board's Default net class"))
+            print(f"Fine-pitch via ceiling: {_bga_label} fits "
+                  f"{_ceil:g}mm, but {_src_desc} declares "
+                  f"{_via_floor_decl:g}mm -- keeping the declared via (pass "
                   f"--via-size to override).")
             _ceil = None
         if _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
-            # Applied even when --via-size was given: a via that cannot
-            # physically thread the array is not a preference the router can
-            # honor, it is a guaranteed escape failure. The user's number is
-            # reported so the override is never silent.
-            print(f"Fine-pitch via ceiling: {args.via_size}mm via cannot "
-                  f"thread the tightest BGA array; using {_ceil}mm "
-                  f"(fab min {_fabmin}mm).")
+            print(f"Fine-pitch via ceiling: {args.via_size:g}mm via cannot "
+                  f"thread {_bga_label}; using {_ceil:g}mm "
+                  f"(fab min {_fabmin:g}mm).")
             args.via_size = _ceil
+            _drill_floor = max(_fabmin * 0.6, _board_min_drill or 0.0)
             args.via_drill = min(args.via_drill,
-                                 max(_fabmin * 0.6, _ceil - 0.10))
+                                 max(_drill_floor, _ceil - 0.10))
     except Exception as _e:
         print(f"  (fine-pitch via ceiling unavailable: {_e})")
 
