@@ -821,7 +821,7 @@ def _corpus_net_bend_stats(segs, tol=0.02):
 def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
                 same_net_segs=None, chain_segs=None, outer_F=None, pad_E=None, config=None,
                 other_pads=None, preserved_pads=None, other_vias=None, preserved_branches=None,
-                local_split_ok_fn=None):
+                local_split_ok_fn=None, cand_ok_fn=None):
     """Try to re-bend entry segment (or short quantization-stub chain) so it
     enters pad perpendicular to its edge or cleanly along its major axis.
 
@@ -1020,6 +1020,8 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
         if not _same_net_segments_clean([seg1, seg2], other_layer, anchors):
             continue
         if not _cand_anchors_ok([seg1, seg2]):
+            continue
+        if cand_ok_fn is not None and not cand_ok_fn(rem_chain, [seg1, seg2]):
             continue
         if not _clear_seg(fx, fy, bx, by):
             continue
@@ -1387,8 +1389,27 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                 entry_dir = _m.degrees(_m.atan2(leg_near[1] - cur_F[1],
                                                 leg_near[0] - cur_F[0])) % 180.0
                 long_axis, face_normal = _pad_entry_info(pad)
-                bad_angle = (_angle_between(entry_dir, face_normal) > 30.0
-                             and _angle_between(entry_dir, long_axis) > 15.0)
+                _psx = getattr(pad, 'size_x', 0.0) or 0.0
+                _psy = getattr(pad, 'size_y', 0.0) or 0.0
+                _is_circular_oval = (
+                    min(_psx, _psy) > 0.0
+                    and max(_psx, _psy) < 1.2 * min(_psx, _psy)
+                )
+                _circ_oval_no_add_bends = False
+                if _is_circular_oval:
+                    # Equal-axis ovals are geometrically circles (no corners):
+                    # straighten genuinely off-angle entries unconditionally, and allow
+                    # 45-deg rebends only when they add ZERO net bends (collinear merge).
+                    _rem45 = entry_dir % 45.0
+                    if min(_rem45, 45.0 - _rem45) > 1.0:
+                        bad_angle = True
+                    else:
+                        bad_angle = (_angle_between(entry_dir, face_normal) > 30.0
+                                     and _angle_between(entry_dir, long_axis) > 15.0)
+                        _circ_oval_no_add_bends = bad_angle
+                else:
+                    bad_angle = (_angle_between(entry_dir, face_normal) > 30.0
+                                 and _angle_between(entry_dir, long_axis) > 15.0)
                 # Also fix off-angle <0.15mm quantization stubs even if real_leg is straight
                 has_off_angle_stub = False
                 if len(stub_chain) > 1:
@@ -1411,6 +1432,14 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                     _dl = _new_l - _old_l
                     return (_bpe_total_b + _db) * _bpe_total_l <= _bpe_total_b * (_bpe_total_l + _dl)
 
+                _cand_ok = None
+                if _circ_oval_no_add_bends and not has_off_angle_stub:
+                    def _cand_ok(_r_c, _a_c):
+                        _ob_co, _ = _bpe_net_bl.get(nid, (0, 0.0))
+                        _rc_co = {id(x) for x in _r_c}
+                        _nb_co, _ = _corpus_net_bend_stats([x for x in segs if id(x) not in _rc_co] + _a_c)
+                        return _nb_co < _ob_co
+
                 res = _try_rebend(pcb_data, nid, best, pad,
                                   clears_fn=_use_cfn, extra_foreign=extra_foreign,
                                   same_net_segs=segs,
@@ -1420,7 +1449,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                                   preserved_pads=_preserved_pads,
                                   other_vias=_layer_other_vias,
                                   preserved_branches=_preserved_branches,
-                                  local_split_ok_fn=_ls_ok)
+                                  local_split_ok_fn=_ls_ok,
+                                  cand_ok_fn=_cand_ok)
                 if res is None and has_desc:
                     if any(not clears_fn_nom(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
                                              cs.layer, nid, cs.width or 0.2)
@@ -1442,7 +1472,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                                           preserved_pads=_preserved_pads,
                                           other_vias=_layer_other_vias,
                                           preserved_branches=_preserved_branches,
-                                          local_split_ok_fn=_ls_ok)
+                                          local_split_ok_fn=_ls_ok,
+                                          cand_ok_fn=_cand_ok)
                         pcb_data._beautify_clr = clr
                         pcb_data._beautify_nc = nc
                         _tier_c = eff_clr
@@ -1566,6 +1597,17 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
     sense_nets = _sense_net_ids(pcb_data)
 
     config = _clamp_config_layer_floor(config, clr)
+    _local_cc_adapter = False
+    if spatial_adapter is None and len(getattr(pcb_data, 'segments', ())) >= 100:
+        from clearance_batch import SpatialClearanceAdapter as _CC_SCA
+        _sa_try = _CC_SCA(
+            pcb_data, net_clearances=nc, base_clearance=clr,
+            board_edge_clearance=bec,
+            track_clearances=(getattr(config, 'track_clearances', None) or None) if config else None,
+            config=config)
+        if _sa_try.available:
+            spatial_adapter = _sa_try
+            _local_cc_adapter = True
     _sync_adapter_and_caches(pcb_data, spatial_adapter)
 
     clears_fn_nom = make_fast_exact_segment_clearance_checker(
@@ -1710,10 +1752,10 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                 d2 = vx * vx + vy * vy
                 if d2 > _max_ch_dist_sq or d2 < 1e-12:
                     continue
-                d = sqrt(d2)
                 proj = vx * nx + vy * ny
-                if (proj if proj >= 0.0 else -proj) < 0.35 * d:
+                if proj * proj < 0.1225 * d2:
                     continue
+                d = sqrt(d2)
                 eff_d = d - item[7]
                 if eff_d < 0.0: eff_d = 0.0
                 if proj > 0.0:
@@ -1728,10 +1770,10 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                 d2 = vx * vx + vy * vy
                 if d2 > _max_ch_dist_sq or d2 < 1e-12:
                     continue
-                d = sqrt(d2)
                 proj = vx * nx + vy * ny
-                if (proj if proj >= 0.0 else -proj) < 0.35 * d:
+                if proj * proj < 0.1225 * d2:
                     continue
+                d = sqrt(d2)
                 eff_d = d - item[3]
                 if eff_d < 0.0: eff_d = 0.0
                 if proj > 0.0:
@@ -1983,7 +2025,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                     w_next = s_next.width if s_next.width > 0 else 0.2
                     w = max(w_prev, w_mid, w_next)
                     L = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    if L < 0.65:
+                    if L < 0.60:
                         i += 1
                         continue
                     ang = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0])) % 45.0
@@ -2088,7 +2130,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         p1[0], p1[1], p2[0], p2[1], layer, tri_ids, _max_ch_dist + 1.55)
                     cur_asym, _diff_pn, _abs_diff = _run_asymmetry(
                         p1[0], p1[1], p2[0], p2[1], nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                    if cur_asym is None or cur_asym <= 0.12 or _abs_diff <= 0.06:
+                    if cur_asym is None or cur_asym <= 0.10 or _abs_diff <= 0.05:
                         i += 1
                         continue
 
@@ -2129,7 +2171,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 continue
                             new_asym, _, _ = _run_asymmetry(np1[0], np1[1], np2[0], np2[1],
                                                             nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                            if new_asym is None or new_asym >= cur_asym - 0.025:
+                            if new_asym is None or new_asym >= cur_asym - 0.020:
                                 continue
                             cand_segs = [
                                 Segment(start_x=p0[0], start_y=p0[1], end_x=np1[0], end_y=np1[1],
@@ -2219,17 +2261,13 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             # Same-net pour-zone connectivity guard (Codex R1 P1 #1)
                             _a_conn = None
                             if pour_on_layer:
-                                from plane_fill_model import CopperView as _cc_CopperView
+                                from beautify_stub_repair import _pour_trial_views as _cc_pour_views
+                                _base_pcb_cc, _trial_pcb_cc = _cc_pour_views(
+                                    pcb_data, nid, zones_nid, tri_ids, cand_segs, _tc)
                                 b_c = _tc.get('conn')
                                 if b_c is None:
-                                    _base_pcb_cc = _cc_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
                                     b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=_base_pcb_cc)
                                     _tc['conn'] = b_c
-                                _trial_pcb_cc = _cc_CopperView(
-                                    pcb_data,
-                                    [s for s in pcb_data.segments if id(s) not in tri_ids] + list(cand_segs),
-                                    pcb_data.vias,
-                                )
                                 _a_conn = _cc_cnc(nid, _trial_cc, vias_nid, pads_nid, zones_nid, pcb_data=_trial_pcb_cc)
                                 if (len(_a_conn.get('disconnected_pads') or []) > len(b_c.get('disconnected_pads') or [])
                                         or (_a_conn.get('num_components') or 1) > (b_c.get('num_components') or 1)
@@ -2252,6 +2290,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             # (Codex Blocker 4): invalidate all cached 'conn' entries on every splice.
                             for _other_tc in _cc_topo_cache.values():
                                 _other_tc.pop('conn', None)
+                                _other_tc.pop('_cv', None)
                             cur_layer_segs = other_layer_segs + cand_segs
                             moved = True
                             pass_moved += 1
@@ -2270,7 +2309,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
             _cc_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
-            if spatial_adapter is not None:
+            if spatial_adapter is not None and not _local_cc_adapter:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
 
     all_rem_ids = {id(s) for s in removed_all}
