@@ -455,8 +455,12 @@ def _local_splice_preserves_connectivity(rem_list, add_segs, layer,
         can never increase. Returns False (fall back to exact cnc()) whenever
         any precondition is not met.
     """
-    if zones_nid or not rem_list or not add_segs:
+    if not rem_list or not add_segs:
         return False
+    if zones_nid:
+        from kicad_parser import pour_zones as _ls_pour_zones
+        if any(z.layer == layer for z in _ls_pour_zones(zones_nid)):
+            return False
     # Verify all add_segs are on layer and form 1 connected component by endpoints
     n_add = len(add_segs)
     for ns in add_segs:
@@ -1171,6 +1175,51 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
     return E - V + C
 
 
+def _pour_trial_views(pcb_data, nid, zones_nid, rem_id_set, add_list, ncache,
+                      base_segs_override=None):
+    """Return (base_pcb, trial_pcb) for a same-net trial of ``nid`` on poured nets.
+
+    Preserves 2-priority pour isolation: when ANY pour zone of ``nid`` has a
+    higher-priority foreign pour on its layer, returns fresh isolated CopperViews
+    reflecting the exact pre- and post-trial segment sets. When no zone of ``nid``
+    has a higher-priority foreign pour, foreign copper for ``nid``'s zones is
+    invariant across same-net trials, so a single isolated CopperView cached in
+    ``ncache['_cv']`` (invalidated on any foreign-net splice) is bit-exact and
+    eliminates redundant 1.5M-cell ZoneFillModel re-rasterizations.
+    """
+    from kicad_parser import pour_zones as _pv_pour_zones
+    pours = _pv_pour_zones(zones_nid)
+    if not pours or pcb_data is None:
+        return pcb_data, pcb_data
+    from plane_fill_model import CopperView as _pv_CopperView, _higher_pours as _pv_higher
+    has_higher = ncache.get('_has_higher_pour') if ncache is not None else None
+    if has_higher is None:
+        has_higher = any(_pv_higher(pcb_data, z) for z in pours)
+        if ncache is not None:
+            ncache['_has_higher_pour'] = has_higher
+    if has_higher:
+        if base_segs_override is not None:
+            other_segs = [s for s in pcb_data.segments if s.net_id != nid]
+            base_v = _pv_CopperView(pcb_data, other_segs + list(base_segs_override), pcb_data.vias)
+            trial_net = [s for s in base_segs_override if id(s) not in rem_id_set]
+            if add_list:
+                trial_net.extend(add_list)
+            trial_v = _pv_CopperView(pcb_data, other_segs + trial_net, pcb_data.vias)
+            return base_v, trial_v
+        base_v = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+        trial_segs = [s for s in pcb_data.segments if id(s) not in rem_id_set]
+        if add_list:
+            trial_segs.extend(add_list)
+        trial_v = _pv_CopperView(pcb_data, trial_segs, pcb_data.vias)
+        return base_v, trial_v
+    cv = ncache.get('_cv') if ncache is not None else None
+    if cv is None:
+        cv = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+        if ncache is not None:
+            ncache['_cv'] = cv
+    return cv, cv
+
+
 def _via_support_preserved(via_cache, rem_id_set, add_segs):
     """Return True iff replacing ``rem_id_set`` with ``add_segs`` keeps every
     via's supported copper-layer set a superset of its prior support (exact)."""
@@ -1354,6 +1403,7 @@ def beautify_stub_repair(pcb_data,
             for _oc in _net_before_cache.values():
                 _oc.pop('conn', None)
                 _oc.pop('conn_sf', None)
+                _oc.pop('_cv', None)
         else:
             touched = set()
             for s in rem_list:
@@ -1369,6 +1419,7 @@ def beautify_stub_repair(pcb_data,
             for _oc in _net_before_cache.values():
                 _oc.pop('conn', None)
                 _oc.pop('conn_sf', None)
+                _oc.pop('_cv', None)
 
     def clears(nid, x1, y1, x2, y2, layer, w, use_descended=False):
         try:
@@ -1547,9 +1598,11 @@ def beautify_stub_repair(pcb_data,
         tgt_pad = _cand_anchors[0][3]
         tgt_via = _cand_anchors[0][4]
 
+        _tgt_pad_unflashed = False
         if tgt_pad is not None:
             from connectivity import pad_unflashed_layers as _bsr_tgt_unf
             if pad_is_plated_through(tgt_pad) and layer in _bsr_tgt_unf(tgt_pad, cu_layers):
+                _tgt_pad_unflashed = True
                 from kicad_parser import pad_drill_capsule as _bsr_tgt_cap
                 _tc0, _tc1, _tcr = _bsr_tgt_cap(tgt_pad)
                 tx_, ty_ = 0.5 * (_tc0[0] + _tc1[0]), 0.5 * (_tc0[1] + _tc1[1])
@@ -1751,7 +1804,13 @@ def beautify_stub_repair(pcb_data,
                         if not at_end_A:
                             # Two same-net traces co-landing on the same target pad/via are already
                             # electrically joined by that pad/via's copper (not an external T-branch).
-                            if _idx_r == 0 and _in_tgt_copper(_po[0], _po[1]) and _in_tgt_copper(_pr[0], _pr[1]):
+                            _po_on_tgt = _in_tgt_copper(_po[0], _po[1]) or (
+                                tgt_pad is not None
+                                and not _tgt_pad_unflashed
+                                and not _is_prot(osg)
+                                and point_to_pad_distance(_po[0], _po[1], tgt_pad) <= ow_h - 0.05
+                            )
+                            if _idx_r == 0 and _po_on_tgt and _in_tgt_copper(_pr[0], _pr[1]):
                                 _osg_intra_tgt = True
                             else:
                                 _osg_has_t = True
@@ -1930,7 +1989,10 @@ def beautify_stub_repair(pcb_data,
                 if l1 < 0.02 or l2 < 0.02:
                     continue
                 dev = _pt_to_polyline_dist(bx, by, orig_poly)
-                if dev > max_allowed_dev:
+                _lim_1b = max_allowed_dev
+                if not cand_paths and tgt_pad is not None and len(rem_list) == 1:
+                    _lim_1b = max(max_allowed_dev, min(2.5, 0.60 * L_ac))
+                if dev > _lim_1b:
                     continue
                 c_pts = [(ax, ay), (bx, by), (tx_, ty_)]
                 edir = _real_entry_dir(c_pts)
@@ -2470,23 +2532,12 @@ def beautify_stub_repair(pcb_data,
                         rem_list, nsegs, layer, other_layer_segs,
                         pads_nid, vias_nid, zones_nid, cu_layers,
                         pad_bbox_fn=_get_pad_bbox):
-                    _has_pour_bsr = bool(_bsr_pour_zones(zones_nid))
+                    _bsr_base_pcb, _bsr_trial_pcb = _pour_trial_views(
+                        pcb_data, nid, zones_nid, rem_local_ids, nsegs, _ncache)
                     before_conn = _ncache.get('conn')
                     if before_conn is None:
-                        _bsr_base_pcb = pcb_data
-                        if _has_pour_bsr:
-                            from plane_fill_model import CopperView as _bsr_CopperView_b
-                            _bsr_base_pcb = _bsr_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
                         before_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_bsr_base_pcb)
                         _ncache['conn'] = before_conn
-                    _bsr_trial_pcb = pcb_data
-                    if _has_pour_bsr:
-                        from plane_fill_model import CopperView as _bsr_CopperView
-                        _bsr_trial_pcb = _bsr_CopperView(
-                            pcb_data,
-                            [s for s in pcb_data.segments if id(s) not in rem_local_ids] + list(nsegs),
-                            pcb_data.vias,
-                        )
                     after_conn = cnc(nid, trial_net_segs, vias_nid, pads_nid, zones_nid, pcb_data=_bsr_trial_pcb)
                     bd = len(before_conn.get('disconnected_pads') or [])
                     ad = len(after_conn.get('disconnected_pads') or [])
@@ -2533,6 +2584,381 @@ def beautify_stub_repair(pcb_data,
 
             if _best_attempt_key is not None and _best_attempt_key[0] == 0 and _best_attempt_key[1] == 0 and _best_attempt_key[2] <= 0:
                 break
+
+        # Phase 1b: Local tail-split re-embed for longer segments (L >= 0.35mm).
+        # When full-leg F -> C re-embedding failed (foreign clearance along a long
+        # trunk, mid-span via/pad/T-branch contact on F -> P_split, or same-net
+        # clutter near F), keep the trunk prefix F -> P_split strictly unchanged
+        # and re-embed ONLY the short final approach P_split -> (B ->) C into the
+        # target pad/via center.
+        _ts_tiny_octo = (
+            math.hypot(x - tx_, y - ty_) <= 0.035
+            and _is_octolinear_dir(tx_ - fx, ty_ - fy, tol_deg=0.8)
+        )
+        _ts_has_mid_via = False
+        _ts_mid_via_ds = []
+        if _o_len >= 0.35 and not _is_prot(o):
+            _ts_ux0 = (x - fx) / _o_len
+            _ts_uy0 = (y - fy) / _o_len
+            for _ov in layer_vias_other:
+                if id(_ov) in _coloc_vias_at_tgt:
+                    continue
+                _vr = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0
+                if _pt_seg_dist(_ov.x, _ov.y, fx, fy, x, y) <= _vr + w / 2.0 + 0.025:
+                    _ts_has_mid_via = True
+                    _dv = (x - _ov.x) * _ts_ux0 + (y - _ov.y) * _ts_uy0
+                    if 0.04 <= _dv <= _o_len - 0.05:
+                        _ts_mid_via_ds.append(_dv)
+        if (chosen_rem is None and _wiggle_seg is None and _o_len >= 0.35
+                and not _is_prot(o) and _pt_outside_tgt(fx, fy)
+                and (not _ts_tiny_octo or _ts_has_mid_via)):
+            _ts_ux = (x - fx) / _o_len
+            _ts_uy = (y - fy) / _o_len
+            def _pt_outside_tgt_env(px_, py_):
+                # Strictly outside target copper by w/2 + 0.02 so neither P_split nor
+                # an intermediate elbow overlaps target copper (prevents StrictRemovalModel
+                # from later stripping the final leg into a dangling stub).
+                if tgt_pad is not None:
+                    return point_to_pad_distance(px_, py_, tgt_pad) > w * 0.5 + 0.02
+                return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) > (tgt_via.size or 0.6) * 0.5 + w * 0.5 + 0.02
+
+            # Exact distance along o from E back to first point strictly outside tgt copper envelope
+            _d_exit = 0.0
+            while _d_exit < _o_len - 0.05:
+                if _pt_outside_tgt_env(x - _ts_ux * _d_exit, y - _ts_uy * _d_exit):
+                    break
+                _d_exit += 0.04
+            # Build candidate split distances (back from E toward F)
+            _ts_backs = []
+            # 0) Mid-span via projection (allows clean 0-bend/1-bend exit from via)
+            for _dv in _ts_mid_via_ds:
+                if _dv >= _d_exit + 0.04:
+                    _ts_backs.append(_dv)
+            # 1) Exact 45-deg / perpendicular intercept on o's line with C=(tx_,ty_)
+            _ts_proj = (tx_ - fx) * _ts_ux + (ty_ - fy) * _ts_uy
+            _ts_perp = abs((tx_ - fx) * (-_ts_uy) + (ty_ - fy) * _ts_ux)
+            if _ts_perp > 0.015:
+                for _d_int in (_o_len - (_ts_proj - _ts_perp),
+                               _o_len - (_ts_proj - _ts_perp - 0.15),
+                               _o_len - (_ts_proj - _ts_perp - 0.35)):
+                    if max(0.04, _d_exit) <= _d_int <= _o_len - 0.05:
+                        _ts_backs.append(_d_int)
+            # 2) Standoffs measured from exact _d_exit outside tgt copper along o
+            for _off in (0.04, 0.12, 0.24, 0.42, 0.70, 1.05):
+                _db = _d_exit + _off
+                if 0.04 <= _db <= _o_len - 0.05:
+                    _ts_backs.append(_db)
+            # Deduplicate close split distances
+            _ts_backs_u = []
+            for _db in _ts_backs:
+                if not any(abs(_db - _u) < 0.03 for _u in _ts_backs_u):
+                    _ts_backs_u.append(_db)
+
+            _ts_other_ls = [s for s in layer_segs_cur if id(s) != id(o)]
+            _ts_is_ncp = (tgt_pad is not None and getattr(tgt_pad, 'shape', '') != 'circle')
+            _ts_is_sq = (
+                _ts_is_ncp
+                and min(tgt_pad.size_x, tgt_pad.size_y) > 0
+                and max(tgt_pad.size_x, tgt_pad.size_y) < 1.2 * min(tgt_pad.size_x, tgt_pad.size_y)
+            )
+            _ts_la, _ts_fn = _pad_entry_angles(tgt_pad) if _ts_is_ncp else (0.0, 90.0)
+            def _ts_good_entry(ang_deg):
+                if not _ts_is_ncp or _ts_is_sq:
+                    return True
+                return _angle_between(ang_deg, _ts_fn) <= 30.0
+            def _ts_real_dir(poly_pts):
+                best_l = -1.0
+                best_a = _ts_fn
+                for idx_p in range(len(poly_pts) - 1, 0, -1):
+                    p_in = poly_pts[idx_p]
+                    p_out = poly_pts[idx_p - 1]
+                    ll = math.hypot(p_out[0] - p_in[0], p_out[1] - p_in[1])
+                    if ll >= 0.30:
+                        return math.degrees(math.atan2(p_out[1] - p_in[1], p_out[0] - p_in[0])) % 180.0
+                    if ll > best_l:
+                        best_l = ll
+                        if ll > 1e-9:
+                            best_a = math.degrees(math.atan2(p_out[1] - p_in[1], p_out[0] - p_in[0])) % 180.0
+                return best_a
+            _ts_orig_good = _ts_good_entry(_ts_real_dir([(fx, fy), (x, y)]))
+            _ts_max_dev = max(0.8, (max(tgt_pad.size_x, tgt_pad.size_y) if tgt_pad is not None else tgt_via.size) + 0.35)
+            _ts_rem_ids = {id(o)}
+            _ts_clr_tiers = (False, True) if has_descended_clr else (False,)
+            _ts_do_strict = bool(strict_check and len(pads_nid) >= 2 and not _bsr_pour_zones(zones_nid))
+            _ts_ro_set = frozenset(readonly_seg_ids) if readonly_seg_ids else frozenset()
+
+            def _ts_in_tgt(px_, py_):
+                if tgt_pad is not None:
+                    return point_to_pad_distance(px_, py_, tgt_pad) <= 0.02
+                return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) <= (tgt_via.size or 0.6) / 2.0 + 0.02
+
+            def _ts_disk_in_tgt(px_, py_, rad_):
+                if tgt_pad is not None:
+                    for (ox_, oy_) in ((0.0, 0.0), (rad_, 0.0), (-rad_, 0.0), (0.0, rad_), (0.0, -rad_),
+                                       (rad_ * 0.7071, rad_ * 0.7071), (-rad_ * 0.7071, rad_ * 0.7071),
+                                       (rad_ * 0.7071, -rad_ * 0.7071), (-rad_ * 0.7071, -rad_ * 0.7071)):
+                        if point_to_pad_distance(px_ + ox_, py_ + oy_, tgt_pad) > 0.0:
+                            return False
+                    return True
+                return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) + rad_ <= (tgt_via.size or 0.6) / 2.0
+
+            _ts_found = False
+            for _db in _ts_backs_u:
+                if _bsr_deadline is not None and _bsr_time.monotonic() > _bsr_deadline:
+                    break
+                psx = x - _ts_ux * _db
+                psy = y - _ts_uy * _db
+                if not _pt_outside_tgt_env(psx, psy) or not _pt_outside_all_anchors(psx, psy):
+                    continue
+                _ts_prefix = Segment(start_x=fx, start_y=fy, end_x=psx, end_y=psy,
+                                     width=w, layer=layer, net_id=nid)
+                _ts_tail_orig = Segment(start_x=psx, start_y=psy, end_x=x, end_y=y,
+                                        width=w, layer=layer, net_id=nid)
+                # Verify NO unrelated via, pad, or external track contacts the removed tail [P_split .. E]
+                # (contacts strictly on the preserved prefix [F .. P_split] stay untouched!).
+                _tail_blocked = False
+                for _ov in layer_vias_other:
+                    if id(_ov) in _coloc_vias_at_tgt:
+                        continue
+                    _vr = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0
+                    if _pt_seg_dist(_ov.x, _ov.y, psx, psy, x, y) <= _vr + w / 2.0 + 0.025:
+                        # Exempt only if contact is strictly on the preserved prefix [F .. P_split]
+                        if _pt_seg_dist(_ov.x, _ov.y, fx, fy, psx, psy) > _vr + w / 2.0 - 1e-4:
+                            _tail_blocked = True
+                            break
+                        if math.hypot(_ov.x - psx, _ov.y - psy) <= _vr + w / 2.0 + 0.025:
+                            _tail_blocked = True
+                            break
+                if _tail_blocked:
+                    continue
+                _tx0 = min(psx, x) - w * 0.5 - 0.03
+                _tx1 = max(psx, x) + w * 0.5 + 0.03
+                _ty0 = min(psy, y) - w * 0.5 - 0.03
+                _ty1 = max(psy, y) + w * 0.5 + 0.03
+                for (_op, (pbx0, pby0, pbx1, pby1)) in layer_pads_other_bb:
+                    if id(_op) in _coloc_pads_at_tgt:
+                        continue
+                    if pbx1 < _tx0 or pbx0 > _tx1 or pby1 < _ty0 or pby0 > _ty1:
+                        continue
+                    if _seg_pad_edge_dist_exact(_ts_tail_orig, _op) <= w / 2.0 + 0.025:
+                        _tail_blocked = True
+                        break
+                if _tail_blocked:
+                    continue
+                _ts_intra_ids = set()
+                for _osg in _ts_other_ls:
+                    _owh = (_osg.width or w) / 2.0
+                    _ox0 = _osg.start_x if _osg.start_x < _osg.end_x else _osg.end_x
+                    _ox1 = _osg.end_x if _osg.start_x < _osg.end_x else _osg.start_x
+                    _oy0 = _osg.start_y if _osg.start_y < _osg.end_y else _osg.end_y
+                    _oy1 = _osg.end_y if _osg.start_y < _osg.end_y else _osg.start_y
+                    if _ox1 + _owh < _tx0 or _ox0 - _owh > _tx1 or _oy1 + _owh < _ty0 or _oy0 - _owh > _ty1:
+                        continue
+                    _d_ot, _po, _pt = _bsr_seg_closest(_osg, _ts_tail_orig)
+                    if _d_ot <= _owh + w / 2.0 - 1e-4:
+                        if _ts_in_tgt(_po[0], _po[1]) and _ts_in_tgt(_pt[0], _pt[1]):
+                            _ts_intra_ids.add(id(_osg))
+                        else:
+                            _tail_blocked = True
+                            break
+                if _tail_blocked:
+                    continue
+
+                # Build clean octolinear tail candidates P_split -> (B ->) C
+                _ts_cands = []
+                _tdx = tx_ - psx
+                _tdy = ty_ - psy
+                _tL = math.hypot(_tdx, _tdy)
+                if _tL >= 0.02 and _is_octolinear_dir(_tdx, _tdy, tol_deg=0.8):
+                    _tp = [(psx, psy), (tx_, ty_)]
+                    _tg = _ts_good_entry(_ts_real_dir([(fx, fy), (psx, psy), (tx_, ty_)]))
+                    if not (_ts_orig_good and not _tg):
+                        _ts_cands.append((0 if _tg else 1, 0, _tL, _tp))
+                _t_elbows = [it[0] for it in _octolinear_intermediates((psx, psy), (tx_, ty_)) if len(it) == 1]
+                if tgt_pad is not None:
+                    _t_elbows.append((psx, ty_))
+                    _t_elbows.append((tx_, psy))
+                _t_seen = set()
+                for (bx, by) in _t_elbows:
+                    bk = (round(bx, 4), round(by, 4))
+                    if bk in _t_seen:
+                        continue
+                    _t_seen.add(bk)
+                    if not _pt_outside_tgt_env(bx, by) or not _pt_outside_all_anchors(bx, by):
+                        continue
+                    _l1 = math.hypot(bx - psx, by - psy)
+                    _l2 = math.hypot(tx_ - bx, ty_ - by)
+                    if _l1 < 0.05 or _l2 < 0.05:
+                        continue
+                    if not (_is_octolinear_dir(bx - psx, by - psy, tol_deg=0.8)
+                            and _is_octolinear_dir(tx_ - bx, ty_ - by, tol_deg=0.8)):
+                        continue
+                    if _pt_to_polyline_dist(bx, by, [(psx, psy), (x, y)]) > _ts_max_dev:
+                        continue
+                    _tp = [(psx, psy), (bx, by), (tx_, ty_)]
+                    _tg = _ts_good_entry(_ts_real_dir([(fx, fy), (psx, psy), (bx, by), (tx_, ty_)]))
+                    if _ts_orig_good and not _tg:
+                        continue
+                    _ts_cands.append((0 if _tg else 1, 1, _l1 + _l2, _tp))
+                if not _ts_cands:
+                    continue
+                # Prefer clean face-normal pad entry (c[0]) first, then fewer bends (c[1]), then length
+                _ts_cands.sort(key=lambda c: (c[0], c[1], c[2]))
+                _ts_check_other = ([s for s in _ts_other_ls if id(s) not in _ts_intra_ids]
+                                   if _ts_intra_ids else _ts_other_ls)
+
+                for _use_desc in _ts_clr_tiers:
+                    if not clears(nid, fx, fy, psx, psy, layer, w, use_descended=_use_desc):
+                        continue
+                    for (_tk, _tb, _tlen, _tpts) in _ts_cands:
+                        _tail_segs = []
+                        _t_ok = True
+                        # Reject sharp >100 deg hooks at P_split or interior elbow
+                        _full_pts = [(fx, fy)] + _tpts
+                        for _hi in range(1, len(_full_pts) - 1):
+                            _vx1 = _full_pts[_hi][0] - _full_pts[_hi - 1][0]
+                            _vy1 = _full_pts[_hi][1] - _full_pts[_hi - 1][1]
+                            _vx2 = _full_pts[_hi + 1][0] - _full_pts[_hi][0]
+                            _vy2 = _full_pts[_hi + 1][1] - _full_pts[_hi][1]
+                            _lh1 = math.hypot(_vx1, _vy1)
+                            _lh2 = math.hypot(_vx2, _vy2)
+                            if _lh1 > 1e-6 and _lh2 > 1e-6 and (_vx1 * _vx2 + _vy1 * _vy2) / (_lh1 * _lh2) < -0.17:
+                                _t_ok = False
+                                break
+                        if not _t_ok:
+                            continue
+                        for _qi in range(len(_tpts) - 1):
+                            _px0, _py0 = _tpts[_qi]
+                            _px1, _py1 = _tpts[_qi + 1]
+                            if math.hypot(_px1 - _px0, _py1 - _py0) < 1e-4:
+                                _t_ok = False
+                                break
+                            if not clears(nid, _px0, _py0, _px1, _py1, layer, w, use_descended=_use_desc):
+                                _t_ok = False
+                                break
+                            _tail_segs.append(Segment(start_x=_px0, start_y=_py0,
+                                                      end_x=_px1, end_y=_py1,
+                                                      width=w, layer=layer, net_id=nid))
+                        if not _t_ok or not _tail_segs:
+                            continue
+                        if not _same_net_clean_segs(_tail_segs, _ts_check_other, (psx, psy), (tx_, ty_)):
+                            continue
+                        # Verify intra-target co-landing non-overlap strictly outside tgt
+                        if _ts_intra_ids:
+                            _co_bad = False
+                            for _cs in _tail_segs:
+                                _csw = (_cs.width or w) / 2.0
+                                _clen = math.hypot(_cs.end_x - _cs.start_x, _cs.end_y - _cs.start_y)
+                                if _clen < 1e-6:
+                                    continue
+                                _n_sub = max(12, int(_clen / 0.025) + 1)
+                                for _osg in _ts_other_ls:
+                                    if id(_osg) not in _ts_intra_ids:
+                                        continue
+                                    _osw = (_osg.width or w) / 2.0
+                                    for _si in range(_n_sub + 1):
+                                        _ft = _si / float(_n_sub)
+                                        _spx = _cs.start_x + _ft * (_cs.end_x - _cs.start_x)
+                                        _spy = _cs.start_y + _ft * (_cs.end_y - _cs.start_y)
+                                        if _ts_disk_in_tgt(_spx, _spy, _csw):
+                                            continue
+                                        if _pt_seg_dist(_spx, _spy, _osg.start_x, _osg.start_y,
+                                                        _osg.end_x, _osg.end_y) <= _csw + _osw + 0.01:
+                                            _co_bad = True
+                                            break
+                                    if _co_bad:
+                                        break
+                                if _co_bad:
+                                    break
+                            if _co_bad:
+                                continue
+                        # Verify tail_segs do not sweep unrelated same-net vias/pads and reach tgt_pad
+                        _ts_sw = False
+                        for _ov in layer_vias_other:
+                            _vr = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0
+                            if id(_ov) in _coloc_vias_at_tgt:
+                                if any(_pt_seg_dist(_ov.x, _ov.y, ns.start_x, ns.start_y, ns.end_x, ns.end_y) <= _vr + w / 2.0 + 0.025 for ns in _tail_segs[:-1]):
+                                    _ts_sw = True; break
+                            else:
+                                if any(_pt_seg_dist(_ov.x, _ov.y, ns.start_x, ns.start_y, ns.end_x, ns.end_y) <= _vr + w / 2.0 + 0.025 for ns in _tail_segs):
+                                    _ts_sw = True; break
+                        if not _ts_sw and tgt_pad is not None:
+                            if not any(_seg_pad_edge_dist_exact(ns, tgt_pad, copper_layers=cu_layers, fail_closed_contact=True) <= w * 0.5 - 1e-4 for ns in _tail_segs):
+                                _ts_sw = True
+                        if not _ts_sw:
+                            for (_op, (pbx0, pby0, pbx1, pby1)) in layer_pads_other_bb:
+                                _chks = _tail_segs[:-1] if id(_op) in _coloc_pads_at_tgt else _tail_segs
+                                if any(_seg_pad_edge_dist_exact(ns, _op) <= w / 2.0 + 0.025 for ns in _chks):
+                                    _ts_sw = True; break
+                        if _ts_sw:
+                            continue
+                        _full_nsegs = [_ts_prefix] + _tail_segs
+                        if _increases_unnetted_graphic_hits(layer, [o], _full_nsegs, eff_clr if _use_desc else nom_clr, nid=nid, net_clearances=(_nc_eff if _use_desc else _nc)):
+                            continue
+                        if vias_nid and not _via_support_preserved_fast(
+                                vias_nid, net_segs_cur, pads_nid, zones_nid, cu_layers, [o], _full_nsegs):
+                            continue
+                        _trial_ts = [s for s in net_segs_cur if id(s) != id(o)] + _full_nsegs
+                        if _ts_do_strict:
+                            _bs_p = _ncache.get('soft')
+                            if _bs_p is None:
+                                _bs_p = _bsr_soft_joint_pairs(net_segs_cur, vias_nid, pads_nid)
+                                _ncache['soft'] = _bs_p
+                            if _bsr_soft_joint_pairs(_trial_ts, vias_nid, pads_nid) - _bs_p:
+                                continue
+                        _b_cyc = _ncache.get('cyc')
+                        if _b_cyc is None:
+                            _b_cyc = _fast_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)
+                            _ncache['cyc'] = _b_cyc
+                        _a_cyc = _fast_net_cyclomatic(_trial_ts, vias_nid, pads_nid)
+                        if _a_cyc > _b_cyc:
+                            continue
+                        _a_conn = None
+                        if not _local_splice_preserves_connectivity(
+                                [o], _full_nsegs, layer, _ts_other_ls,
+                                pads_nid, vias_nid, zones_nid, cu_layers,
+                                pad_bbox_fn=_get_pad_bbox):
+                            _ts_bp, _ts_tp = _pour_trial_views(
+                                pcb_data, nid, zones_nid, _ts_rem_ids, _full_nsegs, _ncache)
+                            _bc_ts = _ncache.get('conn')
+                            if _bc_ts is None:
+                                _bc_ts = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_ts_bp)
+                                _ncache['conn'] = _bc_ts
+                            _a_conn = cnc(nid, _trial_ts, vias_nid, pads_nid, zones_nid, pcb_data=_ts_tp)
+                            if (len(_a_conn.get('disconnected_pads') or []) > len(_bc_ts.get('disconnected_pads') or [])
+                                    or (_a_conn.get('num_components') or 1) > (_bc_ts.get('num_components') or 1)
+                                    or (_bc_ts.get('connected') and not _a_conn.get('connected'))):
+                                continue
+                        if _ts_do_strict:
+                            _wf = float(getattr(config, 'min_track_width', 0.0) or 0.0) if config else 0.0
+                            _ma = _BSRStrictModel(nid, _trial_ts, vias_nid, pads_nid,
+                                                  copper_layers=cu_layers, readonly_ids=_ts_ro_set, web_floor=_wf)
+                            if not _ma.valid:
+                                continue
+                            _nids = {id(ns) for ns in _full_nsegs}
+                            _nidxs = [ii for ii, st in enumerate(_trial_ts) if id(st) in _nids]
+                            if any(_ma.trial(frozenset(), frozenset(), (ii,))[0] for ii in _nidxs):
+                                continue
+                            _bsn = _ncache.get('strict_n')
+                            if _bsn is None:
+                                _mb = _BSRStrictModel(nid, net_segs_cur, vias_nid, pads_nid,
+                                                      copper_layers=cu_layers, readonly_ids=_ts_ro_set, web_floor=_wf)
+                                if not _mb.valid:
+                                    continue
+                                _bsn = len(_mb.greedy()[0])
+                                _ncache['strict_n'] = _bsn
+                            if len(_ma.greedy()[0]) > _bsn:
+                                continue
+                        chosen_rem = [o]
+                        chosen_add = _full_nsegs
+                        _chosen_after_cyc = _a_cyc
+                        _chosen_after_conn = _a_conn
+                        _ts_found = True
+                        break
+                    if _ts_found:
+                        break
+                if _ts_found:
+                    break
 
         # Fallback: pure in-pad/in-via dead-end spur strictly contained inside tgt_pad/tgt_via
         # (Codex R1 P1 #4, #5, P2 #2). Never detach any touching external/readonly segment!
@@ -2680,23 +3106,13 @@ def beautify_stub_repair(pcb_data,
                         _spur_ok = False
                 if _spur_ok:
                     # Check BOTH pad components and strict-fragment copper components
+                    _sp_base_pcb, _sp_trial_pcb = _pour_trial_views(
+                        pcb_data, nid, zones_nid, _spur_rem_ids, (), _ncache)
                     _bc_sp = _ncache.get('conn_sf')
                     if _bc_sp is None:
-                        _sp_base_pcb = pcb_data
-                        if _has_pour_sp:
-                            from plane_fill_model import CopperView as _sp_CopperView_b
-                            _sp_base_pcb = _sp_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
                         _bc_sp = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid,
                                      pcb_data=_sp_base_pcb, strict_fragments=True)
                         _ncache['conn_sf'] = _bc_sp
-                    _sp_trial_pcb = pcb_data
-                    if _has_pour_sp:
-                        from plane_fill_model import CopperView as _sp_CopperView
-                        _sp_trial_pcb = _sp_CopperView(
-                            pcb_data,
-                            [s for s in pcb_data.segments if id(s) not in _spur_rem_ids],
-                            pcb_data.vias,
-                        )
                     _ac_sp = cnc(nid, _trial_sp, vias_nid, pads_nid, zones_nid,
                                  pcb_data=_sp_trial_pcb, strict_fragments=True)
                     if (len(_ac_sp.get('disconnected_pads') or []) > len(_bc_sp.get('disconnected_pads') or [])
@@ -3984,6 +4400,7 @@ def beautify_t_junction_split(pcb_data,
         make_fast_exact_segment_clearance_checker,
     )
     from kicad_parser import pour_zones as _pour_zones
+    from geometry_utils import via_copper_layers
 
     from beautify import (_resolve_beautify_tiers as _tj_resolve_tiers,
                           _clamp_config_layer_floor as _tj_clamp_cfg)
@@ -4097,6 +4514,7 @@ def beautify_t_junction_split(pcb_data,
         for _oc in _net_before_cache.values():
             _oc.pop('conn', None)
             _oc.pop('conn_sf', None)
+            _oc.pop('_cv', None)
         for ns in add_list:
             _segs_by_net[ns.net_id].append(ns)
         _np_ok = False
@@ -4108,7 +4526,8 @@ def beautify_t_junction_split(pcb_data,
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list, numpy_synced=_np_ok)
 
-    def _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl):
+    def _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl,
+                             already_phys_touch=False):
         """Full trial validation for any edit that moves a branch endpoint:
         exact clearance (nominal first, descended fallback), same-net clean,
         connectivity, via support, cycle-rank non-increase, soft-joint non-increase,
@@ -4147,9 +4566,15 @@ def beautify_t_junction_split(pcb_data,
             _ncache['soft'] = before_soft
         if _soft_joint_pairs(trial_net, vias_nid, pads_nid) - before_soft:
             return False
-        # 3) Never close an open loop / increase cycle rank (Codex R1 P1 #3)
+        # 3) Never close an open loop / increase cycle count (Codex R1 P1 #3)
         _has_pour = bool(_pour_zones(zones_nid))
-        if not _has_pour:
+        before_cyc = _ncache.get('cyc')
+        if before_cyc is None:
+            before_cyc = _fast_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)
+            _ncache['cyc'] = before_cyc
+        if _fast_net_cyclomatic(trial_net, vias_nid, pads_nid) > before_cyc:
+            return False
+        if not _has_pour and not already_phys_touch:
             before_rank = _ncache.get('rank')
             if before_rank is None:
                 before_rank = _net_cycle_rank(net_segs_cur, vias_nid, pads_nid, copper_layers=cu_layers)
@@ -4160,22 +4585,12 @@ def beautify_t_junction_split(pcb_data,
         if not _local_splice_preserves_connectivity(
                 (bseg, h), add_triple, layer, other_ls,
                 pads_nid, vias_nid, zones_nid, cu_layers):
+            _tj_base_pcb, _tj_trial_pcb = _pour_trial_views(
+                pcb_data, nid, zones_nid, rem_pair, add_triple, _ncache)
             b_conn = _ncache.get('conn')
             if b_conn is None:
-                _tj_base_pcb = pcb_data
-                if _has_pour:
-                    from plane_fill_model import CopperView as _tj_CopperView_b
-                    _tj_base_pcb = _tj_CopperView_b(pcb_data, pcb_data.segments, pcb_data.vias)
                 b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_tj_base_pcb)
                 _ncache['conn'] = b_conn
-            _tj_trial_pcb = pcb_data
-            if _has_pour:
-                from plane_fill_model import CopperView as _tj_CopperView
-                _tj_trial_pcb = _tj_CopperView(
-                    pcb_data,
-                    [s for s in pcb_data.segments if id(s) not in rem_pair] + [h1, h2, nb],
-                    pcb_data.vias,
-                )
             a_conn = cnc(nid, trial_net, vias_nid, pads_nid, zones_nid, pcb_data=_tj_trial_pcb)
             if (len(a_conn.get('disconnected_pads') or []) > len(b_conn.get('disconnected_pads') or [])
                     or (a_conn.get('num_components') or 1) > (b_conn.get('num_components') or 1)
@@ -4306,30 +4721,79 @@ def beautify_t_junction_split(pcb_data,
                         _commit_edit([h], [h1, h2], segs_by_nl)
                         progress = True
                         continue
-                    # Case 2: 0.005 < d <= 0.020 and writable branch -> ray-extend to H with FULL trial checks!
+                    # Case 2: 0.005 < d <= 0.020 and writable branch -> ray-extend (or <=0.035mm
+                    # overshoot trim when no pad/via/branch is lost) to H with FULL trial checks!
                     if not b_prot:
                         ray = _ray_seg_intersection(bx_other, by_other, x, y,
                                                     h.start_x, h.start_y, h.end_x, h.end_y,
                                                     max_ext=0.05)
+                        _is_retract = False
+                        if ray is None:
+                            # Check tiny <=0.035mm overshoot retraction along bseg onto h
+                            _bdx = x - bx_other
+                            _bdy = y - by_other
+                            _bL = math.hypot(_bdx, _bdy)
+                            if _bL >= 0.06:
+                                _bux, _buy = _bdx / _bL, _bdy / _bL
+                                _hdx = h.end_x - h.start_x
+                                _hdy = h.end_y - h.start_y
+                                _den = _bux * _hdy - _buy * _hdx
+                                if abs(_den) >= 1e-7:
+                                    _rx = h.start_x - x
+                                    _ry = h.start_y - y
+                                    _se = (_rx * _hdy - _ry * _hdx) / _den
+                                    _th = (_rx * _buy - _ry * _bux) / _den
+                                    if -0.035 <= _se < -1e-4 and 0.0 < _th < 1.0:
+                                        _qx = x + _se * _bux
+                                        _qy = y + _se * _buy
+                                        if math.hypot(_qx - bx_other, _qy - by_other) >= 0.02:
+                                            ray = (_qx, _qy, _th, abs(_se))
+                                            _is_retract = True
                         if ray is not None:
                             qx, qy, _th, _ed = ray
                             rd1 = math.hypot(qx - h.start_x, qy - h.start_y)
                             rd2 = math.hypot(h.end_x - qx, h.end_y - qy)
                             if rd1 >= 0.02 and rd2 >= 0.02:
-                                nb = Segment(start_x=bx_other, start_y=by_other,
-                                             end_x=qx, end_y=qy, width=bw, layer=layer, net_id=nid)
-                                h1 = Segment(start_x=h.start_x, start_y=h.start_y, end_x=qx, end_y=qy,
-                                             width=h.width, layer=h.layer, net_id=h.net_id)
-                                h2 = Segment(start_x=qx, start_y=qy, end_x=h.end_x, end_y=h.end_y,
-                                             width=h.width, layer=h.layer, net_id=h.net_id)
-                                _v_ok = _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl)
-                                if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
-                                    _tj_timed_out = True
-                                    break
-                                if _v_ok:
-                                    _commit_edit([h, bseg], [h1, h2, nb], segs_by_nl)
-                                    progress = True
-                                    continue
+                                # If retracting an overshoot tip [Q..E], verify no unrelated pad/via/track
+                                # only touched the retracted tip (Codex R1 P1 #2).
+                                _retract_ok = True
+                                if _is_retract:
+                                    for _ov in _vias_by_net.get(nid, ()):
+                                        if layer in via_copper_layers(_ov, cu_layers):
+                                            _vr = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0
+                                            if _pt_seg_dist(_ov.x, _ov.y, qx, qy, x, y) <= _vr + bw / 2.0 + 0.02:
+                                                if _pt_seg_dist(_ov.x, _ov.y, bx_other, by_other, qx, qy) > _vr + bw / 2.0 - 1e-4:
+                                                    _retract_ok = False; break
+                                    if _retract_ok:
+                                        for _op in pcb_data.pads_by_net.get(nid, ()):
+                                            if _in_pad(_op, x, y, w=bw, layer=layer, copper_layers=cu_layers):
+                                                if not _in_pad(_op, qx, qy, w=bw, layer=layer, copper_layers=cu_layers):
+                                                    _retract_ok = False; break
+                                    if _retract_ok:
+                                        for _os in segs_by_nl.get((nid, layer), ()):
+                                            if _os is bseg or _os is h or id(_os) in rem_ids:
+                                                continue
+                                            _owh = (_os.width or bw) / 2.0
+                                            if _pt_seg_dist(x, y, _os.start_x, _os.start_y, _os.end_x, _os.end_y) <= _owh + bw / 2.0 + 0.02:
+                                                if _pt_seg_dist(qx, qy, _os.start_x, _os.start_y, _os.end_x, _os.end_y) > _owh + bw / 2.0 - 1e-4:
+                                                    _retract_ok = False; break
+                                if _retract_ok:
+                                    nb = Segment(start_x=bx_other, start_y=by_other,
+                                                 end_x=qx, end_y=qy, width=bw, layer=layer, net_id=nid)
+                                    h1 = Segment(start_x=h.start_x, start_y=h.start_y, end_x=qx, end_y=qy,
+                                                 width=h.width, layer=h.layer, net_id=h.net_id)
+                                    h2 = Segment(start_x=qx, start_y=qy, end_x=h.end_x, end_y=h.end_y,
+                                                 width=h.width, layer=h.layer, net_id=h.net_id)
+                                    _phys_touch = (d <= 0.025 and d < (h.width or 0.25) * 0.5 - 1e-4)
+                                    _v_ok = _validate_moved_edit(nid, layer, bseg, h, nb, h1, h2, segs_by_nl,
+                                                                 already_phys_touch=_phys_touch)
+                                    if _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
+                                        _tj_timed_out = True
+                                        break
+                                    if _v_ok:
+                                        _commit_edit([h, bseg], [h1, h2, nb], segs_by_nl)
+                                        progress = True
+                                        continue
                     continue
 
                 if best_near is not None and not b_prot:

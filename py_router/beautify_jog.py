@@ -131,13 +131,19 @@ def _pro_octolinear_candidates(A, B, span_poly, cur_bends, max_dev, prefer_face_
     seen = set()
 
     def _add(pts_inter):
-        key = tuple((round(p[0], 4), round(p[1], 4)) for p in pts_inter)
+        key = tuple((int(p[0] * 10000.0 + (0.5 if p[0] >= 0.0 else -0.5)),
+                     int(p[1] * 10000.0 + (0.5 if p[1] >= 0.0 else -0.5))) for p in pts_inter)
         if key in seen:
             return
-        full = [A] + list(pts_inter) + [B]
-        for q in range(len(full) - 1):
-            if math.hypot(full[q+1][0] - full[q][0], full[q+1][1] - full[q][1]) < 1e-4:
+        px0, py0 = ax, ay
+        for px1, py1 in pts_inter:
+            ddx = px1 - px0; ddy = py1 - py0
+            if ddx * ddx + ddy * ddy < 1e-8:
                 return
+            px0, py0 = px1, py1
+        ddx = bx - px0; ddy = by - py0
+        if ddx * ddx + ddy * ddy < 1e-8:
+            return
         seen.add(key)
         out.append(pts_inter)
 
@@ -148,7 +154,15 @@ def _pro_octolinear_candidates(A, B, span_poly, cur_bends, max_dev, prefer_face_
     # 2-bend & 90-deg corner candidates when they strictly reduce bends (cur_bends >= 3)
     # OR when span_poly has a sharp >95 deg switchback hook (cur_bends >= 2).
     _has_hook = _poly_has_hook(span_poly)
-    if (prefer_face_corners or _has_hook) and cur_bends >= 2 and adx > 0.04 and ady > 0.04:
+    _has_micro_leg = False
+    if cur_bends >= 2 and not prefer_face_corners and not _has_hook:
+        for _qi in range(len(span_poly) - 1):
+            _ldx = span_poly[_qi + 1][0] - span_poly[_qi][0]
+            _ldy = span_poly[_qi + 1][1] - span_poly[_qi][1]
+            if _ldx * _ldx + _ldy * _ldy < 0.2025:  # < 0.45mm micro-chamfer/micro-jog
+                _has_micro_leg = True
+                break
+    if (prefer_face_corners or _has_hook or _has_micro_leg) and cur_bends >= 2 and adx > 0.04 and ady > 0.04:
         _add([(round(ax, 4), round(by, 4))])
         _add([(round(bx, 4), round(ay, 4))])
     if (cur_bends < 2 and not _has_hook) or len(span_poly) < 4:
@@ -324,7 +338,7 @@ def _precompute_poly_segs(poly):
     return out
 
 
-def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq):
+def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints=False):
     """Exact short-circuiting directional polyline deviation test.
 
     Tests all vertices of ``src_poly`` first (fast reject), then interior
@@ -341,12 +355,14 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq):
     n_src = len(src_poly)
     n_tgt = len(tgt_segs)
     _hypot = math.hypot
+    _k0 = 1 if (skip_endpoints and n_src >= 2) else 0
+    _k1 = (n_src - 1) if (skip_endpoints and n_src >= 2) else n_src
 
     if n_tgt == 1:
         ax0, ay0, dx0, dy0, inv0 = tgt_segs[0]
         bx0 = ax0 + dx0
         by0 = ay0 + dy0
-        for k in range(n_src):
+        for k in range(_k0, _k1):
             px, py = src_poly[k]
             if inv0 == 0.0:
                 rx = px - ax0; ry = py - ay0
@@ -397,7 +413,7 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq):
         bx0 = ax0 + dx0; by0 = ay0 + dy0
         ax1, ay1, dx1, dy1, inv1 = tgt_segs[1]
         bx1 = ax1 + dx1; by1 = ay1 + dy1
-        for k in range(n_src):
+        for k in range(_k0, _k1):
             px, py = src_poly[k]
             if inv0 == 0.0:
                 rx = px - ax0; ry = py - ay0
@@ -459,7 +475,98 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq):
                     exceeds_early = True
         return True, exceeds_early
 
-    for k in range(n_src):
+    if n_tgt == 3:
+        ax0, ay0, dx0, dy0, inv0 = tgt_segs[0]
+        bx0 = ax0 + dx0; by0 = ay0 + dy0
+        ax1, ay1, dx1, dy1, inv1 = tgt_segs[1]
+        bx1 = ax1 + dx1; by1 = ay1 + dy1
+        ax2, ay2, dx2, dy2, inv2 = tgt_segs[2]
+        bx2 = ax2 + dx2; by2 = ay2 + dy2
+        for k in range(_k0, _k1):
+            px, py = src_poly[k]
+            if inv0 == 0.0:
+                rx = px - ax0; ry = py - ay0
+            else:
+                t = ((px - ax0) * dx0 + (py - ay0) * dy0) * inv0
+                if t <= 0.0: rx = px - ax0; ry = py - ay0
+                elif t >= 1.0: rx = px - bx0; ry = py - by0
+                else: rx = px - (ax0 + t * dx0); ry = py - (ay0 + t * dy0)
+            best_d2 = rx * rx + ry * ry
+            if best_d2 > early_ok_sq:
+                if inv1 == 0.0:
+                    rx = px - ax1; ry = py - ay1
+                else:
+                    t = ((px - ax1) * dx1 + (py - ay1) * dy1) * inv1
+                    if t <= 0.0: rx = px - ax1; ry = py - ay1
+                    elif t >= 1.0: rx = px - bx1; ry = py - by1
+                    else: rx = px - (ax1 + t * dx1); ry = py - (ay1 + t * dy1)
+                d2 = rx * rx + ry * ry
+                if d2 < best_d2:
+                    best_d2 = d2
+            if best_d2 > early_ok_sq:
+                if inv2 == 0.0:
+                    rx = px - ax2; ry = py - ay2
+                else:
+                    t = ((px - ax2) * dx2 + (py - ay2) * dy2) * inv2
+                    if t <= 0.0: rx = px - ax2; ry = py - ay2
+                    elif t >= 1.0: rx = px - bx2; ry = py - by2
+                    else: rx = px - (ax2 + t * dx2); ry = py - (ay2 + t * dy2)
+                d2 = rx * rx + ry * ry
+                if d2 < best_d2:
+                    best_d2 = d2
+            if best_d2 > limit_sq:
+                return False, True
+            if best_d2 > early_ok_sq:
+                exceeds_early = True
+        for qi in range(n_src - 1):
+            x0s, y0s = src_poly[qi]
+            x1s, y1s = src_poly[qi + 1]
+            sdx = x1s - x0s; sdy = y1s - y0s
+            ls = _hypot(sdx, sdy)
+            n_sub = int(ls / 0.4) + 1
+            if n_sub > 16: n_sub = 16
+            if n_sub <= 1: continue
+            inv_n = 1.0 / float(n_sub)
+            for sk in range(1, n_sub):
+                tf = sk * inv_n
+                px = x0s + tf * sdx; py = y0s + tf * sdy
+                if inv0 == 0.0:
+                    rx = px - ax0; ry = py - ay0
+                else:
+                    t = ((px - ax0) * dx0 + (py - ay0) * dy0) * inv0
+                    if t <= 0.0: rx = px - ax0; ry = py - ay0
+                    elif t >= 1.0: rx = px - bx0; ry = py - by0
+                    else: rx = px - (ax0 + t * dx0); ry = py - (ay0 + t * dy0)
+                best_d2 = rx * rx + ry * ry
+                if best_d2 > early_ok_sq:
+                    if inv1 == 0.0:
+                        rx = px - ax1; ry = py - ay1
+                    else:
+                        t = ((px - ax1) * dx1 + (py - ay1) * dy1) * inv1
+                        if t <= 0.0: rx = px - ax1; ry = py - ay1
+                        elif t >= 1.0: rx = px - bx1; ry = py - by1
+                        else: rx = px - (ax1 + t * dx1); ry = py - (ay1 + t * dy1)
+                    d2 = rx * rx + ry * ry
+                    if d2 < best_d2:
+                        best_d2 = d2
+                if best_d2 > early_ok_sq:
+                    if inv2 == 0.0:
+                        rx = px - ax2; ry = py - ay2
+                    else:
+                        t = ((px - ax2) * dx2 + (py - ay2) * dy2) * inv2
+                        if t <= 0.0: rx = px - ax2; ry = py - ay2
+                        elif t >= 1.0: rx = px - bx2; ry = py - by2
+                        else: rx = px - (ax2 + t * dx2); ry = py - (ay2 + t * dy2)
+                    d2 = rx * rx + ry * ry
+                    if d2 < best_d2:
+                        best_d2 = d2
+                if best_d2 > limit_sq:
+                    return False, True
+                if best_d2 > early_ok_sq:
+                    exceeds_early = True
+        return True, exceeds_early
+
+    for k in range(_k0, _k1):
         px, py = src_poly[k]
         best_d2 = float('inf')
         for ax, ay, dx, dy, inv_l2 in tgt_segs:
@@ -839,8 +946,9 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
             bkt = grid_get((cx, cy))
             if not bkt:
                 continue
+            _is_fg = isinstance(grid, _ForeignGrid)
             for item in bkt:
-                if isinstance(item, tuple):
+                if _is_fg or type(item) is tuple:
                     oid, o_nid, osx, osy, oex, oey, ox0, oy0, ox1, oy1, oang = item
                     if o_nid == net_id or oid in seen:
                         continue
@@ -861,7 +969,9 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
                     if ox1 < x0_g or ox0 > xa_g or oy1 < y0_g or oy0 > ya_g:
                         continue
                     oang = math.degrees(math.atan2(ody, odx)) % 180.0
-                da = abs(ang - oang) % 180.0
+                da = ang - oang
+                if da < 0.0:
+                    da = -da
                 if da > 90.0:
                     da = 180.0 - da
                 if da > 10.0:
@@ -923,18 +1033,27 @@ def _bundle_blocked(grid,
                     net_id,
                     layer,
                     pts,
-                    guard_mm):
-    for q in range(len(pts)-1):
-        if _near_corunning_foreign(grid,
-                                   cell,
-                                   pcb_data,
-                                   net_id,
-                                   layer,
-                                   pts[q][0],
-                                   pts[q][1],
-                                   pts[q+1][0],
-                                   pts[q+1][1],
-                                   guard_mm):
+                    guard_mm,
+                    memo=None):
+    for q in range(len(pts) - 1):
+        x1, y1 = pts[q]
+        x2, y2 = pts[q + 1]
+        if memo is not None:
+            if (x1, y1) <= (x2, y2):
+                mk = (int(round(x1 * 10000.0)), int(round(y1 * 10000.0)),
+                      int(round(x2 * 10000.0)), int(round(y2 * 10000.0)))
+            else:
+                mk = (int(round(x2 * 10000.0)), int(round(y2 * 10000.0)),
+                      int(round(x1 * 10000.0)), int(round(y1 * 10000.0)))
+            hit = memo.get(mk)
+            if hit is None:
+                hit = _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
+                                              x1, y1, x2, y2, guard_mm)
+                memo[mk] = hit
+            if hit:
+                return True
+        elif _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
+                                     x1, y1, x2, y2, guard_mm):
             return True
     return False
 
@@ -953,13 +1072,10 @@ def _net_gate_passes(nid,
                      pcb_data,
                      before_cache=None):
     from check_connected import check_net_connectivity
-    from kicad_parser import pour_zones as _ng_pour_zones
-    _ng_has_pour = bool(_ng_pour_zones(zones))
-    _ng_pcb_base = pcb_data
-    if _ng_has_pour and pcb_data is not None:
-        from plane_fill_model import CopperView as _ng_CopperView
-        _ng_other_segs = [s for s in pcb_data.segments if s.net_id != nid]
-        _ng_pcb_base = _ng_CopperView(pcb_data, _ng_other_segs + list(net_segs_all), pcb_data.vias)
+    from beautify_stub_repair import _pour_trial_views as _ng_pour_views
+    _ng_pcb_base, _ng_pcb_trial = _ng_pour_views(
+        pcb_data, nid, zones, net_removed_ids, net_added, before_cache,
+        base_segs_override=net_segs_all)
     before = before_cache.get('conn') if before_cache is not None else None
     if before is None:
         before = check_net_connectivity(nid,
@@ -971,9 +1087,6 @@ def _net_gate_passes(nid,
         if before_cache is not None:
             before_cache['conn'] = before
     trial = [s for s in net_segs_all if id(s) not in net_removed_ids] + net_added
-    _ng_pcb_trial = pcb_data
-    if _ng_has_pour and pcb_data is not None:
-        _ng_pcb_trial = _ng_CopperView(pcb_data, _ng_other_segs + trial, pcb_data.vias)
     after = check_net_connectivity(nid,
                                    trial,
                                    vias,
@@ -1186,6 +1299,15 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     )
 
     config = _clamp_config_layer_floor(config, nom_clr)
+    _local_bj_adapter = False
+    if spatial_adapter is None and len(getattr(pcb_data, 'segments', ())) >= 100:
+        from clearance_batch import SpatialClearanceAdapter as _BJ_SCA
+        _sa_bj = _BJ_SCA(
+            pcb_data, net_clearances=_nc_nom, base_clearance=nom_clr,
+            board_edge_clearance=bec, config=config)
+        if _sa_bj.available:
+            spatial_adapter = _sa_bj
+            _local_bj_adapter = True
     _sync_adapter_and_caches(pcb_data, spatial_adapter)
 
     _exact_clears_nom = make_fast_exact_segment_clearance_checker(
@@ -1330,6 +1452,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         if layer not in _foreign_cache:
             _foreign_cache[layer] = _build_foreign_index(pcb_data, layer)
         fgrid, fcell = _foreign_cache[layer]
+        _ncf_memo = {}
 
         cur_mod = list(modifiable_segs)
         prot_segs = [s for s in segs if _is_protected_seg(s, readonly_seg_ids)]
@@ -1692,6 +1815,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 if _ec is not None:
                                     _good_pad_i.append((_p, _ec, False))
                                     _seen_gpi.add(id(_p))
+                            elif _at_i and getattr(_p, 'shape', '') != 'circle':
+                                _ec = _entry_class(_p, span_poly + _tail_after_j)
+                                if _ec is not None:
+                                    _good_pad_i.append((_p, 'axial', False))
+                                    _seen_gpi.add(id(_p))
                         # Also protect an elongated pad at poly[0] when all legs before i are <0.30mm
                         # (so span_poly's first leg is the real entry leg measured by score.py!).
                         if i > 0 and cum_len[i] < 0.30 and all(seg_ls[q] < 0.30 for q in range(i)):
@@ -1711,6 +1839,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _ec = _entry_class(_p, list(reversed(_head_before_i + span_poly)))
                                 if _ec is not None:
                                     _good_pad_j.append((_p, _ec, False))
+                                    _seen_gpj.add(id(_p))
+                            elif _at_j and getattr(_p, 'shape', '') != 'circle':
+                                _ec = _entry_class(_p, list(reversed(_head_before_i + span_poly)))
+                                if _ec is not None:
+                                    _good_pad_j.append((_p, 'axial', False))
                                     _seen_gpj.add(id(_p))
                         if j < n - 1 and (cum_len[n - 1] - cum_len[j]) < 0.30 and all(seg_ls[q] < 0.30 for q in range(j, n - 1)):
                             _pn_x, _pn_y = poly[n - 1]
@@ -1787,18 +1920,20 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             _sy0 = getattr(_po, 'size_y', 0.0) or 0.0
                             return min(_sx0, _sy0) > 0.0 and max(_sx0, _sy0) / min(_sx0, _sy0) >= 1.2
 
-                        _elong_i = [_p for (_p, _at_i, _at_j) in _layer_pads if _at_i and _is_entry_terminal_i(_p) and _is_elongated_pad(_p)]
-                        _elong_j = [_p for (_p, _at_i, _at_j) in _layer_pads if _at_j and _is_entry_terminal_j(_p) and _is_elongated_pad(_p)]
+                        _elong_i = [_p for (_p, _at_i, _at_j) in _layer_pads if _at_i and _is_elongated_pad(_p)]
+                        _elong_j = [_p for (_p, _at_i, _at_j) in _layer_pads if _at_j and _is_elongated_pad(_p)]
                         def _cand_face_pen(c_pts):
                             pen = 0
                             for _ep_p in _elong_i:
-                                if _entry_class(_ep_p, c_pts) != 'face':
-                                    pen += 1
+                                _ecp = _entry_class(_ep_p, c_pts)
+                                if _ecp != 'face':
+                                    pen += (1 if _ecp == 'axial' else 2)
                             if _elong_j:
                                 _rev_c = list(reversed(c_pts))
                                 for _ep_p in _elong_j:
-                                    if _entry_class(_ep_p, _rev_c) != 'face':
-                                        pen += 1
+                                    _ecp = _entry_class(_ep_p, _rev_c)
+                                    if _ecp != 'face':
+                                        pen += (1 if _ecp == 'axial' else 2)
                             return pen
                         _orig_face_pen = _cand_face_pen(span_poly) if (_elong_i or _elong_j) else 0
 
@@ -1933,27 +2068,54 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             ):
                                 continue
                             # Exact short-circuiting bidirectional polyline deviation (Codex R2 P2 #1)
-                            _eff_max_dev = (min(max_dev, 0.45) if (_has_elong and _fp_c > 0) else max_dev)
-                            _early_sq = (0.2025 if (is_micro_or_noisy and _eff_max_dev > 0.45)
+                            _eff_max_dev = (min(max_dev, 0.45) if (_has_elong and _fp_c > 0 and _fp_c >= _orig_face_pen) else max_dev)
+                            # O(1) L_inf bbox reject on interior elbows before segment scans
+                            _bb_rej = False
+                            for _qi in range(1, len(pts) - 1):
+                                _qpx, _qpy = pts[_qi]
+                                if (_qpx < _s_x0 - _eff_max_dev or _qpx > _s_x1 + _eff_max_dev
+                                        or _qpy < _s_y0 - _eff_max_dev or _qpy > _s_y1 + _eff_max_dev):
+                                    _bb_rej = True
+                                    break
+                            if _bb_rej:
+                                continue
+                            _allow_local_bypass = (len(pts) <= 3) and (is_micro_or_noisy or (orig_eff_bends - cand_eff_bends >= 2))
+                            _early_sq = (0.2025 if (_allow_local_bypass and _eff_max_dev > 0.45)
                                          else _eff_max_dev * _eff_max_dev)
+                            _cand_seg_vecs = _precompute_poly_segs(pts)
                             if _span_seg_vecs is None:
                                 _span_seg_vecs = _precompute_poly_segs(span_poly)
-                            _ok1, _ex1 = _poly_dir_dev_check(pts, _span_seg_vecs, _eff_max_dev, _early_sq)
-                            if not _ok1:
-                                continue
-                            _cand_seg_vecs = _precompute_poly_segs(pts)
-                            _ok2, _ex2 = _poly_dir_dev_check(span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq)
-                            if not _ok2:
-                                continue
-                            if not is_micro_or_noisy or _ex1 or _ex2:
-                                if _bundle_blocked(fgrid, fcell, pcb_data, nid, layer, pts, bg):
+                            # Check shorter unrolled target first (1..3 segs) to reject faster
+                            if len(_span_seg_vecs) > len(_cand_seg_vecs):
+                                _ok2, _ex2 = _poly_dir_dev_check(
+                                    span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
+                                if not _ok2:
                                     continue
-                            geo_cands.append((cand_eff_bends, _fp_c, 1 if new_has_hook else 0, round(new_len, 4), pts))
+                                _ok1, _ex1 = _poly_dir_dev_check(
+                                    pts, _span_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
+                                if not _ok1:
+                                    continue
+                            else:
+                                _ok1, _ex1 = _poly_dir_dev_check(
+                                    pts, _span_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
+                                if not _ok1:
+                                    continue
+                                _ok2, _ex2 = _poly_dir_dev_check(
+                                    span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
+                                if not _ok2:
+                                    continue
+                            # Always honor bundle guard on >0.45mm shifts (protects parallel SI corridors!)
+                            if (not _allow_local_bypass) or _ex1 or _ex2:
+                                if _bundle_blocked(fgrid, fcell, pcb_data, nid, layer, pts, bg, memo=_ncf_memo):
+                                    continue
+                            # Prefer 45-deg turns over 90-deg L-bends at equal bend count & face-entry class
+                            _is_90_l = (1 if (len(pts) == 3 and abs(_cdx0 * _cdxN + _cdy0 * _cdyN) < 1e-4 * _cl0 * _clN) else 0)
+                            geo_cands.append((cand_eff_bends, _fp_c, 1 if new_has_hook else 0, _is_90_l, round(new_len, 4), pts))
 
                         if not geo_cands:
                             continue
-                        geo_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-                        geo_cands_meta = [(item[0], item[2], item[4]) for item in geo_cands]
+                        geo_cands.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+                        geo_cands_meta = [(item[0], item[2], item[5]) for item in geo_cands]
 
                         # Exhaust ALL nominal candidates before trying descended tier (Codex R1 P2 #1)
                         _is_mixed_w = abs(w_max - w_min) > 1e-6
@@ -2309,12 +2471,18 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _work_all = [s for s in _work_all if id(s) not in _er_ids] + _ea_list
                 _work_ids = (_work_ids - _er_ids) | {id(s) for s in _ea_list}
                 _la = _ng_cache.pop('_last_after', None)
+                _prev_hh = _ng_cache.get('_has_higher_pour')
+                _prev_cv = _ng_cache.get('_cv') if _prev_hh is False else None
                 if _la is not None:
                     _ng_cache = {'cyc': _la[1]}
                     if _la[2] is not None:
                         _ng_cache['rank'] = _la[2]
                 else:
                     _ng_cache = {}
+                if _prev_hh is not None:
+                    _ng_cache['_has_higher_pour'] = _prev_hh
+                if _prev_cv is not None:
+                    _ng_cache['_cv'] = _prev_cv
                 _replayed = True
             if not _replayed:
                 continue
@@ -2341,7 +2509,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             _bj_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
-            if spatial_adapter is not None:
+            if spatial_adapter is not None and not _local_bj_adapter:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
         try:
             del pcb_data._beautify_clr
@@ -3040,8 +3208,10 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
         if not net_added:
             continue
         rem_segs = [s for s in net_segs_all if id(s) in net_removed_ids]
+        _ng_cache_rd = {}
         if not _net_gate_passes(nid, net_segs_all, vias, pads,
-                                zones, net_removed_ids, net_added, pcb_data):
+                                zones, net_removed_ids, net_added, pcb_data,
+                                before_cache=_ng_cache_rd):
             if len(pad_edit_log) <= 1:
                 continue
             # Replay independent pad-entry edits one-by-one so 1 bad pad never drops others
@@ -3056,10 +3226,23 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 if not _same_net_segments_clean(_ea_list, _work_other_l, _e_anc):
                     continue
                 if not _net_gate_passes(nid, _work_all, vias, pads, zones,
-                                        _er_ids, _ea_list, pcb_data):
+                                        _er_ids, _ea_list, pcb_data,
+                                        before_cache=_ng_cache_rd):
                     continue
                 _work_all = [s for s in _work_all if id(s) not in _er_ids] + _ea_list
                 _work_ids = (_work_ids - _er_ids) | {id(s) for s in _ea_list}
+                _la_rd = _ng_cache_rd.pop('_last_after', None)
+                _prev_hh_rd = _ng_cache_rd.get('_has_higher_pour')
+                _prev_cv_rd = _ng_cache_rd.get('_cv') if _prev_hh_rd is False else None
+                _ng_cache_rd = {}
+                if _la_rd is not None:
+                    _ng_cache_rd['cyc'] = _la_rd[1]
+                    if _la_rd[2] is not None:
+                        _ng_cache_rd['rank'] = _la_rd[2]
+                if _prev_hh_rd is not None:
+                    _ng_cache_rd['_has_higher_pour'] = _prev_hh_rd
+                if _prev_cv_rd is not None:
+                    _ng_cache_rd['_cv'] = _prev_cv_rd
                 _replayed = True
             if not _replayed:
                 continue

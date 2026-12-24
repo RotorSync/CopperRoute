@@ -3629,6 +3629,7 @@ def _baseline_footprint_poses(baseline):
 # (plain rectangular outlines) keep the scalar loop: numpy call overhead
 # would make them slower, and both paths return identical values.
 _RINGS_EDGE_CACHE: Dict[int, tuple] = {}
+_RINGS_BBOX_CACHE: Dict[int, tuple] = {}
 _RINGS_VECTOR_MIN_EDGES = 32
 
 
@@ -3657,7 +3658,20 @@ def _rings_edge_arrays(rings):
     arrays = (x1, y1, x2, y2, dx, dy, dx * dx + dy * dy)
     if len(_RINGS_EDGE_CACHE) > 8:
         _RINGS_EDGE_CACHE.clear()
+        _RINGS_BBOX_CACHE.clear()
     _RINGS_EDGE_CACHE[key] = (fp, arrays, rings)
+    if len(x1):
+        ex_min = np.minimum(x1, x2)
+        ex_max = np.maximum(x1, x2)
+        ey_min = np.minimum(y1, y2)
+        ey_max = np.maximum(y1, y2)
+        _RINGS_BBOX_CACHE[key] = (
+            ex_min, ex_max, ey_min, ey_max,
+            float(ex_min.min()), float(ey_min.min()),
+            float(ex_max.max()), float(ey_max.max()),
+        )
+    else:
+        _RINGS_BBOX_CACHE[key] = None
     return arrays
 
 
@@ -3719,17 +3733,39 @@ def _segment_to_rings_distance(x1: float, y1: float, x2: float, y2: float,
             sx1 = (x2 if x1 < x2 else x1) + max_dist
             sy0 = (y1 if y1 < y2 else y2) - max_dist
             sy1 = (y2 if y1 < y2 else y1) + max_dist
-            mask = (
-                ((ex1 >= sx0) | (ex2 >= sx0))
-                & ((ex1 <= sx1) | (ex2 <= sx1))
-                & ((ey1 >= sy0) | (ey2 >= sy0))
-                & ((ey1 <= sy1) | (ey2 <= sy1))
-            )
-            if not mask.any():
+            bb = _RINGS_BBOX_CACHE.get(id(rings))
+            if bb is not None:
+                ex_min, ex_max, ey_min, ey_max, rx0, ry0, rx1, ry1 = bb
+                if sx1 < rx0 or sx0 > rx1 or sy1 < ry0 or sy0 > ry1:
+                    return float('inf')
+                mask = (ex_max >= sx0) & (ex_min <= sx1) & (ey_max >= sy0) & (ey_min <= sy1)
+            else:
+                mask = (
+                    ((ex1 >= sx0) | (ex2 >= sx0))
+                    & ((ex1 <= sx1) | (ex2 <= sx1))
+                    & ((ey1 >= sy0) | (ey2 >= sy0))
+                    & ((ey1 <= sy1) | (ey2 <= sy1))
+                )
+            idxs = np.nonzero(mask)[0]
+            n_hit = len(idxs)
+            if n_hit == 0:
                 return float('inf')
-            ex1 = ex1[mask]; ey1 = ey1[mask]
-            ex2 = ex2[mask]; ey2 = ey2[mask]
-            dx = dx[mask]; dy = dy[mask]; len_sq = len_sq[mask]
+            if n_hit <= 16:
+                best = float('inf')
+                for ii in idxs:
+                    d = _seg_seg_dist_coords(
+                        x1, y1, x2, y2,
+                        float(ex1[ii]), float(ey1[ii]),
+                        float(ex2[ii]), float(ey2[ii]),
+                    )
+                    if d == 0.0:
+                        return 0.0
+                    if d < best:
+                        best = d
+                return best
+            ex1 = ex1[idxs]; ey1 = ey1[idxs]
+            ex2 = ex2[idxs]; ey2 = ey2[idxs]
+            dx = dx[idxs]; dy = dy[idxs]; len_sq = len_sq[idxs]
         # segments_intersect, vectorized: the same four ccw() comparisons.
         def _ccw(ax, ay, bx, by, cx, cy):
             return (cy - ay) * (bx - ax) > (by - ay) * (cx - ax)
@@ -4164,6 +4200,46 @@ def render_violation_panels(pcb_file: str, violations: List[dict],
     return paths
 
 
+_DRC_RULES_CACHE: Dict[tuple, Any] = {}
+
+
+def _cached_design_rules_from_project(pcb_data, pcb_file, fab_floor=None, copper_layers=None):
+    """Content-hashed memoization of DesignRules.from_project for read-only DRC queries.
+
+    Keys on exact file content digests (.kicad_pro and .kicad_dru), fab_floor,
+    copper_layers, and pcb_data's (net_id, net_name) table so any rule edit,
+    project writeback, or net rename invalidates automatically while repeat
+    run_drc() calls skip 100k+ fnmatch compiles on large boards.
+    """
+    from design_rules import DesignRules as _DR
+    if not pcb_file:
+        return _DR.from_project(pcb_data, pcb_file, fab_floor=fab_floor,
+                                copper_layers=copper_layers)
+    import hashlib
+    stem = os.path.splitext(os.path.abspath(pcb_file))[0]
+    digests = []
+    for ext in ('.kicad_pro', '.kicad_dru'):
+        fp = stem + ext
+        try:
+            with open(fp, 'rb') as fh:
+                digests.append(hashlib.blake2b(fh.read(), digest_size=16).digest())
+        except OSError:
+            digests.append(None)
+    nets_sig = tuple((nid, getattr(n, 'name', '')) for nid, n in sorted((pcb_data.nets or {}).items()))
+    cl_sig = tuple(copper_layers) if copper_layers is not None else None
+    fab_sig = tuple(sorted(fab_floor.items())) if isinstance(fab_floor, dict) else fab_floor
+    key = (stem, digests[0], digests[1], fab_sig, cl_sig, nets_sig)
+    hit = _DRC_RULES_CACHE.get(key)
+    if hit is not None:
+        return hit
+    res = _DR.from_project(pcb_data, pcb_file, fab_floor=fab_floor,
+                           copper_layers=copper_layers)
+    if len(_DRC_RULES_CACHE) >= 32:
+        _DRC_RULES_CACHE.clear()
+    _DRC_RULES_CACHE[key] = res
+    return res
+
+
 def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[str]] = None,
             debug_output: bool = False, quiet: bool = False,
             hole_to_hole_clearance: float = defaults.HOLE_TO_HOLE_CLEARANCE, board_edge_clearance: float = 0.0,
@@ -4409,8 +4485,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     if pcb_file and os.path.isfile(os.path.splitext(pcb_file)[0] + '.kicad_dru'):
         try:
             from design_rules import DesignRules, match_dp_suffix
-            _cdr = DesignRules.from_project(pcb_data, pcb_file,
-                                            copper_layers=_board_copper)
+            _cdr = _cached_design_rules_from_project(
+                pcb_data, pcb_file, copper_layers=_board_copper)
             if _cdr.has_coupled_rules():
                 _by_name = {n.name: nid for nid, n in pcb_data.nets.items() if n.name}
                 _coupled_nets = frozenset(
@@ -4512,9 +4588,8 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
         # what KiCad grades. An explicit --min-* flag still overrides.
         _size_rules = None
         try:
-            from design_rules import DesignRules as _DR
-            _size_rules = _DR.from_project(pcb_data, pcb_file, fab_floor=fab,
-                                           copper_layers=copper_layers)
+            _size_rules = _cached_design_rules_from_project(
+                pcb_data, pcb_file, fab_floor=fab, copper_layers=copper_layers)
             if not (_size_rules.board_min or _size_rules.rules):
                 _size_rules = None
         except Exception as _dre:                              # noqa: BLE001
