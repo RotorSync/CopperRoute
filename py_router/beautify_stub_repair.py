@@ -459,7 +459,7 @@ def _local_splice_preserves_connectivity(rem_list, add_segs, layer,
         return False
     if zones_nid:
         from kicad_parser import pour_zones as _ls_pour_zones
-        if any(z.layer == layer for z in _ls_pour_zones(zones_nid)):
+        if any(getattr(z, "layer", None) in (None, layer) for z in _ls_pour_zones(zones_nid)):
             return False
     # Verify all add_segs are on layer and form 1 connected component by endpoints
     n_add = len(add_segs)

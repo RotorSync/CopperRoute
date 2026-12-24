@@ -543,8 +543,9 @@ def test_wt2_symmetry_guard_short_probe_and_full_search():
             return False
 
     assert ser._search_is_symmetric(ClearObs(), [(0, 0, 0)], [(50, 0, 0)], 0.0, cfg, False, 0) is True
+    # Wave 11B: explicit two-zone NeckZone with open endpoints is symmetric (undirected).
     assert ser._search_is_symmetric(ClearObs(), [(0, 0, 0)], [(50, 0, 0)], 0.0, cfg, False, 0,
-                                    neck_zone=(0.0, 10, [(0, 0)])) is False
+                                    neck_zone=(0.0, 10, [(0, 0)])) is True
 
     class RouterWithNeckProp:
         has_neck_zone = True
@@ -556,6 +557,7 @@ def test_wt2_symmetry_guard_short_probe_and_full_search():
     assert ser._search_is_symmetric(ClearObs(), [(0, 0, 0)], [(50, 0, 0)], 0.0, cfg_forbid, False, 0) is False
 
     class AsymProbeRouter:
+        has_neck_zone = True
         def __init__(self):
             self.calls = 0
         def set_neck_zone(self, m, r):
@@ -573,7 +575,7 @@ def test_wt2_symmetry_guard_short_probe_and_full_search():
     try:
         res = ser._probe_route_with_frontier_once(
             ar, ClearObs(), [(0, 0, 0)], [(50, 0, 0)], cfg,
-            neck_zone=(0.0, 10, [(0, 0)]),
+            neck_zone=None,
         )
     finally:
         os.environ.pop("KICAD_PLANAR_FIRST", None)

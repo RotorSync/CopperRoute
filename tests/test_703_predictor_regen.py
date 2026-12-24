@@ -443,7 +443,8 @@ EXPECTED = {
                # 2026-12-20 (Wave 8 via-sub3500 + rust-speed + hard-completion + pro-4l-shape): 26/381.12/244 -> 25/366.02/230
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 25/366.02/230 -> 25/365.73/228
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 25/365.73/228 -> 25/366.56/224
-               'quality': {'vias': 25, 'copper_mm': 366.56, 'segments': 224}},
+               # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 25/366.56/224 -> 25/366.55/221
+               'quality': {'vias': 25, 'copper_mm': 366.55, 'segments': 221}},
         predictors={
             'crossings': 53, 'hpwl': 253.98092000000003,
             'halo': 127.48707486477095, 'overlap_area': 1.1400451712000104,
@@ -468,7 +469,8 @@ EXPECTED = {
                # 2026-12-20 (Wave 8 via-sub3500 + rust-speed + hard-completion + pro-4l-shape): 27/366.54/219 -> 25/367.11/208
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 25/367.11/208 -> 25/366.61/204
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 25/366.61/204 -> 25/366.68/204
-               'quality': {'vias': 25, 'copper_mm': 366.68, 'segments': 204}},
+               # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 25/366.68/204 -> 25/366.81/206
+               'quality': {'vias': 25, 'copper_mm': 366.81, 'segments': 206}},
         predictors={
             'crossings': 50, 'hpwl': 252.34828000000005,
             'halo': 130.46454030971682, 'overlap_area': 1.1400451712000104,
@@ -536,7 +538,8 @@ EXPECTED = {
                # 2026-12-20 (Wave 8 via-sub3500 + rust-speed + hard-completion + pro-4l-shape): 28/341.83/225 -> 26/339.97/213
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 26/339.97/213 -> 26/339.77/212
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 26/339.77/212 -> 26/339.26/210
-               'quality': {'vias': 26, 'copper_mm': 339.26, 'segments': 210}},
+               # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 26/339.26/210 -> 26/340.88/217
+               'quality': {'vias': 26, 'copper_mm': 340.88, 'segments': 217}},
         predictors={
             'crossings': 27, 'hpwl': 258.97183999999993,
             'halo': 110.30795292456104, 'overlap_area': 1.0,
@@ -568,8 +571,9 @@ EXPECTED = {
                # 2026-12-20 (Wave 8 via-sub3500 + rust-speed + hard-completion + pro-4l-shape): 127/3187.97/1011 -> 116/3254.87/1019
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 116/3254.87/1019 -> 117/3248.99/989
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 117/3248.99/989 -> 117/3246.31/985
-               'quality': {'vias': 117, 'copper_mm': 3246.31,
-                           'segments': 985}},
+               # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 117/3246.31/985 -> 113/3229.98/962
+               'quality': {'vias': 113, 'copper_mm': 3229.98,
+                           'segments': 962}},
         predictors={
             'crossings': 300, 'hpwl': 2504.4400000000014,
             'halo': 297.4273114820511, 'overlap_area': 1.7621459846850488e-13,
