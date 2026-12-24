@@ -4009,6 +4009,63 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         config.net_track_widths = {}
                     config.net_track_widths[_nid] = _w_in
             existing_rippable.extend(_pe_auto)
+        # Wave 11A: wider transactional-only pre-existing blocker candidates
+        # (<=80 segs / <=20 vias, or >4-pad non-zone multipoint local-slice) for
+        # rescue_with_blocker_rip ONLY (never main-pass non-transactional rip!).
+        # Protected by strict atomic rollback, 0-DRC, binding floor checks, and
+        # unconditional third-net pour preservation.
+        _pe_tx_only: List[int] = []
+        if not keep_input_copper:
+            _pe_tx_seen = set(existing_rippable) | _pe_to_route | _pe_zone_nids
+            _pe_tx_bus = set(getattr(config, 'bus_member_net_ids', None) or ())
+            for _nid in sorted(_pe_seg_count):
+                if _nid == 0 or _nid in _pe_tx_seen or _nid in _pe_tx_bus:
+                    continue
+                _pe_net = pcb_data.nets.get(_nid)
+                if not _pe_net or not _pe_net.name:
+                    continue
+                _is_mp_tx = len(pcb_data.pads_by_net.get(_nid, ())) > 4
+                if (not _is_mp_tx
+                        and (_pe_seg_count[_nid] > 80 or _pe_via_count.get(_nid, 0) > 20)):
+                    continue
+                _, _pe_exc_tx = split_net_patterns(_pe_caller_pats, {_pe_net.name})
+                if any(net_pattern_matches(_pe_net.name, _p) for _p in _pe_exc_tx):
+                    continue
+                _pe_tx_only.append(_nid)
+            if _pe_tx_only:
+                from protected_nets import protection_map as _pm_pe_tx, filter_rippable_names as _frn_pe_tx
+                _pe_prot_tx = _pm_pe_tx(pcb_data, input_file)
+                if _pe_prot_tx:
+                    _pe_keep_tx = set(_frn_pe_tx(
+                        [pcb_data.nets[n].name for n in _pe_tx_only], _pe_prot_tx,
+                        override_patterns=list(rip_existing_nets or []) + _pe_caller_pats,
+                        context="transactional pre-existing rip candidacy"))
+                    _pe_tx_only = [n for n in _pe_tx_only
+                                   if pcb_data.nets[n].name in _pe_keep_tx]
+            if _pe_tx_only and net_clearances:
+                _pe_floor0_ids_tx = (all_net_ids_to_route + existing_rippable
+                                     + relocatable_plane_ids)
+                _pe_floor0_tx = max([config.clearance]
+                                    + [net_clearances[n] for n in _pe_floor0_ids_tx
+                                       if n in net_clearances])
+                _pe_tx_only = [n for n in _pe_tx_only
+                               if net_clearances.get(n, 0.0) <= _pe_floor0_tx + 1e-12]
+            if _pe_tx_only:
+                from routing_common import dominant_net_widths as _pe_dnw_tx
+                _pe_widths_tx = _pe_dnw_tx(pcb_data.segments)
+                for _nid in _pe_tx_only:
+                    _w_in = _pe_widths_tx.get(_nid, 0.0)
+                    if _w_in <= 0 or _nid in (getattr(config, 'power_net_widths',
+                                                      None) or {}):
+                        continue
+                    _w_now = config.get_net_track_width(_nid, config.layers[0])
+                    if _w_in > _w_now + 1e-6:
+                        if config.net_track_widths is None:
+                            config.net_track_widths = {}
+                        config.net_track_widths[_nid] = _w_in
+        _tx_pe_names_auto = frozenset(pcb_data.nets[n].name for n in _pe_tx_only) if _pe_tx_only else frozenset()
+    else:
+        _tx_pe_names_auto = frozenset()
     # #1156: this run's rip authority over pre-existing copper (--rip-existing-
     # nets matches plus the automatic candidacy above), for the blocker hint:
     # it used to tell the agent to grant --rip-existing-nets for nets this
@@ -4744,6 +4801,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # committing strictly iff blocking nets drop and every blocker reconnects.
     from net_rescue import rescue_with_blocker_rip
     _tx_rip_names = _RECONCILE_TX_RIP_NAMES.get()
+    if _tx_pe_names_auto and not keep_input_copper:
+        _tx_rip_names = (frozenset(_tx_rip_names) | _tx_pe_names_auto) if _tx_rip_names else _tx_pe_names_auto
     _brip_pass_b = _cap_rec_budget(25.0 if (final_reconcile or _rec_dl is not None) else 15.0)
     blocker_rip_rescue_summary = None if (_ckpt_stop or (_rec_dl is not None and _brip_pass_b <= 0.5)) else \
         rescue_with_blocker_rip(
@@ -8239,7 +8298,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             if not _had_orig_tx or _nid_tx in _pe_reg_tx:
                 _outer_tx_ids.add(_nid_tx)
         _outer_tx_set = (
-            frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
+            (frozenset(pcb_data.nets[_nid_tx].name for _nid_tx in _outer_tx_ids)
+             | (_tx_pe_names_auto if not keep_input_copper else frozenset()))
             if _esc_on_tx else None
         )
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)

@@ -1393,7 +1393,8 @@ def _unrouted_pad_shadow_rows(cfg, pcb_data, net_id, pending_pad_nets, window_bo
 def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
                   strict_endpoints: bool = False, island_points=None,
                   pending_pad_nets=None, deadline=None, cancel_check=None,
-                  fit_gap=False, fast_ladder: bool = False):
+                  fit_gap=False, fast_ladder: bool = False,
+                  allow_full_board_fallback: bool = False):
     from si_enforce import relax_ref_plane_penalties
     from single_ended_routing import fine_grid_rescue_search
     with relax_ref_plane_penalties(), fine_grid_rescue_search():
@@ -1402,14 +1403,16 @@ def _attempt_edge(pcb_data, net_id, gap, config, net_clearances,
             strict_endpoints=strict_endpoints, island_points=island_points,
             pending_pad_nets=pending_pad_nets, deadline=deadline,
             cancel_check=cancel_check, fit_gap=fit_gap,
-            fast_ladder=fast_ladder)
+            fast_ladder=fast_ladder,
+            allow_full_board_fallback=allow_full_board_fallback)
 
 
 def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                        strict_endpoints: bool = False, island_points=None,
                        pending_pad_nets=None, deadline=None, cancel_check=None,
                        fit_gap=False, fast_ladder: bool = False,
-                       _window_box=None):
+                       _window_box=None, _grid_override=None,
+                       allow_full_board_fallback: bool = False):
     """Try to route one gap inside a scoped window. Returns (result, cfg_used)
     or (None, None). Routes through free space only - no rip-up.
 
@@ -1451,7 +1454,7 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                     cells -= 1
                 half += cells * grid
                 half_y += cells * grid
-    fine_grid = _choose_grid(config, half, half_y)
+    fine_grid = float(_grid_override) if _grid_override is not None else _choose_grid(config, half, half_y)
     window = make_local_window(pcb_data, cx, cy, half, half_y=half_y)
 
     # BGA exclusion zones are ADVISORY router policy, not DRC geometry -- and
@@ -1710,7 +1713,7 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                 if (0.5 < _ehx <= 18.0 and 0.5 < _ehy <= 18.0
                         and _ehx * _ehy <= _budget_f
                         and _grid_grew):
-                    return _attempt_edge_impl(
+                    _starved_res, _starved_cfg = _attempt_edge_impl(
                         pcb_data, net_id, gap, config, net_clearances,
                         strict_endpoints=strict_endpoints,
                         island_points=island_points,
@@ -1718,6 +1721,73 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
                         deadline=deadline, cancel_check=cancel_check,
                         fit_gap=fit_gap, fast_ladder=fast_ladder,
                         _window_box=((_ex0 + _ex1) * 0.5, (_ey0 + _ey1) * 0.5, _ehx, _ehy))
+                    if _starved_res is not None:
+                        return _starved_res, _starved_cfg
+    # Wave 11A: frontier-triggered full-board detour expansion. When a clipped
+    # rescue window fails on a compact net whose search was NOT trapped in a
+    # local pocket (both probes reached max_probe_iterations, or its blocked
+    # frontier actually hit a clipped window boundary), a wide detour around an
+    # IC/connector may lie just outside the clipped window (e.g. wiggleport
+    # MOD7_PIN3/4/6). Retry ONCE on the full board at max(fine_grid, 0.05mm)
+    # when the full-board cell count fits a bounded budget.
+    if (allow_full_board_fallback and d >= 20.0
+            and _window_box is None and not strict_endpoints and not fit_gap
+            and searched is not None
+            and not (cancel_check and cancel_check())
+            and (deadline is None or time.time() <= deadline)):
+        _bb2 = getattr(getattr(pcb_data, 'board_info', None), 'board_bounds', None)
+        _wb2 = getattr(getattr(window, 'board_info', None), 'board_bounds', None)
+        if _bb2 and _wb2 and 2 <= len(_all_net_pads) <= 16:
+            _bx0, _by0, _bx1, _by1 = _bb2
+            _wx0, _wy0, _wx1, _wy1 = _wb2
+            _clip_x0 = _wx0 > _bx0 + 1e-6
+            _clip_x1 = _wx1 < _bx1 - 1e-6
+            _clip_y0 = _wy0 > _by0 + 1e-6
+            _clip_y1 = _wy1 < _by1 - 1e-6
+            if _clip_x0 or _clip_x1 or _clip_y0 or _clip_y1:
+                _last_cfg, _, _, _, _last_res = searched
+                _probe_lim = int(getattr(_last_cfg, 'max_probe_iterations', 5000) or 5000)
+                _ifwd = int((_last_res or {}).get('iterations_forward', 0) or 0)
+                _ibwd = int((_last_res or {}).get('iterations_backward', 0) or 0)
+                _hit_clip = (_ifwd >= _probe_lim and _ibwd >= _probe_lim)
+                if not _hit_clip:
+                    _bcells = (_last_res or {}).get('blocked_cells') or ()
+                    if _bcells:
+                        _lg = float(getattr(_last_cfg, 'grid_step', fine_grid) or fine_grid)
+                        _tol_mm = max(1.0, 6.0 * _lg)
+                        for _bc in _bcells:
+                            _bcx = _bc[0] * _lg
+                            _bcy = _bc[1] * _lg
+                            if ((_clip_x0 and _bcx <= _wx0 + _tol_mm)
+                                    or (_clip_x1 and _bcx >= _wx1 - _tol_mm)
+                                    or (_clip_y0 and _bcy <= _wy0 + _tol_mm)
+                                    or (_clip_y1 and _bcy >= _wy1 - _tol_mm)):
+                                _hit_clip = True
+                                break
+                if _hit_clip:
+                    _fb_grid = min(float(getattr(config, 'grid_step', 0.1) or 0.1),
+                                   max(float(fine_grid), 0.05))
+                    _fb_w = max(0.0, _bx1 - _bx0)
+                    _fb_h = max(0.0, _by1 - _by0)
+                    _fb_n_lyrs = max(1, len(getattr(config, 'layers', ()) or ()))
+                    if (_fb_grid > 0.0 and _fb_w > 1.0 and _fb_h > 1.0
+                            and (_fb_w / _fb_grid) * (_fb_h / _fb_grid) * _fb_n_lyrs <= 10_000_000):
+                        _fb_cfg = config
+                        if (len(getattr(config, 'layers', ()) or ()) <= 2
+                                and not getattr(pcb_data, 'zones', None)
+                                and getattr(config, 'via_cost', 50) > 30
+                                and d >= 25.0):
+                            _fb_cfg = replace(config, via_cost=25)
+                        return _attempt_edge_impl(
+                            pcb_data, net_id, gap, _fb_cfg, net_clearances,
+                            strict_endpoints=strict_endpoints,
+                            island_points=island_points,
+                            pending_pad_nets=pending_pad_nets,
+                            deadline=deadline, cancel_check=cancel_check,
+                            fit_gap=fit_gap, fast_ladder=True,
+                            _window_box=((_bx0 + _bx1) * 0.5, (_by0 + _by1) * 0.5,
+                                         _fb_w * 0.5 + 0.5, _fb_h * 0.5 + 0.5),
+                            _grid_override=_fb_grid)
     return None, None
 
 
@@ -4212,7 +4282,8 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
 def _rescue_connect_net(pcb_data, net_id, config, net_clearances,
                         max_edges=None, cancel_check=None, deadline=None,
                         pending_pad_nets=None, parts_goal=1, *, trial_edge=None,
-                        preferred_anchor=None, iter_cap=300_000):
+                        preferred_anchor=None, iter_cap=300_000,
+                        allow_full_board_fallback: bool = False):
     """Bridge all remaining gaps of ``net_id`` using windowed `_attempt_edge`
     on the current board. Mutates ``pcb_data`` by adding accepted edges; caller
     is responsible for rollback if the overall transaction fails.
@@ -4279,7 +4350,8 @@ def _rescue_connect_net(pcb_data, net_id, config, net_clearances,
             result, used_cfg = _attempt_edge(
                 pcb_data, net_id, gap, _rcn_cfg, net_clearances,
                 island_points=_isl, deadline=deadline, cancel_check=cancel_check,
-                pending_pad_nets=pending_pad_nets, fit_gap=speculative)
+                pending_pad_nets=pending_pad_nets, fit_gap=speculative,
+                allow_full_board_fallback=allow_full_board_fallback)
             if result is None:
                 failed_gaps.add(key)
                 continue
@@ -5092,9 +5164,10 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
     from plane_pad_tap import fab_floor_clearance_track as _brip_fab_floor
     from fab_tiers import fab_floor_min as _brip_fab_floor_min, may_narrow as _brip_may_narrow
     try:
-        _fab_clr_brip, _ = _brip_fab_floor(pcb_data)
+        _fab_clr_brip, _fab_track_brip = _brip_fab_floor(pcb_data)
     except Exception:
         _fab_clr_brip = config.clearance
+        _fab_track_brip = float(getattr(config, 'track_width', 0.127) or 0.127)
     _copper_layers_brip = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or getattr(config, 'layers', None) or ('F.Cu', 'B.Cu')
@@ -5750,18 +5823,33 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
             net_start = time.monotonic()
             _eff_net_budget = (
                 max(2.0, min(3.5, _soft_budget_s * 0.65 / max(len(_round_queue), 1)))
-                if _bf_fast else (_soft_budget_s if len(_round_queue) == 1 else per_net_budget_s)
+                if _bf_fast else (
+                    min(_soft_budget_s, max(per_net_budget_s, 14.0))
+                    if len(_round_queue) == 1 else min(per_net_budget_s, _soft_budget_s * 0.6)
+                )
             )
             _trial_mono_dl = min(net_start + _eff_net_budget, pass_start + _soft_budget_s)
             _still_open_ids = {
                 _qnid for _, _qnid, _, _ in _round_queue
                 if _qnid != net_id and _qnid not in _ever_recovered_ids
             }
+            # Hoisted per-net third-net pour baseline cache (invalidated only on commit):
+            # avoids rebuilding ZoneFillModel from scratch for snap_segs/snap_vias on
+            # every single candidate trial (Audit 11A / coldfire_4L).
+            _hoisted_bv_p = None
+            _hoisted_zm_ok = {}
+            _hoisted_third_info = {}
+            _seen_compact_keys = set()
+            _seen_cascade_pairs = {
+                tuple(sorted(_r)) for _, _r, _, _ in _trial_entries if len(_r) == 2
+            }
+            _b1_cascaded = set()
+            _cascade_added = 0
             committed = False
-            _pending_trials = [(_p, _r, _a, _l, (), (), 0) for _p, _r, _a, _l in _trial_entries]
+            _pending_trials = [(_p, _r, _a, _l, (), (), 0, False) for _p, _r, _a, _l in _trial_entries]
             _t_idx = 0
             while _t_idx < len(_pending_trials):
-                _prio_t, rip_ids, anchor_pts, _use_local_slice, _avoid_a_lyrs, _avoid_b_lyrs, _retry_d = _pending_trials[_t_idx]
+                _prio_t, rip_ids, anchor_pts, _use_local_slice, _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, _compact_geom = _pending_trials[_t_idx]
                 _t_idx += 1
                 if cancel_check and cancel_check():
                     break
@@ -5818,8 +5906,68 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 )
                 all_rip_s = set().union(*(sl[0] for sl in rip_slices.values()))
                 all_rip_v = set().union(*(sl[1] for sl in rip_slices.values()))
-                ripped_segs = [s for s in snap_segs if id(s) in all_rip_s]
-                ripped_vias = [v for v in snap_vias if id(v) in all_rip_v]
+                # Wave 11A: for an unconnected 2-pad net (num_now == 2 -> 0 pad pairs
+                # connected), dead stub copper (e.g. wiggleport MOD7_PIN6 22-seg loop
+                # or FIFO_DATA7 1-seg stub) connects nothing and can self-block escape.
+                # Clear mutable dead stubs during the trial (restored on rollback).
+                _s_dead_s = set()
+                _s_dead_v = set()
+                _s_dead_has_pe = False
+                if len(_all_net_pads) == 2 and num_now == 2:
+                    _s_res_cur = routed_results.get(net_id)
+                    _s_owned_s = {id(s) for s in ((_s_res_cur or {}).get('new_segments') or ())}
+                    _s_owned_v = {id(v) for v in ((_s_res_cur or {}).get('new_vias') or ())}
+                    for _er_s in state.results:
+                        if _er_s.get('net_id') == net_id or (_s_res_cur is not None and _er_s.get('extends') is _s_res_cur):
+                            _s_owned_s.update(id(s) for s in (_er_s.get('new_segments') or ()))
+                            _s_owned_v.update(id(v) for v in (_er_s.get('new_vias') or ()))
+                    _s_keep_in = bool(getattr(config, '_keep_input_copper', False))
+                    _s_can_pe = (not _s_keep_in) and (
+                        (net_id in preexisting_ok)
+                        or _s_res_cur is None
+                        or not _s_res_cur.get('is_existing_route')
+                    )
+                    _cand_ds = []
+                    _cand_dv = []
+                    for _ds in snap_segs:
+                        if (_ds.net_id == net_id and not is_immutable_copper(_ds)
+                                and not getattr(_ds, 'graphic', False)
+                                and (_s_can_pe or id(_ds) in _s_owned_s)):
+                            _cand_ds.append(_ds)
+                    for _dv in snap_vias:
+                        if (_dv.net_id == net_id and not is_immutable_copper(_dv)
+                                and (_s_can_pe or id(_dv) in _s_owned_v)):
+                            _cand_dv.append(_dv)
+                    if _cand_ds or _cand_dv:
+                        _tot_dlen = sum(
+                            math.hypot(_ds.end_x - _ds.start_x, _ds.end_y - _ds.start_y)
+                            for _ds in _cand_ds
+                        )
+                        _max_dpad = 0.0
+                        for _ds in _cand_ds:
+                            for _dx, _dy in ((_ds.start_x, _ds.start_y), (_ds.end_x, _ds.end_y)):
+                                _dp = min(math.hypot(_dx - _p.global_x, _dy - _p.global_y) for _p in _all_net_pads)
+                                if _dp > _max_dpad:
+                                    _max_dpad = _dp
+                        for _dv in _cand_dv:
+                            _dp = min(math.hypot(_dv.x - _p.global_x, _dv.y - _p.global_y) for _p in _all_net_pads)
+                            if _dp > _max_dpad:
+                                _max_dpad = _dp
+                        # Only clear pad-local dead stubs/tangles (made no real escape
+                        # progress beyond 1.5mm from pads and <=3.0mm total length).
+                        # Longer partial routes (e.g. an already-escaped QFP fanout)
+                        # stay intact so blocker-rip bridges from their tip.
+                        if _max_dpad <= 1.5 and _tot_dlen <= 3.0:
+                            _s_dead_s = {id(_ds) for _ds in _cand_ds}
+                            _s_dead_v = {id(_dv) for _dv in _cand_dv}
+                            _s_dead_has_pe = (
+                                any(id(_ds) not in _s_owned_s for _ds in _cand_ds)
+                                or any(id(_dv) not in _s_owned_v for _dv in _cand_dv)
+                            )
+                _strip_s_all = all_rip_s | _s_dead_s
+                _strip_v_all = all_rip_v | _s_dead_v
+                ripped_segs = [s for s in snap_segs if id(s) in _strip_s_all]
+                ripped_vias = [v for v in snap_vias if id(v) in _strip_v_all]
 
                 import fab_tiers as _ft_brip
                 import clearance_ledger as _cl_brip
@@ -5833,8 +5981,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
 
                 trial_committed = False
                 try:
-                    orig_segs_ref[:] = [s for s in snap_segs if id(s) not in all_rip_s]
-                    orig_vias_ref[:] = [v for v in snap_vias if id(v) not in all_rip_v]
+                    orig_segs_ref[:] = [s for s in snap_segs if id(s) not in _strip_s_all]
+                    orig_vias_ref[:] = [v for v in snap_vias if id(v) not in _strip_v_all]
                     pcb_data.segments = orig_segs_ref
                     pcb_data.vias = orig_vias_ref
                     # Clear non-epoch-keyed via-in-pad failure cache for the
@@ -5897,10 +6045,61 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         )
                     _pre_a_sids = {id(s) for s in pcb_data.segments}
                     _pre_a_vids = {id(v) for v in pcb_data.vias}
+                    def _cfg_compact_brip(_base_c, _target_nid):
+                        if not _brip_can_narrow:
+                            return _base_c
+                        from dataclasses import replace as _c_rep
+                        from fab_tiers import escalation_rungs as _c_erungs
+                        _req_tw_c, _req_vd_c, _req_vdr_c = _binding_size_floors(_target_nid)
+                        _elad = _c_erungs(len(_copper_layers_brip),
+                                          extra_floors=config.rule_floors(_target_nid))
+                        _cv_d = float(getattr(_base_c, 'via_size', 0.45) or 0.45)
+                        _cv_dr = float(getattr(_base_c, 'via_drill', 0.20) or 0.20)
+                        if _elad:
+                            _cand_d = max(float(_elad[-1]['via_diameter']), _req_vd_c)
+                            _cand_dr = max(float(_elad[-1]['via_drill']), _req_vdr_c)
+                            if _cand_d < _cv_d - 1e-6:
+                                _cv_d = _cand_d
+                                _cv_dr = min(_cand_dr, _cv_dr)
+                        _nom_tw_c = _base_c.get_net_track_width(_target_nid, _copper_layers_brip[0])
+                        _ctw = max(
+                            _req_tw_c,
+                            min(
+                                _nom_tw_c,
+                                max(
+                                    float(_fab_track_brip or _nom_tw_c),
+                                    float(_brip_fab_min.get('track_width', _nom_tw_c) or _nom_tw_c),
+                                ),
+                            ),
+                        )
+                        _nvs_c = dict(getattr(_base_c, 'net_via_sizes', None) or {})
+                        _nvs_c.pop(_target_nid, None)
+                        _ntw_c = dict(getattr(_base_c, 'net_track_widths', None) or {})
+                        _is_pwr_c = _target_nid in (getattr(_base_c, 'power_net_widths', None) or {})
+                        if not _is_pwr_c:
+                            _ntw_c[_target_nid] = _ctw
+                        return _c_rep(
+                            _base_c,
+                            via_size=_cv_d,
+                            via_drill=_cv_dr,
+                            track_width=(
+                                float(getattr(_base_c, 'track_width', _ctw) or _ctw)
+                                if _is_pwr_c
+                                else max(_req_tw_c, min(float(getattr(_base_c, 'track_width', _ctw) or _ctw), _ctw))
+                            ),
+                            net_via_sizes=_nvs_c,
+                            net_track_widths=_ntw_c,
+                        )
+
                     _phase_a_cfg = _cfg_forbid_layers(_avoid_a_lyrs)
                     _phase_b_cfg = _cfg_forbid_layers(_avoid_b_lyrs)
+                    if _compact_geom:
+                        _phase_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id)
                     _phase_a_max = 1 if num_now > 2 else None
-                    _rcn_kw_a = {'iter_cap': 600_000} if _avoid_a_lyrs else {}
+                    _fb_ok_brip = (len(_round_queue) <= 3 and (_compact_geom or len(rip_ids) == 1))
+                    _rcn_kw_a = {'allow_full_board_fallback': _fb_ok_brip}
+                    if _avoid_a_lyrs or (_compact_geom and len(_copper_layers_brip) <= 2):
+                        _rcn_kw_a['iter_cap'] = 600_000
                     s_edges, s_cfgs, s_num = _rescue_connect_net(
                         pcb_data, net_id, _phase_a_cfg, net_clearances,
                         max_edges=_phase_a_max,
@@ -5929,11 +6128,15 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     # component count increase AND zero split of previously connected pad groups)
                     b_outcomes = {}
                     all_b_ok = True
+                    _failed_b_id = None
                     for _bi, bid in enumerate(rip_ids):
                         _rem_b = (set(rip_ids[_bi + 1:]) | _still_open_ids) - {bid}
-                        _rcn_kw_b = {'iter_cap': 600_000} if _avoid_b_lyrs else {}
+                        _rcn_kw_b = {'allow_full_board_fallback': _fb_ok_brip}
+                        if _avoid_b_lyrs or (_compact_geom and len(_copper_layers_brip) <= 2):
+                            _rcn_kw_b['iter_cap'] = 600_000
+                        _pb_cfg_i = _cfg_compact_brip(_phase_b_cfg, bid) if _compact_geom else _phase_b_cfg
                         b_edges, b_cfgs, b_num = _rescue_connect_net(
-                            pcb_data, bid, _phase_b_cfg, net_clearances,
+                            pcb_data, bid, _pb_cfg_i, net_clearances,
                             cancel_check=cancel_check, deadline=trial_deadline,
                             pending_pad_nets=_rem_b or None,
                             parts_goal=base_b_nums[bid], **_rcn_kw_b)
@@ -5944,8 +6147,97 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 or not _cur_ps_b.issubset(base_b_padless[bid][0])
                                 or not _cur_pv_b.issubset(base_b_padless[bid][1])):
                             all_b_ok = False
+                            _failed_b_id = bid
                             break
                         b_outcomes[bid] = (b_edges, b_cfgs)
+
+                    # Wave 11A: when Phase A succeeded but Phase B failed:
+                    # (1) Retry this exact trial ONCE with compact admissible geometry if
+                    #     Phase A used a fat via/track or high 2L via_cost that starved Phase B.
+                    # (2) For a 1-blocker trial [B1], enqueue Phase-B-guided cascade pairs
+                    #     [B1, B2] from B1's own closest rippable neighbor pads (shove-and-rip).
+                    if not all_b_ok and not _trial_expired and time.monotonic() < _trial_mono_dl:
+                        _ins_b = _t_idx
+                        if not _compact_geom and _brip_can_narrow and len(_round_queue) <= 4:
+                            _ckey = (tuple(sorted(rip_ids)), bool(_use_local_slice), _avoid_a_lyrs, _avoid_b_lyrs)
+                            if _ckey not in _seen_compact_keys:
+                                _cmp_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id)
+                                _a_new_v = [v for r in s_edges for v in (r.get('new_vias') or ())]
+                                _a_new_s = [s for r in s_edges for s in (r.get('new_segments') or ())]
+                                _cmp_a_tw = _cmp_a_cfg.get_net_track_width(net_id, _copper_layers_brip[0])
+                                _can_shrink = (
+                                    any((v.size or 0.0) > (_cmp_a_cfg.via_size or 0.0) + 1e-6 for v in _a_new_v)
+                                    or any((s.width or 0.0) > (_cmp_a_tw or 0.0) + 1e-6 for s in _a_new_s)
+                                )
+                                if _can_shrink:
+                                    _seen_compact_keys.add(_ckey)
+                                    _pending_trials.insert(
+                                        _ins_b,
+                                        (_prio_t, rip_ids, anchor_pts, _use_local_slice,
+                                         _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, True)
+                                    )
+                                    _ins_b += 1
+                        if (len(rip_ids) == 1 and _failed_b_id is not None
+                                and rip_ids[0] not in _b1_cascaded
+                                and config.max_rip_up_count >= 2
+                                and len(stranded) <= 6 and _cascade_added < 12):
+                            _b1 = rip_ids[0]
+                            _b1_cascaded.add(_b1)
+                            _b1_pads = pcb_data.pads_by_net.get(_b1, ())
+                            if 2 <= len(_b1_pads) <= 4:
+                                _b1_plyrs = [
+                                    (_bp1, set(_brip_expand_layers(getattr(_bp1, 'layers', None) or (), _copper_layers_brip)))
+                                    for _bp1 in _b1_pads
+                                ]
+                                _b1_refs = {getattr(_bp1, 'component_ref', None) for _bp1 in _b1_pads} - {None}
+                                _b2_dist = {}
+                                _b2_same_l = set()
+                                for _sp in snap_segs:
+                                    _b2 = _sp.net_id
+                                    if _b2 in (0, net_id, _b1) or _b2 in protected_nets:
+                                        continue
+                                    if getattr(_sp, 'graphic', False) or is_immutable_copper(_sp):
+                                        continue
+                                    if len(pcb_data.pads_by_net.get(_b2, ())) > 4:
+                                        continue
+                                    for _bp1, _bp1_l in _b1_plyrs:
+                                        _d12 = point_to_segment_distance(
+                                            _bp1.global_x, _bp1.global_y,
+                                            _sp.start_x, _sp.start_y, _sp.end_x, _sp.end_y)
+                                        if _d12 <= 2.6:
+                                            _pd2 = _b2_dist.get(_b2)
+                                            if _pd2 is None or _d12 < _pd2:
+                                                _b2_dist[_b2] = _d12
+                                            if _sp.layer in _bp1_l:
+                                                _b2_same_l.add(_b2)
+                                def _b2_rank(_kv):
+                                    _bnid, _bd = _kv
+                                    _b2_refs = {getattr(_p2, 'component_ref', None) for _p2 in pcb_data.pads_by_net.get(_bnid, ())} - {None}
+                                    _shared_fp = len(_b1_refs & _b2_refs)
+                                    return (
+                                        0 if (_shared_fp >= 2 and _bd <= 1.8) else 1,
+                                        0 if _bnid in _b2_same_l else 1,
+                                        round(_bd, 3),
+                                        _bnid,
+                                    )
+                                _b2_added_here = 0
+                                for _b2, _ in sorted(_b2_dist.items(), key=_b2_rank):
+                                    _pair_k = tuple(sorted((_b1, _b2)))
+                                    if _pair_k in _seen_cascade_pairs:
+                                        continue
+                                    if _collect_rip_slice(_b2, anchor_pts, stranded_net_id=net_id) is None:
+                                        continue
+                                    _seen_cascade_pairs.add(_pair_k)
+                                    _pending_trials.insert(
+                                        _ins_b,
+                                        (1.6, [_b1, _b2], anchor_pts, False,
+                                         (), (), 0, bool(_brip_can_narrow))
+                                    )
+                                    _ins_b += 1
+                                    _cascade_added += 1
+                                    _b2_added_here += 1
+                                    if _b2_added_here >= 3 or _cascade_added >= 12:
+                                        break
 
                     # Phase C: re-verify stranded net (count + group custody) AND all blockers + floors + 0 new DRC + pours
                     if all_b_ok:
@@ -6013,8 +6305,32 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         ]
                         _third_poured = {z.net_id for z in _third_zones}
                         if _third_poured:
-                            _bv_p = _BripCopperView(pcb_data, snap_segs, snap_vias)
-                            _av_p = _BripCopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+                            # Compute exact copper layers touched by this trial's ripped or
+                            # added segments/vias. Any third-net pour whose zone layers are
+                            # disjoint from _changed_lyrs_p has bit-identical fill to baseline.
+                            _changed_lyrs_p = set()
+                            for _cs_p in ripped_segs:
+                                if getattr(_cs_p, 'layer', None):
+                                    _changed_lyrs_p.add(_cs_p.layer)
+                            for _cv_p in ripped_vias:
+                                _changed_lyrs_p.update(_via_spanned_layers(_cv_p))
+                            for _, _tsegs_p, _tvias_p, _ in touched_items:
+                                for _cs_p in _tsegs_p:
+                                    if getattr(_cs_p, 'layer', None):
+                                        _changed_lyrs_p.add(_cs_p.layer)
+                                for _cv_p in _tvias_p:
+                                    _changed_lyrs_p.update(_via_spanned_layers(_cv_p))
+                            _third_poured_active = {
+                                _zp_a.net_id for _zp_a in _third_zones
+                                if getattr(_zp_a, 'layer', None) in _changed_lyrs_p
+                            }
+                        else:
+                            _third_poured_active = set()
+                        if _third_poured:
+                            if _hoisted_bv_p is None:
+                                _hoisted_bv_p = _BripCopperView(pcb_data, snap_segs, snap_vias)
+                            _bv_p = _hoisted_bv_p
+                            _av_p = _BripCopperView(pcb_data, pcb_data.segments, pcb_data.vias) if _third_poured_active else None
                             _split_a_lyrs = set()
                             _split_b_lyrs = set()
                             _mv_p = None
@@ -6023,28 +6339,44 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             _b_seg_lyrs_p = None
                             _b_via_lyrs_p = None
                             try:
-                                for _vp in (_bv_p, _av_p):
-                                    for _zp in _vp.zones:
+                                for _zp in _bv_p.zones:
+                                    if _brip_expired() or time.monotonic() >= _trial_mono_dl:
+                                        all_b_ok = False
+                                        _trial_expired = True
+                                        break
+                                    if _zp.net_id in _third_poured:
+                                        _zkey = id(_zp)
+                                        if _zkey not in _hoisted_zm_ok:
+                                            _zm_b = _brip_get_zm(_bv_p, _zp)
+                                            _hoisted_zm_ok[_zkey] = (
+                                                _zm_b is not None
+                                                and not any(_zm_b.query_component(x, y) is None for x, y in _zp.polygon)
+                                            )
+                                        if not _hoisted_zm_ok[_zkey]:
+                                            all_b_ok = False
+                                            break
+                                if all_b_ok and _av_p is not None:
+                                    for _zp in _av_p.zones:
                                         if _brip_expired() or time.monotonic() >= _trial_mono_dl:
                                             all_b_ok = False
                                             _trial_expired = True
                                             break
-                                        if _zp.net_id in _third_poured:
-                                            _zm = _brip_get_zm(_vp, _zp)
+                                        if _zp.net_id in _third_poured_active:
+                                            _zm = _brip_get_zm(_av_p, _zp)
                                             if _zm is None or any(_zm.query_component(x, y) is None for x, y in _zp.polygon):
                                                 all_b_ok = False
                                                 break
-                                    if not all_b_ok:
-                                        break
                                 if all_b_ok:
-                                    for _pnid in _third_poured:
+                                    for _pnid in _third_poured_active:
                                         if _brip_expired() or time.monotonic() >= _trial_mono_dl:
                                             all_b_ok = False
                                             _trial_expired = True
                                             break
-                                        _oc_p, _, _op_p = _net_component_info(_bv_p, _pnid)
+                                        if _pnid not in _hoisted_third_info:
+                                            _oc0, _, _op0 = _net_component_info(_bv_p, _pnid)
+                                            _hoisted_third_info[_pnid] = (_oc0, _pad_groups(_op0))
+                                        _oc_p, _og_p = _hoisted_third_info[_pnid]
                                         _nc_p, _, _np_p = _net_component_info(_av_p, _pnid)
-                                        _og_p = _pad_groups(_op_p)
                                         _ng_p = _pad_groups(_np_p)
                                         if _nc_p > _oc_p or not _groups_preserved(_og_p, _ng_p):
                                             all_b_ok = False
@@ -6118,7 +6450,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                                 _ins_pos,
                                                 (_prio_t, rip_ids, anchor_pts, _use_local_slice,
                                                  tuple(sorted(_na_p)), tuple(sorted(_nb_p)),
-                                                 _retry_d + 1)
+                                                 _retry_d + 1, _compact_geom)
                                             )
                                             _ins_pos += 1
 
@@ -6355,7 +6687,69 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
 
 
                         prev = routed_results.get(net_id)
-                        if prev is None:
+                        if _s_dead_s or _s_dead_v:
+                            if prev is None:
+                                _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
+                                if _pe_rm_s is None:
+                                    pcb_data._preexisting_rips = _pe_rm_s = {}
+                                _pe_rm_s.setdefault(net_id, net_name)
+                                state.results.append(merged)
+                                routed_results[net_id] = merged
+                                target_res = merged
+                            elif prev.get('is_existing_route'):
+                                _was_in_res_s = any(r is prev for r in state.results)
+                                _orig_s = copy.copy(prev)
+                                _orig_s['new_segments'] = list(prev.get('new_segments') or [])
+                                _orig_s['new_vias'] = list(prev.get('new_vias') or [])
+                                _rs_reg_s = getattr(pcb_data, '_rip_saved', None)
+                                if _rs_reg_s is None:
+                                    pcb_data._rip_saved = _rs_reg_s = {}
+                                _rs_reg_s.setdefault(net_id, (_orig_s, [net_id], _was_in_res_s))
+                                _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
+                                if _pe_rm_s is None:
+                                    pcb_data._preexisting_rips = _pe_rm_s = {}
+                                _pe_rm_s.setdefault(net_id, net_name)
+                                prev['locally_modified'] = True
+                                prev['original_copper_intact'] = False
+                                prev['new_segments'] = [
+                                    s for s in (prev.get('new_segments') or []) if id(s) not in _s_dead_s
+                                ]
+                                prev['new_vias'] = [
+                                    v for v in (prev.get('new_vias') or []) if id(v) not in _s_dead_v
+                                ]
+                                for _er_s2 in state.results:
+                                    if _er_s2.get('extends') is prev:
+                                        _er_s2['new_segments'] = [
+                                            s for s in (_er_s2.get('new_segments') or []) if id(s) not in _s_dead_s
+                                        ]
+                                        _er_s2['new_vias'] = [
+                                            v for v in (_er_s2.get('new_vias') or []) if id(v) not in _s_dead_v
+                                        ]
+                                _fold_into_result(state, prev, merged)
+                                target_res = prev
+                            else:
+                                if _s_dead_has_pe:
+                                    _pe_rm_s = getattr(pcb_data, '_preexisting_rips', None)
+                                    if _pe_rm_s is None:
+                                        pcb_data._preexisting_rips = _pe_rm_s = {}
+                                    _pe_rm_s.setdefault(net_id, net_name)
+                                prev['new_segments'] = [
+                                    s for s in (prev.get('new_segments') or []) if id(s) not in _s_dead_s
+                                ]
+                                prev['new_vias'] = [
+                                    v for v in (prev.get('new_vias') or []) if id(v) not in _s_dead_v
+                                ]
+                                for _er_s2 in state.results:
+                                    if _er_s2.get('extends') is prev:
+                                        _er_s2['new_segments'] = [
+                                            s for s in (_er_s2.get('new_segments') or []) if id(s) not in _s_dead_s
+                                        ]
+                                        _er_s2['new_vias'] = [
+                                            v for v in (_er_s2.get('new_vias') or []) if id(v) not in _s_dead_v
+                                        ]
+                                _fold_into_result(state, prev, merged)
+                                target_res = prev
+                        elif prev is None:
                             state.results.append(merged)
                             routed_results[net_id] = merged
                             target_res = merged
