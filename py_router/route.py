@@ -1384,6 +1384,7 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
                 _ins_parts.append(
                     '\n' + _gvs_pcp(_v.x, _v.y, _v.size, _v.drill,
                                      _v.layers, _v.net_id,
+                                     free=getattr(_v, 'free', False),
                                      net_name=(_map.get(_v.net_id) if _map else None)))
             if _ins_parts:
                 _pos = _c.rfind(')')

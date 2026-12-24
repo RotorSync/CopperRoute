@@ -973,7 +973,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # Defer aggressive layout-shifting jog consolidation (90-deg micro-leg
         # corners, bundle-guard bypass, >0.45mm elongated-pad swings) while
         # unfinished/unrouted nets still need escape channels and plane finalize.
-        _bj_cons = bool(protect_net_ids)
+        _bj_cons = bool(protect_net_ids) or strict_collapse_deferred()
         _r1, _a1 = beautify_jog_consolidation(
             pcb_data, config=config, scope_net_ids=_sub_scope,
             skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),

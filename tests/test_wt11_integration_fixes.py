@@ -108,5 +108,32 @@ class TestWave11IntegrationFixes(unittest.TestCase):
         self.assertIn("pruned['new_segments'] = [_c134(_sg) for _sg in keep_segs]", src)
 
 
+    def test_cleanup_pipeline_conservative_when_strict_collapse_deferred(self):
+        with open(os.path.join(ROOT, 'py_router', 'cleanup_pipeline.py')) as _fh:
+            src = _fh.read()
+        self.assertIn('_bj_cons = bool(protect_net_ids) or strict_collapse_deferred()', src)
+        import cleanup_pipeline as cp
+        self.assertFalse(cp.strict_collapse_deferred())
+        cp.defer_strict_collapse(+1)
+        try:
+            self.assertTrue(cp.strict_collapse_deferred())
+        finally:
+            cp.defer_strict_collapse(-1)
+        self.assertFalse(cp.strict_collapse_deferred())
+
+    def test_return_via_stitcher_emits_free_vias(self):
+        # Return vias placed on pours must carry free=True and emit (free yes)
+        # so KiCad LoadBoard never reassigns them to another net's stale zone fill.
+        with open(os.path.join(ROOT, 'py_router', 'return_via_stitcher.py')) as _fh:
+            rvs_src = _fh.read()
+        self.assertIn('free=True,', rvs_src)
+        with open(os.path.join(ROOT, 'py_router', 'route.py')) as _fh:
+            rt_src = _fh.read()
+        self.assertIn("free=getattr(_v, 'free', False)", rt_src)
+        from kicad_writer import generate_via_sexpr
+        sx = generate_via_sexpr(118.95, 110.8, 0.5, 0.3, ['F.Cu', 'B.Cu'], 91, free=True)
+        self.assertIn('(free yes)', sx)
+
+
 if __name__ == '__main__':
     unittest.main()

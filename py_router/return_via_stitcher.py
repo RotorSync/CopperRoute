@@ -2152,6 +2152,7 @@ def stitch_return_vias(
                 x=vx, y=vy, size=v_size, drill=v_drill,
                 layers=list(via_layer_pair), net_id=rnid,
                 uuid=str(uuid.uuid4()),
+                free=True,
             )
             pcb_data.vias.append(new_via)
             all_vias.append(new_via)
