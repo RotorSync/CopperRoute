@@ -4115,7 +4115,10 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
         candidates.append((net_name, net_id, num0, rungs))
     if not candidates:
         return None
-    pass_start = time.time()
+    # Attempt simplest / smallest-deficit nets first (e.g. 2-pad opens before
+    # 30+ pad power nets like '+5V') so one huge net cannot starve the queue.
+    candidates.sort(key=lambda c: (c[2], len(pcb_data.pads_by_net.get(c[1], ())), c[0]))
+    pass_start = time.monotonic()
     _rec_rem_esc2 = _reconcile_remaining_s()
     if _rec_rem_esc2 is not None:
         _esc_total_s = min(_esc_total_s, _rec_rem_esc2)
@@ -4133,7 +4136,8 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
         if cancel_check and cancel_check():
             print("  Terminal escalation cancelled")
             break
-        if _esc_pass_deadline is not None and time.time() > _esc_pass_deadline:
+        now_m = time.monotonic()
+        if _esc_pass_deadline is not None and now_m > _esc_pass_deadline:
             print(f"  Terminal escalation budget ({_esc_total_s:.0f}s) reached; stopping")
             break
         if progress_callback:
@@ -4144,15 +4148,22 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
             continue
         _te_base_groups0 = _pad_groups(comp_pads0)
         summary['attempted'] += 1
-        net_start = time.time()
-        _esc_net_deadline = (net_start + _esc_net_s) if _esc_net_s > 0 else None
+        net_start = time.monotonic()
+        # Fair per-net slice when multiple candidates remain so one stubborn
+        # multi-point net cannot consume the entire pass budget.
+        _eff_net_s = _esc_net_s
+        if _esc_pass_deadline is not None and len(candidates) - _idx > 1:
+            _rem_total = max(0.0, _esc_pass_deadline - net_start)
+            _fair = max(1.5, (_rem_total / max(1, len(candidates) - _idx)) * 2.0)
+            _eff_net_s = min(_eff_net_s, _fair) if _eff_net_s > 0 else _fair
+        _esc_net_deadline = (net_start + _eff_net_s) if _eff_net_s > 0 else None
         if _esc_pass_deadline is not None:
             _esc_net_deadline = (min(_esc_net_deadline, _esc_pass_deadline)
                                  if _esc_net_deadline is not None else _esc_pass_deadline)
         _esc_stop = (
             lambda _nd=_esc_net_deadline: (
                 bool(cancel_check and cancel_check())
-                or (_nd is not None and time.time() > _nd)
+                or (_nd is not None and time.monotonic() > _nd)
             )
         )
         accepted_cfg = None
@@ -4210,7 +4221,7 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
                     accepted_fully = (_ver_n <= 1)
                     _bp_undo.pop_all()
 
-        elapsed = time.time() - net_start
+        elapsed = time.monotonic() - net_start
         if accepted_cfg is None:
             outcomes[net_name] = 'unrecovered'
             record_net_event(state, net_id, "terminal_escalation_failed",
@@ -4275,7 +4286,7 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
             print(f"    {GREEN}terminal escalation: {net_name} improved at "
                   f"{geom}{RESET} ({num0} -> {_n_fin_te} parts, {elapsed:.1f}s)")
 
-    summary['time'] = round(time.time() - pass_start, 2)
+    summary['time'] = round(time.monotonic() - pass_start, 2)
     if summary['attempted']:
         _rec = sum(1 for v in outcomes.values() if v != 'unrecovered')
         print(f"Terminal escalation: {_rec} recovered, "

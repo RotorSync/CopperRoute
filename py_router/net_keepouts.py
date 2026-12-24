@@ -168,7 +168,9 @@ def derive_area_keepouts(rules, pcb_data) -> List[dict]:
         eval_layers = rule_layers if _layer_dependent(ast) else [None]
         subsets = [frozenset(c) for k in range(2, len(names) + 1)
                    for c in combinations(names, k)]
-        bound: Dict[Tuple[str, str], Dict[str, set]] = {}   # (area, kind) -> net -> layers
+        area_fns = _area_fns(ast, set())
+        bound: Dict[Tuple[str, str], Dict[str, set]] = {}
+        bound_in: Dict[Tuple[Tuple[str, ...], str], Dict[str, set]] = {}
         try:
             for kind in kinds:
                 facts = {'via_type': 'through'} if kind == 'via' else {}
@@ -179,19 +181,42 @@ def derive_area_keepouts(rules, pcb_data) -> List[dict]:
                         def ev(inside, item=item, layer=layer):
                             return bool(_eval(ast, replace(item, areas=inside), None, layer))
 
-                        if ev(frozenset()):
-                            raise _NotAKeepout(f"forbids {kind}s of {net} outside every "
-                                               f"named area: not a keep-out")
+                        outside_forbidden = ev(frozenset())
                         single = {a: ev(frozenset([a])) for a in names}
-                        for s in subsets:
-                            if ev(s) != any(single[a] for a in s):
+                        if outside_forbidden:
+                            # Keep-in containment rule: only !A.enclosedByArea(...) is true
+                            # copper containment in KiCad (!A.intersectsArea allows a track to
+                            # leave the area as long as one point touches it).
+                            if 'enclosedbyarea' not in area_fns:
+                                raise _NotAKeepout(f"forbids {kind}s of {net} outside every "
+                                                   f"named area: not a keep-out")
+                            allowed = tuple(sorted(a for a in names if not single[a]))
+                            if not allowed:
+                                raise _NotAKeepout(f"forbids {kind}s of {net} outside every "
+                                                   f"named area: not a keep-out")
+                            missing_allowed = [a for a in allowed if a not in areas]
+                            if missing_allowed:
                                 raise _NotAKeepout(
-                                    f"combines rule areas {', '.join(sorted(s))} other "
-                                    f"than as a union: not modelled")
-                        for a, hit in single.items():
-                            if hit and a in areas:
-                                bound.setdefault((a, kind), {}).setdefault(net, set()).update(
-                                    rule_layers if layer is None else [layer])
+                                    f"contains {kind}s of {net} within missing rule area(s) "
+                                    f"{', '.join(repr(a) for a in missing_allowed)}")
+                            allowed_set = set(allowed)
+                            for s in subsets:
+                                if ev(s) != (not any(a in allowed_set for a in s)):
+                                    raise _NotAKeepout(
+                                        f"combines rule areas {', '.join(sorted(s))} other "
+                                        f"than as a union: not modelled")
+                            bound_in.setdefault((allowed, kind), {}).setdefault(net, set()).update(
+                                rule_layers if layer is None else [layer])
+                        else:
+                            for s in subsets:
+                                if ev(s) != any(single[a] for a in s):
+                                    raise _NotAKeepout(
+                                        f"combines rule areas {', '.join(sorted(s))} other "
+                                        f"than as a union: not modelled")
+                            for a, hit in single.items():
+                                if hit and a in areas:
+                                    bound.setdefault((a, kind), {}).setdefault(net, set()).update(
+                                        rule_layers if layer is None else [layer])
         except _NotAKeepout as e:
             rule.unsupported = str(e)
             continue
@@ -219,15 +244,61 @@ def derive_area_keepouts(rules, pcb_data) -> List[dict]:
                     'polygon': ko['polygon'], 'holes': list(ko.get('holes') or []),
                     'layers': set(layers),
                     'tracks_allowed': 'track' not in ks, 'vias_allowed': 'via' not in ks,
-                    'nets': nset})
+                    'nets': nset, 'keep_in': False})
+        # Keep-in regions: copper of bound nets must stay enclosed within the union
+        # of the allowed rule area polygons on the matching layers.
+        groups_in: Dict[Tuple[Tuple[str, ...], FrozenSet[str], FrozenSet[str]], set] = {}
+        for (allowed, kind), by_net in bound_in.items():
+            by_layers_in: Dict[FrozenSet[str], set] = {}
+            for net, lays in by_net.items():
+                by_layers_in.setdefault(frozenset(lays), set()).add(net)
+            for lays, nset in by_layers_in.items():
+                groups_in.setdefault((allowed, frozenset(nset), lays), set()).add(kind)
+        kept_in: set = set()
+        for (allowed, nset, lays), ks in sorted(groups_in.items(), key=lambda g: (g[0][0], sorted(g[0][1]))):
+            layer_polys: Dict[str, List[Tuple[list, list]]] = {}
+            for a in allowed:
+                for ko in areas[a]:
+                    for l in _expand_layers(ko.get('layers'), copper):
+                        if l in lays:
+                            layer_polys.setdefault(l, []).append(
+                                (ko['polygon'], list(ko.get('holes') or [])))
+            if not layer_polys:
+                continue
+            by_pset: Dict[Tuple, set] = {}
+            for l, plist in layer_polys.items():
+                pkey = tuple((tuple(tuple(p) for p in poly),
+                              tuple(tuple(tuple(p) for p in h) for h in hs))
+                             for poly, hs in plist)
+                by_pset.setdefault(pkey, set()).add(l)
+            kept_in |= nset
+            for _pkey, lset in by_pset.items():
+                plist = layer_polys[next(iter(lset))]
+                first_poly, first_holes = plist[0]
+                regions.append({
+                    'name': '+'.join(allowed), 'rule': rule.name,
+                    'polygon': first_poly, 'holes': list(first_holes),
+                    'polygons': plist,
+                    'layers': set(lset),
+                    'tracks_allowed': 'track' not in ks, 'vias_allowed': 'via' not in ks,
+                    'nets': nset, 'keep_in': True})
         present = [n for n in names if n in areas]
-        what = (f"honoured as a net-filtered keep-out: {len(kept_out)} of {len(nets)} "
-                f"net(s) kept out of {', '.join(repr(n) for n in present)} "
-                f"({', '.join(k + 's' for k in kinds)})")
+        if kept_in and not kept_out:
+            what = (f"honoured as a net-filtered keep-in: {len(kept_in)} of {len(nets)} "
+                    f"net(s) contained within {', '.join(repr(n) for n in present)} "
+                    f"({', '.join(k + 's' for k in kinds)})")
+        elif kept_in and kept_out:
+            what = (f"honoured as net-filtered keep-out/keep-in: {len(kept_out)} kept out, "
+                    f"{len(kept_in)} contained in {', '.join(repr(n) for n in present)} "
+                    f"({', '.join(k + 's' for k in kinds)})")
+        else:
+            what = (f"honoured as a net-filtered keep-out: {len(kept_out)} of {len(nets)} "
+                    f"net(s) kept out of {', '.join(repr(n) for n in present)} "
+                    f"({', '.join(k + 's' for k in kinds)})")
         if missing:
             what += (f"; names rule area(s) {', '.join(repr(n) for n in missing)}, "
                      f"which the board does not have")
-        if 'enclosedbyarea' in _area_fns(ast, set()):
+        if 'enclosedbyarea' in area_fns and not (kept_in and not kept_out):
             what += "; enclosedByArea read as intersectsArea (keeps out more)"
         rule.honoured = what
     return regions
@@ -321,12 +392,19 @@ def stamp(obstacles, pcb_data, net_ids: Iterable[int], config):
     for the smaller fab via), and each #530 per-net rung at its OWN via
     (#1226 `_stamp_rungs_at_own_via`, whose remove twin re-derives the same
     rows), so a search at any rung sees the region."""
-    if obstacles is None or not getattr(pcb_data, '_net_keepouts', None):
+    has_nk = bool(getattr(pcb_data, '_net_keepouts', None))
+    has_pw = bool(getattr(pcb_data, '_pairwise_clearances', None))
+    if obstacles is None or not (has_nk or has_pw):
         yield
         return
-    idx = _binding(pcb_data, net_ids)
-    if not idx:
+    idx = _binding(pcb_data, net_ids) if has_nk else ()
+    if not idx and not has_pw:
         yield
+        return
+    if not idx:
+        from pairwise_clearances import stamp as _pw_stamp
+        with _pw_stamp(obstacles, pcb_data, net_ids, config):
+            yield
         return
     cells, vias = _cells_for(pcb_data, idx, config)
     from obstacle_map import _rung_small_armed, _stamp_rungs_at_own_via
@@ -341,7 +419,12 @@ def stamp(obstacles, pcb_data, net_ids: Iterable[int], config):
     if rungs:
         _stamp_rungs_at_own_via(obstacles, config, _stamper(pcb_data, idx))
     try:
-        yield
+        if has_pw:
+            from pairwise_clearances import stamp as _pw_stamp
+            with _pw_stamp(obstacles, pcb_data, net_ids, config):
+                yield
+        else:
+            yield
     finally:
         if len(cells):
             obstacles.remove_blocked_cells_batch(cells)
@@ -386,7 +469,8 @@ def stamping(net_ids_of, maps_of, centerline: bool = False):
         @functools.wraps(fn)
         def run(*args, **kwargs):
             pcb_data = args[0] if args else kwargs.get('pcb_data')
-            if not getattr(pcb_data, '_net_keepouts', None):
+            if not (getattr(pcb_data, '_net_keepouts', None)
+                    or getattr(pcb_data, '_pairwise_clearances', None)):
                 return run.__wrapped__(*args, **kwargs)
             a = sig.bind(*args, **kwargs).arguments
             nets, seen = tuple(net_ids_of(a)), []
@@ -443,29 +527,61 @@ def audit(pcb_data, segments, vias,
     eps = 1e-6
     rows: Dict[Tuple[str, str], List[int]] = {}
     for ko in kos:
-        ring = ko['polygon']
-        rings = [ring] + [h for h in (ko.get('holes') or []) if len(h) >= 3]
-        edges = [e for rg in rings for e in zip(rg, rg[1:] + rg[:1])]
-        x0 = min(p[0] for p in ring)
-        y0 = min(p[1] for p in ring)
-        x1 = max(p[0] for p in ring)
-        y1 = max(p[1] for p in ring)
+        is_keep_in = bool(ko.get('keep_in', False))
+        poly_list = ko.get('polygons') or [(ko['polygon'], list(ko.get('holes') or []))]
+        ring_groups = [
+            ([poly] + [h for h in holes if len(h) >= 3])
+            for poly, holes in poly_list if len(poly) >= 3
+        ]
+        if not ring_groups:
+            continue
+        group_meta = []
+        for rgs in ring_groups:
+            edges = [e for rg in rgs for e in zip(rg, rg[1:] + rg[:1])]
+            x0 = min(p[0] for p in rgs[0])
+            y0 = min(p[1] for p in rgs[0])
+            x1 = max(p[0] for p in rgs[0])
+            y1 = max(p[1] for p in rgs[0])
+            group_meta.append((rgs, edges, x0, y0, x1, y1))
 
-        def inside(x, y):
-            # even-odd over the outline and its holes
-            return sum(point_in_polygon(x, y, rg) for rg in rings) % 2 == 1
+        def _inside_group(x, y, rgs):
+            return sum(point_in_polygon(x, y, rg) for rg in rgs) % 2 == 1
 
-        def near(x, y, r):
-            return any(point_to_polygon_edge_distance(x, y, rg) < r - eps for rg in rings)
+        def _near_group(x, y, r, rgs):
+            return any(point_to_polygon_edge_distance(x, y, rg) < r - eps for rg in rgs)
 
-        def hit(xa, ya, xb, yb, r):
-            if (max(xa, xb) < x0 - r or min(xa, xb) > x1 + r
-                    or max(ya, yb) < y0 - r or min(ya, yb) > y1 + r):
+        def _hit_out(xa, ya, xb, yb, r):
+            for rgs, edges, x0, y0, x1, y1 in group_meta:
+                if (max(xa, xb) < x0 - r or min(xa, xb) > x1 + r
+                        or max(ya, yb) < y0 - r or min(ya, yb) > y1 + r):
+                    continue
+                if _inside_group(xa, ya, rgs) or _inside_group(xb, yb, rgs):
+                    return True
+                if any(segment_to_segment_distance(xa, ya, xb, yb, a[0], a[1], b[0], b[1])
+                       < r - eps for a, b in edges):
+                    return True
+            return False
+
+        def _violates_in_seg(xa, ya, xb, yb, r):
+            for rgs, edges, x0, y0, x1, y1 in group_meta:
+                if (min(xa, xb) < x0 + r - eps or max(xa, xb) > x1 - r + eps
+                        or min(ya, yb) < y0 + r - eps or max(ya, yb) > y1 - r + eps):
+                    continue
+                if not (_inside_group(xa, ya, rgs) and _inside_group(xb, yb, rgs)):
+                    continue
+                if any(segment_to_segment_distance(xa, ya, xb, yb, a[0], a[1], b[0], b[1])
+                       < r - eps for a, b in edges):
+                    continue
                 return False
-            if inside(xa, ya) or inside(xb, yb):
-                return True
-            return any(segment_to_segment_distance(xa, ya, xb, yb, a[0], a[1], b[0], b[1])
-                       < r - eps for a, b in edges)
+            return True
+
+        def _violates_in_via(vx, vy, r):
+            for rgs, _edges, x0, y0, x1, y1 in group_meta:
+                if vx < x0 + r - eps or vx > x1 - r + eps or vy < y0 + r - eps or vy > y1 - r + eps:
+                    continue
+                if _inside_group(vx, vy, rgs) and not _near_group(vx, vy, r, rgs):
+                    return False
+            return True
 
         def row(nid):
             name = names.get(nid)
@@ -478,15 +594,26 @@ def audit(pcb_data, segments, vias,
                 if getattr(s, 'graphic', False) or not _on_layer(ko['layers'], s.layer):
                     continue
                 r = row(s.net_id)
-                if r is not None and hit(s.start_x, s.start_y, s.end_x, s.end_y,
-                                         s.width / 2):
+                if r is None:
+                    continue
+                bad = (_violates_in_seg(s.start_x, s.start_y, s.end_x, s.end_y, s.width / 2)
+                       if is_keep_in else
+                       _hit_out(s.start_x, s.start_y, s.end_x, s.end_y, s.width / 2))
+                if bad:
                     r[0] += 1
         if not ko.get('vias_allowed', True):
             for v in vias:
                 if not any(_on_layer(ko['layers'], l) for l in _via_layers(v, copper)):
                     continue
                 r = row(v.net_id)
-                if r is not None and (inside(v.x, v.y) or near(v.x, v.y, v.size / 2)):
+                if r is None:
+                    continue
+                if is_keep_in:
+                    bad = _violates_in_via(v.x, v.y, v.size / 2)
+                else:
+                    bad = any(_inside_group(v.x, v.y, rgs) or _near_group(v.x, v.y, v.size / 2, rgs)
+                              for rgs, *_ in group_meta)
+                if bad:
                     r[1] += 1
     return [{'region': k[0], 'net': k[1], 'tracks': t, 'vias': n}
             for k, (t, n) in sorted(rows.items()) if t or n]
@@ -501,3 +628,145 @@ def format_audit(found: List[dict], where: str) -> str:
                       f"({r['tracks']} track(s), {r['vias']} via(s))" for r in found)
     return (f"WARNING: net-filtered keep-outs: {items} bound-net item(s) inside a "
             f"region on {where} (KiCad reports them as items_not_allowed): {parts}")
+
+
+def segment_violates_keep_in(x1: float, y1: float, x2: float, y2: float,
+                             width: float, ko: dict) -> bool:
+    """Return True iff segment (x1,y1)-(x2,y2) of width leaves keep-in region ko."""
+    from geometry_utils import segment_to_segment_distance
+    from obstacle_map import point_in_polygon
+    r = width / 2.0
+    eps = 1e-4
+    poly_list = ko.get('polygons') or [(ko['polygon'], list(ko.get('holes') or []))]
+    for poly, holes in poly_list:
+        if len(poly) < 3:
+            continue
+        rgs = [poly] + [h for h in holes if len(h) >= 3]
+        x0 = min(p[0] for p in poly)
+        y0 = min(p[1] for p in poly)
+        x1b = max(p[0] for p in poly)
+        y1b = max(p[1] for p in poly)
+        if (min(x1, x2) < x0 + r - eps or max(x1, x2) > x1b - r + eps
+                or min(y1, y2) < y0 + r - eps or max(y1, y2) > y1b - r + eps):
+            continue
+        in1 = sum(point_in_polygon(x1, y1, rg) for rg in rgs) % 2 == 1
+        in2 = sum(point_in_polygon(x2, y2, rg) for rg in rgs) % 2 == 1
+        if not (in1 and in2):
+            continue
+        edges = [e for rg in rgs for e in zip(rg, rg[1:] + rg[:1])]
+        if any(segment_to_segment_distance(x1, y1, x2, y2, a[0], a[1], b[0], b[1])
+               < r - eps for a, b in edges):
+            continue
+        return False
+    return True
+
+
+def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
+                              via_size: float,
+                              layers: Optional[Iterable[str]] = None) -> bool:
+    """Return True iff placing a via of net_id at (vx, vy) violates any
+    net-filtered keep-out or keep-in region on pcb_data."""
+    kos = getattr(pcb_data, '_net_keepouts', None) or ()
+    if not kos:
+        return False
+    nobj = pcb_data.nets.get(net_id)
+    nname = getattr(nobj, 'name', '') if nobj is not None else ''
+    if not nname:
+        return False
+    from obstacle_map import point_in_polygon, point_to_polygon_edge_distance
+    r = (via_size or 0.0) / 2.0
+    eps = 1e-4
+    cu_layers = list(layers) if layers is not None else list(
+        getattr(pcb_data.board_info, 'copper_layers', None) or ())
+    for ko in kos:
+        if ko.get('vias_allowed', True) or not binds(ko, nname):
+            continue
+        if cu_layers and not any(_on_layer(ko['layers'], l) for l in cu_layers):
+            continue
+        poly_list = ko.get('polygons') or [(ko['polygon'], list(ko.get('holes') or []))]
+        if ko.get('keep_in', False):
+            enclosed = False
+            for poly, holes in poly_list:
+                if len(poly) < 3:
+                    continue
+                rgs = [poly] + [h for h in holes if len(h) >= 3]
+                if sum(point_in_polygon(vx, vy, rg) for rg in rgs) % 2 != 1:
+                    continue
+                if any(point_to_polygon_edge_distance(vx, vy, rg) < r - eps for rg in rgs):
+                    continue
+                enclosed = True
+                break
+            if not enclosed:
+                return True
+        else:
+            for poly, holes in poly_list:
+                if len(poly) < 3:
+                    continue
+                rgs = [poly] + [h for h in holes if len(h) >= 3]
+                if sum(point_in_polygon(vx, vy, rg) for rg in rgs) % 2 == 1:
+                    return True
+                if any(point_to_polygon_edge_distance(vx, vy, rg) < r - eps for rg in rgs):
+                    return True
+    return False
+
+
+def stamp_plane_obstacles(obstacles, pcb_data, config, net_id: int,
+                          layers: List[str], *,
+                          tracks: bool = True, vias: bool = True,
+                          track_width: Optional[float] = None) -> None:
+    """Permanently stamp net-filtered keep-outs/keep-ins and pairwise isolation-moat
+    clearances binding net_id into a dedicated per-net plane-finalize obstacle map."""
+    if obstacles is None:
+        return
+    if getattr(pcb_data, '_pairwise_clearances', None):
+        from pairwise_clearances import stamp_plane_obstacles as _pw_plane
+        _pw_plane(obstacles, pcb_data, config, net_id, layers,
+                  tracks=tracks, vias=vias, track_width=track_width)
+    if not getattr(pcb_data, '_net_keepouts', None):
+        return
+    idx = _binding(pcb_data, (net_id,))
+    if not idx:
+        return
+    from dataclasses import replace
+    from obstacle_map import add_rule_area_keepout_obstacles
+    kos = [dict(pcb_data._net_keepouts[i]) for i in idx]
+    if not tracks:
+        for k in kos:
+            k['tracks_allowed'] = True
+    if not vias:
+        for k in kos:
+            k['vias_allowed'] = True
+    cfg = config
+    if track_width is not None and track_width != getattr(config, 'track_width', None):
+        cfg = replace(config, track_width=track_width)
+    shim = SimpleNamespace(board_info=SimpleNamespace(
+        keepouts=kos,
+        board_bounds=getattr(pcb_data.board_info, 'board_bounds', None)))
+    add_rule_area_keepout_obstacles(obstacles, shim, cfg, layers=list(layers))
+
+
+def ensure_attached(pcb_data, board_path: str, config=None) -> None:
+    """Ensure _net_keepouts from board_path sibling .kicad_dru are attached to
+    pcb_data (used by plane finalize / oracle passes that re-parse from disk)."""
+    if (pcb_data is None
+            or (getattr(pcb_data, '_net_keepouts', None) is not None
+                and getattr(pcb_data, '_pairwise_clearances', None) is not None)):
+        return
+    if not board_path:
+        return
+    import os
+    dru_path = os.path.splitext(board_path)[0] + '.kicad_dru'
+    if not os.path.isfile(dru_path):
+        return
+    try:
+        from design_rules import install_design_rules
+        from pairwise_clearances import attach as _pw_attach
+        rules_host = config if config is not None else SimpleNamespace(rules=None)
+        if getattr(rules_host, 'rules', None) is None:
+            install_design_rules(rules_host, board_path, pcb_data, net_keepouts=True)
+        if getattr(pcb_data, '_net_keepouts', None) is None:
+            attach(pcb_data, getattr(getattr(rules_host, 'rules', None), 'net_keepouts', None))
+        if getattr(pcb_data, '_pairwise_clearances', None) is None:
+            _pw_attach(pcb_data, getattr(getattr(rules_host, 'rules', None), 'pairwise_clearances', None))
+    except Exception:
+        pass

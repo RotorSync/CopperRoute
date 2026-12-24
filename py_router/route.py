@@ -1016,6 +1016,10 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
             if _nk:
                 import net_keepouts as _nko_pcp
                 _nko_pcp.attach(board, list(_nk))
+            _pwc = getattr(pcb_data, '_pairwise_clearances', None)
+            if _pwc:
+                import pairwise_clearances as _pw_pcp
+                _pw_pcp.attach(board, list(_pwc))
             from si_enforce import register_mounting_hole_keepouts as _reg_mh_pcp
             _reg_mh_pcp(board, board_cfg)
         else:
@@ -3480,8 +3484,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # sub-run takes its parent's resolved list, as it takes the #498 map: the
     # output's .kicad_dru does not exist yet mid-run.
     from net_keepouts import attach as _nk_attach
+    from pairwise_clearances import attach as _pw_attach
     _nk_attach(pcb_data, net_keepouts if net_keepouts is not None
                else getattr(getattr(config, 'rules', None), 'net_keepouts', None))
+    _pw_attach(pcb_data, getattr(getattr(config, 'rules', None), 'pairwise_clearances', None))
     _reconcile_kwargs['net_keepouts'] = list(getattr(pcb_data, '_net_keepouts', None) or [])
 
     # Apply target swaps for single-ended swappable-nets
@@ -9703,6 +9709,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     return successful, failed, total_time
 
 if __name__ == "__main__":
+    from startup_checks import prevent_macos_sleep as _prevent_sleep
+    _prevent_sleep()
     import argparse
     # #666's scoped cap move calls `write_placed_output`, which makes this a
     # registered pose author (LEVER_REGISTRY). Declare it for the whole

@@ -3719,6 +3719,11 @@ def build_base_obstacles(
     # keep-out rule areas (#25), on the plane routing layers.
     add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers)
     add_rule_area_keepout_obstacles(obstacles, pcb_data, config, layers=routing_layers)
+    if len(exclude_net_ids) == 1:
+        from net_keepouts import stamp_plane_obstacles as _nk_stamp_plane_rc
+        _nk_stamp_plane_rc(obstacles, pcb_data, config, next(iter(exclude_net_ids)),
+                           list(routing_layers), tracks=True, vias=True,
+                           track_width=track_width)
 
     # #1279: the excluded nets' own copper is free to this map, so a protected
     # Kelvin sense branch of one of them is stamped back in as foreign copper

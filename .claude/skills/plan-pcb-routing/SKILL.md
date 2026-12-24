@@ -2532,7 +2532,7 @@ bound, not a plan.)
 | `--max-ripup 3` | 3 | Max blocking nets to rip up and retry |
 | `--no-smoothing` | (smoothing is ON) | Disables #536 octolinear smoothing. A/B only — OFF measured ~20 nets worse across 147 boards |
 | `--heuristic-weight 2.3` | 2.3 | >1 = faster but may miss tight routes, 1.0 = optimal. 2.3 = the corpus dose-response peak (#586: 1.7 and 3.0 both worse; do not "tune it down for quality" -- measured, not intuitive) |
-| `--via-cost 75` | 75 | Higher = fewer vias, longer paths. 75 = corpus-measured default (#586); 25 and 100 both measured WORSE |
+| `--via-cost 225` | 225 | Higher = fewer vias, longer paths. 225 = 22.5mm-equivalent default (mm-equivalent at any `--grid-step`) |
 | `--grid-step 0.1` | 0.1 | Smaller = finer routing but slower; 0.05 for fine-pitch |
 
 Leave these at their defaults: `--direction-preference-cost` (default: 250)

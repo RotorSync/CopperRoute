@@ -1004,6 +1004,8 @@ def repair_planes(
         # pcb_data (route.py's in-run finalize) has reported them already.
         from sense_branch import report as _sense_report
         _sense_report(pcb_data)
+    from net_keepouts import ensure_attached as _nk_ensure_rp
+    _nk_ensure_rp(pcb_data, input_file)
 
     # #513 item 5: snapshot each net's dominant routed width BEFORE any rip
     # mutates pcb_data, so the end-of-run reconnect of ripped blockers can
@@ -3577,6 +3579,8 @@ def _write_output(input_file: str, output_file: str, segments: List[Dict], vias:
 
 
 def main():
+    from startup_checks import prevent_macos_sleep as _prevent_sleep
+    _prevent_sleep()
     from redo_record import record_invocation
     record_invocation()  # stress-test redo manifest (#132); no-op unless REDO_MANIFEST set
     parser = argparse.ArgumentParser(

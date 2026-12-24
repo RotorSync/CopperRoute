@@ -993,6 +993,12 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
                 continue  # already resolved by pattern matching
             # A net already claimed by a pattern-matched pair must not be
             # re-claimed by an explicit pair (would double-route it).
+            _same_existing = any(
+                {p.p_net_id, p.n_net_id} == {_p_net.net_id, _n_net.net_id}
+                for p in diff_pairs.values()
+            )
+            if _same_existing:
+                continue  # exact same pair already matched by pattern
             _claimed = {nid for p in diff_pairs.values()
                         for nid in (p.p_net_id, p.n_net_id)}
             if _p_net.net_id in _claimed or _n_net.net_id in _claimed:
@@ -1271,7 +1277,9 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     # stamped per pair while a bound member routes. Set on every run: the
     # GUI's Differential tab hands each run the same PCBData.
     from net_keepouts import attach as _nk_attach
+    from pairwise_clearances import attach as _pw_attach
     _nk_attach(pcb_data, getattr(getattr(config, 'rules', None), 'net_keepouts', None))
+    _pw_attach(pcb_data, getattr(getattr(config, 'rules', None), 'pairwise_clearances', None))
 
     # Upfront layer swap optimization: analyze all diff pairs and apply beneficial swaps
     # BEFORE MPS ordering, so ordering sees correct segment layers
@@ -2351,6 +2359,8 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     return successful, failed, total_time
 
 if __name__ == "__main__":
+    from startup_checks import prevent_macos_sleep as _prevent_sleep
+    _prevent_sleep()
     from console_encoding import enable_utf8_console
     enable_utf8_console()  # cp1252-safe non-ASCII prints (issue #152)
     # CMD/EXIT self-echo (run-3 B1); see route.py for the external-kill caveat.

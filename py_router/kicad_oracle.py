@@ -2183,6 +2183,8 @@ def oracle_reconnect(board_file: str, net_names, config,
               f"{len(ours)} missing link(s) on processed nets")
 
         pcb_data = parse_kicad_pcb(board_file)
+        from net_keepouts import ensure_attached as _nk_ensure_ko
+        _nk_ensure_ko(pcb_data, board_file)
         name_to_id = {net.name: nid for nid, net in pcb_data.nets.items()}
         _install_net_maps(pcb_data)
         routing_layers = pcb_data.board_info.copper_layers

@@ -1543,6 +1543,11 @@ class SpatialClearanceAdapter:
                         continue
                     if nko is not None and not (_nname and _nk_binds(nko, _nname)):
                         continue
+                    if nko is not None and nko.get('keep_in', False):
+                        from net_keepouts import segment_violates_keep_in as _nk_ki_seg
+                        if _nk_ki_seg(x1, y1, x2, y2, hw * 2.0, nko):
+                            return False
+                        continue
                     if maxx < kx0 - margin or minx > kx1 + margin or maxy < ky0 - margin or miny > ky1 + margin:
                         continue
                     n_samp = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.1) + 1)

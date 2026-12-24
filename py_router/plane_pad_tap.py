@@ -283,6 +283,9 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
             poly = getattr(ko, 'polygon', None) or (ko if isinstance(ko, (list, tuple)) else None)
             if poly and len(poly) >= 3 and point_in_polygon(vx, vy, poly):
                 return False
+    from net_keepouts import via_violates_net_keepouts as _nk_via_bad
+    if _nk_via_bad(edge_pcb, net_id, vx, vy, via_size):
+        return False
 
     # Foreign segments (including foreign graphic copper, respecting own-pad lift)
     own_gfx = graphic_own_pad_nets(pcb_data)
@@ -294,6 +297,9 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
         if getattr(seg, 'graphic', False) and net_id in own_gfx.get(id(seg), ()):
             continue
         clr = config.layer_clearance(seg.layer, config.obstacle_clearance(seg.net_id))
+        if getattr(edge_pcb, '_pairwise_clearances', None):
+            from pairwise_clearances import pair_min_clearance as _pw_clr
+            clr = max(clr, _pw_clr(edge_pcb, net_id, seg.net_id, seg.layer))
         need = vr + seg.width / 2.0 + clr - eps
         if point_to_segment_distance(vx, vy, seg.start_x, seg.start_y,
                                      seg.end_x, seg.end_y) < need:
@@ -304,6 +310,9 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
         d = math.hypot(vx - v.x, vy - v.y)
         if v.net_id != net_id:
             clr = config.stack_clearance(config.obstacle_clearance(v.net_id))
+            if getattr(edge_pcb, '_pairwise_clearances', None):
+                from pairwise_clearances import pair_min_clearance as _pw_clr
+                clr = max(clr, _pw_clr(edge_pcb, net_id, v.net_id, None))
             need_cu = vr + (v.size or 0.0) / 2.0 + clr - eps
             if d < need_cu:
                 return False
@@ -787,7 +796,8 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
                    # the keep-outs' cells: the window's are clipped to it, so
                    # kept on the board they stayed there after the window
-                   '_net_keepout_cells', '_net_keepout_unions'):
+                   '_net_keepout_cells', '_net_keepout_unions',
+                   '_pairwise_clearance_cells'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 

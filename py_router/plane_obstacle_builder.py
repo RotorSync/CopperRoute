@@ -628,6 +628,9 @@ def build_via_obstacle_map(
     # rule areas (#25).
     add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers)
     add_rule_area_keepout_obstacles(obstacles, pcb_data, config)
+    from net_keepouts import stamp_plane_obstacles as _nk_stamp_plane_v
+    _nk_stamp_plane_v(obstacles, pcb_data, config, exclude_net_id,
+                      list(config.layers), tracks=False, vias=True)
     # #1279: the target net's protected sense branches are foreign to it.
     from sense_branch import stamp_plane_obstacles
     stamp_plane_obstacles(obstacles, pcb_data, config, exclude_net_id,
@@ -1451,6 +1454,9 @@ def build_routing_obstacle_map(
     # (index 0 == route_layer), so scope the rule-area pass to route_layer.
     add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers)
     add_rule_area_keepout_obstacles(obstacles, pcb_data, config, layers=[route_layer])
+    from net_keepouts import stamp_plane_obstacles as _nk_stamp_plane_t
+    _nk_stamp_plane_t(obstacles, pcb_data, config, exclude_net_id,
+                      [route_layer], tracks=True, vias=False, track_width=route_track_w)
     # #1279: the target net's protected sense branches are foreign to it.
     from sense_branch import stamp_plane_obstacles
     stamp_plane_obstacles(obstacles, pcb_data, config, exclude_net_id,

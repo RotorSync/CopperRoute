@@ -4273,6 +4273,8 @@ def create_plane(
 
 
 def main():
+    from startup_checks import prevent_macos_sleep as _prevent_sleep
+    _prevent_sleep()
     from redo_record import record_invocation
     record_invocation()  # stress-test redo manifest (#132); no-op unless REDO_MANIFEST set
     parser = argparse.ArgumentParser(

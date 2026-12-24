@@ -1911,12 +1911,17 @@ def _exact_seg_clear_pro(pcb_data, net_id: int, x1: float, y1: float,
                 if not (layer in _kls or '*.Cu' in _kls
                         or (layer in ('F.Cu', 'B.Cu') and ('F&B.Cu' in _kls or 'F&B' in _kls))):
                     continue
+            if _nko is not None and not _nk_binds(_nko, _net_name):
+                continue
+            if _nko is not None and _nko.get('keep_in', False):
+                from net_keepouts import segment_violates_keep_in as _nk_ki_ser
+                if _nk_ki_ser(x1, y1, x2, y2, w, _nko):
+                    return True
+                continue
             rings = [_poly] + _holes
             kxs = [pt[0] for r in rings for pt in r]
             kys = [pt[1] for r in rings for pt in r]
             if max(kxs) < sminx or min(kxs) > smaxx or max(kys) < sminy or min(kys) > smaxy:
-                continue
-            if _nko is not None and not _nk_binds(_nko, _net_name):
                 continue
             def _in_ko(qx, qy):
                 if not point_in_polygon(qx, qy, _poly):

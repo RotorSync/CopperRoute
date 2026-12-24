@@ -634,3 +634,37 @@ if __name__ == '__main__':
         print(exc)
         sys.exit(1)
     print(f"All checks passed. Rust router v{version}")
+
+
+_CAFFEINATE_PROC = None
+
+
+def prevent_macos_sleep() -> bool:
+    """On macOS, hold an idle-sleep assertion (`caffeinate -i -w <pid>`) tied to
+    this process's lifetime so headless SSH routing runs never pause mid-route.
+
+    Opt out via `KICAD_NO_CAFFEINATE=1`. No-op on non-macOS platforms.
+    """
+    global _CAFFEINATE_PROC
+    if _CAFFEINATE_PROC is not None and _CAFFEINATE_PROC.poll() is None:
+        return True
+    if sys.platform != 'darwin':
+        return False
+    if os.environ.get('KICAD_NO_CAFFEINATE', '').strip() in ('1', 'true', 'yes'):
+        return False
+    import shutil
+    import subprocess
+    caf = shutil.which('caffeinate') or ('/usr/bin/caffeinate' if os.path.isfile('/usr/bin/caffeinate') else None)
+    if not caf:
+        return False
+    try:
+        _CAFFEINATE_PROC = subprocess.Popen(
+            [caf, '-i', '-m', '-w', str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False

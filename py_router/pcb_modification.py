@@ -7691,6 +7691,11 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                 continue
             if nko is not None and not (_nname and _nk_binds(nko, _nname)):
                 continue
+            if nko is not None and nko.get('keep_in', False):
+                from net_keepouts import segment_violates_keep_in as _nk_ki_seg1
+                if _nk_ki_seg1(x1, y1, x2, y2, w, nko):
+                    return False
+                continue
             if (sx1 < kx0 - margin or sx0 > kx1 + margin or
                     sy1 < ky0 - margin or sy0 > ky1 + margin):
                 continue
@@ -10784,6 +10789,11 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             if not _ko_on_layer(kls, layer):
                 continue
             if nko is not None and not (_nname and _nk_binds(nko, _nname)):
+                continue
+            if nko is not None and nko.get('keep_in', False):
+                from net_keepouts import segment_violates_keep_in as _nk_ki_seg2
+                if _nk_ki_seg2(x1, y1, x2, y2, w, nko):
+                    return False
                 continue
             if (max(x1, x2) < kx0 - margin or min(x1, x2) > kx1 + margin or
                     max(y1, y2) < ky0 - margin or min(y1, y2) > ky1 + margin):

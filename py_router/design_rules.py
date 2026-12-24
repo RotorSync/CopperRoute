@@ -881,6 +881,7 @@ class DesignRules:
     notes: List[str] = field(default_factory=list)
     # net_keepouts.derive_area_keepouts' regions (install_design_rules)
     net_keepouts: List[dict] = field(default_factory=list)
+    pairwise_clearances: List[dict] = field(default_factory=list)
     _cache: dict = field(default_factory=dict, repr=False)
     _effective: Dict[int, str] = field(default_factory=dict, repr=False)
 
@@ -1485,6 +1486,12 @@ def install_design_rules(config, input_file, pcb_data=None, *, fab_floor=None,
         except Exception as e:                                 # noqa: BLE001
             rules.net_keepouts = []
             rules.notes.append(f"net-filtered keep-outs not derived ({e})")
+        try:
+            from pairwise_clearances import derive_pairwise_clearances
+            rules.pairwise_clearances = derive_pairwise_clearances(rules, pcb_data)
+        except Exception as e:                                 # noqa: BLE001
+            rules.pairwise_clearances = []
+            rules.notes.append(f"pairwise moat clearances not derived ({e})")
     try:
         config.rules = rules
     except Exception:                                          # noqa: BLE001

@@ -2850,6 +2850,105 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
         if not (block_tracks or block_vias):
             continue
 
+        if ko.get('keep_in', False):
+            # Keep-in containment region (e.g. !A.enclosedByArea('ISO-ISLAND')):
+            # bound nets must keep all copper wholly inside the allowed polygon(s).
+            # Stamp an unbroken exterior perimeter wall + inward copper-radius margin
+            # (O(perimeter) cells, impenetrable to 8-connected A* and vias).
+            in_track_clear = config.track_width / 2 + 0.5 * coord.grid_step + extra_clearance
+            in_via_clear = config.via_size / 2 + extra_clearance
+            wall = max(in_track_clear, in_via_clear) + max(0.8, 6.0 * coord.grid_step)
+            poly_list = ko.get('polygons') or [(poly, list(ko.get('holes') or []))]
+            valid_polys = [(p, hs) for p, hs in poly_list if len(p) >= 3]
+            if not valid_polys:
+                continue
+            # Union bounding box across allowed polygons expanded by wall
+            all_xs = [pt[0] for p, _ in valid_polys for pt in p]
+            all_ys = [pt[1] for p, _ in valid_polys for pt in p]
+            ux0 = min(all_xs) - wall - coord.grid_step
+            uy0 = min(all_ys) - wall - coord.grid_step
+            ux1 = max(all_xs) + wall + coord.grid_step
+            uy1 = max(all_ys) + wall + coord.grid_step
+            if clip is not None:
+                cx0, cy0, cx1, cy1 = clip
+                ux0 = max(ux0, cx0)
+                uy0 = max(uy0, cy0)
+                ux1 = min(ux1, cx1)
+                uy1 = min(uy1, cy1)
+            if ux0 > ux1 or uy0 > uy1:
+                # Local clip window is completely outside all allowed polygons.
+                if clip is not None:
+                    cx0, cy0, cx1, cy1 = clip
+                    wgx0, wgy0 = coord.to_grid(cx0, cy0)
+                    wgx1, wgy1 = coord.to_grid(cx1, cy1)
+                    wnx = wgx1 - wgx0 + 1
+                    wny = wgy1 - wgy0 + 1
+                    if 0 < wnx * wny <= 250_000:
+                        wmask = np.ones(wnx * wny, dtype=bool)
+                        wgx, wgy = _box_masked_cells(wgx0, wgy0, wnx, wmask)
+                        if block_tracks:
+                            _block_cells_sel(obstacles, wgx, wgy, layer_idxs)
+                        if block_vias:
+                            obstacles.add_blocked_vias_batch(np.column_stack([wgx, wgy]))
+                continue
+            u_gx_lo, u_gy_lo = coord.to_grid(ux0, uy0)
+            u_gx_hi, u_gy_hi = coord.to_grid(ux1, uy1)
+            u_nx = u_gx_hi - u_gx_lo + 1
+            u_ny = u_gy_hi - u_gy_lo + 1
+            if u_nx <= 0 or u_ny <= 0:
+                continue
+            total_u = u_nx * u_ny
+            allowed_track = np.zeros(total_u, dtype=bool)
+            allowed_via = np.zeros(total_u, dtype=bool)
+            near_or_in = np.zeros(total_u, dtype=bool)
+            for p_ring, p_holes in valid_polys:
+                r_gx_lo, r_gy_lo, r_nx, r_ny, r_in, r_ed = _rasterize_polygon_box(
+                    p_ring, coord, wall + coord.grid_step, clip_bounds=(ux0, uy0, ux1, uy1))
+                if r_in is None:
+                    continue
+                p_allow_t = r_in & (r_ed >= in_track_clear - GRID_TIE_EPS)
+                p_allow_v = r_in & (r_ed >= in_via_clear - GRID_TIE_EPS)
+                p_band = r_in | (r_ed <= wall)
+                for hole in (p_holes or ()):
+                    if len(hole) < 3:
+                        continue
+                    h_gx_lo, h_gy_lo, h_nx, h_ny, h_in, h_ed = _rasterize_polygon_box(
+                        hole, coord, max(in_track_clear, in_via_clear),
+                        clip_bounds=(ux0, uy0, ux1, uy1))
+                    if h_in is None:
+                        continue
+                    h_blk_t = h_in | (h_ed < in_track_clear - GRID_TIE_EPS)
+                    h_blk_v = h_in | (h_ed < in_via_clear - GRID_TIE_EPS)
+                    h_any = h_blk_t | h_blk_v
+                    if h_any.any():
+                        hgx, hgy = _box_masked_cells(h_gx_lo, h_gy_lo, h_nx, h_any)
+                        sel = ((hgx >= r_gx_lo) & (hgx < r_gx_lo + r_nx)
+                               & (hgy >= r_gy_lo) & (hgy < r_gy_lo + r_ny))
+                        if sel.any():
+                            ridx = ((hgy[sel].astype(np.int64) - r_gy_lo) * r_nx
+                                    + (hgx[sel].astype(np.int64) - r_gx_lo))
+                            p_allow_t[ridx[h_blk_t[h_any][sel]]] = False
+                            p_allow_v[ridx[h_blk_v[h_any][sel]]] = False
+                # Map this polygon's raster back into union grid
+                rgx, rgy = _box_masked_cells(r_gx_lo, r_gy_lo, r_nx, p_band)
+                sel = ((rgx >= u_gx_lo) & (rgx < u_gx_lo + u_nx)
+                       & (rgy >= u_gy_lo) & (rgy < u_gy_lo + u_ny))
+                if sel.any():
+                    uidx = ((rgy[sel].astype(np.int64) - u_gy_lo) * u_nx
+                            + (rgx[sel].astype(np.int64) - u_gx_lo))
+                    near_or_in[uidx] = True
+                    allowed_track[uidx] |= p_allow_t[p_band][sel]
+                    allowed_via[uidx] |= p_allow_v[p_band][sel]
+            track_mask = near_or_in & (~allowed_track)
+            via_mask = near_or_in & (~allowed_via)
+            if block_tracks and track_mask.any():
+                t_gx, t_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, track_mask)
+                _block_cells_sel(obstacles, t_gx, t_gy, layer_idxs)
+            if block_vias and via_mask.any():
+                v_gx, v_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, via_mask)
+                obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
+            continue
+
         # Bounding box gets a clearance margin so we also catch cells just outside
         # the polygon whose track/via copper would still intrude past the boundary.
         margin = max(track_clear, via_clear) + coord.grid_step
