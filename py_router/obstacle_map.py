@@ -221,6 +221,8 @@ _BASE_MAP_WINDOW_TEMPLATE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP = 4
 _BASE_MAP_SEEN_KEYS: "OrderedDict[tuple, None]" = OrderedDict()
 _BASE_MAP_SEEN_KEYS_CAP = 32
+_BASE_MAP_CHEAP_SEEN: "OrderedDict[tuple, None]" = OrderedDict()
+_BASE_MAP_CHEAP_SEEN_CAP = 64
 
 _PAD_CELLS_CACHE: Dict[tuple, "np.ndarray"] = {}
 _PAD_CELLS_CACHE_CAP = 65536
@@ -622,6 +624,26 @@ def _build_or_clone_single_net_template(
             or not hasattr(GridObstacleMap, 'normalize_via_rung_counts')):
         return None
 
+    # Fast 1-shot cheap pre-filter: every element of `cheap_key` is a pure
+    # deterministic function of `tpl_key`, so if `cheap_key` has never been seen
+    # before, `tpl_key` CANNOT be in cache or `_BASE_MAP_SEEN_KEYS`. Skips
+    # expensive per-net pad digests & net-tie scans on 1-shot rescue windows.
+    edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
+    is_window = bool(getattr(pcb_data, '_isolated_fill', False))
+    _cheap_key = (
+        is_window, edge_key,
+        len(pcb_data.segments), len(pcb_data.vias), len(pcb_data.pads_by_net),
+        effective_clearance, _obstacle_clearance(0),
+        config.via_drill, config.hole_to_hole_clearance,
+        _active_rungs,
+    )
+    if _cheap_key not in _BASE_MAP_CHEAP_SEEN:
+        while len(_BASE_MAP_CHEAP_SEEN) >= _BASE_MAP_CHEAP_SEEN_CAP:
+            _BASE_MAP_CHEAP_SEEN.popitem(last=False)
+        _BASE_MAP_CHEAP_SEEN[_cheap_key] = None
+        return None
+    _BASE_MAP_CHEAP_SEEN.move_to_end(_cheap_key)
+
     # Bail out on boards with net-tie corridors or #441 plated-under-drill pads
     _tie_corridors = _compute_net_tie_corridors(pcb_data, config, coord)
     if _tie_corridors:
@@ -631,8 +653,6 @@ def _build_or_clone_single_net_template(
             if (_p.drill > 0 and _pad_has_copper(_p)
                     and max(_p.size_x, _p.size_y) < _p.drill):
                 return None
-
-    edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
     copper_sig = _rust_copper_geom_digest(pcb_data.segments, pcb_data.vias)
     if copper_sig is None:
         return None
@@ -674,7 +694,6 @@ def _build_or_clone_single_net_template(
          else ()),
     )
 
-    is_window = bool(getattr(pcb_data, '_isolated_fill', False))
     cache = _BASE_MAP_WINDOW_TEMPLATE_CACHE if is_window else _BASE_MAP_TEMPLATE_CACHE
     cache_cap = _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP if is_window else _BASE_MAP_TEMPLATE_CACHE_CAP
     entry = cache.get(tpl_key)
@@ -698,14 +717,14 @@ def _build_or_clone_single_net_template(
         else:
             _diff_nids = tuple(_diffs)
     if entry is None:
-        # 2-touch admission filter: 1-shot copper_sigs / unique local windows
-        # skip heavy all-nets template recording & never evict hot templates.
+        # Record tpl_key in _BASE_MAP_SEEN_KEYS for observability; 2-touch
+        # admission was already enforced by _BASE_MAP_CHEAP_SEEN above.
         if tpl_key not in _BASE_MAP_SEEN_KEYS:
             while len(_BASE_MAP_SEEN_KEYS) >= _BASE_MAP_SEEN_KEYS_CAP:
                 _BASE_MAP_SEEN_KEYS.popitem(last=False)
             _BASE_MAP_SEEN_KEYS[tpl_key] = None
-            return None
-        _BASE_MAP_SEEN_KEYS.move_to_end(tpl_key)
+        else:
+            _BASE_MAP_SEEN_KEYS.move_to_end(tpl_key)
         # Build ALL-NETS dynamic obstacle map once, recording exact per-net stamps
         tpl_map = GridObstacleMap(num_layers)
         bga_prox_radius_grid = (coord.to_grid_dist(config.bga_proximity_radius)

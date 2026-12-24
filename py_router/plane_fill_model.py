@@ -50,6 +50,26 @@ try:
 except ImportError:
     _HAS_SCIPY = False
 
+try:
+    from grid_router import (
+        fill_carve_segments as _rust_fill_carve_segments,
+        fill_and_fine as _rust_fill_and_fine,
+        fill_dilate_disc as _rust_fill_dilate_disc,
+        fill_spread_labels as _rust_fill_spread_labels,
+        fill_label_components as _rust_fill_label_components,
+        fill_find_round_pinch_bridges as _rust_fill_find_round_pinch_bridges,
+    )
+except ImportError:
+    _rust_fill_carve_segments = None
+    _rust_fill_and_fine = None
+    _rust_fill_dilate_disc = None
+    _rust_fill_spread_labels = None
+    _rust_fill_label_components = None
+    _rust_fill_find_round_pinch_bridges = None
+
+_STATIC_BASE_CACHE_LIMIT = 12
+_STATIC_BASE_CACHE = OrderedDict()
+
 _CACHE_ATTR = '_plane_fill_models'
 
 # Board-level per-net class clearance map ({net_id: mm}), published by
@@ -146,6 +166,11 @@ def _spread_labels(labels, radius_cells):
     """Each cell takes the largest label within `radius_cells` (a disc) of it,
     its own included: a grey dilation by shifted maxima, identical with or
     without scipy so both fronts read the same fill."""
+    if (_rust_fill_spread_labels is not None
+            and getattr(labels, 'ndim', 0) == 2
+            and 0.0 <= radius_cells <= 128.0):
+        return _rust_fill_spread_labels(
+            np.ascontiguousarray(labels, dtype=np.int32), float(radius_cells))
     out = labels.copy()
     nx, ny = labels.shape
     k = int(math.floor(radius_cells))
@@ -194,6 +219,11 @@ _KICAD_ARC_SURPLUS = 0.003
 def _dilate_disc(mask, radius_cells):
     """`mask` grown by a disc of `radius_cells` (shifted ORs: the same with
     or without scipy)."""
+    if (_rust_fill_dilate_disc is not None
+            and getattr(mask, 'ndim', 0) == 2
+            and 0.0 <= radius_cells <= 128.0):
+        return _rust_fill_dilate_disc(
+            np.ascontiguousarray(mask, dtype=np.bool_), float(radius_cells))
     out = mask.copy()
     n_i, n_j = mask.shape
     k = int(math.floor(radius_cells))
@@ -237,6 +267,71 @@ def _bridge_round_pinches(links, carves, clips, outer_rings, x0, y0, fc, er):
     running past P is an OTHER. That line is painted into `links` (the
     dilated core the labelling reads), where it meets the sampled fill on
     both sides, so every join it adds is one KiCad's fill makes."""
+    if _rust_fill_find_round_pinch_bridges is not None and carves:
+        seg_rows = []
+        rect_rows = []
+        _rust_ok = True
+        for g, _bx0, _by0, _bx1, _by1, R in carves:
+            kind = g[0]
+            if kind == 's':
+                seg_rows.append((g[1], g[2], g[3], g[4], 1.0 if g[5] else 0.0, R))
+            elif kind == 'r':
+                rect_rows.append((g[1], g[2], g[3], g[4], g[5], g[6], R))
+            else:
+                _rust_ok = False
+                break
+        if _rust_ok:
+            if not seg_rows:
+                return
+            seg_arr = np.asarray(seg_rows, dtype=np.float64)
+            rect_arr = (np.asarray(rect_rows, dtype=np.float64)
+                        if rect_rows else np.empty((0, 7), dtype=np.float64))
+            bridges = _rust_fill_find_round_pinch_bridges(
+                seg_arr, rect_arr, float(er), float(_PINCH_BAND),
+                float(_PINCH_REACH), float(_KICAD_ARC_SURPLUS))
+            if not bridges:
+                return
+            from obstacle_map import _scanline_inside_rows
+
+            def _prep_edges(rings):
+                arrs = [np.asarray(r, dtype=np.float64) for r in rings if len(r) >= 3]
+                if not arrs:
+                    return None
+                return tuple(np.concatenate(v) for v in zip(*[
+                    (q[:, 0], q[:, 1], np.roll(q[:, 0], -1), np.roll(q[:, 1], -1))
+                    for q in arrs]))
+
+            outer_edges = [_prep_edges([o]) for o in outer_rings] if outer_rings else ()
+            clip_edges = [(_prep_edges(rings), keep, cx0, cy0, cx1, cy1)
+                          for rings, keep, cx0, cy0, cx1, cy1 in clips]
+            px_a = np.empty(1, dtype=np.float64)
+            py_a = np.empty(1, dtype=np.float64)
+
+            def _in_edges(px, py, edges):
+                if edges is None:
+                    return False
+                px_a[0] = px
+                py_a[0] = py
+                return bool(_scanline_inside_rows(px_a, py_a, *edges)[0, 0])
+
+            n_i, n_j = links.shape
+            for px, py, ux, uy, reach in bridges:
+                if outer_edges and not any(_in_edges(px, py, oe) for oe in outer_edges):
+                    continue
+                if clip_edges and not all(
+                        _in_edges(px, py, ce) == keep
+                        if cx0 <= px <= cx1 and cy0 <= py <= cy1 else not keep
+                        for ce, keep, cx0, cy0, cx1, cy1 in clip_edges):
+                    continue
+                n = max(1, int(math.ceil(2.0 * reach / (fc / 2.0))))
+                for k in range(n + 1):
+                    t = -reach + 2.0 * reach * k / n
+                    i = int((px - uy * t - x0) / fc)
+                    j = int((py + ux * t - y0) / fc)
+                    if 0 <= i < n_i and 0 <= j < n_j:
+                        links[i, j] = True
+            return
+
     discs = {}
     pieces = set()
     for g, _bx0, _by0, _bx1, _by1, R in carves:
@@ -722,6 +817,27 @@ class ZoneFillModel:
             arithmetic of `_geom_d2`), not in a small numpy round each --
             on a board of 10^5 tracks and vias that round was most of a
             build. Fewer than _CARVE_BATCH_MIN ops are carved one by one."""
+            if not ops:
+                return
+            if _rust_fill_carve_segments is not None:
+                seg_rows = []
+                for op in ops:
+                    geom, bx0, by0, bx1, by1, R = op
+                    if geom[0] != 's':
+                        _carve(*op)
+                        continue
+                    if core is not None:
+                        m = R + _er + _PINCH_REACH
+                        if (bx1 + m >= x0 and bx0 - m <= gx1
+                                and by1 + m >= y0 and by0 - m <= gy1):
+                            _carves.append((geom, bx0, by0, bx1, by1, R))
+                    seg_rows.append((geom[1], geom[2], geom[3], geom[4], R))
+                if seg_rows:
+                    seg_arr = np.asarray(seg_rows, dtype=np.float64)
+                    _rust_fill_carve_segments(
+                        free, core, float(x0), float(y0), float(cell),
+                        int(sub), float(_er), seg_arr)
+                return
             if len(ops) < _CARVE_BATCH_MIN:
                 for op in ops:
                     _carve(*op)
@@ -790,6 +906,11 @@ class ZoneFillModel:
             cell misjudges lies within 0.36 cell of the ring, and the ring's
             own band stamp (the deflate reaches further) removes it from the
             core either way."""
+            if _rust_fill_and_fine is not None:
+                _rust_fill_and_fine(
+                    core, np.ascontiguousarray(mask, dtype=np.bool_),
+                    int(i0), int(j0), int(sub))
+                return
             n_i, n_j = mask.shape
             for a in range(sub):
                 for b in range(sub):
@@ -923,6 +1044,128 @@ class ZoneFillModel:
             else:
                 _stamp_rect(px, py, hx, hy)
 
+        # Static base-grid snapshot (pads, keepouts, board outline/cutouts/edge-contours,
+        # zone polygon/holes). Boolean AND stamps and carve records are commutative, so
+        # building the static base once per exact structural key and copying it before
+        # stamping dynamic foreign tracks/vias/filled-graphics/higher-pours is bit-exact.
+        _bi = pcb_data.board_info
+        _pads_snap = tuple(
+            (p.net_id, p.global_x, p.global_y, p.size_x, p.size_y,
+             p.shape, p.pad_type, p.drill, tuple(p.layers),
+             getattr(p, 'rect_rotation', 0), getattr(p, 'local_clearance', 0),
+             getattr(p, 'hole_x', None), getattr(p, 'hole_y', None),
+             getattr(p, 'drill_w', 0), getattr(p, 'drill_h', 0),
+             getattr(p, 'rotation', 0), _rings_sig(getattr(p, 'polygons', None)))
+            for plist in pcb_data.pads_by_net.values() for p in plist)
+        _keepouts_snap = tuple(
+            (tuple(sorted(ko.get('layers') or ())),
+             _rings_sig([ko.get('polygon') or []] + list(ko.get('holes') or [])))
+            for ko in getattr(_bi, 'keepouts', None) or ()
+            if not ko.get('copper_pour_allowed', True))
+        _outers = _outer_rings_for_board(_bi)
+        _static_snap_key = (
+            _zone_sig(zone), _pads_snap, _keepouts_snap, _rings_sig(_outers),
+            _rings_sig(getattr(_bi, 'board_cutouts', None)),
+            _rings_sig(getattr(_bi, 'board_edge_contours', None)),
+            _edge_gap(pcb_data, guard_base), _hc, self.conservative, _cm, _er,
+            guard_base, sub, tuple(sorted(_nc.items())),
+        )
+        _snap = _STATIC_BASE_CACHE.get(_static_snap_key)
+        if _snap is not None:
+            _STATIC_BASE_CACHE.move_to_end(_static_snap_key)
+            _s_free, _s_core, _s_carves, _s_clips, _s_outer_rings = _snap
+            free = _s_free.copy()
+            core = _s_core.copy() if _s_core is not None else None
+            _carves = list(_s_carves)
+            _clips = list(_s_clips)
+            _outer_rings = list(_s_outer_rings)
+        else:
+            for plist in pcb_data.pads_by_net.values():
+                for p in plist:
+                    if net_id and p.net_id == net_id:
+                        continue
+                    is_th = p.drill and p.drill > 0
+                    on_layer = (layer in p.layers or '*.Cu' in p.layers)
+                    if not is_th and not on_layer:
+                        continue
+                    guard = max(guard_base, _nc.get(p.net_id, 0.0),
+                                getattr(p, 'local_clearance', 0.0) or 0.0)
+                    if p.pad_type == 'np_thru_hole':
+                        _stamp_hole(p, _hc)
+                        if on_layer and _npth_flashes(p):
+                            _stamp_pad(p)
+                        continue
+                    if is_th and not on_layer:
+                        _stamp_hole(p, max(_hc, guard))
+                        continue
+                    if is_th:
+                        _stamp_hole(p, max(_hc, guard))
+                    _stamp_pad(p)
+            guard = guard_base
+
+            rim = _cm
+            for ko in (getattr(_bi, 'keepouts', None) or []):
+                if ko.get('copper_pour_allowed', True):
+                    continue
+                kls = ko.get('layers') or set()
+                if kls and layer not in kls and '*.Cu' not in kls and                         not (layer in ('F.Cu', 'B.Cu') and
+                             ({'F&B.Cu', 'F&B'} & kls)):
+                    continue
+                rings = [ko.get('polygon') or []] + list(ko.get('holes') or [])
+                rings = [r for r in rings if len(r) >= 3]
+                if not rings:
+                    continue
+                kxs = [p[0] for r in rings for p in r]
+                kys = [p[1] for r in rings for p in r]
+                _clip(rings, False, (min(kxs), max(kxs), min(kys), max(kys)))
+                if rim + _er > 0:
+                    guard = 0.0
+                    for r in rings:
+                        for k in range(len(r)):
+                            rx1, ry1 = r[k]
+                            rx2, ry2 = r[(k + 1) % len(r)]
+                            _stamp_capsule(rx1, ry1, rx2, ry2, 0.0, False)
+                    guard = guard_base
+
+            guard = _edge_gap(pcb_data, guard_base)
+            if _outers:
+                _on_board = np.zeros((ny, nx), dtype=bool)
+                for _o in _outers:
+                    _on_board |= _rings_inside_rows(cxs, cys, [_o])
+                free &= _on_board.T
+                if core is not None:
+                    _and_fine(_on_board.T)
+                    _outer_rings.extend(_outers)
+                for _o in _outers:
+                    _stamp_ring_band(_o)
+
+            for _cut in (getattr(_bi, 'board_cutouts', None) or []):
+                if len(_cut) >= 3:
+                    _stamp_poly(_cut)
+            for _ec in (getattr(_bi, 'board_edge_contours', None) or []):
+                if len(_ec) >= 3:
+                    _stamp_ring_band(_ec)
+            guard = guard_base
+
+            _clip([zone.polygon] + list(getattr(zone, 'holes', None) or ()), True)
+            if self.conservative or core is not None:
+                guard = 0.0
+                for _r in [zone.polygon] + list(getattr(zone, 'holes', None) or ()):
+                    if len(_r) >= 3:
+                        _stamp_ring_band(_r)
+                guard = guard_base
+
+            _STATIC_BASE_CACHE[_static_snap_key] = (
+                free.copy(),
+                core.copy() if core is not None else None,
+                tuple(_carves),
+                tuple(_clips),
+                tuple(_outer_rings),
+            )
+            while len(_STATIC_BASE_CACHE) > _STATIC_BASE_CACHE_LIMIT:
+                _STATIC_BASE_CACHE.popitem(last=False)
+
+        # Dynamic copper: foreign tracks/vias and filled graphic shapes
         ops = []
         for items in _foreign_copper(pcb_data, net_id, layer):
             for item in items:
@@ -939,33 +1182,6 @@ class ZoneFillModel:
             else:
                 cx, cy, radius = shape.circle
                 _stamp_disc(cx, cy, radius + max(s.width for s in shape.members) / 2.0)
-        for plist in pcb_data.pads_by_net.values():
-            for p in plist:
-                if net_id and p.net_id == net_id:
-                    continue
-                is_th = p.drill and p.drill > 0
-                on_layer = (layer in p.layers or '*.Cu' in p.layers)
-                if not is_th and not on_layer:
-                    continue
-                guard = max(guard_base, _nc.get(p.net_id, 0.0),
-                            getattr(p, 'local_clearance', 0.0) or 0.0)
-                if p.pad_type == 'np_thru_hole':
-                    # KiCad (probed on 10.0.3): an NPTH's hole is kept the
-                    # HOLE clearance away, not the zone clearance -- declared
-                    # 0 pours to the hole wall -- and only an NPTH whose
-                    # pad is larger than its drill flashes copper, kept the
-                    # clearance away like any pad.
-                    _stamp_hole(p, _hc)
-                    if on_layer and _npth_flashes(p):
-                        _stamp_pad(p)
-                    continue
-                if is_th and not on_layer:
-                    # a plated hole with no pad on this layer
-                    _stamp_hole(p, max(_hc, guard))
-                    continue
-                if is_th:
-                    _stamp_hole(p, max(_hc, guard))
-                _stamp_pad(p)
         guard = guard_base
 
         # KiCad removes isolated islands from a higher-priority pour before
@@ -1080,114 +1296,6 @@ class ZoneFillModel:
             elif kept is not None:
                 _give_way(kept, om, rings, ogap)
 
-        # Copperpour keep-out areas (#477): KiCad's filler subtracts rule
-        # areas marked (copperpour not_allowed) from the fill, so a keep-out
-        # crossing a plane splits it into real islands (mokya's antenna
-        # keep-outs cut the In1 GND plane) -- invisible here before this
-        # stamp, so region repair never saw the splits and only the
-        # kicad-oracle caught the resulting opens. Block cells whose center
-        # falls inside such an area on this layer (even-odd over outline +
-        # holes, KiCad's rule). No clearance term: fill lawfully touches a
-        # keep-out edge, and the global min-thickness OPENING below now
-        # handles the boundary rim (the old explicit mth/2 rim here would
-        # double-count it).
-        rim = _cm
-        for ko in (getattr(pcb_data.board_info, 'keepouts', None) or []):
-            if ko.get('copper_pour_allowed', True):
-                continue
-            kls = ko.get('layers') or set()
-            # #369 A5 layer tokens: literal name, '*.Cu', 'F&B.Cu'/'F&B';
-            # an empty list means every layer.
-            if kls and layer not in kls and '*.Cu' not in kls and \
-                    not (layer in ('F.Cu', 'B.Cu') and
-                         ({'F&B.Cu', 'F&B'} & kls)):
-                continue
-            rings = [ko.get('polygon') or []] + list(ko.get('holes') or [])
-            rings = [r for r in rings if len(r) >= 3]
-            if not rings:
-                continue
-            kxs = [p[0] for r in rings for p in r]
-            kys = [p[1] for r in rings for p in r]
-            _clip(rings, False, (min(kxs), max(kxs), min(kys), max(kys)))
-            if rim + _er > 0:
-                # the boundary rim: `rim` for a conservative model, the
-                # core's deflate for the default one (guard 0: fill may touch
-                # a keep-out edge)
-                guard = 0.0
-                for r in rings:
-                    for k in range(len(r)):
-                        rx1, ry1 = r[k]
-                        rx2, ry2 = r[(k + 1) % len(r)]
-                        _stamp_capsule(rx1, ry1, rx2, ry2, 0.0, False)
-                guard = guard_base
-
-        # The opening also applies around board edges and cutouts.
-        guard = _edge_gap(pcb_data, guard_base)
-
-        # Board OUTLINE (#1564): KiCad clips the fill to the board outline,
-        # but the model clipped only to the zone polygon. A plane drawn as
-        # the board's bounding box (route_planes does exactly that) overhangs
-        # every notch of a non-rectangular board, and the model filled the
-        # notches and the edge band: on one keyboard it joined a 106 mm^2
-        # island to the main flood around a stepped edge, over two resistor
-        # pads that KiCad's fill does not pass, so the GND split was never
-        # repaired. A plain rectangle has no outline ring; its bounds are
-        # the ring (rect_ring).
-        _outers = _outer_rings_for_board(pcb_data.board_info)
-        if _outers:
-            _on_board = np.zeros((ny, nx), dtype=bool)
-            for _o in _outers:
-                _on_board |= _rings_inside_rows(cxs, cys, [_o])
-            free &= _on_board.T
-            if core is not None:
-                _and_fine(_on_board.T)
-                _outer_rings.extend(_outers)
-            for _o in _outers:
-                _stamp_ring_band(_o)
-
-        # Board CUTOUTS (crkbd class, #490): KiCad's filler pulls fill out
-        # of Edge.Cuts openings and keeps clearance from their rings, but the
-        # model only clipped to the ZONE polygon -- fill was predicted
-        # straight through crkbd's 72 key-switch holes, and the fill-aware
-        # via preference steered taps onto the phantom. Stamp each cutout as
-        # a keep-out at the edge gap. NOTE: only safe now that
-        # the obstacle-map cutout bands are honest (the a4e2ef6 cache-key
-        # fix); over broken maps, honest fill = more fragmentation = more
-        # repair copper through exactly the unguarded channels.
-        for _cut in (getattr(pcb_data.board_info, 'board_cutouts', None)
-                     or []):
-            if len(_cut) >= 3:
-                _stamp_poly(_cut)
-
-        # Milled INNER contours (#505): Edge.Cuts geometry that is not a hole
-        # and not an outer ring -- a pad-containing inner outline reclassified
-        # by drop_pad_containing_cutouts. KiCad mills along the line, so the
-        # pour pulls back from BOTH sides of it; but the interior is board (it
-        # encloses pads by definition), so this is a BAND, never the even-odd
-        # fill _stamp_poly applies to a real opening. Without it the model
-        # predicts pour straight across the mill line -- on crkbd, across the
-        # gap between the two keyboard halves -- and the fill-aware via
-        # preference then steers plane taps onto copper that fab removes.
-        for _ec in (getattr(pcb_data.board_info, 'board_edge_contours', None)
-                    or []):
-            if len(_ec) >= 3:
-                _stamp_ring_band(_ec)
-        guard = guard_base
-
-        # Outline clip (#556: scanline kernel, bit-identical to the old
-        # per-row ray cast -- see _rings_inside_rows), even-odd over the
-        # outline AND its cut-outs (Zone.holes): KiCad never fills a hole.
-        _clip([zone.polygon] + list(getattr(zone, 'holes', None) or ()), True)
-        if self.conservative or core is not None:
-            # KiCad deflates the fill at the zone's own outline and cut-outs
-            # too: a conservative model keeps its `_cm` inside them, the
-            # default model's core its `_er` (guard 0 leaves `free` alone).
-            guard = 0.0
-            for _r in [zone.polygon] + list(getattr(zone, 'holes', None) or ()):
-                if len(_r) >= 3:
-                    _stamp_ring_band(_r)
-            guard = guard_base
-
         # Label the fill into components. Two items are fill-connected iff
         # they touch the SAME component -- the whole parity fix. (No
         # anchor/flood step: seeding from the net's own copper is circular --
@@ -1196,10 +1304,14 @@ class ZoneFillModel:
         # labels the same components.
         if core is None:
             # conservative: `free` is already the core, 4-connected
-            if _HAS_SCIPY:
+            if _rust_fill_label_components is not None:
+                self.labels, self._n = _rust_fill_label_components(
+                    np.ascontiguousarray(free, dtype=np.bool_), False)
+            elif _HAS_SCIPY:
                 self.labels, self._n = _ndi.label(free)
             else:
                 self.labels, self._n = _label_components(free)
+            self._largest_comp = None
             self.ok = True
             return
         # Min-thickness OPENING (KiCad parity, #1608): KiCad's fill is the
@@ -1229,19 +1341,23 @@ class ZoneFillModel:
         # (a pinch the bridge joins never runs through a higher pour's fill)
         for i0, i1, j0, j1, gm in _gave_way:
             links[i0:i1, j0:j1] &= ~gm
-        if _HAS_SCIPY:
-            labels, self._n = _ndi.label(
-                links, structure=np.ones((3, 3), dtype=bool) if eight else None)
+        if _rust_fill_label_components is not None:
+            labels, self._n = _rust_fill_label_components(
+                np.ascontiguousarray(links, dtype=np.bool_), bool(eight), int(sub))
         else:
-            labels, self._n = _label_components(links, eight=eight)
-        if sub > 1:
-            # a fill cell carries the largest core label among its samples
-            _c = labels[0::sub, 0::sub].copy()
-            for _a in range(sub):
-                for _b in range(sub):
-                    if _a or _b:
-                        np.maximum(_c, labels[_a::sub, _b::sub], out=_c)
-            labels = _c
+            if _HAS_SCIPY:
+                labels, self._n = _ndi.label(
+                    links, structure=np.ones((3, 3), dtype=bool) if eight else None)
+            else:
+                labels, self._n = _label_components(links, eight=eight)
+            if sub > 1:
+                # a fill cell carries the largest core label among its samples
+                _c = labels[0::sub, 0::sub].copy()
+                for _a in range(sub):
+                    for _b in range(sub):
+                        if _a or _b:
+                            np.maximum(_c, labels[_a::sub, _b::sub], out=_c)
+                labels = _c
         # The inflate half: each fill cell within min_thickness/2 (plus half
         # a cell of sampling slack) of a core cell carries that core's label,
         # so a query at an item's edge still finds the fill lapping it. A
@@ -1249,15 +1365,21 @@ class ZoneFillModel:
         labels = _spread_labels(labels, (mth / 2.0) / cell + 0.5)
         labels[~free] = 0
         self.labels = labels
+        self._largest_comp = None
         self.ok = True
 
     def largest_component(self) -> int:
         """Label id of the biggest fill component (the plane proper); 0 if none."""
         if not self.ok or self._n == 0:
             return 0
+        cached = getattr(self, '_largest_comp', None)
+        if cached is not None:
+            return cached
         counts = np.bincount(self.labels.ravel())
         counts[0] = 0
-        return int(counts.argmax())
+        best = int(counts.argmax())
+        self._largest_comp = best
+        return best
 
     def query_component(self, x, y, size: float = 0.0) -> Optional[int]:
         """Fill component id at (x, y): >0 = a component, 0 = no fill there,
@@ -1381,7 +1503,10 @@ def _kept_fill(pcb_data, zone, m):
     # when every polygon is isolated, including in minimum-area mode.
     if mode == 1 or zone.net_id == 0:
         return fill
-    if _HAS_SCIPY:
+    if _rust_fill_label_components is not None:
+        lab, n = _rust_fill_label_components(
+            np.ascontiguousarray(fill, dtype=np.bool_), True)
+    elif _HAS_SCIPY:
         lab, n = _ndi.label(fill, structure=np.ones((3, 3), dtype=bool))
     else:
         lab, n = _label_components(fill, eight=True)
@@ -1621,13 +1746,60 @@ def _cached_model(pcb_data, zone, resolved=None):
     key = (zone.net_id, zone.layer, id(zone))
     model = cache.get(key)
     if model is None or getattr(model, '_signature', None) != sig:
-        model = ZoneFillModel(pcb_data, zone, _higher_models=resolved)
-        model._signature = sig
-        model._zone = zone  # keep the registry's identity key valid
-        cache[key] = model
-        if id(zone) in _MODELS_BY_ZONE_ID:
-            _register_model(pcb_data, zone, model)
+        # Read-only signature-verified read-through across CopperView._base:
+        # reuses the immutable labels grid via an isolated shallow wrapper so
+        # the view never mutates _base's cache, _kept_memo/_kept_version, or
+        # the zone-identity registry (_isolated_fill remains intact).
+        _reused = None
+        _cur = getattr(pcb_data, '_base', None)
+        _seen_bases = {id(pcb_data)}
+        _hops = 0
+        while _cur is not None and id(_cur) not in _seen_bases and _hops < 8:
+            _seen_bases.add(id(_cur))
+            _hops += 1
+            _bcache = getattr(_cur, _CACHE_ATTR, None)
+            if _bcache is not None:
+                _cand = _bcache.get(key)
+                if _cand is not None and getattr(_cand, '_signature', None) == sig:
+                    _reused = _shallow_copy_model(_cand, zone, sig)
+                    break
+            _cur = getattr(_cur, '_base', None)
+        if _reused is not None:
+            model = _reused
+            cache[key] = model
+        else:
+            model = ZoneFillModel(pcb_data, zone, _higher_models=resolved)
+            model._signature = sig
+            model._zone = zone  # keep the registry's identity key valid
+            cache[key] = model
+            if id(zone) in _MODELS_BY_ZONE_ID:
+                _register_model(pcb_data, zone, model)
     return model
+
+
+def _shallow_copy_model(src, zone, sig):
+    """Lightweight isolated view of an immutable ZoneFillModel sharing its
+    read-only `labels` array while keeping independent `_kept_memo`/`_kept_version`
+    slots (reassigned, never mutated in place by `kept_fill`)."""
+    m = ZoneFillModel.__new__(ZoneFillModel)
+    m.ok = src.ok
+    m.conservative = src.conservative
+    if src.ok:
+        m.x0 = src.x0
+        m.y0 = src.y0
+        m.cell = src.cell
+        m.nx = src.nx
+        m.ny = src.ny
+        m.labels = src.labels
+        m._n = src._n
+        m._largest_comp = getattr(src, '_largest_comp', None)
+    _km = getattr(src, '_kept_memo', None)
+    if _km is not None:
+        m._kept_memo = _km
+        m._kept_version = getattr(src, '_kept_version', None)
+    m._signature = sig
+    m._zone = zone
+    return m
 
 
 def get_fill_models(pcb_data, net_id):

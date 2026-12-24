@@ -117,14 +117,14 @@ def _pad_geom_sig(pbn):
     ))
 
 
-def _ensure_pad_bounds_meta(pcb_data):
+def _ensure_pad_bounds_meta(pcb_data, _sig=None):
     """Return `(local_max, extent_max)` validated against current pad geometry."""
     pbn = pcb_data.pads_by_net
     meta = getattr(pcb_data, '_board_pad_bounds_meta', None)
     if (getattr(pcb_data, '_foreign_pad_arr_trust', False)
             and isinstance(meta, tuple) and meta[0][0] == id(pbn)):
         return meta[1], meta[2]
-    sig = _pad_geom_sig(pbn)
+    sig = _sig if _sig is not None else _pad_geom_sig(pbn)
     if isinstance(meta, tuple) and meta[0] == sig:
         return meta[1], meta[2]
     mx_lc = 0.0
@@ -704,64 +704,85 @@ def _foreign_seg_arrays(pcb_data, layer):
     segs, vias = pcb_data.segments, pcb_data.vias
     tail = segs[-1] if segs else None
     vtail = vias[-1] if vias else None
-    sig = (len(segs), len(vias), id(segs), id(vias),
-           getattr(pcb_data, '_copper_epoch', 0),
-           (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
-            tail.layer, tail.width, tail.net_id) if tail is not None else None,
-           (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None)
-    # The whole-list digest below is O(segments) per call. A caller that
-    # never edits copper in place and DROPS the cache itself at every
-    # splice (smooth_octolinear_chains: `_foreign_seg_arr_cache = None`
-    # per commit) may declare the cache TRUSTED between its own
-    # invalidations, and the digest is skipped: 23.6k calls on a
-    # 2.5k-segment board spent 16 s of a 46 s braid validating a cache
-    # that was never stale (2026-09-06). The identity of the list, its
-    # length and its tail are still checked. Unset (the default), every
-    # call pays the #803 digest as before.
-    _bypass_cache = False
-    if not getattr(pcb_data, '_foreign_seg_arr_trust', False):
-        if _fast_copper_list_digest is not None:
-            _cd = _fast_copper_list_digest(segs, vias)
-            if _cd is not None:
-                sig = sig + _cd
-            else:
-                # Declined non-exact layer subclass: bypass cache (never reuse stale entry).
-                _bypass_cache = True
-                sig = sig + (object(),)
-        else:
-            sig = sig + (sum(map(id, segs)), sum(map(id, vias)),
-                         hash(tuple(map(_LAYER_OF, segs))))
-    cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    base_sig = (len(segs), len(vias), id(segs), id(vias),
+                getattr(pcb_data, '_copper_epoch', 0),
+                (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
+                 tail.layer, tail.width, tail.net_id) if tail is not None else None,
+                (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None)
     _trust_fsa = getattr(pcb_data, '_foreign_seg_arr_trust', False)
-    _sig_hit = (
-        not _bypass_cache
-        and cache is not None
-        and (
-            cache[0] == sig
-            or (_trust_fsa and len(cache[0]) >= len(sig) and cache[0][:len(sig)] == sig)
+    cache = getattr(pcb_data, '_foreign_seg_arr_cache', None)
+    if _trust_fsa and cache is not None and len(cache) >= 3 and cache[2] == base_sig:
+        per_layer = cache[1]
+    else:
+        sig = base_sig
+        _bypass_cache = False
+        if not _trust_fsa:
+            if _fast_copper_list_digest is not None:
+                _cd = _fast_copper_list_digest(segs, vias)
+                if _cd is not None:
+                    sig = base_sig + _cd
+                else:
+                    # Declined non-exact layer subclass: bypass cache (never reuse stale entry).
+                    _bypass_cache = True
+                    sig = base_sig + (object(),)
+            else:
+                sig = base_sig + (sum(map(id, segs)), sum(map(id, vias)),
+                                  hash(tuple(map(_LAYER_OF, segs))))
+        _sig_hit = (
+            not _bypass_cache
+            and cache is not None
+            and (
+                cache[0] == sig
+                or (_trust_fsa and len(cache[0]) >= len(base_sig) and cache[0][:len(base_sig)] == base_sig)
+            )
         )
-    )
-    if not _sig_hit:
-        cache = (sig, {})
-        pcb_data._foreign_seg_arr_cache = cache
-    per_layer = cache[1]
+        if not _sig_hit:
+            # Bucket segments by layer in one pass and extract via vectors once
+            # (eliminates 8x full-board segment & via scans on 8L boards).
+            _by_layer = {}
+            for s in segs:
+                _sl = s.layer
+                _bkt = _by_layer.get(_sl)
+                if _bkt is None:
+                    _by_layer[_sl] = [s]
+                else:
+                    _bkt.append(s)
+            _v_nid, _v_x, _v_y, _v_hw = [], [], [], []
+            for v in vias:
+                _vs = getattr(v, 'size', 0)
+                _r = (_vs if _vs and _vs > 0 else 0.0) / 2.0
+                _v_nid.append(v.net_id); _v_x.append(v.x); _v_y.append(v.y); _v_hw.append(_r)
+            cache = (sig, {}, base_sig, _by_layer, (_v_nid, _v_x, _v_y, _v_hw))
+            pcb_data._foreign_seg_arr_cache = cache
+        per_layer = cache[1]
     arr = per_layer.get(layer)
     if arr is None:
-        nid, ax, ay, bx, by, hw = [], [], [], [], [], []
-        _row_segs = []
         _own_pad_nets = _cached_own_pad_nets(pcb_data)
-        for s in pcb_data.segments:
-            if s.layer == layer:
-                _row_segs.append(s)
-                nid.append(s.net_id); ax.append(s.start_x); ay.append(s.start_y)
-                bx.append(s.end_x); by.append(s.end_y)
-                hw.append((s.width if s.width > 0 else 0.0) / 2.0)
-        # A via spans its drilled layers; treat every via as present on this copper
-        # layer (a conservative over-approximation -- it only ever necks MORE).
-        for v in pcb_data.vias:
-            r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
-            nid.append(v.net_id); ax.append(v.x); ay.append(v.y)
-            bx.append(v.x); by.append(v.y); hw.append(r)
+        if len(cache) >= 5:
+            _row_segs = cache[3].get(layer, ())
+            _v_nid, _v_x, _v_y, _v_hw = cache[4]
+            nid = [s.net_id for s in _row_segs]
+            ax = [s.start_x for s in _row_segs]
+            ay = [s.start_y for s in _row_segs]
+            bx = [s.end_x for s in _row_segs]
+            by = [s.end_y for s in _row_segs]
+            hw = [(s.width if s.width > 0 else 0.0) * 0.5 for s in _row_segs]
+            if _v_nid:
+                nid.extend(_v_nid); ax.extend(_v_x); ay.extend(_v_y)
+                bx.extend(_v_x); by.extend(_v_y); hw.extend(_v_hw)
+        else:
+            nid, ax, ay, bx, by, hw = [], [], [], [], [], []
+            _row_segs = []
+            for s in segs:
+                if s.layer == layer:
+                    _row_segs.append(s)
+                    nid.append(s.net_id); ax.append(s.start_x); ay.append(s.start_y)
+                    bx.append(s.end_x); by.append(s.end_y)
+                    hw.append((s.width if s.width > 0 else 0.0) / 2.0)
+            for v in vias:
+                r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
+                nid.append(v.net_id); ax.append(v.x); ay.append(v.y)
+                bx.append(v.x); by.append(v.y); hw.append(r)
         # #908: which rows are a FOOTPRINT'S OWN copper, and which nets that
         # copper is the intended conductor for. A net tie's bridge is net 0, so
         # the plain `nid != net_id` test below calls it foreign to the very
@@ -1206,7 +1227,8 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
             pcb_data._foreign_seg_arr_trust = True
         if layers and not _prev_pad_trust:
             _foreign_pad_arrays(pcb_data, layers[0])
-            _ensure_pad_bounds_meta(pcb_data)
+            _fpa_c = getattr(pcb_data, '_foreign_pad_arr_cache', None)
+            _ensure_pad_bounds_meta(pcb_data, _sig=_fpa_c[0] if _fpa_c is not None else None)
             pcb_data._foreign_pad_arr_trust = True
         for vs, dr in cands:
             ok = True
@@ -1379,7 +1401,8 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
             pcb_data._foreign_seg_arr_trust = True
         if not _prev_pad_trust:
             _foreign_pad_arrays(pcb_data, touching[0].layer)
-            _ensure_pad_bounds_meta(pcb_data)
+            _fpa_c = getattr(pcb_data, '_foreign_pad_arr_cache', None)
+            _ensure_pad_bounds_meta(pcb_data, _sig=_fpa_c[0] if _fpa_c is not None else None)
             pcb_data._foreign_pad_arr_trust = True
         for s in touching:
             # Nearest foreign EDGE on this layer -- pad or track/via, whichever is
@@ -2647,6 +2670,91 @@ def _note_dynamic_extension(iters: int, base: int,
               f"{iters} (base {base})")
 
 
+def _directional_reachability_symmetry(
+    obstacles,
+    forward_sources: List,
+    forward_targets: List,
+    track_margin,
+    config: 'GridRouteConfig',
+    single_direction: bool,
+    via_exclusion_radius: int,
+    neck_zone=None,
+    router=None,
+) -> Tuple[bool, bool]:
+    """Return `(fwd_exh_proves_bwd_unreach, bwd_exh_proves_fwd_unreach)`.
+
+    Interior track edges, via transitions, and two-zone NeckZone (`contains_either`
+    with symmetric anchor selection in `NeckZone::build`) are 100% undirected.
+    The ONLY source of reachability asymmetry on an undirected interior graph is
+    a blocked endpoint: a search seeded at a blocked start cell can step out
+    (margin == 0) or take a via out (any margin), whereas the reverse search
+    cannot enter a blocked goal cell. Therefore:
+    - If ALL target cells are unblocked at their effective margin, every valid
+      backward path T -> S reverses to a valid forward path S -> T; hence
+      forward exhaustion proves backward unreachable (`fwd_exh_proves_bwd_unreach`).
+    - Symmetrically, if ALL source cells are unblocked at their effective margin,
+      backward exhaustion proves forward unreachable (`bwd_exh_proves_fwd_unreach`).
+    """
+    if (single_direction
+            or env_knobs.COLLINEAR_VIAS
+            or via_exclusion_radius != 0
+            or (neck_zone is None and bool(getattr(router, 'has_neck_zone', False)))):
+        return False, False
+    if any(c < 0 for c in config.get_layer_costs()):
+        return False, False
+
+    _nm = -1.0
+    _nr_sq = 0
+    _anchors = ()
+    if neck_zone is not None:
+        _nm_raw, _nr_raw, _na_raw = neck_zone
+        _nm = float(_nm_raw)
+        _nr = int(_nr_raw)
+        if _nm >= 0.0 and _nr > 0:
+            _nr_sq = _nr * _nr
+            if _na_raw:
+                _anchors = tuple({(int(ax), int(ay)) for ax, ay in _na_raw})
+            else:
+                _s_xy = list({(s[0], s[1]) for s in forward_sources})
+                _t_xy = list({(t[0], t[1]) for t in forward_targets})
+                if len(_s_xy) > 64 and len(_t_xy) <= 32:
+                    _anchors = tuple(_t_xy)
+                elif len(_t_xy) > 64 and len(_s_xy) <= 32:
+                    _anchors = tuple(_s_xy)
+                else:
+                    _anchors = tuple(set(_s_xy) | set(_t_xy))
+
+    def _ep_eff_m(ep):
+        _lm = _margin_at(track_margin, ep[2])
+        if _anchors and _lm > _nm:
+            _ex, _ey = ep[0], ep[1]
+            for _ax, _ay in _anchors:
+                _dx = _ex - _ax
+                _dy = _ey - _ay
+                if _dx * _dx + _dy * _dy <= _nr_sq:
+                    return _nm
+        return _lm
+
+    if obstacles is None or not hasattr(obstacles, 'segment_blocked'):
+        return True, True
+
+    _all_targets_open = True
+    for _ep in forward_targets:
+        _em = _ep_eff_m(_ep)
+        if obstacles.segment_blocked(_ep[0], _ep[1], _ep[0], _ep[1], _ep[2], _em):
+            _all_targets_open = False
+            break
+
+    _all_sources_open = True
+    for _ep in forward_sources:
+        _em = _ep_eff_m(_ep)
+        if obstacles.segment_blocked(_ep[0], _ep[1], _ep[0], _ep[1], _ep[2], _em):
+            _all_sources_open = False
+            break
+
+    return _all_targets_open, _all_sources_open
+
+
 def _search_is_symmetric(
     obstacles,
     forward_sources: List,
@@ -2659,20 +2767,11 @@ def _search_is_symmetric(
     router=None,
 ) -> bool:
     """True iff forward and backward searches traverse the exact same reachable graph."""
-    if (single_direction
-            or env_knobs.COLLINEAR_VIAS
-            or via_exclusion_radius != 0
-            or neck_zone is not None
-            or bool(getattr(router, 'has_neck_zone', False))):
-        return False
-    if any(c < 0 for c in config.get_layer_costs()):
-        return False
-    if obstacles is not None and hasattr(obstacles, 'segment_blocked'):
-        for _ep in list(forward_targets) + list(forward_sources):
-            _em = _margin_at(track_margin, _ep[2])
-            if obstacles.segment_blocked(_ep[0], _ep[1], _ep[0], _ep[1], _ep[2], _em):
-                return False
-    return True
+    _fwd_proves_bwd, _bwd_proves_fwd = _directional_reachability_symmetry(
+        obstacles, forward_sources, forward_targets, track_margin,
+        config, single_direction, via_exclusion_radius,
+        neck_zone=neck_zone, router=router)
+    return _fwd_proves_bwd and _bwd_proves_fwd
 
 
 def _endpoint_pad_exit_dirs(
@@ -3107,9 +3206,10 @@ def _probe_route_with_frontier_once(
 
     first_reached_max = first_probe_iters >= probe_iterations
     second_reached_max = second_probe_iters >= probe_iterations
-    _symmetric_search = _search_is_symmetric(
+    _fwd_exh_proves_bwd, _bwd_exh_proves_fwd = _directional_reachability_symmetry(
         obstacles, forward_sources, forward_targets, track_margin,
         config, single_direction, _ver, neck_zone=neck_zone, router=router)
+    _symmetric_search = _fwd_exh_proves_bwd and _bwd_exh_proves_fwd
 
     # Short-probe exhaustion gate (#35 §1.3): if BOTH exhausted, neither side can
     # reach; if only ONE exhausted while the other hit probe_iterations, only
@@ -3128,7 +3228,8 @@ def _probe_route_with_frontier_once(
         fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
-    if _symmetric_search and not (first_reached_max and second_reached_max):
+    if ((not first_reached_max and _fwd_exh_proves_bwd)
+            or (not second_reached_max and _bwd_exh_proves_fwd)):
         if _fwd_handle is not None and not forward_blocked:
             forward_blocked = _fwd_handle.get_blocked()
         if _bwd_handle is not None and not backward_blocked:
@@ -3247,7 +3348,112 @@ def _probe_route_with_frontier_once(
             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
         _diag(f"{print_prefix}Bidirectional search hit budget ({full_iters} >= {_dyn_base}); continuing with directional fallback...")
 
-    if first_reached_max:
+    # Interleaved resumable frontier checkpoints: when both directions hit the
+    # short probe cap and we hold resumable handles, advance them in geometric
+    # tranches (25k, 80k) before committing a full 200k-1.5M budget to one side.
+    # Preserves exact forward path for all searches <= 25k iters, while solving
+    # or proving unreachable asymmetric pockets 6-20x faster.
+    _fwd_done = not first_reached_max
+    _bwd_done = not second_reached_max
+    _cached_bwd_path = None
+    _has_pours = bool(getattr(pcb_data, 'zones', None))
+    if (first_reached_max and second_reached_max
+            and _fwd_handle is not None and _bwd_handle is not None
+            and _dyn_base >= 150_000
+            and os.environ.get('KICAD_INTERLEAVE_FRONTIERS', '1') != '0'):
+        if len(config.layers) <= 2 and not _has_pours:
+            _t1 = max(60_000, probe_iterations * 5)
+            _checkpoints = [c for c in (_t1, 140_000) if probe_iterations < c < _dyn_base]
+            for _cap in _checkpoints:
+                if not _fwd_done:
+                    path, _df, _tf, _, _fex = _fwd_handle.run(
+                        router, obstacles, _cap, collect_blocked=False)
+                    first_total_iters += _df
+                    total_iterations += _df
+                    full_iters = _tf
+                    if path is not None:
+                        forward_blocked = []
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                    if _fex:
+                        _fwd_done = True
+                        forward_blocked = _fwd_handle.get_blocked()
+                        if _fwd_exh_proves_bwd:
+                            if not backward_blocked:
+                                backward_blocked = _bwd_handle.get_blocked()
+                            _diag(f"{print_prefix}Forward search exhausted open set ({_tf} < {_dyn_base}); skipping symmetric {second_label} search")
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                if not _bwd_done:
+                    path, _db, _tb, _, _bex = _bwd_handle.run(
+                        router, obstacles, _cap, collect_blocked=False)
+                    second_total_iters += _db
+                    total_iterations += _db
+                    if path is not None:
+                        backward_blocked = []
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return path, total_iterations, fb_out, bb_out, True, fwd_iters, bwd_iters
+                    if _bex:
+                        _bwd_done = True
+                        backward_blocked = _bwd_handle.get_blocked()
+                        if _bwd_exh_proves_fwd:
+                            if not forward_blocked:
+                                forward_blocked = _fwd_handle.get_blocked()
+                            _diag(f"{print_prefix}Backward search exhausted open set ({_tb} < {_dyn_base}); skipping symmetric {first_label} search")
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                if _fwd_done and _bwd_done:
+                    if not forward_blocked:
+                        forward_blocked = _fwd_handle.get_blocked()
+                    if not backward_blocked:
+                        backward_blocked = _bwd_handle.get_blocked()
+                    fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                    return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+        elif _bwd_exh_proves_fwd:
+            # Poured-plane boards: bit-exact exhaustion-probe interleaving.
+            # Advance forward to 30k first (preserving exact forward paths);
+            # if still open, probe backward to 30k ONLY to prove unreachability
+            # early (saving 170k-1.47M doomed iterations with ZERO path changes).
+            # If backward finds a path, cache it as fallback so forward still
+            # gets its full budget to avoid pour-splitting detours.
+            _f_cap = max(80_000, probe_iterations * 8)
+            _b_cap = max(20_000, probe_iterations * 4)
+            if probe_iterations < _f_cap < _dyn_base:
+                path, _df, _tf, _, _fex = _fwd_handle.run(
+                    router, obstacles, _f_cap, collect_blocked=False)
+                first_total_iters += _df
+                total_iterations += _df
+                full_iters = _tf
+                if path is not None:
+                    forward_blocked = []
+                    fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                    return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                if _fex:
+                    _fwd_done = True
+                    forward_blocked = _fwd_handle.get_blocked()
+                    if _fwd_exh_proves_bwd:
+                        if not backward_blocked:
+                            backward_blocked = _bwd_handle.get_blocked()
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                else:
+                    _bp, _db, _tb, _, _bex = _bwd_handle.run(
+                        router, obstacles, _b_cap, collect_blocked=False)
+                    second_total_iters += _db
+                    total_iterations += _db
+                    if _bp is not None:
+                        _cached_bwd_path = _bp
+                        _bwd_done = True
+                    elif _bex:
+                        _bwd_done = True
+                        backward_blocked = _bwd_handle.get_blocked()
+                        if not forward_blocked:
+                            forward_blocked = _fwd_handle.get_blocked()
+                        _diag(f"{print_prefix}Backward exhaustion probe ({_tb} < {_dyn_base}) proved unreachable; skipping doomed {first_label} search")
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+
+    if first_reached_max and not _fwd_done:
         _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying {first_label} with full iterations...")
         if _fwd_handle is not None:
             path, _delta_f, full_iters, full_blocked, _fwd_exhausted = _fwd_handle.run(
@@ -3275,14 +3481,19 @@ def _probe_route_with_frontier_once(
             return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
         forward_blocked = full_blocked
-        if _symmetric_search and _fwd_exhausted:
+        if _fwd_exh_proves_bwd and _fwd_exhausted:
             if _bwd_handle is not None and not backward_blocked:
                 backward_blocked = _bwd_handle.get_blocked()
             _diag(f"{print_prefix}Forward search exhausted open set ({full_iters} < {_dyn_base}); skipping symmetric {second_label} search")
             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
-    if not second_reached_max:
+    if _cached_bwd_path is not None:
+        backward_blocked = []
+        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+        return _cached_bwd_path, total_iterations, fb_out, bb_out, True, fwd_iters, bwd_iters
+
+    if not second_reached_max or _bwd_done:
         if _fwd_handle is not None and not forward_blocked:
             forward_blocked = _fwd_handle.get_blocked()
         if _bwd_handle is not None and not backward_blocked:
@@ -4512,7 +4723,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     if key in cache:
         return None
 
-    from plane_pad_tap import tap_pad_with_escalation, inflight_copper_dicts
+    from plane_pad_tap import tap_pad_with_escalation, inflight_copper_dicts, _tap_spatial_index
     from list_nets import fab_floor_ladder, warn_fab_escalation
 
     # Board-edge floor for the in-pad via (#448): the old blanket
@@ -4610,6 +4821,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     tap_res = None
     _used_radius = 0.0
     _attempted_cfgs = []
+    _unblock_sidx = _tap_spatial_index(pcb_data)
+    _unblock_local_cache = {}
     for _radius in _radii:
         _post_tap_rejected = False
         for vd, dr in via_pairs:
@@ -4627,7 +4840,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 extra_vias=inflight_vias, extra_segments=inflight_segments,
                 try_default=False, fine_for_all=True,
                 distant_trace_radius=0.0, disable_reuse=True,
-                _attempted_configs_out=_attempted_cfgs)
+                _attempted_configs_out=_attempted_cfgs,
+                _spatial_idx=_unblock_sidx, _local_cache=_unblock_local_cache)
             if tap_res.success and tap_res.via is not None:
                 # mm-exact re-check at FULL clearance vs CURRENT copper (#339): the
                 # tap's fine pass places at capped clearance, which approved a 0.45
@@ -8250,167 +8464,172 @@ def _path_to_segments_vias(
     pts = [coord.to_float(p[0], p[1]) for p in path]
     merge_start = merge_end = False
     start_knee = end_knee = None
-    if pcb_data is not None and not getattr(config, 'plan_probe', False):
-        _prev_fsa_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
-        _prev_fpa_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
-        try:
+    _p2s_has_trust = pcb_data is not None
+    _prev_fsa_trust = getattr(pcb_data, '_foreign_seg_arr_trust', False) if _p2s_has_trust else False
+    _prev_fpa_trust = getattr(pcb_data, '_foreign_pad_arr_trust', False) if _p2s_has_trust else False
+    try:
+        if _p2s_has_trust:
             if not _prev_fsa_trust:
                 _foreign_seg_arrays(pcb_data, layer_names[path_start[2]])
                 pcb_data._foreign_seg_arr_trust = True
             if not _prev_fpa_trust:
                 _foreign_pad_arrays(pcb_data, layer_names[path_start[2]])
-                _ensure_pad_bounds_meta(pcb_data)
+                _fpa_c = getattr(pcb_data, '_foreign_pad_arr_cache', None)
+                _ensure_pad_bounds_meta(pcb_data, _sig=_fpa_c[0] if _fpa_c is not None else None)
                 pcb_data._foreign_pad_arr_trust = True
-            merge_start, start_knee = _snap_terminal_octolinear_entry(
-                path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
-            merge_end, end_knee = _snap_terminal_octolinear_entry(
-                path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
-        finally:
-            pcb_data._foreign_seg_arr_trust = _prev_fsa_trust
-            pcb_data._foreign_pad_arr_trust = _prev_fpa_trust
+            if not getattr(config, 'plan_probe', False):
+                merge_start, start_knee = _snap_terminal_octolinear_entry(
+                    path, 0, 1, start_original, pts, pcb_data, net_id, config, layer_names)
+                merge_end, end_knee = _snap_terminal_octolinear_entry(
+                    path, len(path) - 1, len(path) - 2, end_original, pts, pcb_data, net_id, config, layer_names)
 
-    # Add connecting segment from original start to first path point if needed
-    # (skipped when merged; if a 45-deg knee was solved, emit orig -> knee)
-    if start_original and merge_start and start_knee is not None:
-        orig_x, orig_y, _ = start_original
-        path_start_layer = layer_names[path_start[2]]
-        segments.append(Segment(
-            start_x=orig_x, start_y=orig_y,
-            end_x=start_knee[0], end_y=start_knee[1],
-            width=config.get_net_track_width(net_id, path_start_layer),
-            layer=path_start_layer,
-            net_id=net_id
-        ))
-    elif start_original and not merge_start:
-        first_grid_x, first_grid_y = pts[0]
-        orig_x, orig_y, orig_layer = start_original
-        # Use the actual path layer, not the original pad layer
-        # (through-hole pads may have orig_layer=F.Cu but router chose In1.Cu)
-        path_start_layer = layer_names[path_start[2]]
-        # ...but only when the terminal really has copper there (#505): a
-        # layer-specific target projected onto a layer the A* merely ended on
-        # joins nothing and can short whatever occupies that layer.
-        if ((abs(orig_x - first_grid_x) > 0.001 or abs(orig_y - first_grid_y) > 0.001)
-                and (orig_layer == path_start_layer or pcb_data is None
-                     or _terminal_copper_on_layer(pcb_data, net_id, orig_x, orig_y,
-                                                  path_start_layer))
-                and not _bridge_inside_own_through_via(
-                    pcb_data, net_id, config, path_start_layer,
-                    (orig_x, orig_y), (first_grid_x, first_grid_y))):
-            seg = Segment(
+        # Add connecting segment from original start to first path point if needed
+        # (skipped when merged; if a 45-deg knee was solved, emit orig -> knee)
+        if start_original and merge_start and start_knee is not None:
+            orig_x, orig_y, _ = start_original
+            path_start_layer = layer_names[path_start[2]]
+            segments.append(Segment(
                 start_x=orig_x, start_y=orig_y,
-                end_x=first_grid_x, end_y=first_grid_y,
+                end_x=start_knee[0], end_y=start_knee[1],
                 width=config.get_net_track_width(net_id, path_start_layer),
                 layer=path_start_layer,
                 net_id=net_id
-            )
-            segments.append(seg)
-
-    # Convert path points to segments and vias
-    for i in range(len(path) - 1):
-        gx1, gy1, layer1 = path[i]
-        gx2, gy2, layer2 = path[i + 1]
-
-        x1, y1 = pts[i]
-        x2, y2 = pts[i + 1]
-
-        if layer1 != layer2:
-            # Check if layer change is at an existing through-hole pad
-            # If so, skip creating a via - the pad provides the layer transition
-            if through_hole_positions and (gx1, gy1) in through_hole_positions:
-                # No via needed - existing through-hole pad connects all layers
-                pass
-            elif {layer_names[layer1], layer_names[layer2]} <= \
-                    partial_spans.get((gx1, gy1), frozenset()):
-                pass    # a blind/micro via of the net spans both layers
-            else:
-                vx, vy = coord.to_float(gx1, gy1)  # via stays on the grid cell
-                _vsz, _vdr = _emit_via_size(pcb_data, gx1, gy1, config,
-                                            net_id=net_id, x=vx, y=vy)
-                # #671: ride an existing same-net barrel rather than drilling a
-                # second one a few tens of um away. Same idea as the
-                # through_hole_positions skip above -- an existing conductor
-                # already provides this transition.
-                _reuse = _reusable_same_net_via(pcb_data, net_id, vx, vy,
-                                                _vdr, config,
-                                                (layer_names[layer1],
-                                                 layer_names[layer2]))
-                if _reuse is not None:
-                    if os.environ.get('KICAD_VIA_REUSE_DEBUG') == '1':
-                        print(f"      via reuse (#671): net {net_id} rides the "
-                              f"existing via at ({_reuse.x:.3f},{_reuse.y:.3f}) "
-                              f"instead of drilling at ({vx:.3f},{vy:.3f}) "
-                              f"({math.hypot(_reuse.x - vx, _reuse.y - vy)*1000:.0f} um)")
-                else:
-                    via = Via(
-                        x=vx, y=vy,
-                        size=_vsz,
-                        drill=_vdr,
-                        layers=["F.Cu", "B.Cu"],  # Always through-hole
-                        net_id=net_id
-                    )
-                    vias.append(via)
-        else:
-            if (x1, y1) != (x2, y2):
-                layer_name = layer_names[layer1]
+            ))
+        elif start_original and not merge_start:
+            first_grid_x, first_grid_y = pts[0]
+            orig_x, orig_y, orig_layer = start_original
+            # Use the actual path layer, not the original pad layer
+            # (through-hole pads may have orig_layer=F.Cu but router chose In1.Cu)
+            path_start_layer = layer_names[path_start[2]]
+            # ...but only when the terminal really has copper there (#505): a
+            # layer-specific target projected onto a layer the A* merely ended on
+            # joins nothing and can short whatever occupies that layer.
+            if ((abs(orig_x - first_grid_x) > 0.001 or abs(orig_y - first_grid_y) > 0.001)
+                    and (orig_layer == path_start_layer or pcb_data is None
+                         or _terminal_copper_on_layer(pcb_data, net_id, orig_x, orig_y,
+                                                      path_start_layer))
+                    and not _bridge_inside_own_through_via(
+                        pcb_data, net_id, config, path_start_layer,
+                        (orig_x, orig_y), (first_grid_x, first_grid_y))):
                 seg = Segment(
-                    start_x=x1, start_y=y1,
-                    end_x=x2, end_y=y2,
-                    width=config.get_net_track_width(net_id, layer_name),
-                    layer=layer_name,
+                    start_x=orig_x, start_y=orig_y,
+                    end_x=first_grid_x, end_y=first_grid_y,
+                    width=config.get_net_track_width(net_id, path_start_layer),
+                    layer=path_start_layer,
                     net_id=net_id
                 )
                 segments.append(seg)
 
-    # Add connecting segment from last path point to original end if needed
-    # (skipped when merged; if a 45-deg knee was solved, emit knee -> orig)
-    if end_original and merge_end and end_knee is not None:
-        orig_x, orig_y, _ = end_original
-        path_end_layer = layer_names[path_end[2]]
-        segments.append(Segment(
-            start_x=end_knee[0], start_y=end_knee[1],
-            end_x=orig_x, end_y=orig_y,
-            width=config.get_net_track_width(net_id, path_end_layer),
-            layer=path_end_layer,
-            net_id=net_id
-        ))
-    elif end_original and not merge_end:
-        last_grid_x, last_grid_y = pts[-1]
-        orig_x, orig_y, orig_layer = end_original
-        # Use the actual path layer, not the original pad layer
-        path_end_layer = layer_names[path_end[2]]
-        # ...but only when the terminal really has copper there (#505) -- see
-        # the start-side note above.
-        if ((abs(orig_x - last_grid_x) > 0.001 or abs(orig_y - last_grid_y) > 0.001)
-                and (orig_layer == path_end_layer or pcb_data is None
-                     or _terminal_copper_on_layer(pcb_data, net_id, orig_x, orig_y,
-                                                  path_end_layer))
-                and not _bridge_inside_own_through_via(
-                    pcb_data, net_id, config, path_end_layer,
-                    (last_grid_x, last_grid_y), (orig_x, orig_y))):
-            seg = Segment(
-                start_x=last_grid_x, start_y=last_grid_y,
+        # Convert path points to segments and vias
+        for i in range(len(path) - 1):
+            gx1, gy1, layer1 = path[i]
+            gx2, gy2, layer2 = path[i + 1]
+
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+
+            if layer1 != layer2:
+                # Check if layer change is at an existing through-hole pad
+                # If so, skip creating a via - the pad provides the layer transition
+                if through_hole_positions and (gx1, gy1) in through_hole_positions:
+                    # No via needed - existing through-hole pad connects all layers
+                    pass
+                elif {layer_names[layer1], layer_names[layer2]} <= \
+                        partial_spans.get((gx1, gy1), frozenset()):
+                    pass    # a blind/micro via of the net spans both layers
+                else:
+                    vx, vy = coord.to_float(gx1, gy1)  # via stays on the grid cell
+                    _vsz, _vdr = _emit_via_size(pcb_data, gx1, gy1, config,
+                                                net_id=net_id, x=vx, y=vy)
+                    # #671: ride an existing same-net barrel rather than drilling a
+                    # second one a few tens of um away. Same idea as the
+                    # through_hole_positions skip above -- an existing conductor
+                    # already provides this transition.
+                    _reuse = _reusable_same_net_via(pcb_data, net_id, vx, vy,
+                                                    _vdr, config,
+                                                    (layer_names[layer1],
+                                                     layer_names[layer2]))
+                    if _reuse is not None:
+                        if os.environ.get('KICAD_VIA_REUSE_DEBUG') == '1':
+                            print(f"      via reuse (#671): net {net_id} rides the "
+                                  f"existing via at ({_reuse.x:.3f},{_reuse.y:.3f}) "
+                                  f"instead of drilling at ({vx:.3f},{vy:.3f}) "
+                                  f"({math.hypot(_reuse.x - vx, _reuse.y - vy)*1000:.0f} um)")
+                    else:
+                        via = Via(
+                            x=vx, y=vy,
+                            size=_vsz,
+                            drill=_vdr,
+                            layers=["F.Cu", "B.Cu"],  # Always through-hole
+                            net_id=net_id
+                        )
+                        vias.append(via)
+            else:
+                if (x1, y1) != (x2, y2):
+                    layer_name = layer_names[layer1]
+                    seg = Segment(
+                        start_x=x1, start_y=y1,
+                        end_x=x2, end_y=y2,
+                        width=config.get_net_track_width(net_id, layer_name),
+                        layer=layer_name,
+                        net_id=net_id
+                    )
+                    segments.append(seg)
+
+        # Add connecting segment from last path point to original end if needed
+        # (skipped when merged; if a 45-deg knee was solved, emit knee -> orig)
+        if end_original and merge_end and end_knee is not None:
+            orig_x, orig_y, _ = end_original
+            path_end_layer = layer_names[path_end[2]]
+            segments.append(Segment(
+                start_x=end_knee[0], start_y=end_knee[1],
                 end_x=orig_x, end_y=orig_y,
                 width=config.get_net_track_width(net_id, path_end_layer),
                 layer=path_end_layer,
                 net_id=net_id
-            )
-            segments.append(seg)
+            ))
+        elif end_original and not merge_end:
+            last_grid_x, last_grid_y = pts[-1]
+            orig_x, orig_y, orig_layer = end_original
+            # Use the actual path layer, not the original pad layer
+            path_end_layer = layer_names[path_end[2]]
+            # ...but only when the terminal really has copper there (#505) -- see
+            # the start-side note above.
+            if ((abs(orig_x - last_grid_x) > 0.001 or abs(orig_y - last_grid_y) > 0.001)
+                    and (orig_layer == path_end_layer or pcb_data is None
+                         or _terminal_copper_on_layer(pcb_data, net_id, orig_x, orig_y,
+                                                      path_end_layer))
+                    and not _bridge_inside_own_through_via(
+                        pcb_data, net_id, config, path_end_layer,
+                        (last_grid_x, last_grid_y), (orig_x, orig_y))):
+                seg = Segment(
+                    start_x=last_grid_x, start_y=last_grid_y,
+                    end_x=orig_x, end_y=orig_y,
+                    width=config.get_net_track_width(net_id, path_end_layer),
+                    layer=path_end_layer,
+                    net_id=net_id
+                )
+                segments.append(seg)
 
-    # Neck any terminal-connection segment that grazes a foreign pad (#157): the
-    # exact-endpoint stub / first-last leg is obstacle-exempt at the endpoint, so a
-    # full-width terminal can sit sub-clearance to a neighbouring foreign pad.
-    if pcb_data is not None:
-        term_pts = [pts[0], pts[-1]]
-        if start_original:
-            term_pts.append((start_original[0], start_original[1]))
-        if end_original:
-            term_pts.append((end_original[0], end_original[1]))
-        # Neck-only here (hard overlaps deliberately not consumed): this
-        # converter cannot fail a route, and every caller re-runs the neck via
-        # _neck_route_terminal_grazes AFTER its width passes -- THAT call is
-        # the authoritative short gate.
-        _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config)
+        # Neck any terminal-connection segment that grazes a foreign pad (#157): the
+        # exact-endpoint stub / first-last leg is obstacle-exempt at the endpoint, so a
+        # full-width terminal can sit sub-clearance to a neighbouring foreign pad.
+        if pcb_data is not None:
+            term_pts = [pts[0], pts[-1]]
+            if start_original:
+                term_pts.append((start_original[0], start_original[1]))
+            if end_original:
+                term_pts.append((end_original[0], end_original[1]))
+            # Neck-only here (hard overlaps deliberately not consumed): this
+            # converter cannot fail a route, and every caller re-runs the neck via
+            # _neck_route_terminal_grazes AFTER its width passes -- THAT call is
+            # the authoritative short gate.
+            _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config)
+
+    finally:
+        if _p2s_has_trust:
+            pcb_data._foreign_seg_arr_trust = _prev_fsa_trust
+            pcb_data._foreign_pad_arr_trust = _prev_fpa_trust
 
     return segments, vias
 

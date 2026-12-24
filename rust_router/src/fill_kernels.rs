@@ -1,0 +1,1548 @@
+//! Bit-exact Rust kernels for `py_router/plane_fill_model.py` (`ZoneFillModel`).
+//!
+//! Safety invariants (Wave 8/9/10 Codex rules):
+//! - Every NumPy array validates ndim, shape, dtype, C-contiguity, alignment,
+//!   writability, non-empty status, and pointer non-overlap BEFORE creating
+//!   any Rust slice.
+//! - NumPy `bool` buffers are read/written as `&[u8]` / `&mut [u8]` (testing
+//!   `!= 0` and writing `0u8`/`1u8`), avoiding Rust `bool` validity UB even if
+//!   a caller passes an unusual view.
+//! - All scalar and array inputs are validated finite/in-range atomically
+//!   before any in-place mutation occurs.
+
+use std::mem::align_of;
+
+use numpy::ndarray::Array2;
+use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_WRITEABLE};
+use numpy::{
+    IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyAny;
+use rustc_hash::{FxHashMap, FxHashSet};
+
+#[inline(always)]
+fn is_strictly_aligned_c<T>(untyped: &Bound<'_, PyUntypedArray>) -> bool {
+    let ptr = untyped.as_array_ptr();
+    let (flags, data) = unsafe { ((*ptr).flags, (*ptr).data as usize) };
+    (flags & NPY_ARRAY_ALIGNED) != 0
+        && (flags & NPY_ARRAY_C_CONTIGUOUS) != 0
+        && (data % align_of::<T>()) == 0
+}
+
+#[inline(always)]
+fn is_c_writable_bool_2d(untyped: &Bound<'_, PyUntypedArray>) -> bool {
+    if untyped.ndim() != 2 {
+        return false;
+    }
+    let ptr = untyped.as_array_ptr();
+    let flags = unsafe { (*ptr).flags };
+    (flags & NPY_ARRAY_C_CONTIGUOUS) != 0 && (flags & NPY_ARRAY_WRITEABLE) != 0
+}
+
+#[inline(always)]
+fn is_c_readonly_bool_2d(untyped: &Bound<'_, PyUntypedArray>) -> bool {
+    if untyped.ndim() != 2 {
+        return false;
+    }
+    let ptr = untyped.as_array_ptr();
+    let flags = unsafe { (*ptr).flags };
+    (flags & NPY_ARRAY_C_CONTIGUOUS) != 0
+}
+
+#[inline(always)]
+fn ptr_ranges_overlap(p1: usize, n1: usize, p2: usize, n2: usize) -> bool {
+    if n1 == 0 || n2 == 0 {
+        return false;
+    }
+    let e1 = p1.saturating_add(n1);
+    let e2 = p2.saturating_add(n2);
+    p1 < e2 && p2 < e1
+}
+
+/// Extract an aligned, C-contiguous `(N, expected_cols)` f64 array into an owned
+/// Vec of rows (zero aliasing with any mutable array arguments).
+fn extract_f64_2d_vec(
+    py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    expected_cols: usize,
+) -> PyResult<Vec<f64>> {
+    let ro_opt: Option<PyReadonlyArray2<'_, f64>> = 'blk: {
+        if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
+            if untyped.ndim() == 2 && untyped.shape()[0] == 0 {
+                if untyped.shape()[1] != expected_cols {
+                    return Err(PyValueError::new_err(format!(
+                        "{name}: expected shape (N, {expected_cols})"
+                    )));
+                }
+                break 'blk None;
+            }
+            if is_strictly_aligned_c::<f64>(untyped) {
+                if let Ok(typed) = obj.downcast::<PyArray2<f64>>() {
+                    if typed.shape()[1] != expected_cols {
+                        return Err(PyValueError::new_err(format!(
+                            "{name}: expected shape (N, {expected_cols})"
+                        )));
+                    }
+                    break 'blk Some(typed.readonly());
+                }
+            }
+        }
+        let np = py.import("numpy")?;
+        let arr = np.call_method1("require", (obj, np.getattr("float64")?, ("C", "A")))?;
+        let untyped = arr
+            .downcast::<PyUntypedArray>()
+            .map_err(|_| PyValueError::new_err(format!("{name}: expected 2D float64 array")))?;
+        if untyped.ndim() != 2 || untyped.shape()[1] != expected_cols {
+            return Err(PyValueError::new_err(format!(
+                "{name}: expected shape (N, {expected_cols})"
+            )));
+        }
+        if untyped.shape()[0] == 0 {
+            break 'blk None;
+        }
+        let arr_owned = if is_strictly_aligned_c::<f64>(untyped) {
+            arr
+        } else {
+            arr.call_method0("copy")?
+        };
+        let typed = arr_owned
+            .downcast::<PyArray2<f64>>()
+            .map_err(|_| PyValueError::new_err(format!("{name}: expected 2D float64 array")))?;
+        if !is_strictly_aligned_c::<f64>(typed.as_untyped()) {
+            return Err(PyValueError::new_err(format!(
+                "{name}: unable to materialize aligned float64 array"
+            )));
+        }
+        Some(typed.readonly())
+    };
+    let Some(ro) = ro_opt else {
+        return Ok(Vec::new());
+    };
+    let sl = ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected contiguous float64 array")))?;
+    for &v in sl {
+        if !v.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "{name}: non-finite float value"
+            )));
+        }
+    }
+    Ok(sl.to_vec())
+}
+
+/// Match Python `ZoneFillModel._win`:
+/// `(max(0, int((lo - origin) / step)), min(n, int((hi - origin) / step) + 2))`
+#[inline(always)]
+fn win_1d(lo: f64, hi: f64, origin: f64, step: f64, n: usize) -> (usize, usize) {
+    let a = ((lo - origin) / step).trunc();
+    let b = ((hi - origin) / step).trunc();
+    let nf = n as f64;
+    let i0 = if !(a > 0.0) {
+        0
+    } else if a >= nf {
+        n
+    } else {
+        a as usize
+    };
+    let i1_f = b + 2.0;
+    let i1 = if !(i1_f > 0.0) {
+        0
+    } else if i1_f >= nf {
+        n
+    } else {
+        i1_f as usize
+    };
+    (i0, i1)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn carve_segs_core(
+    free: &mut [u8],
+    nx: usize,
+    ny: usize,
+    mut core: Option<(&mut [u8], usize, usize)>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    sub: usize,
+    er: f64,
+    segs: &[f64],
+) {
+    let cxs: Vec<f64> = (0..nx).map(|i| x0 + (i as f64 + 0.5) * cell).collect();
+    let cys: Vec<f64> = (0..ny).map(|j| y0 + (j as f64 + 0.5) * cell).collect();
+    let fc = cell / (sub as f64);
+    let (fxs, fys) = if let Some((_, fnx, fny)) = &core {
+        let fxs: Vec<f64> = (0..*fnx).map(|i| x0 + (i as f64 + 0.5) * fc).collect();
+        let fys: Vec<f64> = (0..*fny).map(|j| y0 + (j as f64 + 0.5) * fc).collect();
+        (fxs, fys)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    for row in segs.chunks_exact(5) {
+        let ax = row[0];
+        let ay = row[1];
+        let bx = row[2];
+        let by = row[3];
+        let r = row[4];
+        let bx0 = ax.min(bx);
+        let bx1 = ax.max(bx);
+        let by0 = ay.min(by);
+        let by1 = ay.max(by);
+        let ux = bx - ax;
+        let uy = by - ay;
+        let l2 = ux * ux + uy * uy;
+        let r2 = r * r;
+
+        if core.is_none() || sub > 1 {
+            let (i0, i1) = win_1d(bx0 - r, bx1 + r, x0, cell, nx);
+            let (j0, j1) = win_1d(by0 - r, by1 + r, y0, cell, ny);
+            if i0 < i1 && j0 < j1 {
+                if l2 > 0.0 {
+                    for i in i0..i1 {
+                        let dx0 = cxs[i] - ax;
+                        let dx0_ux = dx0 * ux;
+                        let row_off = i * ny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if free[idx] == 0 {
+                                continue;
+                            }
+                            let dy0 = cys[j] - ay;
+                            let mut t = (dx0_ux + dy0 * uy) / l2;
+                            if t < 0.0 {
+                                t = 0.0;
+                            } else if t > 1.0 {
+                                t = 1.0;
+                            }
+                            let dx = dx0 - t * ux;
+                            let dy = dy0 - t * uy;
+                            if !(dx * dx + dy * dy >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    for i in i0..i1 {
+                        let dx0 = cxs[i] - ax;
+                        let dx2 = dx0 * dx0;
+                        let row_off = i * ny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if free[idx] == 0 {
+                                continue;
+                            }
+                            let dy0 = cys[j] - ay;
+                            if !(dx2 + dy0 * dy0 >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((ref mut cbuf, fnx, fny)) = core {
+            let rc = r + er;
+            let rc2 = rc * rc;
+            let (i0, i1) = win_1d(bx0 - rc, bx1 + rc, x0, fc, fnx);
+            let (j0, j1) = win_1d(by0 - rc, by1 + rc, y0, fc, fny);
+            if i0 < i1 && j0 < j1 {
+                let also_free = sub == 1;
+                if l2 > 0.0 {
+                    for i in i0..i1 {
+                        let dx0 = fxs[i] - ax;
+                        let dx0_ux = dx0 * ux;
+                        let row_off = i * fny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if cbuf[idx] == 0 && (!also_free || free[idx] == 0) {
+                                continue;
+                            }
+                            let dy0 = fys[j] - ay;
+                            let mut t = (dx0_ux + dy0 * uy) / l2;
+                            if t < 0.0 {
+                                t = 0.0;
+                            } else if t > 1.0 {
+                                t = 1.0;
+                            }
+                            let dx = dx0 - t * ux;
+                            let dy = dy0 - t * uy;
+                            let d2 = dx * dx + dy * dy;
+                            if !(d2 >= rc2) {
+                                cbuf[idx] = 0;
+                            }
+                            if also_free && !(d2 >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    for i in i0..i1 {
+                        let dx0 = fxs[i] - ax;
+                        let dx2 = dx0 * dx0;
+                        let row_off = i * fny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if cbuf[idx] == 0 && (!also_free || free[idx] == 0) {
+                                continue;
+                            }
+                            let dy0 = fys[j] - ay;
+                            let d2 = dx2 + dy0 * dy0;
+                            if !(d2 >= rc2) {
+                                cbuf[idx] = 0;
+                            }
+                            if also_free && !(d2 >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bit-exact Rust replacement for `ZoneFillModel._carve_many` segment knock-outs.
+///
+/// Mutates `free` (and `core` if provided) in place.
+/// `segs`: `(N, 5)` float64 `[ax, ay, bx, by, R]`.
+#[pyfunction]
+#[pyo3(signature = (free, core, x0, y0, cell, sub, er, segs))]
+#[allow(clippy::too_many_arguments)]
+pub fn fill_carve_segments(
+    py: Python<'_>,
+    free: &Bound<'_, PyAny>,
+    core: Option<&Bound<'_, PyAny>>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    sub: usize,
+    er: f64,
+    segs: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !cell.is_finite()
+        || cell <= 0.0
+        || !(1.0 / cell).is_finite()
+        || sub == 0
+        || sub > 16
+        || !er.is_finite()
+        || er < 0.0
+    {
+        return Err(PyValueError::new_err(
+            "fill_carve_segments: invalid grid parameters",
+        ));
+    }
+    let seg_vec = extract_f64_2d_vec(py, segs, "segs", 5)?;
+    for row in seg_vec.chunks_exact(5) {
+        if row[4] < 0.0 {
+            return Err(PyValueError::new_err(
+                "fill_carve_segments: negative segment radius",
+            ));
+        }
+    }
+
+    let free_typed = free
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("free: expected 2D bool NumPy array"))?;
+    if !is_c_writable_bool_2d(free_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "free: must be C-contiguous writable 2D bool array",
+        ));
+    }
+    let nx = free_typed.shape()[0];
+    let ny = free_typed.shape()[1];
+    let free_len = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("free: shape overflow"))?;
+    let free_ptr = unsafe { (*free_typed.as_array_ptr()).data as *mut u8 };
+
+    let core_info = if let Some(c_obj) = core {
+        let c_typed = c_obj
+            .downcast::<PyArray2<bool>>()
+            .map_err(|_| PyValueError::new_err("core: expected 2D bool NumPy array"))?;
+        if !is_c_writable_bool_2d(c_typed.as_untyped()) {
+            return Err(PyValueError::new_err(
+                "core: must be C-contiguous writable 2D bool array",
+            ));
+        }
+        let fnx = nx
+            .checked_mul(sub)
+            .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+        let fny = ny
+            .checked_mul(sub)
+            .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+        if c_typed.shape()[0] != fnx || c_typed.shape()[1] != fny {
+            return Err(PyValueError::new_err(format!(
+                "core: expected shape ({fnx}, {fny})"
+            )));
+        }
+        let core_len = fnx
+            .checked_mul(fny)
+            .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+        let core_ptr = unsafe { (*c_typed.as_array_ptr()).data as *mut u8 };
+        if ptr_ranges_overlap(free_ptr as usize, free_len, core_ptr as usize, core_len) {
+            return Err(PyValueError::new_err(
+                "fill_carve_segments: free and core buffers must not alias",
+            ));
+        }
+        Some((core_ptr, core_len, fnx, fny))
+    } else {
+        None
+    };
+
+    if seg_vec.is_empty() || free_len == 0 {
+        return Ok(());
+    }
+
+    let free_slice = unsafe { std::slice::from_raw_parts_mut(free_ptr, free_len) };
+    let core_arg = core_info.map(|(p, l, fnx, fny)| {
+        let s = unsafe { std::slice::from_raw_parts_mut(p, l) };
+        (s, fnx, fny)
+    });
+    carve_segs_core(
+        free_slice, nx, ny, core_arg, x0, y0, cell, sub, er, &seg_vec,
+    );
+    Ok(())
+}
+
+/// Bit-exact Rust replacement for `ZoneFillModel._and_fine(mask, i0, j0)`.
+///
+/// Clears `core[i*sub+a, j*sub+b]` wherever `mask[i - i0, j - j0]` is false.
+#[pyfunction]
+#[pyo3(signature = (core, mask, i0, j0, sub))]
+pub fn fill_and_fine(
+    core: &Bound<'_, PyAny>,
+    mask: &Bound<'_, PyAny>,
+    i0: usize,
+    j0: usize,
+    sub: usize,
+) -> PyResult<()> {
+    if sub == 0 || sub > 16 {
+        return Err(PyValueError::new_err("fill_and_fine: invalid sub"));
+    }
+    let c_typed = core
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("core: expected 2D bool NumPy array"))?;
+    if !is_c_writable_bool_2d(c_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "core: must be C-contiguous writable 2D bool array",
+        ));
+    }
+    let m_typed = mask
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("mask: expected 2D bool NumPy array"))?;
+    if !is_c_readonly_bool_2d(m_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "mask: must be C-contiguous 2D bool array",
+        ));
+    }
+    let fnx = c_typed.shape()[0];
+    let fny = c_typed.shape()[1];
+    let ni = m_typed.shape()[0];
+    let nj = m_typed.shape()[1];
+    let i_end = i0
+        .checked_add(ni)
+        .and_then(|v| v.checked_mul(sub))
+        .ok_or_else(|| PyValueError::new_err("fill_and_fine: index overflow"))?;
+    let j_end = j0
+        .checked_add(nj)
+        .and_then(|v| v.checked_mul(sub))
+        .ok_or_else(|| PyValueError::new_err("fill_and_fine: index overflow"))?;
+    if i_end > fnx || j_end > fny {
+        return Err(PyValueError::new_err(
+            "fill_and_fine: mask window exceeds core bounds",
+        ));
+    }
+    let c_len = fnx
+        .checked_mul(fny)
+        .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+    let m_len = ni
+        .checked_mul(nj)
+        .ok_or_else(|| PyValueError::new_err("mask: shape overflow"))?;
+    let c_ptr = unsafe { (*c_typed.as_array_ptr()).data as *mut u8 };
+    let m_ptr = unsafe { (*m_typed.as_array_ptr()).data as *const u8 };
+    if ptr_ranges_overlap(c_ptr as usize, c_len, m_ptr as usize, m_len) {
+        return Err(PyValueError::new_err(
+            "fill_and_fine: core and mask buffers must not alias",
+        ));
+    }
+    if m_len == 0 || c_len == 0 {
+        return Ok(());
+    }
+    let c_buf = unsafe { std::slice::from_raw_parts_mut(c_ptr, c_len) };
+    let m_buf = unsafe { std::slice::from_raw_parts(m_ptr, m_len) };
+
+    if sub == 2 {
+        let j_base = j0 * 2;
+        for i in 0..ni {
+            let m_row = &m_buf[i * nj..(i + 1) * nj];
+            let r0 = (i0 + i) * 2 * fny + j_base;
+            let r1 = r0 + fny;
+            for j in 0..nj {
+                if m_row[j] == 0 {
+                    let jj = j * 2;
+                    c_buf[r0 + jj] = 0;
+                    c_buf[r0 + jj + 1] = 0;
+                    c_buf[r1 + jj] = 0;
+                    c_buf[r1 + jj + 1] = 0;
+                }
+            }
+        }
+    } else {
+        let j_base = j0 * sub;
+        for i in 0..ni {
+            let m_row = &m_buf[i * nj..(i + 1) * nj];
+            for a in 0..sub {
+                let c_row_off = ((i0 + i) * sub + a) * fny + j_base;
+                for j in 0..nj {
+                    if m_row[j] == 0 {
+                        let jj = c_row_off + j * sub;
+                        for b in 0..sub {
+                            c_buf[jj + b] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn disc_offsets(radius_cells: f64) -> PyResult<Vec<(isize, isize)>> {
+    if !radius_cells.is_finite() || radius_cells < 0.0 || radius_cells > 128.0 {
+        return Err(PyValueError::new_err("radius_cells out of valid range [0, 128]"));
+    }
+    let k = radius_cells.floor() as isize;
+    let r2 = radius_cells * radius_cells;
+    let mut offsets = Vec::new();
+    for di in -k..=k {
+        for dj in -k..=k {
+            if (di == 0 && dj == 0) || ((di * di + dj * dj) as f64) > r2 {
+                continue;
+            }
+            offsets.push((di, dj));
+        }
+    }
+    Ok(offsets)
+}
+
+/// Group disc offsets by `di` into `(di, max_abs_dj)` pairs.
+fn disc_row_spans(radius_cells: f64) -> PyResult<Vec<(isize, usize)>> {
+    let offsets = disc_offsets(radius_cells)?;
+    if offsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let r = radius_cells.floor() as isize;
+    let mut spans = Vec::with_capacity((2 * r + 1) as usize);
+    for di in -r..=r {
+        let mut max_dj: Option<usize> = None;
+        for &(odi, odj) in &offsets {
+            if odi == di {
+                let a = odj.unsigned_abs();
+                max_dj = Some(match max_dj {
+                    Some(prev) => prev.max(a),
+                    None => a,
+                });
+            }
+        }
+        if let Some(hw) = max_dj {
+            spans.push((di, hw));
+        }
+    }
+    Ok(spans)
+}
+
+/// Bit-packed `u64` horizontal smear of a single row by `+/- hw` bits.
+#[inline]
+fn smear_row_u64(src: &[u64], dst: &mut [u64], hw: usize, tail_mask: u64) {
+    let n_words = src.len();
+    if n_words == 0 {
+        return;
+    }
+    if hw == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    if hw < 64 {
+        let h = hw as u32;
+        for w in 0..n_words {
+            let cur = src[w];
+            let prev = if w > 0 { src[w - 1] } else { 0 };
+            let next = if w + 1 < n_words { src[w + 1] } else { 0 };
+            if (cur | prev | next) == 0 {
+                dst[w] = 0;
+                continue;
+            }
+            let mut left_acc = ((cur as u128) << 64) | (prev as u128);
+            let mut right_acc = ((next as u128) << 64) | (cur as u128);
+            let mut rem = h;
+            let mut step = 1u32;
+            while rem > 0 {
+                let s = step.min(rem);
+                left_acc |= left_acc << s;
+                right_acc |= right_acc >> s;
+                rem -= s;
+                step <<= 1;
+            }
+            dst[w] = ((left_acc >> 64) as u64) | (right_acc as u64);
+        }
+        dst[n_words - 1] &= tail_mask;
+    } else {
+        let n_bits = (n_words - 1) * 64
+            + (if tail_mask == u64::MAX {
+                64
+            } else {
+                tail_mask.count_ones() as usize
+            });
+        dst.fill(0);
+        let mut last_end = 0usize;
+        for w in 0..n_words {
+            let mut bits = src[w];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let j = (w << 6) + b;
+                let lo = j.saturating_sub(hw).max(last_end);
+                let hi = (j + hw + 1).min(n_bits);
+                if lo < hi {
+                    let mut p = lo;
+                    while p < hi {
+                        let pw = p >> 6;
+                        let pb = p & 63;
+                        let end_in_w = (hi - (pw << 6)).min(64);
+                        let count = end_in_w - pb;
+                        let m = if count == 64 {
+                            u64::MAX
+                        } else {
+                            ((1u64 << count) - 1) << pb
+                        };
+                        dst[pw] |= m;
+                        p = (pw << 6) + end_in_w;
+                    }
+                    last_end = hi;
+                }
+            }
+        }
+        dst[n_words - 1] &= tail_mask;
+    }
+}
+
+fn dilate_disc_core(src: &[u8], nx: usize, ny: usize, spans: &[(isize, usize)]) -> Vec<bool> {
+    let len = nx * ny;
+    if len == 0 {
+        return Vec::new();
+    }
+    if spans.is_empty() {
+        return src.iter().map(|&b| b != 0).collect();
+    }
+    let n_words = (ny + 63) >> 6;
+    let rem_bits = ny & 63;
+    let tail_mask = if rem_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem_bits) - 1
+    };
+
+    let mut packed = vec![0u64; nx * n_words];
+    for i in 0..nx {
+        let s_row = &src[i * ny..(i + 1) * ny];
+        let p_row = &mut packed[i * n_words..(i + 1) * n_words];
+        let full_words = ny >> 6;
+        for w in 0..full_words {
+            let base = w << 6;
+            let mut acc = 0u64;
+            for b in 0..64 {
+                if s_row[base + b] != 0 {
+                    acc |= 1u64 << b;
+                }
+            }
+            p_row[w] = acc;
+        }
+        if rem_bits > 0 {
+            let base = full_words << 6;
+            let mut acc = 0u64;
+            for b in 0..rem_bits {
+                if s_row[base + b] != 0 {
+                    acc |= 1u64 << b;
+                }
+            }
+            p_row[full_words] = acc;
+        }
+    }
+
+    let mut out_packed = packed.clone();
+    let mut distinct_hws: Vec<(usize, Vec<isize>)> = Vec::new();
+    for &(di, hw) in spans {
+        if let Some(entry) = distinct_hws.iter_mut().find(|e| e.0 == hw) {
+            entry.1.push(di);
+        } else {
+            distinct_hws.push((hw, vec![di]));
+        }
+    }
+    let mut tmp_row = vec![0u64; n_words];
+    for (hw, dis) in &distinct_hws {
+        for r in 0..nx {
+            let s_row = &packed[r * n_words..(r + 1) * n_words];
+            smear_row_u64(s_row, &mut tmp_row, *hw, tail_mask);
+            for &di in dis {
+                let d_r = r as isize - di;
+                if d_r >= 0 && (d_r as usize) < nx {
+                    let d_row =
+                        &mut out_packed[(d_r as usize) * n_words..(d_r as usize + 1) * n_words];
+                    for w in 0..n_words {
+                        d_row[w] |= tmp_row[w];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out_bool = vec![false; len];
+    for i in 0..nx {
+        let p_row = &out_packed[i * n_words..(i + 1) * n_words];
+        let d_row = &mut out_bool[i * ny..(i + 1) * ny];
+        let full_words = ny >> 6;
+        for w in 0..full_words {
+            let mut bits = p_row[w];
+            let base = w << 6;
+            if bits == u64::MAX {
+                d_row[base..base + 64].fill(true);
+            } else {
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    d_row[base + b] = true;
+                    bits &= bits - 1;
+                }
+            }
+        }
+        if rem_bits > 0 {
+            let mut bits = p_row[full_words] & tail_mask;
+            let base = full_words << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                d_row[base + b] = true;
+                bits &= bits - 1;
+            }
+        }
+    }
+    out_bool
+}
+
+/// Bit-exact Rust replacement for `plane_fill_model._dilate_disc`.
+#[pyfunction]
+pub fn fill_dilate_disc<'py>(
+    py: Python<'py>,
+    mask: &Bound<'py, PyAny>,
+    radius_cells: f64,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    let spans = disc_row_spans(radius_cells)?;
+    let m_typed = mask
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("mask: expected 2D bool NumPy array"))?;
+    if !is_c_readonly_bool_2d(m_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "mask: must be C-contiguous 2D bool array",
+        ));
+    }
+    let nx = m_typed.shape()[0];
+    let ny = m_typed.shape()[1];
+    let len = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("mask: shape overflow"))?;
+    if len == 0 {
+        let out = Array2::from_shape_vec((nx, ny), Vec::<bool>::new())
+            .map_err(|_| PyValueError::new_err("shape error"))?;
+        return Ok(out.into_pyarray(py));
+    }
+    let src = unsafe { std::slice::from_raw_parts((*m_typed.as_array_ptr()).data as *const u8, len) };
+    let out_bool = dilate_disc_core(src, nx, ny, &spans);
+    let arr = Array2::from_shape_vec((nx, ny), out_bool)
+        .map_err(|_| PyValueError::new_err("shape error"))?;
+    Ok(arr.into_pyarray(py))
+}
+
+fn spread_labels_core(src: &[i32], nx: usize, ny: usize, spans: &[(isize, usize)]) -> Vec<i32> {
+    let mut out = src.to_vec();
+    if spans.is_empty() || nx == 0 || ny == 0 {
+        return out;
+    }
+    let has_neg = src.iter().any(|&v| v < 0);
+    if !has_neg {
+        for i in 0..nx {
+            let d_row = &mut out[i * ny..(i + 1) * ny];
+            for &(di, hw) in spans {
+                let s_r = i as isize + di;
+                if s_r < 0 || (s_r as usize) >= nx {
+                    continue;
+                }
+                let s_row = &src[(s_r as usize) * ny..(s_r as usize + 1) * ny];
+                let mut j = 0usize;
+                while j < ny {
+                    let v = s_row[j];
+                    if v == 0 {
+                        j += 1;
+                        continue;
+                    }
+                    let j0 = j;
+                    j += 1;
+                    while j < ny && s_row[j] == v {
+                        j += 1;
+                    }
+                    let lo = j0.saturating_sub(hw);
+                    let hi = (j + hw).min(ny);
+                    for c in lo..hi {
+                        if v > d_row[c] {
+                            d_row[c] = v;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for i in 0..nx {
+            let d_row = &mut out[i * ny..(i + 1) * ny];
+            for &(di, hw) in spans {
+                let s_r = i as isize + di;
+                if s_r < 0 || (s_r as usize) >= nx {
+                    continue;
+                }
+                let s_row = &src[(s_r as usize) * ny..(s_r as usize + 1) * ny];
+                let mut j = 0usize;
+                while j < ny {
+                    let v = s_row[j];
+                    let j0 = j;
+                    j += 1;
+                    while j < ny && s_row[j] == v {
+                        j += 1;
+                    }
+                    let lo = j0.saturating_sub(hw);
+                    let hi = (j + hw).min(ny);
+                    for c in lo..hi {
+                        if v > d_row[c] {
+                            d_row[c] = v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Bit-exact Rust replacement for `plane_fill_model._spread_labels`.
+#[pyfunction]
+pub fn fill_spread_labels<'py>(
+    py: Python<'py>,
+    labels: &Bound<'py, PyAny>,
+    radius_cells: f64,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let spans = disc_row_spans(radius_cells)?;
+    let untyped = labels
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err("labels: expected 2D int32 NumPy array"))?;
+    if untyped.ndim() != 2 {
+        return Err(PyValueError::new_err("labels: expected 2D int32 array"));
+    }
+    let nx = untyped.shape()[0];
+    let ny = untyped.shape()[1];
+    let len = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("labels: shape overflow"))?;
+    if len == 0 {
+        let out = Array2::from_shape_vec((nx, ny), Vec::<i32>::new())
+            .map_err(|_| PyValueError::new_err("shape error"))?;
+        return Ok(out.into_pyarray(py));
+    }
+    if !is_strictly_aligned_c::<i32>(untyped) {
+        return Err(PyValueError::new_err(
+            "labels: must be aligned C-contiguous int32 array",
+        ));
+    }
+    let l_typed = labels
+        .downcast::<PyArray2<i32>>()
+        .map_err(|_| PyValueError::new_err("labels: expected 2D int32 NumPy array"))?;
+    let ro = l_typed.readonly();
+    let src = ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("labels: expected contiguous int32 array"))?;
+    let out = spread_labels_core(src, nx, ny, &spans);
+    let arr = Array2::from_shape_vec((nx, ny), out)
+        .map_err(|_| PyValueError::new_err("shape error"))?;
+    Ok(arr.into_pyarray(py))
+}
+
+#[inline(always)]
+fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        let gp = parent[p as usize];
+        parent[x as usize] = gp;
+        x = gp;
+    }
+    x
+}
+
+#[inline(always)]
+fn uf_union(parent: &mut [u32], a: u32, b: u32) -> u32 {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra == rb {
+        return ra;
+    }
+    if ra < rb {
+        parent[rb as usize] = ra;
+        ra
+    } else {
+        parent[ra as usize] = rb;
+        rb
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CclRun {
+    row: u32,
+    j0: u32,
+    j1: u32,
+    lbl: u32,
+}
+
+fn label_components_core_ds(
+    src: &[u8],
+    nx: usize,
+    ny: usize,
+    eight: bool,
+    downsample: usize,
+) -> (Vec<i32>, usize, usize, usize) {
+    let out_nx = nx / downsample;
+    let out_ny = ny / downsample;
+    let out_len = out_nx * out_ny;
+    if nx == 0 || ny == 0 {
+        return (Vec::new(), out_nx, out_ny, 0);
+    }
+
+    let mut runs: Vec<CclRun> = Vec::with_capacity(nx * 8);
+    let mut parent: Vec<u32> = Vec::with_capacity(4096);
+    parent.push(0);
+
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let adj_pad: u32 = if eight { 1 } else { 0 };
+
+    for i in 0..nx {
+        let row = &src[i * ny..(i + 1) * ny];
+        let cur_start = runs.len();
+        let mut p_idx = prev_start;
+        let mut j = 0usize;
+        while j < ny {
+            if row[j] == 0 {
+                j += 1;
+                continue;
+            }
+            let j0 = j as u32;
+            j += 1;
+            while j < ny && row[j] != 0 {
+                j += 1;
+            }
+            let j1 = j as u32;
+
+            while p_idx < prev_end && runs[p_idx].j1 + adj_pad <= j0 {
+                p_idx += 1;
+            }
+            let mut lbl = 0u32;
+            let mut k = p_idx;
+            while k < prev_end && runs[k].j0 < j1 + adj_pad {
+                let pl = runs[k].lbl;
+                lbl = if lbl == 0 {
+                    pl
+                } else {
+                    uf_union(&mut parent, lbl, pl)
+                };
+                if runs[k].j1 <= j1 {
+                    p_idx = k + 1;
+                }
+                k += 1;
+            }
+            if lbl == 0 {
+                let new_id = parent.len() as u32;
+                parent.push(new_id);
+                lbl = new_id;
+            }
+            runs.push(CclRun {
+                row: i as u32,
+                j0,
+                j1,
+                lbl,
+            });
+        }
+        prev_start = cur_start;
+        prev_end = runs.len();
+    }
+
+    if runs.is_empty() {
+        return (vec![0i32; out_len], out_nx, out_ny, 0);
+    }
+
+    let mut remap = vec![0i32; parent.len()];
+    let mut next_id: i32 = 0;
+    for r in &mut runs {
+        let root = uf_find(&mut parent, r.lbl) as usize;
+        let mut mapped = remap[root];
+        if mapped == 0 {
+            next_id += 1;
+            mapped = next_id;
+            remap[root] = mapped;
+        }
+        r.lbl = mapped as u32;
+    }
+
+    let mut out = vec![0i32; out_len];
+    if downsample == 1 {
+        for r in &runs {
+            let val = r.lbl as i32;
+            let base = (r.row as usize) * out_ny;
+            out[base + r.j0 as usize..base + r.j1 as usize].fill(val);
+        }
+    } else {
+        for r in &runs {
+            let val = r.lbl as i32;
+            let oi = (r.row as usize) / downsample;
+            let oj0 = (r.j0 as usize) / downsample;
+            let oj1 = ((r.j1 as usize) - 1) / downsample;
+            let d_row = &mut out[oi * out_ny..(oi + 1) * out_ny];
+            for oj in oj0..=oj1 {
+                if val > d_row[oj] {
+                    d_row[oj] = val;
+                }
+            }
+        }
+    }
+
+    (out, out_nx, out_ny, next_id as usize)
+}
+
+#[cfg(test)]
+fn label_components_core(src: &[u8], nx: usize, ny: usize, eight: bool) -> (Vec<i32>, usize) {
+    let (out, _, _, n) = label_components_core_ds(src, nx, ny, eight, 1);
+    (out, n)
+}
+
+/// Fast scanline-run 4- or 8-connected component labeling matching `scipy.ndimage.label`.
+/// Optional `downsample > 1` fuses `sub x sub` max-pooling into the output grid.
+#[pyfunction]
+#[pyo3(signature = (mask, eight = false, downsample = 1))]
+pub fn fill_label_components<'py>(
+    py: Python<'py>,
+    mask: &Bound<'py, PyAny>,
+    eight: bool,
+    downsample: usize,
+) -> PyResult<(Bound<'py, PyArray2<i32>>, usize)> {
+    if downsample == 0 || downsample > 16 {
+        return Err(PyValueError::new_err(
+            "fill_label_components: downsample must be in 1..=16",
+        ));
+    }
+    let m_typed = mask
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("mask: expected 2D bool NumPy array"))?;
+    if !is_c_readonly_bool_2d(m_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "mask: must be C-contiguous 2D bool array",
+        ));
+    }
+    let nx = m_typed.shape()[0];
+    let ny = m_typed.shape()[1];
+    if downsample > 1 && (nx % downsample != 0 || ny % downsample != 0) {
+        return Err(PyValueError::new_err(
+            "fill_label_components: shape must be divisible by downsample",
+        ));
+    }
+    let len = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("mask: shape overflow"))?;
+    if len == 0 {
+        let arr = Array2::from_shape_vec((nx / downsample, ny / downsample), Vec::<i32>::new())
+            .map_err(|_| PyValueError::new_err("shape error"))?;
+        return Ok((arr.into_pyarray(py), 0));
+    }
+    let src = unsafe { std::slice::from_raw_parts((*m_typed.as_array_ptr()).data as *const u8, len) };
+    let (out, out_nx, out_ny, n_comp) = label_components_core_ds(src, nx, ny, eight, downsample);
+    let arr = Array2::from_shape_vec((out_nx, out_ny), out)
+        .map_err(|_| PyValueError::new_err("shape error"))?;
+    Ok((arr.into_pyarray(py), n_comp))
+}
+
+#[inline(always)]
+fn round6(v: f64) -> f64 {
+    (v * 1e6).round_ties_even() * 1e-6
+}
+
+#[inline(always)]
+fn round6_key(v: f64) -> i64 {
+    (v * 1e6).round_ties_even() as i64
+}
+
+#[inline(always)]
+fn seg_dist(ax: f64, ay: f64, bx: f64, by: f64, x: f64, y: f64) -> f64 {
+    let ux = bx - ax;
+    let uy = by - ay;
+    let l2 = ux * ux + uy * uy;
+    let dx0 = x - ax;
+    let dy0 = y - ay;
+    if l2 > 0.0 {
+        let mut t = (dx0 * ux + dy0 * uy) / l2;
+        if t < 0.0 {
+            t = 0.0;
+        } else if t > 1.0 {
+            t = 1.0;
+        }
+        (dx0 - t * ux).hypot(dy0 - t * uy)
+    } else {
+        dx0.hypot(dy0)
+    }
+}
+
+#[inline(always)]
+fn rect_dist(px: f64, py: f64, hx: f64, hy: f64, ca: f64, sa: f64, x: f64, y: f64) -> f64 {
+    let dx = x - px;
+    let dy = y - py;
+    let lx = dx * ca + dy * sa;
+    let ly = -dx * sa + dy * ca;
+    let ox = (lx.abs() - hx).max(0.0);
+    let oy = (ly.abs() - hy).max(0.0);
+    ox.hypot(oy)
+}
+
+#[derive(Clone, Copy)]
+enum CarveItem {
+    Seg {
+        ax: f64,
+        ay: f64,
+        bx: f64,
+        by: f64,
+        round_ends: bool,
+        r: f64,
+    },
+    Rect {
+        px: f64,
+        py: f64,
+        hx: f64,
+        hy: f64,
+        ca: f64,
+        sa: f64,
+        r: f64,
+    },
+}
+
+/// Bit-exact Rust candidate finder for `plane_fill_model._bridge_round_pinches`.
+///
+/// `seg_carves`: `(Ns, 6)` float64 `[ax, ay, bx, by, round_ends(0/1), R]`.
+/// `rect_carves`: `(Nr, 7)` float64 `[px, py, hx, hy, ca, sa, R]`.
+/// Returns `Vec<(px, py, ux, uy, reach)>` for all pinches passing the slack test.
+#[pyfunction]
+#[pyo3(signature = (seg_carves, rect_carves, er, pinch_band, pinch_reach, arc_surplus))]
+pub fn fill_find_round_pinch_bridges(
+    py: Python<'_>,
+    seg_carves: &Bound<'_, PyAny>,
+    rect_carves: &Bound<'_, PyAny>,
+    er: f64,
+    pinch_band: f64,
+    pinch_reach: f64,
+    arc_surplus: f64,
+) -> PyResult<Vec<(f64, f64, f64, f64, f64)>> {
+    if !er.is_finite()
+        || !pinch_band.is_finite()
+        || !pinch_reach.is_finite()
+        || !arc_surplus.is_finite()
+        || er < 0.0
+        || pinch_band < 0.0
+        || pinch_reach <= 0.0
+    {
+        return Err(PyValueError::new_err(
+            "fill_find_round_pinch_bridges: invalid scalar parameter",
+        ));
+    }
+    let seg_vec = extract_f64_2d_vec(py, seg_carves, "seg_carves", 6)?;
+    let rect_vec = extract_f64_2d_vec(py, rect_carves, "rect_carves", 7)?;
+
+    let mut discs: FxHashMap<(i64, i64), (f64, f64, f64)> = FxHashMap::default();
+    let mut disc_order: Vec<(i64, i64)> = Vec::new();
+    let mut pieces: FxHashSet<((i64, i64), (i64, i64))> = FxHashSet::default();
+
+    for row in seg_vec.chunks_exact(6) {
+        let (ax, ay, bx, by, re, r) = (row[0], row[1], row[2], row[3], row[4] != 0.0, row[5]);
+        if !re {
+            continue;
+        }
+        let ka = (round6_key(ax), round6_key(ay));
+        let kb = (round6_key(bx), round6_key(by));
+        let pa = (round6(ax), round6(ay));
+        let pb = (round6(bx), round6(by));
+        for (key, pt) in [(ka, pa), (kb, pb)] {
+            match discs.get_mut(&key) {
+                Some(entry) => {
+                    if r > entry.2 {
+                        entry.2 = r;
+                    }
+                }
+                None => {
+                    discs.insert(key, (pt.0, pt.1, r));
+                    disc_order.push(key);
+                }
+            }
+        }
+        if ka != kb {
+            pieces.insert((ka, kb));
+            pieces.insert((kb, ka));
+        }
+    }
+
+    if disc_order.len() < 2 {
+        return Ok(Vec::new());
+    }
+
+    let n_discs = disc_order.len();
+    let mut keys_xy: Vec<(f64, f64)> = Vec::with_capacity(n_discs);
+    let mut rad: Vec<f64> = Vec::with_capacity(n_discs);
+    for &k in &disc_order {
+        let (x, y, r) = discs[&k];
+        keys_xy.push((x, y));
+        rad.push(r + er + arc_surplus);
+    }
+
+    // 90th percentile radius (same partition as numpy.percentile(rad, 90))
+    let mut rad_sorted = rad.clone();
+    rad_sorted.sort_by(|a, b| a.total_cmp(b));
+    let idx_f = 0.90 * ((n_discs - 1) as f64);
+    let lo_i = idx_f.floor() as usize;
+    let hi_i = idx_f.ceil() as usize;
+    let frac = idx_f - (lo_i as f64);
+    let rcut = rad_sorted[lo_i] + frac * (rad_sorted[hi_i] - rad_sorted[lo_i]);
+    let rmax = rad_sorted[n_discs - 1];
+
+    let g_cell = (2.0 * rcut + pinch_band).max(1e-6);
+    let inv_g = 1.0 / g_cell;
+    let mut grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    let mut big: Vec<usize> = Vec::new();
+    for n in 0..n_discs {
+        if rad[n] > rcut {
+            big.push(n);
+        } else {
+            let (x, y) = keys_xy[n];
+            let gx = (x * inv_g).floor() as i32;
+            let gy = (y * inv_g).floor() as i32;
+            grid.entry((gx, gy)).or_default().push(n);
+        }
+    }
+
+    let mut cands: Vec<(usize, usize, f64, f64, f64)> = Vec::new();
+    let mut push_pair = |a: usize, b: usize| {
+        let (xa, ya) = keys_xy[a];
+        let (xb, yb) = keys_xy[b];
+        let ra = rad[a];
+        let rb = rad[b];
+        let d = (xb - xa).hypot(yb - ya);
+        if d <= (ra - rb).abs() || d >= ra + rb + pinch_band {
+            return;
+        }
+        if pieces.contains(&(disc_order[a], disc_order[b])) {
+            return;
+        }
+        let (xs, ys) = if d >= ra + rb {
+            (ra + (d - ra - rb) * 0.5, 0.0)
+        } else {
+            let xs = (d * d + ra * ra - rb * rb) / (2.0 * d);
+            let ys = (ra * ra - xs * xs).max(0.0).sqrt();
+            if ys >= er {
+                return;
+            }
+            (xs, ys)
+        };
+        cands.push((a, b, d, xs, ys));
+    };
+
+    for (&(gx, gy), members) in &grid {
+        for &(dx, dy) in &[(0, 0), (1, -1), (1, 0), (1, 1), (0, 1)] {
+            if let Some(others) = grid.get(&(gx + dx, gy + dy)) {
+                for &a in members {
+                    for &b in others {
+                        if (dx, dy) != (0, 0) || b > a {
+                            push_pair(a, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let gb_cell = (2.0 * rmax + pinch_band).max(1e-6);
+    let inv_gb = 1.0 / gb_cell;
+    let mut bgrid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    for (j, &b) in big.iter().enumerate() {
+        let (x, y) = keys_xy[b];
+        bgrid
+            .entry(((x * inv_gb).floor() as i32, (y * inv_gb).floor() as i32))
+            .or_default()
+            .push(j);
+    }
+    for (i, &a) in big.iter().enumerate() {
+        let (xa, ya) = keys_xy[a];
+        let k = ((rad[a] + rcut + pinch_band) * inv_g).ceil() as i32;
+        let gx = (xa * inv_g).floor() as i32;
+        let gy = (ya * inv_g).floor() as i32;
+        for ix in (gx - k)..=(gx + k) {
+            for iy in (gy - k)..=(gy + k) {
+                if let Some(bucket) = grid.get(&(ix, iy)) {
+                    for &b in bucket {
+                        push_pair(a, b);
+                    }
+                }
+            }
+        }
+        let bx = (xa * inv_gb).floor() as i32;
+        let by = (ya * inv_gb).floor() as i32;
+        for ix in (bx - 1)..=(bx + 1) {
+            for iy in (by - 1)..=(by + 1) {
+                if let Some(bucket) = bgrid.get(&(ix, iy)) {
+                    for &j in bucket {
+                        if j > i {
+                            let b = big[j];
+                            let (xb, yb) = keys_xy[b];
+                            if (xb - xa).hypot(yb - ya) < rad[a] + rmax + pinch_band {
+                                push_pair(a, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cands.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Build 1.0mm spatial index over all carves
+    let total_carves = seg_vec.len() / 6 + rect_vec.len() / 7;
+    let mut items: Vec<CarveItem> = Vec::with_capacity(total_carves);
+    let mut index: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+
+    for row in seg_vec.chunks_exact(6) {
+        let (ax, ay, bx, by, re, r) = (row[0], row[1], row[2], row[3], row[4] != 0.0, row[5]);
+        let idx = items.len() as u32;
+        items.push(CarveItem::Seg {
+            ax,
+            ay,
+            bx,
+            by,
+            round_ends: re,
+            r,
+        });
+        let m = r + er + pinch_reach;
+        let ix0 = (ax.min(bx) - m).floor() as i32;
+        let ix1 = (ax.max(bx) + m).floor() as i32;
+        let iy0 = (ay.min(by) - m).floor() as i32;
+        let iy1 = (ay.max(by) + m).floor() as i32;
+        for ix in ix0..=ix1 {
+            for iy in iy0..=iy1 {
+                index.entry((ix, iy)).or_default().push(idx);
+            }
+        }
+    }
+    for row in rect_vec.chunks_exact(7) {
+        let (px, py, hx, hy, ca, sa, r) =
+            (row[0], row[1], row[2], row[3], row[4], row[5], row[6]);
+        let idx = items.len() as u32;
+        items.push(CarveItem::Rect {
+            px,
+            py,
+            hx,
+            hy,
+            ca,
+            sa,
+            r,
+        });
+        let (bx0, by0, bx1, by1) = if ca == 1.0 && sa == 0.0 {
+            (px - hx, py - hy, px + hx, py + hy)
+        } else {
+            let reach = hx.hypot(hy);
+            (px - reach, py - reach, px + reach, py + reach)
+        };
+        let m = r + er + pinch_reach;
+        let ix0 = (bx0 - m).floor() as i32;
+        let ix1 = (bx1 + m).floor() as i32;
+        let iy0 = (by0 - m).floor() as i32;
+        let iy1 = (by1 + m).floor() as i32;
+        for ix in ix0..=ix1 {
+            for iy in iy0..=iy1 {
+                index.entry((ix, iy)).or_default().push(idx);
+            }
+        }
+    }
+
+    let mut out: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    for (a, b, d, xs, ys) in cands {
+        let (xa, ya) = keys_xy[a];
+        let (xb, yb) = keys_xy[b];
+        let ux = (xb - xa) / d;
+        let uy = (yb - ya) / d;
+        let px = xa + ux * xs;
+        let py = ya + uy * xs;
+        let da = (px - xa).hypot(py - ya);
+        let db = (px - xb).hypot(py - yb);
+        let mut slack = pinch_reach;
+        if let Some(bucket) = index.get(&(px.floor() as i32, py.floor() as i32)) {
+            for &k in bucket {
+                match items[k as usize] {
+                    CarveItem::Seg {
+                        ax,
+                        ay,
+                        bx,
+                        by,
+                        round_ends,
+                        r,
+                    } => {
+                        let gd = seg_dist(ax, ay, bx, by, px, py);
+                        let sk = gd - r - er;
+                        if sk >= slack {
+                            continue;
+                        }
+                        if round_ends {
+                            let ea = ((ax - xa).abs() < 1e-6 && (ay - ya).abs() < 1e-6)
+                                || ((bx - xa).abs() < 1e-6 && (by - ya).abs() < 1e-6);
+                            let eb = ((ax - xb).abs() < 1e-6 && (ay - yb).abs() < 1e-6)
+                                || ((bx - xb).abs() < 1e-6 && (by - yb).abs() < 1e-6);
+                            if (ea && gd >= da - 1e-9) || (eb && gd >= db - 1e-9) {
+                                continue;
+                            }
+                        }
+                        slack = sk;
+                        if slack <= ys {
+                            break;
+                        }
+                    }
+                    CarveItem::Rect {
+                        px: rx,
+                        py: ry,
+                        hx,
+                        hy,
+                        ca,
+                        sa,
+                        r,
+                    } => {
+                        let gd = rect_dist(rx, ry, hx, hy, ca, sa, px, py);
+                        let sk = gd - r - er;
+                        if sk >= slack {
+                            continue;
+                        }
+                        slack = sk;
+                        if slack <= ys {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if slack > ys {
+            out.push((px, py, ux, uy, slack));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_components_4_and_8_conn() {
+        let mask = [
+            1, 0, 0, 1,
+            0, 1, 0, 1,
+            0, 0, 0, 0,
+            1, 1, 0, 1,
+        ];
+        let (l4, n4) = label_components_core(&mask, 4, 4, false);
+        assert_eq!(n4, 5);
+        assert_eq!(l4[0], 1);
+        assert_eq!(l4[3], 2);
+        assert_eq!(l4[5], 3);
+        assert_eq!(l4[7], 2);
+        assert_eq!(l4[12], 4);
+        assert_eq!(l4[13], 4);
+        assert_eq!(l4[15], 5);
+
+        let (l8, n8) = label_components_core(&mask, 4, 4, true);
+        assert_eq!(n8, 4);
+        assert_eq!(l8[0], 1);
+        assert_eq!(l8[5], 1);
+        assert_eq!(l8[3], 2);
+        assert_eq!(l8[7], 2);
+    }
+
+    #[test]
+    fn carve_segs_matches_reference() {
+        let (nx, ny, sub) = (24usize, 20usize, 2usize);
+        let (x0, y0, cell, er) = (-1.0, 2.0, 0.05, 0.0495);
+        let segs = [
+            -0.5, 2.3, 0.1, 2.7, 0.18,
+            -0.2, 2.5, -0.2, 2.5, 0.22,
+        ];
+        let mut free = vec![1u8; nx * ny];
+        let mut core = vec![1u8; nx * sub * ny * sub];
+        carve_segs_core(
+            &mut free,
+            nx,
+            ny,
+            Some((&mut core, nx * sub, ny * sub)),
+            x0,
+            y0,
+            cell,
+            sub,
+            er,
+            &segs,
+        );
+        let fc = cell / (sub as f64);
+        for i in 0..nx {
+            let x = x0 + (i as f64 + 0.5) * cell;
+            for j in 0..ny {
+                let y = y0 + (j as f64 + 0.5) * cell;
+                let mut ok = true;
+                for row in segs.chunks_exact(5) {
+                    let d = seg_dist(row[0], row[1], row[2], row[3], x, y);
+                    if !(d * d >= row[4] * row[4]) {
+                        ok = false;
+                    }
+                }
+                assert_eq!(free[i * ny + j] != 0, ok, "free mismatch at ({i},{j})");
+            }
+        }
+        for i in 0..(nx * sub) {
+            let x = x0 + (i as f64 + 0.5) * fc;
+            for j in 0..(ny * sub) {
+                let y = y0 + (j as f64 + 0.5) * fc;
+                let mut ok = true;
+                for row in segs.chunks_exact(5) {
+                    let d = seg_dist(row[0], row[1], row[2], row[3], x, y);
+                    let rc = row[4] + er;
+                    if !(d * d >= rc * rc) {
+                        ok = false;
+                    }
+                }
+                assert_eq!(
+                    core[i * ny * sub + j] != 0,
+                    ok,
+                    "core mismatch at ({i},{j})"
+                );
+            }
+        }
+    }
+}

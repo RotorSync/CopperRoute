@@ -1840,6 +1840,10 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
             if z.net_id == net_id or z.layer != layer or not z.polygon:
                 continue
             _zlim = _req(z.net_id) + half
+            _zxs = [pt[0] for pt in z.polygon]
+            _zys = [pt[1] for pt in z.polygon]
+            if max(_zxs) < sx0 - _zlim or min(_zxs) > sx1 + _zlim or max(_zys) < sy0 - _zlim or min(_zys) > sy1 + _zlim:
+                continue
             for i in range(n + 1):
                 t = i / n
                 px, py = x1 + t * (x2 - x1), y1 + t * (y2 - y1)
@@ -2990,6 +2994,67 @@ class StrictRemovalModel:
             self._node_ends[b].append(i)
             self._seg_nodes.append((a, b))
         self._soft_base = _soft_joint_pairs(self.segs, self.vias, self.pads)
+        # Pre-index pads, vias, and base degree-1 state once for incremental
+        # soft-joint checking in trial() (bit-exact to _soft_joint_pairs(kept) - _soft_base).
+        from net_queries import expand_pad_layers as _sj_expand_pl
+        _sj_layers = list({s.layer for s in self.segs})
+        self._sj_pmeta = []
+        for _p in (self.pads or ()):
+            if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            _pl = frozenset(_sj_expand_pl(list(getattr(_p, 'layers', None) or ()), _sj_layers))
+            if not _pl:
+                continue
+            _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
+            self._sj_pmeta.append((_p, _bx0, _by0, _bx1, _by1, _pl))
+        self._sj_pgrid = None
+        if len(self._sj_pmeta) > 16:
+            _pg = defaultdict(list)
+            for _pe in self._sj_pmeta:
+                for _gx in range(int(_pe[1] // 2.0), int(_pe[3] // 2.0) + 1):
+                    for _gy in range(int(_pe[2] // 2.0), int(_pe[4] // 2.0) + 1):
+                        _pg[(_gx, _gy)].append(_pe)
+            self._sj_pgrid = _pg
+        self._sj_vmeta = [
+            (j, v, v.x, v.y, (getattr(v, 'size', 0.6) or 0.6) * 0.5)
+            for j, v in enumerate(self.vias)
+        ]
+        self._sj_pad_anchor_cache = {}
+        self._sj_base_deg = defaultdict(int)
+        self._sj_seg_ends = []
+        self._sj_node_segs = defaultdict(list)
+        for _si, _s in enumerate(self.segs):
+            _ka = (_s.layer, _rk3(_s.start_x, _s.start_y))
+            _kb = (_s.layer, _rk3(_s.end_x, _s.end_y))
+            self._sj_base_deg[_ka] += 1
+            self._sj_base_deg[_kb] += 1
+            _ig = getattr(_s, 'graphic', False)
+            _oid = id(_s)
+            _ea = (_ka, _s.start_x, _s.start_y, _s.layer, _s.width, _ig, _oid)
+            _eb = (_kb, _s.end_x, _s.end_y, _s.layer, _s.width, _ig, _oid)
+            self._sj_seg_ends.append((_ea, _eb))
+            self._sj_node_segs[_ka].append((_si, _ea))
+            self._sj_node_segs[_kb].append((_si, _eb))
+        # Base degree-1 endpoints (for fast check of via-unanchored deg-1 nodes when D != empty)
+        self._sj_base_deg1_by_via = defaultdict(list)
+        self._sj_base_unanchored_keys = set()
+        self._sj_base_unanchored_by_layer = defaultdict(list)
+        _seen_b = set()
+        for _si, (_ea, _eb) in enumerate(self._sj_seg_ends):
+            for _e in (_ea, _eb):
+                _k = _e[0]
+                if self._sj_base_deg[_k] != 1 or _k in _seen_b:
+                    continue
+                _seen_b.add(_k)
+                if self._sj_pad_anchored(_e[1], _e[2], _e[3], _e[4]):
+                    continue
+                _hit_v = self._sj_covering_vias(_e[1], _e[2], _e[3], _e[4])
+                if _hit_v:
+                    for _vj in _hit_v:
+                        self._sj_base_deg1_by_via[_vj].append((_si, _e))
+                else:
+                    self._sj_base_unanchored_keys.add(_k)
+                    self._sj_base_unanchored_by_layer[_e[3]].append((_si, _e))
         self._web_floor = float(web_floor or 0.0)
         self.valid = True
 
@@ -3196,11 +3261,137 @@ class StrictRemovalModel:
             return False, prev_E, prev_D
         if not self._dangle_ok(E, D, prev_E, prev_D):
             return False, prev_E, prev_D
-        kept = [s for i, s in enumerate(self.segs) if i not in E]
-        kept_v = [v for j, v in enumerate(self.vias) if j not in D]
-        if _soft_joint_pairs(kept, kept_v, self.pads) - self._soft_base:
+        if self._has_new_soft_joint(E, D):
             return False, prev_E, prev_D
         return True, E, D
+
+    def _sj_pad_anchored(self, x, y, layer, width):
+        ck = (x, y, layer, width)
+        res = self._sj_pad_anchor_cache.get(ck)
+        if res is not None:
+            return res
+        from connectivity import COINCIDENCE_TOL as _SJP_TOL
+        r = (width or 0.0) / 2.0
+        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        res = False
+        if self._sj_pgrid is None:
+            for p, bx0, by0, bx1, by1, pl in self._sj_pmeta:
+                if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
+                    if endpoint_reaches_pad(x, y, r, (layer,), p):
+                        res = True
+                        break
+        else:
+            x0, x1 = int((x - _m) // 2.0), int((x + _m) // 2.0)
+            y0, y1 = int((y - _m) // 2.0), int((y + _m) // 2.0)
+            for gx in range(x0, x1 + 1):
+                for gy in range(y0, y1 + 1):
+                    for p, bx0, by0, bx1, by1, pl in self._sj_pgrid.get((gx, gy), ()):
+                        if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
+                            if endpoint_reaches_pad(x, y, r, (layer,), p):
+                                res = True
+                                break
+                    if res:
+                        break
+                if res:
+                    break
+        self._sj_pad_anchor_cache[ck] = res
+        return res
+
+    def _sj_covering_vias(self, x, y, layer, width):
+        from connectivity import COINCIDENCE_TOL as _SJP_TOL
+        r = (width or 0.0) / 2.0
+        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        out = []
+        for j, v, vx, vy, vr in self._sj_vmeta:
+            _rv = vr + _m
+            if abs(x - vx) <= _rv and abs(y - vy) <= _rv:
+                if endpoint_reaches_via(x, y, r, v, (layer,)):
+                    out.append(j)
+        return out
+
+    def _sj_via_anchored(self, x, y, layer, width, D):
+        from connectivity import COINCIDENCE_TOL as _SJP_TOL
+        r = (width or 0.0) / 2.0
+        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        for j, v, vx, vy, vr in self._sj_vmeta:
+            if j in D:
+                continue
+            _rv = vr + _m
+            if abs(x - vx) <= _rv and abs(y - vy) <= _rv:
+                if endpoint_reaches_via(x, y, r, v, (layer,)):
+                    return True
+        return False
+
+    def _has_new_soft_joint(self, E, D):
+        # Exact incremental equivalent of `bool(_soft_joint_pairs(kept, kept_v, self.pads) - self._soft_base)`.
+        # A soft-joint pair not in `_soft_base` MUST involve at least one NEW
+        # unanchored degree-1 free end created either by:
+        #   (a) a node touched by removed segs E whose remaining degree becomes 1, or
+        #   (b) a base degree-1 node whose covering via(s) were all dropped in D.
+        if not E and not D:
+            return False
+        from collections import defaultdict
+        rem_cnt = defaultdict(int)
+        for si in E:
+            ea, eb = self._sj_seg_ends[si]
+            rem_cnt[ea[0]] += 1
+            rem_cnt[eb[0]] += 1
+        new_ends_by_layer = defaultdict(list)
+        new_keys = set()
+        for k, rc in rem_cnt.items():
+            if self._sj_base_deg[k] - rc != 1:
+                continue
+            # Find the unique surviving segment incident to node k
+            for si, e in self._sj_node_segs[k]:
+                if si not in E:
+                    if not self._sj_pad_anchored(e[1], e[2], e[3], e[4]) and not self._sj_via_anchored(e[1], e[2], e[3], e[4], D):
+                        if k not in self._sj_base_unanchored_keys and k not in new_keys:
+                            new_keys.add(k)
+                            new_ends_by_layer[e[3]].append(e)
+                    break
+        if D:
+            for vj in D:
+                for si, e in self._sj_base_deg1_by_via.get(vj, ()):
+                    if si in E:
+                        continue
+                    k = e[0]
+                    if k in new_keys or k in self._sj_base_unanchored_keys:
+                        continue
+                    if not self._sj_via_anchored(e[1], e[2], e[3], e[4], D):
+                        new_keys.add(k)
+                        new_ends_by_layer[e[3]].append(e)
+        if not new_ends_by_layer:
+            return False
+        from routing_constants import SOFT_JOINT_MIN_GAP
+        # Check each new unanchored free end against (1) other new free ends on the
+        # same layer and (2) surviving base unanchored free ends on the same layer.
+        for layer, new_list in new_ends_by_layer.items():
+            # Collect surviving base unanchored free ends on `layer`
+            surv = [
+                e for si, e in self._sj_base_unanchored_by_layer.get(layer, ())
+                if si not in E
+            ]
+            # (1) new vs new
+            n_new = len(new_list)
+            for i in range(n_new):
+                ki, xi, yi, _, wi, gi, oi = new_list[i]
+                for j in range(i + 1, n_new):
+                    kj, xj, yj, _, wj, gj, oj = new_list[j]
+                    if oi == oj or (gi and gj):
+                        continue
+                    gap = math.hypot(xi - xj, yi - yj)
+                    if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
+                        if frozenset((ki, kj)) not in self._soft_base:
+                            return True
+                # (2) new vs surviving base unanchored
+                for kj, xj, yj, _, wj, gj, oj in surv:
+                    if oi == oj or (gi and gj):
+                        continue
+                    gap = math.hypot(xi - xj, yi - yj)
+                    if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
+                        if frozenset((ki, kj)) not in self._soft_base:
+                            return True
+        return False
 
     # ---- units ------------------------------------------------------------
     def _pass_through_via(self, j):
@@ -3229,6 +3420,26 @@ class StrictRemovalModel:
     def units(self):
         """Every candidate as a single, plus every unbranched run of >= 2
         (or one carrying a pass-through via)."""
+        from collections import defaultdict
+        from net_queries import expand_pad_layers
+        _cu = self.copper_layers
+        _pads_by_layer = defaultdict(list)
+        for _p in self.pads:
+            _px, _py = _p.global_x, _p.global_y
+            _has_poly = bool(getattr(_p, 'polygons', None) or getattr(_p, 'trapezoid_polygons', None))
+            _pr = (float('inf') if _has_poly
+                   else max(_p.size_x, _p.size_y, getattr(_p, 'drill', 0.0) or 0.0) * 0.75 + 0.15)
+            _pl = expand_pad_layers(_p.layers, _cu)
+            _ent = (_px, _py, _pr, _p)
+            for _l in _pl:
+                _pads_by_layer[_l].append(_ent)
+        _vias_by_layer = defaultdict(list)
+        for _j, _v in enumerate(self.vias):
+            _vr = (getattr(_v, 'size', 0.6) or 0.6) * 0.5
+            _vent = (_v.x, _v.y, _vr)
+            for _l in self._via_span[_j]:
+                _vias_by_layer[_l].append(_vent)
+
         partner = {}
         for n, idxs in self._node_ends.items():
             if len(idxs) != 2 or idxs[0] == idxs[1]:
@@ -3237,11 +3448,23 @@ class StrictRemovalModel:
                 continue
             layer, x, y = n
             half = max((self.segs[k].width or 0) for k in idxs) / 2
-            if any(endpoint_reaches_pad(x, y, half, (layer,), p) for p in self.pads):
+            _hit_pad = False
+            for _px, _py, _pr, _p in _pads_by_layer.get(layer, ()):
+                _lim = _pr + half
+                if abs(x - _px) <= _lim and abs(y - _py) <= _lim:
+                    if endpoint_reaches_pad(x, y, half, (layer,), _p):
+                        _hit_pad = True
+                        break
+            if _hit_pad:
                 continue  # a pad vertex is a junction: other copper lands there
-            if any(layer in self._via_span[j] and
-                   math.hypot(x - v.x, y - v.y) < (getattr(v, 'size', 0.6) or 0.6) / 2 + half
-                   for j, v in enumerate(self.vias)):
+            _hit_via = False
+            for _vx, _vy, _vr in _vias_by_layer.get(layer, ()):
+                _lim = _vr + half
+                if abs(x - _vx) < _lim and abs(y - _vy) < _lim:
+                    if math.hypot(x - _vx, y - _vy) < _lim:
+                        _hit_via = True
+                        break
+            if _hit_via:
                 continue  # so is a via vertex (pass-through vias: below)
             a, b = idxs
             pa = 0 if self._seg_nodes[a][0] == n else 1
