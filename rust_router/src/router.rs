@@ -827,8 +827,14 @@ impl FreeViaHint {
             };
         }
         let min_lc = min_layer_cost as i64;
-        let unit_diag = (DIAG_COST as i64).saturating_mul(min_lc) / 1000;
-        let unit_orth = (ORTHO_COST as i64).saturating_mul(min_lc) / 1000;
+        let (unit_diag, unit_orth) = if min_lc == 1000 {
+            (DIAG_COST as i64, ORTHO_COST as i64)
+        } else {
+            (
+                (DIAG_COST as i64).saturating_mul(min_lc) / 1000,
+                (ORTHO_COST as i64).saturating_mul(min_lc) / 1000,
+            )
+        };
 
         let mut points: Vec<(i32, i32)> = free_vias.iter().map(|&k| crate::types::unpack_xy(k)).collect();
         points.sort_unstable();
@@ -1762,8 +1768,41 @@ impl GridSearch {
             } else {
                 0
             };
+            // Precompute turn-cost lookup for each of the 8 DIRECTIONS (matches octant_index).
+            const DIR_OCTANT: [i32; 8] = [0, 7, 6, 5, 4, 3, 2, 1];
+            const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
+            let prev_oct: i32 = match prev_direction {
+                Some((pdx, pdy)) if pdx != 0 || pdy != 0 => octant_index(pdx, pdy),
+                _ => -1,
+            };
+            let near_bga = self.has_bga && obstacles.is_near_bga_zone(current.gx, current.gy);
+            let neck_near_cur = self.neck_zone.active
+                && (current.gx as i64) >= (self.neck_zone.min_x as i64) - 1
+                && (current.gx as i64) <= (self.neck_zone.max_x as i64) + 1
+                && (current.gy as i64) >= (self.neck_zone.min_y as i64) - 1
+                && (current.gy as i64) <= (self.neck_zone.max_y as i64) + 1;
+            let hoisted_mask3x3: Option<u16> = if has_valid_layer
+                && !near_bga
+                && (!(layer_margin > 0.0) || (neck_near_cur && !(self.opts.neck_margin > 0.0)))
+            {
+                obstacles.hoist_blocked_3x3(current.gx, current.gy, cur_layer_u)
+            } else {
+                None
+            };
+            let hoisted_dil: Option<(usize, bool, Option<i32>)> = if has_valid_layer
+                && layer_margin > 0.0
+                && layer_margin.is_finite()
+                && layer_margin <= 32.0
+                && all_in_node_tile
+                && !neck_near_cur
+            {
+                let view = self.obs_view.get_or_insert_with(|| DilatedObstacleView::new(obstacles));
+                Some(view.hoist_tile_step(obstacles, current.gx, current.gy, cur_layer_u, layer_margin))
+            } else {
+                None
+            };
 
-            for (dx, dy) in DIRECTIONS {
+            for (dir_idx, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
                 // Just came through a via: only the exact pre-via direction is allowed
                 if let Some((req_dx, req_dy)) = required_direction {
                     if dx != req_dx || dy != req_dy {
@@ -1840,20 +1879,46 @@ impl GridSearch {
 
                 // Two-zone endpoint-only necking: use neck_margin near anchors,
                 // full track_margin along the trunk interior.
-                let eff_margin = if self.neck_zone.contains_either(current.gx, current.gy, ngx, ngy) {
+                let eff_margin = if neck_near_cur
+                    && self.neck_zone.contains_either(current.gx, current.gy, ngx, ngy)
+                {
                     layer_margin.min(self.opts.neck_margin)
                 } else {
                     layer_margin
                 };
 
-                // Bypass DilatedObstacleView completely when eff_margin <= 0.0:
-                // direct hoisted bitmap test is O(1) with zero tile construction overhead.
+                // Hoisted 3x3 bitmap (margin == 0) / hoisted dilated tile (margin > 0)
+                // eliminates per-neighbor bounds/tile/stencil/current-point lookups.
                 let seg_blocked = if !(eff_margin > 0.0) {
-                    if has_valid_layer {
-                        obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, self.has_bga, has_st_here)
-                    } else {
+                    if !has_valid_layer {
                         true
+                    } else if let Some(m3) = hoisted_mask3x3 {
+                        if ((m3 >> DIR_MASK3X3_BIT[dir_idx]) & 1) != 0 {
+                            !(has_st_here
+                                && obstacles.source_target_cells[cur_layer_u]
+                                    .contains(&pack_xy(ngx, ngy)))
+                        } else {
+                            false
+                        }
+                    } else {
+                        obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, near_bga, has_st_here)
                     }
+                } else if let Some((didx, cur_pt_blk, diag_m)) = hoisted_dil {
+                    self.obs_view
+                        .as_mut()
+                        .unwrap()
+                        .segment_blocked_hoisted(
+                            obstacles,
+                            didx,
+                            cur_pt_blk,
+                            diag_m,
+                            current.gx,
+                            current.gy,
+                            dx,
+                            dy,
+                            cur_layer_u,
+                            eff_margin,
+                        )
                 } else {
                     self.obs_view
                         .get_or_insert_with(|| DilatedObstacleView::new(obstacles))
@@ -1887,19 +1952,17 @@ impl GridSearch {
                     (base_move_cost as i64 * layer_multiplier as i64) / 1000
                 };
                 // Turn cost proportional to the turn ANGLE (soft-knobs N5)
-                let turn_cost = match prev_direction {
-                    Some((pdx, pdy)) if pdx != 0 || pdy != 0 => {
-                        if dx != pdx || dy != pdy {
-                            let di = octant_index(dx, dy);
-                            let pi = octant_index(pdx, pdy);
-                            let delta = (di - pi).rem_euclid(8);
-                            let angle_units = delta.min(8 - delta); // 1=45deg .. 4=180deg
-                            (router.turn_cost as i64 * angle_units as i64) / 2
-                        } else {
-                            0i64
-                        }
+                let turn_cost = if prev_oct >= 0 {
+                    let di = DIR_OCTANT[dir_idx];
+                    if di != prev_oct {
+                        let delta = (di - prev_oct) & 7;
+                        let angle_units = delta.min(8 - delta); // 1=45deg .. 4=180deg
+                        (router.turn_cost as i64 * angle_units as i64) / 2
+                    } else {
+                        0i64
                     }
-                    _ => 0i64, // No previous direction (source node or via)
+                } else {
+                    0i64
                 };
                 // Hoisted 16x16 tile lookup for stub & layer proximity + attraction
                 let same_ptile = all_in_prox_tile

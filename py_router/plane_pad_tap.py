@@ -29,7 +29,7 @@ from typing import List, Dict, Optional, Tuple, Set
 from kicad_parser import PCBData, Pad, Via, Segment, pad_is_plated_through
 from net_queries import expand_pad_layers as _expand_pad_layers
 from routing_config import GridRouteConfig, GridCoord
-from routing_utils import point_in_pad_rect
+from routing_utils import point_in_pad_rect, pad_rect_halfspan
 from geometry_utils import closest_point_on_segment
 from plane_obstacle_builder import (
     build_via_obstacle_map,
@@ -946,6 +946,19 @@ def _window_value(value):
                 ('_trapezoid_unrot_bbox' in d, _window_value(d.get('_trapezoid_unrot_bbox'))),
             ))
     if isinstance(value, dict):
+        if not value:
+            return ()
+        if type(value) is dict:
+            _st = _SCALAR_EXACT_TYPES
+            _v0 = next(iter(value.values()))
+            _tv0 = type(_v0)
+            if _tv0 in _st:
+                if all(type(v) in _st for v in value.values()):
+                    return tuple(value.items())
+            elif _tv0 is tuple and len(_v0) == 2 and type(_v0[0]) in _st and type(_v0[1]) in _st:
+                if all(type(v) is tuple and len(v) == 2 and type(v[0]) in _st and type(v[1]) in _st
+                       for v in value.values()):
+                    return tuple(value.items())
         return tuple((k, _window_value(v)) for k, v in value.items())
     if isinstance(value, (list, tuple)):
         return tuple(_window_value(v) for v in value)
@@ -1713,18 +1726,15 @@ def try_tap_pad(
             pcb_data, build_via_obstacle_map, wkey, local, config, net_id,
             verbose=False, same_net_pad_clearance=same_net_pad_clearance)
     routing_obs = None
-    # The routing-obstacle map is consulted ONLY to route a via->pad TRACE -- i.e.
-    # when reusing nearby same-net copper (steps 1/1b, gated on not disable_reuse),
-    # for the distant-trace fallback (distant_trace_radius>0), or when
-    # find_via_position lands a via OUTSIDE the pad (possible only with
-    # max_search_radius>0, since the in-pad ring search ignores it). A pure
-    # via-IN-pad placement (max_search_radius=0, disable_reuse, no distant trace)
-    # connects by copper overlap and never routes a trace, so its routing map is
-    # built-but-unused -- skip the ~0.5s Rust build entirely (#189 perf; the
-    # via-in-pad unblock hits this path). find_via_position tolerates a None
-    # routing map (it only does the routability check when one is provided).
-    _needs_trace_map = (not disable_reuse) or distant_trace_radius > 0 or max_search_radius > 0 or pour_trace_only
-    if pad_layer and _needs_trace_map:
+    _routing_obs_built = False
+
+    def _get_routing_obs():
+        nonlocal routing_obs, _routing_obs_built
+        if _routing_obs_built:
+            return routing_obs
+        _routing_obs_built = True
+        if not pad_layer:
+            return None
         # Optional half-grid clearance cushion: build_routing_obstacle_map
         # blocks cells by center distance, so routed traces can end up a
         # fraction of a grid step (~0.015mm at 0.05 grid) closer to other
@@ -1734,15 +1744,17 @@ def try_tap_pad(
         if routing_clearance_cushion:
             routing_config = replace(
                 config, clearance=config.clearance + config.grid_step / 2)
-        routing_obs = _memo_window_build(
+        ro = _memo_window_build(
             pcb_data, build_routing_obstacle_map, wkey, local, routing_config,
             net_id, pad_layer, skip_pad_blocking=False, verbose=False)
         if corridor_ghosts is not None:
             # #517 arm 2: steer this tap's trace away from OTHER rips'
             # vacated corridors (single-layer map: this layer is index 0).
             corridor_ghosts.merge_into_routing_map(
-                routing_obs, routing_config, {pad_layer: 0},
+                ro, routing_config, {pad_layer: 0},
                 exclude_net_ids=ghost_exclude_ids)
+        routing_obs = ro
+        return ro
 
     coord = GridCoord(config.grid_step)
 
@@ -1750,10 +1762,11 @@ def try_tap_pad(
     # pad to the nearest same-net copper / own pour on the pad's layer, reusing
     # the multi-source A* and this window's routing map. No via placement.
     if pour_trace_only:
-        if not (pad_layer and routing_obs is not None):
+        ro = _get_routing_obs()
+        if not (pad_layer and ro is not None):
             return TapResult(success=False)
         r = _try_trace_to_same_net_copper(
-            pad, pad_layer, net_id, local, routing_obs, config,
+            pad, pad_layer, net_id, local, ro, config,
             route_multi_source_to_pad, pcb_data,
             distant_trace_radius or max_search_radius,
             plane_oracle=plane_oracle)
@@ -1775,8 +1788,9 @@ def try_tap_pad(
         if d2 <= close_radius * close_radius and (best is None or d2 < best[0]):
             best = (d2, (v.x, v.y))
     if best is not None and pad_layer and not disable_reuse:
+        ro = _get_routing_obs()
         segs = route_via_to_pad(best[1], pad, pad_layer, net_id,
-                                routing_obs, config, verbose=False)
+                                ro, config, verbose=False)
         if segs:  # non-empty trace: actually connects the pad to the via
             r = _gate(TapResult(success=True, via=None, segments=segs,
                                 reused_via_pos=best[1]))
@@ -1790,8 +1804,9 @@ def try_tap_pad(
     # foreign pad (issue #180, castor_pollux U11). Gated on distant_trace_radius>0
     # (the rip-blocker plane repair), same as the distant-trace fallback below.
     if pad_layer and distant_trace_radius > 0 and not disable_reuse:
+        ro = _get_routing_obs()
         r = _try_trace_to_plane_connected(
-            pad, pad_layer, net_id, local, routing_obs, config,
+            pad, pad_layer, net_id, local, ro, config,
             route_multi_source_to_pad, distant_trace_radius,
             plane_oracle=plane_oracle)
         if r is not None:
@@ -1836,18 +1851,100 @@ def try_tap_pad(
                                                   exclude_net_ids=_gx_ids)
 
     failed_positions: Set[Tuple[int, int]] = set()
-    via_pos = find_via_position(
-        pad, obstacles, coord, max_search_radius,
-        routing_obstacles=routing_obs,
-        config=config,
-        pad_layer=pad_layer,
-        net_id=net_id,
-        verbose=verbose,
-        failed_route_positions=failed_positions,
-        pending_pads=pending_pads,
-        position_filter=zone_filter,
-        position_preference=ghost_pref,
+    # Lazy routing_obs gate: avoid building the expensive routing obstacle map
+    # when either (a) no unblocked via cell exists anywhere inside the search
+    # box, or (b) the pad center itself is an immediate preferred via-in-pad win
+    # (find_via_position returns pad center without touching routing_obs).
+    _pad_gx, _pad_gy = coord.to_grid(pad.global_x, pad.global_y)
+    _phw, _phh = pad_rect_halfspan(pad)
+    _search_mr = max(
+        coord.to_grid_dist(max_search_radius),
+        max(1, coord.to_grid_dist(_phw)),
+        max(1, coord.to_grid_dist(_phh)),
     )
+    _has_rect_fn = getattr(obstacles, 'has_unblocked_via_in_rect', None)
+    _inpad_hit = None
+    _inpad_fb = None
+    _skip_find = False
+    if _has_rect_fn is not None and not _has_rect_fn(
+            _pad_gx - _search_mr, _pad_gy - _search_mr,
+            _pad_gx + _search_mr, _pad_gy + _search_mr):
+        _skip_find = True
+    else:
+        # Mirror find_via_position's in-pad checks (pad center + off-center pad ring)
+        # BEFORE constructing the expensive routing obstacle map.
+        if not obstacles.is_via_blocked(_pad_gx, _pad_gy):
+            if zone_filter is None or zone_filter(pad.global_x, pad.global_y):
+                if ghost_pref is None or ghost_pref(pad.global_x, pad.global_y):
+                    _inpad_hit = (pad.global_x, pad.global_y)
+                else:
+                    _inpad_fb = (pad.global_x, pad.global_y)
+        if _inpad_hit is None:
+            _phw_g = max(1, coord.to_grid_dist(_phw))
+            _phh_g = max(1, coord.to_grid_dist(_phh))
+            _rot = bool(getattr(pad, 'rect_rotation', 0.0))
+            _found_pref = False
+            for _rr in range(1, max(_phw_g, _phh_g) + 1):
+                for _dx in range(-_rr, _rr + 1):
+                    for _dy in range(-_rr, _rr + 1):
+                        if abs(_dx) != _rr and abs(_dy) != _rr:
+                            continue
+                        if abs(_dx) > _phw_g or abs(_dy) > _phh_g:
+                            continue
+                        _gx, _gy = _pad_gx + _dx, _pad_gy + _dy
+                        if obstacles.is_via_blocked(_gx, _gy):
+                            continue
+                        _bx, _by = coord.to_float(_gx, _gy)
+                        if _rot and not point_in_pad_rect(_bx, _by, pad):
+                            continue
+                        if zone_filter is not None and not zone_filter(_bx, _by):
+                            continue
+                        if ghost_pref is None or ghost_pref(_bx, _by):
+                            _inpad_hit = (_bx, _by)
+                            _found_pref = True
+                            break
+                        if _inpad_fb is None:
+                            _inpad_fb = (_bx, _by)
+                    if _found_pref:
+                        break
+                if _found_pref:
+                    break
+        if _inpad_hit is None and max_search_radius > 0 and hasattr(obstacles, 'open_via_cells_within'):
+            # If no unblocked external via cell passes zone_filter within the circular
+            # max_search_radius, find_via_position returns _inpad_fb without ever touching
+            # routing_obs. Skip building routing_obs!
+            _mr_g = coord.to_grid_dist(max_search_radius)
+            _open_c = obstacles.open_via_cells_within(_pad_gx, _pad_gy, _mr_g)
+            if not _open_c:
+                _inpad_hit = _inpad_fb
+                _skip_find = True
+            elif zone_filter is not None:
+                _any_z = False
+                _gs_c = coord.grid_step
+                for _ogx, _ogy in _open_c:
+                    if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
+                        _any_z = True
+                        break
+                if not _any_z:
+                    _inpad_hit = _inpad_fb
+                    _skip_find = True
+
+    if _inpad_hit is not None or _skip_find:
+        via_pos = _inpad_hit
+    else:
+        _ro_for_find = _get_routing_obs() if (pad_layer and max_search_radius > 0) else routing_obs
+        via_pos = find_via_position(
+            pad, obstacles, coord, max_search_radius,
+            routing_obstacles=_ro_for_find,
+            config=config,
+            pad_layer=pad_layer,
+            net_id=net_id,
+            verbose=verbose,
+            failed_route_positions=failed_positions,
+            pending_pads=pending_pads,
+            position_filter=zone_filter,
+            position_preference=ghost_pref,
+        )
     if via_pos is None:
         # No via site anywhere in the search radius. Before giving up, try
         # connecting to a nearby same-net pad/via with a trace (the human's
@@ -1855,7 +1952,7 @@ def try_tap_pad(
         # pad amid congestion can connect, and its blocked frontier lets a
         # rip-up caller free the path.
         if distant_trace_radius > 0:
-            r = _try_distant_pad_trace(pad, pad_layer, net_id, local, routing_obs,
+            r = _try_distant_pad_trace(pad, pad_layer, net_id, local, _get_routing_obs(),
                                        config, route_multi_source_to_pad, distant_trace_radius,
                                        plane_oracle=plane_oracle)
             if r is not None:
@@ -1954,6 +2051,8 @@ def tap_pad_with_escalation(
     ghost_exclude_ids=(),
     plane_tap: bool = False,
     _attempted_configs_out: Optional[List] = None,
+    _spatial_idx=None,
+    _local_cache=None,
 ) -> TapResult:
     """Tap a pad, escalating to scoped fine parameters for fine-pitch pads.
 
@@ -1970,7 +2069,7 @@ def tap_pad_with_escalation(
     last_failure = TapResult(success=False)
     # Validated once across this mutation-free ladder (callers commit TapResult
     # after return; handle is local and never escapes this call).
-    _ladder_sidx = _tap_spatial_index(pcb_data)
+    _ladder_sidx = _spatial_idx if _spatial_idx is not None else _tap_spatial_index(pcb_data)
     if try_default:
         if _attempted_configs_out is not None:
             _attempted_configs_out.append(config)
@@ -1982,7 +2081,7 @@ def tap_pad_with_escalation(
             shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
             plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
             ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
-            _spatial_idx=_ladder_sidx)
+            _spatial_idx=_ladder_sidx, _local_cache=_local_cache)
         if result.success:
             result.params_label = 'default'
             result.clearance_used = config.clearance
@@ -2033,7 +2132,7 @@ def tap_pad_with_escalation(
             if vrung > 0:
                 _warn_escalated_tap = True
         via_config = replace(config, via_size=fine_via_size, via_drill=fine_via_drill)
-        _fine_local_cache = {}
+        _fine_local_cache = _local_cache if _local_cache is not None else {}
         for fine_config in fine_tap_configs(via_config, pad, pcb_data):
             if _attempted_configs_out is not None:
                 _attempted_configs_out.append(fine_config)

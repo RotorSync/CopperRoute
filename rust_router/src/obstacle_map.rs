@@ -473,8 +473,15 @@ const REF_TILE_CELLS: usize = 1 << (REF_TILE_BITS * 2); // 256
 
 #[derive(Clone)]
 struct RefTile {
+    /// Column-major: `slot = (lx << 4) | ly` so vertical capsule spans `[y0..=y1]`
+    /// are contiguous in memory and auto-vectorize cleanly.
     counts: [u16; REF_TILE_CELLS],
-    mask: [u64; 4], // bit `slot` is 1 iff counts[slot] > 0
+    /// Column bitmasks: bit `ly` of `col_mask[lx]` is 1 iff `counts[(lx << 4) | ly] > 0`.
+    col_mask: [u16; 16],
+    /// Conservative upper bound on the max cell refcount in this tile.
+    /// While `max_est < u16::MAX`, no cell can overflow `u16::MAX`, enabling a
+    /// branchless contiguous SIMD span-increment fast path.
+    max_est: u16,
 }
 
 impl RefTile {
@@ -482,17 +489,29 @@ impl RefTile {
     fn new() -> Self {
         Self {
             counts: [0u16; REF_TILE_CELLS],
-            mask: [0u64; 4],
+            col_mask: [0u16; 16],
+            max_est: 0,
         }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        let mut acc: u16 = 0;
+        for &m in &self.col_mask {
+            acc |= m;
+        }
+        acc == 0
     }
 }
 
+/// Spatial tiled refcount table replacing `FxHashMap<u64, u32>` for blocked_cells /
+/// blocked_vias. Eliminates per-cell hashing on adjacent capsule/pad cells while
+/// keeping exact u64 overflow safety via a cold side table for counts > 65,535.
 #[derive(Clone)]
 pub struct TiledRefCount {
     tiles: Vec<RefTile>,
-    tile_coords: Vec<(i32, i32)>, // parallel (tx, ty) for fast iteration
+    tile_coords: Vec<(i32, i32)>,
     dir: DenseTileDir,
-    /// Exact counts > u16::MAX (only populated if a cell exceeds 65,535 stamps).
     overflow_counts: FxHashMap<u64, u64>,
     count: usize,
     last_key: u64,
@@ -506,26 +525,8 @@ impl Default for TiledRefCount {
 }
 
 impl TiledRefCount {
-    pub fn new() -> Self {
-        Self {
-            tiles: Vec::new(),
-            tile_coords: Vec::new(),
-            dir: DenseTileDir::new(),
-            overflow_counts: FxHashMap::default(),
-            count: 0,
-            last_key: 0,
-            last_idx: u32::MAX,
-        }
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.count
-    }
-
-    /// Extract a 64x64 bitmask for tile `(tx, ty)` covering
-    /// `x in [tx*64 .. tx*64+63], y in [ty*64 .. ty*64+63]`, where bit `lx` of
-    /// row `ly` is 1 iff the cell has refcount > 0.
+    /// Extract a 64x64 bitmask tile at 64-tile coords `(tx, ty)` (covering
+    /// `[tx*64 .. tx*64+64) x [ty*64 .. ty*64+64)`) from the 16x16 refcount tiles.
     pub(crate) fn extract_64x64_tile(&self, tx: i32, ty: i32) -> [u64; 64] {
         let mut out = [0u64; 64];
         if self.count == 0 {
@@ -539,12 +540,24 @@ impl TiledRefCount {
             for qx in 0..4i32 {
                 let stx = base_stx.wrapping_add(qx);
                 if let Some(idx) = self.dir.get(stx, sty) {
-                    let mask = &self.tiles[idx as usize].mask;
+                    let col_mask = &self.tiles[idx as usize].col_mask;
                     let shift = (qx as u32) * 16;
-                    for r in 0..16usize {
-                        let bits16 = (mask[r >> 2] >> ((r & 3) * 16)) & 0xFFFF;
-                        if bits16 != 0 {
-                            out[row_off + r] |= bits16 << shift;
+                    for lx in 0..16usize {
+                        let mut col = col_mask[lx];
+                        if col == 0 {
+                            continue;
+                        }
+                        let x_bit = 1u64 << (shift + lx as u32);
+                        if col == u16::MAX {
+                            for r in 0..16usize {
+                                out[row_off + r] |= x_bit;
+                            }
+                        } else {
+                            while col != 0 {
+                                let ly = col.trailing_zeros() as usize;
+                                col &= col - 1;
+                                out[row_off + ly] |= x_bit;
+                            }
                         }
                     }
                 }
@@ -553,9 +566,33 @@ impl TiledRefCount {
         out
     }
 
+    pub fn new() -> Self {
+        Self {
+            tiles: Vec::new(),
+            tile_coords: Vec::new(),
+            dir: DenseTileDir::new(),
+            overflow_counts: FxHashMap::default(),
+            count: 0,
+            last_key: u64::MAX,
+            last_idx: u32::MAX,
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    fn slot_of(gx: i32, gy: i32) -> (usize, usize, usize) {
+        let lx = (gx & REF_TILE_MASK) as usize;
+        let ly = (gy & REF_TILE_MASK) as usize;
+        (lx, ly, (lx << REF_TILE_BITS) | ly)
     }
 
     #[inline]
@@ -564,19 +601,19 @@ impl TiledRefCount {
         if tkey == self.last_key && self.last_idx != u32::MAX {
             return self.last_idx as usize;
         }
-        let t = match self.dir.get(tx, ty) {
-            Some(idx) => idx,
+        let idx = match self.dir.get(tx, ty) {
+            Some(i) => i,
             None => {
-                let idx = self.tiles.len() as u32;
+                let i = self.tiles.len() as u32;
                 self.tiles.push(RefTile::new());
                 self.tile_coords.push((tx, ty));
-                self.dir.insert(tx, ty, idx);
-                idx
+                self.dir.insert(tx, ty, i);
+                i
             }
         };
         self.last_key = tkey;
-        self.last_idx = t;
-        t as usize
+        self.last_idx = idx;
+        idx as usize
     }
 
     #[inline]
@@ -621,8 +658,9 @@ impl TiledRefCount {
             Some(i) => i as usize,
             None => return false,
         };
-        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
-        (self.tiles[idx].mask[slot >> 6] >> (slot & 63)) & 1 != 0
+        let lx = (gx & REF_TILE_MASK) as usize;
+        let ly = (gy & REF_TILE_MASK) as usize;
+        (self.tiles[idx].col_mask[lx] >> ly) & 1 != 0
     }
 
     #[cold]
@@ -647,11 +685,9 @@ impl TiledRefCount {
                 *ov -= 1;
                 return;
             }
-            // Dropping from 65,536 -> 65,535: remove overflow entry, keep u16::MAX in tile.
             self.overflow_counts.remove(&key);
             return;
         }
-        // Exact count was 65,535 -> 65,534.
         self.tiles[tile_idx].counts[slot] = u16::MAX - 1;
     }
 
@@ -659,12 +695,13 @@ impl TiledRefCount {
     #[inline]
     pub fn inc(&mut self, gx: i32, gy: i32) -> bool {
         let t = self.ensure_tile(gx >> REF_TILE_BITS, gy >> REF_TILE_BITS);
-        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+        let (lx, ly, slot) = Self::slot_of(gx, gy);
         let tile = &mut self.tiles[t];
+        tile.max_est = tile.max_est.saturating_add(1);
         let old = tile.counts[slot];
         if old == 0 {
             tile.counts[slot] = 1;
-            tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+            tile.col_mask[lx] |= 1u16 << ly;
             self.count += 1;
             true
         } else if old < u16::MAX {
@@ -676,8 +713,7 @@ impl TiledRefCount {
         }
     }
 
-    /// Register-hoisted batch increment for `(gx, gy)` pairs (skips `self.last_key`
-    /// memory writes on every cell inside a pad/capsule).
+    /// Register-hoisted batch increment for `(gx, gy)` pairs.
     #[inline]
     pub fn add_pairs_slice(&mut self, sl: &[i32]) {
         let mut cur_tkey = self.last_key;
@@ -696,12 +732,13 @@ impl TiledRefCount {
                 cur_tidx = ti as u32;
                 ti
             };
-            let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+            let (lx, ly, slot) = Self::slot_of(gx, gy);
             let tile = &mut self.tiles[t];
+            tile.max_est = tile.max_est.saturating_add(1);
             let old = tile.counts[slot];
             if old == 0 {
                 tile.counts[slot] = 1;
-                tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                tile.col_mask[lx] |= 1u16 << ly;
                 self.count += 1;
             } else if old < u16::MAX {
                 tile.counts[slot] = old + 1;
@@ -720,8 +757,9 @@ impl TiledRefCount {
             return false;
         }
         let t = self.ensure_tile(gx >> REF_TILE_BITS, gy >> REF_TILE_BITS);
-        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+        let (lx, ly, slot) = Self::slot_of(gx, gy);
         let tile = &mut self.tiles[t];
+        tile.max_est = tile.max_est.saturating_add(delta.min(u16::MAX as u64) as u16);
         let old = tile.counts[slot];
         let sum = (old as u64).saturating_add(delta);
         if sum <= u16::MAX as u64 {
@@ -731,7 +769,7 @@ impl TiledRefCount {
             self.add_count_overflow(gx, gy, old, delta);
         }
         if old == 0 {
-            self.tiles[t].mask[slot >> 6] |= 1u64 << (slot & 63);
+            self.tiles[t].col_mask[lx] |= 1u16 << ly;
             self.count += 1;
             true
         } else {
@@ -746,12 +784,12 @@ impl TiledRefCount {
             Some(idx) => idx,
             None => return false,
         };
-        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+        let (lx, ly, slot) = Self::slot_of(gx, gy);
         let tile = &mut self.tiles[t];
         let old = tile.counts[slot];
         if old == 1 {
             tile.counts[slot] = 0;
-            tile.mask[slot >> 6] &= !(1u64 << (slot & 63));
+            tile.col_mask[lx] &= !(1u16 << ly);
             self.count -= 1;
             true
         } else if old > 1 && old < u16::MAX {
@@ -766,29 +804,26 @@ impl TiledRefCount {
     }
 
     #[cold]
-    fn sub_count_at_max(&mut self, tile_idx: usize, slot: usize, gx: i32, gy: i32, delta: u64) -> bool {
+    fn sub_count_at_max(&mut self, tile_idx: usize, lx: usize, ly: usize, slot: usize, gx: i32, gy: i32, delta: u64) -> bool {
         let key = pack_xy(gx, gy);
-        let cur = self.overflow_counts.get(&key).copied().unwrap_or(u16::MAX as u64);
+        let cur = self.overflow_counts.remove(&key).unwrap_or(u16::MAX as u64);
         if delta >= cur {
-            self.overflow_counts.remove(&key);
             self.tiles[tile_idx].counts[slot] = 0;
-            self.tiles[tile_idx].mask[slot >> 6] &= !(1u64 << (slot & 63));
+            self.tiles[tile_idx].col_mask[lx] &= !(1u16 << ly);
             self.count -= 1;
             true
         } else {
             let rem = cur - delta;
-            if rem <= u16::MAX as u64 {
-                self.overflow_counts.remove(&key);
-                self.tiles[tile_idx].counts[slot] = rem as u16;
-            } else {
+            if rem > u16::MAX as u64 {
                 self.overflow_counts.insert(key, rem);
+            } else {
+                self.tiles[tile_idx].counts[slot] = rem as u16;
             }
             false
         }
     }
 
-    /// Subtract `delta` from refcount at (gx, gy), saturating at 0.
-    /// Returns true iff the cell transitioned from >0 to 0.
+    /// Subtract `delta` from refcount at (gx, gy). Returns true on >0 -> 0 transition.
     #[inline]
     pub fn sub_count(&mut self, gx: i32, gy: i32, delta: u64) -> bool {
         if delta == 0 {
@@ -798,7 +833,7 @@ impl TiledRefCount {
             Some(idx) => idx,
             None => return false,
         };
-        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+        let (lx, ly, slot) = Self::slot_of(gx, gy);
         let tile = &mut self.tiles[t];
         let old = tile.counts[slot];
         if old == 0 {
@@ -807,7 +842,7 @@ impl TiledRefCount {
         if old < u16::MAX {
             if delta >= old as u64 {
                 tile.counts[slot] = 0;
-                tile.mask[slot >> 6] &= !(1u64 << (slot & 63));
+                tile.col_mask[lx] &= !(1u16 << ly);
                 self.count -= 1;
                 true
             } else {
@@ -815,11 +850,11 @@ impl TiledRefCount {
                 false
             }
         } else {
-            self.sub_count_at_max(t, slot, gx, gy, delta)
+            self.sub_count_at_max(t, lx, ly, slot, gx, gy, delta)
         }
     }
 
-    /// Increment vertical column span `(gx, lo..=hi)` in-tile (zero hashing per row).
+    /// Increment vertical column span `(gx, lo..=hi)` in-tile.
     #[inline]
     pub fn add_span(&mut self, gx: i32, lo: i32, hi: i32) {
         if hi < lo {
@@ -827,23 +862,34 @@ impl TiledRefCount {
         }
         let tx = gx >> REF_TILE_BITS;
         let lx = (gx & REF_TILE_MASK) as usize;
+        let col_base = lx << REF_TILE_BITS;
         let ty_lo = lo >> REF_TILE_BITS;
         let ty_hi = hi >> REF_TILE_BITS;
         for ty in ty_lo..=ty_hi {
             let t = self.ensure_tile(tx, ty);
             let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
             let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
-            let base_y = ty << REF_TILE_BITS;
-            let mut newly_set = 0usize;
-            let mut ov_mask: u16 = 0;
-            {
-                let tile = &mut self.tiles[t];
+            let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+            let tile = &mut self.tiles[t];
+            if tile.max_est < u16::MAX {
+                tile.max_est += 1;
+                let prev = tile.col_mask[lx];
+                let new_bits = span_mask & !prev;
+                tile.col_mask[lx] = prev | span_mask;
+                for c in &mut tile.counts[col_base + y0..=col_base + y1] {
+                    *c += 1;
+                }
+                self.count += new_bits.count_ones() as usize;
+            } else {
+                let base_y = ty << REF_TILE_BITS;
+                let mut newly_set = 0usize;
+                let mut ov_mask: u16 = 0;
                 for ly in y0..=y1 {
-                    let slot = (ly << REF_TILE_BITS) | lx;
+                    let slot = col_base | ly;
                     let old = tile.counts[slot];
                     if old == 0 {
                         tile.counts[slot] = 1;
-                        tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                        tile.col_mask[lx] |= 1u16 << ly;
                         newly_set += 1;
                     } else if old < u16::MAX {
                         tile.counts[slot] = old + 1;
@@ -851,21 +897,21 @@ impl TiledRefCount {
                         ov_mask |= 1u16 << ly;
                     }
                 }
-            }
-            if ov_mask != 0 {
-                let mut m = ov_mask;
-                while m != 0 {
-                    let ly = m.trailing_zeros() as i32;
-                    m &= m - 1;
-                    self.inc_overflow(gx, base_y | ly);
+                if ov_mask != 0 {
+                    let mut m = ov_mask;
+                    while m != 0 {
+                        let ly = m.trailing_zeros() as i32;
+                        m &= m - 1;
+                        self.inc_overflow(gx, base_y | ly);
+                    }
                 }
+                self.count += newly_set;
             }
-            self.count += newly_set;
         }
     }
 
     /// Increment vertical column span `(gx, lo..=hi)`, calling `on_zero_to_one(gy)`
-    /// for each newly blocked cell (0 -> 1 transition).
+    /// for each cell that transitioned from refcount 0 to 1.
     #[inline]
     pub fn add_span_notify<F: FnMut(i32)>(&mut self, gx: i32, lo: i32, hi: i32, mut on_zero_to_one: F) {
         if hi < lo {
@@ -873,6 +919,7 @@ impl TiledRefCount {
         }
         let tx = gx >> REF_TILE_BITS;
         let lx = (gx & REF_TILE_MASK) as usize;
+        let col_base = lx << REF_TILE_BITS;
         let ty_lo = lo >> REF_TILE_BITS;
         let ty_hi = hi >> REF_TILE_BITS;
         for ty in ty_lo..=ty_hi {
@@ -880,16 +927,31 @@ impl TiledRefCount {
             let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
             let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
             let base_y = ty << REF_TILE_BITS;
-            let mut newly_set = 0usize;
-            let mut ov_mask: u16 = 0;
-            {
-                let tile = &mut self.tiles[t];
+            let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+            let tile = &mut self.tiles[t];
+            if tile.max_est < u16::MAX {
+                tile.max_est += 1;
+                let prev = tile.col_mask[lx];
+                let mut new_bits = span_mask & !prev;
+                tile.col_mask[lx] = prev | span_mask;
+                for c in &mut tile.counts[col_base + y0..=col_base + y1] {
+                    *c += 1;
+                }
+                self.count += new_bits.count_ones() as usize;
+                while new_bits != 0 {
+                    let ly = new_bits.trailing_zeros() as i32;
+                    new_bits &= new_bits - 1;
+                    on_zero_to_one(base_y | ly);
+                }
+            } else {
+                let mut newly_set = 0usize;
+                let mut ov_mask: u16 = 0;
                 for ly in y0..=y1 {
-                    let slot = (ly << REF_TILE_BITS) | lx;
+                    let slot = col_base | ly;
                     let old = tile.counts[slot];
                     if old == 0 {
                         tile.counts[slot] = 1;
-                        tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                        tile.col_mask[lx] |= 1u16 << ly;
                         newly_set += 1;
                         on_zero_to_one(base_y | (ly as i32));
                     } else if old < u16::MAX {
@@ -898,16 +960,16 @@ impl TiledRefCount {
                         ov_mask |= 1u16 << ly;
                     }
                 }
-            }
-            if ov_mask != 0 {
-                let mut m = ov_mask;
-                while m != 0 {
-                    let ly = m.trailing_zeros() as i32;
-                    m &= m - 1;
-                    self.inc_overflow(gx, base_y | ly);
+                if ov_mask != 0 {
+                    let mut m = ov_mask;
+                    while m != 0 {
+                        let ly = m.trailing_zeros() as i32;
+                        m &= m - 1;
+                        self.inc_overflow(gx, base_y | ly);
+                    }
                 }
+                self.count += newly_set;
             }
-            self.count += newly_set;
         }
     }
 
@@ -925,6 +987,148 @@ impl TiledRefCount {
             }
             let tx = gx >> REF_TILE_BITS;
             let lx = (gx & REF_TILE_MASK) as usize;
+            let col_base = lx << REF_TILE_BITS;
+            let ty_lo = lo >> REF_TILE_BITS;
+            let ty_hi = hi >> REF_TILE_BITS;
+            for ty in ty_lo..=ty_hi {
+                let tkey = pack_xy(tx, ty);
+                let t = if tkey == cur_tkey && cur_tidx != u32::MAX {
+                    cur_tidx as usize
+                } else {
+                    let idx = self.ensure_tile(tx, ty);
+                    cur_tkey = tkey;
+                    cur_tidx = idx as u32;
+                    idx
+                };
+                let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
+                let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+                let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+                let tile = &mut self.tiles[t];
+                if tile.max_est < u16::MAX {
+                    tile.max_est += 1;
+                    let prev = tile.col_mask[lx];
+                    let new_bits = span_mask & !prev;
+                    tile.col_mask[lx] = prev | span_mask;
+                    for cnt in &mut tile.counts[col_base + y0..=col_base + y1] {
+                        *cnt += 1;
+                    }
+                    self.count += new_bits.count_ones() as usize;
+                } else {
+                    let base_y = ty << REF_TILE_BITS;
+                    let mut newly_set = 0usize;
+                    let mut ov_mask: u16 = 0;
+                    for ly in y0..=y1 {
+                        let slot = col_base | ly;
+                        let old = tile.counts[slot];
+                        if old == 0 {
+                            tile.counts[slot] = 1;
+                            tile.col_mask[lx] |= 1u16 << ly;
+                            newly_set += 1;
+                        } else if old < u16::MAX {
+                            tile.counts[slot] = old + 1;
+                        } else {
+                            ov_mask |= 1u16 << ly;
+                        }
+                    }
+                    if ov_mask != 0 {
+                        let mut m = ov_mask;
+                        while m != 0 {
+                            let ly = m.trailing_zeros() as i32;
+                            m &= m - 1;
+                            self.inc_overflow(gx, base_y | ly);
+                        }
+                    }
+                    self.count += newly_set;
+                }
+            }
+        }
+        self.last_key = cur_tkey;
+        self.last_idx = cur_tidx;
+    }
+
+    /// Register-hoisted SIMD-friendly batch increment for `&[[i32; 3]]` span triples.
+    #[inline]
+    pub fn add_spans_triples(&mut self, spans: &[[i32; 3]]) {
+        let mut cur_tkey = self.last_key;
+        let mut cur_tidx = self.last_idx;
+        for &[gx, lo, hi] in spans {
+            if hi < lo {
+                continue;
+            }
+            let tx = gx >> REF_TILE_BITS;
+            let lx = (gx & REF_TILE_MASK) as usize;
+            let col_base = lx << REF_TILE_BITS;
+            let ty_lo = lo >> REF_TILE_BITS;
+            let ty_hi = hi >> REF_TILE_BITS;
+            for ty in ty_lo..=ty_hi {
+                let tkey = pack_xy(tx, ty);
+                let t = if tkey == cur_tkey && cur_tidx != u32::MAX {
+                    cur_tidx as usize
+                } else {
+                    let idx = self.ensure_tile(tx, ty);
+                    cur_tkey = tkey;
+                    cur_tidx = idx as u32;
+                    idx
+                };
+                let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
+                let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+                let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+                let tile = &mut self.tiles[t];
+                if tile.max_est < u16::MAX {
+                    tile.max_est += 1;
+                    let prev = tile.col_mask[lx];
+                    let new_bits = span_mask & !prev;
+                    tile.col_mask[lx] = prev | span_mask;
+                    for cnt in &mut tile.counts[col_base + y0..=col_base + y1] {
+                        *cnt += 1;
+                    }
+                    self.count += new_bits.count_ones() as usize;
+                } else {
+                    let base_y = ty << REF_TILE_BITS;
+                    let mut newly_set = 0usize;
+                    let mut ov_mask: u16 = 0;
+                    for ly in y0..=y1 {
+                        let slot = col_base | ly;
+                        let old = tile.counts[slot];
+                        if old == 0 {
+                            tile.counts[slot] = 1;
+                            tile.col_mask[lx] |= 1u16 << ly;
+                            newly_set += 1;
+                        } else if old < u16::MAX {
+                            tile.counts[slot] = old + 1;
+                        } else {
+                            ov_mask |= 1u16 << ly;
+                        }
+                    }
+                    if ov_mask != 0 {
+                        let mut m = ov_mask;
+                        while m != 0 {
+                            let ly = m.trailing_zeros() as i32;
+                            m &= m - 1;
+                            self.inc_overflow(gx, base_y | ly);
+                        }
+                    }
+                    self.count += newly_set;
+                }
+            }
+        }
+        self.last_key = cur_tkey;
+        self.last_idx = cur_tidx;
+    }
+
+    /// Register-hoisted SIMD-friendly batch increment for `&[[i32; 3]]` span triples,
+    /// calling `on_zero_to_one(gx, gy)` ONLY for cells transitioning 0 -> 1.
+    #[inline]
+    pub fn add_spans_triples_notify<F: FnMut(i32, i32)>(&mut self, spans: &[[i32; 3]], mut on_zero_to_one: F) {
+        let mut cur_tkey = self.last_key;
+        let mut cur_tidx = self.last_idx;
+        for &[gx, lo, hi] in spans {
+            if hi < lo {
+                continue;
+            }
+            let tx = gx >> REF_TILE_BITS;
+            let lx = (gx & REF_TILE_MASK) as usize;
+            let col_base = lx << REF_TILE_BITS;
             let ty_lo = lo >> REF_TILE_BITS;
             let ty_hi = hi >> REF_TILE_BITS;
             for ty in ty_lo..=ty_hi {
@@ -940,33 +1144,49 @@ impl TiledRefCount {
                 let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
                 let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
                 let base_y = ty << REF_TILE_BITS;
-                let mut newly_set = 0usize;
-                let mut ov_mask: u16 = 0;
-                {
-                    let tile = &mut self.tiles[t];
+                let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+                let tile = &mut self.tiles[t];
+                if tile.max_est < u16::MAX {
+                    tile.max_est += 1;
+                    let prev = tile.col_mask[lx];
+                    let mut new_bits = span_mask & !prev;
+                    tile.col_mask[lx] = prev | span_mask;
+                    for cnt in &mut tile.counts[col_base + y0..=col_base + y1] {
+                        *cnt += 1;
+                    }
+                    self.count += new_bits.count_ones() as usize;
+                    while new_bits != 0 {
+                        let ly = new_bits.trailing_zeros() as i32;
+                        new_bits &= new_bits - 1;
+                        on_zero_to_one(gx, base_y | ly);
+                    }
+                } else {
+                    let mut newly_set = 0usize;
+                    let mut ov_mask: u16 = 0;
                     for ly in y0..=y1 {
-                        let slot = (ly << REF_TILE_BITS) | lx;
+                        let slot = col_base | ly;
                         let old = tile.counts[slot];
                         if old == 0 {
                             tile.counts[slot] = 1;
-                            tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                            tile.col_mask[lx] |= 1u16 << ly;
                             newly_set += 1;
+                            on_zero_to_one(gx, base_y | (ly as i32));
                         } else if old < u16::MAX {
                             tile.counts[slot] = old + 1;
                         } else {
                             ov_mask |= 1u16 << ly;
                         }
                     }
-                }
-                if ov_mask != 0 {
-                    let mut m = ov_mask;
-                    while m != 0 {
-                        let ly = m.trailing_zeros() as i32;
-                        m &= m - 1;
-                        self.inc_overflow(gx, base_y | ly);
+                    if ov_mask != 0 {
+                        let mut m = ov_mask;
+                        while m != 0 {
+                            let ly = m.trailing_zeros() as i32;
+                            m &= m - 1;
+                            self.inc_overflow(gx, base_y | ly);
+                        }
                     }
+                    self.count += newly_set;
                 }
-                self.count += newly_set;
             }
         }
         self.last_key = cur_tkey;
@@ -974,15 +1194,13 @@ impl TiledRefCount {
     }
 
     /// Increment refcount by 1 for every unique set cell (`count > 0`) in `other`.
-    /// Matches `blocked_via_cells_at_rung` + `add_blocked_vias_rung_batch` identically
-    /// with zero sorting or Python/NumPy allocations.
     pub fn merge_set_cells_from(&mut self, other: &TiledRefCount) {
         if other.count == 0 {
             return;
         }
         other.dir.for_each(|tx, ty, idx| {
             let tile = &other.tiles[idx as usize];
-            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) == 0 {
+            if tile.is_empty() {
                 return;
             }
             let t = self.ensure_tile(tx, ty);
@@ -992,17 +1210,21 @@ impl TiledRefCount {
             let mut ov_slots: Vec<usize> = Vec::new();
             {
                 let dst = &mut self.tiles[t];
-                for word_i in 0..4usize {
-                    let mut m = tile.mask[word_i];
-                    let base = word_i << 6;
+                dst.max_est = dst.max_est.saturating_add(1);
+                for lx in 0..16usize {
+                    let mut m = tile.col_mask[lx];
+                    if m == 0 {
+                        continue;
+                    }
+                    let col_base = lx << REF_TILE_BITS;
                     while m != 0 {
-                        let b = m.trailing_zeros() as usize;
+                        let ly = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let slot = base + b;
+                        let slot = col_base | ly;
                         let old = dst.counts[slot];
                         if old == 0 {
                             dst.counts[slot] = 1;
-                            dst.mask[word_i] |= 1u64 << b;
+                            dst.col_mask[lx] |= 1u16 << ly;
                             newly_set += 1;
                         } else if old < u16::MAX {
                             dst.counts[slot] = old + 1;
@@ -1013,8 +1235,8 @@ impl TiledRefCount {
                 }
             }
             for slot in ov_slots {
-                let lx = (slot & REF_TILE_MASK as usize) as i32;
-                let ly = (slot >> REF_TILE_BITS) as i32;
+                let lx = (slot >> REF_TILE_BITS) as i32;
+                let ly = (slot & REF_TILE_MASK as usize) as i32;
                 self.inc_overflow(bx | lx, by | ly);
             }
             self.count += newly_set;
@@ -1022,30 +1244,33 @@ impl TiledRefCount {
     }
 
     /// Clamp every occupied cell (`count > 0`) to refcount 1 and clear overflows.
-    /// Ensures template-cloned per-net via rungs match the cold `copy_via_rung_from`
-    /// 1-ref-per-occupied-cell contract identically.
     pub fn normalize_counts_to_one(&mut self) {
         if self.count == 0 {
             return;
         }
         for tile in &mut self.tiles {
-            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) == 0 {
+            if tile.is_empty() {
+                tile.max_est = 0;
                 continue;
             }
-            for word_i in 0..4usize {
-                let mut m = tile.mask[word_i];
-                let base = word_i << 6;
+            for lx in 0..16usize {
+                let mut m = tile.col_mask[lx];
+                if m == 0 {
+                    continue;
+                }
+                let col_base = lx << REF_TILE_BITS;
                 while m != 0 {
-                    let b = m.trailing_zeros() as usize;
+                    let ly = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    tile.counts[base + b] = 1;
+                    tile.counts[col_base | ly] = 1;
                 }
             }
+            tile.max_est = 1;
         }
         self.overflow_counts.clear();
     }
 
-    /// Decrement vertical column span `(gx, lo..=hi)` in-tile (zero hashing per row).
+    /// Decrement vertical column span `(gx, lo..=hi)` in-tile.
     #[inline]
     pub fn remove_span(&mut self, gx: i32, lo: i32, hi: i32) {
         if hi < lo || self.count == 0 {
@@ -1053,6 +1278,7 @@ impl TiledRefCount {
         }
         let tx = gx >> REF_TILE_BITS;
         let lx = (gx & REF_TILE_MASK) as usize;
+        let col_base = lx << REF_TILE_BITS;
         let ty_lo = lo >> REF_TILE_BITS;
         let ty_hi = hi >> REF_TILE_BITS;
         for ty in ty_lo..=ty_hi {
@@ -1062,19 +1288,40 @@ impl TiledRefCount {
             };
             let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
             let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+            let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+            if (self.tiles[t].col_mask[lx] & span_mask) == 0 {
+                continue;
+            }
             let base_y = ty << REF_TILE_BITS;
             let mut cleared = 0usize;
-            for ly in y0..=y1 {
-                let slot = (ly << REF_TILE_BITS) | lx;
-                let old = self.tiles[t].counts[slot];
-                if old == 1 {
-                    self.tiles[t].counts[slot] = 0;
-                    self.tiles[t].mask[slot >> 6] &= !(1u64 << (slot & 63));
-                    cleared += 1;
-                } else if old > 1 && old < u16::MAX {
-                    self.tiles[t].counts[slot] = old - 1;
-                } else if old == u16::MAX {
-                    self.dec_at_max(t, slot, gx, base_y | (ly as i32));
+            if self.tiles[t].max_est < u16::MAX {
+                let tile = &mut self.tiles[t];
+                let mut clr_mask: u16 = 0;
+                for ly in y0..=y1 {
+                    let c = &mut tile.counts[col_base | ly];
+                    let old = *c;
+                    if old == 1 {
+                        *c = 0;
+                        clr_mask |= 1u16 << ly;
+                        cleared += 1;
+                    } else if old > 1 {
+                        *c = old - 1;
+                    }
+                }
+                tile.col_mask[lx] &= !clr_mask;
+            } else {
+                for ly in y0..=y1 {
+                    let slot = col_base | ly;
+                    let old = self.tiles[t].counts[slot];
+                    if old == 1 {
+                        self.tiles[t].counts[slot] = 0;
+                        self.tiles[t].col_mask[lx] &= !(1u16 << ly);
+                        cleared += 1;
+                    } else if old > 1 && old < u16::MAX {
+                        self.tiles[t].counts[slot] = old - 1;
+                    } else if old == u16::MAX {
+                        self.dec_at_max(t, slot, gx, base_y | (ly as i32));
+                    }
                 }
             }
             self.count -= cleared;
@@ -1090,6 +1337,7 @@ impl TiledRefCount {
         }
         let tx = gx >> REF_TILE_BITS;
         let lx = (gx & REF_TILE_MASK) as usize;
+        let col_base = lx << REF_TILE_BITS;
         let ty_lo = lo >> REF_TILE_BITS;
         let ty_hi = hi >> REF_TILE_BITS;
         for ty in ty_lo..=ty_hi {
@@ -1099,27 +1347,49 @@ impl TiledRefCount {
             };
             let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
             let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+            let span_mask = (((1u32 << (y1 - y0 + 1)) - 1) << y0) as u16;
+            if (self.tiles[t].col_mask[lx] & span_mask) == 0 {
+                continue;
+            }
             let base_y = ty << REF_TILE_BITS;
             let mut cleared = 0usize;
-            for ly in y0..=y1 {
-                let slot = (ly << REF_TILE_BITS) | lx;
-                let old = self.tiles[t].counts[slot];
-                if old == 1 {
-                    self.tiles[t].counts[slot] = 0;
-                    self.tiles[t].mask[slot >> 6] &= !(1u64 << (slot & 63));
-                    cleared += 1;
-                    on_one_to_zero(base_y | (ly as i32));
-                } else if old > 1 && old < u16::MAX {
-                    self.tiles[t].counts[slot] = old - 1;
-                } else if old == u16::MAX {
-                    self.dec_at_max(t, slot, gx, base_y | (ly as i32));
+            if self.tiles[t].max_est < u16::MAX {
+                let tile = &mut self.tiles[t];
+                let mut clr_mask: u16 = 0;
+                for ly in y0..=y1 {
+                    let c = &mut tile.counts[col_base | ly];
+                    let old = *c;
+                    if old == 1 {
+                        *c = 0;
+                        clr_mask |= 1u16 << ly;
+                        cleared += 1;
+                        on_one_to_zero(base_y | (ly as i32));
+                    } else if old > 1 {
+                        *c = old - 1;
+                    }
+                }
+                tile.col_mask[lx] &= !clr_mask;
+            } else {
+                for ly in y0..=y1 {
+                    let slot = col_base | ly;
+                    let old = self.tiles[t].counts[slot];
+                    if old == 1 {
+                        self.tiles[t].counts[slot] = 0;
+                        self.tiles[t].col_mask[lx] &= !(1u16 << ly);
+                        cleared += 1;
+                        on_one_to_zero(base_y | (ly as i32));
+                    } else if old > 1 && old < u16::MAX {
+                        self.tiles[t].counts[slot] = old - 1;
+                    } else if old == u16::MAX {
+                        self.dec_at_max(t, slot, gx, base_y | (ly as i32));
+                    }
                 }
             }
             self.count -= cleared;
         }
     }
 
-    /// Visit every cell with refcount > 0 via 4-word bitmask scan.
+    /// Visit every cell with refcount > 0 via column bitmask scan.
     #[inline]
     pub fn for_each_set<F: FnMut(i32, i32, u64)>(&self, mut f: F) {
         if self.count == 0 {
@@ -1129,15 +1399,18 @@ impl TiledRefCount {
         for (tile, &(tx, ty)) in self.tiles.iter().zip(self.tile_coords.iter()) {
             let base_x = tx << REF_TILE_BITS;
             let base_y = ty << REF_TILE_BITS;
-            for (w_idx, &word0) in tile.mask.iter().enumerate() {
-                let mut w = word0;
-                while w != 0 {
-                    let b = w.trailing_zeros() as usize;
-                    w &= w - 1;
-                    let slot = (w_idx << 6) | b;
-                    let gx = base_x | ((slot & REF_TILE_MASK as usize) as i32);
-                    let gy = base_y | ((slot >> REF_TILE_BITS) as i32);
-                    let raw = tile.counts[slot];
+            for lx in 0..16usize {
+                let mut m = tile.col_mask[lx];
+                if m == 0 {
+                    continue;
+                }
+                let col_base = lx << REF_TILE_BITS;
+                let gx = base_x | (lx as i32);
+                while m != 0 {
+                    let ly = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let gy = base_y | (ly as i32);
+                    let raw = tile.counts[col_base | ly];
                     let cnt = if raw == u16::MAX && has_ov {
                         self.overflow_counts.get(&pack_xy(gx, gy)).copied().unwrap_or(u16::MAX as u64)
                     } else {
@@ -1159,7 +1432,7 @@ impl TiledRefCount {
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
         for (tile, &(tx, ty)) in self.tiles.iter().zip(self.tile_coords.iter()) {
-            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) == 0 {
+            if tile.is_empty() {
                 continue;
             }
             let x0 = tx << REF_TILE_BITS;
@@ -1197,7 +1470,7 @@ impl TiledRefCount {
         let mut new_coords = Vec::with_capacity(self.tile_coords.len());
         let mut new_dir = DenseTileDir::new();
         for (tile, coords) in self.tiles.drain(..).zip(self.tile_coords.drain(..)) {
-            if (tile.mask[0] | tile.mask[1] | tile.mask[2] | tile.mask[3]) != 0 {
+            if !tile.is_empty() {
                 let idx = new_tiles.len() as u32;
                 new_dir.insert(coords.0, coords.1, idx);
                 new_tiles.push(tile);
@@ -1281,6 +1554,63 @@ impl BlockedBitmap {
         let bits: usize = self.bits.iter().map(|w| w.count_ones() as usize).sum();
         let ov: usize = self.overflow.iter().map(|s| s.len()).sum();
         bits + ov
+    }
+
+    /// True when the layer has zero blocked cells in both dense storage and overflow.
+    #[inline]
+    fn is_layer_empty(&self, layer: usize) -> bool {
+        self.width == 0 && self.overflow.get(layer).map_or(true, |o| o.is_empty())
+    }
+
+    /// Extract a 9-bit 3x3 mask around `(cx, cy)` on `layer` in one shot when
+    /// `[cx-1..=cx+1] x [cy-1..=cy+1]` lies strictly inside dense storage.
+    /// Bit layout: `bit = (dy + 1) * 3 + (dx + 1)` for `dx, dy in {-1, 0, 1}`.
+    /// Returns `Some(0)` if the layer is completely empty.
+    #[inline]
+    fn mask_3x3(&self, cx: i32, cy: i32, layer: usize) -> Option<u16> {
+        if self.width == 0 {
+            return if self.overflow[layer].is_empty() {
+                Some(0)
+            } else {
+                None
+            };
+        }
+        let dx = (cx as i64) - (self.min_x as i64);
+        let dy = (cy as i64) - (self.min_y as i64);
+        if dx < 1 || dx + 1 >= self.width as i64 || dy < 1 || dy + 1 >= self.height as i64 {
+            return None;
+        }
+        let dx_u = dx as usize;
+        let dy_u = dy as usize;
+        let rw = self.row_words;
+        let row_mid = layer * self.words_per_layer + dy_u * rw;
+        let row_up = row_mid - rw;
+        let row_dn = row_mid + rw;
+        let w = dx_u >> 6;
+        let b = dx_u & 63;
+        let (m0, m1, m2) = if b >= 1 && b <= 62 {
+            let sh = b - 1;
+            (
+                ((self.bits[row_up + w] >> sh) & 7) as u16,
+                ((self.bits[row_mid + w] >> sh) & 7) as u16,
+                ((self.bits[row_dn + w] >> sh) & 7) as u16,
+            )
+        } else if b == 0 {
+            let wm = w - 1;
+            (
+                ((((self.bits[row_up + wm] >> 63) & 1) | ((self.bits[row_up + w] & 3) << 1))) as u16,
+                ((((self.bits[row_mid + wm] >> 63) & 1) | ((self.bits[row_mid + w] & 3) << 1))) as u16,
+                ((((self.bits[row_dn + wm] >> 63) & 1) | ((self.bits[row_dn + w] & 3) << 1))) as u16,
+            )
+        } else {
+            let wp = w + 1;
+            (
+                ((((self.bits[row_up + w] >> 62) & 3) | ((self.bits[row_up + wp] & 1) << 2))) as u16,
+                ((((self.bits[row_mid + w] >> 62) & 3) | ((self.bits[row_mid + wp] & 1) << 2))) as u16,
+                ((((self.bits[row_dn + w] >> 62) & 3) | ((self.bits[row_dn + wp] & 1) << 2))) as u16,
+            )
+        };
+        Some(m0 | (m1 << 3) | (m2 << 6))
     }
 
     /// Hot-path test: is the cell's blocked bit set?
@@ -2569,12 +2899,13 @@ impl GridObstacleMap {
                             cur_tidx = ti as u32;
                             ti
                         };
-                        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+                        let (lx, ly, slot) = TiledRefCount::slot_of(gx, gy);
                         let tile = &mut rc.tiles[t];
+                        tile.max_est = tile.max_est.saturating_add(1);
                         let old = tile.counts[slot];
                         let newly_blocked = if old == 0 {
                             tile.counts[slot] = 1;
-                            tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                            tile.col_mask[lx] |= 1u16 << ly;
                             rc.count += 1;
                             true
                         } else if old < u16::MAX {
@@ -2695,12 +3026,13 @@ impl GridObstacleMap {
                             last_t = ti;
                             ti
                         };
-                        let slot = (((gy & REF_TILE_MASK) << REF_TILE_BITS) | (gx & REF_TILE_MASK)) as usize;
+                        let (lx, ly, slot) = TiledRefCount::slot_of(gx, gy);
                         let tile = &mut rc.tiles[t];
+                        tile.max_est = tile.max_est.saturating_add(1);
                         let old = tile.counts[slot];
                         let newly_blocked = if old == 0 {
                             tile.counts[slot] = 1;
-                            tile.mask[slot >> 6] |= 1u64 << (slot & 63);
+                            tile.col_mask[lx] |= 1u16 << ly;
                             rc.count += 1;
                             true
                         } else if old < u16::MAX {
@@ -4606,6 +4938,28 @@ impl GridObstacleMap {
         false
     }
 
+    /// Fast O(area) check for whether ANY cell in `[x0..=x1] x [y0..=y1]` has
+    /// `!is_via_blocked(gx, gy)`. Used by `plane_pad_tap.try_tap_pad` to skip
+    /// eager `build_routing_obstacle_map` builds when no via site exists.
+    pub fn has_unblocked_via_in_rect(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        if x0 > x1 || y0 > y1 {
+            return false;
+        }
+        let w = (x1 as i64) - (x0 as i64) + 1;
+        let h = (y1 as i64) - (y0 as i64) + 1;
+        if w.saturating_mul(h) > 1_000_000 {
+            return true;
+        }
+        for gx in x0..=x1 {
+            for gy in y0..=y1 {
+                if !self.is_via_blocked(gx, gy) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// All open (non-via-blocked) cells within Chebyshev `radius` of (cx, cy),
     /// excluding the center, returned nearest-first (by squared Euclidean
     /// distance). Lets the Python via-site search (`find_via_position`) replace
@@ -5349,9 +5703,9 @@ impl GridObstacleMap {
                     // Huge single miss: serve from scratch without poisoning TLS arena.
                     return Ok(&self.scratch);
                 }
-                if self.arena.len().saturating_add(self.scratch.len()) >= 1_000_000
-                    || self.arena.capacity() > 2_000_000
-                    || self.map.len() >= 131_072
+                if self.arena.len().saturating_add(self.scratch.len()) >= 4_000_000
+                    || self.arena.capacity() > 8_000_000
+                    || self.map.len() >= 524_288
                 {
                     self.map = FxHashMap::default();
                     self.arena = Vec::with_capacity(65536);
@@ -5384,32 +5738,21 @@ impl GridObstacleMap {
                     )?;
                     let bc = &mut self.blocked_cells[li];
                     let layer_base = li * bm_wpl;
-                    for &[gx, lo, hi] in spans {
+                    bc.add_spans_triples_notify(spans, |gx, gy| {
                         let dx = gx.wrapping_sub(bm_min_x) as u32;
-                        let dlo = lo.wrapping_sub(bm_min_y) as u32;
-                        let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                        if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
-                            let col_base = layer_base + ((dx as usize) >> 6);
-                            let bit = 1u64 << (dx & 63);
-                            let bits = bm.bits.as_mut_slice();
-                            bc.add_span_notify(gx, lo, hi, |gy| {
-                                let dy = gy.wrapping_sub(bm_min_y) as usize;
-                                bits[col_base + dy * bm_rw] |= bit;
-                            });
+                        let dy = gy.wrapping_sub(bm_min_y) as u32;
+                        if has_dense && dx < bm_w && dy < bm_h {
+                            let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
+                            bm.bits[idx] |= 1u64 << (dx & 63);
                         } else {
-                            bc.add_span_notify(gx, lo, hi, |gy| {
-                                bm.set_fast(gx, gy, li);
-                            });
+                            bm.set_fast(gx, gy, li);
                         }
-                    }
+                    });
                 }
                 let vspans = cache.get_or_compute(
                     w.x1, w.y1, w.x2, w.y2, w.vb, grid_step, tie_eps,
                 )?;
-                let bv = &mut self.blocked_vias;
-                for &[gx, lo, hi] in vspans {
-                    bv.add_span(gx, lo, hi);
-                }
+                self.blocked_vias.add_spans_triples(vspans);
             }
             cache.trim_scratch();
             Ok(())
@@ -5878,6 +6221,31 @@ impl GridObstacleMap {
             .and_then(|m| m.tile_slice(tx, ty))
     }
 
+    /// Hoisted 3x3 raw blocked bitmask (`blocked_bitmap | static_blocked_bitmap`)
+    /// around `(cx, cy)` on `layer`, or `None` if either bitmap crosses a dense boundary.
+    #[inline]
+    pub(crate) fn hoist_blocked_3x3(&self, cx: i32, cy: i32, layer: usize) -> Option<u16> {
+        let m_dyn = self.blocked_bitmap.mask_3x3(cx, cy, layer)?;
+        if self.static_blocked_bitmap.is_layer_empty(layer) {
+            return Some(m_dyn);
+        }
+        let m_stat = self.static_blocked_bitmap.mask_3x3(cx, cy, layer)?;
+        Some(m_dyn | m_stat)
+    }
+
+    /// True if `(cx, cy)` is within 1 grid cell of any BGA exclusion zone.
+    #[inline]
+    pub(crate) fn is_near_bga_zone(&self, cx: i32, cy: i32) -> bool {
+        let cx64 = cx as i64;
+        let cy64 = cy as i64;
+        self.bga_zones.iter().any(|&(min_gx, min_gy, max_gx, max_gy)| {
+            cx64 >= (min_gx as i64) - 1
+                && cx64 <= (max_gx as i64) + 1
+                && cy64 >= (min_gy as i64) - 1
+                && cy64 <= (max_gy as i64) + 1
+        })
+    }
+
     #[inline]
     pub(crate) fn is_blocked_hoisted(
         &self,
@@ -6312,6 +6680,71 @@ impl DilatedObstacleView {
     fn point_blocked_r(&mut self, obs: &GridObstacleMap, gx: i32, gy: i32, layer: usize, stencil_idx: usize) -> bool {
         let idx = self.get_or_build_dilated_tile(obs, gx >> 6, gy >> 6, layer, stencil_idx);
         (self.dil_tiles[idx as usize][(gy & 63) as usize] >> (gx & 63)) & 1 != 0
+    }
+
+    /// Hoist dilated tile lookup and current-point block check once per popped
+    /// node when `all_in_node_tile` holds (`cx & 63 in 1..=62`, `cy & 63 in 1..=62`).
+    /// Returns `(dil_tile_idx, cur_pt_blocked, diag_extra_m)`.
+    #[inline]
+    pub(crate) fn hoist_tile_step(
+        &mut self,
+        obs: &GridObstacleMap,
+        cx: i32,
+        cy: i32,
+        layer: usize,
+        r: f64,
+    ) -> (usize, bool, Option<i32>) {
+        let s_idx = self.get_stencil_idx(r);
+        let didx = self.get_or_build_dilated_tile(obs, cx >> 6, cy >> 6, layer, s_idx) as usize;
+        let cur_blocked = (self.dil_tiles[didx][(cy & 63) as usize] >> (cx & 63)) & 1 != 0;
+        let diag_extra_m = self.stencils[s_idx].diag_extra_m;
+        (didx, cur_blocked, diag_extra_m)
+    }
+
+    /// Fast in-tile unit-step check paired with `hoist_tile_step`.
+    /// Caller guarantees `(cx, cy)` and `(cx+dx, cy+dy)` lie in tile `didx` and `|dx|<=1, |dy|<=1`.
+    #[inline]
+    pub(crate) fn segment_blocked_hoisted(
+        &mut self,
+        obs: &GridObstacleMap,
+        didx: usize,
+        cur_pt_blocked: bool,
+        diag_extra_m: Option<i32>,
+        cx: i32,
+        cy: i32,
+        dx: i32,
+        dy: i32,
+        layer: usize,
+        r: f64,
+    ) -> bool {
+        if cur_pt_blocked {
+            return true;
+        }
+        let nlx = (cx & 63) + dx;
+        let nly = (cy & 63) + dy;
+        if (self.dil_tiles[didx][nly as usize] >> nlx) & 1 != 0 {
+            return true;
+        }
+        if dx != 0 && dy != 0 {
+            if let Some(m) = diag_extra_m {
+                let p1 = cx.checked_add((1 + m) * dx).zip(cy.checked_sub(m * dy));
+                let p2 = cx.checked_sub(m * dx).zip(cy.checked_add((1 + m) * dy));
+                if let Some((x1, y1)) = p1 {
+                    if self.is_raw_blocked(obs, x1, y1, layer) {
+                        return true;
+                    }
+                }
+                if let Some((x2, y2)) = p2 {
+                    if self.is_raw_blocked(obs, x2, y2, layer) {
+                        return true;
+                    }
+                }
+                if p1.is_none() || p2.is_none() {
+                    return obs.segment_blocked(cx, cy, cx + dx, cy + dy, layer, r);
+                }
+            }
+        }
+        false
     }
 
     /// Exact unit-step / point `segment_blocked` query (bit-for-bit identical

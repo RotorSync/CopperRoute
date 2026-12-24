@@ -13,6 +13,7 @@ use std::collections::HashMap;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;  // v0.17.3: return freed pages to OS
 
 mod types;
+mod fill_kernels;
 mod geometry_kernels;
 mod clearance_index;
 mod sexpr_fast;
@@ -2408,6 +2409,12 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::point_segment_distances, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::poly_keepout_cells, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::component_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_carve_segments, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_and_fine, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_spread_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_label_components, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_find_round_pinch_bridges, m)?)?;
     m.add_function(wrap_pyfunction!(plan_search::plan_search, m)?)?;
     m.add_function(wrap_pyfunction!(lattice_route::lattice_route, m)?)?;
     m.add_function(wrap_pyfunction!(cage::cage_test, m)?)?;
