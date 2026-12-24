@@ -2136,6 +2136,7 @@ def _soft_joint_pairs(segs, vias, pads):
 
     from net_queries import expand_pad_layers as _sjp_expand_pl
     from connectivity import COINCIDENCE_TOL as _SJP_TOL
+    from kicad_parser import pad_is_plated_through
 
     deg = defaultdict(int)
     _seg_layers = set()
@@ -2154,7 +2155,10 @@ def _soft_joint_pairs(segs, vias, pads):
     for p in (pads or ()):
         if getattr(p, 'pad_type', '') == 'np_thru_hole':
             continue
-        _pl = frozenset(_sjp_expand_pl(list(getattr(p, 'layers', None) or ()), _seg_layers_list))
+        if pad_is_plated_through(p):
+            _pl = frozenset(_seg_layers_list)
+        else:
+            _pl = frozenset(_sjp_expand_pl(list(getattr(p, 'layers', None) or ()), _seg_layers_list))
         if not _pl:
             continue
         _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(p)
@@ -2997,12 +3001,16 @@ class StrictRemovalModel:
         # Pre-index pads, vias, and base degree-1 state once for incremental
         # soft-joint checking in trial() (bit-exact to _soft_joint_pairs(kept) - _soft_base).
         from net_queries import expand_pad_layers as _sj_expand_pl
+        from kicad_parser import pad_is_plated_through
         _sj_layers = list({s.layer for s in self.segs})
         self._sj_pmeta = []
         for _p in (self.pads or ()):
             if getattr(_p, 'pad_type', '') == 'np_thru_hole':
                 continue
-            _pl = frozenset(_sj_expand_pl(list(getattr(_p, 'layers', None) or ()), _sj_layers))
+            if pad_is_plated_through(_p):
+                _pl = frozenset(_sj_layers)
+            else:
+                _pl = frozenset(_sj_expand_pl(list(getattr(_p, 'layers', None) or ()), _sj_layers))
             if not _pl:
                 continue
             _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
@@ -3422,15 +3430,17 @@ class StrictRemovalModel:
         (or one carrying a pass-through via)."""
         from collections import defaultdict
         from net_queries import expand_pad_layers
+        from connectivity import COINCIDENCE_TOL as _U_TOL
+        from kicad_parser import pad_is_plated_through
         _cu = self.copper_layers
         _pads_by_layer = defaultdict(list)
         for _p in self.pads:
-            _px, _py = _p.global_x, _p.global_y
-            _has_poly = bool(getattr(_p, 'polygons', None) or getattr(_p, 'trapezoid_polygons', None))
-            _pr = (float('inf') if _has_poly
-                   else max(_p.size_x, _p.size_y, getattr(_p, 'drill', 0.0) or 0.0) * 0.75 + 0.15)
-            _pl = expand_pad_layers(_p.layers, _cu)
-            _ent = (_px, _py, _pr, _p)
+            if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
+            _pl = (list(_cu) if pad_is_plated_through(_p)
+                   else expand_pad_layers(list(getattr(_p, 'layers', None) or ()), _cu))
+            _ent = (_bx0, _by0, _bx1, _by1, _p)
             for _l in _pl:
                 _pads_by_layer[_l].append(_ent)
         _vias_by_layer = defaultdict(list)
@@ -3449,9 +3459,9 @@ class StrictRemovalModel:
             layer, x, y = n
             half = max((self.segs[k].width or 0) for k in idxs) / 2
             _hit_pad = False
-            for _px, _py, _pr, _p in _pads_by_layer.get(layer, ()):
-                _lim = _pr + half
-                if abs(x - _px) <= _lim and abs(y - _py) <= _lim:
+            _plim = (half if half > _U_TOL else _U_TOL) + 1e-4
+            for _bx0, _by0, _bx1, _by1, _p in _pads_by_layer.get(layer, ()):
+                if _bx0 - _plim <= x <= _bx1 + _plim and _by0 - _plim <= y <= _by1 + _plim:
                     if endpoint_reaches_pad(x, y, half, (layer,), _p):
                         _hit_pad = True
                         break

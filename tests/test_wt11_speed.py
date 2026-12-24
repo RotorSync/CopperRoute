@@ -465,5 +465,154 @@ class TestInterleaveAndTemplateAdmission(unittest.TestCase):
         self.assertTrue(m2.is_blocked(10, 50, 0))
 
 
+
+
+class TestCodexR1RegressionGuards(unittest.TestCase):
+    def test_strict_removal_offset_hole_and_unflashed_pth_inner_layer(self):
+        import pcb_modification as pm
+        from unittest.mock import patch
+
+        # (a) Offset drill (hole_x=1.0, size_x=0.8) + layers=[F.Cu, B.Cu] plated TH:
+        #     _pad_copper_bbox must cover the offset drill barrel (bx1 >= 1.25), AND both
+        #     StrictRemovalModel._sj_pmeta and units() must index plated TH on ALL copper
+        #     layers (including unflashed In1.Cu) so endpoint_reaches_pad is NEVER falsely skipped.
+        p_narrow = Pad(
+            component_ref="U1", pad_number="1",
+            global_x=0.0, global_y=0.0, local_x=0.0, local_y=0.0,
+            size_x=0.8, size_y=0.8, shape="oval", pad_type="thru_hole",
+            layers=["F.Cu", "B.Cu"], net_id=1, net_name="N1", drill=0.5,
+        )
+        p_narrow.hole_x = 1.0  # old _pr = 0.8*0.75+0.15 = 0.75 < 1.0!
+        bx0, by0, bx1, by1 = pm._pad_copper_bbox(p_narrow)
+        self.assertGreaterEqual(bx1, 1.24, f"_pad_copper_bbox missed offset drill: {(bx0, by0, bx1, by1)}")
+
+        # (b) Realistic KiCad unflashed-inner-layer offset-hole PTH (layers=[*.Cu],
+        #     unconnected_layer_mode=remove_except_start_end) + backup route on F.Cu.
+        p_off = Pad(
+            component_ref="U1", pad_number="1",
+            global_x=0.0, global_y=0.0, local_x=0.0, local_y=0.0,
+            size_x=2.6, size_y=0.8, shape="oval", pad_type="thru_hole",
+            layers=["*.Cu"], net_id=1, net_name="N1", drill=0.5,
+        )
+        p_off.hole_x = 1.0
+        p_off.unconnected_layer_mode = "remove_except_start_end"
+        p_end = Pad(
+            component_ref="U1", pad_number="2",
+            global_x=5.0, global_y=0.0, local_x=0.0, local_y=0.0,
+            size_x=1.0, size_y=1.0, shape="circle", pad_type="thru_hole",
+            layers=["*.Cu"], net_id=1, net_name="N1", drill=0.5,
+        )
+        segs = [
+            Segment(-1.0, 0.0, 1.0, 0.0, 0.2, "In1.Cu", 1),
+            Segment(1.0, 0.0, 5.0, 0.0, 0.2, "In1.Cu", 1),
+            Segment(0.0, 0.0, 5.0, 0.0, 0.2, "F.Cu", 1),
+            Segment(1.05, 0.0, 1.05, 2.0, 0.3, "In1.Cu", 1),
+            Segment(1.05, 2.0, 5.0, 2.0, 0.3, "In1.Cu", 1),
+            Segment(5.0, 2.0, 5.0, 0.0, 0.3, "In1.Cu", 1),
+        ]
+        cu = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+        m = pm.StrictRemovalModel(1, segs, [], [p_off, p_end], cu, frozenset(), frozenset())
+        self.assertTrue(m.valid)
+        multi_units = [u.segs for u in m.units() if len(u.segs) > 1]
+        for us in multi_units:
+            self.assertFalse(0 in us and 1 in us,
+                             f"Chained across unflashed offset-hole PTH barrel: {us}")
+        for i in range(len(segs)):
+            E = frozenset([i])
+            fast = m._has_new_soft_joint(E, frozenset())
+            kept = [s for k, s in enumerate(segs) if k not in E]
+            slow = bool(pm._soft_joint_pairs(kept, [], [p_off, p_end]) - m._soft_base)
+            self.assertEqual(fast, slow, f"unflashed offset-hole soft-joint mismatch E={E}")
+
+        # (c) Directly prove neither units() nor _sj_pad_anchored pre-filters out
+        #     p_narrow (size_x=0.8, hole_x=1.0, layers=[F.Cu, B.Cu]) on In1.Cu:
+        _orig_erp = pm.endpoint_reaches_pad
+        def _barrel_erp(x, y, r, layers, pad, *a, **kw):
+            if pad is p_narrow and "In1.Cu" in layers and abs(x - 1.0) <= 0.35 + r and abs(y) <= 0.35 + r:
+                return {"In1.Cu"}
+            return _orig_erp(x, y, r, layers, pad, *a, **kw)
+
+        with patch.object(pm, "endpoint_reaches_pad", side_effect=_barrel_erp):
+            m2 = pm.StrictRemovalModel(1, segs, [], [p_narrow, p_end], cu, frozenset(), frozenset())
+            self.assertTrue(m2.valid)
+            # p_narrow must be indexed on In1.Cu in _sj_pmeta
+            self.assertTrue(
+                any(pe[0] is p_narrow and "In1.Cu" in pe[5] for pe in m2._sj_pmeta),
+                "p_narrow missing In1.Cu in _sj_pmeta",
+            )
+            # units() must NOT chain segs 0 & 1 across (In1.Cu, 1.0, 0.0)
+            for us in [u.segs for u in m2.units() if len(u.segs) > 1]:
+                self.assertFalse(0 in us and 1 in us,
+                                 f"units() prefilter falsely skipped offset-hole unflashed PTH: {us}")
+            # _sj_pad_anchored must reach p_narrow at (1.0, 0.0) on In1.Cu
+            self.assertTrue(m2._sj_pad_anchored(1.0, 0.0, "In1.Cu", 0.2))
+
+    def test_fill_find_round_pinch_bridges_validation_and_bounds(self):
+        empty_r = np.zeros((0, 7), dtype=np.float64)
+        empty_s = np.zeros((0, 6), dtype=np.float64)
+        # Negative segment radius -> ValueError
+        bad_seg_r = np.array([[0.0, 0.0, 1.0, 0.0, 1.0, -0.1]], dtype=np.float64)
+        with self.assertRaises(ValueError):
+            gr.fill_find_round_pinch_bridges(bad_seg_r, empty_r, 0.1, 0.2, 0.5, 0.0)
+        # Negative rect hx / hy / r -> ValueError
+        for bad_row in (
+            [0.0, 0.0, -0.5, 0.5, 1.0, 0.0, 0.1],
+            [0.0, 0.0, 0.5, -0.5, 1.0, 0.0, 0.1],
+            [0.0, 0.0, 0.5, 0.5, 1.0, 0.0, -0.1],
+        ):
+            bad_rect = np.array([bad_row], dtype=np.float64)
+            with self.assertRaises(ValueError):
+                gr.fill_find_round_pinch_bridges(empty_s, bad_rect, 0.1, 0.2, 0.5, 0.0)
+        # Extreme finite coords (1e12) -> ValueError (no i32 wrap/panic)
+        huge_coord = np.array([
+            [1e12, 0.0, 1e12 + 1.0, 0.0, 1.0, 0.2],
+            [1e12, 0.5, 1e12 + 1.0, 0.5, 1.0, 0.2],
+        ], dtype=np.float64)
+        with self.assertRaises(ValueError):
+            gr.fill_find_round_pinch_bridges(huge_coord, empty_r, 0.1, 0.2, 0.5, 0.0)
+        # Giant carve radius spanning millions of 1mm cells -> ValueError (no OOM)
+        giant_r = np.array([
+            [0.0, 0.0, 1.0, 0.0, 1.0, 0.2],
+            [0.0, 0.65, 1.0, 0.65, 1.0, 0.2],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 1e6],
+        ], dtype=np.float64)
+        with self.assertRaises(ValueError):
+            gr.fill_find_round_pinch_bridges(giant_r, empty_r, 0.1, 0.2, 0.5, 0.0)
+
+    def test_base_map_cheap_seen_separates_1for1_ripup_by_copper_epoch(self):
+        import obstacle_map as om
+        om._BASE_MAP_SEEN_KEYS.clear()
+        om._BASE_MAP_CHEAP_SEEN.clear()
+        om._BASE_MAP_TEMPLATE_CACHE.clear()
+        bi = BoardInfo(
+            board_bounds=(0.0, 0.0, 20.0, 20.0),
+            layers={0: "F.Cu", 2: "B.Cu"},
+            copper_layers=["F.Cu", "B.Cu"],
+        )
+        pads_by_net = {
+            nid: [Pad(
+                component_ref=f"U{nid}", pad_number="1",
+                global_x=float(nid), global_y=5.0, local_x=0.0, local_y=0.0,
+                size_x=0.6, size_y=0.6, shape="circle", pad_type="smd",
+                layers=["F.Cu"], net_id=nid, net_name=f"N{nid}", drill=0.0,
+            )]
+            for nid in range(1, 16)
+        }
+        pcb = PCBData(
+            board_info=bi, nets={}, footprints={}, pads_by_net=pads_by_net,
+            segments=[Segment(1.0, 10.0, 15.0, 10.0, 0.2, "F.Cu", 2)],
+            vias=[], zones=[],
+        )
+        pcb._copper_epoch = 1
+        cfg = GridRouteConfig(grid_step=0.1, layers=["F.Cu", "B.Cu"], clearance=0.2, track_width=0.2)
+        om.build_base_obstacle_map(pcb, cfg, [1])
+        self.assertEqual(len(om._BASE_MAP_TEMPLATE_CACHE), 0)
+        # 1-for-1 rip-up swap: same len(segments), bumped _copper_epoch -> still 1st touch!
+        pcb.segments = [Segment(1.0, 12.0, 15.0, 12.0, 0.2, "F.Cu", 2)]
+        pcb._copper_epoch = 2
+        om.build_base_obstacle_map(pcb, cfg, [1])
+        self.assertEqual(len(om._BASE_MAP_TEMPLATE_CACHE), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -921,12 +921,17 @@ fn label_components_core_ds(
     ny: usize,
     eight: bool,
     downsample: usize,
-) -> (Vec<i32>, usize, usize, usize) {
+) -> Result<(Vec<i32>, usize, usize, usize), &'static str> {
+    if nx > i32::MAX as usize || ny >= i32::MAX as usize {
+        return Err("fill_label_components: dimensions exceed i32::MAX");
+    }
     let out_nx = nx / downsample;
     let out_ny = ny / downsample;
-    let out_len = out_nx * out_ny;
+    let out_len = out_nx
+        .checked_mul(out_ny)
+        .ok_or("fill_label_components: output size overflow")?;
     if nx == 0 || ny == 0 {
-        return (Vec::new(), out_nx, out_ny, 0);
+        return Ok((Vec::new(), out_nx, out_ny, 0));
     }
 
     let mut runs: Vec<CclRun> = Vec::with_capacity(nx * 8);
@@ -972,7 +977,8 @@ fn label_components_core_ds(
                 k += 1;
             }
             if lbl == 0 {
-                let new_id = parent.len() as u32;
+                let new_id = u32::try_from(parent.len())
+                    .map_err(|_| "fill_label_components: label table overflow")?;
                 parent.push(new_id);
                 lbl = new_id;
             }
@@ -988,7 +994,7 @@ fn label_components_core_ds(
     }
 
     if runs.is_empty() {
-        return (vec![0i32; out_len], out_nx, out_ny, 0);
+        return Ok((vec![0i32; out_len], out_nx, out_ny, 0));
     }
 
     let mut remap = vec![0i32; parent.len()];
@@ -997,7 +1003,9 @@ fn label_components_core_ds(
         let root = uf_find(&mut parent, r.lbl) as usize;
         let mut mapped = remap[root];
         if mapped == 0 {
-            next_id += 1;
+            next_id = next_id
+                .checked_add(1)
+                .ok_or("fill_label_components: component count overflow")?;
             mapped = next_id;
             remap[root] = mapped;
         }
@@ -1026,12 +1034,12 @@ fn label_components_core_ds(
         }
     }
 
-    (out, out_nx, out_ny, next_id as usize)
+    Ok((out, out_nx, out_ny, next_id as usize))
 }
 
 #[cfg(test)]
 fn label_components_core(src: &[u8], nx: usize, ny: usize, eight: bool) -> (Vec<i32>, usize) {
-    let (out, _, _, n) = label_components_core_ds(src, nx, ny, eight, 1);
+    let (out, _, _, n) = label_components_core_ds(src, nx, ny, eight, 1).unwrap();
     (out, n)
 }
 
@@ -1074,7 +1082,8 @@ pub fn fill_label_components<'py>(
         return Ok((arr.into_pyarray(py), 0));
     }
     let src = unsafe { std::slice::from_raw_parts((*m_typed.as_array_ptr()).data as *const u8, len) };
-    let (out, out_nx, out_ny, n_comp) = label_components_core_ds(src, nx, ny, eight, downsample);
+    let (out, out_nx, out_ny, n_comp) = label_components_core_ds(src, nx, ny, eight, downsample)
+        .map_err(PyValueError::new_err)?;
     let arr = Array2::from_shape_vec((out_nx, out_ny), out)
         .map_err(|_| PyValueError::new_err("shape error"))?;
     Ok((arr.into_pyarray(py), n_comp))
@@ -1158,6 +1167,21 @@ pub fn fill_find_round_pinch_bridges(
     pinch_reach: f64,
     arc_surplus: f64,
 ) -> PyResult<Vec<(f64, f64, f64, f64, f64)>> {
+    const MAX_COORD_ABS: f64 = 1e9;
+    const MAX_GRID_COORD: f64 = 1e12;
+    const MAX_CELLS_PER_ITEM: i128 = 262_144;
+    const MAX_TOTAL_INDEX_INSERTS: usize = 8_000_000;
+
+    #[inline]
+    fn checked_grid_floor(v: f64) -> PyResult<i64> {
+        if !v.is_finite() || v.abs() > MAX_GRID_COORD {
+            return Err(PyValueError::new_err(
+                "fill_find_round_pinch_bridges: grid coordinate out of range",
+            ));
+        }
+        Ok(v.floor() as i64)
+    }
+
     if !er.is_finite()
         || !pinch_band.is_finite()
         || !pinch_reach.is_finite()
@@ -1165,6 +1189,10 @@ pub fn fill_find_round_pinch_bridges(
         || er < 0.0
         || pinch_band < 0.0
         || pinch_reach <= 0.0
+        || er > MAX_COORD_ABS
+        || pinch_band > MAX_COORD_ABS
+        || pinch_reach > MAX_COORD_ABS
+        || arc_surplus.abs() > MAX_COORD_ABS
     {
         return Err(PyValueError::new_err(
             "fill_find_round_pinch_bridges: invalid scalar parameter",
@@ -1172,6 +1200,35 @@ pub fn fill_find_round_pinch_bridges(
     }
     let seg_vec = extract_f64_2d_vec(py, seg_carves, "seg_carves", 6)?;
     let rect_vec = extract_f64_2d_vec(py, rect_carves, "rect_carves", 7)?;
+
+    for row in seg_vec.chunks_exact(6) {
+        if row[5] < 0.0
+            || row[0].abs() > MAX_COORD_ABS
+            || row[1].abs() > MAX_COORD_ABS
+            || row[2].abs() > MAX_COORD_ABS
+            || row[3].abs() > MAX_COORD_ABS
+            || row[5] > MAX_COORD_ABS
+        {
+            return Err(PyValueError::new_err(
+                "fill_find_round_pinch_bridges: invalid segment carve coordinate or radius",
+            ));
+        }
+    }
+    for row in rect_vec.chunks_exact(7) {
+        if row[2] < 0.0
+            || row[3] < 0.0
+            || row[6] < 0.0
+            || row[0].abs() > MAX_COORD_ABS
+            || row[1].abs() > MAX_COORD_ABS
+            || row[2] > MAX_COORD_ABS
+            || row[3] > MAX_COORD_ABS
+            || row[6] > MAX_COORD_ABS
+        {
+            return Err(PyValueError::new_err(
+                "fill_find_round_pinch_bridges: invalid rect carve coordinate, halfsize, or radius",
+            ));
+        }
+    }
 
     let mut discs: FxHashMap<(i64, i64), (f64, f64, f64)> = FxHashMap::default();
     let mut disc_order: Vec<(i64, i64)> = Vec::new();
@@ -1230,15 +1287,15 @@ pub fn fill_find_round_pinch_bridges(
 
     let g_cell = (2.0 * rcut + pinch_band).max(1e-6);
     let inv_g = 1.0 / g_cell;
-    let mut grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    let mut grid: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
     let mut big: Vec<usize> = Vec::new();
     for n in 0..n_discs {
         if rad[n] > rcut {
             big.push(n);
         } else {
             let (x, y) = keys_xy[n];
-            let gx = (x * inv_g).floor() as i32;
-            let gy = (y * inv_g).floor() as i32;
+            let gx = checked_grid_floor(x * inv_g)?;
+            let gy = checked_grid_floor(y * inv_g)?;
             grid.entry((gx, gy)).or_default().push(n);
         }
     }
@@ -1270,12 +1327,14 @@ pub fn fill_find_round_pinch_bridges(
     };
 
     for (&(gx, gy), members) in &grid {
-        for &(dx, dy) in &[(0, 0), (1, -1), (1, 0), (1, 1), (0, 1)] {
-            if let Some(others) = grid.get(&(gx + dx, gy + dy)) {
-                for &a in members {
-                    for &b in others {
-                        if (dx, dy) != (0, 0) || b > a {
-                            push_pair(a, b);
+        for &(dx, dy) in &[(0i64, 0i64), (1, -1), (1, 0), (1, 1), (0, 1)] {
+            if let (Some(nx), Some(ny)) = (gx.checked_add(dx), gy.checked_add(dy)) {
+                if let Some(others) = grid.get(&(nx, ny)) {
+                    for &a in members {
+                        for &b in others {
+                            if (dx, dy) != (0, 0) || b > a {
+                                push_pair(a, b);
+                            }
                         }
                     }
                 }
@@ -1285,39 +1344,74 @@ pub fn fill_find_round_pinch_bridges(
 
     let gb_cell = (2.0 * rmax + pinch_band).max(1e-6);
     let inv_gb = 1.0 / gb_cell;
-    let mut bgrid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+    let mut bgrid: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
     for (j, &b) in big.iter().enumerate() {
         let (x, y) = keys_xy[b];
-        bgrid
-            .entry(((x * inv_gb).floor() as i32, (y * inv_gb).floor() as i32))
-            .or_default()
-            .push(j);
+        let bx = checked_grid_floor(x * inv_gb)?;
+        let by = checked_grid_floor(y * inv_gb)?;
+        bgrid.entry((bx, by)).or_default().push(j);
     }
     for (i, &a) in big.iter().enumerate() {
         let (xa, ya) = keys_xy[a];
-        let k = ((rad[a] + rcut + pinch_band) * inv_g).ceil() as i32;
-        let gx = (xa * inv_g).floor() as i32;
-        let gy = (ya * inv_g).floor() as i32;
-        for ix in (gx - k)..=(gx + k) {
-            for iy in (gy - k)..=(gy + k) {
-                if let Some(bucket) = grid.get(&(ix, iy)) {
+        let k_f = ((rad[a] + rcut + pinch_band) * inv_g).ceil();
+        let gx = checked_grid_floor(xa * inv_g)?;
+        let gy = checked_grid_floor(ya * inv_g)?;
+        let side_cells = if k_f.is_finite() && k_f >= 0.0 && k_f <= 1024.0 {
+            let k = k_f as i64;
+            let side = (2 * k + 1) as usize;
+            if side.saturating_mul(side) <= grid.len() {
+                Some(k)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(k) = side_cells {
+            if let (Some(ix0), Some(ix1), Some(iy0), Some(iy1)) = (
+                gx.checked_sub(k),
+                gx.checked_add(k),
+                gy.checked_sub(k),
+                gy.checked_add(k),
+            ) {
+                for ix in ix0..=ix1 {
+                    for iy in iy0..=iy1 {
+                        if let Some(bucket) = grid.get(&(ix, iy)) {
+                            for &b in bucket {
+                                push_pair(a, b);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bounded O(|grid|) scan when a single giant disc spans more cells than occupied buckets
+            let k_lim = if k_f.is_finite() && k_f >= 0.0 && k_f <= MAX_GRID_COORD {
+                k_f as i64
+            } else {
+                i64::MAX / 2
+            };
+            for (&(ix, iy), bucket) in &grid {
+                if (ix - gx).abs() <= k_lim && (iy - gy).abs() <= k_lim {
                     for &b in bucket {
                         push_pair(a, b);
                     }
                 }
             }
         }
-        let bx = (xa * inv_gb).floor() as i32;
-        let by = (ya * inv_gb).floor() as i32;
-        for ix in (bx - 1)..=(bx + 1) {
-            for iy in (by - 1)..=(by + 1) {
-                if let Some(bucket) = bgrid.get(&(ix, iy)) {
-                    for &j in bucket {
-                        if j > i {
-                            let b = big[j];
-                            let (xb, yb) = keys_xy[b];
-                            if (xb - xa).hypot(yb - ya) < rad[a] + rmax + pinch_band {
-                                push_pair(a, b);
+        let bx = checked_grid_floor(xa * inv_gb)?;
+        let by = checked_grid_floor(ya * inv_gb)?;
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                if let (Some(ix), Some(iy)) = (bx.checked_add(dx), by.checked_add(dy)) {
+                    if let Some(bucket) = bgrid.get(&(ix, iy)) {
+                        for &j in bucket {
+                            if j > i {
+                                let b = big[j];
+                                let (xb, yb) = keys_xy[b];
+                                if (xb - xa).hypot(yb - ya) < rad[a] + rmax + pinch_band {
+                                    push_pair(a, b);
+                                }
                             }
                         }
                     }
@@ -1330,10 +1424,16 @@ pub fn fill_find_round_pinch_bridges(
         return Ok(Vec::new());
     }
 
-    // Build 1.0mm spatial index over all carves
+    // Build 1.0mm spatial index over all carves with checked i64 bounds & span caps
     let total_carves = seg_vec.len() / 6 + rect_vec.len() / 7;
+    if total_carves > u32::MAX as usize {
+        return Err(PyValueError::new_err(
+            "fill_find_round_pinch_bridges: too many carve items",
+        ));
+    }
     let mut items: Vec<CarveItem> = Vec::with_capacity(total_carves);
-    let mut index: FxHashMap<(i32, i32), Vec<u32>> = FxHashMap::default();
+    let mut index: FxHashMap<(i64, i64), Vec<u32>> = FxHashMap::default();
+    let mut total_inserts: usize = 0;
 
     for row in seg_vec.chunks_exact(6) {
         let (ax, ay, bx, by, re, r) = (row[0], row[1], row[2], row[3], row[4] != 0.0, row[5]);
@@ -1347,10 +1447,21 @@ pub fn fill_find_round_pinch_bridges(
             r,
         });
         let m = r + er + pinch_reach;
-        let ix0 = (ax.min(bx) - m).floor() as i32;
-        let ix1 = (ax.max(bx) + m).floor() as i32;
-        let iy0 = (ay.min(by) - m).floor() as i32;
-        let iy1 = (ay.max(by) + m).floor() as i32;
+        let ix0 = checked_grid_floor(ax.min(bx) - m)?;
+        let ix1 = checked_grid_floor(ax.max(bx) + m)?;
+        let iy0 = checked_grid_floor(ay.min(by) - m)?;
+        let iy1 = checked_grid_floor(ay.max(by) + m)?;
+        let span_x = (ix1 as i128) - (ix0 as i128) + 1;
+        let span_y = (iy1 as i128) - (iy0 as i128) + 1;
+        let n_cells = span_x.saturating_mul(span_y);
+        if n_cells > MAX_CELLS_PER_ITEM
+            || total_inserts.saturating_add(n_cells as usize) > MAX_TOTAL_INDEX_INSERTS
+        {
+            return Err(PyValueError::new_err(
+                "fill_find_round_pinch_bridges: carve spatial index span exceeds limit",
+            ));
+        }
+        total_inserts += n_cells as usize;
         for ix in ix0..=ix1 {
             for iy in iy0..=iy1 {
                 index.entry((ix, iy)).or_default().push(idx);
@@ -1377,10 +1488,21 @@ pub fn fill_find_round_pinch_bridges(
             (px - reach, py - reach, px + reach, py + reach)
         };
         let m = r + er + pinch_reach;
-        let ix0 = (bx0 - m).floor() as i32;
-        let ix1 = (bx1 + m).floor() as i32;
-        let iy0 = (by0 - m).floor() as i32;
-        let iy1 = (by1 + m).floor() as i32;
+        let ix0 = checked_grid_floor(bx0 - m)?;
+        let ix1 = checked_grid_floor(bx1 + m)?;
+        let iy0 = checked_grid_floor(by0 - m)?;
+        let iy1 = checked_grid_floor(by1 + m)?;
+        let span_x = (ix1 as i128) - (ix0 as i128) + 1;
+        let span_y = (iy1 as i128) - (iy0 as i128) + 1;
+        let n_cells = span_x.saturating_mul(span_y);
+        if n_cells > MAX_CELLS_PER_ITEM
+            || total_inserts.saturating_add(n_cells as usize) > MAX_TOTAL_INDEX_INSERTS
+        {
+            return Err(PyValueError::new_err(
+                "fill_find_round_pinch_bridges: carve spatial index span exceeds limit",
+            ));
+        }
+        total_inserts += n_cells as usize;
         for ix in ix0..=ix1 {
             for iy in iy0..=iy1 {
                 index.entry((ix, iy)).or_default().push(idx);
@@ -1399,7 +1521,9 @@ pub fn fill_find_round_pinch_bridges(
         let da = (px - xa).hypot(py - ya);
         let db = (px - xb).hypot(py - yb);
         let mut slack = pinch_reach;
-        if let Some(bucket) = index.get(&(px.floor() as i32, py.floor() as i32)) {
+        let qx = checked_grid_floor(px)?;
+        let qy = checked_grid_floor(py)?;
+        if let Some(bucket) = index.get(&(qx, qy)) {
             for &k in bucket {
                 match items[k as usize] {
                     CarveItem::Seg {
@@ -1430,22 +1554,20 @@ pub fn fill_find_round_pinch_bridges(
                         }
                     }
                     CarveItem::Rect {
-                        px: rx,
-                        py: ry,
+                        px: rpx,
+                        py: rpy,
                         hx,
                         hy,
                         ca,
                         sa,
                         r,
                     } => {
-                        let gd = rect_dist(rx, ry, hx, hy, ca, sa, px, py);
-                        let sk = gd - r - er;
-                        if sk >= slack {
-                            continue;
-                        }
-                        slack = sk;
-                        if slack <= ys {
-                            break;
+                        let sk = rect_dist(rpx, rpy, hx, hy, ca, sa, px, py) - r - er;
+                        if sk < slack {
+                            slack = sk;
+                            if slack <= ys {
+                                break;
+                            }
                         }
                     }
                 }

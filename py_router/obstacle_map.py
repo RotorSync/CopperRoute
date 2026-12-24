@@ -631,7 +631,8 @@ def _build_or_clone_single_net_template(
     edge_key = _edge_keepout_cache_key(pcb_data, config, extra_clearance)
     is_window = bool(getattr(pcb_data, '_isolated_fill', False))
     _cheap_key = (
-        is_window, edge_key,
+        is_window, 0 if is_window else getattr(pcb_data, '_copper_epoch', 0),
+        edge_key,
         len(pcb_data.segments), len(pcb_data.vias), len(pcb_data.pads_by_net),
         effective_clearance, _obstacle_clearance(0),
         config.via_drill, config.hole_to_hole_clearance,
