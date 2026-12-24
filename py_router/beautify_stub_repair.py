@@ -1260,7 +1260,8 @@ def beautify_stub_repair(pcb_data,
                          readonly_seg_ids=None,
                          phase1_only=False,
                          strict_check=False,
-                         spatial_adapter=None):
+                         spatial_adapter=None,
+                         conservative=False):
     """PASS 3 -- stub repair: Class B pad/via center re-embed + gap-pair
     completion + safe spur trim.
 
@@ -1805,7 +1806,8 @@ def beautify_stub_repair(pcb_data,
                             # Two same-net traces co-landing on the same target pad/via are already
                             # electrically joined by that pad/via's copper (not an external T-branch).
                             _po_on_tgt = _in_tgt_copper(_po[0], _po[1]) or (
-                                tgt_pad is not None
+                                (not conservative)
+                                and tgt_pad is not None
                                 and not _tgt_pad_unflashed
                                 and not _is_prot(osg)
                                 and _pt_pad_dist_on_layer(_po[0], _po[1], tgt_pad) <= ow_h - 0.05
@@ -1990,7 +1992,7 @@ def beautify_stub_repair(pcb_data,
                     continue
                 dev = _pt_to_polyline_dist(bx, by, orig_poly)
                 _lim_1b = max_allowed_dev
-                if not cand_paths and tgt_pad is not None and len(rem_list) == 1:
+                if (not conservative) and (not cand_paths) and tgt_pad is not None and len(rem_list) == 1:
                     _lim_1b = max(max_allowed_dev, min(2.5, 0.60 * L_ac))
                 if dev > _lim_1b:
                     continue
@@ -2609,7 +2611,7 @@ def beautify_stub_repair(pcb_data,
                     _dv = (x - _ov.x) * _ts_ux0 + (y - _ov.y) * _ts_uy0
                     if 0.04 <= _dv <= _o_len - 0.05:
                         _ts_mid_via_ds.append(_dv)
-        if (chosen_rem is None and _wiggle_seg is None and _o_len >= 0.35
+        if (not conservative and chosen_rem is None and _wiggle_seg is None and _o_len >= 0.35
                 and not _is_prot(o) and _pt_outside_tgt(fx, fy)
                 and (not _ts_tiny_octo or _ts_has_mid_via)):
             _ts_ux = (x - fx) / _o_len
@@ -3243,6 +3245,7 @@ def beautify_stub_repair(pcb_data,
                   readonly_seg_ids=readonly_seg_ids,
                   spatial_adapter=spatial_adapter,
                   max_time_s=_rem_budget,
+                  conservative=conservative,
               )
               if not (_j_rem and _j_add):
                   break
@@ -4386,7 +4389,8 @@ def beautify_t_junction_split(pcb_data,
                               readonly_seg_ids=None,
                               strict_check=False,
                               spatial_adapter=None,
-                              max_time_s=None):
+                              max_time_s=None,
+                              conservative=False):
     """Exact-clearance-gated T-junction host splitting with immediate per-edit
     trial commits so successive edits always validate against the live board
     (preventing cross-net shorts, stale host/branch races, via drops, and
@@ -4578,13 +4582,14 @@ def beautify_t_junction_split(pcb_data,
             return False
         # 3) Never close an open loop / increase cycle count (Codex R1 P1 #3)
         _has_pour = bool(_pour_zones(zones_nid))
-        before_cyc = _ncache.get('cyc')
-        if before_cyc is None:
-            before_cyc = _fast_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)
-            _ncache['cyc'] = before_cyc
-        if _fast_net_cyclomatic(trial_net, vias_nid, pads_nid) > before_cyc:
-            return False
-        if not _has_pour and not already_phys_touch:
+        if not conservative:
+            before_cyc = _ncache.get('cyc')
+            if before_cyc is None:
+                before_cyc = _fast_net_cyclomatic(net_segs_cur, vias_nid, pads_nid)
+                _ncache['cyc'] = before_cyc
+            if _fast_net_cyclomatic(trial_net, vias_nid, pads_nid) > before_cyc:
+                return False
+        if not _has_pour and (conservative or not already_phys_touch):
             before_rank = _ncache.get('rank')
             if before_rank is None:
                 before_rank = _net_cycle_rank(net_segs_cur, vias_nid, pads_nid, copper_layers=cu_layers)
@@ -4738,7 +4743,7 @@ def beautify_t_junction_split(pcb_data,
                                                     h.start_x, h.start_y, h.end_x, h.end_y,
                                                     max_ext=0.05)
                         _is_retract = False
-                        if ray is None:
+                        if ray is None and not conservative:
                             # Check tiny <=0.035mm overshoot retraction along bseg onto h
                             _bdx = x - bx_other
                             _bdy = y - by_other

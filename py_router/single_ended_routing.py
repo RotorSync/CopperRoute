@@ -3665,24 +3665,57 @@ def route_oracle_links(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
     coord = GridCoord(config.grid_step)
     layer_idx = {name: i for i, name in enumerate(config.layers)}
     merged = None
+    def _resolve_ep_layers(ex, ey, el, ek):
+        if el is not None:
+            li = layer_idx.get(el)
+            return [li] if li is not None else []
+        from geometry_utils import via_copper_layers
+        from kicad_parser import pad_is_plated_through
+        from net_queries import expand_pad_layers
+        resolved = set()
+        for v in (getattr(pcb_data, 'vias', None) or ()):
+            if v.net_id != net_id:
+                continue
+            vr = max((getattr(v, 'size', 0.6) or 0.6) * 0.5, 0.15) + 0.05
+            if abs(v.x - ex) <= vr and abs(v.y - ey) <= vr and math.hypot(v.x - ex, v.y - ey) <= vr:
+                for lyr in via_copper_layers(v, config.layers):
+                    if lyr in layer_idx:
+                        resolved.add(layer_idx[lyr])
+        if not resolved:
+            for p in (getattr(pcb_data, 'pads_by_net', None) or {}).get(net_id, ()):
+                if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                pr = max(p.size_x or 0.0, p.size_y or 0.0, getattr(p, 'drill', 0.0) or 0.0) * 0.5 + 0.1
+                if abs(p.global_x - ex) <= pr and abs(p.global_y - ey) <= pr and math.hypot(p.global_x - ex, p.global_y - ey) <= pr:
+                    plys = (list(config.layers) if pad_is_plated_through(p)
+                            else expand_pad_layers(list(getattr(p, 'layers', None) or ()), config.layers))
+                    for lyr in plys:
+                        if lyr in layer_idx:
+                            resolved.add(layer_idx[lyr])
+        if not resolved and ek in ('via', 'pad', 'pth', None):
+            resolved.update(range(len(config.layers)))
+        return sorted(resolved)
+
     for link in links:
         (ax, ay, al, _ak), (bx, by, bl, _bk) = link
-        la = layer_idx.get(al)
-        lb = layer_idx.get(bl)
-        if la is None or lb is None:
+        las = _resolve_ep_layers(ax, ay, al, _ak)
+        lbs = _resolve_ep_layers(bx, by, bl, _bk)
+        if not las or not lbs:
             print(f"    forced link endpoint layer not in the routing stack "
                   f"({al} / {bl}) -- link unroutable here")
             uncommit_dropped_result(pcb_data, merged)
             return {'failed': True, 'iterations': 0}
         gax, gay = coord.to_grid(ax, ay)
         gbx, gby = coord.to_grid(bx, by)
-        print(f"    forced oracle link: ({ax:.3f},{ay:.3f})[{al}] <-> "
-              f"({bx:.3f},{by:.3f})[{bl}]")
+        al_disp = al if al is not None else '*'
+        bl_disp = bl if bl is not None else '*'
+        print(f"    forced oracle link: ({ax:.3f},{ay:.3f})[{al_disp}] <-> "
+              f"({bx:.3f},{by:.3f})[{bl_disp}]")
         result = route_net_with_obstacles(
             pcb_data, net_id, config, obstacles,
             attraction_path=attraction_path,
-            sources_override=[(gax, gay, la, ax, ay)],
-            targets_override=[(gbx, gby, lb, bx, by)])
+            sources_override=[(gax, gay, li, ax, ay) for li in las],
+            targets_override=[(gbx, gby, li, bx, by) for li in lbs])
         if not result or result.get('failed'):
             if merged and merged.get('new_segments'):
                 print(f"    ({len(merged['new_segments'])} segment(s) from "

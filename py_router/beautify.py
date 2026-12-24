@@ -1115,7 +1115,7 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
 
 def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                        skip_net_ids=None, readonly_seg_ids=None,
-                       spatial_adapter=None):
+                       spatial_adapter=None, conservative=False):
     """PASS B -- normalize acute/odd-angle pad entries by re-bending the last
     segment so the entry is near-perpendicular to the pad edge (or along its
     major axis), only when the new geometry passes the exact clearance kernels.
@@ -1396,7 +1396,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                     and max(_psx, _psy) < 1.2 * min(_psx, _psy)
                 )
                 _circ_oval_no_add_bends = False
-                if _is_circular_oval:
+                if _is_circular_oval and not conservative:
                     # Equal-axis ovals are geometrically circles (no corners):
                     # straighten genuinely off-angle entries unconditionally, and allow
                     # 45-deg rebends only when they add ZERO net bends (collinear merge).
@@ -1554,7 +1554,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
 
 def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             skip_net_ids=None, readonly_seg_ids=None,
-                            spatial_adapter=None):
+                            spatial_adapter=None, conservative=False):
     """PASS C -- Pro-PCB channel centering & parallel bundle spreading.
 
     Slides straight octolinear interior runs (>= 0.65 mm) orthogonally away from
@@ -2025,7 +2025,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                     w_next = s_next.width if s_next.width > 0 else 0.2
                     w = max(w_prev, w_mid, w_next)
                     L = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    if L < 0.60:
+                    if L < (0.65 if conservative else 0.60):
                         i += 1
                         continue
                     ang = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0])) % 45.0
@@ -2130,7 +2130,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         p1[0], p1[1], p2[0], p2[1], layer, tri_ids, _max_ch_dist + 1.55)
                     cur_asym, _diff_pn, _abs_diff = _run_asymmetry(
                         p1[0], p1[1], p2[0], p2[1], nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                    if cur_asym is None or cur_asym <= 0.10 or _abs_diff <= 0.05:
+                    if cur_asym is None or cur_asym <= (0.12 if conservative else 0.10) or _abs_diff <= (0.06 if conservative else 0.05):
                         i += 1
                         continue
 
@@ -2171,7 +2171,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 continue
                             new_asym, _, _ = _run_asymmetry(np1[0], np1[1], np2[0], np2[1],
                                                             nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                            if new_asym is None or new_asym >= cur_asym - 0.020:
+                            if new_asym is None or new_asym >= cur_asym - (0.025 if conservative else 0.020):
                                 continue
                             cand_segs = [
                                 Segment(start_x=p0[0], start_y=p0[1], end_x=np1[0], end_y=np1[1],

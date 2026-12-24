@@ -4645,9 +4645,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # R3-2: pruned partial restore replaces a stripped pre-existing net
             # (#220), so it MUST be emitted by the writer (never skipped as
             # is_existing_route, which silently dropped restored + rescued copper!).
+            from copy import copy as _c134
             pruned.pop('is_existing_route', None)
-            pruned['new_segments'] = keep_segs
-            pruned['new_vias'] = keep_vias
+            pruned['new_segments'] = [_c134(_sg) for _sg in keep_segs]
+            pruned['new_vias'] = [_c134(_vv) for _vv in keep_vias]
             pruned['partial_restore_134'] = True
             add_route_to_pcb_data(pcb_data, pruned, debug_lines=config.debug_lines)
             # The copper is on the board, so the working map must know it --
@@ -5554,10 +5555,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # into pcb_data like every other subtractive step, or the board carries
     # copper the file won't have (ottercast Net-(C46-Pad1) sliver, found by
     # KICAD_BOARD_LEDGER). Identity-based; absent objects are a no-op.
-    _stale_ids = {id(s) for s in _stale_input_segs}
+    _live_emit_seg_ids = {
+        id(_s) for _r in results if not _r.get('is_existing_route')
+        for _s in (_r.get('new_segments') or ())
+    }
+    _stale_ids = {id(s) for s in _stale_input_segs} - _live_emit_seg_ids
     if _stale_ids:
         pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _stale_ids]
-    _stale_via_ids = {id(v) for v in stale_input_vias}
+    _live_emit_via_ids = {
+        id(_v) for _r in results if not _r.get('is_existing_route')
+        for _v in (_r.get('new_vias') or ())
+    } | {id(_v) for _v in all_swap_vias}
+    _stale_via_ids = {id(v) for v in stale_input_vias} - _live_emit_via_ids
     if _stale_via_ids:
         pcb_data.vias = [v for v in pcb_data.vias if id(v) not in _stale_via_ids]
     if _stale_ids or _stale_via_ids:
