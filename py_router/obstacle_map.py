@@ -1509,6 +1509,16 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
         _trk_ws = [float(config.get_track_width(l)) for l in config.layers]
         _lc_dict = getattr(config, 'layer_clearances', None) or None
         _tc_dict = getattr(config, 'track_clearances', None) or None
+        _seg_clip = None
+        if getattr(pcb_data, '_isolated_fill', False):
+            _wbb = getattr(getattr(pcb_data, 'board_info', None), 'board_bounds', None)
+            if _wbb and len(_wbb) == 4:
+                _cgx0, _cgy0 = coord.to_grid(_wbb[0], _wbb[1])
+                _cgx1, _cgy1 = coord.to_grid(_wbb[2], _wbb[3])
+                _seg_clip = (
+                    min(_cgx0, _cgx1) - 4, min(_cgy0, _cgy1) - 4,
+                    max(_cgx0, _cgx1) + 4, max(_cgy0, _cgy1) + 4,
+                )
         _skipped_segs = _seg_direct_fn(
             pcb_data.segments,
             list(nets_to_route_set),
@@ -1526,6 +1536,7 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             float(coord.grid_step),
             float(GRID_TIE_EPS),
             bool(_own_pad_nets),
+            _seg_clip,
         )
         _seg_iter_indices = _skipped_segs
     for _seg_i, seg in (((_i, pcb_data.segments[_i]) for _i in _seg_iter_indices)

@@ -4295,7 +4295,7 @@ impl GridObstacleMap {
     /// so Python handles `#908` own-pad lifts identically.
     /// Atomic: pre-validates ALL segment & via capsule boxes before writing a single cell.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None))]
     pub fn stamp_segments_direct(
         &mut self,
         py: Python<'_>,
@@ -4315,17 +4315,18 @@ impl GridObstacleMap {
         grid_step: f64,
         tie_eps: f64,
         has_own_pad_nets: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<Vec<usize>> {
         self.stamp_segments_direct_impl(
             py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
             fallback_track_width, base_clearance, effective_clearance,
             layer_clearances, net_clearances, track_clearances, extra_clearance,
-            via_size, grid_step, tie_eps, has_own_pad_nets, false,
+            via_size, grid_step, tie_eps, has_own_pad_nets, false, clip_bbox,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false))]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None))]
     pub fn stamp_segments_via_only_direct(
         &mut self,
         py: Python<'_>,
@@ -4345,12 +4346,13 @@ impl GridObstacleMap {
         grid_step: f64,
         tie_eps: f64,
         has_own_pad_nets: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<Vec<usize>> {
         self.stamp_segments_direct_impl(
             py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
             fallback_track_width, base_clearance, effective_clearance,
             layer_clearances, net_clearances, track_clearances, extra_clearance,
-            via_size, grid_step, tie_eps, has_own_pad_nets, true,
+            via_size, grid_step, tie_eps, has_own_pad_nets, true, clip_bbox,
         )
     }
 
@@ -6251,6 +6253,7 @@ impl GridObstacleMap {
         tie_eps: f64,
         has_own_pad_nets: bool,
         via_only: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<Vec<usize>> {
         let seg_list = segs.downcast::<pyo3::types::PyList>()?;
         let lp = seg_list.as_ptr();
@@ -6477,24 +6480,55 @@ impl GridObstacleMap {
                     let em = rw * 0.5 + sw * 0.5 + trk_clr + extra_clearance;
                     let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
                     // Validate BOTH track & via capsule boxes BEFORE any mutation!
-                    if let Some((gx0, gy0, gx1, gy1)) = crate::geometry_kernels::validate_capsule_box(
+                    let tbox = crate::geometry_kernels::validate_capsule_box(
                         x1, y1, x2, y2, em, grid_step, tie_eps,
-                    )? {
+                    )?;
+                    let vbox = crate::geometry_kernels::validate_capsule_box(
+                        x1, y1, x2, y2, vb, grid_step, tie_eps,
+                    )?;
+                    if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                        let t_hit = tbox.map_or(false, |(gx0, gy0, gx1, gy1)| {
+                            gx1 >= cx0 && gx0 <= cx1 && gy1 >= cy0 && gy0 <= cy1
+                        });
+                        let v_hit = vbox.map_or(false, |(gx0, gy0, gx1, gy1)| {
+                            gx1 >= cx0 && gx0 <= cx1 && gy1 >= cy0 && gy0 <= cy1
+                        });
+                        if !t_hit && !v_hit {
+                            continue;
+                        }
+                        if t_hit {
+                            if let Some((gx0, gy0, gx1, gy1)) = tbox {
+                                let cgx0 = gx0.max(cx0);
+                                let cgx1 = gx1.min(cx1);
+                                let cgy0 = gy0.max(cy0);
+                                let cgy1 = gy1.min(cy1);
+                                if cgx0 < min_x { min_x = cgx0; }
+                                if cgx1 > max_x { max_x = cgx1; }
+                                if cgy0 < min_y { min_y = cgy0; }
+                                if cgy1 > max_y { max_y = cgy1; }
+                            }
+                        }
+                    } else if let Some((gx0, gy0, gx1, gy1)) = tbox {
                         if gx0 < min_x { min_x = gx0; }
                         if gx1 > max_x { max_x = gx1; }
                         if gy0 < min_y { min_y = gy0; }
                         if gy1 > max_y { max_y = gy1; }
                     }
-                    let _ = crate::geometry_kernels::validate_capsule_box(
-                        x1, y1, x2, y2, vb, grid_step, tie_eps,
-                    )?;
                     work.push(SegWork { x1, y1, x2, y2, em, vb, li: li as i32 });
                 } else {
                     let sw = if w_raw > 0.0 { w_raw } else { fallback_track_width };
                     let vb = via_size * 0.5 + sw * 0.5 + seg_clr + extra_clearance;
-                    let _ = crate::geometry_kernels::validate_capsule_box(
+                    let vbox = crate::geometry_kernels::validate_capsule_box(
                         x1, y1, x2, y2, vb, grid_step, tie_eps,
                     )?;
+                    if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                        let v_hit = vbox.map_or(false, |(gx0, gy0, gx1, gy1)| {
+                            gx1 >= cx0 && gx0 <= cx1 && gy1 >= cy0 && gy0 <= cy1
+                        });
+                        if !v_hit {
+                            continue;
+                        }
+                    }
                     work.push(SegWork { x1, y1, x2, y2, em: 0.0, vb, li: -1 });
                 }
             }
@@ -6581,29 +6615,66 @@ impl GridObstacleMap {
         CAPSULE_SPAN_ARENA.with(|cell| -> PyResult<()> {
             let mut cache = cell.borrow_mut();
             let has_dense = bm_w > 0 && bm_h > 0;
+            let mut clipped: Vec<[i32; 3]> = Vec::new();
             for w in &work {
                 if !via_only && w.li >= 0 {
                     let li = w.li as usize;
                     let spans = cache.get_or_compute(
                         w.x1, w.y1, w.x2, w.y2, w.em, grid_step, tie_eps,
                     )?;
-                    let bc = &mut self.blocked_cells[li];
-                    let layer_base = li * bm_wpl;
-                    bc.add_spans_triples_notify(spans, |gx, gy| {
-                        let dx = gx.wrapping_sub(bm_min_x) as u32;
-                        let dy = gy.wrapping_sub(bm_min_y) as u32;
-                        if has_dense && dx < bm_w && dy < bm_h {
-                            let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
-                            bm.bits[idx] |= 1u64 << (dx & 63);
-                        } else {
-                            bm.set_fast(gx, gy, li);
+                    let active_spans: &[[i32; 3]] = if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                        clipped.clear();
+                        for &[gx, lo, hi] in spans {
+                            if gx < cx0 || gx > cx1 {
+                                continue;
+                            }
+                            let clo = lo.max(cy0);
+                            let chi = hi.min(cy1);
+                            if clo <= chi {
+                                clipped.push([gx, clo, chi]);
+                            }
                         }
-                    });
+                        &clipped
+                    } else {
+                        spans
+                    };
+                    if !active_spans.is_empty() {
+                        let bc = &mut self.blocked_cells[li];
+                        let layer_base = li * bm_wpl;
+                        bc.add_spans_triples_notify(active_spans, |gx, gy| {
+                            let dx = gx.wrapping_sub(bm_min_x) as u32;
+                            let dy = gy.wrapping_sub(bm_min_y) as u32;
+                            if has_dense && dx < bm_w && dy < bm_h {
+                                let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
+                                bm.bits[idx] |= 1u64 << (dx & 63);
+                            } else {
+                                bm.set_fast(gx, gy, li);
+                            }
+                        });
+                    }
                 }
                 let vspans = cache.get_or_compute(
                     w.x1, w.y1, w.x2, w.y2, w.vb, grid_step, tie_eps,
                 )?;
-                self.blocked_vias.add_spans_triples(vspans);
+                let active_vspans: &[[i32; 3]] = if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                    clipped.clear();
+                    for &[gx, lo, hi] in vspans {
+                        if gx < cx0 || gx > cx1 {
+                            continue;
+                        }
+                        let clo = lo.max(cy0);
+                        let chi = hi.min(cy1);
+                        if clo <= chi {
+                            clipped.push([gx, clo, chi]);
+                        }
+                    }
+                    &clipped
+                } else {
+                    vspans
+                };
+                if !active_vspans.is_empty() {
+                    self.blocked_vias.add_spans_triples(active_vspans);
+                }
             }
             cache.trim_scratch();
             Ok(())
