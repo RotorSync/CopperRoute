@@ -3629,12 +3629,16 @@ def _baseline_footprint_poses(baseline):
 # (plain rectangular outlines) keep the scalar loop: numpy call overhead
 # would make them slower, and both paths return identical values.
 _RINGS_EDGE_CACHE: Dict[int, tuple] = {}
-_RINGS_BBOX_CACHE: Dict[int, tuple] = {}
 _RINGS_VECTOR_MIN_EDGES = 32
 
 
-def _rings_edge_arrays(rings):
-    """(ex1, ey1, dx, dy, len_sq) float64 arrays over every ring edge."""
+def _rings_edge_arrays(rings, return_bbox: bool = False):
+    """(ex1, ey1, ex2, ey2, dx, dy, len_sq) float64 arrays over every ring edge.
+
+    When ``return_bbox=True``, returns ``(arrays, bb)`` from the exact same
+    fingerprinted cache entry so edge arrays and per-edge/overall AABBs can
+    never desync on id() reuse or partial cache clears.
+    """
     # The fingerprint must cover the VERTICES, not just the counts and the
     # first point: a ring whose vertices move while keeping the same count
     # would otherwise be served its old edges. The entry also HOLDS the list,
@@ -3645,7 +3649,7 @@ def _rings_edge_arrays(rings):
           tuple(tuple(map(float, v)) for r in rings for v in r))
     hit = _RINGS_EDGE_CACHE.get(key)
     if hit is not None and hit[2] is rings and hit[0] == fp:
-        return hit[1]
+        return (hit[1], hit[3]) if return_bbox else hit[1]
     ex1, ey1, ex2, ey2 = [], [], [], []
     for ring in rings:
         P = np.asarray(ring, dtype=np.float64)
@@ -3656,23 +3660,22 @@ def _rings_edge_arrays(rings):
     x2 = np.concatenate(ex2); y2 = np.concatenate(ey2)
     dx, dy = x2 - x1, y2 - y1
     arrays = (x1, y1, x2, y2, dx, dy, dx * dx + dy * dy)
-    if len(_RINGS_EDGE_CACHE) > 8:
-        _RINGS_EDGE_CACHE.clear()
-        _RINGS_BBOX_CACHE.clear()
-    _RINGS_EDGE_CACHE[key] = (fp, arrays, rings)
     if len(x1):
         ex_min = np.minimum(x1, x2)
         ex_max = np.maximum(x1, x2)
         ey_min = np.minimum(y1, y2)
         ey_max = np.maximum(y1, y2)
-        _RINGS_BBOX_CACHE[key] = (
+        bb = (
             ex_min, ex_max, ey_min, ey_max,
             float(ex_min.min()), float(ey_min.min()),
             float(ex_max.max()), float(ey_max.max()),
         )
     else:
-        _RINGS_BBOX_CACHE[key] = None
-    return arrays
+        bb = None
+    if len(_RINGS_EDGE_CACHE) > 8:
+        _RINGS_EDGE_CACHE.clear()
+    _RINGS_EDGE_CACHE[key] = (fp, arrays, rings, bb)
+    return (arrays, bb) if return_bbox else arrays
 
 
 def _pt_edges_d2(px, py, x1, y1, dx, dy, len_sq):
@@ -3725,7 +3728,7 @@ def _segment_to_rings_distance(x1: float, y1: float, x2: float, y2: float,
     ``max_dist`` from the segment's AABB may be skipped (returning inf if none
     are within ``max_dist``)."""
     if sum(len(r) for r in rings) >= _RINGS_VECTOR_MIN_EDGES:
-        ex1, ey1, ex2, ey2, dx, dy, len_sq = _rings_edge_arrays(rings)
+        (ex1, ey1, ex2, ey2, dx, dy, len_sq), bb = _rings_edge_arrays(rings, return_bbox=True)
         if not len(ex1):
             return float('inf')
         if max_dist is not None:
@@ -3733,7 +3736,6 @@ def _segment_to_rings_distance(x1: float, y1: float, x2: float, y2: float,
             sx1 = (x2 if x1 < x2 else x1) + max_dist
             sy0 = (y1 if y1 < y2 else y2) - max_dist
             sy1 = (y2 if y1 < y2 else y1) + max_dist
-            bb = _RINGS_BBOX_CACHE.get(id(rings))
             if bb is not None:
                 ex_min, ex_max, ey_min, ey_max, rx0, ry0, rx1, ry1 = bb
                 if sx1 < rx0 or sx0 > rx1 or sy1 < ry0 or sy0 > ry1:
@@ -4203,32 +4205,47 @@ def render_violation_panels(pcb_file: str, violations: List[dict],
 _DRC_RULES_CACHE: Dict[tuple, Any] = {}
 
 
+def _canon_hashable(val):
+    if isinstance(val, dict):
+        return tuple(sorted((str(k), _canon_hashable(v)) for k, v in val.items()))
+    if isinstance(val, (list, tuple)):
+        return tuple(_canon_hashable(v) for v in val)
+    if isinstance(val, (set, frozenset)):
+        return tuple(sorted(_canon_hashable(v) for v in val))
+    return val
+
+
 def _cached_design_rules_from_project(pcb_data, pcb_file, fab_floor=None, copper_layers=None):
     """Content-hashed memoization of DesignRules.from_project for read-only DRC queries.
 
-    Keys on exact file content digests (.kicad_pro and .kicad_dru), fab_floor,
-    copper_layers, and pcb_data's (net_id, net_name) table so any rule edit,
-    project writeback, or net rename invalidates automatically while repeat
-    run_drc() calls skip 100k+ fnmatch compiles on large boards.
+    Keys on exact file content digests (.kicad_pro, .kicad_dru, and pcb_file for
+    KiCad 6/7 embedded net_class fallback), canonicalized fab_floor, resolved
+    copper_layers (including pcb_data.board_info.copper_layers fallback),
+    footprint group memberships (_groups_by_ref), and pcb_data's (net_id, net_name)
+    table so any rule edit, project writeback, group change, or net rename
+    invalidates automatically while repeat run_drc() calls skip 100k+ fnmatch
+    compiles on large boards.
     """
-    from design_rules import DesignRules as _DR
+    from design_rules import DesignRules as _DR, _groups_by_ref as _dr_groups
     if not pcb_file:
         return _DR.from_project(pcb_data, pcb_file, fab_floor=fab_floor,
                                 copper_layers=copper_layers)
     import hashlib
-    stem = os.path.splitext(os.path.abspath(pcb_file))[0]
+    abs_pcb = os.path.abspath(pcb_file)
+    stem = os.path.splitext(abs_pcb)[0]
     digests = []
-    for ext in ('.kicad_pro', '.kicad_dru'):
-        fp = stem + ext
+    for fp in (stem + '.kicad_pro', stem + '.kicad_dru', abs_pcb):
         try:
             with open(fp, 'rb') as fh:
                 digests.append(hashlib.blake2b(fh.read(), digest_size=16).digest())
         except OSError:
             digests.append(None)
-    nets_sig = tuple((nid, getattr(n, 'name', '')) for nid, n in sorted((pcb_data.nets or {}).items()))
-    cl_sig = tuple(copper_layers) if copper_layers is not None else None
-    fab_sig = tuple(sorted(fab_floor.items())) if isinstance(fab_floor, dict) else fab_floor
-    key = (stem, digests[0], digests[1], fab_sig, cl_sig, nets_sig)
+    nets_sig = tuple((nid, getattr(n, 'name', '')) for nid, n in sorted((getattr(pcb_data, 'nets', None) or {}).items()))
+    eff_cu = copper_layers or getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ()
+    cl_sig = tuple(eff_cu)
+    groups_sig = tuple((ref, tuple(sorted(gs))) for ref, gs in sorted(_dr_groups(pcb_data).items()))
+    fab_sig = _canon_hashable(fab_floor)
+    key = (abs_pcb, digests[0], digests[1], digests[2], fab_sig, cl_sig, groups_sig, nets_sig)
     hit = _DRC_RULES_CACHE.get(key)
     if hit is not None:
         return hit

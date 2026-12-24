@@ -1602,7 +1602,9 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         from clearance_batch import SpatialClearanceAdapter as _CC_SCA
         _sa_try = _CC_SCA(
             pcb_data, net_clearances=nc, base_clearance=clr,
-            board_edge_clearance=bec, config=config)
+            board_edge_clearance=bec,
+            track_clearances=(getattr(config, 'track_clearances', None) or None) if config else None,
+            config=config)
         if _sa_try.available:
             spatial_adapter = _sa_try
             _local_cc_adapter = True

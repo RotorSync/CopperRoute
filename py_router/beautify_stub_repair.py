@@ -1772,7 +1772,7 @@ def beautify_stub_repair(pcb_data,
             c_maxy = max(b[3] + b[4] for b in rem_bboxes)
             def _in_tgt_copper(px_, py_):
                 if tgt_pad is not None:
-                    return point_to_pad_distance(px_, py_, tgt_pad) <= 0.02
+                    return _pt_pad_dist_on_layer(px_, py_, tgt_pad) <= 0.02
                 return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) <= (tgt_via.size or 0.6) / 2.0 + 0.02
 
             has_t = False
@@ -1808,7 +1808,7 @@ def beautify_stub_repair(pcb_data,
                                 tgt_pad is not None
                                 and not _tgt_pad_unflashed
                                 and not _is_prot(osg)
-                                and point_to_pad_distance(_po[0], _po[1], tgt_pad) <= ow_h - 0.05
+                                and _pt_pad_dist_on_layer(_po[0], _po[1], tgt_pad) <= ow_h - 0.05
                             )
                             if _idx_r == 0 and _po_on_tgt and _in_tgt_copper(_pr[0], _pr[1]):
                                 _osg_intra_tgt = True
@@ -2614,12 +2614,22 @@ def beautify_stub_repair(pcb_data,
                 and (not _ts_tiny_octo or _ts_has_mid_via)):
             _ts_ux = (x - fx) / _o_len
             _ts_uy = (y - fy) / _o_len
+            _ts_tgt_unmodeled = (
+                tgt_pad is not None
+                and _pad_is_flashed_on_layer(tgt_pad)
+                and (bool(getattr(tgt_pad, 'geometry_approximations', None))
+                     or (getattr(tgt_pad, 'shape', '') in ('custom', 'trapezoid')
+                         and not _bsr_pcp_lyr(tgt_pad, layer=layer)))
+            )
             def _pt_outside_tgt_env(px_, py_):
-                # Strictly outside target copper by w/2 + 0.02 so neither P_split nor
+                # Strictly outside layer-exact target copper by w/2 + 0.02 so neither P_split nor
                 # an intermediate elbow overlaps target copper (prevents StrictRemovalModel
-                # from later stripping the final leg into a dangling stub).
+                # from later stripping the final leg into a dangling stub). Fail-closed on
+                # approximated/unmodeled custom pads.
                 if tgt_pad is not None:
-                    return point_to_pad_distance(px_, py_, tgt_pad) > w * 0.5 + 0.02
+                    if _ts_tgt_unmodeled:
+                        return False
+                    return _pt_pad_dist_on_layer(px_, py_, tgt_pad) > w * 0.5 + 0.02
                 return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) > (tgt_via.size or 0.6) * 0.5 + w * 0.5 + 0.02
 
             # Exact distance along o from E back to first point strictly outside tgt copper envelope
@@ -2689,7 +2699,7 @@ def beautify_stub_repair(pcb_data,
 
             def _ts_in_tgt(px_, py_):
                 if tgt_pad is not None:
-                    return point_to_pad_distance(px_, py_, tgt_pad) <= 0.02
+                    return _pt_pad_dist_on_layer(px_, py_, tgt_pad) <= 0.02
                 return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) <= (tgt_via.size or 0.6) / 2.0 + 0.02
 
             def _ts_disk_in_tgt(px_, py_, rad_):
@@ -2697,7 +2707,7 @@ def beautify_stub_repair(pcb_data,
                     for (ox_, oy_) in ((0.0, 0.0), (rad_, 0.0), (-rad_, 0.0), (0.0, rad_), (0.0, -rad_),
                                        (rad_ * 0.7071, rad_ * 0.7071), (-rad_ * 0.7071, rad_ * 0.7071),
                                        (rad_ * 0.7071, -rad_ * 0.7071), (-rad_ * 0.7071, -rad_ * 0.7071)):
-                        if point_to_pad_distance(px_ + ox_, py_ + oy_, tgt_pad) > 0.0:
+                        if _pt_pad_dist_on_layer(px_ + ox_, py_ + oy_, tgt_pad) > 0.0:
                             return False
                     return True
                 return math.hypot(px_ - tgt_via.x, py_ - tgt_via.y) + rad_ <= (tgt_via.size or 0.6) / 2.0
@@ -2740,7 +2750,7 @@ def beautify_stub_repair(pcb_data,
                         continue
                     if pbx1 < _tx0 or pbx0 > _tx1 or pby1 < _ty0 or pby0 > _ty1:
                         continue
-                    if _seg_pad_edge_dist_exact(_ts_tail_orig, _op) <= w / 2.0 + 0.025:
+                    if _seg_pad_edge_dist_exact(_ts_tail_orig, _op, copper_layers=cu_layers) <= w / 2.0 + 0.025:
                         _tail_blocked = True
                         break
                 if _tail_blocked:
@@ -2888,7 +2898,7 @@ def beautify_stub_repair(pcb_data,
                         if not _ts_sw:
                             for (_op, (pbx0, pby0, pbx1, pby1)) in layer_pads_other_bb:
                                 _chks = _tail_segs[:-1] if id(_op) in _coloc_pads_at_tgt else _tail_segs
-                                if any(_seg_pad_edge_dist_exact(ns, _op) <= w / 2.0 + 0.025 for ns in _chks):
+                                if any(_seg_pad_edge_dist_exact(ns, _op, copper_layers=cu_layers) <= w / 2.0 + 0.025 for ns in _chks):
                                     _ts_sw = True; break
                         if _ts_sw:
                             continue
@@ -4755,9 +4765,16 @@ def beautify_t_junction_split(pcb_data,
                             rd2 = math.hypot(h.end_x - qx, h.end_y - qy)
                             if rd1 >= 0.02 and rd2 >= 0.02:
                                 # If retracting an overshoot tip [Q..E], verify no unrelated pad/via/track
-                                # only touched the retracted tip (Codex R1 P1 #2).
+                                # touched ANY part of the retracted segment [Q..E] without preserving
+                                # physical contact on kept nb (Codex R1 #4).
+                                nb = Segment(start_x=bx_other, start_y=by_other,
+                                             end_x=qx, end_y=qy, width=bw, layer=layer, net_id=nid)
                                 _retract_ok = True
                                 if _is_retract:
+                                    from beautify import _seg_pad_edge_dist_exact as _tj_sp_exact
+                                    from geometry_utils import segment_to_segment_distance as _tj_s2s
+                                    _retract_tip = Segment(start_x=qx, start_y=qy, end_x=x, end_y=y,
+                                                           width=bw, layer=layer, net_id=nid)
                                     for _ov in _vias_by_net.get(nid, ()):
                                         if layer in via_copper_layers(_ov, cu_layers):
                                             _vr = (getattr(_ov, 'size', 0.6) or 0.6) / 2.0
@@ -4766,20 +4783,20 @@ def beautify_t_junction_split(pcb_data,
                                                     _retract_ok = False; break
                                     if _retract_ok:
                                         for _op in pcb_data.pads_by_net.get(nid, ()):
-                                            if _in_pad(_op, x, y, w=bw, layer=layer, copper_layers=cu_layers):
-                                                if not _in_pad(_op, qx, qy, w=bw, layer=layer, copper_layers=cu_layers):
+                                            if getattr(_op, 'pad_type', '') == 'np_thru_hole':
+                                                continue
+                                            if _tj_sp_exact(_retract_tip, _op, copper_layers=cu_layers) <= bw / 2.0 + 0.02:
+                                                if _tj_sp_exact(nb, _op, copper_layers=cu_layers, fail_closed_contact=True) > bw / 2.0 - 1e-4:
                                                     _retract_ok = False; break
                                     if _retract_ok:
                                         for _os in segs_by_nl.get((nid, layer), ()):
                                             if _os is bseg or _os is h or id(_os) in rem_ids:
                                                 continue
                                             _owh = (_os.width or bw) / 2.0
-                                            if _pt_seg_dist(x, y, _os.start_x, _os.start_y, _os.end_x, _os.end_y) <= _owh + bw / 2.0 + 0.02:
-                                                if _pt_seg_dist(qx, qy, _os.start_x, _os.start_y, _os.end_x, _os.end_y) > _owh + bw / 2.0 - 1e-4:
+                                            if _tj_s2s(qx, qy, x, y, _os.start_x, _os.start_y, _os.end_x, _os.end_y) <= _owh + bw / 2.0 + 0.02:
+                                                if _tj_s2s(bx_other, by_other, qx, qy, _os.start_x, _os.start_y, _os.end_x, _os.end_y) > _owh + bw / 2.0 - 1e-4:
                                                     _retract_ok = False; break
                                 if _retract_ok:
-                                    nb = Segment(start_x=bx_other, start_y=by_other,
-                                                 end_x=qx, end_y=qy, width=bw, layer=layer, net_id=nid)
                                     h1 = Segment(start_x=h.start_x, start_y=h.start_y, end_x=qx, end_y=qy,
                                                  width=h.width, layer=h.layer, net_id=h.net_id)
                                     h2 = Segment(start_x=qx, start_y=qy, end_x=h.end_x, end_y=h.end_y,

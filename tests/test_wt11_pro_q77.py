@@ -461,5 +461,174 @@ class TestWave11CheckDrcFastPaths(unittest.TestCase):
             self.assertAlmostEqual(dr3.floor("track_width", 1, "F.Cu"), 0.22, places=6)
 
 
+
+
+class TestWave11CodexR1Regressions(unittest.TestCase):
+    def test_codex_r1_1_dr_cache_keys_layers_groups_pcbfile_and_nested_fab(self):
+        with tempfile.TemporaryDirectory() as td:
+            pcb_path = os.path.join(td, "k6.kicad_pcb")
+            # KiCad 6/7 embedded net_class (no .kicad_pro!)
+            with open(pcb_path, "w") as fh:
+                fh.write('(kicad_pcb (version 20211014) (net_class "Default" "" (clearance 0.20) (trace_width 0.25)))\n')
+            p1 = _make_pad("U1", 1, 0.0, 0.0, 0.6, 0.6, 1)
+            pcb = _make_pcb(pads=[p1], layers=("F.Cu", "B.Cu"))
+            _DRC_RULES_CACHE.clear()
+
+            # 1) Nested dict fab_floor must not raise TypeError
+            dr0 = _cached_design_rules_from_project(
+                pcb, pcb_path, fab_floor={"clearance": 0.127, "nested": {"a": [1, 2]}}, copper_layers=None)
+            self.assertEqual(dr0.copper_layers, ["F.Cu", "B.Cu"])
+
+            # 2) Changing pcb.board_info.copper_layers with copper_layers=None MUST miss cache
+            pcb.board_info.copper_layers = ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]
+            dr1 = _cached_design_rules_from_project(
+                pcb, pcb_path, fab_floor={"clearance": 0.127, "nested": {"a": [1, 2]}}, copper_layers=None)
+            self.assertIsNot(dr0, dr1)
+            self.assertEqual(dr1.copper_layers, ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"])
+
+            # 3) Changing footprint group memberships MUST miss cache
+            pcb.groups = {"HV_GRP": ["U1"]}
+            dr2 = _cached_design_rules_from_project(
+                pcb, pcb_path, fab_floor={"clearance": 0.127, "nested": {"a": [1, 2]}}, copper_layers=None)
+            self.assertIsNot(dr1, dr2)
+            self.assertIn("HV_GRP", dr2.groups.get("U1", ()))
+
+            # 4) Editing KiCad 6/7 embedded net_class in pcb_file (no .kicad_pro) MUST miss cache
+            with open(pcb_path, "w") as fh:
+                fh.write('(kicad_pcb (version 20211014) (net_class "Default" "" (clearance 0.45) (trace_width 0.25)))\n')
+            dr3 = _cached_design_rules_from_project(
+                pcb, pcb_path, fab_floor={"clearance": 0.127, "nested": {"a": [1, 2]}}, copper_layers=None)
+            self.assertIsNot(dr2, dr3)
+
+    def test_codex_r1_2_standalone_track_clearances_enforced_ge100_segs(self):
+        # Channel center standalone with >=100 segs and per-net track_clearances={1: 0.90}
+        # wall_lo at y=-1.20 (gap=1.35mm), wall_hi at y=1.35 (gap=0.80mm at y=0.35 -> cannot move up
+        # past y=0.35 without violating 0.90mm track_clearance to wall_hi!).
+        p1 = _make_pad("U1", 1, 0.0, -2.5, 0.6, 0.6, 1, shape="circle")
+        p2 = _make_pad("U2", 1, 6.0, -2.5, 0.6, 0.6, 1, shape="circle")
+        s1 = Segment(start_x=0.0, start_y=-2.5, end_x=0.0, end_y=-0.10, width=0.2, layer="F.Cu", net_id=1)
+        s2 = Segment(start_x=0.0, start_y=-0.10, end_x=6.0, end_y=-0.10, width=0.2, layer="F.Cu", net_id=1)
+        s3 = Segment(start_x=6.0, start_y=-0.10, end_x=6.0, end_y=-2.5, width=0.2, layer="F.Cu", net_id=1)
+        wall_lo = Segment(start_x=0.5, start_y=-1.20, end_x=5.5, end_y=-1.20, width=0.2, layer="F.Cu", net_id=2)
+        wall_hi = Segment(start_x=0.5, start_y=1.10, end_x=5.5, end_y=1.10, width=0.2, layer="F.Cu", net_id=3)
+        dummies = [
+            Segment(start_x=30.0 + k * 0.5, start_y=30.0, end_x=30.0 + k * 0.5, end_y=32.0,
+                    width=0.2, layer="F.Cu", net_id=20 + k)
+            for k in range(105)
+        ]
+        pcb_cc = _make_pcb(segments=[s1, s2, s3, wall_lo, wall_hi] + dummies, pads=[p1, p2])
+        cfg = SimpleNamespace(clearance=0.15, track_clearances={1: 0.90})
+        rem_cc, add_cc = beautify_channel_center(pcb_cc, config=cfg, scope_net_ids={1}, spatial_adapter=None)
+        for s in add_cc:
+            if abs(s.start_y - s.end_y) < 1e-4:
+                # Edge-to-edge gap to wall_hi (y=1.10, w=0.2) must remain >= 0.90mm -> y <= 0.0
+                self.assertLessEqual(s.start_y, 0.005,
+                                     f"channel_center violated track_clearances=0.90: y={s.start_y:.3f}")
+
+        # Jog consolidation standalone with >=100 segs and per-net track_clearances={1: 0.90}:
+        # straightening the dogleg would pass at y=0.0, only 0.40mm edge-to-edge from foreign seg at y=0.60!
+        pj1 = _make_pad("U3", 1, 0.0, 0.0, 0.6, 0.6, 1, shape="circle")
+        pj2 = _make_pad("U4", 1, 6.0, 0.0, 0.6, 0.6, 1, shape="circle")
+        j1 = Segment(start_x=0.0, start_y=0.0, end_x=1.5, end_y=-1.0, width=0.2, layer="F.Cu", net_id=1)
+        j2 = Segment(start_x=1.5, start_y=-1.0, end_x=4.5, end_y=-1.0, width=0.2, layer="F.Cu", net_id=1)
+        j3 = Segment(start_x=4.5, start_y=-1.0, end_x=6.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1)
+        f_blk = Segment(start_x=2.0, start_y=0.60, end_x=4.0, end_y=0.60, width=0.2, layer="F.Cu", net_id=2)
+        pcb_jg = _make_pcb(segments=[j1, j2, j3, f_blk] + dummies, pads=[pj1, pj2])
+        rem_jg, add_jg = beautify_jog_consolidation(pcb_jg, config=cfg, scope_net_ids={1}, spatial_adapter=None)
+        # Straight chord y=0 is 0.40mm edge-to-edge from f_blk (< 0.90mm track_clearances) -> MUST NOT straighten to y=0!
+        from geometry_utils import segment_to_segment_distance
+        for s in add_jg:
+            edge_gap = segment_to_segment_distance(s.start_x, s.start_y, s.end_x, s.end_y,
+                                                   f_blk.start_x, f_blk.start_y, f_blk.end_x, f_blk.end_y) - 0.2
+            self.assertGreaterEqual(edge_gap, 0.895,
+                                    f"beautify_jog violated track_clearances=0.90: gap={edge_gap:.3f}")
+
+    def test_codex_r1_3_phase1b_unflashed_pth_inner_layer_uses_drill_barrel_only(self):
+        # 4L board: PTH pad U2.1 has 2.0mm outer annulus, 0.4mm drill (r=0.20mm),
+        # remove_unused_layers=True so on In1.Cu ONLY the drill barrel is copper.
+        p1 = _make_pad("U1", 1, 0.0, 0.0, 0.8, 0.8, 1, shape="circle",
+                       layers=("*.Cu",), pad_type="thru_hole", drill=0.4)
+        p2 = _make_pad("U2", 1, 10.0, 0.0, 2.0, 2.0, 1, shape="circle",
+                       layers=("*.Cu",), pad_type="thru_hole", drill=0.4)
+        p2.remove_unused_layers = True
+        p2.keep_end_layers = True
+        # Main trunk on In1.Cu lands off-center inside drill at (9.90, 0.08) with a mid-span via
+        v_mid = Via(x=5.0, y=0.08, size=0.6, drill=0.3, layers=("F.Cu", "B.Cu"), net_id=1)
+        s_main = Segment(start_x=0.0, start_y=0.08, end_x=9.90, end_y=0.08,
+                         width=0.2, layer="In1.Cu", net_id=1)
+        # Another same-net segment passes through the UNFLASHED outer annulus at x=9.30 (outside 0.20mm drill!).
+        # If _ts_disk_in_tgt falsely used the 2.0mm outer annulus instead of the drill barrel,
+        # Phase 1b would exempt an overlap at (9.30, 0.08) as "inside target copper".
+        s_ext = Segment(start_x=9.30, start_y=-2.0, end_x=9.30, end_y=2.0,
+                        width=0.2, layer="In1.Cu", net_id=1)
+        pcb = _make_pcb(segments=[s_main, s_ext], vias=[v_mid], pads=[p1, p2],
+                        layers=("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"))
+        cfg = SimpleNamespace(clearance=0.15)
+        rem, add = beautify_stub_repair(pcb, config=cfg, phase1_only=True, strict_check=True)
+        # Either no edit (blocked by s_ext), or if edited, s_ext must remain contacted properly without
+        # creating an unjoined overlap outside the drill barrel
+        if rem:
+            r_ids = {id(s) for s in rem}
+            final_segs = [s for s in pcb.segments if id(s) not in r_ids] + add
+            # Every added segment landing on U2.1 must reach its drill center (10.0, 0.0)
+            self.assertTrue(any(
+                min(math.hypot(s.start_x - 10.0, s.start_y), math.hypot(s.end_x - 10.0, s.end_y)) <= 0.02
+                for s in final_segs
+            ))
+
+    def test_codex_r1_4_t_junction_retract_refuses_interior_segment_and_pad_loss(self):
+        # 45-deg branch overshoots host y=0 from (5.0, 2.0) to E=(2.982, -0.018), Q=(3.0, 0.0).
+        p1 = _make_pad("U1", 1, 0.0, 0.0, 0.8, 0.8, 1)
+        p2 = _make_pad("U2", 1, 8.0, 0.0, 0.8, 0.8, 1)
+        p3 = _make_pad("U3", 1, 5.0, 2.0, 0.8, 0.8, 1)
+        host = Segment(start_x=0.0, start_y=0.0, end_x=8.0, end_y=0.0, width=0.2, layer="F.Cu", net_id=1)
+        branch = Segment(start_x=5.0, start_y=2.0, end_x=2.982, end_y=-0.018, width=0.2, layer="F.Cu", net_id=1)
+        # Pad placed below E such that [Q..E] touches it within +0.02 slack, while nb ending at Q does NOT touch physically
+        p_tip = _make_pad("U4", 1, 2.982, -0.412, 0.6, 0.6, 1)
+        pcb_p = _make_pcb(segments=[host, branch], pads=[p1, p2, p3, p_tip])
+        rem_p, add_p = beautify_t_junction_split(pcb_p, config=SimpleNamespace(clearance=0.15))
+        self.assertEqual((rem_p, add_p), ([], []),
+                         "Retraction must be refused when a pad touching [Q..E] loses physical contact on nb")
+
+        # Another segment touching ONLY the retracted tip [Q..E] (at y=-0.212, dist to E=0.194 <= 0.22,
+        # dist to Q=0.212 > 0.20 - 1e-4) must also refuse retraction!
+        s_tip = Segment(start_x=2.982, start_y=-0.212, end_x=2.982, end_y=-1.5, width=0.2, layer="F.Cu", net_id=1)
+        pcb_s = _make_pcb(segments=[host, branch, s_tip], pads=[p1, p2, p3])
+        rem_s, add_s = beautify_t_junction_split(pcb_s, config=SimpleNamespace(clearance=0.15))
+        self.assertEqual((rem_s, add_s), ([], []),
+                         "Retraction must be refused when another segment touching [Q..E] loses contact on nb")
+
+    def test_codex_r1_5_bundle_blocked_memo_keys_net_layer_and_guard(self):
+        f1 = Segment(start_x=0.0, start_y=0.50, end_x=6.0, end_y=0.50, width=0.2, layer="F.Cu", net_id=2)
+        pcb = _make_pcb(segments=[f1])
+        grid, cell = _build_foreign_index(pcb, "F.Cu")
+        memo = {}
+        pts = [(0.0, 0.0), (6.0, 0.0)]
+        # With tight guard 0.20mm -> NOT blocked (f1 is 0.50mm away)
+        self.assertFalse(_bundle_blocked(grid, cell, pcb, 1, "F.Cu", pts, 0.20, memo=memo))
+        # Same memo, wider guard 0.80mm -> MUST be blocked (cannot reuse 0.20mm False!)
+        self.assertTrue(_bundle_blocked(grid, cell, pcb, 1, "F.Cu", pts, 0.80, memo=memo))
+        # Same memo, same guard 0.80mm, different layer B.Cu (with its B.Cu grid) -> NOT blocked!
+        grid_b, cell_b = _build_foreign_index(pcb, "B.Cu")
+        self.assertFalse(_bundle_blocked(grid_b, cell_b, pcb, 1, "B.Cu", pts, 0.80, memo=memo))
+        # Same memo, same guard 0.80mm, net_id=2 (same net as f1) -> NOT blocked!
+        self.assertFalse(_bundle_blocked(grid, cell, pcb, 2, "F.Cu", pts, 0.80, memo=memo))
+
+    def test_codex_r1_6_rings_edge_cache_integrated_bbox_invalidation(self):
+        # 40-edge circle ring (above _RINGS_VECTOR_MIN_EDGES=32) mutated in place with same id()
+        n = 40
+        ring = [(10.0 * math.cos(2.0 * math.pi * k / n), 10.0 * math.sin(2.0 * math.pi * k / n))
+                for k in range(n)]
+        rings = [ring]
+        d1 = _segment_to_rings_distance(12.0, 0.0, 14.0, 0.0, rings, max_dist=5.0)
+        self.assertAlmostEqual(d1, 2.0, places=3)
+        # Mutate ring in place: shift by +50mm in X (same list object id!)
+        ring[:] = [(x + 50.0, y) for (x, y) in ring]
+        d2 = _segment_to_rings_distance(12.0, 0.0, 14.0, 0.0, rings, max_dist=5.0)
+        self.assertEqual(d2, float("inf"), "Integrated bbox cache must invalidate on in-place ring mutation")
+        d3 = _segment_to_rings_distance(62.0, 0.0, 64.0, 0.0, rings, max_dist=5.0)
+        self.assertAlmostEqual(d3, 2.0, places=3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

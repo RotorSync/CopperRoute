@@ -1039,11 +1039,14 @@ def _bundle_blocked(grid,
         x1, y1 = pts[q]
         x2, y2 = pts[q + 1]
         if memo is not None:
+            _g_key = int(round(guard_mm * 10000.0))
             if (x1, y1) <= (x2, y2):
-                mk = (int(round(x1 * 10000.0)), int(round(y1 * 10000.0)),
+                mk = (net_id, layer, _g_key,
+                      int(round(x1 * 10000.0)), int(round(y1 * 10000.0)),
                       int(round(x2 * 10000.0)), int(round(y2 * 10000.0)))
             else:
-                mk = (int(round(x2 * 10000.0)), int(round(y2 * 10000.0)),
+                mk = (net_id, layer, _g_key,
+                      int(round(x2 * 10000.0)), int(round(y2 * 10000.0)),
                       int(round(x1 * 10000.0)), int(round(y1 * 10000.0)))
             hit = memo.get(mk)
             if hit is None:
@@ -1304,7 +1307,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         from clearance_batch import SpatialClearanceAdapter as _BJ_SCA
         _sa_bj = _BJ_SCA(
             pcb_data, net_clearances=_nc_nom, base_clearance=nom_clr,
-            board_edge_clearance=bec, config=config)
+            board_edge_clearance=bec,
+            track_clearances=(getattr(config, 'track_clearances', None) or None) if config else None,
+            config=config)
         if _sa_bj.available:
             spatial_adapter = _sa_bj
             _local_bj_adapter = True
