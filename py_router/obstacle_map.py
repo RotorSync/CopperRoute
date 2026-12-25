@@ -1515,9 +1515,10 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             if _wbb and len(_wbb) == 4:
                 _cgx0, _cgy0 = coord.to_grid(_wbb[0], _wbb[1])
                 _cgx1, _cgy1 = coord.to_grid(_wbb[2], _wbb[3])
+                _cpad = max(8, int(math.ceil(2.0 / coord.grid_step)))
                 _seg_clip = (
-                    min(_cgx0, _cgx1) - 4, min(_cgy0, _cgy1) - 4,
-                    max(_cgx0, _cgx1) + 4, max(_cgy0, _cgy1) + 4,
+                    min(_cgx0, _cgx1) - _cpad, min(_cgy0, _cgy1) - _cpad,
+                    max(_cgx0, _cgx1) + _cpad, max(_cgy0, _cgy1) + _cpad,
                 )
         _skipped_segs = _seg_direct_fn(
             pcb_data.segments,

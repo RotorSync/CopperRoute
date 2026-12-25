@@ -1079,16 +1079,11 @@ def _run_post_route_cleanup_impl(results, pcb_data, scope_net_ids, config, *,
             _apply_beautify_step(_r5c, _a5c)
 
         if _b_lim_s <= 0 or (_ct_time.monotonic() - _b_t0) < _b_lim_s:
-            for _cc_pass in range(2):
-                if _cc_pass > 0 and (_b_lim_s > 0 and (_ct_time.monotonic() - _b_t0) >= _b_lim_s):
-                    break
-                _r6, _a6 = beautify_channel_center(
-                    pcb_data, config=config, scope_net_ids=_sub_scope,
-                    skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
-                    spatial_adapter=_beautify_spatial, conservative=_bj_cons)
-                _apply_beautify_step(_r6, _a6)
-                if not _r6:
-                    break
+            _r6, _a6 = beautify_channel_center(
+                pcb_data, config=config, scope_net_ids=_sub_scope,
+                skip_net_ids=_skip, readonly_seg_ids=_current_readonly_ids(),
+                spatial_adapter=_beautify_spatial, conservative=_bj_cons)
+            _apply_beautify_step(_r6, _a6)
 
         if _total_b_removed or _total_b_added:
             counts['beautify_removed'] = _total_b_removed

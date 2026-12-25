@@ -2036,7 +2036,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                     w_next = s_next.width if s_next.width > 0 else 0.2
                     w = max(w_prev, w_mid, w_next)
                     L = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-                    if L < (0.50 if conservative else 0.45):
+                    if L < (0.65 if conservative else 0.60):
                         i += 1
                         continue
                     ang = math.degrees(math.atan2(p2[1] - p1[1], p2[0] - p1[0])) % 45.0
@@ -2141,7 +2141,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         p1[0], p1[1], p2[0], p2[1], layer, tri_ids, _max_ch_dist + 1.55)
                     cur_asym, _diff_pn, _abs_diff = _run_asymmetry(
                         p1[0], p1[1], p2[0], p2[1], nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                    if cur_asym is None or cur_asym <= (0.08 if conservative else 0.06) or _abs_diff <= (0.04 if conservative else 0.03):
+                    if cur_asym is None or cur_asym <= (0.12 if conservative else 0.10) or _abs_diff <= (0.06 if conservative else 0.05):
                         i += 1
                         continue
 
@@ -2162,7 +2162,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                         _req_fg = max(_c_t, (_nc_t.get(nid, _c_t) if _nc_t else _c_t))
                         if config is not None and hasattr(config, 'layer_clearance'):
                             _req_fg = max(_req_fg, config.layer_clearance(layer, _req_fg))
-                        for frac in (1.0, 0.75, 0.5, 0.35, 0.2, 0.1):
+                        for frac in (1.0, 0.75, 0.5, 0.35, 0.2):
                             delta = round(ideal_delta * frac / 0.025) * 0.025
                             if abs(delta) < 0.025:
                                 continue
@@ -2182,7 +2182,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                                 continue
                             new_asym, _, _ = _run_asymmetry(np1[0], np1[1], np2[0], np2[1],
                                                             nx, ny, layer, tri_ids, corridor_obs=_corr_obs)
-                            if new_asym is None or new_asym >= cur_asym - (0.020 if conservative else 0.015):
+                            if new_asym is None or new_asym >= cur_asym - (0.025 if conservative else 0.020):
                                 continue
                             cand_segs = [
                                 Segment(start_x=p0[0], start_y=p0[1], end_x=np1[0], end_y=np1[1],

@@ -444,8 +444,8 @@ EXPECTED = {
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 25/366.02/230 -> 25/365.73/228
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 25/365.73/228 -> 25/366.56/224
                # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 25/366.56/224 -> 25/366.55/221
-               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 25/366.55/221 -> 25/366.17/221
-               'quality': {'vias': 25, 'copper_mm': 366.17, 'segments': 221}},
+               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 25/366.55/221 -> 25/366.39/220
+               'quality': {'vias': 25, 'copper_mm': 366.39, 'segments': 220}},
         predictors={
             'crossings': 53, 'hpwl': 253.98092000000003,
             'halo': 127.48707486477095, 'overlap_area': 1.1400451712000104,
@@ -471,8 +471,8 @@ EXPECTED = {
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 25/367.11/208 -> 25/366.61/204
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 25/366.61/204 -> 25/366.68/204
                # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 25/366.68/204 -> 25/366.81/206
-               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 25/366.81/206 -> 25/367.83/200
-               'quality': {'vias': 25, 'copper_mm': 367.83, 'segments': 200}},
+               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 25/366.81/206 -> 25/366.96/202
+               'quality': {'vias': 25, 'copper_mm': 366.96, 'segments': 202}},
         predictors={
             'crossings': 50, 'hpwl': 252.34828000000005,
             'halo': 130.46454030971682, 'overlap_area': 1.1400451712000104,
@@ -575,9 +575,9 @@ EXPECTED = {
                # 2026-12-22 (Wave 9 via-fast + rust-bga-speed + edge-completion + beautify-drc-fast): 116/3254.87/1019 -> 117/3248.99/989
                # 2026-12-23 (Wave 10 cleanup-speed + bga-rust-accel + wiggle-rp2350-close + pro-polish-speed): 117/3248.99/989 -> 117/3246.31/985
                # 2026-12-23 (Wave 11 wiggle-123 + speed-rust-cleanup + pro-q77): 117/3246.31/985 -> 113/3229.98/962
-               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 113/3229.98/962 -> 113/3235.12/960
-               'quality': {'vias': 113, 'copper_mm': 3235.12,
-                           'segments': 960}},
+               # 2026-12-24 (Wave 12 rust-kernels + clip-bbox + pro-jog-channel): 113/3229.98/962 -> 113/3230.12/961
+               'quality': {'vias': 113, 'copper_mm': 3230.12,
+                           'segments': 961}},
         predictors={
             'crossings': 300, 'hpwl': 2504.4400000000014,
             'halo': 297.4273114820511, 'overlap_area': 1.7621459846850488e-13,
