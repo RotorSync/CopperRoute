@@ -304,7 +304,11 @@ def _edge_keepout_cache_key(pcb_data: PCBData, config: GridRouteConfig,
     outlines = tuple(_poly_sig(o) for o in (getattr(bi, 'board_outlines', None) or ()))
     cutouts = tuple(_poly_sig(c) for c in (getattr(bi, 'board_cutouts', None) or ()))
     contours = tuple(_poly_sig(c) for c in (getattr(bi, 'board_edge_contours', None) or ()))
-    keepouts = tuple(_poly_sig(k) for k in (getattr(bi, 'keepouts', None) or ()))
+    from mask_artwork import routing_keepouts as _rk_key
+    keepouts = tuple(
+        _poly_sig({kk: vv for kk, vv in k.items() if kk != '_rust_poly_cache'} if isinstance(k, dict) else k)
+        for k in _rk_key(pcb_data)
+    )
     kz_raw = getattr(pcb_data, 'keepout_zones', None) or ()
     kz_sig = tuple(
         (tuple(getattr(z, 'layers', ()) or ()),
@@ -2822,7 +2826,8 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
     copper reached into the area (lvds_converter_dualclk /CLK+: KiCad
     items_not_allowed; found reviewing #1278).
     """
-    keepouts = getattr(pcb_data.board_info, 'keepouts', None)
+    from mask_artwork import routing_keepouts as _rk_obs
+    keepouts = _rk_obs(pcb_data)
     if not keepouts:
         return
 
@@ -2845,6 +2850,13 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
         block_vias = not ko.get('vias_allowed', True)
         if not (block_tracks or block_vias):
             continue
+        _ko_clr_ov = ko.get('clearance')
+        if _ko_clr_ov is not None:
+            _ko_track_clear = float(_ko_clr_ov) + config.track_width / 2 + extra_clearance
+            _ko_via_clear = float(_ko_clr_ov) + config.via_size / 2 + extra_clearance
+        else:
+            _ko_track_clear = track_clear
+            _ko_via_clear = via_clear
 
         ko_layers = ko.get('layers') or set()
         if ko_layers:
@@ -2982,14 +2994,14 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                 ko["_rust_poly_cache"] = _kcache
             _op_f, _hl_f, _kx0, _kx1, _ky0, _ky1 = _kcache
             if clip is not None:
-                _km = max(track_clear, via_clear) + coord.grid_step
+                _km = max(_ko_track_clear, _ko_via_clear) + coord.grid_step
                 if _kx1 + _km < clip[0] or _kx0 - _km > clip[2] or _ky1 + _km < clip[1] or _ky0 - _km > clip[3]:
                     continue
             obstacles.stamp_keepout_polygon(
                 _op_f,
                 _hl_f,
-                float(track_clear),
-                float(via_clear),
+                float(_ko_track_clear),
+                float(_ko_via_clear),
                 float(coord.grid_step),
                 float(GRID_TIE_EPS),
                 list(layer_idxs),
@@ -3001,7 +3013,7 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
 
         # Bounding box gets a clearance margin so we also catch cells just outside
         # the polygon whose track/via copper would still intrude past the boundary.
-        margin = max(track_clear, via_clear) + coord.grid_step
+        margin = max(_ko_track_clear, _ko_via_clear) + coord.grid_step
         o_gx_lo, o_gy_lo, o_nx, o_ny, inside, edge_dist = _rasterize_polygon_box(
             poly, coord, margin, clip_bounds=clip)
         if inside is None:
@@ -3012,8 +3024,8 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
         # since edge_dist is measured in absolute board coordinates the answer
         # varied with the polygon's POSITION (measured: 8 different cell sets
         # for one rectangle at clearance 0.2 on a 0.1 grid).
-        track_mask = inside | (edge_dist < track_clear - GRID_TIE_EPS)
-        via_mask = inside | (edge_dist < via_clear - GRID_TIE_EPS)
+        track_mask = inside | (edge_dist < _ko_track_clear - GRID_TIE_EPS)
+        via_mask = inside | (edge_dist < _ko_via_clear - GRID_TIE_EPS)
 
         # Holes: the keep-out is the outer polygon MINUS its holes (a ring).
         # Cells deep inside a hole (>= the relevant clearance from the hole

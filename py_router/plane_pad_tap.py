@@ -276,13 +276,34 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
     h2h = getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
     eps = 1e-4
 
-    # Keepout / rule-area via check on moved coordinate
+    # Keepout / rule-area / mask-artwork via check on moved coordinate (GitHub #3)
     from check_connected import point_in_polygon
-    for ko in (getattr(edge_pcb.board_info, 'keepouts', None) or ()):
-        if getattr(ko, 'no_vias', True):
+    from mask_artwork import routing_keepouts as _rk_ppt
+    for ko in _rk_ppt(edge_pcb):
+        if isinstance(ko, dict):
+            if ko.get('vias_allowed', True):
+                continue
+            poly = ko.get('polygon')
+            holes = [h for h in (ko.get('holes') or ()) if len(h) >= 3]
+            _ko_clr = ko.get('clearance')
+            _need_ko = (float(_ko_clr) if _ko_clr is not None else config.clearance) + vr - eps
+        else:
+            if not getattr(ko, 'no_vias', True):
+                continue
             poly = getattr(ko, 'polygon', None) or (ko if isinstance(ko, (list, tuple)) else None)
-            if poly and len(poly) >= 3 and point_in_polygon(vx, vy, poly):
+            holes = []
+            _need_ko = vr - eps
+        if poly and len(poly) >= 3:
+            if point_in_polygon(vx, vy, poly) and not any(point_in_polygon(vx, vy, h) for h in holes):
                 return False
+            if _need_ko > 0.0:
+                for _ring in [poly] + holes:
+                    _rn = len(_ring)
+                    for _ri in range(_rn):
+                        _rx1, _ry1 = _ring[_ri]
+                        _rx2, _ry2 = _ring[(_ri + 1) % _rn]
+                        if point_to_segment_distance(vx, vy, _rx1, _ry1, _rx2, _ry2) < _need_ko:
+                            return False
     from net_keepouts import via_violates_net_keepouts as _nk_via_bad
     if _nk_via_bad(edge_pcb, net_id, vx, vy, via_size):
         return False
@@ -835,6 +856,14 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
             if _polygon_overlaps_window(k.get('polygon') or [],
                                         wmin_x, wmin_y, wmax_x, wmax_y)
         ]
+    board_info.mask_keepouts = getattr(pcb_data.board_info, 'mask_keepouts', None)
+    from mask_artwork import board_mask_artwork as _bma_ppt
+    _ma_all = _bma_ppt(pcb_data)
+    board_info.mask_artwork = [
+        k for k in _ma_all
+        if _polygon_overlaps_window(k.get('polygon') or [],
+                                    wmin_x, wmin_y, wmax_x, wmax_y)
+    ]
     local.board_info = board_info
     if getattr(pcb_data, 'keepout_zones', None):
         local.keepout_zones = [

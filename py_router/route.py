@@ -2108,6 +2108,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 net_clearances: dict = None,
                 keep_input_copper: bool = False,
                 smoothing: bool = True,
+                mask_keepouts: Optional[bool] = None,
                 rip_existing_nets: Optional[List[str]] = None,
                 # Net name patterns whose matches are protected for THIS run
                 # (reason 'user') and persisted to the output .kicad_pro like
@@ -2295,6 +2296,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # sub-runs, which reach this function through `from route import
     # batch_route` -- pass final_reconcile=False and so keep the live sink,
     # which since #1069 is ONE list shared by both module copies.
+    _wall_t0 = time.monotonic()
+    _phase_times: Dict[str, float] = {}
     if json_out or final_reconcile:
         from route_summary import reset_run_state as _reset_run1069
         _reset_run1069()
@@ -2756,6 +2759,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # --layer-costs -1 semantics). Requested layers keep their order and
     # costs, so index-derived behavior (H/V direction preferences) is
     # unchanged for them.
+    if mask_keepouts is not None and getattr(pcb_data, 'board_info', None) is not None:
+        pcb_data.board_info.mask_keepouts = bool(mask_keepouts)
     _board_cu = list(getattr(pcb_data.board_info, 'copper_layers', None) or [])
     _missing_cu = [l for l in _board_cu if l not in layers]
     if _missing_cu:
@@ -3905,12 +3910,32 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # routed_results, so the whole-net rip ladder can never name them.
     relocatable_plane_ids = []
     from tap_relocation import tap_relocation_enabled as _tap_reloc_on
-    if _tap_reloc_on():
+    if _tap_reloc_on() and not keep_input_copper:
+        from net_queries import split_net_patterns as _tr_snp, net_pattern_matches as _tr_npm
+        _tr_caller_pats = list(net_name_patterns if net_name_patterns is not None
+                               else (net_names or []))
         _zone_nids = {z.net_id for z in pour_zones(pcb_data.zones) if z.net_id > 0}
-        relocatable_plane_ids = sorted(
-            n for n in _zone_nids
-            if n not in all_net_ids_to_route and n not in existing_rippable
-            and n in pcb_data.nets)
+        _reloc_cands = []
+        for n in sorted(_zone_nids):
+            if n in all_net_ids_to_route or n in existing_rippable or n not in pcb_data.nets:
+                continue
+            _nname = pcb_data.nets[n].name
+            if _nname:
+                _, _tr_exc = _tr_snp(_tr_caller_pats, {_nname})
+                if any(_tr_npm(_nname, _p) for _p in _tr_exc):
+                    continue
+            _reloc_cands.append(n)
+        if _reloc_cands:
+            from protected_nets import protection_map as _pm_tr, filter_rippable_names as _frn_tr
+            _tr_prot = _pm_tr(pcb_data, input_file)
+            if _tr_prot:
+                _tr_keep = set(_frn_tr(
+                    [pcb_data.nets[n].name for n in _reloc_cands], _tr_prot,
+                    override_patterns=list(rip_existing_nets or []) + _tr_caller_pats,
+                    context="tap relocation candidacy"))
+                _reloc_cands = [n for n in _reloc_cands
+                                if pcb_data.nets[n].name in _tr_keep]
+        relocatable_plane_ids = _reloc_cands
         if relocatable_plane_ids:
             print(f"Tap relocation armed: {len(relocatable_plane_ids)} plane "
                   f"net(s) cached for single-tap surgery")
@@ -3944,9 +3969,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # unrecoverable victims were term3_ecp5's +1V1//PF37+//PE26+ opens.
     # The sub-run falls back to hinted #103 authority only (explicitly
     # ripped nets join its routing scope as first-class targets).
-    if (rip_preexisting
-            if rip_preexisting is not None
-            else os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0'):
+    if (not keep_input_copper
+            and (rip_preexisting
+                 if rip_preexisting is not None
+                 else os.environ.get('KICAD_RIP_PREEXISTING', '1') != '0')):
         from net_queries import split_net_patterns, net_pattern_matches
         _pe_to_route = set(all_net_ids_to_route)
         _pe_zone_nids = {z.net_id for z in pour_zones(pcb_data.zones)}
@@ -3968,6 +3994,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             if not _pe_net or not _pe_net.name:
                 continue
             if _pe_seg_count[_nid] > 30 or _pe_via_count.get(_nid, 0) > 6:
+                continue
+            # Never auto-rip unowned ground/reference nets outside --nets
+            # (even if unpoured or lightly stitched; explicit --rip-existing-nets
+            # still overrides via existing_rippable; GitHub #6).
+            _pe_base_nm = _pe_net.name.rsplit('/', 1)[-1].upper()
+            if (_pe_base_nm in ('GND', 'AGND', 'DGND', 'PGND', 'GNDA', 'GNDD',
+                                'GNDPWR', 'VSS', 'AVSS', 'DVSS', 'EARTH', 'SGND', 'CGND')
+                    or _pe_base_nm.startswith('GND_') or _pe_base_nm.endswith('_GND')):
                 continue
             # '!'-negated in the caller's --nets = an explicit hands-off
             # (split_net_patterns keeps active-low literals like '!RESET'
@@ -4479,6 +4513,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Counters (kept as locals, not aliased from state)
     route_index = 0
 
+    _phase_times['setup_s'] = round(time.monotonic() - _wall_t0, 2)
+    _t_p1 = time.monotonic()
     # Route single-ended nets
     se_successful, se_failed, se_time, se_iterations, route_index, user_quit = route_single_ended_nets(
         state, single_ended_nets,
@@ -4498,6 +4534,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print("Checkpoint stop: skipping reroute/length-match/Phase 3/rescue/"
               "cleanup/reconciliation; writing the board as-is")
 
+    _phase_times['phase1_s'] = round(time.monotonic() - _t_p1, 2)
+    _t_rq = time.monotonic()
     # Run reroute loop for nets that were ripped during diff pair or single-ended routing
     rq_successful, rq_failed, rq_time, rq_iterations, route_index = (0, 0, 0.0, 0, route_index) if _ckpt_stop else run_reroute_loop(
         state, route_index_start=route_index,
@@ -4529,6 +4567,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                            original_via_ids=(original_via_ids
                                              | {id(v) for v in all_swap_vias}))
 
+    _phase_times['reroute_s'] = round(time.monotonic() - _t_rq, 2)
+    _t_p3 = time.monotonic()
     # Phase 3: Complete multi-point routing (tap connections)
     # This happens AFTER length matching so tap routes connect to meandered main routes
     num_multipoint_nets = len(state.pending_multipoint_nets) if state.pending_multipoint_nets else 0
@@ -4769,6 +4809,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             return _base_s
         return max(0.0, min(_base_s, _rec_dl - time.monotonic()))
 
+    _phase_times['phase3_s'] = round(time.monotonic() - _t_p3, 2)
+    _t_resc = time.monotonic()
     from net_rescue import rescue_failed_nets
     _rec_pass_b = _cap_rec_budget(110.0 if final_reconcile else (20.0 if _rec_dl is not None else 40.0))
     _rec_net_b = min(20.0 if final_reconcile else 10.0, _rec_pass_b) if _rec_dl is not None else (20.0 if final_reconcile else 10.0)
@@ -4837,6 +4879,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Post-route high-via net rip-and-polish (R2-3): on the settled board,
     # tries bounded single-net rip-and-reroute on top high-via nets with
     # elevated via_cost and relaxed direction_preference_cost.
+    _phase_times['rescue_s'] = round(time.monotonic() - _t_resc, 2)
+    _t_pol = time.monotonic()
     from net_rescue import polish_high_via_nets
     via_polish_summary = None if (_ckpt_stop or _rec_dl is not None) else \
         polish_high_via_nets(
@@ -5376,6 +5420,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _protect_unfinished |= {nid for _nm, nid in single_ended_nets
                             if nid not in routed_results}
     _protect_unfinished |= set(remaining_net_ids)
+    _phase_times['polish_s'] = round(time.monotonic() - _t_pol, 2)
+    _t_cln = time.monotonic()
     _cleanup = None if (_ckpt_stop and not _ckpt_cleanup) else run_post_route_cleanup(
         results, pcb_data, sweep_scope_ids, config,
         protect_net_ids=_protect_unfinished,
@@ -6315,7 +6361,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         swap_pairs = summarize_target_swaps(single_ended_target_swaps)
         print(f"  Target swaps:  {len(swap_pairs)}")
     print(f"  Total vias:    {total_vias}")
-    print(f"  Total time:    {total_time:.2f}s")
+    if 'cleanup_s' not in _phase_times:
+        _phase_times['cleanup_s'] = round(time.monotonic() - _t_cln, 2)
+    _wall_now_s = round(time.monotonic() - _wall_t0, 2)
+    print(f"  Total time:    {total_time:.2f}s (wall: {_wall_now_s:.2f}s)")
     print(f"  Iterations:    {total_iterations:,}")
     _frag = getattr(config, '_fragility_field', None)
     if _frag is not None and _frag.refreshes:
@@ -6379,6 +6428,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         'successful': successful,
         'failed': failed,
         'total_time': round(total_time, 2),
+        'wall_time_s': round(time.monotonic() - _wall_t0, 2),
+        'phase_times_s': dict(_phase_times),
         'total_iterations': total_iterations,
         'total_vias': total_vias,
         # Issue #209 fix C: nets a post-routing cleanup pass disconnected (a
@@ -9389,8 +9440,21 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if json_out:
         try:
             from route_summary import merge_summaries, write_summary_file
+            _final_wall_s = round(time.monotonic() - _wall_t0, 2)
+            _final_pt = dict(_phase_times)
+            if isinstance(_FINAL_REGRADE[0], dict) and _FINAL_REGRADE[0].get('seconds') is not None:
+                _final_pt['regrade_s'] = round(float(_FINAL_REGRADE[0]['seconds']), 2)
+            _accounted = sum(_final_pt.values())
+            _final_pt['post_and_save_s'] = round(max(0.0, _final_wall_s - _accounted), 2)
+            for _sm_wt in _SUMMARY_SINK:
+                if isinstance(_sm_wt, dict):
+                    _sm_wt['wall_time_s'] = _final_wall_s
+                    _sm_wt['phase_times_s'] = dict(_final_pt)
             _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0],
                                       _FINAL_REGRADE[0])
+            if _merged is not None:
+                _merged['wall_time_s'] = _final_wall_s
+                _merged['phase_times_s'] = dict(_final_pt)
             _json_doc1173 = _merged
             # #962: set on the MERGED document. The printed JSON_SUMMARY
             # predates the finalize, so it cannot carry this.
@@ -9702,6 +9766,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # DRC-floor writeback reports after this, so read the log for the line,
     # do not tail it.
     if final_reconcile:
+        _final_wall_min = round(time.monotonic() - _wall_t0, 2)
+        for _sm_wt in _SUMMARY_SINK:
+            if isinstance(_sm_wt, dict):
+                _sm_wt['wall_time_s'] = _final_wall_min
         _emit_summary_min(_gate_report, pour_cuts=_pour_cuts)
 
     if return_results:
@@ -10057,6 +10125,8 @@ For differential pair routing, use route_diff.py:
     _sm.add_argument("--no-smoothing", dest="smoothing", action="store_false",
                      help="Disable #536 octolinear smoothing for this step. "
                           "KICAD_SMOOTH_ROUTE=0/1 overrides either way.")
+    parser.add_argument("--no-mask-keepouts", dest="mask_keepouts", action="store_false", default=None,
+                        help="Disable solder-mask artwork (F.Mask / B.Mask) copper/via keep-outs (GitHub #3).")
     parser.add_argument("--keep-input-copper", action="store_true",
                         help="Treat the input file's own copper as read-only: the post-route "
                              "cleanup passes (dead-end sweep, orphan islands, cycle/redundancy "
@@ -10233,6 +10303,8 @@ For differential pair routing, use route_diff.py:
     # #530 decision 4: likewise for the via -- omitted, each net's via is its
     # own class / rule draw size (per-net via rungs in the obstacle map).
     _vs_explicit = args.via_size is not None or args.via_drill is not None
+    _vd_explicit = args.via_drill is not None
+    _esc_off_cli = (getattr(args, 'escalation', None) == 'off')
     # track_width / via_size / via_drill: when omitted, default to the board's OWN
     # Default net-class value (else the routing_defaults constant), so a bare route
     # uses the board's own geometry -- parity with the GUI's per-control override.
@@ -10291,7 +10363,7 @@ For differential pair routing, use route_diff.py:
         # to 0.25, while at the routed 0.092 track the same array fits 0.416
         # and the 0.45 asked is legal. Resolve the same ceiling here so the
         # two agree; a board that keeps its track width is unaffected.
-        if not _tw_explicit:
+        if not _tw_explicit and not _esc_off_cli:
             try:
                 from list_nets import fine_pitch_track_ceiling as _fptc
                 from fab_tiers import fab_floor_ladder as _ffl
@@ -10331,25 +10403,50 @@ For differential pair routing, use route_diff.py:
         _declared_via = None
         _board_min_via = None
         _board_min_drill = None
-        if not _vs_explicit:
-            try:
-                from list_nets import (board_default_netclass_param as _bdp,
-                                       board_constraint as _bc_via)
+        _dru_min_via = None
+        _dru_min_drill = None
+        try:
+            from list_nets import (board_default_netclass_param as _bdp,
+                                   board_constraint as _bc_via)
+            _board_min_via = _bc_via(args.input_file, 'min_via_diameter')
+            _board_min_drill = _bc_via(args.input_file, 'min_via_drill')
+            if not _vs_explicit:
                 _declared_via = _bdp(args.input_file, 'via_diameter')
-                _board_min_via = _bc_via(args.input_file, 'min_via_diameter')
-                _board_min_drill = _bc_via(args.input_file, 'min_via_drill')
-            except Exception:
-                _declared_via = None
-        if _vs_explicit and _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
-            # Explicit --via-size / --via-drill is an operator/fab decision
-            # (matching fine_pitch_track_ceiling's _track_width_explicit guard):
-            # warn with the exact BGA ref/pitch instead of overriding every via
-            # on the board below the caller's explicit specification.
+        except Exception:
+            _declared_via = None
+        try:
+            _dru_p = os.path.splitext(args.input_file)[0] + '.kicad_dru'
+            if os.path.isfile(_dru_p):
+                from design_rules import parse_dru as _pdru_cli
+                with open(_dru_p, 'r', encoding='utf-8') as _dfh:
+                    _dru_rules_cli, _ = _pdru_cli(_dfh.read())
+                for _dr_r in _dru_rules_cli:
+                    if getattr(_dr_r, 'condition', None) is not None:
+                        continue
+                    _cs_map = getattr(_dr_r, 'constraints', None) or {}
+                    for _ck, _cd in _cs_map.items():
+                        _cm = _cd.get('min') if isinstance(_cd, dict) else None
+                        if _cm is None:
+                            continue
+                        if _ck == 'via_diameter':
+                            _dru_min_via = max(_dru_min_via or 0.0, float(_cm))
+                        elif _ck in ('hole_size', 'via_drill'):
+                            _dru_min_drill = max(_dru_min_drill or 0.0, float(_cm))
+        except Exception:
+            pass
+        if (_vs_explicit or _esc_off_cli) and _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
+            # Explicit --via-size/--via-drill or --escalation off is a hard
+            # operator/fab floor (GitHub #2): warn with the exact BGA ref/pitch
+            # instead of silently shrinking every via on the board.
+            _why_keep = "explicit --via-size/--via-drill" if _vs_explicit else "--escalation off"
             print(f"Fine-pitch via ceiling: {_bga_label} fits {_ceil:g}mm vias, "
-                  f"smaller than explicit --via-size {args.via_size:g}mm -- "
-                  f"keeping explicit --via-size/--via-drill (omit --via-size "
-                  f"to allow auto-scaling, or lower --via-size if BGA escapes stall).")
+                  f"smaller than {args.via_size:g}mm -- keeping {args.via_size:g}/{args.via_drill:g}mm "
+                  f"({_why_keep}).")
             _ceil = None
+        if _dru_min_via is not None:
+            _board_min_via = max(_board_min_via or 0.0, _dru_min_via)
+        if _dru_min_drill is not None:
+            _board_min_drill = max(_board_min_drill or 0.0, _dru_min_drill)
         _via_floor_decl = max(
             [v for v in (_declared_via, _board_min_via) if v is not None],
             default=None,
@@ -10371,8 +10468,9 @@ For differential pair routing, use route_diff.py:
                   f"(fab min {_fabmin:g}mm).")
             args.via_size = _ceil
             _drill_floor = max(_fabmin * 0.6, _board_min_drill or 0.0)
-            args.via_drill = min(args.via_drill,
-                                 max(_drill_floor, _ceil - 0.10))
+            if not _vd_explicit:
+                args.via_drill = min(args.via_drill,
+                                     max(_drill_floor, _ceil - 0.10))
     except Exception as _e:
         print(f"  (fine-pitch via ceiling unavailable: {_e})")
 
@@ -10833,6 +10931,7 @@ For differential pair routing, use route_diff.py:
                 keep_input_copper=args.keep_input_copper,
                 incremental_from=args.incremental_from,
                 smoothing=args.smoothing,
+                mask_keepouts=args.mask_keepouts,
                 via_size=args.via_size,
                 via_drill=args.via_drill,
                 grid_step=args.grid_step,

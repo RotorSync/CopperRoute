@@ -228,6 +228,16 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
     for key in EFFORT_KEYS:
         merged[key] = sum(s.get(key, 0) for s in summaries)
 
+    # Preserve wall_time_s (prefer outermost / largest measured wall clock so
+    # reconcile sub-runs do not overwrite the full run's elapsed wall time)
+    # and phase_times_s (GitHub #4).
+    _wt_vals = [float(s['wall_time_s']) for s in summaries if s.get('wall_time_s') is not None]
+    if _wt_vals:
+        merged['wall_time_s'] = round(max(_wt_vals), 2)
+    _pt_first = next((s.get('phase_times_s') for s in summaries if isinstance(s.get('phase_times_s'), dict)), None)
+    if _pt_first is not None:
+        merged['phase_times_s'] = dict(_pt_first)
+
     # INCOMPLETENESS IS STICKY. `complete: false` marks a run that did not
     # finish, and merging is last-wins for everything not named
     # above -- so a complete second pass would erase a partial first pass's
@@ -762,6 +772,8 @@ def summary_min(merged: Dict, name_cap: int = 20) -> Dict:
         # asserting the run took that long.
         'main_loop_time_s': merged.get('total_time'),
     }
+    if merged.get('wall_time_s') is not None:
+        out['wall_time_s'] = merged.get('wall_time_s')
     if merged.get('finalize_excluded_nets'):
         out['finalize_excluded_nets'] = _names(
             merged['finalize_excluded_nets'])

@@ -2743,11 +2743,15 @@ def route_disconnected_regions(
         _open_ok_j = (lambda _x, _y, _r=root_j:
                       _on_material(_r, (_x, _y), strict=True))
 
-        # Progress indicator
+        # Progress indicator: count joins toward `planned` rather than raw
+        # attempts so retries never print [N/M] with N > M (GitHub #5).
+        _joined_so_far = routes_added + routes_coincident
+        _join_num = min(_joined_so_far + 1, planned) if planned > 0 else (_joined_so_far + 1)
+        _retry_note = f" (attempt #{edge_idx + 1})" if edge_idx > _joined_so_far else ""
         seed_note = f" (seed {len(seed_i)}x{len(seed_j)})" if reduced else ""
-        print(f"    [{edge_idx+1}/{planned}] Component {root_i} ({len(comp_members[root_i])} region(s), {len(anchors_i)} pts) <-> Component {root_j} ({len(comp_members[root_j])} region(s), {len(anchors_j)} pts){seed_note}...", end=" ", flush=True)
+        print(f"    [{_join_num}/{planned}]{_retry_note} Component {root_i} ({len(comp_members[root_i])} region(s), {len(anchors_i)} pts) <-> Component {root_j} ({len(comp_members[root_j])} region(s), {len(anchors_j)} pts){seed_note}...", end=" ", flush=True)
         if progress_callback:
-            progress_callback(min(edge_idx + 1, planned), planned,
+            progress_callback(_join_num, planned,
                               f"{net_name}: connecting plane regions")
 
         def _connect(a_i, a_j):

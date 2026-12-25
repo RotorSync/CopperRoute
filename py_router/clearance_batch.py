@@ -1334,9 +1334,9 @@ class SpatialClearanceAdapter:
         cached = self._keepout_cache.get(key)
         if cached is not None:
             return cached
-        board_info = getattr(pcb_data, 'board_info', None)
+        from mask_artwork import routing_keepouts as _rk_cb
         areas = []
-        for _ko in (getattr(board_info, 'keepouts', None) or []):
+        for _ko in _rk_cb(pcb_data):
             if _ko.get('tracks_allowed', True):
                 continue
             _poly = _ko.get('polygon') or []
@@ -1346,8 +1346,9 @@ class SpatialClearanceAdapter:
             _kxs = [p[0] for r in _rings for p in r]
             _kys = [p[1] for r in _rings for p in r]
             _kls = _ko.get('layers') or set()
+            _ko_meta = _ko if _ko.get('clearance') is not None else None
             areas.append((_rings, (min(_kxs), min(_kys), max(_kxs), max(_kys)),
-                          set(_kls) if _kls else None, None))
+                          set(_kls) if _kls else None, _ko_meta))
         for _ko in (getattr(pcb_data, '_net_keepouts', None) or []):
             if _ko.get('tracks_allowed', True):
                 continue
@@ -1539,19 +1540,21 @@ class SpatialClearanceAdapter:
 
             # 3. Keepout areas
             if keepout_areas:
-                margin = eff + hw - 1e-4
+                base_margin = eff + hw - 1e-4
                 _nobj = nets_map.get(net_id)
                 _nname = _nobj.name if _nobj is not None else ''
                 for rings, (kx0, ky0, kx1, ky1), kls, nko in keepout_areas:
                     if not _ko_on_layer(kls, layer):
                         continue
-                    if nko is not None and not (_nname and _nk_binds(nko, _nname)):
+                    _is_mask_ko = (nko is not None and nko.get('mask_artwork', False))
+                    if nko is not None and not _is_mask_ko and not (_nname and _nk_binds(nko, _nname)):
                         continue
-                    if nko is not None and nko.get('keep_in', False):
+                    if nko is not None and not _is_mask_ko and nko.get('keep_in', False):
                         from net_keepouts import segment_violates_keep_in as _nk_ki_seg
                         if _nk_ki_seg(x1, y1, x2, y2, hw * 2.0, nko):
                             return False
                         continue
+                    margin = (float(nko['clearance']) + hw - 1e-4) if (_is_mask_ko and nko.get('clearance') is not None) else base_margin
                     if maxx < kx0 - margin or minx > kx1 + margin or maxy < ky0 - margin or miny > ky1 + margin:
                         continue
                     if _rust_seg_hits_ko is not None:

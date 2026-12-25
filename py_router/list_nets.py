@@ -315,6 +315,7 @@ def board_default_netclass_clearance(pcb_path, design_rules=None):
 _PERIMETER_PKG_TOKENS = (
     'QFN', 'DFN', 'QFP', 'LCC', 'CLCC', 'PLCC', 'MLF',
     'WSON', 'VSON', 'SOIC', 'TSSOP', 'SSOP', 'MSOP', 'SOT',
+    'LAYOUTBORDER',
 )
 
 

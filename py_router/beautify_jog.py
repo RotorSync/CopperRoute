@@ -700,8 +700,9 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
 
 
 def _build_keepout_areas(pcb_data, config):
+    from mask_artwork import routing_keepouts as _rk_bj
     areas = []
-    for ko in (getattr(pcb_data.board_info, 'keepouts', None) or []):
+    for ko in _rk_bj(pcb_data):
         if ko.get('tracks_allowed', True):
             continue
         poly = ko.get('polygon') or []
@@ -713,7 +714,8 @@ def _build_keepout_areas(pcb_data, config):
         kls = ko.get('layers') or set()
         areas.append((rings,
                       (min(kxs), min(kys), max(kxs), max(kys)),
-                      set(kls) if kls else None))
+                      set(kls) if kls else None,
+                      ko.get('clearance')))
     if getattr(config, 'keepout_enabled', False):
         for kz in (getattr(pcb_data, 'keepout_zones', None) or []):
             if len(kz.points) >= 3:
@@ -721,6 +723,7 @@ def _build_keepout_areas(pcb_data, config):
                 kys = [p[1] for p in kz.points]
                 areas.append(([list(kz.points)],
                               (min(kxs), min(kys), max(kxs), max(kys)),
+                              None,
                               None))
     return areas
 
@@ -736,10 +739,16 @@ def _keepout_clears(areas, x1, y1, x2, y2, layer, w, clearance):
     if not areas:
         return True
     from obstacle_map import point_in_polygon, point_to_polygon_edge_distance
-    margin = clearance + w / 2.0
-    for rings, (kx0, ky0, kx1, ky1), kls in areas:
+    base_margin = clearance + w / 2.0
+    for item in areas:
+        if len(item) == 4:
+            rings, (kx0, ky0, kx1, ky1), kls, ko_clr = item
+        else:
+            rings, (kx0, ky0, kx1, ky1), kls = item
+            ko_clr = None
         if not _ko_on_layer(kls, layer):
             continue
+        margin = (float(ko_clr) + w / 2.0) if ko_clr is not None else base_margin
         if (max(x1, x2) < kx0 - margin or min(x1, x2) > kx1 + margin or
                 max(y1, y2) < ky0 - margin or min(y1, y2) > ky1 + margin):
             continue

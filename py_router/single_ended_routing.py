@@ -7658,12 +7658,14 @@ def _route_multipoint_taps_impl(
         _p3_pad_idx_cache[_ckey] = res
         return res
 
+    mst_attempts = 0
     for pass_num in range(max_passes):
         if len(routed_indices) == len(pad_info):
             break  # All pads connected
 
         # Find an edge that connects routed to unrouted (skip failed edges)
         edge_to_route = None
+        is_fallback_edge = False
         for edge in remaining_edges:
             idx_a, idx_b, length = edge
             edge_key = (min(idx_a, idx_b), max(idx_a, idx_b))
@@ -7707,6 +7709,7 @@ def _route_multipoint_taps_impl(
             if best is not None:
                 fallback_attempted.add(best[1])
                 edge_to_route = best
+                is_fallback_edge = True
                 print(f"    Fallback: attempting orphaned pad {best[1]} directly from connected copper")
 
         if edge_to_route is None:
@@ -7722,11 +7725,17 @@ def _route_multipoint_taps_impl(
         src_pad = pad_info[src_idx]
         tgt_pad = pad_info[tgt_idx]
 
-        # Show progress: [current/total] with failure count (global across all nets)
-        current_global = global_offset + edges_routed + len(failed_edges) + 1
+        # Show progress: [current/total] with failure count (global across all nets).
+        # Fallback orphaned-pad attempts are labeled separately so the MST numerator
+        # never exceeds global_total (GitHub #5).
         total_failed = global_failed + len(failed_edges)
         fail_str = f" ({total_failed} failed)" if total_failed > 0 else ""
-        print(f"    [{current_global}/{global_total}]{fail_str} Routing MST edge: pad {src_idx} -> pad {tgt_idx} (length={edge_len:.2f}mm) target=({tgt_pad[3]:.2f}, {tgt_pad[4]:.2f})")
+        if is_fallback_edge:
+            print(f"    [fallback #{len(fallback_attempted)}]{fail_str} Routing orphaned pad: pad {src_idx} -> pad {tgt_idx} (length={edge_len:.2f}mm) target=({tgt_pad[3]:.2f}, {tgt_pad[4]:.2f})")
+        else:
+            mst_attempts += 1
+            current_global = min(global_offset + mst_attempts, global_total) if global_total > 0 else (global_offset + mst_attempts)
+            print(f"    [{current_global}/{global_total}]{fail_str} Routing MST edge: pad {src_idx} -> pad {tgt_idx} (length={edge_len:.2f}mm) target=({tgt_pad[3]:.2f}, {tgt_pad[4]:.2f})")
 
         # Get target pad coordinates
         tgt_x, tgt_y = tgt_pad[3], tgt_pad[4]

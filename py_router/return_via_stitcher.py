@@ -414,14 +414,15 @@ def _keepout_forbids_via_at(pcb_data, config, net_id: int,
     net_obj = getattr(pcb_data, "nets", {}).get(net_id)
     net_name = getattr(net_obj, "name", "") if net_obj is not None else ""
 
+    from mask_artwork import routing_keepouts as _rk_rvs
     ko_entries = []
-    for ko in (getattr(binfo, "keepouts", None) or ()):
+    for ko in _rk_rvs(pcb_data):
         if ko.get("vias_allowed", True):
             continue
         poly = ko.get("polygon") or ()
         if len(poly) >= 3:
             holes = [h for h in (ko.get("holes") or ()) if len(h) >= 3]
-            ko_entries.append((poly, holes, None))
+            ko_entries.append((poly, holes, ko if ko.get("clearance") is not None else None))
     for ko in (getattr(pcb_data, "_net_keepouts", None) or ()):
         if ko.get("vias_allowed", True):
             continue
@@ -439,12 +440,17 @@ def _keepout_forbids_via_at(pcb_data, config, net_id: int,
                 ko_entries.append((poly, holes, None))
 
     for poly, holes, nko in ko_entries:
-        if nko is not None and not (net_name and _nk_binds(nko, net_name)):
+        _is_mask_ko = (nko is not None and nko.get("mask_artwork", False))
+        if nko is not None and not _is_mask_ko and not (net_name and _nk_binds(nko, net_name)):
             continue
+        _eff_margin = req_margin
+        if _is_mask_ko and nko.get("clearance") is not None:
+            _via_r = 0.5 * (getattr(config, "via_size", 0.45) or 0.45)
+            _eff_margin = min(req_margin, float(nko["clearance"]) + _via_r + 1e-4)
         xs = [p[0] for p in poly]
         ys = [p[1] for p in poly]
-        if (vx < min(xs) - req_margin or vx > max(xs) + req_margin
-                or vy < min(ys) - req_margin or vy > max(ys) + req_margin):
+        if (vx < min(xs) - _eff_margin or vx > max(xs) + _eff_margin
+                or vy < min(ys) - _eff_margin or vy > max(ys) + _eff_margin):
             continue
         if point_in_polygon(vx, vy, poly) and not any(point_in_polygon(vx, vy, h) for h in holes):
             return True
@@ -453,7 +459,7 @@ def _keepout_forbids_via_at(pcb_data, config, net_id: int,
             for i in range(n):
                 x1, y1 = ring[i]
                 x2, y2 = ring[(i + 1) % n]
-                if point_to_segment_distance(vx, vy, x1, y1, x2, y2) < req_margin:
+                if point_to_segment_distance(vx, vy, x1, y1, x2, y2) < _eff_margin:
                     return True
     return False
 

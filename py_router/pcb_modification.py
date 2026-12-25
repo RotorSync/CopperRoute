@@ -7640,8 +7640,9 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             meta.append((ring, (min(rxs), min(rys), max(rxs), max(rys)), edges))
         return meta
 
+    from mask_artwork import routing_keepouts as _rk_pm1
     _keepout_areas = []
-    for _ko in (getattr(board_info, 'keepouts', None) or []):
+    for _ko in _rk_pm1(pcb_data):
         if _ko.get('tracks_allowed', True):
             continue
         _poly = _ko.get('polygon') or []
@@ -7651,8 +7652,9 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         _kxs = [p[0] for r in _rings for p in r]
         _kys = [p[1] for r in _rings for p in r]
         _kls = _ko.get('layers') or set()
+        _ko_meta = _ko if _ko.get('clearance') is not None else None
         _keepout_areas.append((_pack_ko_rings(_rings), (min(_kxs), min(_kys), max(_kxs), max(_kys)),
-                               set(_kls) if _kls else None, None))
+                               set(_kls) if _kls else None, _ko_meta))
     for _ko in (getattr(pcb_data, '_net_keepouts', None) or []):
         if _ko.get('tracks_allowed', True):
             continue
@@ -7681,7 +7683,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         if not _keepout_areas:
             return True
         eff = pair_base(net_id, layer)
-        margin = eff + w / 2.0 - 1e-4
+        base_margin = eff + w / 2.0 - 1e-4
         _nobj = pcb_data.nets.get(net_id)
         _nname = _nobj.name if _nobj is not None else ''
         sx0, sx1 = (x1, x2) if x1 <= x2 else (x2, x1)
@@ -7689,13 +7691,15 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         for ring_meta, (kx0, ky0, kx1, ky1), kls, nko in _keepout_areas:
             if not _ko_on_layer(kls, layer):
                 continue
-            if nko is not None and not (_nname and _nk_binds(nko, _nname)):
+            _is_mask_ko = (nko is not None and nko.get('mask_artwork', False))
+            if nko is not None and not _is_mask_ko and not (_nname and _nk_binds(nko, _nname)):
                 continue
-            if nko is not None and nko.get('keep_in', False):
+            if nko is not None and not _is_mask_ko and nko.get('keep_in', False):
                 from net_keepouts import segment_violates_keep_in as _nk_ki_seg1
                 if _nk_ki_seg1(x1, y1, x2, y2, w, nko):
                     return False
                 continue
+            margin = (float(nko['clearance']) + w / 2.0 - 1e-4) if (_is_mask_ko and nko.get('clearance') is not None) else base_margin
             if (sx1 < kx0 - margin or sx0 > kx1 + margin or
                     sy1 < ky0 - margin or sy0 > ky1 + margin):
                 continue
@@ -10640,8 +10644,9 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     # unconditionally) and user-drawn keepouts (config.keepout_enabled, all
     # layers). Margin mirrors add_rule_area_keepout_obstacles: copper AND
     # clearance stay out (centreline >= clearance + w/2 from the boundary).
-    _keepout_areas = []          # (rings, bbox, layer_tokens_or_None)
-    for _ko in (getattr(pcb_data.board_info, 'keepouts', None) or []):
+    from mask_artwork import routing_keepouts as _rk_pm2
+    _keepout_areas = []          # (rings, bbox, layer_tokens_or_None, meta)
+    for _ko in _rk_pm2(pcb_data):
         if _ko.get('tracks_allowed', True):
             continue
         _poly = _ko.get('polygon') or []
@@ -10651,8 +10656,9 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         _kxs = [p[0] for r in _rings for p in r]
         _kys = [p[1] for r in _rings for p in r]
         _kls = _ko.get('layers') or set()
+        _ko_meta = _ko if _ko.get('clearance') is not None else None
         _keepout_areas.append((_rings, (min(_kxs), min(_kys), max(_kxs), max(_kys)),
-                               set(_kls) if _kls else None, None))
+                               set(_kls) if _kls else None, _ko_meta))
     # Net-filtered keep-outs (net_keepouts.py) bind only some nets; the route
     # detoured around them for those nets, so a shortcut must not undo it.
     for _ko in (getattr(pcb_data, '_net_keepouts', None) or []):
@@ -10683,18 +10689,20 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             return True
         from obstacle_map import point_in_polygon, point_to_polygon_edge_distance
         from net_keepouts import binds as _nk_binds
-        margin = clearance + w / 2.0
+        base_margin = clearance + w / 2.0
         _nname = getattr(pcb_data.nets.get(net_id), 'name', '') if net_id is not None else ''
         for rings, (kx0, ky0, kx1, ky1), kls, nko in _keepout_areas:
             if not _ko_on_layer(kls, layer):
                 continue
-            if nko is not None and not (_nname and _nk_binds(nko, _nname)):
+            _is_mask_ko = (nko is not None and nko.get('mask_artwork', False))
+            if nko is not None and not _is_mask_ko and not (_nname and _nk_binds(nko, _nname)):
                 continue
-            if nko is not None and nko.get('keep_in', False):
+            if nko is not None and not _is_mask_ko and nko.get('keep_in', False):
                 from net_keepouts import segment_violates_keep_in as _nk_ki_seg2
                 if _nk_ki_seg2(x1, y1, x2, y2, w, nko):
                     return False
                 continue
+            margin = (float(nko['clearance']) + w / 2.0) if (_is_mask_ko and nko.get('clearance') is not None) else base_margin
             if (max(x1, x2) < kx0 - margin or min(x1, x2) > kx1 + margin or
                     max(y1, y2) < ky0 - margin or min(y1, y2) > ky1 + margin):
                 continue

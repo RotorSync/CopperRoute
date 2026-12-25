@@ -789,6 +789,7 @@ ROUTE_CLI_ONLY = {
     '--output': "the output FILE path (it feeds chain pruning); the GUI "
                 "writes the live board",
     '--overwrite': "CLI file handling (write over the input file)",
+    '--no-mask-keepouts': "CLI opt-out for F.Mask/B.Mask artwork copper/via keep-outs (default on; GitHub #3)",
     '--json-out': "writes the JSON_SUMMARY to a file for a harness; the GUI "
                   "consumes results in memory",
     '--strict-sizes': "a harness EXIT-CODE flag (#857); changes no copper",

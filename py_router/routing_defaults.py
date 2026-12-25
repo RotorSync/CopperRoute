@@ -433,3 +433,6 @@ PARAM_RANGES = {
 LANE_COST = 5.0  # steps off-lane penalty multiplier
 LANE_FREE = 0.5  # mm half-width free band around lane
 LANE_RAMP = 1.0  # mm linear ramp outside free band
+
+# Solder-mask artwork openings (F.Mask / B.Mask) as copper/via keep-outs (GitHub #3)
+MASK_KEEPOUTS = True
