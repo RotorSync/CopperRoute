@@ -5905,7 +5905,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
             _b1_cascaded = set()
             _cascade_added = 0
             committed = False
-            _pending_trials = [(_p, _r, _a, _l, (), (), 0, False) for _p, _r, _a, _l in _trial_entries]
+            _pending_trials = [(_p, _r, _a, _l, (), (), 0, 0) for _p, _r, _a, _l in _trial_entries]
             _t_idx = 0
             while _t_idx < len(_pending_trials):
                 _prio_t, rip_ids, anchor_pts, _use_local_slice, _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, _compact_geom = _pending_trials[_t_idx]
@@ -6109,9 +6109,14 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         )
                     _pre_a_sids = {id(s) for s in pcb_data.segments}
                     _pre_a_vids = {id(v) for v in pcb_data.vias}
-                    def _cfg_compact_brip(_base_c, _target_nid):
+                    def _cfg_compact_brip(_base_c, _target_nid, via_cost_floor=None):
+                        _vc_cur = int(getattr(_base_c, "via_cost", 50) or 50)
+                        _vc_eff = max(_vc_cur, int(via_cost_floor)) if via_cost_floor else _vc_cur
                         if not _brip_can_narrow:
-                            return _base_c
+                            if _vc_eff == _vc_cur:
+                                return _base_c
+                            from dataclasses import replace as _c_rep
+                            return _c_rep(_base_c, via_cost=_vc_eff)
                         from dataclasses import replace as _c_rep
                         from fab_tiers import escalation_rungs as _c_erungs
                         _req_vd_c, _req_vdr_c = _admissible_via_for_net(_target_nid)
@@ -6185,14 +6190,16 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                 if _is_pwr_c
                                 else max(_req_tw_c, min(float(getattr(_base_c, 'track_width', _ctw) or _ctw), _ctw))
                             ),
+                            via_cost=_vc_eff,
                             net_via_sizes=_nvs_c,
                             net_track_widths=_ntw_c,
                         )
 
                     _phase_a_cfg = _cfg_forbid_layers(_avoid_a_lyrs)
                     _phase_b_cfg = _cfg_forbid_layers(_avoid_b_lyrs)
+                    _brip_vc_floor = 50 if _compact_geom == 2 else None
                     if _compact_geom:
-                        _phase_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id)
+                        _phase_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id, via_cost_floor=_brip_vc_floor)
                     _phase_a_max = 1 if num_now > 2 else None
                     _fb_ok_brip = (len(_round_queue) <= 3 and (_compact_geom or len(rip_ids) == 1))
                     _rcn_kw_a = {'allow_full_board_fallback': _fb_ok_brip}
@@ -6232,7 +6239,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                         _rcn_kw_b = {'allow_full_board_fallback': _fb_ok_brip}
                         if _avoid_b_lyrs or (_compact_geom and len(_copper_layers_brip) <= 2):
                             _rcn_kw_b['iter_cap'] = 600_000
-                        _pb_cfg_i = _cfg_compact_brip(_phase_b_cfg, bid) if _compact_geom else _phase_b_cfg
+                        _pb_cfg_i = _cfg_compact_brip(_phase_b_cfg, bid, via_cost_floor=_brip_vc_floor) if _compact_geom else _phase_b_cfg
                         b_edges, b_cfgs, b_num = _rescue_connect_net(
                             pcb_data, bid, _pb_cfg_i, net_clearances,
                             cancel_check=cancel_check, deadline=trial_deadline,
@@ -6256,8 +6263,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                     #     [B1, B2] from B1's own closest rippable neighbor pads (shove-and-rip).
                     if not all_b_ok and not _trial_expired and not _brip_expired() and time.monotonic() < _trial_mono_dl:
                         _ins_b = _t_idx
+                        _low_vc_a = int(getattr(_phase_a_cfg, "via_cost", 50) or 50) < 50
                         if not _compact_geom and _brip_can_narrow and (len(_round_queue) <= 4 or len(_copper_layers_brip) <= 2):
-                            _ckey = (tuple(sorted(rip_ids)), bool(_use_local_slice), _avoid_a_lyrs, _avoid_b_lyrs)
+                            _ckey = (tuple(sorted(rip_ids)), bool(_use_local_slice), _avoid_a_lyrs, _avoid_b_lyrs, 1)
                             if _ckey not in _seen_compact_keys:
                                 _cmp_a_cfg = _cfg_compact_brip(_phase_a_cfg, net_id)
                                 _a_new_v = [v for r in s_edges for v in (r.get('new_vias') or ())]
@@ -6277,7 +6285,19 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                     _pending_trials.insert(
                                         _ins_b,
                                         (_prio_t, rip_ids, anchor_pts, _use_local_slice,
-                                         _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, True)
+                                         _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, 1)
+                                    )
+                                    _ins_b += 1
+                        if _compact_geom != 2 and _low_vc_a and len(_round_queue) <= 2:
+                            _a_new_v2 = [v for r in s_edges for v in (r.get('new_vias') or ())]
+                            if len(_a_new_v2) >= 2:
+                                _ckey2 = (tuple(sorted(rip_ids)), bool(_use_local_slice), _avoid_a_lyrs, _avoid_b_lyrs, 2)
+                                if _ckey2 not in _seen_compact_keys:
+                                    _seen_compact_keys.add(_ckey2)
+                                    _pending_trials.insert(
+                                        _ins_b,
+                                        (_prio_t, rip_ids, anchor_pts, _use_local_slice,
+                                         _avoid_a_lyrs, _avoid_b_lyrs, _retry_d, 2)
                                     )
                                     _ins_b += 1
                         if (len(rip_ids) == 1 and _failed_b_id is not None
@@ -6334,7 +6354,7 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                                     _pending_trials.insert(
                                         _ins_b,
                                         (1.6, [_b1, _b2], anchor_pts, False,
-                                         (), (), 0, bool(_brip_can_narrow))
+                                         (), (), 0, 1 if _brip_can_narrow else 0)
                                     )
                                     _ins_b += 1
                                     _cascade_added += 1
