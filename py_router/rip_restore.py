@@ -91,25 +91,49 @@ def _conflict_sweep(pcb_data: PCBData, config: GridRouteConfig,
         board_segs.extend(_isegs)
         board_vias.extend(_ivias)
 
+    # Index board_segs by layer with precomputed bboxes for fast exact rejection
+    segs_by_layer = {}
+    for s in board_segs:
+        if s.net_id in own_ids:
+            continue
+        sx0 = s.start_x if s.start_x <= s.end_x else s.end_x
+        sx1 = s.end_x if s.start_x <= s.end_x else s.start_x
+        sy0 = s.start_y if s.start_y <= s.end_y else s.end_y
+        sy1 = s.end_y if s.start_y <= s.end_y else s.start_y
+        segs_by_layer.setdefault(s.layer, []).append((s, sx0, sy0, sx1, sy1, s.width * 0.5))
+    ext_vias = [v for v in board_vias if v.net_id not in own_ids]
+
     owners: set = set()
     for cand in segments:
-        c_clr_half = cand.width / 2
-        for s in board_segs:
-            if s.net_id in own_ids or s.layer != cand.layer \
-                    or s.net_id in owners:
+        c_clr_half = cand.width * 0.5
+        cx0 = cand.start_x if cand.start_x <= cand.end_x else cand.end_x
+        cx1 = cand.end_x if cand.start_x <= cand.end_x else cand.start_x
+        cy0 = cand.start_y if cand.start_y <= cand.end_y else cand.end_y
+        cy1 = cand.end_y if cand.start_y <= cand.end_y else cand.start_y
+        cand_pts = None
+        for s, sx0, sy0, sx1, sy1, s_hw in segs_by_layer.get(cand.layer, ()):
+            if s.net_id in owners:
                 continue
-            need = c_clr_half + s.width / 2 + _track_pair_clr(cand.net_id, s.net_id, cand.layer)
+            need = c_clr_half + s_hw + _track_pair_clr(cand.net_id, s.net_id, cand.layer)
+            if cx1 + need < sx0 or cx0 - need > sx1 or cy1 + need < sy0 or cy0 - need > sy1:
+                continue
+            if cand_pts is None:
+                cand_pts = list(_seg_points(cand))
             if any(point_to_segment_distance(px, py, s.start_x, s.start_y,
                                              s.end_x, s.end_y) < need
-                   for px, py in _seg_points(cand)):
+                   for px, py in cand_pts):
                 owners.add(s.net_id)
                 if not collect:
                     return owners
-        for v in board_vias:
-            if v.net_id in own_ids or v.net_id in owners:
+        for v in ext_vias:
+            if v.net_id in owners:
                 continue
-            need = c_clr_half + v.size / 2 + _pair_clr(cand.net_id, v.net_id, cand.layer)
-            if any(math.hypot(px - v.x, py - v.y) < need for px, py in _seg_points(cand)):
+            need = c_clr_half + v.size * 0.5 + _pair_clr(cand.net_id, v.net_id, cand.layer)
+            if v.x < cx0 - need or v.x > cx1 + need or v.y < cy0 - need or v.y > cy1 + need:
+                continue
+            if cand_pts is None:
+                cand_pts = list(_seg_points(cand))
+            if any(math.hypot(px - v.x, py - v.y) < need for px, py in cand_pts):
                 owners.add(v.net_id)
                 if not collect:
                     return owners

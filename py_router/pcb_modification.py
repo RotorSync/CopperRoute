@@ -663,21 +663,49 @@ def _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2) -> float:
     (#328) -- it is a hole, and a track crossing it is a fab defect no
     clearance check was looking at."""
     from kicad_parser import pad_drill_capsule
-    best = float('inf')
-    for pads in pcb_data.pads_by_net.values():
-        for pad in pads:
-            if getattr(pad, 'pad_type', '') != 'np_thru_hole':
-                continue
-            if getattr(pad, 'net_id', 0) != net_id:
-                continue          # foreign NPTH holes: the foreign scan has them
-            # Exact capsule distance (handles both circular drills and milled slots
-            # without circle-sampling error -- Codex R3 #4).
-            (ax, ay), (bx, by), radius = pad_drill_capsule(pad)
-            if radius <= 0.0:
-                continue
+    pbn = pcb_data.pads_by_net
+    if getattr(pcb_data, '_foreign_seg_arr_trust', False):
+        _npth_c = getattr(pcb_data, '_own_npth_caps_cache', None)
+        _npth_key = (id(pbn), len(pbn), getattr(pcb_data, '_copper_epoch', 0))
+        if _npth_c is None or _npth_c[0] != _npth_key:
+            _caps_by_net = {}
+            for _pads_n in pbn.values():
+                for _pad_n in _pads_n:
+                    if getattr(_pad_n, 'pad_type', '') != 'np_thru_hole':
+                        continue
+                    (_ax, _ay), (_bx, _by), _rad = pad_drill_capsule(_pad_n)
+                    if _rad <= 0.0:
+                        continue
+                    _nid_n = getattr(_pad_n, 'net_id', 0)
+                    _caps_by_net.setdefault(_nid_n, []).append((_ax, _ay, _bx, _by, _rad))
+            _npth_c = (_npth_key, _caps_by_net)
+            try:
+                pcb_data._own_npth_caps_cache = _npth_c
+            except Exception:
+                pass
+        _caps = _npth_c[1].get(net_id)
+        if not _caps:
+            return float('inf')
+        best = float('inf')
+        for ax, ay, bx, by, radius in _caps:
             d_cap = _seg_seg_min_dist(x1, y1, x2, y2, ax, ay, bx, by) - radius
             if d_cap < best:
                 best = d_cap
+        return best
+    best = float('inf')
+    for pad in pbn.get(net_id, ()):
+        if getattr(pad, 'pad_type', '') != 'np_thru_hole':
+            continue
+        if getattr(pad, 'net_id', 0) != net_id:
+            continue          # foreign NPTH holes: the foreign scan has them
+        # Exact capsule distance (handles both circular drills and milled slots
+        # without circle-sampling error -- Codex R3 #4).
+        (ax, ay), (bx, by), radius = pad_drill_capsule(pad)
+        if radius <= 0.0:
+            continue
+        d_cap = _seg_seg_min_dist(x1, y1, x2, y2, ax, ay, bx, by) - radius
+        if d_cap < best:
+            best = d_cap
     return best
 
 
@@ -8467,9 +8495,14 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                     layer_costs=[1000],
                     direction_preference_cost=0,
                 )
-                rpath, _riters, _ = r_loc.route_with_frontier(
-                    om, [(sg[0], sg[1], 0)], [(gg[0], gg[1], 0)], max_exp
-                )
+                if hasattr(r_loc, 'route_path_only'):
+                    rpath, _riters = r_loc.route_path_only(
+                        om, [(sg[0], sg[1], 0)], [(gg[0], gg[1], 0)], max_exp
+                    )
+                else:
+                    rpath, _riters, _ = r_loc.route_with_frontier(
+                        om, [(sg[0], sg[1], 0)], [(gg[0], gg[1], 0)], max_exp
+                    )
                 if not rpath or len(rpath) < 2:
                     # Only skip legacy Python A* when Rust proved the identical 8-connected
                     # grid has no path (exhausted frontier); on iter-cap, fall back to legacy.

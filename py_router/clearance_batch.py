@@ -536,6 +536,9 @@ class IncrementalForeignSegCache:
         self.pcb_data = pcb_data
         self._buffers = {}  # layer -> _LayerSegBuffer
         self._base_gen = _via_generation_sig(pcb_data)
+        self._base_gfx_objs = tuple(
+            s for s in pcb_data.segments if getattr(s, 'graphic', False)
+        )
         self._exp_seg_len = len(pcb_data.segments)
         self._exp_seg_id_sum = sum(map(id, pcb_data.segments))
         # Publish a valid (sig, {}) BEFORE calling _cached_own_pad_nets so
@@ -544,22 +547,44 @@ class IncrementalForeignSegCache:
         self._own_pad_nets = _cached_own_pad_nets(pcb_data)
 
     def _check_external_change(self, removed_segs=(), added_segs=()):
-        cur_gen = _via_generation_sig(self.pcb_data)
+        pcb = self.pcb_data
+        vias = pcb.vias
+        vtail = vias[-1] if vias else None
+        cur_via_part = (
+            getattr(pcb, '_copper_epoch', 0),
+            len(vias), id(vias),
+            (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None,
+        )
         exp_len = self._exp_seg_len - len(removed_segs) + len(added_segs)
         exp_sum = (self._exp_seg_id_sum
                    - sum(map(id, removed_segs))
                    + sum(map(id, added_segs)))
-        cur_segs = self.pcb_data.segments
-        if (cur_gen != self._base_gen
-                or len(cur_segs) != exp_len
-                or sum(map(id, cur_segs)) != exp_sum):
+        cur_segs = pcb.segments
+        _fast_ok = (
+            cur_via_part == self._base_gen[:4]
+            and len(cur_segs) == exp_len
+            and sum(map(id, cur_segs)) == exp_sum
+            and not any(getattr(s, 'graphic', False) for s in removed_segs)
+            and not any(getattr(s, 'graphic', False) for s in added_segs)
+        )
+        if _fast_ok and self._base_gfx_objs:
+            _cur_gfx = tuple(
+                (s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer, s.net_id)
+                for s in self._base_gfx_objs
+            )
+            if _cur_gfx != self._base_gen[4]:
+                _fast_ok = False
+        if not _fast_ok:
             from single_ended_routing import _cached_own_pad_nets
             self._buffers.clear()
-            self._base_gen = cur_gen
+            self._base_gen = _via_generation_sig(pcb)
+            self._base_gfx_objs = tuple(
+                s for s in cur_segs if getattr(s, 'graphic', False)
+            )
             self._exp_seg_len = len(cur_segs)
             self._exp_seg_id_sum = sum(map(id, cur_segs))
             self._sync_cache_dict()
-            self._own_pad_nets = _cached_own_pad_nets(self.pcb_data)
+            self._own_pad_nets = _cached_own_pad_nets(pcb)
             return True
         self._exp_seg_len = exp_len
         self._exp_seg_id_sum = exp_sum

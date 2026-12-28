@@ -3366,9 +3366,13 @@ def _probe_route_with_frontier_once(
             and _fwd_handle is not None and _bwd_handle is not None
             and _dyn_base >= 150_000
             and os.environ.get('KICAD_INTERLEAVE_FRONTIERS', '1') != '0'):
-        if len(config.layers) <= 2 and not _has_pours:
-            _t1 = max(60_000, probe_iterations * 5)
-            _checkpoints = [c for c in (_t1, 140_000) if probe_iterations < c < _dyn_base]
+        _is_fine_rescue = bool(_FINE_GRID_RESCUE_SEARCH.get())
+        if not _has_pours and (len(config.layers) <= 2 or _is_fine_rescue):
+            if _is_fine_rescue and (len(config.layers) > 2 or len(getattr(pcb_data, 'nets', None) or ()) >= 60):
+                _checkpoints = [c for c in (80_000, 220_000, 450_000) if probe_iterations < c < _dyn_base]
+            else:
+                _t1 = max(60_000, probe_iterations * 5)
+                _checkpoints = [c for c in (_t1, 140_000) if probe_iterations < c < _dyn_base]
             for _cap in _checkpoints:
                 if not _fwd_done:
                     path, _df, _tf, _, _fex = _fwd_handle.run(
@@ -3459,10 +3463,15 @@ def _probe_route_with_frontier_once(
                         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
     if first_reached_max and not _fwd_done:
+        _eff_fwd_base = _dyn_base
+        _eff_fwd_dyn_kw = _dyn_kw
+        if _cached_bwd_path is not None and not _has_pours and (bool(_FINE_GRID_RESCUE_SEARCH.get()) or len(getattr(pcb_data, 'nets', None) or ()) >= 60):
+            _eff_fwd_base = min(_dyn_base, 160_000)
+            _eff_fwd_dyn_kw = {}
         _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying {first_label} with full iterations...")
         if _fwd_handle is not None:
             path, _delta_f, full_iters, full_blocked, _fwd_exhausted = _fwd_handle.run(
-                router, obstacles, _dyn_base, **_dyn_kw, collect_blocked=True)
+                router, obstacles, _eff_fwd_base, **_eff_fwd_dyn_kw, collect_blocked=True)
             _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
             first_total_iters += _delta_f
             total_iterations += _delta_f
@@ -5745,9 +5754,13 @@ def _route_main_connection(router, obstacles, config, sources, targets, track_ma
                           f"trunk with {_neck_len_mm:.1f}mm endpoint neck zone{RESET}")
                     return (_nz[0], total_iters) + _nz[2:] + (True, None)
 
-        # 2. Stepped intermediate power width ladder (clamped per layer floor)
-        _mid_widths = [w for w in _power_width_ladder(net_w, neck_floor)
-                       if w > neck_floor + 0.04]
+        # 2. Stepped intermediate power width ladder (clamped per layer floor).
+        # During fine-grid rescue, skip intermediate width steps to avoid burning
+        # 5M-7M iterations per failed rescue rung (_assign_wide_route_widths still
+        # restores full width on every wide-clear segment of the floor retry).
+        _mid_widths = ([] if _FINE_GRID_RESCUE_SEARCH.get() else
+                       [w for w in _power_width_ladder(net_w, neck_floor)
+                        if w > neck_floor + 0.04])
         for w in _mid_widths:
             r = _route_connection_at_margin(
                 router, obstacles, config, sources, targets, _per_layer_margins_for(w),

@@ -1569,14 +1569,10 @@ def repair_planes(
                         corridor_ghosts.drop_net(_nid)
                     print(f"    (#517 ordering: {pcb_data.nets[_nid].name} "
                           f"reconnected in place)")
-            # The reconnect mutated copper; drop the cached plane fill models
-            # (mirrors the end-of-run reconnect).
-            try:
-                from plane_fill_model import _CACHE_ATTR as _PFM_CACHE_O
-                if hasattr(pcb_data, _PFM_CACHE_O):
-                    delattr(pcb_data, _PFM_CACHE_O)
-            except Exception:
-                pass
+            # The reconnect mutated copper; _cached_model keys each zone by its
+            # exact per-layer _foreign_copper and deps, and kept_fill keys by
+            # same-net anchors, so untouched-layer fill models stay valid and
+            # changed-layer models automatically rebuild on next query.
         except Exception as _e:
             print(f"{RED}    immediate reconnect failed: {_e}{RESET}")
 

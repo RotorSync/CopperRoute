@@ -97,13 +97,21 @@ impl QuaternaryHeap {
                 if c0 >= rem {
                     break;
                 }
-                let mut best = c0;
-                let end = (c0 + 4).min(rem);
-                for c in (c0 + 1)..end {
-                    if self.data[c].key < self.data[best].key {
-                        best = c;
+                // Strict comparisons keep the leftmost child on equal keys.
+                let children = &self.data[c0..];
+                let best = if children.len() >= 4 {
+                    let a = if children[1].key < children[0].key { 1 } else { 0 };
+                    let b = if children[3].key < children[2].key { 3 } else { 2 };
+                    c0 + if children[b].key < children[a].key { b } else { a }
+                } else {
+                    let mut best = 0;
+                    for i in 1..children.len() {
+                        if children[i].key < children[best].key {
+                            best = i;
+                        }
                     }
-                }
+                    c0 + best
+                };
                 if self.data[best].key < last.key {
                     self.data[idx] = self.data[best];
                     idx = best;
@@ -785,9 +793,16 @@ struct MultiBoxTargetHint {
 /// below `octile(state, B)`!
 const MAX_EXACT_FREE_VIAS: usize = 32;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FreeViaMode {
+    Inactive,
+    ActiveEmpty,
+    ActiveExact,
+}
+
 #[derive(Clone)]
 struct FreeViaHint {
-    active: bool,
+    mode: FreeViaMode,
     /// Exact free-via coordinates when `len <= MAX_EXACT_FREE_VIAS` (empty if `> MAX_EXACT_FREE_VIAS`).
     points: Vec<(i32, i32)>,
     /// Row-major `[target_idx * points.len() + fv_idx]` exact `octile(v, target_or_box)`.
@@ -818,7 +833,7 @@ fn octile_cost_box(gx: i32, gy: i32, min_x: i32, max_x: i32, min_y: i32, max_y: 
 impl FreeViaHint {
     fn empty() -> Self {
         Self {
-            active: false,
+            mode: FreeViaMode::Inactive,
             points: Vec::new(),
             fv_to_target: Vec::new(),
         }
@@ -834,11 +849,11 @@ impl FreeViaHint {
             return Self::empty();
         }
         if free_vias.len() > MAX_EXACT_FREE_VIAS {
-            // Too many free vias for per-via table: keep `active = true` with
+            // Too many free vias for per-via table: keep the hint active with
             // empty `points` so cross-layer targets fall back to `base + (dest_lc - cur_lc)+`
             // (which STILL preserves full `base = octile(state, B)`, never collapsing to 0!).
             return Self {
-                active: true,
+                mode: FreeViaMode::ActiveEmpty,
                 points: Vec::new(),
                 fv_to_target: Vec::new(),
             };
@@ -876,7 +891,7 @@ impl FreeViaHint {
         };
 
         Self {
-            active: true,
+            mode: FreeViaMode::ActiveExact,
             points,
             fv_to_target,
         }
@@ -987,12 +1002,16 @@ impl MultiBoxTargetHint {
             }
         }
 
-        let mut boxes: Vec<TargetBox> = parts
+        let boxes: Vec<TargetBox> = parts
             .into_iter()
             .map(|(layer, _, min_x, max_x, min_y, max_y)| TargetBox {
                 min_x, max_x, min_y, max_y, layer,
             })
             .collect();
+        Self::from_boxes(boxes)
+    }
+
+    fn from_boxes(mut boxes: Vec<TargetBox>) -> Self {
         // Deterministic ordering across runs (grouped by layer)
         boxes.sort_unstable_by_key(|b| (b.layer, b.min_x, b.min_y, b.max_x, b.max_y));
         let mut layer_spans: Vec<LayerBoxSpan> = Vec::new();
@@ -1023,22 +1042,19 @@ impl MultiBoxTargetHint {
     }
 
     #[inline]
-    fn heuristic<const BACKWARD: bool>(
+    fn heuristic(
         &self,
-        router: &GridRouter,
         state: &GridState,
-        min_layer_cost: i32,
-        cur_layer_cost: i64,
-        paid_via_cost: i64,
+        unit_diag: i64,
+        unit_orth: i64,
+        same_init_g: i64,
+        bounds_for: impl Fn(usize, u8) -> (i64, ViaBounds),
         free_via_hint: &FreeViaHint,
         proximity_heuristic_cost: i32,
     ) -> i32 {
         let mut min_h = i64::MAX;
         let gx = state.gx as i64;
         let gy = state.gy as i64;
-        let min_lc = min_layer_cost as i64;
-        let unit_diag = (DIAG_COST as i64).saturating_mul(min_lc) / 1000;
-        let unit_orth = (ORTHO_COST as i64).saturating_mul(min_lc) / 1000;
         let prox_h = proximity_heuristic_cost as i64;
         let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
         let mut d_s_ready = false;
@@ -1049,11 +1065,7 @@ impl MultiBoxTargetHint {
             if sp.layer != state.layer {
                 continue;
             }
-            let init_g = if BACKWARD {
-                (cur_layer_cost - min_lc).max(0)
-            } else {
-                0
-            };
+            let init_g = same_init_g;
             for b in &self.boxes[sp.start as usize..sp.end as usize] {
                 let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
                 let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
@@ -1075,25 +1087,12 @@ impl MultiBoxTargetHint {
         }
 
         // Pass 2: cross-layer spans with O(1) whole-layer bbox pruning + per-box pruning.
-        for sp in &self.layer_spans {
+        for (i, sp) in self.layer_spans.iter().enumerate() {
             if sp.layer == state.layer {
                 continue;
             }
-            let dest_lc = router.layer_cost_or_default(sp.layer as usize) as i64;
-            let (init_g, paid_vh, free_vh) = if BACKWARD {
-                (
-                    (dest_lc - min_lc).max(0),
-                    paid_via_cost.saturating_add(cur_layer_cost - dest_lc).max(0),
-                    (cur_layer_cost - dest_lc).max(0),
-                )
-            } else {
-                (
-                    0,
-                    paid_via_cost.saturating_add(dest_lc - cur_layer_cost).max(0),
-                    (dest_lc - cur_layer_cost).max(0),
-                )
-            };
-            let min_vh = if free_via_hint.active { free_vh } else { paid_vh };
+            let (init_g, bounds) = bounds_for(i, sp.layer);
+            let min_vh = bounds.minimum(free_via_hint.mode);
 
             // Whole-layer bounding box O(1) lower bound check
             let lcx = gx.clamp(sp.min_x as i64, sp.max_x as i64);
@@ -1131,15 +1130,14 @@ impl MultiBoxTargetHint {
                 if init_g.saturating_add(base).saturating_add(min_vh).saturating_add(prox_term) >= min_h {
                     continue;
                 }
-                let paid_h = base.saturating_add(paid_vh);
-                let core_h = if free_via_hint.active {
+                let core_h = if free_via_hint.mode == FreeViaMode::ActiveExact {
                     let detour = free_via_hint.best_detour_for_target(
                         state.gx, state.gy, bi, base, unit_diag, unit_orth,
                         &mut d_s_cache, &mut d_s_ready,
                     );
-                    paid_h.min(detour.saturating_add(free_vh))
+                    base.saturating_add(bounds.paid).min(detour.saturating_add(bounds.free))
                 } else {
-                    paid_h
+                    base.saturating_add(min_vh)
                 };
                 let h = init_g.saturating_add(core_h).saturating_add(prox_term);
                 if h < min_h {
@@ -1178,7 +1176,121 @@ impl TargetHint {
     }
 }
 
+// Unlike a real transition, the heuristic clamps the via price before adding
+// the layer delta. Keep the two calculations distinct for negative via prices.
+#[derive(Clone, Copy)]
+struct ViaBounds {
+    paid: i64,
+    free: i64,
+}
+
+impl ViaBounds {
+    fn new(delta: i64, paid: i64) -> Self {
+        Self { paid: paid.saturating_add(delta).max(0), free: delta.max(0) }
+    }
+
+    #[inline]
+    fn minimum(self, mode: FreeViaMode) -> i64 {
+        if mode == FreeViaMode::Inactive { self.paid } else { self.free }
+    }
+}
+
+struct SearchHeuristic {
+    unit_diag: i64,
+    unit_orth: i64,
+    single: Option<GridState>,
+    grouped: Option<MultiBoxTargetHint>,
+    free_vias: FreeViaHint,
+    // Row-major by current layer, then target layer span (one column for a single goal).
+    bounds: Vec<ViaBounds>,
+}
+
+impl SearchHeuristic {
+    fn new(router: &GridRouter, layers: usize, min_cost: i32, single: Option<GridState>,
+           grouped: Option<MultiBoxTargetHint>, free_vias: FreeViaHint) -> Self {
+        let mut bounds = Vec::new();
+        for l in 0..layers {
+            let current = router.layer_cost_or_default(l) as i64;
+            let bound = |dest: u8| ViaBounds::new(
+                router.layer_cost_or_default(dest as usize) as i64 - current,
+                router.via_cost.max(0) as i64,
+            );
+            if let Some(t) = single {
+                bounds.push(bound(t.layer));
+            } else if let Some(ref groups) = grouped {
+                bounds.extend(groups.layer_spans.iter().map(|span| bound(span.layer)));
+            }
+        }
+        Self {
+            unit_diag: DIAG_COST as i64 * min_cost as i64 / 1000,
+            unit_orth: ORTHO_COST as i64 * min_cost as i64 / 1000,
+            single, grouped, free_vias, bounds,
+        }
+    }
+
+    #[inline]
+    fn estimate(&self, router: &GridRouter, state: &GridState) -> i32 {
+        let layer = state.layer as usize;
+        let raw = if let Some(t) = self.single {
+            let dx = (state.gx as i64 - t.gx as i64).abs();
+            let dy = (state.gy as i64 - t.gy as i64).abs();
+            let base = dx.min(dy).saturating_mul(self.unit_diag)
+                .saturating_add((dx - dy).abs().saturating_mul(self.unit_orth));
+            let mut h = base;
+            if state.layer != t.layer {
+                let bound = self.bounds[layer];
+                h = match self.free_vias.mode {
+                    FreeViaMode::Inactive => base.saturating_add(bound.paid),
+                    FreeViaMode::ActiveEmpty => base.saturating_add(bound.free),
+                    FreeViaMode::ActiveExact => {
+                        // Only one target: no distance cache needed.
+                        let mut detour = i64::MAX;
+                        for (&(x, y), &tail) in self.free_vias.points.iter().zip(&self.free_vias.fv_to_target) {
+                            let head = octile_cost_pts(state.gx, state.gy, x, y, self.unit_diag, self.unit_orth);
+                            detour = detour.min(head.saturating_add(tail));
+                            if detour == base { break; }
+                        }
+                        base.saturating_add(bound.paid).min(detour.max(base).saturating_add(bound.free))
+                    }
+                };
+            }
+            if router.proximity_heuristic_cost > 0 {
+                h = h.saturating_add(dx.max(dy).saturating_mul(router.proximity_heuristic_cost as i64));
+            }
+            h.clamp(0, i32::MAX as i64) as i32
+        } else if let Some(groups) = &self.grouped {
+            let offset = layer * groups.layer_spans.len();
+            groups.heuristic(
+                state, self.unit_diag, self.unit_orth, 0,
+                |i, _| (0, self.bounds[offset + i]),
+                &self.free_vias, router.proximity_heuristic_cost,
+            )
+        } else {
+            return 0;
+        };
+        if router.h_weight == 1.0 {
+            raw
+        } else {
+            (raw as f64 * router.h_weight as f64).clamp(0.0, i32::MAX as f64) as i32
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanarMode {
+    Plain,
+    Proximity,
+    General,
+}
+
 pub(crate) struct GridSearch {
+    move_cost_tbl: Vec<[i64; 8]>,
+    dir_pen_tbl: Vec<[i64; 8]>,
+    turn_cost_tbl: [[i64; 8]; 9],
+    planar_mode: Vec<PlanarMode>,
+    via_destinations: Vec<Vec<u8>>,
+    paid_via_trans: Vec<Vec<i64>>,
+    free_via_trans: Vec<Vec<i64>>,
     pub(crate) open_set: QuaternaryHeap,
     pub(crate) store: NodeStore,
     obs_view: Option<DilatedObstacleView>,
@@ -1189,18 +1301,12 @@ pub(crate) struct GridSearch {
     pub(crate) max_iterations: u32,
     /// Single-target fast path (`u64::MAX` when targets.len() != 1).
     single_target_key: u64,
-    single_target: Option<GridState>,
+    heuristic: SearchHeuristic,
     source_coords: Vec<(i32, i32, u8)>,
     target_coords: Vec<(i32, i32, u8)>,
     reachability_checked: bool,
     target_set: FxHashSet<u64>,
-    target_states: Vec<GridState>,
-    target_hint: TargetHint,
     opts: SearchOptions,
-    /// Search-invariant cached flags & costs (hoisted out of 8-neighbor hot loop).
-    min_layer_cost: i32,
-    paid_via_h_cost: i64,
-    free_via_hint: FreeViaHint,
     has_stub_prox: bool,
     has_attr_field: bool,
     has_vert_attr: bool,
@@ -1289,7 +1395,16 @@ impl GridSearch {
         } else {
             (None, u64::MAX)
         };
-        let target_hint = TargetHint::from_states(&target_states);
+        let mut target_hint = TargetHint::from_states(&target_states);
+        // Small sets use exact point boxes. Group before building the free-via
+        // table so each detour row stays paired with its sorted target.
+        if target_states.len() > 1 && target_hint.multi_box.is_none() {
+            target_hint.multi_box = Some(MultiBoxTargetHint::from_boxes(
+                target_states.iter().map(|t| TargetBox {
+                    min_x: t.gx, max_x: t.gx, min_y: t.gy, max_y: t.gy, layer: t.layer,
+                }).collect(),
+            ));
+        }
 
         let mut open_set = QuaternaryHeap::new();
         let track_last_via = opts.via_min_span_cells > 0 && opts.via_short_dip_penalty > 0;
@@ -1305,7 +1420,6 @@ impl GridSearch {
         if router.layer_costs.len() < obstacles.num_layers {
             min_layer_cost = min_layer_cost.min(1000);
         }
-        let paid_via_h_cost = router.via_cost.max(0) as i64;
         // Detour-aware free-via lower bound guarantees strict admissibility &
         // optimality whenever admissible A* is requested (`h_weight <= 1.0`,
         // Codex #35 §3.5). In weighted greedy mode (`h_weight > 1.0`), keep
@@ -1337,6 +1451,69 @@ impl GridSearch {
                 st_cells_mask |= 1u64 << l;
             }
         }
+        // Include out-of-map source layers: they may still escape via a valid layer.
+        let layers = obstacles.num_layers.min(256)
+            .max(sources.iter().map(|s| s.2 as usize + 1).max().unwrap_or(0));
+        let mut move_cost_tbl = Vec::with_capacity(layers);
+        let mut dir_pen_tbl = Vec::with_capacity(layers);
+        let mut planar_mode = Vec::with_capacity(layers);
+        let mut via_destinations = Vec::with_capacity(layers);
+        let mut paid_via_trans = Vec::with_capacity(layers);
+        let mut free_via_trans = Vec::with_capacity(layers);
+        let general = opts.collinear_vias || opts.via_exclusion_radius > 0
+            || opts.norm_start_dir.is_some() || opts.norm_end_dir.is_some()
+            || has_vert_attr || !router.attraction_path.is_empty()
+            || router.attraction_potential > 0 || !router.lane_path.is_empty();
+        for l in 0..layers {
+            let lc = router.layer_cost_or_default(l) as i64;
+            let pref = router.layer_direction_preferences.get(l).copied().unwrap_or(255);
+            move_cost_tbl.push(DIRECTIONS.map(|(dx, dy)| {
+                let base = if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST };
+                base as i64 * lc / 1000
+            }));
+            dir_pen_tbl.push(DIRECTIONS.map(|(dx, dy)| {
+                if (pref == 0 && dy != 0) || (pref == 1 && dx != 0) {
+                    router.direction_preference_cost.max(0) as i64
+                } else {
+                    0
+                }
+            }));
+            planar_mode.push(if general || opts.track_margin.at(l) > 0.0 || l >= obstacles.num_layers {
+                PlanarMode::General
+            } else if has_stub_prox || obstacles.has_layer_proximity(l) {
+                PlanarMode::Proximity
+            } else {
+                PlanarMode::Plain
+            });
+
+            // Preserve ascending layer order and the original u8 range.
+            let mut destinations = Vec::new();
+            let mut paid = Vec::new();
+            let mut free = Vec::new();
+            for dest in 0..obstacles.num_layers as u8 {
+                let d = dest as usize;
+                if d != l && !router.layer_forbidden(d) {
+                    destinations.push(dest);
+                }
+                let delta = router.layer_cost_or_default(d) as i64 - lc;
+                paid.push((router.via_cost as i64 + delta).max(0));
+                free.push(delta.max(0));
+            }
+            via_destinations.push(destinations);
+            paid_via_trans.push(paid);
+            free_via_trans.push(free);
+        }
+        // Row 8 is a source or a via arrival (no planar predecessor).
+        let mut turn_cost_tbl = [[0i64; 8]; 9];
+        for (prev, row) in turn_cost_tbl[..8].iter_mut().enumerate() {
+            *row = DIRECTIONS.map(|(dx, dy)| {
+                let delta = (octant_index(dx, dy) - prev as i32) & 7;
+                router.turn_cost as i64 * delta.min(8 - delta) as i64 / 2
+            });
+        }
+        let heuristic = SearchHeuristic::new(
+            router, layers, min_layer_cost, single_target, target_hint.multi_box, free_via_hint,
+        );
         let mut initial_h = i32::MAX;
 
         let source_coords = sources.clone();
@@ -1347,16 +1524,7 @@ impl GridSearch {
             // Penalize starting on expensive layers
             let layer_cost = router.layer_cost_or_default(layer as usize);
             let initial_g = (layer_cost - min_layer_cost).max(0);
-            let h = router.heuristic_to_targets_fast(
-                &state,
-                &target_states,
-                &target_hint,
-                single_target,
-                min_layer_cost,
-                layer_cost as i64,
-                paid_via_h_cost,
-                &free_via_hint,
-            );
+            let h = heuristic.estimate(router, &state);
             initial_h = initial_h.min(h);
             let node_idx = store.set_source(gx, gy, layer, initial_g);
             open_set.push(OpenEntry {
@@ -1380,6 +1548,13 @@ impl GridSearch {
             * router.h_weight).max(1.0) as i32;
 
         Self {
+            move_cost_tbl,
+            dir_pen_tbl,
+            turn_cost_tbl,
+            planar_mode,
+            via_destinations,
+            paid_via_trans,
+            free_via_trans,
             open_set,
             store,
             obs_view,
@@ -1389,17 +1564,12 @@ impl GridSearch {
             iterations: 0,
             max_iterations,
             single_target_key,
-            single_target,
+            heuristic,
             source_coords,
             target_coords,
             reachability_checked: false,
             target_set,
-            target_states,
-            target_hint,
             opts,
-            min_layer_cost,
-            paid_via_h_cost,
-            free_via_hint,
             has_stub_prox,
             has_attr_field,
             has_vert_attr,
@@ -1568,6 +1738,72 @@ impl GridSearch {
         true
     }
 
+    // The caller guarantees a zero-margin 3x3 neighborhood wholly inside this
+    // node tile. The two proximity closures specialize the same relaxation loop.
+    #[inline]
+    fn expand_interior<S: SearchSink>(
+        &mut self,
+        router: &GridRouter,
+        sink: &mut S,
+        current: &GridState,
+        current_idx: u32,
+        g: i32,
+        prev_oct: usize,
+        blocked_dirs: u8,
+        proximity: impl Fn(i32, i32) -> i64,
+    ) {
+        // Row-major 64x64 slots in DIRECTIONS order, including negative tiles.
+        const OFFSETS: [i32; 8] = [1, -63, -64, -65, -1, 63, 64, 65];
+        let layer = current.layer as usize;
+        let moves = &self.move_cost_tbl[layer];
+        let turns = &self.turn_cost_tbl[prev_oct];
+        let penalties = &self.dir_pen_tbl[layer];
+        let center = (current_idx & 4095) as i32;
+        let tile = &mut self.store.tiles[(current_idx >> 12) as usize];
+        let slots = &mut tile.slots;
+        let steps = slots[center as usize].steps + 1;
+        for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+            let pos = (center + OFFSETS[i]) as usize;
+            let slot = &mut slots[pos];
+            if slot.parent & CLOSED_BIT32 != 0 {
+                continue;
+            }
+            let x = current.gx + dx;
+            let y = current.gy + dy;
+            if blocked_dirs & (1 << i) != 0 {
+                sink.on_blocked(x, y, current.layer);
+                continue;
+            }
+            if slot.g <= g {
+                continue;
+            }
+            // All terms derive from i32 inputs, including the layer scaling
+            // and the sum of two proximity fields. Their sum fits in i64.
+            let cost = (moves[i] + turns[i] + proximity(x, y) + penalties[i])
+                .clamp(moves[i] / 10, i32::MAX as i64);
+            let new_g = g.saturating_add(cost as i32);
+            if new_g >= slot.g {
+                continue;
+            }
+            if slot.g != i32::MAX {
+                sink.on_revisit();
+            }
+            *slot = NodeSlot { g: new_g, parent: current_idx, steps };
+            if self.store.track_last_via {
+                tile.last_via[pos] = tile.last_via[center as usize];
+            }
+            let h = self.heuristic.estimate(router, &GridState::new(x, y, current.layer));
+            self.open_set.push(OpenEntry {
+                f_score: new_g.saturating_add(h),
+                g_score: new_g,
+                node_idx: (current_idx & !4095) | pos as u32,
+                counter: self.counter,
+            });
+            self.counter += 1;
+            sink.on_push();
+        }
+    }
+
     /// Pop and process one open-set entry.
     pub(crate) fn step<S: SearchSink>(
         &mut self,
@@ -1719,20 +1955,23 @@ impl GridSearch {
             if pdx == 0 && pdy == 0 { (0, 0) } else { (pdx.signum(), pdy.signum()) }
         });
 
+        let cur_layer_u = current.layer as usize;
+        let has_attr_pot = router.attraction_potential > 0;
+        let cur_phi = if has_attr_pot {
+            router.path_attraction_potential(current.gx, current.gy, current.layer) as i64
+        } else {
+            0
+        };
+
         // Expand neighbors - 8 directions.
         // S6: the layer_forbidden(current.layer) test is hoisted out of the
         // direction loop (G2: no track on a forbidden source layer).
-        if !router.layer_forbidden(current.layer as usize) {
-            let cur_layer_u = current.layer as usize;
+        'planar: {
+            if router.layer_forbidden(cur_layer_u) {
+                break 'planar;
+            }
             let raw_layer_margin = self.opts.track_margin.at(cur_layer_u);
             let layer_margin = if raw_layer_margin > 0.0 { raw_layer_margin } else { 0.0 };
-            let layer_multiplier = router.layer_cost_or_default(cur_layer_u);
-            let preferred_dir = if router.direction_preference_cost > 0 {
-                router.layer_direction_preferences
-                    .get(cur_layer_u).copied().unwrap_or(255)
-            } else {
-                255
-            };
             let soft_dir_pen = self.opts.direction_soft_penalty as i64;
             let all_in_node_tile = ((current.gx & 63) as u32).wrapping_sub(1) < 62
                 && ((current.gy & 63) as u32).wrapping_sub(1) < 62;
@@ -1782,18 +2021,10 @@ impl GridSearch {
             };
             let has_valid_layer = cur_layer_u < obstacles.num_layers;
             let has_path_attr = !router.attraction_path.is_empty();
-            let has_attr_pot = router.attraction_potential > 0;
-            let cur_phi = if has_attr_pot {
-                router.path_attraction_potential(current.gx, current.gy, current.layer) as i64
-            } else {
-                0
-            };
-            // Precompute turn-cost lookup for each of the 8 DIRECTIONS (matches octant_index).
-            const DIR_OCTANT: [i32; 8] = [0, 7, 6, 5, 4, 3, 2, 1];
             const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
-            let prev_oct: i32 = match prev_direction {
-                Some((pdx, pdy)) if pdx != 0 || pdy != 0 => octant_index(pdx, pdy),
-                _ => -1,
+            let prev_oct = match prev_direction {
+                Some((dx, dy)) if dx != 0 || dy != 0 => octant_index(dx, dy) as usize,
+                _ => 8,
             };
             let near_bga = self.has_bga && obstacles.is_near_bga_zone(current.gx, current.gy);
             let neck_near_cur = self.neck_zone.active
@@ -1809,6 +2040,75 @@ impl GridSearch {
             } else {
                 None
             };
+            let has_stub_prox = self.has_stub_prox;
+            let proximity_at = |ngx: i32, ngy: i32| {
+                let same_ptile = all_in_prox_tile
+                    || ((ngx >> 4) == p_tx && (ngy >> 4) == p_ty);
+                let p_slot = (((ngy & 15) << 4) | (ngx & 15)) as usize;
+                let stub_raw = if !has_stub_prox {
+                    0
+                } else if same_ptile {
+                    cur_stub_tile.map_or(0, |t| t[p_slot])
+                } else {
+                    obstacles.stub_proximity.get(ngx, ngy)
+                };
+                let stub_cost = if stub_raw == 0 {
+                    0
+                } else {
+                    obstacles.apply_stub_exempt(ngx, ngy, stub_raw)
+                };
+                let layer_prox = if !has_lprox {
+                    0
+                } else if same_ptile {
+                    let mut lp = cur_lprox_tile
+                        .map_or(0, |t| t[p_slot])
+                        .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
+                    if let Some(bt) = cur_bga_col_tile {
+                        let bc = bt[p_slot];
+                        if bc.has_overflow != 0 {
+                            lp = lp.max(obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u));
+                        } else if bc.applies_inline(bga_exempt_net, cur_layer_u) {
+                            lp = lp.max(bc.cost);
+                        }
+                    }
+                    lp
+                } else {
+                    obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
+                };
+                let proximity_cost = (stub_cost as i64) + (layer_prox as i64);
+                (stub_raw, proximity_cost, same_ptile, p_slot)
+            };
+
+            let mode = self.planar_mode[cur_layer_u];
+            if all_in_node_tile && mode != PlanarMode::General {
+                if let Some(mask) = hoisted_mask3x3 {
+                    // Resolve exemptions once. Report blocks in the neighbor loop
+                    // only after checking closed, just like the general path.
+                    let mut blocked_dirs = 0u8;
+                    if mask != 0 {
+                        for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+                            if mask & (1 << DIR_MASK3X3_BIT[i]) != 0
+                                && !(has_st_here && obstacles.source_target_cells[cur_layer_u]
+                                    .contains(&pack_xy(current.gx + dx, current.gy + dy)))
+                            {
+                                blocked_dirs |= 1 << i;
+                            }
+                        }
+                    }
+                    if mode == PlanarMode::Plain {
+                        self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                                             blocked_dirs, |_, _| 0);
+                    } else {
+                        self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                                             blocked_dirs, |x, y| proximity_at(x, y).1);
+                    }
+                    break 'planar;
+                }
+            }
+
+            let move_costs = &self.move_cost_tbl[cur_layer_u];
+            let direction_costs = &self.dir_pen_tbl[cur_layer_u];
+            let turn_costs = &self.turn_cost_tbl[prev_oct];
             let hoisted_dil: Option<(usize, bool, Option<i32>)> = if has_valid_layer
                 && layer_margin > 0.0
                 && layer_margin.is_finite()
@@ -1957,6 +2257,11 @@ impl GridSearch {
                     continue;
                 }
 
+                // All edge costs are clamped nonnegative. Record blocked cells first.
+                if existing_g <= g {
+                    continue;
+                }
+
                 // Via exclusion - can't approach our own vias once we've moved away
                 if self.opts.via_exclusion_radius > 0
                     && check_via_exclusion(ngx, ngy, current.gx, current.gy,
@@ -1964,61 +2269,10 @@ impl GridSearch {
                     continue;
                 }
 
-                let base_move_cost = if dx != 0 && dy != 0 { DIAG_COST } else { ORTHO_COST };
-                // Apply layer cost multiplier (1000 = 1.0x, 1500 = 1.5x, etc.)
-                let move_cost = if layer_multiplier == 1000 {
-                    base_move_cost as i64
-                } else {
-                    (base_move_cost as i64 * layer_multiplier as i64) / 1000
-                };
-                // Turn cost proportional to the turn ANGLE (soft-knobs N5)
-                let turn_cost = if prev_oct >= 0 {
-                    let di = DIR_OCTANT[dir_idx];
-                    if di != prev_oct {
-                        let delta = (di - prev_oct) & 7;
-                        let angle_units = delta.min(8 - delta); // 1=45deg .. 4=180deg
-                        (router.turn_cost as i64 * angle_units as i64) / 2
-                    } else {
-                        0i64
-                    }
-                } else {
-                    0i64
-                };
+                let move_cost = move_costs[dir_idx];
+                let turn_cost = turn_costs[dir_idx];
                 // Hoisted 16x16 tile lookup for stub & layer proximity + attraction
-                let same_ptile = all_in_prox_tile
-                    || ((ngx >> 4) == p_tx && (ngy >> 4) == p_ty);
-                let p_slot = (((ngy & 15) << 4) | (ngx & 15)) as usize;
-                let stub_raw = if !self.has_stub_prox {
-                    0
-                } else if same_ptile {
-                    cur_stub_tile.map_or(0, |t| t[p_slot])
-                } else {
-                    obstacles.stub_proximity.get(ngx, ngy)
-                };
-                let stub_cost = if stub_raw == 0 {
-                    0
-                } else {
-                    obstacles.apply_stub_exempt(ngx, ngy, stub_raw)
-                };
-                let layer_prox = if !has_lprox {
-                    0
-                } else if same_ptile {
-                    let mut lp = cur_lprox_tile
-                        .map_or(0, |t| t[p_slot])
-                        .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
-                    if let Some(bt) = cur_bga_col_tile {
-                        let bc = bt[p_slot];
-                        if bc.has_overflow != 0 {
-                            lp = lp.max(obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u));
-                        } else if bc.applies_inline(bga_exempt_net, cur_layer_u) {
-                            lp = lp.max(bc.cost);
-                        }
-                    }
-                    lp
-                } else {
-                    obstacles.get_layer_proximity_cost(ngx, ngy, cur_layer_u)
-                };
-                let proximity_cost = (stub_cost as i64) + (layer_prox as i64);
+                let (stub_raw, proximity_cost, same_ptile, p_slot) = proximity_at(ngx, ngy);
                 // Attraction bonus for positions aligned with tracks on other layers
                 let attraction_bonus = if !self.has_vert_attr || stub_raw > 0 {
                     0i64
@@ -2035,12 +2289,7 @@ impl GridSearch {
                         ngx, ngy, cur_layer_u,
                         router.vertical_attraction_radius, router.vertical_attraction_bonus) as i64
                 };
-                // Layer direction preference penalty (0=horizontal pref, 1=vertical pref)
-                let direction_penalty = match preferred_dir {
-                    0 => if dy != 0 { router.direction_preference_cost as i64 } else { 0 },
-                    1 => if dx != 0 { router.direction_preference_cost as i64 } else { 0 },
-                    _ => 0, // No preference (255 or other)
-                };
+                let direction_penalty = direction_costs[dir_idx];
                 let path_discount_pct = if has_path_attr {
                     router.get_path_attraction_bonus(ngx, ngy, current.layer, dx, dy)
                 } else {
@@ -2086,16 +2335,7 @@ impl GridSearch {
                     if self.opts.via_exclusion_radius > 0 {
                         self.path_vias.insert(neighbor_key, current_vias.clone());
                     }
-                    let h = router.heuristic_to_targets_fast(
-                        &neighbor,
-                        &self.target_states,
-                        &self.target_hint,
-                        self.single_target,
-                        self.min_layer_cost,
-                        layer_multiplier as i64,
-                        self.paid_via_h_cost,
-                        &self.free_via_hint,
-                    );
+                    let h = self.heuristic.estimate(router, &neighbor);
                     self.open_set.push(OpenEntry {
                         f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
                         g_score: new_g,
@@ -2106,6 +2346,11 @@ impl GridSearch {
                     sink.on_push();
                 }
             }
+        }
+
+        let destinations = &self.via_destinations[cur_layer_u];
+        if destinations.is_empty() {
+            return SearchStep::Progress;
         }
 
         // Try via to other layers.
@@ -2172,21 +2417,22 @@ impl GridSearch {
                 0
             };
 
-            let stub_prox_here = obstacles.get_stub_proximity_cost(current.gx, current.gy);
-            let current_layer_cost = router.layer_cost_or_default(current.layer as usize);
-            let via_cost = if free_here { 0 } else { router.via_cost };
+            let via_prox = router.via_proximity_cost as i64;
+            let stub_prox_here = if via_prox != 0 {
+                obstacles.get_stub_proximity_cost(current.gx, current.gy) as i64
+            } else {
+                0
+            };
+            let transitions = if free_here {
+                &self.free_via_trans[cur_layer_u]
+            } else {
+                &self.paid_via_trans[cur_layer_u]
+            };
             let cell_probe = obstacles.cell_block_probe(current.gx, current.gy, self.has_bga);
             self.store.prepare_col(cur_tx, cur_ty, obstacles.num_layers);
 
-            for layer in 0..obstacles.num_layers as u8 {
-                if layer == current.layer {
-                    continue;
-                }
+            for &layer in destinations {
                 let layer_u = layer as usize;
-                if router.layer_forbidden(layer_u) {
-                    continue; // FORBIDDEN LAYER: never end a via here
-                }
-
                 // Check closed set BEFORE destination-layer obstacle check (Codex #3.2)
                 let (existing_g, neighbor_closed) = self.store.g_closed_in_col(current.gx, current.gy, layer);
                 if neighbor_closed {
@@ -2228,28 +2474,28 @@ impl GridSearch {
                     continue;
                 }
 
-                let neighbor = GridState::new(current.gx, current.gy, layer);
-                let neighbor_key = neighbor.as_key();
-
-                let has_lprox_dest = if layer_u < 64 {
-                    (self.layer_prox_mask >> layer_u) & 1 != 0
+                if existing_g <= g {
+                    continue;
+                }
+                let proximity_cost = if via_prox == 0 {
+                    0
                 } else {
-                    obstacles.has_layer_proximity(layer_u)
+                    let has_prox = if layer_u < 64 {
+                        (self.layer_prox_mask >> layer_u) & 1 != 0
+                    } else {
+                        obstacles.has_layer_proximity(layer_u)
+                    };
+                    let dest = if has_prox {
+                        obstacles.get_layer_proximity_cost(current.gx, current.gy, layer_u) as i64
+                    } else {
+                        0
+                    };
+                    (stub_prox_here + dest).saturating_mul(via_prox)
                 };
-                let dest_lprox = if has_lprox_dest {
-                    obstacles.get_layer_proximity_cost(current.gx, current.gy, layer_u) as i64
-                } else {
-                    0i64
-                };
-                let prox_sum = (stub_prox_here as i64).saturating_add(dest_lprox);
-                let proximity_cost = prox_sum.saturating_mul(router.via_proximity_cost as i64);
-                let dest_layer_cost = router.layer_cost_or_default(layer_u) as i64;
-                let layer_transition_cost = dest_layer_cost - (current_layer_cost as i64);
-                let combined_via_cost = ((via_cost as i64) + layer_transition_cost).max(0);
-                let via_shaping = if router.attraction_potential > 0 {
-                    router.path_attraction_potential(current.gx, current.gy, layer) as i64
-                        - router.path_attraction_potential(current.gx, current.gy, current.layer) as i64
-                } else { 0i64 };
+                let combined_via_cost = transitions[layer_u];
+                let via_shaping = if has_attr_pot {
+                    router.path_attraction_potential(current.gx, current.gy, layer) as i64 - cur_phi
+                } else { 0 };
                 let via_edge = combined_via_cost
                     .saturating_add(short_dip_pen as i64)
                     .saturating_add(proximity_cost)
@@ -2261,6 +2507,8 @@ impl GridSearch {
                     if existing_g != i32::MAX {
                         sink.on_revisit();
                     }
+                    let neighbor = GridState::new(current.gx, current.gy, layer);
+                    let neighbor_key = neighbor.as_key();
                     let neighbor_idx = self.store.relax_in_col(current.gx, current.gy, layer, new_g, current_idx, current_steps);
                     if self.store.track_last_via {
                         let next_last_via = if free_here { cur_last_via } else { (current.gx, current.gy) };
@@ -2276,16 +2524,7 @@ impl GridSearch {
                             self.path_vias.insert(neighbor_key, new_vias);
                         }
                     }
-                    let h = router.heuristic_to_targets_fast(
-                        &neighbor,
-                        &self.target_states,
-                        &self.target_hint,
-                        self.single_target,
-                        self.min_layer_cost,
-                        dest_layer_cost,
-                        self.paid_via_h_cost,
-                        &self.free_via_hint,
-                    );
+                    let h = self.heuristic.estimate(router, &neighbor);
                     self.open_set.push(OpenEntry {
                         f_score: new_g.saturating_add(h), // B4: no i32 wrap on huge h
                         g_score: new_g,
@@ -2948,6 +3187,72 @@ impl GridRouter {
         self.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
 
         (None, search.iterations, sink.tracker.get_blocked())
+    }
+
+    /// Same as `route_with_frontier`, but uses `NullSink` so callers that discard
+    /// blocked frontiers pay zero `BlockedCellTracker` allocation, sort, or dedup cost.
+    #[pyo3(signature = (obstacles, sources, targets, max_iterations, collinear_vias=false, via_exclusion_radius=0, start_direction=None, end_direction=None, direction_steps=2, track_margin=TrackMarginArg::Scalar(0.0), max_iterations_ceiling=0, quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0, rate_window=0, rate_cells=0.0, rate_pct=0.0, via_rung=0, via_min_span_cells=None, via_short_dip_penalty=None, neck_margin=None, neck_radius_cells=None, direction_soft_penalty=None, neck_anchors=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_path_only(
+        &self,
+        obstacles: &GridObstacleMap,
+        sources: Vec<(i32, i32, u8)>,
+        targets: Vec<(i32, i32, u8)>,
+        max_iterations: u32,
+        collinear_vias: bool,
+        via_exclusion_radius: i32,
+        start_direction: Option<(i32, i32)>,
+        end_direction: Option<(f64, f64)>,
+        direction_steps: i32,
+        track_margin: TrackMarginArg,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        via_rung: usize,
+        via_min_span_cells: Option<i32>,
+        via_short_dip_penalty: Option<i32>,
+        neck_margin: Option<f64>,
+        neck_radius_cells: Option<i32>,
+        direction_soft_penalty: Option<i32>,
+        neck_anchors: Option<Vec<(i32, i32)>>,
+    ) -> (Option<Vec<(i32, i32, u8)>>, u32) {
+        let mut opts = SearchOptions::new(collinear_vias, via_exclusion_radius,
+                                      start_direction, end_direction,
+                                      direction_steps, track_margin);
+        opts.via_rung = via_rung;
+        opts.via_min_span_cells = via_min_span_cells.unwrap_or(self.via_min_span_cells);
+        opts.via_short_dip_penalty = via_short_dip_penalty.unwrap_or(self.via_short_dip_penalty);
+        opts.neck_margin = neck_margin.unwrap_or(self.neck_margin);
+        opts.neck_radius_cells = neck_radius_cells.unwrap_or(self.neck_radius_cells);
+        opts.direction_soft_penalty = direction_soft_penalty.unwrap_or(self.direction_soft_penalty);
+
+        let mut sink = crate::types::NullSink;
+        let mut search = GridSearch::new(self, obstacles, sources, targets, max_iterations, opts, neck_anchors, &mut sink);
+        search.set_iteration_ceiling(max_iterations_ceiling, quantum_cells, quantum_pct, grace_tranches, fruitless_pct, rate_window, rate_cells, rate_pct);
+
+        let mut exhausted = false;
+        loop {
+            match search.step(self, obstacles, &mut sink) {
+                SearchStep::Found(goal_idx, _g) => {
+                    self.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    let path = search.store.reconstruct_path(goal_idx);
+                    return (Some(path), search.iterations);
+                }
+                SearchStep::Exhausted => {
+                    exhausted = true;
+                    break;
+                }
+                SearchStep::IterationCap => break,
+                SearchStep::Progress | SearchStep::Skipped => {}
+            }
+        }
+        self.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
+        (None, search.iterations)
     }
 
     /// Create a resumable `FrontierSearch` handle without expanding any nodes yet.
@@ -4502,7 +4807,7 @@ impl GridRouter {
                     )
                 };
                 let paid_h = base.saturating_add(paid_vh);
-                let core = if free_via_hint.active {
+                let core = if free_via_hint.mode != FreeViaMode::Inactive {
                     let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
                     let mut d_s_ready = false;
                     let detour = free_via_hint.best_detour_for_target(
@@ -4523,14 +4828,16 @@ impl GridRouter {
             h.clamp(0, i32::MAX as i64) as i32
         } else if hint.count > BBOX_HEURISTIC_MIN_TARGETS {
             if let Some(ref mb) = hint.multi_box {
-                mb.heuristic::<BACKWARD>(
-                    self,
-                    state,
-                    min_layer_cost,
-                    cur_layer_cost,
-                    paid_via_cost,
-                    free_via_hint,
-                    self.proximity_heuristic_cost,
+                mb.heuristic(
+                    state, unit_diag, unit_orth,
+                    if BACKWARD { (cur_layer_cost - min_lc).max(0) } else { 0 },
+                    |_, layer| {
+                        let dest = self.layer_cost_or_default(layer as usize) as i64;
+                        let init = if BACKWARD { (dest - min_lc).max(0) } else { 0 };
+                        let delta = if BACKWARD { cur_layer_cost - dest } else { dest - cur_layer_cost };
+                        (init, ViaBounds::new(delta, paid_via_cost))
+                    },
+                    free_via_hint, self.proximity_heuristic_cost,
                 )
             } else {
                 0
@@ -4591,12 +4898,12 @@ impl GridRouter {
                         (dest_lc - cur_layer_cost).max(0),
                     )
                 };
-                let min_vh = if free_via_hint.active { free_vh } else { paid_vh };
+                let min_vh = if free_via_hint.mode != FreeViaMode::Inactive { free_vh } else { paid_vh };
                 if init_g.saturating_add(base).saturating_add(min_vh).saturating_add(prox_term) >= min_h {
                     continue;
                 }
                 let paid_h = base.saturating_add(paid_vh);
-                let core_h = if free_via_hint.active {
+                let core_h = if free_via_hint.mode != FreeViaMode::Inactive {
                     let detour = free_via_hint.best_detour_for_target(
                         state.gx, state.gy, ti, base, unit_diag, unit_orth,
                         &mut d_s_cache, &mut d_s_ready,
@@ -4973,6 +5280,166 @@ impl GridRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Capture the frontier even on success (route_with_frontier discards it).
+    #[test]
+    fn grid_search_bit_exact() {
+        // Pre-optimization snapshots: iterations, goal g, pop sequence, path and frontier.
+        let wall = vec![(16, 13, 0), (16, 14, 0), (16, 15, 0), (16, 16, 0)];
+        let multi = vec![(14, 15, 1), (16, 13, 0), (16, 14, 0), (16, 15, 0), (16, 15, 2), (16, 16, 0)];
+        let expected = [
+            (26, 8654, 16283430648519994368u64,
+                vec![(13, 15, 0), (14, 15, 0), (15, 16, 0), (16, 17, 0),
+                     (17, 17, 0), (18, 16, 0), (19, 15, 0)],
+                wall.clone()),
+            (29, 9307, 1458529101015599739u64,
+                vec![(13, 15, 0), (14, 14, 0), (15, 13, 0), (16, 12, 0),
+                     (17, 13, 0), (18, 14, 0), (19, 15, 0)],
+                wall.clone()),
+            (7, 6100, 783584305933397899u64,
+                vec![(13, 15, 0), (14, 15, 0), (15, 15, 0), (16, 15, 0),
+                     (17, 15, 0), (18, 15, 0), (19, 15, 0)],
+                vec![(16, 14, 0), (16, 16, 0)]),
+            (11, 7060, 1497733590704821138u64,
+                vec![(13, 15, 0), (14, 15, 0), (15, 14, 0), (15, 14, 2),
+                     (16, 14, 2), (17, 14, 2), (18, 14, 2), (19, 15, 2)],
+                multi.clone()),
+            (14, 7960, 7613331319185710569u64,
+                vec![(13, 15, 0), (14, 15, 0), (15, 14, 0), (15, 14, 2),
+                     (16, 14, 2), (17, 14, 2), (18, 14, 2), (19, 14, 2),
+                     (20, 15, 2)],
+                multi.clone()),
+            (90, 10419, 7226745190388411120u64,
+                vec![(13, 15, 0), (13, 15, 2), (14, 15, 2), (15, 15, 2),
+                     (16, 16, 2), (17, 17, 2), (18, 17, 2), (19, 17, 2),
+                     (20, 17, 2)],
+                multi.clone()),
+        ];
+        for (case, expected) in expected.into_iter().enumerate() {
+            let layers = if case < 3 { 1 } else { 3 };
+            let router = GridRouter::new(
+                2801, 1.0, Some(501), Some(if case == 4 { 2 } else { 0 }),
+                0, 0, Some(vec![1000, 1301, 900]), Some(11),
+                Some(vec![0, 1, 0]), 37, 0, 0, 0, 0, 0, 0, None,
+            );
+            let mut obs = GridObstacleMap::new(layers);
+            for y in 13..=16 {
+                obs.add_blocked_cell(16, y, 0);
+            }
+            if case == 1 || case == 4 {
+                obs.set_stub_proximity(15, 16, 1900);
+                obs.set_layer_proximity(16, 17, 0, 2300);
+            }
+            if case == 2 {
+                obs.add_source_target_cell(16, 15, 0);
+            }
+            if layers > 1 {
+                obs.add_blocked_cell(14, 15, 1);
+                obs.add_blocked_cell(16, 15, 2);
+            }
+            if case == 3 || case == 4 {
+                obs.add_free_via(15, 14);
+            }
+            if case == 5 {
+                for x in 0..=MAX_EXACT_FREE_VIAS {
+                    obs.add_free_via(x as i32, 30);
+                }
+            }
+            let targets = match case {
+                0..=2 => vec![(19, 15, 0)],
+                3 => vec![(19, 15, 2)],
+                _ => vec![(20, 15, 2), (19, 16, 1), (20, 17, 2)],
+            };
+            let start = |sink: &mut FrontierSink| {
+                let opts = SearchOptions::new(false, 0, None, None, 2, TrackMarginArg::Scalar(0.0));
+                GridSearch::new(&router, &obs, vec![(13, 15, 0)], targets.clone(), 500, opts, None, sink)
+            };
+            let mut sink = FrontierSink::new();
+            let mut reference_sink = FrontierSink::new();
+            let mut search = start(&mut sink);
+            let mut reference = start(&mut reference_sink);
+            reference.planar_mode.fill(PlanarMode::General);
+            assert!(search.planar_mode[0] != PlanarMode::General);
+            assert!(obs.hoist_blocked_3x3(13, 15, 0).is_some());
+            let mut trace = 0u64;
+            loop {
+                // Compare every pending (f, counter, g, node) before each pop,
+                // including stale entries and nodes still open at the goal.
+                let entries = |q: &QuaternaryHeap| q.data.iter()
+                    .map(|e| (e.key, e.g_score, e.node_idx)).collect::<Vec<_>>();
+                assert_eq!(entries(&search.open_set), entries(&reference.open_set), "case {case}");
+                let reference_step = reference.step(&router, &obs, &mut reference_sink);
+                let top = search.open_set.peek().unwrap();
+                for word in [top.f_score as u32, top.g_score as u32, top.counter, top.node_idx] {
+                    trace = trace.wrapping_mul(1_000_003).wrapping_add(word as u64);
+                }
+                match search.step(&router, &obs, &mut sink) {
+                    SearchStep::Found(idx, g) => {
+                        let path = search.store.reconstruct_path(idx);
+                        let blocked = sink.tracker.get_blocked();
+                        let SearchStep::Found(ref_idx, ref_g) = reference_step else {
+                            panic!("case {case} reference did not finish on the same pop");
+                        };
+                        assert_eq!((search.iterations, g), (reference.iterations, ref_g));
+                        assert_eq!(path, reference.store.reconstruct_path(ref_idx));
+                        assert_eq!(blocked, reference_sink.tracker.get_blocked());
+                        assert_eq!((search.iterations, g, trace, path, blocked), expected, "case {case}");
+                        break;
+                    }
+                    SearchStep::Progress | SearchStep::Skipped => {}
+                    _ => panic!("case {case} did not reach a target"),
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn cached_heuristic_matches_uncached() {
+        let mut obs = GridObstacleMap::new(4);
+        for count in [0, 1, 3, 16, 17, 53] {
+            let targets: Vec<_> = (0..count).map(|i|
+                (i * 11 - 27, 44 - i * 7, ((i * 3 + 2) % 4) as u8)
+            ).collect();
+            let states: Vec<_> = targets.iter().map(|&(x, y, l)| GridState::new(x, y, l)).collect();
+            let hint = TargetHint::from_states(&states);
+            let single = if count == 1 { Some(states[0]) } else { None };
+            for nf in [0, 1, 7, 33] {
+                obs.clear_free_vias();
+                for i in 0..nf {
+                    obs.add_free_via(10 - i, i * 2);
+                }
+                for (weight, price) in [(1.0, 3210), (0.75, -100), (1.9, 500)] {
+                    let router = GridRouter::new(
+                        price, weight, None, None, 0, 0, Some(vec![1001, 731, 1220, -1]),
+                        Some(123), None, 0, 0, 0, 0, 0, 0, 0, None,
+                    );
+                    let min = router.min_valid_layer_cost();
+                    let free = if weight <= 1.0 {
+                        FreeViaHint::build(&obs.free_via_positions, &states, &hint, min)
+                    } else {
+                        FreeViaHint::empty()
+                    };
+                    let opts = SearchOptions::new(false, 0, None, None, 2, TrackMarginArg::Scalar(0.0));
+                    let search = GridSearch::new(
+                        &router, &obs, vec![], targets.clone(), 1, opts, None, &mut FrontierSink::new(),
+                    );
+                    for layer in 0..4 {
+                        for (x, y) in [(0, 0), (10, 0), (-27, 44), (64, -65), (i32::MAX, i32::MIN)] {
+                            let state = GridState::new(x, y, layer);
+                            let expected = router.heuristic_to_targets_fast(
+                                &state, &states, &hint, single, min,
+                                router.layer_cost_or_default(layer as usize) as i64,
+                                price.max(0) as i64, &free,
+                            );
+                            assert_eq!(search.heuristic.estimate(&router, &state), expected,
+                                       "targets={count} vias={nf} weight={weight} layer={layer} ({x},{y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Build a router + a 2-layer obstacle map with a solid wall between
     /// source and target, so the search is genuinely blocked (fruitless).
@@ -5607,6 +6074,9 @@ mod tests {
         assert!(win.is_via_blocked(-10, -10));
         // Rung 1 had occupancy at (500, 500) outside window -> must NOT fall back to rung 0 at (-10, -10)!
         assert!(!win.is_via_blocked_rung(-10, -10, 1));
+        assert_eq!(win.rung_len(1), 0);
+        assert!(win.rung_is_active(1));
+        assert!(!win.rung_is_active(2));
         assert!(matches!(
             obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0, &[0.0, 0.0]),
             BitsetReachability::Reachable

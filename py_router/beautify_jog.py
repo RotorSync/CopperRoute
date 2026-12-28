@@ -957,12 +957,12 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
     inv_cell = 1.0 / cell
     _floor = math.floor
     _c_pad = max(1, int(math.ceil(guard_mm * inv_cell)))
+    _is_fg = isinstance(grid, _ForeignGrid)
     for cx in range(int(_floor(x0 * inv_cell)) - _c_pad, int(_floor(xa * inv_cell)) + _c_pad + 1):
         for cy in range(int(_floor(y0 * inv_cell)) - _c_pad, int(_floor(ya * inv_cell)) + _c_pad + 1):
             bkt = grid_get((cx, cy))
             if not bkt:
                 continue
-            _is_fg = isinstance(grid, _ForeignGrid)
             for item in bkt:
                 if _is_fg or type(item) is tuple:
                     oid, o_nid, osx, osy, oex, oey, ox0, oy0, ox1, oy1, oang = item
@@ -1105,7 +1105,8 @@ def _net_gate_passes(nid,
                                         pcb_data=_ng_pcb_base)
         if before_cache is not None:
             before_cache['conn'] = before
-    trial = [s for s in net_segs_all if id(s) not in net_removed_ids] + net_added
+    kept_segs = [s for s in net_segs_all if id(s) not in net_removed_ids]
+    trial = kept_segs + net_added
     after = check_net_connectivity(nid,
                                    trial,
                                    vias,
@@ -1123,8 +1124,6 @@ def _net_gate_passes(nid,
     # within a tight tolerance -- catches a re-embedded path that floats a hair
     # off its anchor (which check_net_connectivity's permissive tolerance can
     # miss but the authoritative check_connected CLI grades as disconnected).
-    kept_ids = {id(s) for s in net_segs_all if id(s) not in net_removed_ids}
-    kept_segs = [s for s in net_segs_all if id(s) in kept_ids]
     tol_endpoint = 5e-3   # 5um
 
     _ng_cu_layers = list(
@@ -1535,6 +1534,10 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             pass_added = []
             pass_added_bb = []
             _cur_dirty_bbs = []
+            _pass_ep_pad_d = {}
+            _pass_seg_pad_d = {}
+            _pass_seg_closest = {}
+            _pass_pt_seg_d = {}
             _max_lyr_w = (max((_r[6] * 2.0 for _r in cur_layer_bb), default=w)
                           if _prev_dirty_bbs is not None else w)
 
@@ -1751,22 +1754,62 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         _mid_pads = []
                         _term_pad_rehit = False
                         _term_rehit_pads = []
+                        _ep_i_seg = None
+                        _ep_j_seg = None
+                        _w_i_lim = (span_segs[0].width or w) * 0.5 + 1e-4
+                        _w_j_lim = (span_segs[-1].width or w) * 0.5 + 1e-4
+                        _ei_x, _ei_y = _ep_i[0], _ep_i[1]
+                        _ej_x, _ej_y = _ep_j[0], _ep_j[1]
                         for _p, (_px0, _py0, _px1, _py1) in pads_on_layer_bb:
                             if _px1 < _bb_x0 or _px0 > _bb_x1 or _py1 < _bb_y0 or _py0 > _bb_y1:
                                 continue
-                            _ep_i_seg = Segment(start_x=_ep_i[0], start_y=_ep_i[1], end_x=_ep_i[0], end_y=_ep_i[1], width=0.0, layer=layer, net_id=nid)
-                            _ep_j_seg = Segment(start_x=_ep_j[0], start_y=_ep_j[1], end_x=_ep_j[0], end_y=_ep_j[1], width=0.0, layer=layer, net_id=nid)
-                            _at_i = _seg_pad_edge_dist_exact(_ep_i_seg, _p, copper_layers=_bj_cu_layers) <= (span_segs[0].width or w) / 2.0 + 1e-4
-                            _at_j = _seg_pad_edge_dist_exact(_ep_j_seg, _p, copper_layers=_bj_cu_layers) <= (span_segs[-1].width or w) / 2.0 + 1e-4
+                            _pid = id(_p)
+                            if (_px0 - _w_i_lim <= _ei_x <= _px1 + _w_i_lim
+                                    and _py0 - _w_i_lim <= _ei_y <= _py1 + _w_i_lim):
+                                _ek_i = (_ei_x, _ei_y, _pid)
+                                _d_ei = _pass_ep_pad_d.get(_ek_i)
+                                if _d_ei is None:
+                                    if _ep_i_seg is None:
+                                        _ep_i_seg = Segment(start_x=_ei_x, start_y=_ei_y, end_x=_ei_x, end_y=_ei_y, width=0.0, layer=layer, net_id=nid)
+                                    _d_ei = _seg_pad_edge_dist_exact(_ep_i_seg, _p, copper_layers=_bj_cu_layers)
+                                    _pass_ep_pad_d[_ek_i] = _d_ei
+                                _at_i = _d_ei <= _w_i_lim
+                            else:
+                                _at_i = False
+                            if (_px0 - _w_j_lim <= _ej_x <= _px1 + _w_j_lim
+                                    and _py0 - _w_j_lim <= _ej_y <= _py1 + _w_j_lim):
+                                _ek_j = (_ej_x, _ej_y, _pid)
+                                _d_ej = _pass_ep_pad_d.get(_ek_j)
+                                if _d_ej is None:
+                                    if _ep_j_seg is None:
+                                        _ep_j_seg = Segment(start_x=_ej_x, start_y=_ej_y, end_x=_ej_x, end_y=_ej_y, width=0.0, layer=layer, net_id=nid)
+                                    _d_ej = _seg_pad_edge_dist_exact(_ep_j_seg, _p, copper_layers=_bj_cu_layers)
+                                    _pass_ep_pad_d[_ek_j] = _d_ej
+                                _at_j = _d_ej <= _w_j_lim
+                            else:
+                                _at_j = False
                             _hit_mid = False
                             _phys_mid = False
                             for _idx_r, _rs in enumerate(span_segs):
                                 if (_at_i and _idx_r == 0) or (_at_j and _idx_r == len(span_segs) - 1):
                                     continue
-                                _d_rp = _seg_pad_edge_dist_exact(_rs, _p, copper_layers=_bj_cu_layers)
-                                if _d_rp <= (_rs.width or w) / 2.0 + 0.025:
+                                _rs_lim = (_rs.width or w) * 0.5 + 0.025
+                                _rx0 = _rs.start_x if _rs.start_x <= _rs.end_x else _rs.end_x
+                                _rx1 = _rs.end_x if _rs.start_x <= _rs.end_x else _rs.start_x
+                                if _rx1 + _rs_lim < _px0 or _rx0 - _rs_lim > _px1:
+                                    continue
+                                _ry0 = _rs.start_y if _rs.start_y <= _rs.end_y else _rs.end_y
+                                _ry1 = _rs.end_y if _rs.start_y <= _rs.end_y else _rs.start_y
+                                if _ry1 + _rs_lim < _py0 or _ry0 - _rs_lim > _py1:
+                                    continue
+                                _sk_rp = (id(_rs), _pid)
+                                _d_rp = _pass_seg_pad_d.get(_sk_rp)
+                                if _d_rp is None:
+                                    _d_rp = _seg_pad_edge_dist_exact(_rs, _p, copper_layers=_bj_cu_layers)
+                                    _pass_seg_pad_d[_sk_rp] = _d_rp
+                                if _d_rp <= _rs_lim:
                                     _hit_mid = True
-                                    if _d_rp <= (_rs.width or w) / 2.0 + 1e-4:
+                                    if _d_rp <= (_rs.width or w) * 0.5 + 1e-4:
                                         _phys_mid = True
                             if _hit_mid:
                                 if _at_i or _at_j:
@@ -1919,20 +1962,38 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         ]
                         _w0_h = (span_segs[0].width or w) * 0.5
                         _wN_h = (span_segs[-1].width or w) * 0.5
-                        for _ks, _, _kx0, _ky0, _kx1, _ky1, _kw in kept_same_layer_bb:
+                        for _ks, _ks_id, _kx0, _ky0, _kx1, _ky1, _kw in kept_same_layer_bb:
                             _pad_k = _kw + _span_hw_max
                             if _kx1 + _pad_k < _s_x0 or _kx0 - _pad_k > _s_x1 or _ky1 + _pad_k < _s_y0 or _ky0 - _pad_k > _s_y1:
                                 continue
-                            _ks_at_i = (_bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                        <= _kw + _w0_h - 1e-4)
-                            _ks_at_j = (_bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                        <= _kw + _wN_h - 1e-4)
+                            _pk_i = (_ep_i[0], _ep_i[1], _ks_id)
+                            _dk_i = _pass_pt_seg_d.get(_pk_i)
+                            if _dk_i is None:
+                                _dk_i = _bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                _pass_pt_seg_d[_pk_i] = _dk_i
+                            _ks_at_i = _dk_i <= _kw + _w0_h - 1e-4
+                            _pk_j = (_ep_j[0], _ep_j[1], _ks_id)
+                            _dk_j = _pass_pt_seg_d.get(_pk_j)
+                            if _dk_j is None:
+                                _dk_j = _bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                _pass_pt_seg_d[_pk_j] = _dk_j
+                            _ks_at_j = _dk_j <= _kw + _wN_h - 1e-4
                             _touched_span = False
                             for _idx_r, (_rs, _rx0, _ry0, _rx1, _ry1, _rwh) in enumerate(_span_seg_bbs):
                                 _thr_kr = _kw + _rwh + 0.01
                                 if _kx1 + _thr_kr < _rx0 or _kx0 - _thr_kr > _rx1 or _ky1 + _thr_kr < _ry0 or _ky0 - _thr_kr > _ry1:
                                     continue
-                                _d_kr, _pk, _pr = _bj_seg_closest(_ks, _rs)
+                                _rs_id = id(_rs)
+                                _ck_kr = (_ks_id, _rs_id)
+                                _sc_val = _pass_seg_closest.get(_ck_kr)
+                                if _sc_val is None:
+                                    _sc_rev = _pass_seg_closest.get((_rs_id, _ks_id))
+                                    if _sc_rev is not None:
+                                        _sc_val = (_sc_rev[0], _sc_rev[2], _sc_rev[1])
+                                    else:
+                                        _sc_val = _bj_seg_closest(_ks, _rs)
+                                    _pass_seg_closest[_ck_kr] = _sc_val
+                                _d_kr, _pk, _pr = _sc_val
                                 if _d_kr <= _thr_kr:
                                     _touched_span = True
                                     _collar_i = (_ks_at_i and (
@@ -1995,6 +2056,51 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         geo_cands = []
                         _has_elong = bool(_elong_i or _elong_j)
                         _span_seg_vecs = None
+                        _jw_loc = 2.0 if 8.0 * w_max < 2.0 else 8.0 * w_max
+                        _orig_close_bp = None
+                        _ctx_lo_cached = poly[i - 1:i] if i > 0 else []
+                        _ctx_hi_cached = poly[j + 1:j + 2] if j < n - 1 else []
+                        _has_prev_edge = (i > 0 and seg_ls[i - 1] > 1e-6)
+                        _has_next_edge = (j < n - 1 and seg_ls[j] > 1e-6)
+                        _prev_ang = seg_angs[i - 1] if _has_prev_edge else 0.0
+                        _prev_dx = seg_dxs[i - 1] if _has_prev_edge else 0.0
+                        _prev_dy = seg_dys[i - 1] if _has_prev_edge else 0.0
+                        _prev_l = seg_ls[i - 1] if _has_prev_edge else 0.0
+                        _next_ang = seg_angs[j] if _has_next_edge else 0.0
+                        _next_dx = seg_dxs[j] if _has_next_edge else 0.0
+                        _next_dy = seg_dys[j] if _has_next_edge else 0.0
+                        _next_l = seg_ls[j] if _has_next_edge else 0.0
+                        _math_hypot = math.hypot
+                        _math_atan2 = math.atan2
+                        _math_degrees = math.degrees
+
+                        def _close_bend_pairs(_p_loc):
+                            _m_loc = len(_p_loc)
+                            if _m_loc < 4:
+                                return 0
+                            _cp = 0
+                            _acc_l = 0.0
+                            _last_bp = -1e18
+                            _dx0 = _p_loc[1][0] - _p_loc[0][0]
+                            _dy0 = _p_loc[1][1] - _p_loc[0][1]
+                            _prev_l_loc = _math_hypot(_dx0, _dy0)
+                            _prev_a_loc = _math_degrees(_math_atan2(_dy0, _dx0)) % 180.0
+                            for q in range(1, _m_loc - 1):
+                                _acc_l += _prev_l_loc
+                                _dxq = _p_loc[q + 1][0] - _p_loc[q][0]
+                                _dyq = _p_loc[q + 1][1] - _p_loc[q][1]
+                                _prev_l_loc = _math_hypot(_dxq, _dyq)
+                                _cur_a_loc = _math_degrees(_math_atan2(_dyq, _dxq)) % 180.0
+                                _da_q = abs(_prev_a_loc - _cur_a_loc) % 180.0
+                                if _da_q > 90.0:
+                                    _da_q = 180.0 - _da_q
+                                if _da_q > 2.0:
+                                    if _acc_l - _last_bp <= _jw_loc:
+                                        _cp += 1
+                                    _last_bp = _acc_l
+                                _prev_a_loc = _cur_a_loc
+                            return _cp
+
                         for inter in _pro_octolinear_candidates(
                             _ep_i, _ep_j, span_poly, cur_bends, max_dev,
                             prefer_face_corners=_has_elong,
@@ -2002,105 +2108,102 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             conservative=conservative,
                         ):
                             pts = [_ep_i] + inter + [_ep_j]
-                            if (_mid_pads or _term_rehit_hard_block or (conservative and _term_pad_rehit)) and len(pts) != 2:
+                            _n_pts = len(pts)
+                            if (_mid_pads or _term_rehit_hard_block or (conservative and _term_pad_rehit)) and _n_pts != 2:
                                 continue
-                            new_bends = _polyline_bends(pts)
-                            _cdx0 = pts[1][0] - pts[0][0]; _cdy0 = pts[1][1] - pts[0][1]
-                            _cl0 = math.hypot(_cdx0, _cdy0)
-                            _cdxN = pts[-1][0] - pts[-2][0]; _cdyN = pts[-1][1] - pts[-2][1]
-                            _clN = math.hypot(_cdxN, _cdyN)
-                            _cang0 = math.degrees(math.atan2(_cdy0, _cdx0)) % 180.0
-                            _cangN = math.degrees(math.atan2(_cdyN, _cdxN)) % 180.0
+                            # Single-pass candidate metrics: bends, off-angle turns, hook, length
+                            _cdx0 = pts[1][0] - pts[0][0]
+                            _cdy0 = pts[1][1] - pts[0][1]
+                            _cl0 = _math_hypot(_cdx0, _cdy0)
+                            _cang0 = _math_degrees(_math_atan2(_cdy0, _cdx0)) % 180.0
+                            new_bends = 0
+                            _int_off_t = 0
+                            _int_hook = False
+                            new_len = _cl0
+                            _prev_cdx = _cdx0
+                            _prev_cdy = _cdy0
+                            _prev_cl = _cl0
+                            _prev_ca = _cang0
+                            for _qk in range(1, _n_pts - 1):
+                                _cdx = pts[_qk + 1][0] - pts[_qk][0]
+                                _cdy = pts[_qk + 1][1] - pts[_qk][1]
+                                _cl = _math_hypot(_cdx, _cdy)
+                                _ca = _math_degrees(_math_atan2(_cdy, _cdx)) % 180.0
+                                new_len += _cl
+                                _daq = abs(_prev_ca - _ca) % 180.0
+                                if _daq > 90.0:
+                                    _daq = 180.0 - _daq
+                                if _daq > 2.0:
+                                    new_bends += 1
+                                _rtq = _daq % 45.0
+                                if (_rtq if _rtq < 45.0 - _rtq else 45.0 - _rtq) > 1.0:
+                                    _int_off_t += 1
+                                if (not _int_hook) and _prev_cl > 1e-6 and _cl > 1e-6:
+                                    if (_prev_cdx * _cdx + _prev_cdy * _cdy) / (_prev_cl * _cl) < -0.10:
+                                        _int_hook = True
+                                _prev_cdx = _cdx
+                                _prev_cdy = _cdy
+                                _prev_cl = _cl
+                                _prev_ca = _ca
+                            _cdxN = _prev_cdx
+                            _cdyN = _prev_cdy
+                            _clN = _prev_cl
+                            _cangN = _prev_ca
                             _bnd_i_c = 0; _bnd_i_coff = 0; _bnd_i_chook = False
-                            if i > 0 and seg_ls[i - 1] > 1e-6 and _cl0 > 1e-6:
-                                _daic = abs(seg_angs[i - 1] - _cang0) % 180.0
+                            if _has_prev_edge and _cl0 > 1e-6:
+                                _daic = abs(_prev_ang - _cang0) % 180.0
                                 if _daic > 90.0: _daic = 180.0 - _daic
                                 if _daic > 2.0: _bnd_i_c = 1
                                 _rtic = _daic % 45.0
                                 if (_rtic if _rtic < 45.0 - _rtic else 45.0 - _rtic) > 1.0:
                                     _bnd_i_coff = 1
-                                if (seg_dxs[i - 1] * _cdx0 + seg_dys[i - 1] * _cdy0) / (seg_ls[i - 1] * _cl0) < -0.10:
+                                if (_prev_dx * _cdx0 + _prev_dy * _cdy0) / (_prev_l * _cl0) < -0.10:
                                     _bnd_i_chook = True
                             _bnd_j_c = 0; _bnd_j_coff = 0; _bnd_j_chook = False
-                            if j < n - 1 and seg_ls[j] > 1e-6 and _clN > 1e-6:
-                                _dajc = abs(_cangN - seg_angs[j]) % 180.0
+                            if _has_next_edge and _clN > 1e-6:
+                                _dajc = abs(_cangN - _next_ang) % 180.0
                                 if _dajc > 90.0: _dajc = 180.0 - _dajc
                                 if _dajc > 2.0: _bnd_j_c = 1
                                 _rtjc = _dajc % 45.0
                                 if (_rtjc if _rtjc < 45.0 - _rtjc else 45.0 - _rtjc) > 1.0:
                                     _bnd_j_coff = 1
-                                if (_cdxN * seg_dxs[j] + _cdyN * seg_dys[j]) / (_clN * seg_ls[j]) < -0.10:
+                                if (_cdxN * _next_dx + _cdyN * _next_dy) / (_clN * _next_l) < -0.10:
                                     _bnd_j_chook = True
                             cand_eff_bends = new_bends + _bnd_i_c + _bnd_j_c
-                            _cand_off_t = _bnd_i_coff + _bnd_j_coff
-                            if len(pts) > 2:
-                                _prev_a = _cang0
-                                for _qk in range(1, len(pts) - 1):
-                                    _nx_a = math.degrees(math.atan2(pts[_qk + 1][1] - pts[_qk][1],
-                                                                    pts[_qk + 1][0] - pts[_qk][0])) % 180.0
-                                    _daq = abs(_prev_a - _nx_a) % 180.0
-                                    if _daq > 90.0: _daq = 180.0 - _daq
-                                    _rtq = _daq % 45.0
-                                    if (_rtq if _rtq < 45.0 - _rtq else 45.0 - _rtq) > 1.0:
-                                        _cand_off_t += 1
-                                    _prev_a = _nx_a
                             if cand_eff_bends > orig_eff_bends:
                                 continue
-                            new_has_hook = _poly_has_hook(pts) or _bnd_i_chook or _bnd_j_chook
+                            new_has_hook = _int_hook or _bnd_i_chook or _bnd_j_chook
                             if new_has_hook and not (orig_has_hook and cand_eff_bends < orig_eff_bends):
                                 continue
+                            _cand_off_t = _bnd_i_coff + _bnd_j_coff + _int_off_t
                             _fp_c = _cand_face_pen(pts) if _has_elong else 0
-                            new_len = _poly_length(pts)
                             if cand_eff_bends == orig_eff_bends:
                                 _clears_hook = orig_has_hook and not new_has_hook
                                 _saves_len = (not new_has_hook) and (new_len < orig_len - 0.15)
                                 _fixes_off = ((orig_off_turns > 0 and _cand_off_t < orig_off_turns)
-                                              or (has_off_ang and len(pts) - 1 < len(span_segs)))
+                                              or (has_off_ang and _n_pts - 1 < len(span_segs)))
                                 _improves_face = (
                                     (_orig_face_pen > 0)
                                     and (not new_has_hook)
                                     and (_fp_c < _orig_face_pen)
                                     and (new_len <= orig_len + 0.30)
                                 )
-                                _jw_loc = 2.0 if 8.0 * w_max < 2.0 else 8.0 * w_max
-                                def _close_bend_pairs(_p_loc):
-                                    if len(_p_loc) < 4:
-                                        return 0
-                                    _bpos = []
-                                    _acc_l = 0.0
-                                    _ls_p = [math.hypot(_p_loc[q + 1][0] - _p_loc[q][0],
-                                                        _p_loc[q + 1][1] - _p_loc[q][1])
-                                             for q in range(len(_p_loc) - 1)]
-                                    _as_p = [math.degrees(math.atan2(_p_loc[q + 1][1] - _p_loc[q][1],
-                                                                     _p_loc[q + 1][0] - _p_loc[q][0])) % 180.0
-                                             for q in range(len(_p_loc) - 1)]
-                                    for q in range(1, len(_p_loc) - 1):
-                                        _acc_l += _ls_p[q - 1]
-                                        _da_q = abs(_as_p[q - 1] - _as_p[q]) % 180.0
-                                        if _da_q > 90.0: _da_q = 180.0 - _da_q
-                                        if _da_q > 2.0:
-                                            _bpos.append(_acc_l)
-                                    _cp = 0
-                                    for q in range(len(_bpos) - 1):
-                                        if _bpos[q + 1] - _bpos[q] <= _jw_loc:
-                                            _cp += 1
-                                    return _cp
                                 _clears_jog = False
                                 if not (_clears_hook or _saves_len or _fixes_off or _improves_face):
                                     if ((not conservative) and (not new_has_hook) and (_fp_c <= _orig_face_pen)
                                             and (new_len <= orig_len + 0.15)):
-                                        _ctx_lo = poly[i - 1:i] if i > 0 else []
-                                        _ctx_hi = poly[j + 1:j + 2] if j < n - 1 else []
-                                        if _close_bend_pairs(_ctx_lo + pts + _ctx_hi) < _close_bend_pairs(_ctx_lo + span_poly + _ctx_hi):
+                                        if _orig_close_bp is None:
+                                            _orig_close_bp = _close_bend_pairs(_ctx_lo_cached + span_poly + _ctx_hi_cached)
+                                        if _close_bend_pairs(_ctx_lo_cached + pts + _ctx_hi_cached) < _orig_close_bp:
                                             _clears_jog = True
                                     if not _clears_jog:
                                         continue
                                 # Never let a bend-neutral length-saving slide tighten bend spacing
                                 # into a new jog cluster (window = max(2.0, 8*w_max))
                                 if _saves_len and not (_clears_hook or _fixes_off or _improves_face or _clears_jog):
-                                    _ctx_lo = poly[i - 1:i] if i > 0 else []
-                                    _ctx_hi = poly[j + 1:j + 2] if j < n - 1 else []
-                                    if _close_bend_pairs(_ctx_lo + pts + _ctx_hi) > _close_bend_pairs(_ctx_lo + span_poly + _ctx_hi):
+                                    if _orig_close_bp is None:
+                                        _orig_close_bp = _close_bend_pairs(_ctx_lo_cached + span_poly + _ctx_hi_cached)
+                                    if _close_bend_pairs(_ctx_lo_cached + pts + _ctx_hi_cached) > _orig_close_bp:
                                         continue
                             # Cheap pad/via elbow & entry-preservation checks BEFORE polyline deviation
                             if len(pts) > 2 and (_layer_pads or _layer_vias):
@@ -2554,8 +2657,13 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _la = _ng_cache.pop('_last_after', None)
                 _prev_hh = _ng_cache.get('_has_higher_pour')
                 _prev_cv = _ng_cache.get('_cv') if _prev_hh is False else None
+                _prev_pi = _ng_cache.get('_ng_pad_info')
+                _prev_vi = _ng_cache.get('_ng_via_info')
+                _prev_vl = _ng_cache.get('_ng_via_len')
                 if _la is not None:
                     _ng_cache = {'cyc': _la[1]}
+                    if not zones_nid:
+                        _ng_cache['conn'] = _la[0]
                     if _la[2] is not None:
                         _ng_cache['rank'] = _la[2]
                 else:
@@ -2564,6 +2672,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     _ng_cache['_has_higher_pour'] = _prev_hh
                 if _prev_cv is not None:
                     _ng_cache['_cv'] = _prev_cv
+                if _prev_pi is not None:
+                    _ng_cache['_ng_pad_info'] = _prev_pi
+                if _prev_vi is not None:
+                    _ng_cache['_ng_via_info'] = _prev_vi
+                    _ng_cache['_ng_via_len'] = _prev_vl
                 _replayed = True
             if not _replayed:
                 continue
@@ -3322,15 +3435,25 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 _la_rd = _ng_cache_rd.pop('_last_after', None)
                 _prev_hh_rd = _ng_cache_rd.get('_has_higher_pour')
                 _prev_cv_rd = _ng_cache_rd.get('_cv') if _prev_hh_rd is False else None
+                _prev_pi_rd = _ng_cache_rd.get('_ng_pad_info')
+                _prev_vi_rd = _ng_cache_rd.get('_ng_via_info')
+                _prev_vl_rd = _ng_cache_rd.get('_ng_via_len')
                 _ng_cache_rd = {}
                 if _la_rd is not None:
                     _ng_cache_rd['cyc'] = _la_rd[1]
+                    if not zones:
+                        _ng_cache_rd['conn'] = _la_rd[0]
                     if _la_rd[2] is not None:
                         _ng_cache_rd['rank'] = _la_rd[2]
                 if _prev_hh_rd is not None:
                     _ng_cache_rd['_has_higher_pour'] = _prev_hh_rd
                 if _prev_cv_rd is not None:
                     _ng_cache_rd['_cv'] = _prev_cv_rd
+                if _prev_pi_rd is not None:
+                    _ng_cache_rd['_ng_pad_info'] = _prev_pi_rd
+                if _prev_vi_rd is not None:
+                    _ng_cache_rd['_ng_via_info'] = _prev_vi_rd
+                    _ng_cache_rd['_ng_via_len'] = _prev_vl_rd
                 _replayed = True
             if not _replayed:
                 continue

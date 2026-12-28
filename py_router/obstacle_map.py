@@ -386,9 +386,10 @@ def _stamp_edges_and_keepouts_cached(obstacles, pcb_data: PCBData,
                 and getattr(pcb_data, '_isolated_fill', False)
                 and type(obstacles) is GridObstacleMap
                 and hasattr(obstacles, 'stamp_polygon_edge_band'))):
-        report("board edge", 0, 0, force=True)
-        add_board_edge_obstacles(obstacles, pcb_data, config, extra_clearance,
-                                 progress=report)
+        if not getattr(pcb_data, '_skip_rect_edge_band', False):
+            report("board edge", 0, 0, force=True)
+            add_board_edge_obstacles(obstacles, pcb_data, config, extra_clearance,
+                                     progress=report)
         report("keepouts", 0, 0, force=True)
         add_user_keepout_obstacles(obstacles, pcb_data, config, coord, num_layers,
                                    extra_clearance)
@@ -424,6 +425,11 @@ def _extract_bga_ball_columns_meta(pcb_data: PCBData):
     if not fps:
         return ()
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    _fast_ck = (id(fps), len(fps), id(pads_by_net), len(pads_by_net))
+    if getattr(pcb_data, '_foreign_seg_arr_trust', False) or getattr(pcb_data, '_isolated_fill', False):
+        _fc = getattr(pcb_data, '_bga_ball_col_fast', None)
+        if _fc is not None and _fc[0] == _fast_ck:
+            return _fc[1]
     multi_nets = frozenset(nid for nid, ps in pads_by_net.items() if nid != 0 and len(ps) >= 2)
     _bga_sig = tuple(
         (
@@ -446,6 +452,10 @@ def _extract_bga_ball_columns_meta(pcb_data: PCBData):
     from bga_fanout.grid import detect_true_bga_pitch
     if not multi_nets:
         pcb_data._bga_ball_col_meta = (mkey, ())
+        try:
+            pcb_data._bga_ball_col_fast = (_fast_ck, ())
+        except Exception:
+            pass
         return ()
     out = []
     for fp in fps.values():
@@ -472,6 +482,10 @@ def _extract_bga_ball_columns_meta(pcb_data: PCBData):
             out.append((float(p.global_x), float(p.global_y), float(pitch), pl, int(nid)))
     res = tuple(out)
     pcb_data._bga_ball_col_meta = (mkey, res)
+    try:
+        pcb_data._bga_ball_col_fast = (_fast_ck, res)
+    except Exception:
+        pass
     return res
 
 
@@ -1376,6 +1390,850 @@ def _obstacle_progress_reporter(progress_callback):
     return report
 
 
+
+# ---------------------------------------------------------------------------
+# Wave 14: Incremental Rust-built full-board rescue template + clone_window
+# ---------------------------------------------------------------------------
+_INC_RESCUE_TPL_CAP = 1
+
+
+def _apply_drill_via_spans(obstacles, holes_list, via_drill: float,
+                           hole_to_hole_clearance: float, grid_step: float,
+                           remove: bool = False, via_rung: int = 0):
+    """Exact inverse-capable drill h2h via stamper matching block_via_cells_near_drills."""
+    if hole_to_hole_clearance <= 0 or not holes_list or _rust_drill_via_spans is None:
+        return
+    spans = _rust_drill_via_spans(
+        holes_list, float(via_drill), float(hole_to_hole_clearance),
+        float(grid_step), float(GRID_TIE_EPS))
+    if not len(spans):
+        return
+    if via_rung == 0:
+        if remove:
+            obstacles.remove_blocked_via_spans_batch(spans)
+        else:
+            obstacles.add_blocked_via_spans_batch(spans)
+    else:
+        if remove:
+            obstacles.remove_blocked_via_spans_rung_batch(via_rung, spans)
+        else:
+            obstacles.add_blocked_via_spans_rung_batch(via_rung, spans)
+
+
+def _pcb_static_rescue_eligible(parent_pcb) -> bool:
+    """O(1) cached static eligibility check for incremental full-board rescue templates."""
+    segs = parent_pcb.segments
+    _ck = (id(segs), len(segs), id(segs[0]) if segs else 0, id(segs[-1]) if segs else 0)
+    cached = getattr(parent_pcb, '_inc_rescue_static_elig', None)
+    if cached is not None and cached[0] == _ck:
+        return cached[1]
+    ok = True
+    if getattr(parent_pcb, 'sense_branches', None):
+        ok = False
+    elif any(getattr(sg, 'graphic', False) for sg in segs):
+        ok = False
+    else:
+        # Check #441 plated-under-drill pads (static across routing)
+        _pud = getattr(parent_pcb, '_inc_rescue_has_pud', None)
+        if _pud is None:
+            _pud = False
+            for _ps in parent_pcb.pads_by_net.values():
+                for _p in _ps:
+                    if (_p.drill > 0 and _pad_has_copper(_p)
+                            and max(_p.size_x, _p.size_y) < _p.drill):
+                        _pud = True
+                        break
+                if _pud:
+                    break
+            try:
+                parent_pcb._inc_rescue_has_pud = _pud
+            except Exception:
+                pass
+        if _pud:
+            ok = False
+    try:
+        parent_pcb._inc_rescue_static_elig = (_ck, ok)
+    except Exception:
+        pass
+    return ok
+
+
+class _IncrementalRescueTemplate:
+    """Full-board ALL-NETS dynamic GridObstacleMap kept synced incrementally across
+    _copper_epoch mutations via Rust stamp/unstamp_*_direct, serving any local
+    rescue window in ~0.3ms via Rust clone_window + single-net direct unstamp."""
+    __slots__ = (
+        'tpl_map', 'epoch', 'coord', 'config', 'num_layers', 'layer_map',
+        'effective_clearance', 'full_nc', 'active_rungs',
+        'res_ws', 'trk_ws', 'lc_dict', 'tc_dict', 'mlc',
+        'seg_map', 'via_map', 'segs_by_net', 'vias_by_net',
+        'pad_removal_by_net', 'pad_rung_removal_by_net',
+        'invalidated',
+    )
+
+    def __init__(self, parent_pcb, config: GridRouteConfig,
+                 effective_clearance: float, full_nc: dict,
+                 active_rungs: tuple):
+        from dataclasses import replace as _dc_replace
+        self.invalidated = False
+        self.config = config
+        self.coord = GridCoord(config.grid_step)
+        self.num_layers = len(config.layers)
+        self.layer_map = build_layer_map(config.layers)
+        self.effective_clearance = float(effective_clearance)
+        self.full_nc = dict(full_nc) if full_nc else {}
+        self.active_rungs = active_rungs
+        self.res_ws = [float(config.route_reserve_width(l)) for l in config.layers]
+        self.trk_ws = [float(config.get_track_width(l)) for l in config.layers]
+        self.lc_dict = getattr(config, 'layer_clearances', None) or None
+        self.tc_dict = getattr(config, 'track_clearances', None) or None
+        self.mlc = float(max(self.lc_dict.values())) if self.lc_dict else None
+
+        coord = self.coord
+        num_layers = self.num_layers
+        layer_map = self.layer_map
+        nc_arg = self.full_nc if self.full_nc else None
+
+        def _obs_clr(nid):
+            return max(self.effective_clearance, self.full_nc.get(nid, config.clearance))
+
+        tpl_map = GridObstacleMap(num_layers)
+        bga_prox_radius_grid = (coord.to_grid_dist(config.bga_proximity_radius)
+                                if config.bga_proximity_cost > 0 else 0)
+        tpl_map.set_bga_proximity_radius(bga_prox_radius_grid)
+        for zone in config.bga_exclusion_zones:
+            min_x, min_y, max_x, max_y = zone[:4]
+            gmin_x, gmin_y = coord.to_grid(min_x, min_y)
+            gmax_x, gmax_y = coord.to_grid(max_x, max_y)
+            tpl_map.set_bga_zone(gmin_x, gmin_y, gmax_x, gmax_y)
+
+        # 1. Stamp ALL segments directly in Rust
+        skipped_segs = tpl_map.stamp_segments_direct(
+            parent_pcb.segments, [], list(config.layers),
+            self.res_ws, self.trk_ws, float(config.track_width),
+            float(config.clearance), self.effective_clearance,
+            self.lc_dict, nc_arg, self.tc_dict,
+            0.0, float(config.via_size), float(coord.grid_step),
+            float(GRID_TIE_EPS), False, None, 0,
+        )
+        if skipped_segs:
+            self.invalidated = True
+            return
+
+        # 2. Stamp ALL vias directly in Rust
+        skipped_vias = tpl_map.stamp_vias_direct(
+            parent_pcb.vias, [], list(config.layers),
+            float(config.via_size), self.res_ws,
+            float(config.clearance), self.effective_clearance,
+            self.lc_dict, nc_arg, self.mlc,
+            0.0, float(defaults.DIAGONAL_MARGIN), float(coord.grid_step),
+            None, 0,
+        )
+        if skipped_vias:
+            self.invalidated = True
+            return
+
+        # 3. Stamp ALL pads & record per-net removal arrays (pads are static!)
+        pad_removal_by_net: Dict[int, tuple] = {}
+        for nid, pads in parent_pcb.pads_by_net.items():
+            if not pads:
+                continue
+            clr_ov = _obs_clr(nid)
+            if nid != 0:
+                nc_sink: Dict[int, list] = {}
+                nv_sink: list = []
+                for pad in pads:
+                    _add_pad_obstacle(
+                        tpl_map, pad, coord, layer_map, config, 0.0,
+                        clearance_override=clr_ov,
+                        cell_sink=nc_sink, via_sink=nv_sink)
+                _c_rows = []
+                for _li, _arrs in sorted(nc_sink.items()):
+                    if not _arrs:
+                        continue
+                    _sp = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
+                    if len(_sp):
+                        if _sp.ndim == 2 and _sp.shape[1] == 3:
+                            _r4 = np.empty((len(_sp), 4), dtype=np.int32)
+                            _r4[:, :3] = _sp
+                            _r4[:, 3] = _li
+                            tpl_map.add_blocked_cell_spans_batch(np.ascontiguousarray(_r4))
+                            _c_rows.append(('s', np.ascontiguousarray(_r4)))
+                        else:
+                            _r3 = np.empty((len(_sp), 3), dtype=np.int32)
+                            _r3[:, :2] = _sp
+                            _r3[:, 2] = _li
+                            tpl_map.add_blocked_cells_batch(np.ascontiguousarray(_r3))
+                            _c_rows.append(('p', np.ascontiguousarray(_r3)))
+                _v_rows = []
+                if nv_sink:
+                    _v_sp = [a for a in nv_sink if len(a) and a.ndim == 2 and a.shape[1] == 3]
+                    _v_pt = [a for a in nv_sink if len(a) and a.ndim == 2 and a.shape[1] == 2]
+                    if _v_sp:
+                        _va = np.ascontiguousarray(
+                            (np.concatenate(_v_sp) if len(_v_sp) > 1 else _v_sp[0]).astype(np.int32))
+                        tpl_map.add_blocked_via_spans_batch(_va)
+                        _v_rows.append(('s', _va))
+                    if _v_pt:
+                        _vp = np.ascontiguousarray(
+                            (np.concatenate(_v_pt) if len(_v_pt) > 1 else _v_pt[0]).astype(np.int32))
+                        tpl_map.add_blocked_vias_batch(_vp)
+                        _v_rows.append(('p', _vp))
+                if _c_rows or _v_rows:
+                    pad_removal_by_net[nid] = (_c_rows, _v_rows)
+            else:
+                _cs: Dict[int, list] = {}
+                _vs: list = []
+                for pad in pads:
+                    _add_pad_obstacle(
+                        tpl_map, pad, coord, layer_map, config, 0.0,
+                        clearance_override=clr_ov,
+                        cell_sink=_cs, via_sink=_vs)
+                _flush_cell_sink(tpl_map, _cs)
+                _flush_via_sink(tpl_map, _vs)
+
+        # 4. Edges/keepouts, drill holes, BGA columns
+        _stamp_edges_and_keepouts_cached(
+            tpl_map, parent_pcb, config, coord, num_layers, 0.0, lambda *a, **kw: None)
+        add_drill_hole_obstacles(tpl_map, parent_pcb, config, set(), 0.0)
+        _attach_bga_ball_columns(tpl_map, parent_pcb, config, coord, layer_map)
+
+        # 5. Via rungs (if any) stamped directly in Rust + per-net pad rung removal
+        pad_rung_removal_by_net: Dict[int, Dict[int, list]] = {}
+        for _r, (_d, _h) in active_rungs:
+            _rcfg = _dc_replace(config, via_size=_d, via_drill=_h)
+            _sk_rs = tpl_map.stamp_segments_via_only_direct(
+                parent_pcb.segments, [], list(config.layers),
+                self.res_ws, self.trk_ws, float(config.track_width),
+                float(config.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.tc_dict,
+                0.0, float(_d), float(coord.grid_step),
+                float(GRID_TIE_EPS), False, None, _r,
+            )
+            if _sk_rs:
+                self.invalidated = True
+                return
+            _sk_rv = tpl_map.stamp_vias_via_only_direct(
+                parent_pcb.vias, [], list(config.layers),
+                float(_d), self.res_ws,
+                float(config.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.mlc,
+                0.0, float(defaults.DIAGONAL_MARGIN), float(coord.grid_step),
+                None, _r,
+            )
+            if _sk_rv:
+                self.invalidated = True
+                return
+            # Stamp rung edges, drills, and pads using a tiny _RungPassStampProxy sub-map
+            _sub_tmp = GridObstacleMap(num_layers)
+            _sub_proxy = _RungPassStampProxy(_sub_tmp)
+            _stamp_edges_and_keepouts_cached(
+                _sub_proxy, parent_pcb, _rcfg, coord, num_layers, 0.0, lambda *a, **kw: None)
+            add_drill_hole_obstacles(_sub_proxy, parent_pcb, _rcfg, set(), 0.0)
+            for _pnid, _ppads in parent_pcb.pads_by_net.items():
+                if not _ppads:
+                    continue
+                _pclr = _obs_clr(_pnid)
+                _rv_sink: list = []
+                for _pp in _ppads:
+                    _add_pad_obstacle(
+                        _sub_proxy, _pp, coord, layer_map, _rcfg, 0.0,
+                        clearance_override=_pclr, cell_sink=None, via_sink=_rv_sink)
+                if _rv_sink:
+                    _v_sp = [a for a in _rv_sink if len(a) and a.ndim == 2 and a.shape[1] == 3]
+                    _v_pt = [a for a in _rv_sink if len(a) and a.ndim == 2 and a.shape[1] == 2]
+                    _ent = []
+                    if _v_sp:
+                        _va = np.ascontiguousarray(
+                            (np.concatenate(_v_sp) if len(_v_sp) > 1 else _v_sp[0]).astype(np.int32))
+                        tpl_map.add_blocked_via_spans_rung_batch(_r, _va)
+                        _ent.append(('s', _va))
+                    if _v_pt:
+                        _vp = np.ascontiguousarray(
+                            (np.concatenate(_v_pt) if len(_v_pt) > 1 else _v_pt[0]).astype(np.int32))
+                        tpl_map.add_blocked_vias_rung_batch(_r, _vp)
+                        _ent.append(('p', _vp))
+                    if _pnid != 0 and _ent:
+                        pad_rung_removal_by_net.setdefault(_pnid, {})[_r] = _ent
+            _sub_cells = _sub_tmp.blocked_via_cells_at_rung(0)
+            if _sub_cells:
+                tpl_map.add_blocked_vias_rung_batch(_r, np.asarray(_sub_cells, dtype=np.int32))
+
+        self.tpl_map = tpl_map
+        self.pad_removal_by_net = pad_removal_by_net
+        self.pad_rung_removal_by_net = pad_rung_removal_by_net
+
+        # Record current copper snapshot for O(N) incremental delta sync
+        seg_map = {}
+        segs_by_net: Dict[int, list] = {}
+        for sg in parent_pcb.segments:
+            sig = (sg.net_id, sg.start_x, sg.start_y, sg.end_x, sg.end_y, sg.width, sg.layer)
+            seg_map[id(sg)] = (sg, sig)
+            segs_by_net.setdefault(sg.net_id, []).append(sg)
+        via_map = {}
+        vias_by_net: Dict[int, list] = {}
+        for v in parent_pcb.vias:
+            vsig = (v.net_id, v.x, v.y, v.size, v.drill, tuple(v.layers) if getattr(v, 'layers', None) else None)
+            via_map[id(v)] = (v, vsig)
+            vias_by_net.setdefault(v.net_id, []).append(v)
+        self.seg_map = seg_map
+        self.via_map = via_map
+        self.segs_by_net = segs_by_net
+        self.vias_by_net = vias_by_net
+        self.epoch = getattr(parent_pcb, '_copper_epoch', 0)
+
+    def sync_copper(self, parent_pcb) -> bool:
+        """Incrementally sync segment/via additions & removals into tpl_map in Rust."""
+        if self.invalidated:
+            return False
+        cur_epoch = getattr(parent_pcb, '_copper_epoch', 0)
+        if cur_epoch == self.epoch and len(parent_pcb.segments) == len(self.seg_map) and len(parent_pcb.vias) == len(self.via_map):
+            return True
+
+        old_seg_map = self.seg_map
+        new_seg_map = {}
+        added_segs = []
+        touched_seg_nets = set()
+        for sg in parent_pcb.segments:
+            sid = id(sg)
+            sig = (sg.net_id, sg.start_x, sg.start_y, sg.end_x, sg.end_y, sg.width, sg.layer)
+            prev = old_seg_map.get(sid)
+            if prev is None:
+                added_segs.append(sg)
+                touched_seg_nets.add(sg.net_id)
+            elif prev[1] != sig:
+                # Mutated in-place
+                added_segs.append(sg)
+                touched_seg_nets.add(prev[1][0])
+                touched_seg_nets.add(sg.net_id)
+            new_seg_map[sid] = (sg, sig)
+        removed_segs = []
+        for sid, (old_sg, old_sig) in old_seg_map.items():
+            cur = new_seg_map.get(sid)
+            if cur is None:
+                removed_segs.append(old_sg)
+                touched_seg_nets.add(old_sig[0])
+            elif cur[1] != old_sig:
+                # Mutated in-place: cannot unstamp with mutated object safely -> rebuild
+                self.invalidated = True
+                return False
+
+        old_via_map = self.via_map
+        new_via_map = {}
+        added_vias = []
+        touched_via_nets = set()
+        for v in parent_pcb.vias:
+            vid = id(v)
+            vsig = (v.net_id, v.x, v.y, v.size, v.drill, tuple(v.layers) if getattr(v, 'layers', None) else None)
+            prev = old_via_map.get(vid)
+            if prev is None:
+                added_vias.append(v)
+                touched_via_nets.add(v.net_id)
+            elif prev[1] != vsig:
+                self.invalidated = True
+                return False
+            new_via_map[vid] = (v, vsig)
+        removed_vias = []
+        for vid, (old_v, old_vsig) in old_via_map.items():
+            if vid not in new_via_map:
+                removed_vias.append(old_v)
+                touched_via_nets.add(old_vsig[0])
+
+        cfg = self.config
+        nc_arg = self.full_nc if self.full_nc else None
+        gstep = float(self.coord.grid_step)
+        lyrs = list(cfg.layers)
+        tpl_map = self.tpl_map
+
+        if removed_segs:
+            sk = tpl_map.unstamp_segments_direct(
+                removed_segs, [], lyrs, self.res_ws, self.trk_ws,
+                float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.tc_dict, 0.0, float(cfg.via_size),
+                gstep, float(GRID_TIE_EPS), False, None, 0)
+            if sk:
+                self.invalidated = True
+                return False
+            for _r, (_d, _h) in self.active_rungs:
+                sk_r = tpl_map.unstamp_segments_via_only_direct(
+                    removed_segs, [], lyrs, self.res_ws, self.trk_ws,
+                    float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.tc_dict, 0.0, float(_d),
+                    gstep, float(GRID_TIE_EPS), False, None, _r)
+                if sk_r:
+                    self.invalidated = True
+                    return False
+
+        if added_segs:
+            sk = tpl_map.stamp_segments_direct(
+                added_segs, [], lyrs, self.res_ws, self.trk_ws,
+                float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.tc_dict, 0.0, float(cfg.via_size),
+                gstep, float(GRID_TIE_EPS), False, None, 0)
+            if sk:
+                self.invalidated = True
+                return False
+            for _r, (_d, _h) in self.active_rungs:
+                sk_r = tpl_map.stamp_segments_via_only_direct(
+                    added_segs, [], lyrs, self.res_ws, self.trk_ws,
+                    float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.tc_dict, 0.0, float(_d),
+                    gstep, float(GRID_TIE_EPS), False, None, _r)
+                if sk_r:
+                    self.invalidated = True
+                    return False
+
+        if removed_vias:
+            sk = tpl_map.unstamp_vias_direct(
+                removed_vias, [], lyrs, float(cfg.via_size), self.res_ws,
+                float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.mlc, 0.0,
+                float(defaults.DIAGONAL_MARGIN), gstep, None, 0)
+            if sk:
+                self.invalidated = True
+                return False
+            rem_drills = [(v.x, v.y, v.drill) for v in removed_vias if v.drill > 0]
+            if rem_drills and cfg.hole_to_hole_clearance > 0:
+                _apply_drill_via_spans(tpl_map, rem_drills, cfg.via_drill,
+                                       cfg.hole_to_hole_clearance, gstep, remove=True, via_rung=0)
+            for _r, (_d, _h) in self.active_rungs:
+                sk_r = tpl_map.unstamp_vias_via_only_direct(
+                    removed_vias, [], lyrs, float(_d), self.res_ws,
+                    float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.mlc, 0.0,
+                    float(defaults.DIAGONAL_MARGIN), gstep, None, _r)
+                if sk_r:
+                    self.invalidated = True
+                    return False
+                if rem_drills and cfg.hole_to_hole_clearance > 0:
+                    _apply_drill_via_spans(tpl_map, rem_drills, _h,
+                                           cfg.hole_to_hole_clearance, gstep, remove=True, via_rung=_r)
+
+        if added_vias:
+            sk = tpl_map.stamp_vias_direct(
+                added_vias, [], lyrs, float(cfg.via_size), self.res_ws,
+                float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.mlc, 0.0,
+                float(defaults.DIAGONAL_MARGIN), gstep, None, 0)
+            if sk:
+                self.invalidated = True
+                return False
+            add_drills = [(v.x, v.y, v.drill) for v in added_vias if v.drill > 0]
+            if add_drills and cfg.hole_to_hole_clearance > 0:
+                _apply_drill_via_spans(tpl_map, add_drills, cfg.via_drill,
+                                       cfg.hole_to_hole_clearance, gstep, remove=False, via_rung=0)
+            for _r, (_d, _h) in self.active_rungs:
+                sk_r = tpl_map.stamp_vias_via_only_direct(
+                    added_vias, [], lyrs, float(_d), self.res_ws,
+                    float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.mlc, 0.0,
+                    float(defaults.DIAGONAL_MARGIN), gstep, None, _r)
+                if sk_r:
+                    self.invalidated = True
+                    return False
+                if add_drills and cfg.hole_to_hole_clearance > 0:
+                    _apply_drill_via_spans(tpl_map, add_drills, _h,
+                                           cfg.hole_to_hole_clearance, gstep, remove=False, via_rung=_r)
+
+        self.seg_map = new_seg_map
+        self.via_map = new_via_map
+        if touched_seg_nets:
+            for tn in touched_seg_nets:
+                self.segs_by_net.pop(tn, None)
+            for sg in parent_pcb.segments:
+                if sg.net_id in touched_seg_nets:
+                    self.segs_by_net.setdefault(sg.net_id, []).append(sg)
+        if touched_via_nets:
+            for tn in touched_via_nets:
+                self.vias_by_net.pop(tn, None)
+            for v in parent_pcb.vias:
+                if v.net_id in touched_via_nets:
+                    self.vias_by_net.setdefault(v.net_id, []).append(v)
+        self.epoch = cur_epoch
+        return True
+
+    def clone_window_for_net(self, window_bounds, excluded_nid: int) -> GridObstacleMap:
+        """Clone cropped window in Rust (~0.2ms) and unstamp ONLY excluded_nid."""
+        wx0, wy0, wx1, wy1 = window_bounds
+        coord = self.coord
+        cfg = self.config
+        gx0, gy0 = coord.to_grid(wx0, wy0)
+        gx1, gy1 = coord.to_grid(wx1, wy1)
+        if gx0 > gx1:
+            gx0, gx1 = gx1, gx0
+        if gy0 > gy1:
+            gy0, gy1 = gy1, gy0
+        pad_mm = max(cfg.via_size, cfg.track_width) + self.effective_clearance + 1.0
+        pad_cells = max(16, int(math.ceil(pad_mm / coord.grid_step)))
+        clip = (gx0 - pad_cells, gy0 - pad_cells, gx1 + pad_cells, gy1 + pad_cells)
+
+        obs = self.tpl_map.clone_window(clip[0], clip[1], clip[2], clip[3])
+        # Round clip outward to exact 16x16 tile boundaries that clone_window retained
+        tclip = (
+            (clip[0] >> 4) << 4,
+            (clip[1] >> 4) << 4,
+            ((clip[2] >> 4) << 4) + 15,
+            ((clip[3] >> 4) << 4) + 15,
+        )
+        nc_arg = self.full_nc if self.full_nc else None
+        gstep = float(coord.grid_step)
+        lyrs = list(cfg.layers)
+
+        net_segs = self.segs_by_net.get(excluded_nid)
+        if net_segs:
+            obs.unstamp_segments_direct(
+                net_segs, [], lyrs, self.res_ws, self.trk_ws,
+                float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.tc_dict, 0.0, float(cfg.via_size),
+                gstep, float(GRID_TIE_EPS), False, tclip, 0)
+            for _r, (_d, _h) in self.active_rungs:
+                obs.unstamp_segments_via_only_direct(
+                    net_segs, [], lyrs, self.res_ws, self.trk_ws,
+                    float(cfg.track_width), float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.tc_dict, 0.0, float(_d),
+                    gstep, float(GRID_TIE_EPS), False, tclip, _r)
+
+        net_vias = self.vias_by_net.get(excluded_nid)
+        if net_vias:
+            obs.unstamp_vias_direct(
+                net_vias, [], lyrs, float(cfg.via_size), self.res_ws,
+                float(cfg.clearance), self.effective_clearance,
+                self.lc_dict, nc_arg, self.mlc, 0.0,
+                float(defaults.DIAGONAL_MARGIN), gstep, tclip, 0)
+            for _r, (_d, _h) in self.active_rungs:
+                obs.unstamp_vias_via_only_direct(
+                    net_vias, [], lyrs, float(_d), self.res_ws,
+                    float(cfg.clearance), self.effective_clearance,
+                    self.lc_dict, nc_arg, self.mlc, 0.0,
+                    float(defaults.DIAGONAL_MARGIN), gstep, tclip, _r)
+
+        pad_rem = self.pad_removal_by_net.get(excluded_nid)
+        if pad_rem is not None:
+            _c_rows, _v_rows = pad_rem
+            for kind, arr in _c_rows:
+                if kind == 's':
+                    obs.remove_blocked_cell_spans_batch(arr)
+                else:
+                    obs.remove_blocked_cells_batch(arr)
+            for kind, arr in _v_rows:
+                if kind == 's':
+                    obs.remove_blocked_via_spans_batch(arr)
+                else:
+                    obs.remove_blocked_vias_batch(arr)
+
+        pad_rung_rem = self.pad_rung_removal_by_net.get(excluded_nid)
+        if pad_rung_rem is not None:
+            for _r, _ents in pad_rung_rem.items():
+                for kind, arr in _ents:
+                    if kind == 's':
+                        obs.remove_blocked_via_spans_rung_batch(_r, arr)
+                    else:
+                        obs.remove_blocked_vias_rung_batch(_r, arr)
+
+        return obs
+
+
+def build_incremental_rescue_window_map(
+    parent_pcb: PCBData,
+    window_board: PCBData,
+    config: GridRouteConfig,
+    excluded_nid: int,
+    net_clearances: dict = None,
+) -> Optional[GridObstacleMap]:
+    """Serve a local rescue window from an incrementally maintained full-board
+    Rust GridObstacleMap template on `parent_pcb`, or return None to fall back."""
+    if (excluded_nid == 0
+            or os.environ.get('KICAD_RESCUE_INC_TEMPLATE', '1') == '0'
+            or not hasattr(GridObstacleMap, 'clone_window')
+            or not hasattr(GridObstacleMap, 'unstamp_segments_direct')
+            or not hasattr(GridObstacleMap, 'unstamp_vias_direct')
+            or getattr(config, 'pour_barriers', None)
+            or not _pcb_static_rescue_eligible(parent_pcb)):
+        return None
+
+    wbb = getattr(getattr(window_board, 'board_info', None), 'board_bounds', None)
+    if not wbb or len(wbb) != 4:
+        return None
+    pbb = getattr(getattr(parent_pcb, 'board_info', None), 'board_bounds', None)
+    if not pbb or len(pbb) != 4:
+        return None
+    _board_cells = (abs(pbb[2] - pbb[0]) / config.grid_step) * (abs(pbb[3] - pbb[1]) / config.grid_step)
+    if _board_cells > 1_600_000:
+        return None
+
+    # Check net-tie corridors and custom/trapezoid pads once statically on parent_pcb
+    # (custom/trapezoid pads bypass cell_sink/via_sink in _add_pad_obstacle).
+    _has_ties = getattr(parent_pcb, '_inc_rescue_has_ties', None)
+    if _has_ties is None:
+        _has_custom = any(
+            getattr(_p_chk, 'polygons', None) or getattr(_p_chk, 'trapezoid_layer_specs', None)
+            for _ps_chk in parent_pcb.pads_by_net.values()
+            for _p_chk in _ps_chk
+        )
+        _has_ties = _has_custom or bool(_compute_net_tie_corridors(parent_pcb, config, GridCoord(config.grid_step)))
+        try:
+            parent_pcb._inc_rescue_has_ties = _has_ties
+        except Exception:
+            pass
+    if _has_ties:
+        return None
+
+    from obstacle_cache import via_rungs as _via_rungs, _small_via_pair
+    _all_rungs = tuple(_via_rungs(config, parent_pcb))
+    _env_small = _small_via_pair(config, parent_pcb)
+    _active_rungs = tuple(
+        (_r, (_d, _h)) for _r, (_d, _h) in enumerate(_all_rungs, 1)
+        if not (_env_small is not None and _r == 1)
+    )
+    if _active_rungs and (
+            not hasattr(GridObstacleMap, 'remove_blocked_via_spans_rung_batch')
+            or not hasattr(GridObstacleMap, 'add_blocked_via_spans_rung_batch')):
+        return None
+
+    nc = net_clearances or {}
+    eff_clr = max(config.clearance, nc.get(excluded_nid, config.clearance))
+    # Canonical foreign-net clearance signature (values strictly above eff_clr)
+    _nc_sig = tuple(sorted(
+        (int(k), float(v)) for k, v in nc.items()
+        if int(k) != excluded_nid and float(v) > eff_clr
+    ))
+    edge_key = _edge_keepout_cache_key(parent_pcb, config, 0.0)
+    bga_zones_sig = tuple(tuple(z[:4]) for z in (config.bga_exclusion_zones or ()))
+    hole_clr = resolve_hole_clearance(parent_pcb, config)
+    gkey = (
+        edge_key,
+        float(config.grid_step),
+        float(config.clearance),
+        float(eff_clr),
+        float(config.track_width),
+        float(config.via_size),
+        float(config.via_drill),
+        float(config.hole_to_hole_clearance),
+        float(hole_clr),
+        float(config.bga_proximity_radius),
+        float(config.bga_proximity_cost),
+        bga_zones_sig,
+        tuple(config.layers),
+        _safe_dict_sig(getattr(config, 'layer_widths', None)),
+        _safe_dict_sig(getattr(config, 'layer_clearances', None)),
+        bool(getattr(config, 'reserve_layer_widths', False)),
+        _safe_dict_sig(getattr(config, 'track_clearances', None)),
+        _active_rungs,
+        _nc_sig,
+        (_extract_bga_ball_columns_meta(parent_pcb)
+         if (len(config.layers) >= 6
+             and os.environ.get('KICAD_BGA_COLUMN_PROTECT', '1') != '0')
+         else ()),
+    )
+
+    store = getattr(parent_pcb, '_inc_rescue_templates', None)
+    if store is None:
+        store = OrderedDict()
+        try:
+            parent_pcb._inc_rescue_templates = store
+        except Exception:
+            return None
+
+    tpl = store.get(gkey)
+    if tpl is not None:
+        if not tpl.sync_copper(parent_pcb):
+            del store[gkey]
+            tpl = None
+        else:
+            store.move_to_end(gkey)
+    if tpl is None:
+        # Build template using only the canonical foreign clearances (> eff_clr) so
+        # every net k != excluded_nid has exact clearance max(eff_clr, nc.get(k, cfg.clearance))
+        # and excluded_nid itself is stamped & unstamped with the exact same dict.
+        full_nc = dict(_nc_sig)
+        tpl = _IncrementalRescueTemplate(parent_pcb, config, eff_clr, full_nc, _active_rungs)
+        if tpl.invalidated:
+            return None
+        store[gkey] = tpl
+        while len(store) > _INC_RESCUE_TPL_CAP:
+            store.popitem(last=False)
+
+    return tpl.clone_window_for_net(wbb, excluded_nid)
+
+
+
+def sync_pristine_window_map_incremental(
+    pristine_map: GridObstacleMap,
+    old_seg_map: dict,
+    old_via_map: dict,
+    window_board: PCBData,
+    config: GridRouteConfig,
+    excluded_nid: int,
+    net_clearances: dict = None,
+    via_rungs_unnormalized: bool = False,
+) -> Optional[Tuple[dict, dict]]:
+    """Incrementally update a cached local-window pristine GridObstacleMap when
+    `_copper_epoch` changes (e.g. during rescue_with_blocker_rip) by applying
+    ONLY the delta segments/vias inside the window via Rust direct stamp/unstamp.
+    Returns updated `(new_seg_map, new_via_map)`, or None if full rebuild needed."""
+    if (not hasattr(pristine_map, 'unstamp_segments_direct')
+            or not hasattr(pristine_map, 'unstamp_vias_direct')
+            or getattr(config, 'pour_barriers', None)):
+        return None
+    nc = net_clearances or {}
+    eff_clr = max(config.clearance, nc.get(excluded_nid, config.clearance))
+    nc_arg = nc if nc else None
+    coord = GridCoord(config.grid_step)
+    gstep = float(coord.grid_step)
+    lyrs = list(config.layers)
+    res_ws = [float(config.route_reserve_width(l)) for l in lyrs]
+    trk_ws = [float(config.get_track_width(l)) for l in lyrs]
+    lc_dict = getattr(config, 'layer_clearances', None) or None
+    tc_dict = getattr(config, 'track_clearances', None) or None
+    mlc = float(max(lc_dict.values())) if lc_dict else None
+
+    seg_clip = None
+    if getattr(window_board, '_isolated_fill', False):
+        _wbb = getattr(getattr(window_board, 'board_info', None), 'board_bounds', None)
+        if _wbb and len(_wbb) == 4:
+            _cgx0, _cgy0 = coord.to_grid(_wbb[0], _wbb[1])
+            _cgx1, _cgy1 = coord.to_grid(_wbb[2], _wbb[3])
+            _cpad = max(8, int(math.ceil(2.0 / gstep)))
+            seg_clip = (
+                min(_cgx0, _cgx1) - _cpad, min(_cgy0, _cgy1) - _cpad,
+                max(_cgx0, _cgx1) + _cpad, max(_cgy0, _cgy1) + _cpad,
+            )
+
+    new_seg_map = {}
+    added_segs = []
+    for sg in window_board.segments:
+        if sg.net_id == excluded_nid:
+            continue
+        if getattr(sg, 'graphic', False):
+            return None
+        sid = id(sg)
+        sig = (sg.net_id, sg.start_x, sg.start_y, sg.end_x, sg.end_y, sg.width, sg.layer)
+        prev = old_seg_map.get(sid)
+        if prev is None:
+            added_segs.append(sg)
+        elif prev[1] != sig:
+            return None
+        new_seg_map[sid] = (sg, sig)
+    removed_segs = [old_sg for sid, (old_sg, _) in old_seg_map.items() if sid not in new_seg_map]
+
+    new_via_map = {}
+    added_vias = []
+    for v in window_board.vias:
+        vid = id(v)
+        vsig = (v.net_id, v.x, v.y, v.size, v.drill, tuple(v.layers) if getattr(v, 'layers', None) else None)
+        prev = old_via_map.get(vid)
+        if prev is None:
+            added_vias.append(v)
+        elif prev[1] != vsig:
+            return None
+        new_via_map[vid] = (v, vsig)
+    removed_vias = [old_v for vid, (old_v, _) in old_via_map.items() if vid not in new_via_map]
+
+    if not added_segs and not removed_segs and not added_vias and not removed_vias:
+        return new_seg_map, new_via_map
+
+    from obstacle_cache import via_rungs as _via_rungs, _small_via_pair
+    _all_rungs = tuple(_via_rungs(config, window_board))
+    _env_small = _small_via_pair(config, window_board)
+    _active_rungs = tuple(
+        (_r, (_d, _h)) for _r, (_d, _h) in enumerate(_all_rungs, 1)
+        if not (_env_small is not None and _r == 1)
+    )
+
+    if removed_segs:
+        sk = pristine_map.unstamp_segments_direct(
+            removed_segs, [excluded_nid], lyrs, res_ws, trk_ws,
+            float(config.track_width), float(config.clearance), float(eff_clr),
+            lc_dict, nc_arg, tc_dict, 0.0, float(config.via_size),
+            gstep, float(GRID_TIE_EPS), False, seg_clip, 0)
+        if sk:
+            return None
+        for _r, (_d, _h) in _active_rungs:
+            if pristine_map.unstamp_segments_via_only_direct(
+                removed_segs, [excluded_nid], lyrs, res_ws, trk_ws,
+                float(config.track_width), float(config.clearance), float(eff_clr),
+                lc_dict, nc_arg, tc_dict, 0.0, float(_d),
+                gstep, float(GRID_TIE_EPS), False, seg_clip, _r):
+                return None
+
+    if added_segs:
+        sk = pristine_map.stamp_segments_direct(
+            added_segs, [excluded_nid], lyrs, res_ws, trk_ws,
+            float(config.track_width), float(config.clearance), float(eff_clr),
+            lc_dict, nc_arg, tc_dict, 0.0, float(config.via_size),
+            gstep, float(GRID_TIE_EPS), False, seg_clip, 0)
+        if sk:
+            return None
+        for _r, (_d, _h) in _active_rungs:
+            if pristine_map.stamp_segments_via_only_direct(
+                added_segs, [excluded_nid], lyrs, res_ws, trk_ws,
+                float(config.track_width), float(config.clearance), float(eff_clr),
+                lc_dict, nc_arg, tc_dict, 0.0, float(_d),
+                gstep, float(GRID_TIE_EPS), False, seg_clip, _r):
+                return None
+
+    if (removed_segs or removed_vias) and _active_rungs and not via_rungs_unnormalized:
+        return None
+    if removed_vias:
+        rem_foreign = [v for v in removed_vias if v.net_id != excluded_nid]
+        if rem_foreign:
+            if pristine_map.unstamp_vias_direct(
+                rem_foreign, [excluded_nid], lyrs, float(config.via_size), res_ws,
+                float(config.clearance), float(eff_clr), lc_dict, nc_arg, mlc, 0.0,
+                float(defaults.DIAGONAL_MARGIN), gstep, None, 0):
+                return None
+            for _r, (_d, _h) in _active_rungs:
+                if pristine_map.unstamp_vias_via_only_direct(
+                    rem_foreign, [excluded_nid], lyrs, float(_d), res_ws,
+                    float(config.clearance), float(eff_clr), lc_dict, nc_arg, mlc, 0.0,
+                    float(defaults.DIAGONAL_MARGIN), gstep, None, _r):
+                    return None
+        rem_drills = [(v.x, v.y, v.drill) for v in removed_vias if v.drill > 0]
+        if rem_drills and config.hole_to_hole_clearance > 0:
+            _apply_drill_via_spans(pristine_map, rem_drills, config.via_drill,
+                                   config.hole_to_hole_clearance, gstep, remove=True, via_rung=0)
+            for _r, (_d, _h) in _active_rungs:
+                _apply_drill_via_spans(pristine_map, rem_drills, _h,
+                                       config.hole_to_hole_clearance, gstep, remove=True, via_rung=_r)
+
+    if added_vias:
+        add_foreign = [v for v in added_vias if v.net_id != excluded_nid]
+        if add_foreign:
+            if pristine_map.stamp_vias_direct(
+                add_foreign, [excluded_nid], lyrs, float(config.via_size), res_ws,
+                float(config.clearance), float(eff_clr), lc_dict, nc_arg, mlc, 0.0,
+                float(defaults.DIAGONAL_MARGIN), gstep, None, 0):
+                return None
+            for _r, (_d, _h) in _active_rungs:
+                if pristine_map.stamp_vias_via_only_direct(
+                    add_foreign, [excluded_nid], lyrs, float(_d), res_ws,
+                    float(config.clearance), float(eff_clr), lc_dict, nc_arg, mlc, 0.0,
+                    float(defaults.DIAGONAL_MARGIN), gstep, None, _r):
+                    return None
+        add_drills = [(v.x, v.y, v.drill) for v in added_vias if v.drill > 0]
+        if add_drills and config.hole_to_hole_clearance > 0:
+            _apply_drill_via_spans(pristine_map, add_drills, config.via_drill,
+                                   config.hole_to_hole_clearance, gstep, remove=False, via_rung=0)
+            for _r, (_d, _h) in _active_rungs:
+                _apply_drill_via_spans(pristine_map, add_drills, _h,
+                                       config.hole_to_hole_clearance, gstep, remove=False, via_rung=_r)
+
+    return new_seg_map, new_via_map
+
+
+def snapshot_window_copper_maps(window_board: PCBData, excluded_nid: int):
+    seg_map = {}
+    for sg in window_board.segments:
+        if sg.net_id == excluded_nid:
+            continue
+        if getattr(sg, 'graphic', False):
+            return None, None
+        seg_map[id(sg)] = (sg, (sg.net_id, sg.start_x, sg.start_y, sg.end_x, sg.end_y, sg.width, sg.layer))
+    via_map = {}
+    for v in window_board.vias:
+        via_map[id(v)] = (v, (v.net_id, v.x, v.y, v.size, v.drill, tuple(v.layers) if getattr(v, 'layers', None) else None))
+    return seg_map, via_map
+
 def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
                             nets_to_route: List[int],
                             extra_clearance: float = 0.0,
@@ -1424,7 +2282,8 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
     # builds the all-nets dynamic map once per (copper_digest, board_geom, rung_config) and
     # serves every net via a ~1ms Rust clone() minus that net's exact recorded stamps.
     if (not static_base and not _rung_pass and progress_callback is None
-            and len(nets_to_route_set) == 1):
+            and len(nets_to_route_set) == 1
+            and not getattr(pcb_data, '_skip_single_net_template', False)):
         _tpl_out = _build_or_clone_single_net_template(
             pcb_data, config, next(iter(nets_to_route_set)),
             extra_clearance, net_clearances, effective_clearance,
@@ -5620,9 +6479,10 @@ def populated_via_rungs(obstacles) -> List[int]:
     except Exception:                                          # noqa: BLE001
         return []
     out = []
+    _has_active = hasattr(obstacles, 'rung_is_active')
     for r in range(1, n):
         try:
-            if obstacles.rung_len(r) > 0:
+            if (_has_active and obstacles.rung_is_active(r)) or (not _has_active and obstacles.rung_len(r) > 0):
                 out.append(r)
         except Exception:                                      # noqa: BLE001
             pass

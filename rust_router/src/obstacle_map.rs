@@ -2875,6 +2875,17 @@ impl GridObstacleMap {
         self.blocked_vias_rungs.get(rung - 1).map(|m| m.len()).unwrap_or(0)
     }
 
+    /// True if `rung` is logically active (either has local blocked cells or
+    /// carried outside occupancy before `clone_window`). Matches `active_via_mask`.
+    pub fn rung_is_active(&self, rung: usize) -> bool {
+        if rung == 0 {
+            return !self.blocked_vias.is_empty();
+        }
+        let idx = rung - 1;
+        let has_local = self.blocked_vias_rungs.get(idx).map(|m| !m.is_empty()).unwrap_or(false);
+        has_local || self.rung_has_outside.get(idx).copied().unwrap_or(false)
+    }
+
     pub fn add_blocked_via_rung(&mut self, rung: usize, gx: i32, gy: i32) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if rung == 0 {
@@ -4493,7 +4504,7 @@ impl GridObstacleMap {
     /// so Python handles `#908` own-pad lifts identically.
     /// Atomic: pre-validates ALL segment & via capsule boxes before writing a single cell.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None))]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None, via_rung=0))]
     pub fn stamp_segments_direct(
         &mut self,
         py: Python<'_>,
@@ -4514,17 +4525,50 @@ impl GridObstacleMap {
         tie_eps: f64,
         has_own_pad_nets: bool,
         clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         self.stamp_segments_direct_impl(
             py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
             fallback_track_width, base_clearance, effective_clearance,
             layer_clearances, net_clearances, track_clearances, extra_clearance,
-            via_size, grid_step, tie_eps, has_own_pad_nets, false, clip_bbox,
+            via_size, grid_step, tie_eps, has_own_pad_nets, false, clip_bbox, false, via_rung,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None))]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None, via_rung=0))]
+    pub fn unstamp_segments_direct(
+        &mut self,
+        py: Python<'_>,
+        segs: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        layer_names: Vec<String>,
+        reserve_widths: Vec<f64>,
+        track_widths: Vec<f64>,
+        fallback_track_width: f64,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        track_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        extra_clearance: f64,
+        via_size: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        has_own_pad_nets: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_segments_direct_impl(
+            py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
+            fallback_track_width, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, track_clearances, extra_clearance,
+            via_size, grid_step, tie_eps, has_own_pad_nets, false, clip_bbox, true, via_rung,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None, via_rung=0))]
     pub fn stamp_segments_via_only_direct(
         &mut self,
         py: Python<'_>,
@@ -4545,23 +4589,54 @@ impl GridObstacleMap {
         tie_eps: f64,
         has_own_pad_nets: bool,
         clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         self.stamp_segments_direct_impl(
             py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
             fallback_track_width, base_clearance, effective_clearance,
             layer_clearances, net_clearances, track_clearances, extra_clearance,
-            via_size, grid_step, tie_eps, has_own_pad_nets, true, clip_bbox,
+            via_size, grid_step, tie_eps, has_own_pad_nets, true, clip_bbox, false, via_rung,
         )
     }
 
-
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (segs, excluded_nets, layer_names, reserve_widths, track_widths, fallback_track_width, base_clearance, effective_clearance, layer_clearances, net_clearances, track_clearances, extra_clearance, via_size, grid_step, tie_eps, has_own_pad_nets=false, clip_bbox=None, via_rung=0))]
+    pub fn unstamp_segments_via_only_direct(
+        &mut self,
+        py: Python<'_>,
+        segs: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        layer_names: Vec<String>,
+        reserve_widths: Vec<f64>,
+        track_widths: Vec<f64>,
+        fallback_track_width: f64,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        track_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        extra_clearance: f64,
+        via_size: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        has_own_pad_nets: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_segments_direct_impl(
+            py, segs, excluded_nets, layer_names, reserve_widths, track_widths,
+            fallback_track_width, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, track_clearances, extra_clearance,
+            via_size, grid_step, tie_eps, has_own_pad_nets, true, clip_bbox, true, via_rung,
+        )
+    }
 
     /// Direct Rust stamping of through-hole vias for `build_base_obstacle_map`,
     /// matching `_add_via_obstacle` bit-for-bit (`circle_offsets(ceil(r), r*r)`).
     /// Returns indices of any blind/buried vias (or all vias if `routing_layers`
     /// doesn't cover every map layer) for Python fallback.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, clip_bbox=None, via_rung=0))]
     pub fn stamp_vias_direct(
         &mut self,
         py: Python<'_>,
@@ -4578,17 +4653,48 @@ impl GridObstacleMap {
         extra_clearance: f64,
         diagonal_margin: f64,
         grid_step: f64,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         self.stamp_vias_direct_impl(
             py, vias, excluded_nets, routing_layers, default_via_size,
             reserve_widths, base_clearance, effective_clearance,
             layer_clearances, net_clearances, max_layer_clearance,
-            extra_clearance, diagonal_margin, grid_step, false,
+            extra_clearance, diagonal_margin, grid_step, false, clip_bbox, false, via_rung,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step))]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, clip_bbox=None, via_rung=0))]
+    pub fn unstamp_vias_direct(
+        &mut self,
+        py: Python<'_>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        routing_layers: Vec<String>,
+        default_via_size: f64,
+        reserve_widths: Vec<f64>,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        max_layer_clearance: Option<f64>,
+        extra_clearance: f64,
+        diagonal_margin: f64,
+        grid_step: f64,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_vias_direct_impl(
+            py, vias, excluded_nets, routing_layers, default_via_size,
+            reserve_widths, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, max_layer_clearance,
+            extra_clearance, diagonal_margin, grid_step, false, clip_bbox, true, via_rung,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, clip_bbox=None, via_rung=0))]
     pub fn stamp_vias_via_only_direct(
         &mut self,
         py: Python<'_>,
@@ -4605,12 +4711,43 @@ impl GridObstacleMap {
         extra_clearance: f64,
         diagonal_margin: f64,
         grid_step: f64,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         self.stamp_vias_direct_impl(
             py, vias, excluded_nets, routing_layers, default_via_size,
             reserve_widths, base_clearance, effective_clearance,
             layer_clearances, net_clearances, max_layer_clearance,
-            extra_clearance, diagonal_margin, grid_step, true,
+            extra_clearance, diagonal_margin, grid_step, true, clip_bbox, false, via_rung,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (vias, excluded_nets, routing_layers, default_via_size, reserve_widths, base_clearance, effective_clearance, layer_clearances, net_clearances, max_layer_clearance, extra_clearance, diagonal_margin, grid_step, clip_bbox=None, via_rung=0))]
+    pub fn unstamp_vias_via_only_direct(
+        &mut self,
+        py: Python<'_>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+        excluded_nets: Vec<i64>,
+        routing_layers: Vec<String>,
+        default_via_size: f64,
+        reserve_widths: Vec<f64>,
+        base_clearance: f64,
+        effective_clearance: f64,
+        layer_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        net_clearances: Option<&Bound<'_, pyo3::types::PyDict>>,
+        max_layer_clearance: Option<f64>,
+        extra_clearance: f64,
+        diagonal_margin: f64,
+        grid_step: f64,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        via_rung: usize,
+    ) -> PyResult<Vec<usize>> {
+        self.stamp_vias_direct_impl(
+            py, vias, excluded_nets, routing_layers, default_via_size,
+            reserve_widths, base_clearance, effective_clearance,
+            layer_clearances, net_clearances, max_layer_clearance,
+            extra_clearance, diagonal_margin, grid_step, true, clip_bbox, true, via_rung,
         )
     }
 
@@ -6464,6 +6601,8 @@ impl GridObstacleMap {
         has_own_pad_nets: bool,
         via_only: bool,
         clip_bbox: Option<(i32, i32, i32, i32)>,
+        remove: bool,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         let seg_list = segs.downcast::<pyo3::types::PyList>()?;
         let lp = seg_list.as_ptr();
@@ -6746,7 +6885,7 @@ impl GridObstacleMap {
 
         // All inputs and capsule boxes validated: commit atomically.
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if !via_only && min_x <= max_x {
+        if !remove && !via_only && min_x <= max_x {
             self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
         }
         let bm = &mut self.blocked_bitmap;
@@ -6851,16 +6990,37 @@ impl GridObstacleMap {
                     if !active_spans.is_empty() {
                         let bc = &mut self.blocked_cells[li];
                         let layer_base = li * bm_wpl;
-                        bc.add_spans_triples_notify(active_spans, |gx, gy| {
-                            let dx = gx.wrapping_sub(bm_min_x) as u32;
-                            let dy = gy.wrapping_sub(bm_min_y) as u32;
-                            if has_dense && dx < bm_w && dy < bm_h {
-                                let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
-                                bm.bits[idx] |= 1u64 << (dx & 63);
-                            } else {
-                                bm.set_fast(gx, gy, li);
+                        if remove {
+                            for &[gx, lo, hi] in active_spans {
+                                let dx = gx.wrapping_sub(bm_min_x) as u32;
+                                let dlo = lo.wrapping_sub(bm_min_y) as u32;
+                                let dhi = hi.wrapping_sub(bm_min_y) as u32;
+                                if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
+                                    let col_base = layer_base + ((dx as usize) >> 6);
+                                    let inv_bit = !(1u64 << (dx & 63));
+                                    let bits = bm.bits.as_mut_slice();
+                                    bc.remove_span_notify(gx, lo, hi, |gy| {
+                                        let dy = gy.wrapping_sub(bm_min_y) as usize;
+                                        bits[col_base + dy * bm_rw] &= inv_bit;
+                                    });
+                                } else {
+                                    bc.remove_span_notify(gx, lo, hi, |gy| {
+                                        bm.clear(gx, gy, li);
+                                    });
+                                }
                             }
-                        });
+                        } else {
+                            bc.add_spans_triples_notify(active_spans, |gx, gy| {
+                                let dx = gx.wrapping_sub(bm_min_x) as u32;
+                                let dy = gy.wrapping_sub(bm_min_y) as u32;
+                                if has_dense && dx < bm_w && dy < bm_h {
+                                    let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
+                                    bm.bits[idx] |= 1u64 << (dx & 63);
+                                } else {
+                                    bm.set_fast(gx, gy, li);
+                                }
+                            });
+                        }
                     }
                 }
                 let vspans = cache.get_or_compute(
@@ -6883,7 +7043,29 @@ impl GridObstacleMap {
                     vspans
                 };
                 if !active_vspans.is_empty() {
-                    self.blocked_vias.add_spans_triples(active_vspans);
+                    if via_rung == 0 {
+                        if remove {
+                            for &[gx, lo, hi] in active_vspans {
+                                self.blocked_vias.remove_span(gx, lo, hi);
+                            }
+                        } else {
+                            self.blocked_vias.add_spans_triples(active_vspans);
+                        }
+                    } else {
+                        let idx = via_rung - 1;
+                        if remove {
+                            if let Some(rm) = self.blocked_vias_rungs.get_mut(idx) {
+                                for &[gx, lo, hi] in active_vspans {
+                                    rm.remove_span(gx, lo, hi);
+                                }
+                            }
+                        } else {
+                            while self.blocked_vias_rungs.len() <= idx {
+                                self.blocked_vias_rungs.push(TiledRefCount::new());
+                            }
+                            self.blocked_vias_rungs[idx].add_spans_triples(active_vspans);
+                        }
+                    }
                 }
             }
             cache.trim_scratch();
@@ -6911,6 +7093,9 @@ impl GridObstacleMap {
         diagonal_margin: f64,
         grid_step: f64,
         via_only: bool,
+        clip_bbox: Option<(i32, i32, i32, i32)>,
+        remove: bool,
+        via_rung: usize,
     ) -> PyResult<Vec<usize>> {
         let via_list = vias.downcast::<pyo3::types::PyList>()?;
         let lp = via_list.as_ptr();
@@ -7141,17 +7326,37 @@ impl GridObstacleMap {
                         "stamp_vias_direct: via footprint overflows i32 bounds",
                     ));
                 }
-                if gx - max_r < min_x { min_x = gx - max_r; }
-                if gx + max_r > max_x { max_x = gx + max_r; }
-                if gy - max_r < min_y { min_y = gy - max_r; }
-                if gy + max_r > max_y { max_y = gy + max_r; }
+                if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                    if gx + reach < (cx0 as i64)
+                        || gx - reach > (cx1 as i64)
+                        || gy + reach < (cy0 as i64)
+                        || gy - reach > (cy1 as i64)
+                    {
+                        continue;
+                    }
+                    let bx0 = (gx - max_r).max(cx0 as i64);
+                    let bx1 = (gx + max_r).min(cx1 as i64);
+                    let by0 = (gy - max_r).max(cy0 as i64);
+                    let by1 = (gy + max_r).min(cy1 as i64);
+                    if bx0 <= bx1 && by0 <= by1 {
+                        if bx0 < min_x { min_x = bx0; }
+                        if bx1 > max_x { max_x = bx1; }
+                        if by0 < min_y { min_y = by0; }
+                        if by1 > max_y { max_y = by1; }
+                    }
+                } else {
+                    if gx - max_r < min_x { min_x = gx - max_r; }
+                    if gx + max_r > max_x { max_x = gx + max_r; }
+                    if gy - max_r < min_y { min_y = gy - max_r; }
+                    if gy + max_r > max_y { max_y = gy + max_r; }
+                }
                 work.push(ViaWork { gx, gy, off_cells, via_size, obs_clr, vr });
             }
         }
 
         // All vias validated: commit atomically.
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if !via_only && min_x <= max_x {
+        if !remove && !via_only && min_x <= max_x {
             self.blocked_bitmap
                 .ensure_bounds(min_x as i32, min_y as i32, max_x as i32, max_y as i32);
         }
@@ -7209,12 +7414,32 @@ impl GridObstacleMap {
                 let bc = &mut self.blocked_cells[li];
                 for &(ex, ey) in &disk_spans {
                     let gx = (w.gx + (ex as i64)) as i32;
-                    let lo = (w.gy - (ey as i64)) as i32;
-                    let hi = (w.gy + (ey as i64)) as i32;
+                    let mut lo = (w.gy - (ey as i64)) as i32;
+                    let mut hi = (w.gy + (ey as i64)) as i32;
+                    if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                        if gx < cx0 || gx > cx1 { continue; }
+                        lo = lo.max(cy0);
+                        hi = hi.min(cy1);
+                        if hi < lo { continue; }
+                    }
                     let dx = gx.wrapping_sub(bm_min_x) as u32;
                     let dlo = lo.wrapping_sub(bm_min_y) as u32;
                     let dhi = hi.wrapping_sub(bm_min_y) as u32;
-                    if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
+                    if remove {
+                        if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
+                            let col_base = li * bm_wpl + ((dx as usize) >> 6);
+                            let inv_bit = !(1u64 << (dx & 63));
+                            let bits = bm.bits.as_mut_slice();
+                            bc.remove_span_notify(gx, lo, hi, |gy| {
+                                let dy = gy.wrapping_sub(bm_min_y) as usize;
+                                bits[col_base + dy * bm_rw] &= inv_bit;
+                            });
+                        } else {
+                            bc.remove_span_notify(gx, lo, hi, |gy| {
+                                bm.clear(gx, gy, li);
+                            });
+                        }
+                    } else if has_dense && dx < bm_w && dlo < bm_h && dhi < bm_h {
                         let col_base = li * bm_wpl + ((dx as usize) >> 6);
                         let bit = 1u64 << (dx & 63);
                         let bits = bm.bits.as_mut_slice();
@@ -7231,12 +7456,58 @@ impl GridObstacleMap {
             }
             }
             fill_disk(w.vr, &mut disk_spans);
-            for &(ex, ey) in &disk_spans {
-                self.blocked_vias.add_span(
-                    (w.gx + (ex as i64)) as i32,
-                    (w.gy - (ey as i64)) as i32,
-                    (w.gy + (ey as i64)) as i32,
-                );
+            if via_rung == 0 {
+                for &(ex, ey) in &disk_spans {
+                    let gx = (w.gx + (ex as i64)) as i32;
+                    let mut lo = (w.gy - (ey as i64)) as i32;
+                    let mut hi = (w.gy + (ey as i64)) as i32;
+                    if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                        if gx < cx0 || gx > cx1 { continue; }
+                        lo = lo.max(cy0);
+                        hi = hi.min(cy1);
+                        if hi < lo { continue; }
+                    }
+                    if remove {
+                        self.blocked_vias.remove_span(gx, lo, hi);
+                    } else {
+                        self.blocked_vias.add_span(gx, lo, hi);
+                    }
+                }
+            } else {
+                let idx = via_rung - 1;
+                if remove {
+                    if let Some(rm) = self.blocked_vias_rungs.get_mut(idx) {
+                        for &(ex, ey) in &disk_spans {
+                            let gx = (w.gx + (ex as i64)) as i32;
+                            let mut lo = (w.gy - (ey as i64)) as i32;
+                            let mut hi = (w.gy + (ey as i64)) as i32;
+                            if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                                if gx < cx0 || gx > cx1 { continue; }
+                                lo = lo.max(cy0);
+                                hi = hi.min(cy1);
+                                if hi < lo { continue; }
+                            }
+                            rm.remove_span(gx, lo, hi);
+                        }
+                    }
+                } else {
+                    while self.blocked_vias_rungs.len() <= idx {
+                        self.blocked_vias_rungs.push(TiledRefCount::new());
+                    }
+                    let rm = &mut self.blocked_vias_rungs[idx];
+                    for &(ex, ey) in &disk_spans {
+                        let gx = (w.gx + (ex as i64)) as i32;
+                        let mut lo = (w.gy - (ey as i64)) as i32;
+                        let mut hi = (w.gy + (ey as i64)) as i32;
+                        if let Some((cx0, cy0, cx1, cy1)) = clip_bbox {
+                            if gx < cx0 || gx > cx1 { continue; }
+                            lo = lo.max(cy0);
+                            hi = hi.min(cy1);
+                            if hi < lo { continue; }
+                        }
+                        rm.add_span(gx, lo, hi);
+                    }
+                }
             }
         }
         Ok(skipped)

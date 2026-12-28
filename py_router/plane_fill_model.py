@@ -1365,23 +1365,27 @@ class ZoneFillModel:
         labels = _spread_labels(labels, (mth / 2.0) / cell + 0.5)
         labels[~free] = 0
         self.labels = labels
-        self._largest_comp = None
+        self._largest_comp_box = [1 if self._n == 1 else None]
         self.ok = True
 
     def largest_component(self) -> int:
         """Label id of the biggest fill component (the plane proper); 0 if none."""
         if not self.ok or self._n == 0:
             return 0
-        cached = getattr(self, '_largest_comp', None)
-        if cached is not None:
-            return cached
+        box = getattr(self, '_largest_comp_box', None)
+        if box is not None and box[0] is not None:
+            return box[0]
         if self._n == 1:
-            self._largest_comp = 1
+            if box is not None:
+                box[0] = 1
             return 1
         counts = np.bincount(self.labels.ravel())
         counts[0] = 0
         best = int(counts.argmax())
-        self._largest_comp = best
+        if box is not None:
+            box[0] = best
+        else:
+            self._largest_comp_box = [best]
         return best
 
     def query_component(self, x, y, size: float = 0.0) -> Optional[int]:
@@ -1662,6 +1666,7 @@ def set_board_net_clearances(pcb_data, net_clearances):
     try:
         # Assign a fresh cache so a delegating CopperView keeps its own.
         setattr(pcb_data, _CACHE_ATTR, {})
+        setattr(pcb_data, '_pfm_static_sig_cache', None)
     except (AttributeError, TypeError):
         pass
     if not getattr(pcb_data, '_isolated_fill', False):
@@ -1687,6 +1692,44 @@ def _zone_sig(zone):
 
 def _static_sig(pcb_data, zone):
     """Immutable snapshots of the rules, pads, outlines and keepouts."""
+    bi = pcb_data.board_info
+    _zsig = _zone_sig(zone)
+    _nc_items = tuple(sorted((getattr(pcb_data, _NC_ATTR, None) or {}).items()))
+    _eg = _edge_gap(pcb_data, None)
+    _hc = kicad_fill_hole_clearance(pcb_data)
+    _pbn = pcb_data.pads_by_net
+    _n_pads = sum(len(pl) for pl in _pbn.values())
+    _skey = (id(bi), id(_pbn), _n_pads, _eg, _hc, env_knobs.NO_FILL_NETCLASS, _nc_items,
+             len(getattr(bi, 'keepouts', None) or ()))
+    _scache = getattr(pcb_data, '_pfm_static_sig_cache', None)
+    if _scache is not None and _scache[0] == _skey:
+        _base_static = _scache[1]
+    else:
+        pads = tuple(
+            (net, p.net_id, p.global_x, p.global_y, p.size_x, p.size_y,
+             p.shape, p.pad_type, p.drill, tuple(p.layers),
+             getattr(p, 'rect_rotation', 0), getattr(p, 'local_clearance', 0),
+             getattr(p, 'hole_x', None), getattr(p, 'hole_y', None),
+             getattr(p, 'drill_w', 0), getattr(p, 'drill_h', 0),
+             getattr(p, 'rotation', 0), _rings_sig(getattr(p, 'polygons', None)))
+            for net, plist in _pbn.items() for p in plist)
+        keepouts = tuple(
+            (tuple(sorted(ko.get('layers') or ())),
+             _rings_sig([ko.get('polygon') or []] + list(ko.get('holes') or [])))
+            for ko in getattr(bi, 'keepouts', None) or ()
+            if not ko.get('copper_pour_allowed', True))
+        _base_static = (pads, keepouts, _rings_sig(_outer_rings_for_board(bi)),
+                        _rings_sig(getattr(bi, 'board_cutouts', None)),
+                        _rings_sig(getattr(bi, 'board_edge_contours', None)),
+                        _eg, _hc, env_knobs.NO_FILL_NETCLASS, _nc_items)
+        try:
+            setattr(pcb_data, '_pfm_static_sig_cache', (_skey, _base_static))
+        except (AttributeError, TypeError):
+            pass
+    return (_zsig,) + _base_static
+
+
+def _static_sig_legacy_unused(pcb_data, zone):
     bi = pcb_data.board_info
     pads = tuple(
         (net, p.net_id, p.global_x, p.global_y, p.size_x, p.size_y,
@@ -1795,7 +1838,11 @@ def _shallow_copy_model(src, zone, sig):
         m.ny = src.ny
         m.labels = src.labels
         m._n = src._n
-        m._largest_comp = getattr(src, '_largest_comp', None)
+        box = getattr(src, '_largest_comp_box', None)
+        if box is None:
+            box = [getattr(src, '_largest_comp', None)]
+            src._largest_comp_box = box
+        m._largest_comp_box = box
     _km = getattr(src, '_kept_memo', None)
     if _km is not None:
         m._kept_memo = _km

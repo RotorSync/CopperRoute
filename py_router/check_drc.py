@@ -1130,9 +1130,21 @@ def graphic_own_pad_nets(pcb_data):
     two must not disagree about what "touches" means, and erring narrow lifts
     less, which is the safe direction for a generator.
     """
+    segs = pcb_data.segments
+    _gopn_ck = None
+    if pad_net_overrides is None and getattr(pcb_data, '_foreign_seg_arr_trust', False):
+        _fps_ck = getattr(pcb_data, 'footprints', None)
+        _nets_ck = getattr(pcb_data, 'nets', None)
+        _gopn_ck = (getattr(pcb_data, '_copper_epoch', -1), id(segs), len(segs),
+                    id(segs[0]) if segs else 0, id(segs[-1]) if segs else 0,
+                    id(_fps_ck), len(_fps_ck) if _fps_ck else 0,
+                    len(_nets_ck) if _nets_ck else 0)
+        _gc = getattr(pcb_data, '_graphic_own_pad_nets_cache', None)
+        if _gc is not None and _gc[0] == _gopn_ck:
+            return dict(_gc[1])
     out = {}
     fps = getattr(pcb_data, 'footprints', None) or {}
-    for g in pcb_data.segments:
+    for g in segs:
         if not getattr(g, 'graphic', False):
             continue
         owner = getattr(g, 'owner_ref', '')
@@ -1176,6 +1188,11 @@ def graphic_own_pad_nets(pcb_data):
         nets |= tie
         if nets:
             out[id(g)] = frozenset(nets)
+    if _gopn_ck is not None:
+        try:
+            pcb_data._graphic_own_pad_nets_cache = (_gopn_ck, dict(out))
+        except (AttributeError, TypeError):
+            pass
     return out
 
 
@@ -1293,8 +1310,14 @@ def filled_graphic_shapes(pcb_data) -> List[FilledGraphic]:
     graded the short clean. The obstacle map stamps these interiors and
     check_drc grades containment in them.
     """
+    segs = pcb_data.segments
+    _ck = (getattr(pcb_data, '_copper_epoch', -1), id(segs), len(segs),
+           id(segs[0]) if segs else 0, id(segs[-1]) if segs else 0)
+    _cached = getattr(pcb_data, '_filled_graphic_shapes_cache', None)
+    if _cached is not None and _cached[0] == _ck:
+        return list(_cached[1])
     out: Dict[tuple, FilledGraphic] = {}
-    for sg in pcb_data.segments:
+    for sg in segs:
         ring = getattr(sg, 'graphic_ring', None)
         if not ring or len(ring) < 3:
             continue
@@ -1306,7 +1329,12 @@ def filled_graphic_shapes(pcb_data) -> List[FilledGraphic]:
                       if getattr(sg, 'graphic_kind', '') == 'circle' else None)
             sh = out[key] = FilledGraphic(ring, sg.layer, sg.net_id, owner, circle)
         sh.members.append(sg)
-    return list(out.values())
+    res = tuple(out.values())
+    try:
+        pcb_data._filled_graphic_shapes_cache = (_ck, res)
+    except (AttributeError, TypeError):
+        pass
+    return list(res)
 
 
 def filled_graphic_lift_nets(shape: FilledGraphic, own_pad_nets, footprints,

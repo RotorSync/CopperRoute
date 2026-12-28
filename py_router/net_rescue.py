@@ -793,6 +793,8 @@ def _interior_map_board(window, pad: float):
     bi.board_cutouts = []
     bi.board_edge_contours = []
     mb.board_info = bi
+    mb._skip_rect_edge_band = True
+    mb._skip_single_net_template = True
     return mb
 
 
@@ -832,31 +834,59 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
     another board object -- or another rung's, at a different via size -- would
     answer for the wrong map on a cache hit.)"""
     from collections import OrderedDict
-    from obstacle_map import build_base_obstacle_map
+    from obstacle_map import (
+        build_base_obstacle_map,
+        build_incremental_rescue_window_map,
+        sync_pristine_window_map_incremental,
+        snapshot_window_copper_maps,
+    )
 
     cfg = _scope_config_net_vias(cfg, net_id)
+    if board is not parent_pcb:
+        _inc_obs = build_incremental_rescue_window_map(
+            parent_pcb, board, cfg, net_id, net_clearances=net_clearances)
+        if _inc_obs is not None:
+            return _inc_obs
     cache = getattr(parent_pcb, '_rescue_map_cache', None)
     if cache is None:
         cache = parent_pcb._rescue_map_cache = OrderedDict()
     epoch = getattr(parent_pcb, '_copper_epoch', 0)
-    key = (net_id, scope_key, epoch, cfg.grid_step, cfg.clearance,
+    key = (net_id, scope_key, cfg.grid_step, cfg.clearance,
            cfg.track_width, cfg.via_size, cfg.via_drill)
     entry = cache.get(key)
+    if entry is not None:
+        pristine, _op_cells, _op_vias, c_epoch, c_seg_map, c_via_map = entry
+        if c_epoch != epoch:
+            if c_seg_map is not None and c_via_map is not None:
+                _synced = sync_pristine_window_map_incremental(
+                    pristine, c_seg_map, c_via_map, board, cfg, net_id,
+                    net_clearances=net_clearances,
+                        via_rungs_unnormalized=bool(getattr(board, '_skip_single_net_template', False)),
+                    )
+                if _synced is not None:
+                    entry = (pristine, _op_cells, _op_vias, epoch, _synced[0], _synced[1])
+                    cache[key] = entry
+                    cache.move_to_end(key)
+                else:
+                    del cache[key]
+                    entry = None
+            else:
+                del cache[key]
+                entry = None
+        else:
+            cache.move_to_end(key)
     if entry is None:
         pristine = build_base_obstacle_map(board, cfg, [net_id],
                                            net_clearances=net_clearances)
-        entry = (pristine,
-                 (getattr(board, '_graphic_own_pad_lift', None) or {}).get(net_id),
-                 (getattr(board, '_graphic_own_pad_via_lift', None) or {}).get(net_id))
-        # Stale-epoch entries can never hit again; drop them first, then LRU.
-        for k in [k for k in cache if k[2] != epoch]:
-            del cache[k]
+        _op_cells = (getattr(board, '_graphic_own_pad_lift', None) or {}).get(net_id)
+        _op_vias = (getattr(board, '_graphic_own_pad_via_lift', None) or {}).get(net_id)
+        _smap, _vmap = (snapshot_window_copper_maps(board, net_id)
+                        if (_op_cells is None and _op_vias is None) else (None, None))
+        entry = (pristine, _op_cells, _op_vias, epoch, _smap, _vmap)
         cache[key] = entry
-        while len(cache) > 12:
+        while len(cache) > 4:
             cache.popitem(last=False)
-    else:
-        cache.move_to_end(key)
-    pristine, _op_cells, _op_vias = entry
+    pristine, _op_cells, _op_vias, _, _, _ = entry
     obstacles = pristine.clone_fresh()
     # No restore: the clone is this attempt's own map and is discarded with it.
     if _op_cells is not None and len(_op_cells):

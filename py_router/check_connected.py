@@ -1387,7 +1387,8 @@ def _check_net_connectivity_rust(
               'zone_index_repr': dict(zone_repr_id),
               'num_segments': len(segments),
               'strict_fragments': strict_fragments,
-              'zone_blob_fallback': _zone_blob_fallback}
+              'zone_blob_fallback': _zone_blob_fallback,
+              'complete_edges': True}
              if return_graph else None)
 
     if not pad_ids:

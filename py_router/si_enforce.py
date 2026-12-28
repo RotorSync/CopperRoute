@@ -840,14 +840,33 @@ def _mounting_holes_revision(pcb_data):
 
 def _cached_mounting_holes(pcb_data):
     """Return cached list of MountingHole objects for pcb_data."""
-    fp_key = _mounting_holes_revision(pcb_data)
     cache = getattr(pcb_data, "_wt4_mh_cache", None)
+    fps = getattr(pcb_data, "footprints", None)
+    binfo = getattr(pcb_data, "board_info", None)
+    cutouts = getattr(binfo, "board_cutouts", None) if binfo is not None else None
+    contours = getattr(binfo, "board_edge_contours", None) if binfo is not None else None
+    fast_key = (
+        id(fps), len(fps) if fps else 0,
+        id(cutouts), len(cutouts) if cutouts else 0,
+        len(contours) if contours else 0,
+        getattr(pcb_data, "source_path", None),
+    )
+    if (cache is not None and len(cache) >= 3
+            and getattr(pcb_data, "_foreign_seg_arr_trust", False)
+            and cache[2] == fast_key):
+        return cache[1]
+    fp_key = _mounting_holes_revision(pcb_data)
     if cache is not None and cache[0] == fp_key:
+        if len(cache) < 3 or cache[2] != fast_key:
+            try:
+                pcb_data._wt4_mh_cache = (fp_key, cache[1], fast_key)
+            except Exception:
+                pass
         return cache[1]
     from mounting_holes import mounting_holes as _find_mh
     holes = list(_find_mh(pcb_data))
     try:
-        pcb_data._wt4_mh_cache = (fp_key, holes)
+        pcb_data._wt4_mh_cache = (fp_key, holes, fast_key)
     except Exception:
         pass
     return holes

@@ -2110,6 +2110,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 smoothing: bool = True,
                 mask_keepouts: Optional[bool] = None,
                 reconcile_budget_s: Optional[float] = None,
+                skip_beautify: bool = False,
                 rip_existing_nets: Optional[List[str]] = None,
                 # Net name patterns whose matches are protected for THIS run
                 # (reason 'user') and persisted to the output .kicad_pro like
@@ -5460,7 +5461,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         # first steered their rip/reroute (cparti_fpga 6 open nets -> 15).
         strict_collapse=False,
         stitch_return=False,
-        beautify=(final_reconcile or len(single_ended_nets) < 15))
+        beautify=(not skip_beautify and (final_reconcile or len(single_ended_nets) < 15)))
     # The cleanup pipeline MOVES and STRIPS copper -- nudge_grazing_octolinear /
     # _microshift / _vias re-bend and shift it, the prunes, sweeps and the #536
     # smoother delete and replace it -- all by mutating pcb_data directly. None

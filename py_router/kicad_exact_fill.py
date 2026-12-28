@@ -394,23 +394,37 @@ _REFILL_MEMO_CAP = 8
 _REFILL_FAILED: set = set()
 
 
+def _file_content_digest(path: str):
+    import hashlib
+    h = hashlib.blake2b(digest_size=16)
+    with open(path, 'rb') as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.digest()
+
+
 def _refill_memo_key(board_file: str, project_from: str = None):
-    """Identity of everything a refill's result depends on: the board file's
-    bytes (path + mtime_ns + size as proxy) and the EFFECTIVE .kicad_pro
-    (the sibling, else project_from's -- netclass rules change the fill).
-    None = unkeyable (missing file); caller skips the memo."""
+    """Content identity of everything a refill's result depends on: the board
+    file's bytes, the effective .kicad_pro bytes, and the effective .kicad_dru
+    bytes. Content-addressing lets temp snapshots with identical bytes hit the
+    memo instead of spawning duplicate pcbnew subprocesses."""
     try:
         bp = os.path.abspath(board_file)
-        st = os.stat(bp)
-        key = [bp, st.st_mtime_ns, st.st_size]
-        pro = os.path.splitext(bp)[0] + '.kicad_pro'
-        if not os.path.isfile(pro) and project_from:
-            pro = os.path.splitext(os.path.abspath(project_from))[0] + '.kicad_pro'
-        if os.path.isfile(pro):
-            pst = os.stat(pro)
-            key += [os.path.abspath(pro), pst.st_mtime_ns, pst.st_size]
-        else:
-            key += [None]
+        from copy_board import SIBLING_EXTS
+        key = [_file_content_digest(bp)]
+        for ext in SIBLING_EXTS:
+            if ext != '.kicad_pro' and ext != '.kicad_dru':
+                continue
+            sib = os.path.splitext(bp)[0] + ext
+            if not os.path.isfile(sib) and project_from:
+                sib = os.path.splitext(os.path.abspath(project_from))[0] + ext
+            if os.path.isfile(sib):
+                key.append(_file_content_digest(sib))
+            else:
+                key.append(None)
         return tuple(key)
     except OSError:
         return None

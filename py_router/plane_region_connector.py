@@ -3839,8 +3839,18 @@ def route_plane_connection_wide(
     """
     coord = GridCoord(config.grid_step)
 
-    # Clone the base obstacles for this route (clone_fresh clears source/target cells)
-    obstacles = base_obstacles.clone_fresh()
+    # Reuse base_obstacles in-place when it carries no pre-existing source/target
+    # or free-via state (always true for build_base_obstacles), restoring on exit.
+    _can_reuse_in_place = False
+    try:
+        _st_obs = base_obstacles.get_stats()
+        if (_st_obs[5] == 0 and _st_obs[6] == 0
+                and hasattr(base_obstacles, 'clear_source_target_cells')
+                and hasattr(base_obstacles, 'clear_free_vias')):
+            _can_reuse_in_place = True
+    except Exception:
+        _can_reuse_in_place = False
+    obstacles = base_obstacles if _can_reuse_in_place else base_obstacles.clone_fresh()
     n_layers = len(routing_layers)
 
     # Build set of via positions for quick lookup
@@ -3857,14 +3867,6 @@ def route_plane_connection_wide(
     # (is_at_via / via_positions), so search and emission agree: the join
     # rides the barrel lattice instead of paying fresh drills beside it
     # (duodyne: 99 THT GND barrels, yet 106 new join vias).
-    if net_vias:
-        obstacles.add_free_vias_batch(
-            [coord.to_grid(vx, vy) for vx, vy in net_vias])
-
-    # Set up sources - all anchor points from source region.
-    # Points are (x, y) -- stamped on the plane layer, or all layers when at
-    # a via -- or (x, y, layer_name) for an explicit layer (the kicad-oracle
-    # reconnect feeds endpoints on arbitrary layers).
     layer_name_to_idx = {name: i for i, name in enumerate(routing_layers)}
 
     def _stamp(points, out):
@@ -3881,41 +3883,58 @@ def route_plane_connection_wide(
             sx, sy = pt
             gx, gy = coord.to_grid(sx, sy)
             if is_at_via(sx, sy):
-                # Via connects all layers - set on all layers
                 for layer_idx in range(n_layers):
                     obstacles.add_source_target_cell(gx, gy, layer_idx)
                     out.append((gx, gy, layer_idx))
             else:
-                # SMD pad - only on plane layer
                 obstacles.add_source_target_cell(gx, gy, plane_layer_idx)
                 out.append((gx, gy, plane_layer_idx))
 
-    sources = []
-    _stamp(source_points, sources)
-    targets = []
-    _stamp(target_points, targets)
+    try:
+        if net_vias:
+            obstacles.add_free_vias_batch(
+                [coord.to_grid(vx, vy) for vx, vy in net_vias])
 
-    # Create router if not provided
-    if router is None:
-        router = GridRouter(
-            via_cost=config.via_cost_units(),
-            h_weight=config.heuristic_weight,
-            turn_cost=config.turn_cost,
-            via_proximity_cost=0,
-            # One cost per routing_layers index, by NAME (#1185).
-            layer_costs=config.layer_costs_for(routing_layers),
-            proximity_heuristic_cost=config.get_proximity_heuristic_cost()
-        )
+        sources = []
+        _stamp(source_points, sources)
+        targets = []
+        _stamp(target_points, targets)
 
-    path, iterations, _ = router.route_with_frontier(
-        obstacles, sources, targets, max_iterations,
-        env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)
-        0,      # via_exclusion_radius
-        None,   # start_direction
-        None,   # end_direction
-        0,      # direction_steps
-        track_margin  # extra margin for wide tracks
-    )
+        if router is None:
+            router = GridRouter(
+                via_cost=config.via_cost_units(),
+                h_weight=config.heuristic_weight,
+                turn_cost=config.turn_cost,
+                via_proximity_cost=0,
+                # One cost per routing_layers index, by NAME (#1185).
+                layer_costs=config.layer_costs_for(routing_layers),
+                proximity_heuristic_cost=config.get_proximity_heuristic_cost()
+            )
+
+        if hasattr(router, 'route_path_only'):
+            path, iterations = router.route_path_only(
+                obstacles, sources, targets, max_iterations,
+                env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)
+                0,      # via_exclusion_radius
+                None,   # start_direction
+                None,   # end_direction
+                0,      # direction_steps
+                track_margin  # extra margin for wide tracks
+            )
+        else:
+            path, iterations, _ = router.route_with_frontier(
+                obstacles, sources, targets, max_iterations,
+                env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)
+                0,      # via_exclusion_radius
+                None,   # start_direction
+                None,   # end_direction
+                0,      # direction_steps
+                track_margin  # extra margin for wide tracks
+            )
+    finally:
+        if _can_reuse_in_place:
+            obstacles.clear_source_target_cells()
+            obstacles.clear_free_vias()
 
     if path is None:
         if verbose:
