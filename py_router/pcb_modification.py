@@ -7967,6 +7967,10 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             return False
         if not keepout_clears(x1, y1, x2, y2, layer, w, net_id):
             return False
+        if getattr(pcb_data, '_pairwise_clearances', None):
+            from clearance_core import segment_violates_pairwise_moats as _cc_moat_bad
+            if _cc_moat_bad(pcb_data, net_id, x1, y1, x2, y2, layer, w):
+                return False
         return True
 
     return clears
@@ -10788,9 +10792,14 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                                            base_clearance=npth_clr),
                     _own_net_npth_hole_dist(pcb_data, net_id, x1, y1, x2, y2),
                 )
-                return (hd >= npth_clr + w / 2.0 - 1e-4 and
-                        edge_clears(x1, y1, x2, y2, w) and
-                        keepout_clears(x1, y1, x2, y2, layer, w, net_id))
+                _ok_s = (hd >= npth_clr + w / 2.0 - 1e-4 and
+                         edge_clears(x1, y1, x2, y2, w) and
+                         keepout_clears(x1, y1, x2, y2, layer, w, net_id))
+                if _ok_s and getattr(pcb_data, '_pairwise_clearances', None):
+                    from clearance_core import segment_violates_pairwise_moats as _cc_moat_bad
+                    if _cc_moat_bad(pcb_data, net_id, x1, y1, x2, y2, layer, w):
+                        return False
+                return _ok_s
         if _inc_seg_cache is not None:
             _inc_seg_cache.ensure_layer_cached(layer)
         pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
@@ -10813,6 +10822,10 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
               hd >= npth_clr + w / 2.0 - 1e-4 and
               edge_clears(x1, y1, x2, y2, w) and
               keepout_clears(x1, y1, x2, y2, layer, w, net_id))
+        if ok and getattr(pcb_data, '_pairwise_clearances', None):
+            from clearance_core import segment_violates_pairwise_moats as _cc_moat_bad
+            if _cc_moat_bad(pcb_data, net_id, x1, y1, x2, y2, layer, w):
+                ok = False
         if _665trace and ok:
             # #665 forensics: re-check the pad distance with a FRESH pad
             # array (cache detached); a disagreement = a stale/poisoned
@@ -10928,11 +10941,17 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
               (sd >= eff + w / 2.0 - 1e-4) &
               (vd >= eff + w / 2.0 - 1e-4) &
               (hd >= npth_clr + w / 2.0 - 1e-4))
+        _has_pw_b = bool(getattr(pcb_data, '_pairwise_clearances', None))
+        if _has_pw_b:
+            from clearance_core import segment_violates_pairwise_moats as _cc_moat_bad_b
         for _k, (_x1, _y1, _x2, _y2) in enumerate(segs):
-            if ok[_k] and not (
-                _own_net_npth_hole_dist(pcb_data, net_id, _x1, _y1, _x2, _y2) >= npth_clr + w / 2.0 - 1e-4
-                and edge_clears(_x1, _y1, _x2, _y2, w)
-                and keepout_clears(_x1, _y1, _x2, _y2, layer, w, net_id)
+            if ok[_k] and (
+                not (
+                    _own_net_npth_hole_dist(pcb_data, net_id, _x1, _y1, _x2, _y2) >= npth_clr + w / 2.0 - 1e-4
+                    and edge_clears(_x1, _y1, _x2, _y2, w)
+                    and keepout_clears(_x1, _y1, _x2, _y2, layer, w, net_id)
+                )
+                or (_has_pw_b and _cc_moat_bad_b(pcb_data, net_id, _x1, _y1, _x2, _y2, layer, w))
             ):
                 ok[_k] = False
         return ok
@@ -12820,6 +12839,11 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
                     pc = _query_pair_cfg(own_nid, foreign_nid, _cl)
                     if pc > c:
                         c = pc
+        if own_nid is not None and getattr(pcb_data, '_pairwise_clearances', None):
+            from pairwise_clearances import pair_min_clearance as _vn_pw_clr
+            pw = _vn_pw_clr(pcb_data, own_nid, foreign_nid, layer)
+            if pw > c:
+                c = pw
         return c
 
     def _max_pair_reach(own_nid):

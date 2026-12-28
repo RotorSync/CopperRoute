@@ -1,0 +1,748 @@
+//! Exact cleanup kernels. Layer expansion and padstack policy stay in Python.
+use pyo3::prelude::*;
+use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
+
+type Pt = (f64, f64);
+type Rect = (f64, f64, f64, f64);
+type Segment = (Pt, Pt, usize, f64);
+// None denotes the older cyclomatic check's strict, all-layer reach.
+type Via = (Pt, f64, Option<Vec<usize>>);
+type Drill = (Pt, Pt, f64);
+type Pad = (Pt, Pt, u8, f64, f64, Rect, Vec<usize>, Option<Drill>);
+
+// CPython 3.9 uses a compensated, scaled sum. System hypot can differ
+// by an ulp, changing nearest-first merges and 0.4 mm sample counts.
+// On other interpreters defer to the runtime for its own rounding.
+struct Norm<'py>(Option<Bound<'py, PyAny>>);
+impl<'py> Norm<'py> {
+    fn new(py: Python<'py>) -> PyResult<Self> {
+        let version = py.version_info();
+        Ok(Self(if (version.major, version.minor) == (3, 9) {
+            None
+        } else {
+            Some(py.import("math")?.getattr("hypot")?)
+        }))
+    }
+    #[inline]
+    fn length(&self, x: f64, y: f64) -> PyResult<f64> {
+        if let Some(f) = &self.0 {
+            return f.call1((x, y))?.extract();
+        }
+        let m = x.abs().max(y.abs());
+        if m == 0.0 {
+            return Ok(0.0);
+        }
+        let mut sum = 1.0;
+        let mut err = 0.0;
+        for a in [x, y] {
+            let z = a / m;
+            let sq = z * z;
+            let old = sum;
+            sum += sq;
+            err += (old - sum) + sq;
+        }
+        Ok(m * (sum - 1.0 + err).sqrt())
+    }
+}
+
+#[inline]
+fn delta(a: Pt, b: Pt) -> Pt {
+    (b.0 - a.0, b.1 - a.1)
+}
+#[inline]
+fn dot(a: Pt, b: Pt) -> f64 {
+    a.0 * b.0 + a.1 * b.1
+}
+#[inline]
+fn sq(v: Pt) -> f64 {
+    dot(v, v)
+}
+fn bounds(a: Pt, b: Pt) -> Rect {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+fn expand((x, y, u, v): Rect, r: f64) -> Rect {
+    (x - r, y - r, u + r, v + r)
+}
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3
+}
+fn contains(r: Rect, p: Pt) -> bool {
+    r.0 <= p.0 && p.0 <= r.2 && r.1 <= p.1 && p.1 <= r.3
+}
+type Cell = (i64, i64);
+fn cell(p: Pt, inv: f64) -> Cell {
+    ((p.0 * inv).floor() as i64, (p.1 * inv).floor() as i64)
+}
+fn cell_range(r: Rect, inv: f64) -> (Cell, Cell) {
+    (cell((r.0, r.1), inv), cell((r.2, r.3), inv))
+}
+fn cells(((x, y), (u, v)): (Cell, Cell)) -> impl Iterator<Item = Cell> {
+    (x..=u).flat_map(move |i| (y..=v).map(move |j| (i, j)))
+}
+fn area(((x, y), (u, v)): (Cell, Cell)) -> usize {
+    (u - x + 1) as usize * (v - y + 1) as usize
+}
+struct Components(Vec<usize>);
+impl Components {
+    fn new(n: usize) -> Self {
+        Self((0..n).collect())
+    }
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            self.0[i] = self.0[self.0[i]];
+            i = self.0[i];
+        }
+        i
+    }
+    fn join(&mut self, a: usize, b: usize) -> bool {
+        let (u, v) = (self.root(a), self.root(b));
+        self.0[u] = v;
+        u != v
+    }
+    fn contact(&mut self, first: &mut Option<usize>, i: usize) {
+        self.join(i, *first.get_or_insert(i));
+    }
+}
+
+fn cluster(pts: &[Pt], segs: &[Segment], tol: f64, norm: &Norm) -> PyResult<Components> {
+    let mut uf = Components::new(pts.len());
+    let mut grid: Map<(usize, Cell), Vec<usize>> = Map::default();
+    let inv = 1.0 / (2.0 * tol).max(0.04);
+    let mut near = Vec::new();
+    for (b, &p) in pts.iter().enumerate() {
+        let (s, e, l, _) = segs[b / 2];
+        let (x, y) = cell(p, inv);
+        for c in cells(((x - 1, y - 1), (x + 1, y + 1))) {
+            let Some(bucket) = grid.get(&(l, c)) else {
+                continue;
+            };
+            for &a in bucket {
+                let (dx, dy) = delta(pts[a], p);
+                // points_match uses strict per-axis bounds, not a disk.
+                if dx.abs() >= tol || dy.abs() >= tol {
+                    continue;
+                }
+                let d = norm.length(dx, dy)?;
+                if d <= 1e-4 {
+                    if a ^ 1 != b || sq(delta(s, e)).sqrt() <= 1e-6 {
+                        uf.join(a, b);
+                    }
+                } else {
+                    near.push((d, a, b));
+                }
+            }
+        }
+        grid.entry((l, (x, y))).or_default().push(b);
+    }
+    if near.is_empty() {
+        return Ok(uf);
+    }
+    near.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+    // A tolerance merge must never collapse an existing nonzero edge.
+    let mut adj = vec![Set::default(); pts.len()];
+    for (i, &(s, e, _, _)) in segs.iter().enumerate() {
+        if sq(delta(s, e)).sqrt() <= 1e-6 {
+            continue;
+        }
+        let (a, b) = (uf.root(2 * i), uf.root(2 * i + 1));
+        if a != b {
+            adj[a].insert(b);
+            adj[b].insert(a);
+        }
+    }
+    for (_, a, b) in near {
+        let (mut u, mut v) = (uf.root(a), uf.root(b));
+        if u == v || adj[u].contains(&v) {
+            continue;
+        }
+        if adj[u].len() > adj[v].len() {
+            std::mem::swap(&mut u, &mut v);
+        }
+        uf.join(u, v);
+        for w in std::mem::take(&mut adj[u]) {
+            adj[w].remove(&u);
+            adj[w].insert(v);
+            adj[v].insert(w);
+        }
+    }
+    Ok(uf)
+}
+
+// check_drc.point_to_pad_distance uses a rounded rectangle even for ovals.
+// Keep the global-frame translations in the same order for rotated pads.
+fn point_pad(p: Pt, pad: &Pad) -> f64 {
+    let &((x, y), (w, h), shape, ratio, rot, _, _, _) = pad;
+    let (mut dx, mut dy) = delta((x, y), p);
+    if rot != 0.0 {
+        let rad = rot.to_radians();
+        let (s, c) = (rad.sin(), rad.cos());
+        (dx, dy) = ((x + dx * c + dy * s) - x, (y - dx * s + dy * c) - y);
+    }
+    let (dx, dy) = (dx.abs(), dy.abs());
+    let r = match shape {
+        1 | 2 => w.min(h) * 0.5,
+        3 => w.min(h) * ratio,
+        _ => 0.0,
+    };
+    let (ix, iy) = (w * 0.5 - r, h * 0.5 - r);
+    if r > 0.0 && dx > ix && dy > iy {
+        return (sq((dx - ix, dy - iy)).sqrt() - r).max(0.0);
+    }
+    sq(((dx - 0.5 * w).max(0.0), (dy - 0.5 * h).max(0.0))).sqrt()
+}
+
+fn drill_hit(p: Pt, (a, b, r): Drill, tol: f64, norm: &Norm) -> PyResult<bool> {
+    if r <= 0.0 {
+        return Ok(false);
+    }
+    let d = delta(a, b);
+    let t = if sq(d) < 1e-12 {
+        0.0
+    } else {
+        (dot(delta(a, p), d) / sq(d)).clamp(0.0, 1.0)
+    };
+    Ok((norm.length(p.0 - (a.0 + t * d.0), p.1 - (a.1 + t * d.1))? - r).max(0.0) <= tol)
+}
+
+fn contacts(
+    uf: &mut Components,
+    pts: &[Pt],
+    segs: &[Segment],
+    vias: &[Via],
+    pads: &[Pad],
+    tol: f64,
+    norm: &Norm,
+    special: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let mut points: Map<Cell, Vec<usize>> = Map::default();
+    for (i, &p) in pts.iter().enumerate() {
+        points.entry(cell(p, 0.5)).or_default().push(i);
+    }
+    let endpoints =
+        |r| cells(cell_range(r, 0.5)).flat_map(|c| points.get(&c).into_iter().flatten().copied());
+    for &(center, r, ref layers) in vias {
+        let mut first = None;
+        for i in endpoints(expand(bounds(center, center), r)) {
+            let d2 = sq(delta(center, pts[i]));
+            let hit = match layers {
+                Some(ls) => ls.contains(&segs[i / 2].2) && d2 <= r * r,
+                None => d2 < r * r,
+            };
+            if hit {
+                uf.contact(&mut first, i);
+            }
+        }
+    }
+    let mut lines: Map<(usize, Cell), Vec<usize>> = Map::default();
+    let mut long: Map<usize, Vec<usize>> = Map::default();
+    if pads.iter().any(|p| p.7.is_none()) {
+        for (i, &(a, b, l, hw)) in segs.iter().enumerate() {
+            let range = cell_range(expand(bounds(a, b), hw + tol), 0.5);
+            if area(range) > 64 {
+                long.entry(l).or_default().push(i);
+            } else {
+                for c in cells(range) {
+                    lines.entry((l, c)).or_default().push(i);
+                }
+            }
+        }
+    }
+    let max_hw = segs.iter().map(|s| s.3).fold(0.0, f64::max) + tol;
+    for (index, pad) in pads.iter().enumerate() {
+        let &((x, y), (w, h), shape, ratio, rot, bb, ref layers, drill) = pad;
+        let special_distance = |seg: usize, point: Option<Pt>| -> PyResult<f64> {
+            let f = special.ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("missing polygon distance callback")
+            })?;
+            f.call1((index, seg, point))?.extract()
+        };
+        let point_hit = |i: usize| -> PyResult<bool> {
+            let d = if shape == 4 {
+                special_distance(i / 2, Some(pts[i]))?
+            } else {
+                point_pad(pts[i], pad)
+            };
+            Ok(d <= tol)
+        };
+        let r = expand(bb, tol);
+        if let Some(cap) = drill {
+            let mut first = None;
+            for i in endpoints(r) {
+                if !contains(r, pts[i]) {
+                    continue;
+                }
+                let hit = if layers.contains(&segs[i / 2].2) {
+                    point_hit(i)?
+                } else {
+                    drill_hit(pts[i], cap, tol, norm)?
+                };
+                if hit {
+                    uf.contact(&mut first, i);
+                }
+            }
+            continue;
+        }
+        for &l in layers {
+            let mut first = None;
+            for i in endpoints(r) {
+                if segs[i / 2].2 == l && contains(r, pts[i]) && point_hit(i)? {
+                    uf.contact(&mut first, i);
+                }
+            }
+            // Segment cells already include half-width + tol. Test the original
+            // bbox with the reference's rounding before the analytic distance.
+            let mut seen = Set::default();
+            let nearby = cells(cell_range(expand(bb, max_hw), 0.5))
+                .flat_map(|c| lines.get(&(l, c)).into_iter().flatten());
+            for &i in nearby.chain(long.get(&l).into_iter().flatten()) {
+                if !seen.insert(i) {
+                    continue;
+                }
+                let (a, b, _, hw) = segs[i];
+                if !overlaps(bounds(a, b), expand(bb, hw + tol)) {
+                    continue;
+                }
+                let d = if shape == 4 {
+                    special_distance(i, None)?
+                } else {
+                    crate::obstacle_map::seg_pad_edge_dist_analytic(
+                        a.0, a.1, b.0, b.1, x, y, w, h, shape, ratio, rot,
+                    )
+                };
+                if d <= hw + tol {
+                    // A centerline contact attaches the START vertex, even
+                    // if only the far end passes through the SMD pad.
+                    uf.contact(&mut first, 2 * i);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Interior split order is immaterial to E and C. Every hit adds one edge
+// and joins that vertex to the same component as the two endpoints.
+fn graph_rank(
+    mut uf: Components,
+    pts: &[Pt],
+    segs: &[Segment],
+    tol: f64,
+    norm: &Norm,
+    count_degenerate: bool,
+) -> PyResult<usize> {
+    let mut reps: Map<(usize, Cell), Vec<usize>> = Map::default();
+    let mut by_layer: Map<usize, Vec<usize>> = Map::default();
+    let mut seen = Set::default();
+    let mut first = vec![None; pts.len()];
+    let mut roots = Vec::with_capacity(pts.len());
+    let mut vertices = 0;
+    for i in 0..pts.len() {
+        let root = uf.root(i);
+        let l = segs[i / 2].2;
+        if first[root].is_none() {
+            vertices += 1;
+        }
+        // First endpoint position represents the whole vertex on ALL its layers.
+        let j = *first[root].get_or_insert(i);
+        roots.push(j);
+        if seen.insert((j, l)) {
+            reps.entry((l, cell(pts[j], 1.0))).or_default().push(j);
+            by_layer.entry(l).or_default().push(j);
+        }
+    }
+    let mut graph = Components::new(pts.len());
+    let mut components = vertices;
+    let mut edges = 0;
+    for (i, &(a, b, l, _)) in segs.iter().enumerate() {
+        let d = delta(a, b);
+        let l2 = sq(d);
+        if !count_degenerate && l2 <= 1e-12 {
+            continue;
+        }
+        let (u, v) = (roots[2 * i], roots[2 * i + 1]);
+        // Count parallel edges and self-loops, even if already connected.
+        edges += 1;
+        components -= graph.join(u, v) as usize;
+        let len = if count_degenerate {
+            l2.sqrt()
+        } else {
+            norm.length(d.0, d.1)?
+        };
+        if len <= 1e-6 || l2 < 1e-10 {
+            continue;
+        }
+        let t = tol.min(0.45 * len);
+        let end = t.max(1e-4);
+        let bb = expand(bounds(a, b), t);
+        let at_end = |p: Pt, q: Pt| (p.0 - q.0).abs() < end && (p.1 - q.1).abs() < end;
+        let mut split = |&j: &usize| {
+            let p = pts[j];
+            if j == u || j == v || !contains(bb, p) || at_end(p, a) || at_end(p, b) {
+                return;
+            }
+            let k = (dot(delta(a, p), d) / l2).clamp(0.0, 1.0);
+            let (dx, dy) = delta((a.0 + k * d.0, a.1 + k * d.1), p);
+            // check_connected.point_on_segment uses Python ** 2 (libm pow).
+            let two = std::hint::black_box(2.0);
+            if dx.powf(two) + dy.powf(two) <= t * t {
+                edges += 1;
+                components -= graph.join(u, j) as usize;
+            }
+        };
+        let range = cell_range(bb, 1.0);
+        if area(range) > by_layer[&l].len() {
+            by_layer[&l].iter().for_each(split);
+        } else {
+            for c in cells(range) {
+                if let Some(ids) = reps.get(&(l, c)) {
+                    ids.iter().for_each(&mut split);
+                }
+            }
+        }
+    }
+    Ok(edges + components - vertices)
+}
+
+#[pyfunction(signature=(segs,vias,pads,tol,special=None))]
+pub fn fast_net_cycle_rank(
+    py: Python<'_>,
+    segs: Vec<Segment>,
+    vias: Vec<Via>,
+    pads: Vec<Pad>,
+    tol: f64,
+    special: Option<&Bound<'_, PyAny>>,
+) -> PyResult<usize> {
+    let norm = Norm::new(py)?;
+    let pts: Vec<_> = segs.iter().flat_map(|s| [s.0, s.1]).collect();
+    let mut uf = cluster(&pts, &segs, tol, &norm)?;
+    if !pads.is_empty() || !vias.is_empty() {
+        contacts(&mut uf, &pts, &segs, &vias, &pads, tol, &norm, special)?;
+    }
+    graph_rank(uf, &pts, &segs, tol, &norm, false)
+}
+
+// Reuse Python-compatible tie ordering in the older cleanup check too.
+// Its caller already supplies quarter-size radii, with no SMD contacts.
+#[pyfunction]
+pub fn cleanup_cyclomatic(
+    py: Python<'_>,
+    segs: Vec<(f64, f64, f64, f64, usize)>,
+    bridges: Vec<(f64, f64, f64)>,
+    tol: f64,
+) -> PyResult<usize> {
+    let norm = Norm::new(py)?;
+    let segs: Vec<_> = segs
+        .into_iter()
+        .map(|(x, y, u, v, l)| ((x, y), (u, v), l, 0.0))
+        .collect();
+    let pts: Vec<_> = segs.iter().flat_map(|s| [s.0, s.1]).collect();
+    let mut uf = cluster(&pts, &segs, tol, &norm)?;
+    if !bridges.is_empty() {
+        let vias: Vec<_> = bridges
+            .into_iter()
+            .map(|(x, y, r)| ((x, y), r, None))
+            .collect();
+        contacts(&mut uf, &pts, &segs, &vias, &[], tol, &norm, None)?;
+    }
+    graph_rank(uf, &pts, &segs, tol, &norm, true)
+}
+
+// Directional checks share the same sampling path in scalar and batch mode.
+type Target = (f64, f64, f64, f64, f64);
+fn vectors(pts: &[Pt]) -> Vec<Target> {
+    pts.windows(2)
+        .map(|w| {
+            let (x, y) = w[0];
+            let d = delta(w[0], w[1]);
+            let l2 = sq(d);
+            (x, y, d.0, d.1, if l2 >= 1e-12 { 1.0 / l2 } else { 0.0 })
+        })
+        .collect()
+}
+
+fn deviation(
+    norm: &Norm,
+    src: &[Pt],
+    target: &[Target],
+    limit: f64,
+    early: f64,
+    skip: bool,
+) -> PyResult<(bool, bool)> {
+    let mut exceeds = false;
+    let mut within = |p: Pt| {
+        let mut best = f64::INFINITY;
+        for &(x, y, dx, dy, inv) in target {
+            let t = dot(delta((x, y), p), (dx, dy)) * inv;
+            let foot = if inv == 0.0 || t <= 0.0 {
+                (x, y)
+            } else if t >= 1.0 {
+                (x + dx, y + dy)
+            } else {
+                (x + t * dx, y + t * dy)
+            };
+            best = best.min(sq(delta(foot, p)));
+            if best <= early {
+                break;
+            }
+        }
+        exceeds |= best > early;
+        best <= limit * limit
+    };
+    let trim = usize::from(skip && src.len() >= 2);
+    for &p in &src[trim..src.len() - trim] {
+        if !within(p) {
+            return Ok((false, true));
+        }
+    }
+    for w in src.windows(2) {
+        let (dx, dy) = delta(w[0], w[1]);
+        let count = (norm.length(dx, dy)? / 0.4).min(15.0) as usize + 1;
+        let inv = 1.0 / count as f64;
+        for k in 1..count {
+            let t = k as f64 * inv;
+            if !within((w[0].0 + t * dx, w[0].1 + t * dy)) {
+                return Ok((false, true));
+            }
+        }
+    }
+    Ok((true, exceeds))
+}
+
+#[pyfunction]
+pub fn jog_direction(
+    py: Python<'_>,
+    src: Vec<Pt>,
+    target: Vec<Target>,
+    limit: f64,
+    early: f64,
+    skip: bool,
+) -> PyResult<(bool, bool)> {
+    deviation(&Norm::new(py)?, &src, &target, limit, early, skip)
+}
+
+#[pyfunction]
+pub fn jog_deviations(
+    py: Python<'_>,
+    span: Vec<Pt>,
+    batch: Vec<(Vec<Pt>, f64, f64)>,
+) -> PyResult<Vec<(bool, bool)>> {
+    let norm = Norm::new(py)?;
+    let orig = vectors(&span);
+    batch
+        .into_iter()
+        .map(|(pts, limit, early)| {
+            let cand = vectors(&pts);
+            let (a, b) = if orig.len() > cand.len() {
+                ((&span, &cand), (&pts, &orig))
+            } else {
+                ((&pts, &orig), (&span, &cand))
+            };
+            let (ok, ex) = deviation(&norm, a.0, a.1, limit, early, true)?;
+            if !ok {
+                return Ok((false, true));
+            }
+            let (ok2, ex2) = deviation(&norm, b.0, b.1, limit, early, true)?;
+            Ok((ok2, ex || ex2))
+        })
+        .collect()
+}
+
+// (dx, dy, length, angle modulo 180). Missing boundary edges have length 0.
+type Leg = (f64, f64, f64, f64);
+type Metrics = (usize, bool, usize, f64, bool);
+#[pyfunction]
+pub fn jog_metrics(
+    py: Python<'_>,
+    batch: Vec<Vec<Pt>>,
+    prev: Leg,
+    next: Leg,
+) -> PyResult<Vec<Metrics>> {
+    let norm = Norm::new(py)?;
+    batch
+        .iter()
+        .map(|pts| {
+            let mut bends = 0;
+            let mut hook = false;
+            let mut off = 0;
+            let mut turn = |a: Leg, b: Leg| {
+                let da = (a.3 - b.3).abs() % 180.0;
+                let da = da.min(180.0 - da);
+                bends += usize::from(da > 2.0);
+                let rem = da % 45.0;
+                off += usize::from(rem.min(45.0 - rem) > 1.0);
+                if a.2 > 1e-6 && b.2 > 1e-6 {
+                    hook |= (a.0 * b.0 + a.1 * b.1) / (a.2 * b.2) < -0.10;
+                }
+            };
+            let mut first = prev;
+            let mut last = prev;
+            let mut length = 0.0;
+            for (k, w) in pts.windows(2).enumerate() {
+                let (dx, dy) = delta(w[0], w[1]);
+                let len = norm.length(dx, dy)?;
+                let leg = (dx, dy, len, dy.atan2(dx).to_degrees().rem_euclid(180.0));
+                length += len;
+                if k == 0 {
+                    first = leg;
+                }
+                if k > 0 || (prev.2 > 1e-6 && len > 1e-6) {
+                    turn(last, leg);
+                }
+                last = leg;
+            }
+            if next.2 > 1e-6 && last.2 > 1e-6 {
+                turn(last, next);
+            }
+            let right = pts.len() == 3
+                && (first.0 * last.0 + first.1 * last.1).abs() < 1e-4 * first.2 * last.2;
+            Ok((bends, hook, off, length, right))
+        })
+        .collect()
+}
+
+// Mirror _ForeignGrid's incremental splice and 1 mm cells. IDs distinguish
+// coincident segments so removing one never removes its neighbours.
+type Record = (usize, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64);
+#[pyclass]
+#[derive(Default)]
+pub struct JogForeignIndex {
+    grid: Map<Cell, Vec<usize>>,
+    records: Map<usize, Record>,
+}
+fn occupied(rec: &Record) -> impl Iterator<Item = Cell> {
+    let ((x, y), (u, v)) = cell_range((rec.6, rec.7, rec.8, rec.9), 1.0);
+    cells(((x - 1, y - 1), (u + 1, v + 1)))
+}
+fn seg_distance_sq(a: Pt, b: Pt, c: Pt, d: Pt) -> f64 {
+    let cross = |u: Pt, v: Pt| u.0 * v.1 - u.1 * v.0;
+    let (u, v) = (delta(a, b), delta(c, d));
+    let denom = cross(u, v);
+    if denom.abs() > 1e-12 {
+        let q = delta(a, c);
+        if (0.0..=1.0).contains(&(cross(q, v) / denom))
+            && (0.0..=1.0).contains(&(cross(q, u) / denom))
+        {
+            return 0.0;
+        }
+    }
+    let dist = |p: Pt, s: Pt, e: Pt| {
+        let leg = delta(s, e);
+        if sq(leg) < 1e-12 {
+            return sq(delta(s, p));
+        }
+        let t = dot(delta(s, p), leg) / sq(leg);
+        let foot = if t <= 0.0 {
+            s
+        } else if t >= 1.0 {
+            e
+        } else {
+            (s.0 + t * leg.0, s.1 + t * leg.1)
+        };
+        sq(delta(foot, p))
+    };
+    dist(a, c, d)
+        .min(dist(b, c, d))
+        .min(dist(c, a, b))
+        .min(dist(d, a, b))
+}
+
+#[pymethods]
+impl JogForeignIndex {
+    #[new]
+    fn new(records: Vec<Record>) -> Self {
+        let mut index = Self::default();
+        index.splice(vec![], records);
+        index
+    }
+    fn splice(&mut self, removed: Vec<usize>, added: Vec<Record>) {
+        for id in removed {
+            if let Some(rec) = self.records.remove(&id) {
+                for c in occupied(&rec) {
+                    if let Some(ids) = self.grid.get_mut(&c) {
+                        ids.retain(|&i| i != id);
+                    }
+                }
+            }
+        }
+        for rec in added {
+            for c in occupied(&rec) {
+                self.grid.entry(c).or_default().push(rec.0);
+            }
+            self.records.insert(rec.0, rec);
+        }
+    }
+    fn near(&self, net: i64, a: Pt, b: Pt, len: f64, ang: f64, guard: f64) -> bool {
+        let (dx, dy) = delta(a, b);
+        let unit = (dx / len, dy / len);
+        let bb = bounds(a, b);
+        let r = expand(bb, guard);
+        let ((x, y), (u, v)) = cell_range(bb, 1.0);
+        let pad = guard.ceil().max(1.0) as i64;
+        let mut seen = Set::default();
+        for c in cells(((x - pad, y - pad), (u + pad, v + pad))) {
+            let Some(ids) = self.grid.get(&c) else {
+                continue;
+            };
+            for &id in ids {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let (_, other, sx, sy, ex, ey, x0, y0, x1, y1, angle) = self.records[&id];
+                if net == other || !overlaps(r, (x0, y0, x1, y1)) {
+                    continue;
+                }
+                let da = (ang - angle).abs();
+                if da.min(180.0 - da) > 10.0 {
+                    continue;
+                }
+                let (s, e) = ((sx, sy), (ex, ey));
+                let t0 = dot(delta(a, s), unit);
+                let t1 = dot(delta(a, e), unit);
+                if t0.max(t1).min(len) - t0.min(t1).max(0.0) < 0.8 {
+                    continue;
+                }
+                if seg_distance_sq(a, b, s, e) < guard * guard {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn rank(segs: Vec<Segment>, vias: Vec<Via>) -> usize {
+        let pts: Vec<_> = segs.iter().flat_map(|s| [s.0, s.1]).collect();
+        let norm = Norm(None);
+        let mut uf = cluster(&pts, &segs, 0.02, &norm).unwrap();
+        contacts(&mut uf, &pts, &segs, &vias, &[], 0.02, &norm, None).unwrap();
+        graph_rank(uf, &pts, &segs, 0.02, &norm, false).unwrap()
+    }
+    #[test]
+    fn loops_duplicates_and_zero_length() {
+        let seg = ((0.0, 0.0), (0.5, 0.0), 0, 0.1);
+        assert_eq!(rank(vec![seg, seg, (seg.0, seg.0, 0, 0.1)], vec![]), 1);
+        assert_eq!(rank(vec![seg], vec![((0.25, 0.0), 0.32, Some(vec![0]))]), 1);
+        assert_eq!(rank(vec![seg], vec![((0.25, 0.0), 0.32, Some(vec![1]))]), 0);
+    }
+    #[test]
+    fn tee_splits_and_layer_isolation() {
+        let a = (0.0, 0.0);
+        let b = (2.0, 0.0);
+        let c = (1.0, 0.0);
+        for l in 0..2 {
+            assert_eq!(rank(vec![(a, b, 0, 0.1), (a, c, l, 0.1)], vec![]), 1 - l);
+        }
+    }
+    #[test]
+    fn interior_samples_detect_shortcut() {
+        let src = [(0.0, 0.0), (2.0, 0.0)];
+        let target = vectors(&[src[0], (1.0, 1.0), src[1]]);
+        assert_eq!(
+            deviation(&Norm(None), &src, &target, 0.5, 0.1, true).unwrap(),
+            (false, true)
+        );
+    }
+}

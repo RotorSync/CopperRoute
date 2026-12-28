@@ -29,6 +29,7 @@ mod ends_kernel;
 mod ends_nbhd;
 mod cage;
 mod connectivity;
+mod cleanup_kernels;
 mod underpad;
 
 pub use clearance_index::SpatialClearanceIndex;
@@ -2393,6 +2394,12 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::cleanup_cyclomatic, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::fast_net_cycle_rank, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::jog_direction, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::jog_deviations, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::jog_metrics, m)?)?;
+    m.add_class::<cleanup_kernels::JogForeignIndex>()?;
     m.add_function(wrap_pyfunction!(obstacle_map::segment_hits_keepout_rings, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::seg_pad_edge_dist_analytic, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_components_rs, m)?)?;

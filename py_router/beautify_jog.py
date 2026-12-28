@@ -2,9 +2,13 @@
 # Ported from carrier_lab/beautify2/jog_final2.py (pass 2b).
 import math
 try:
-    from grid_router import poly_dir_dev_check_rs as _rust_poly_dir_dev_check
-except Exception:
-    _rust_poly_dir_dev_check = None
+    from grid_router import (JogForeignIndex as _RustForeignIndex,
+                             jog_direction as _rust_poly_dir_dev_check,
+                             jog_deviations as _rust_deviations,
+                             jog_metrics as _rust_metrics)
+except ImportError:
+    _RustForeignIndex = _rust_poly_dir_dev_check = None
+    _rust_deviations = _rust_metrics = None
 from collections import defaultdict
 from kicad_parser import Segment
 
@@ -357,6 +361,10 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints=F
     """
     if _rust_poly_dir_dev_check is not None:
         return _rust_poly_dir_dev_check(src_poly, tgt_segs, float(limit), float(early_ok_sq), bool(skip_endpoints))
+    return _poly_dir_dev_python(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints)
+
+
+def _poly_dir_dev_python(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints=False):
     limit_sq = limit * limit
     exceeds_early = False
     n_src = len(src_poly)
@@ -629,6 +637,99 @@ def _poly_dir_dev_check(src_poly, tgt_segs, limit, early_ok_sq, skip_endpoints=F
 
     return True, exceeds_early
 
+
+def _candidate_metrics_python(batch, prev, following):
+    """Per-candidate turn counts, hook, off-angle count, length and L-bend flag."""
+    _prev_dx, _prev_dy, _prev_l, _prev_ang = prev
+    _next_dx, _next_dy, _next_l, _next_ang = following
+    _has_prev_edge, _has_next_edge = _prev_l > 1e-6, _next_l > 1e-6
+    _math_hypot, _math_atan2, _math_degrees = math.hypot, math.atan2, math.degrees
+    out = []
+    for pts in batch:
+        _n_pts = len(pts)
+        # Single-pass candidate metrics: bends, off-angle turns, hook, length
+        _cdx0 = pts[1][0] - pts[0][0]
+        _cdy0 = pts[1][1] - pts[0][1]
+        _cl0 = _math_hypot(_cdx0, _cdy0)
+        _cang0 = _math_degrees(_math_atan2(_cdy0, _cdx0)) % 180.0
+        new_bends = 0
+        _int_off_t = 0
+        _int_hook = False
+        new_len = _cl0
+        _prev_cdx = _cdx0
+        _prev_cdy = _cdy0
+        _prev_cl = _cl0
+        _prev_ca = _cang0
+        for _qk in range(1, _n_pts - 1):
+            _cdx = pts[_qk + 1][0] - pts[_qk][0]
+            _cdy = pts[_qk + 1][1] - pts[_qk][1]
+            _cl = _math_hypot(_cdx, _cdy)
+            _ca = _math_degrees(_math_atan2(_cdy, _cdx)) % 180.0
+            new_len += _cl
+            _daq = abs(_prev_ca - _ca) % 180.0
+            if _daq > 90.0:
+                _daq = 180.0 - _daq
+            if _daq > 2.0:
+                new_bends += 1
+            _rtq = _daq % 45.0
+            if (_rtq if _rtq < 45.0 - _rtq else 45.0 - _rtq) > 1.0:
+                _int_off_t += 1
+            if (not _int_hook) and _prev_cl > 1e-6 and _cl > 1e-6:
+                if (_prev_cdx * _cdx + _prev_cdy * _cdy) / (_prev_cl * _cl) < -0.10:
+                    _int_hook = True
+            _prev_cdx = _cdx
+            _prev_cdy = _cdy
+            _prev_cl = _cl
+            _prev_ca = _ca
+        _cdxN = _prev_cdx
+        _cdyN = _prev_cdy
+        _clN = _prev_cl
+        _cangN = _prev_ca
+        _bnd_i_c = 0; _bnd_i_coff = 0; _bnd_i_chook = False
+        if _has_prev_edge and _cl0 > 1e-6:
+            _daic = abs(_prev_ang - _cang0) % 180.0
+            if _daic > 90.0: _daic = 180.0 - _daic
+            if _daic > 2.0: _bnd_i_c = 1
+            _rtic = _daic % 45.0
+            if (_rtic if _rtic < 45.0 - _rtic else 45.0 - _rtic) > 1.0:
+                _bnd_i_coff = 1
+            if (_prev_dx * _cdx0 + _prev_dy * _cdy0) / (_prev_l * _cl0) < -0.10:
+                _bnd_i_chook = True
+        _bnd_j_c = 0; _bnd_j_coff = 0; _bnd_j_chook = False
+        if _has_next_edge and _clN > 1e-6:
+            _dajc = abs(_cangN - _next_ang) % 180.0
+            if _dajc > 90.0: _dajc = 180.0 - _dajc
+            if _dajc > 2.0: _bnd_j_c = 1
+            _rtjc = _dajc % 45.0
+            if (_rtjc if _rtjc < 45.0 - _rtjc else 45.0 - _rtjc) > 1.0:
+                _bnd_j_coff = 1
+            if (_cdxN * _next_dx + _cdyN * _next_dy) / (_clN * _next_l) < -0.10:
+                _bnd_j_chook = True
+        cand_eff_bends = new_bends + _bnd_i_c + _bnd_j_c
+        hook = _int_hook or _bnd_i_chook or _bnd_j_chook
+        off = _bnd_i_coff + _bnd_j_coff + _int_off_t
+        right = (_n_pts == 3 and abs(_cdx0 * _cdxN + _cdy0 * _cdyN) < 1e-4 * _cl0 * _clN)
+        out.append((cand_eff_bends, hook, off, new_len, right))
+    return out
+
+
+def _candidate_deviations_python(span, batch):
+    """Check the shorter target first, then combine both bundle-guard flags."""
+    orig = _precompute_poly_segs(span)
+    out = []
+    for pts, limit, early in batch:
+        cand = _precompute_poly_segs(pts)
+        a, b = (span, cand), (pts, orig)
+        if len(orig) <= len(cand):
+            a, b = b, a
+        ok, ex = _poly_dir_dev_check(*a, limit, early, True)
+        if ok:
+            ok, ex2 = _poly_dir_dev_check(*b, limit, early, True)
+            ex = ex or ex2
+        out.append((ok, ex))
+    return out
+
+
 def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                             clearance, field=None,
                             keepout_areas=None,
@@ -875,6 +976,10 @@ def _build_foreign_index(pcb_data, layer):
     """Grid index of >=1.0mm segments on a layer with precomputed geometry and
     cell tracking for O(|splice|) incremental updates."""
     cell = 1.0
+    if _RustForeignIndex is not None:
+        records = [rec for s in pcb_data.segments if s.layer == layer
+                   if (rec := _make_foreign_rec(s)) is not None]
+        return _RustForeignIndex(records), cell
     grid = _ForeignGrid(list)
     cells_by_id = {}
     for s in pcb_data.segments:
@@ -897,6 +1002,11 @@ def _build_foreign_index(pcb_data, layer):
 
 def _foreign_index_splice(grid, cell, rem_list, add_list, layer):
     """Incrementally remove rem_list and insert add_list for ``layer``."""
+    if _RustForeignIndex is not None and isinstance(grid, _RustForeignIndex):
+        grid.splice([id(s) for s in rem_list if s.layer == layer],
+                    [rec for s in add_list if s.layer == layer
+                     if (rec := _make_foreign_rec(s)) is not None])
+        return True
     cells_by_id = getattr(grid, '_cells_by_id', None)
     if cells_by_id is None:
         return False
@@ -942,6 +1052,9 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
     seg_len = math.hypot(seg_dx, seg_dy)
     if seg_len < 1.0:
         return False
+    ang = math.degrees(math.atan2(seg_dy, seg_dx)) % 180.0
+    if _RustForeignIndex is not None and isinstance(grid, _RustForeignIndex):
+        return grid.near(net_id, (x1, y1), (x2, y2), seg_len, ang, guard_mm)
     ux = seg_dx / seg_len
     uy = seg_dy / seg_len
     x0, xa = (x1, x2) if x1 <= x2 else (x2, x1)
@@ -951,7 +1064,6 @@ def _near_corunning_foreign(grid, cell, pcb_data, net_id, layer,
     y0_g = y0 - guard_mm
     ya_g = ya + guard_mm
     guard_sq = guard_mm * guard_mm
-    ang = math.degrees(math.atan2(seg_dy, seg_dx)) % 180.0
     seen = set()
     grid_get = grid.get
     inv_cell = 1.0 / cell
@@ -2055,7 +2167,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         # Pre-filter geometric candidates (bidirectional deviation bound -- Codex R1 P2 #3)
                         geo_cands = []
                         _has_elong = bool(_elong_i or _elong_j)
-                        _span_seg_vecs = None
+                        dev_batch = []
+                        dev_meta = []
                         _jw_loc = 2.0 if 8.0 * w_max < 2.0 else 8.0 * w_max
                         _orig_close_bp = None
                         _ctx_lo_cached = poly[i - 1:i] if i > 0 else []
@@ -2101,81 +2214,29 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _prev_a_loc = _cur_a_loc
                             return _cp
 
-                        for inter in _pro_octolinear_candidates(
-                            _ep_i, _ep_j, span_poly, cur_bends, max_dev,
-                            prefer_face_corners=_has_elong,
-                            allow_micro_90=not conservative,
-                            conservative=conservative,
-                        ):
-                            pts = [_ep_i] + inter + [_ep_j]
+                        _straight_only = (_mid_pads or _term_rehit_hard_block
+                                          or (conservative and _term_pad_rehit))
+                        candidates = [
+                            [_ep_i] + inter + [_ep_j]
+                            for inter in _pro_octolinear_candidates(
+                                _ep_i, _ep_j, span_poly, cur_bends, max_dev,
+                                prefer_face_corners=_has_elong,
+                                allow_micro_90=not conservative,
+                                conservative=conservative)
+                            if not _straight_only or not inter
+                        ]
+                        if not candidates:
+                            continue
+                        metrics = (_rust_metrics or _candidate_metrics_python)(
+                            candidates, (_prev_dx, _prev_dy, _prev_l, _prev_ang),
+                            (_next_dx, _next_dy, _next_l, _next_ang))
+                        for pts, metric in zip(candidates, metrics):
                             _n_pts = len(pts)
-                            if (_mid_pads or _term_rehit_hard_block or (conservative and _term_pad_rehit)) and _n_pts != 2:
-                                continue
-                            # Single-pass candidate metrics: bends, off-angle turns, hook, length
-                            _cdx0 = pts[1][0] - pts[0][0]
-                            _cdy0 = pts[1][1] - pts[0][1]
-                            _cl0 = _math_hypot(_cdx0, _cdy0)
-                            _cang0 = _math_degrees(_math_atan2(_cdy0, _cdx0)) % 180.0
-                            new_bends = 0
-                            _int_off_t = 0
-                            _int_hook = False
-                            new_len = _cl0
-                            _prev_cdx = _cdx0
-                            _prev_cdy = _cdy0
-                            _prev_cl = _cl0
-                            _prev_ca = _cang0
-                            for _qk in range(1, _n_pts - 1):
-                                _cdx = pts[_qk + 1][0] - pts[_qk][0]
-                                _cdy = pts[_qk + 1][1] - pts[_qk][1]
-                                _cl = _math_hypot(_cdx, _cdy)
-                                _ca = _math_degrees(_math_atan2(_cdy, _cdx)) % 180.0
-                                new_len += _cl
-                                _daq = abs(_prev_ca - _ca) % 180.0
-                                if _daq > 90.0:
-                                    _daq = 180.0 - _daq
-                                if _daq > 2.0:
-                                    new_bends += 1
-                                _rtq = _daq % 45.0
-                                if (_rtq if _rtq < 45.0 - _rtq else 45.0 - _rtq) > 1.0:
-                                    _int_off_t += 1
-                                if (not _int_hook) and _prev_cl > 1e-6 and _cl > 1e-6:
-                                    if (_prev_cdx * _cdx + _prev_cdy * _cdy) / (_prev_cl * _cl) < -0.10:
-                                        _int_hook = True
-                                _prev_cdx = _cdx
-                                _prev_cdy = _cdy
-                                _prev_cl = _cl
-                                _prev_ca = _ca
-                            _cdxN = _prev_cdx
-                            _cdyN = _prev_cdy
-                            _clN = _prev_cl
-                            _cangN = _prev_ca
-                            _bnd_i_c = 0; _bnd_i_coff = 0; _bnd_i_chook = False
-                            if _has_prev_edge and _cl0 > 1e-6:
-                                _daic = abs(_prev_ang - _cang0) % 180.0
-                                if _daic > 90.0: _daic = 180.0 - _daic
-                                if _daic > 2.0: _bnd_i_c = 1
-                                _rtic = _daic % 45.0
-                                if (_rtic if _rtic < 45.0 - _rtic else 45.0 - _rtic) > 1.0:
-                                    _bnd_i_coff = 1
-                                if (_prev_dx * _cdx0 + _prev_dy * _cdy0) / (_prev_l * _cl0) < -0.10:
-                                    _bnd_i_chook = True
-                            _bnd_j_c = 0; _bnd_j_coff = 0; _bnd_j_chook = False
-                            if _has_next_edge and _clN > 1e-6:
-                                _dajc = abs(_cangN - _next_ang) % 180.0
-                                if _dajc > 90.0: _dajc = 180.0 - _dajc
-                                if _dajc > 2.0: _bnd_j_c = 1
-                                _rtjc = _dajc % 45.0
-                                if (_rtjc if _rtjc < 45.0 - _rtjc else 45.0 - _rtjc) > 1.0:
-                                    _bnd_j_coff = 1
-                                if (_cdxN * _next_dx + _cdyN * _next_dy) / (_clN * _next_l) < -0.10:
-                                    _bnd_j_chook = True
-                            cand_eff_bends = new_bends + _bnd_i_c + _bnd_j_c
+                            cand_eff_bends, new_has_hook, _cand_off_t, new_len, right = metric
                             if cand_eff_bends > orig_eff_bends:
                                 continue
-                            new_has_hook = _int_hook or _bnd_i_chook or _bnd_j_chook
                             if new_has_hook and not (orig_has_hook and cand_eff_bends < orig_eff_bends):
                                 continue
-                            _cand_off_t = _bnd_i_coff + _bnd_j_coff + _int_off_t
                             _fp_c = _cand_face_pen(pts) if _has_elong else 0
                             if cand_eff_bends == orig_eff_bends:
                                 _clears_hook = orig_has_hook and not new_has_hook
@@ -2266,35 +2327,23 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             _allow_local_bypass = (is_micro_or_noisy if conservative else ((len(pts) <= 3) and (is_micro_or_noisy or (orig_eff_bends - cand_eff_bends >= 2))))
                             _early_sq = (0.2025 if (_allow_local_bypass and _eff_max_dev > 0.45)
                                          else _eff_max_dev * _eff_max_dev)
-                            _cand_seg_vecs = _precompute_poly_segs(pts)
-                            if _span_seg_vecs is None:
-                                _span_seg_vecs = _precompute_poly_segs(span_poly)
-                            # Check shorter unrolled target first (1..3 segs) to reject faster
-                            if len(_span_seg_vecs) > len(_cand_seg_vecs):
-                                _ok2, _ex2 = _poly_dir_dev_check(
-                                    span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
-                                if not _ok2:
-                                    continue
-                                _ok1, _ex1 = _poly_dir_dev_check(
-                                    pts, _span_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
-                                if not _ok1:
-                                    continue
-                            else:
-                                _ok1, _ex1 = _poly_dir_dev_check(
-                                    pts, _span_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
-                                if not _ok1:
-                                    continue
-                                _ok2, _ex2 = _poly_dir_dev_check(
-                                    span_poly, _cand_seg_vecs, _eff_max_dev, _early_sq, skip_endpoints=True)
-                                if not _ok2:
-                                    continue
-                            # Always honor bundle guard on >0.45mm shifts (protects parallel SI corridors!)
-                            if (not _allow_local_bypass) or _ex1 or _ex2:
-                                if _bundle_blocked(fgrid, fcell, pcb_data, nid, layer, pts, bg, memo=_ncf_memo):
-                                    continue
-                            # Prefer 45-deg turns over 90-deg L-bends at equal bend count & face-entry class
-                            _is_90_l = (0 if conservative else (1 if (len(pts) == 3 and abs(_cdx0 * _cdxN + _cdy0 * _cdyN) < 1e-4 * _cl0 * _clN) else 0))
-                            geo_cands.append((cand_eff_bends, _fp_c, 1 if new_has_hook else 0, _is_90_l, round(new_len, 4), pts))
+                            dev_batch.append((pts, _eff_max_dev, _early_sq))
+                            dev_meta.append((_allow_local_bypass, cand_eff_bends, _fp_c,
+                                             new_has_hook, right, new_len))
+
+                        if not dev_batch:
+                            continue
+                        results = (_rust_deviations or _candidate_deviations_python)(span_poly, dev_batch)
+                        # Preserve candidate order, including memoized guard checks and sort ties.
+                        for (pts, _, _), meta, (ok, exceeds) in zip(dev_batch, dev_meta, results):
+                            if not ok:
+                                continue
+                            bypass, bends, face, hook, right, length = meta
+                            if (not bypass or exceeds) and _bundle_blocked(
+                                    fgrid, fcell, pcb_data, nid, layer, pts, bg, memo=_ncf_memo):
+                                continue
+                            geo_cands.append((bends, face, int(hook), int(right and not conservative),
+                                              round(length, 4), pts))
 
                         if not geo_cands:
                             continue

@@ -446,25 +446,11 @@ def _foreign_filled_graphic_interiors(pcb_data: PCBData, coord: GridCoord,
 def _pair_or_obs_clr(config: GridRouteConfig, exclude_net_id: Optional[int],
                      other_net_id: int, layer: Optional[str] = None,
                      kind: str = 'layer', pcb_data: Optional[PCBData] = None) -> float:
-    """Resolve foreign-item clearance without dropping max(exclude, other)."""
-    if kind == 'stack':
-        base = config.stack_clearance(config.obstacle_clearance(other_net_id))
-        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
-            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, kind='stack'))
-    elif kind == 'track':
-        base_l = config.layer_clearance(layer, config.obstacle_clearance(other_net_id))
-        base = config.track_obstacle_clearance(other_net_id, base_l)
-        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
-            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, layer, kind='track'))
-    else:
-        obs = config.obstacle_clearance(other_net_id)
-        base = config.layer_clearance(layer, obs) if layer is not None else obs
-        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
-            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, layer, kind='layer'))
-    if pcb_data is not None and exclude_net_id is not None and getattr(pcb_data, '_pairwise_clearances', None):
-        from pairwise_clearances import pair_min_clearance
-        base = max(base, pair_min_clearance(pcb_data, exclude_net_id, other_net_id, None if kind == 'stack' else layer))
-    return base
+    """Resolve foreign-item clearance via unified clearance_core."""
+    from clearance_core import effective_pair_clearance
+    return effective_pair_clearance(
+        config, pcb_data, exclude_net_id, other_net_id, layer=layer, kind=kind,
+    )
 
 
 def build_via_obstacle_map(
@@ -1237,34 +1223,66 @@ def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
 def _add_drill_hole_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
                                     config: GridRouteConfig, exclude_net_id: int):
     """Block via placement near existing drill holes."""
-    if config.hole_to_hole_clearance <= 0:
-        return
-
-    # Collect drill holes
-    drill_holes = []
-
-    for via in pcb_data.vias:
-        drill_holes.append((via.x, via.y, via.drill))
-
-    # Hole-to-hole is a physical drill-to-drill minimum, independent of net, so
-    # include the plane net's OWN through-hole pads too (exclude_net_id is NOT
-    # skipped here). Otherwise a stitching via can land within the fab
-    # hole-to-hole minimum of a same-net TH pad -- issue #125
-    # (PAD-DRILL-VIA-DRILL-SAME-NET). A same-net TH pad already reaches the
-    # plane through its own barrel, so blocking vias around it costs nothing.
     from kicad_parser import pad_drill_circles
-    for net_id, pads in pcb_data.pads_by_net.items():
-        for pad in pads:
-            if pad.drill > 0:
-                # slot-aware (see pad_drill_circles): a milled slot blocks along
-                # its axis at its short dimension, not as a long-dimension disc
-                drill_holes.extend(pad_drill_circles(pad))
+    _h2h = max(0.0, float(getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0))
 
-    # Enforce the keepout by REAL mm distance from each drill centre (shared with
-    # the signal router) rather than a disk centred on the quantized drill cell,
-    # so a stitching via cannot land a sub-cell inside the minimum (issue #70).
-    block_via_cells_near_drills(obstacles, drill_holes, config.via_drill,
-                                config.hole_to_hole_clearance, config.grid_step)
+    if _h2h > 0.0:
+        # Collect drill holes
+        drill_holes = []
+
+        for via in pcb_data.vias:
+            drill_holes.append((via.x, via.y, via.drill))
+
+        # Hole-to-hole is a physical drill-to-drill minimum, independent of net, so
+        # include the plane net's OWN through-hole pads too (exclude_net_id is NOT
+        # skipped here). Otherwise a stitching via can land within the fab
+        # hole-to-hole minimum of a same-net TH pad -- issue #125
+        # (PAD-DRILL-VIA-DRILL-SAME-NET). A same-net TH pad already reaches the
+        # plane through its own barrel, so blocking vias around it costs nothing.
+        for net_id, pads in pcb_data.pads_by_net.items():
+            for pad in pads:
+                if pad.drill > 0:
+                    # slot-aware (see pad_drill_circles): a milled slot blocks along
+                    # its axis at its short dimension, not as a long-dimension disc
+                    drill_holes.extend(pad_drill_circles(pad))
+
+        # Enforce the keepout by REAL mm distance from each drill centre (shared with
+        # the signal router) rather than a disk centred on the quantized drill cell,
+        # so a stitching via cannot land a sub-cell inside the minimum (issue #70).
+        block_via_cells_near_drills(obstacles, drill_holes, config.via_drill,
+                                    _h2h, config.grid_step)
+
+    # Wave 16B: enforce NPTH copper-to-via hole clearance & pad.local_clearance
+    # overrides even when hole_to_hole_clearance <= 0 (parity with
+    # obstacle_map.add_drill_hole_obstacles).
+    from obstacle_map import resolve_hole_clearance as _pob_res_hclr
+    _hole_clr = float(_pob_res_hclr(pcb_data, config) or 0.0)
+    _npth_base_clr = max(config.clearance, _hole_clr) if _hole_clr > 0.0 else 0.0
+    npth_holes = []
+    npth_ov_by_clr = {}
+    for _nid_p, _pads_p in pcb_data.pads_by_net.items():
+        for _pad_p in _pads_p:
+            if getattr(_pad_p, 'pad_type', '') != 'np_thru_hole':
+                continue
+            if not ((_pad_p.drill or 0) > 0 or (getattr(_pad_p, 'drill_w', 0) or 0) > 0 or (getattr(_pad_p, 'drill_h', 0) or 0) > 0):
+                continue
+            _dc = list(pad_drill_circles(_pad_p))
+            if not _dc:
+                continue
+            npth_holes.extend(_dc)
+            _plc = float(getattr(_pad_p, 'local_clearance', 0.0) or 0.0)
+            if _plc > _npth_base_clr + 1e-9:
+                npth_ov_by_clr.setdefault(_plc, []).extend(_dc)
+    if npth_holes and _hole_clr > 0.0:
+        _via_hole_clr = _npth_base_clr + (config.via_size - config.via_drill) / 2.0 + 0.005
+        if _via_hole_clr > _h2h + 1e-9:
+            block_via_cells_near_drills(obstacles, npth_holes, config.via_drill,
+                                        _via_hole_clr, config.grid_step)
+    for _plc, _dc_list in npth_ov_by_clr.items():
+        _ov_clr = _plc + (config.via_size - config.via_drill) / 2.0 + 0.005
+        if _ov_clr > _h2h + 1e-9:
+            block_via_cells_near_drills(obstacles, _dc_list, config.via_drill,
+                                        _ov_clr, config.grid_step)
 
 
 def block_via_position(obstacles: GridObstacleMap, via_x: float, via_y: float,

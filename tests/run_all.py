@@ -13,9 +13,21 @@ Usage:
     python3 tests/run_all.py pad via         # only files whose name matches a term
     python3 tests/run_all.py --list          # print classification, run nothing
     python3 tests/run_all.py --timeout 300   # per-test timeout (seconds)
-    python3 tests/run_all.py -j 1            # serial (default runs 4 in parallel)
+    python3 tests/run_all.py -j 1            # serial (default: min(10, CPU count))
     python3 tests/run_all.py --shard 3/50    # one of 50 duration-balanced slices
     python3 tests/run_all.py --durations-out d.json   # per-test wall seconds
+    python3 tests/run_all.py --inproc        # warm in-process pool for eligible files
+
+Scheduling is longest-job-first: measured per-test times from a local cache
+(`.run_all_timings.json` in the system temp dir, keyed by the resolved tests
+directory) are used when present, with the committed durations table and then
+file size as cold-start proxies. The cache is written atomically after a run.
+
+`--inproc` is opt-in (the default stays isolated subprocesses). Only pure
+`unittest.main()` files that pass a conservative AST check are run inside a
+persistent worker pool; every non-zero/exception/timeout automatically re-runs
+in an isolated subprocess, so shared worker state can never manufacture a
+failure. `--no-inproc` is accepted for explicit opt-out.
 
 A `--shard` run ends with a `DURATIONS: {...}` line (wall seconds of each
 test that passed or timed out); tests/stress/modal_suite/run_all_modal.py
@@ -33,16 +45,24 @@ every child it spawns, so whatever a test forgets to clean up goes with it
 temp dir). Run a single test directly to keep its temp output for a look.
 """
 import argparse
+import ast
 import glob
+import importlib
+import io
 import json
+import math
 import os
+import queue
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import traceback
+import types
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS_DIR)
@@ -148,6 +168,336 @@ def is_integration(path: str) -> bool:
     if _FAST_OK_MARKER.search(src):
         return False       # declared fast despite a marker; see _FAST_OK_MARKER
     return any(m in src for m in _INTEGRATION_MARKERS)
+
+
+# ---------------------------------------------------------------------------
+# Longest-job-first timing cache and ordering.
+#
+# The cache lives in the system temp dir (NOT in the repo: tests/run_all.py is
+# copied over a clean checkout and a local run must not dirty it). It is a
+# tiny JSON object keyed by the resolved tests directory so two checkouts on
+# the same machine cannot price each other's tests, and it is replaced in one
+# atomic os.replace so a killed runner can never leave half a JSON document.
+# ---------------------------------------------------------------------------
+
+def timings_cache_path():
+    return os.path.join(tempfile.gettempdir(), '.run_all_timings.json')
+
+
+def _timings_key():
+    return os.path.realpath(TESTS_DIR)
+
+
+def _read_cache_file(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_timing_table(table):
+    out = {}
+    if not isinstance(table, dict):
+        return out
+    for k, v in table.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            continue
+        f = float(v)
+        if math.isfinite(f) and f >= 0:
+            # A very fast test rounds to 0.0 at tenths of a second; keep it in
+            # the cache at our finest useful resolution instead of dropping it.
+            out[k] = max(f, 0.001)
+    return out
+
+
+def load_timings_cache(path=None):
+    """{unit name: seconds} for this tests dir, or {} if missing/corrupt."""
+    path = path or timings_cache_path()
+    data = _read_cache_file(path)
+    return _clean_timing_table(data.get(_timings_key()))
+
+
+def save_timings_cache(timings, path=None):
+    """Merge this run's timings into the cache and replace it atomically.
+
+    Corrupt/unreadable cache files, and atomic-write failures (read-only temp
+    dir, racing writer, etc.), are ignored: a timing hint must never break a
+    test run. Other repos' entries already in the file are preserved.
+    """
+    path = path or timings_cache_path()
+    key = _timings_key()
+    clean_new = _clean_timing_table(timings)
+    if not clean_new:
+        return
+    directory = os.path.dirname(path) or '.'
+    try:
+        existing = _read_cache_file(path)
+        table = _clean_timing_table(existing.get(key))
+        table.update(clean_new)
+        existing[key] = {k: round(v, 3) for k, v in table.items()}
+        fd, tmp = tempfile.mkstemp(prefix='.run_all_timings.',
+                                   suffix='.tmp', dir=directory)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                json.dump(existing, f, indent=0, sort_keys=True)
+                f.write('\n')
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return
+
+
+def _cold_start_cost(unit):
+    """Larger files first when neither timing source knows a test."""
+    try:
+        size = os.path.getsize(unit_file(unit))
+    except OSError:
+        size = 1
+    return float(max(1, size))
+
+
+def ljf_order(tests, local_timings=None, known_durations=None):
+    """Order tests slowest-first: local cache, committed table, file size.
+
+    Deterministic: ties break by unit name. Tests with a measured time always
+    precede tests that only have a size proxy, since a tiny file can be very
+    slow and a large one can be import-heavy but quick.
+    """
+    local_timings = local_timings or {}
+    known_durations = known_durations or {}
+
+    def cost(unit):
+        name = unit_name(unit)
+        v = local_timings.get(name)
+        if v is not None and math.isfinite(v) and v > 0:
+            return (1, float(v))
+        v = known_durations.get(name)
+        if v is not None and math.isfinite(v) and v > 0:
+            return (1, float(v))
+        return (0, _cold_start_cost(unit))
+
+    return sorted(tests, key=lambda u: (-cost(u)[0], -cost(u)[1], unit_name(u)))
+
+
+# ---------------------------------------------------------------------------
+# Conservative AST eligibility for the optional --inproc worker pool.
+#
+# In process execution is opt-in because a worker is a long-lived Python
+# process: module globals, sys.modules, signal handlers and leftover threads
+# persist between tasks. We only admit the narrow, overwhelmingly common
+# shape: a single `unittest.main(...)` __main__ guard, no environment/argv/
+# cwd mutation, no exit/audit-hook/signal/thread/multiprocessing use, and no
+# executable module-level work beyond imports, definitions, constants, and
+# sys.path setup. EVERYTHING else stays on the isolated subprocess path. An
+# admitted test that fails, raises, exits non-zero or times out is still
+# re-run in a fresh subprocess (the worker recycles), so a polluted worker can
+# never turn a red test green or a green test red.
+# ---------------------------------------------------------------------------
+
+_INPROC_ALWAYS_FORBIDDEN = {
+    'os.chdir', 'os.putenv', 'os.unsetenv', 'os.system', 'os.popen',
+    'os.fork', 'os.forkpty', 'os._exit', 'os.execl', 'os.execle',
+    'os.execlp', 'os.execlpe', 'os.execv', 'os.execve', 'os.execvp',
+    'os.execvpe', 'os.spawnl', 'os.spawnle', 'os.spawnlp', 'os.spawnlpe',
+    'os.spawnv', 'os.spawnve', 'os.spawnvp', 'os.spawnvpe',
+    'os.chroot', 'os.setsid',
+    'sys.exit', 'sys.addaudithook', 'sys.settrace', 'sys.setprofile',
+    'sys.set_asyncgen_hooks',
+    'signal.signal', 'signal.setitimer', 'signal.alarm', 'signal.pthread_sigmask',
+    'atexit.register', 'exit', 'quit', 'input',
+    'threading.Thread', 'threading.Timer', '_thread.start_new_thread',
+    'multiprocessing.Process', 'multiprocessing.Pool',
+    'concurrent.futures.ProcessPoolExecutor', 'concurrent.futures.ThreadPoolExecutor',
+}
+
+_INPROC_FORBIDDEN_PREFIXES = (
+    'threading.', 'multiprocessing.', 'concurrent.futures.',
+    '_thread.', 'signal.', 'atexit.',
+)
+
+_INPROC_SYSPATH_CALLS = {
+    'sys.path.insert', 'sys.path.append', 'sys.path.extend',
+}
+
+
+def _inproc_aliases(tree):
+    """Map imported local names to dotted module paths for call resolution."""
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                aliases[a.asname or a.name.split('.')[0]] = a.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ''
+            for a in node.names:
+                if a.name != '*':
+                    aliases[a.asname or a.name] = (mod + '.' + a.name).strip('.')
+    return aliases
+
+
+def _dotted(node, aliases):
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value, aliases)
+        return base + '.' + node.attr if base else None
+    if isinstance(node, ast.Subscript):
+        return _dotted(node.value, aliases)
+    return None
+
+
+def _inproc_main_guard(node):
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
+            and test.left.id == '__name__' and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == '__main__')
+
+
+_INPROC_SAFE_PATH_CALLS = {
+    'os.path.join', 'os.path.dirname', 'os.path.abspath', 'os.path.realpath',
+    'os.path.normpath', 'os.path.expanduser', 'os.fspath', 'str',
+}
+
+
+def _inproc_syspath_call(node, aliases):
+    return (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+            and _dotted(node.value.func, aliases) in _INPROC_SYSPATH_CALLS)
+
+
+def _inproc_path_preamble_stmt(node, aliases):
+    """sys.path setup, including the common loop/if wrappers around it."""
+    if _inproc_syspath_call(node, aliases):
+        return True
+    if isinstance(node, (ast.Assign, ast.AnnAssign)):
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if not all(isinstance(t, ast.Name) for t in targets):
+            return False
+        value = node.value
+        if value is None:
+            return True
+        for sub in ast.walk(value):
+            if isinstance(sub, ast.Call):
+                f = _dotted(sub.func, aliases)
+                if f not in _INPROC_SAFE_PATH_CALLS:
+                    return False
+        return True
+    if isinstance(node, ast.If):
+        body = list(node.body) + list(node.orelse)
+        return all(_inproc_path_preamble_stmt(b, aliases) for b in body)
+    if isinstance(node, ast.For) and not node.orelse:
+        for sub in ast.walk(node.iter):
+            if isinstance(sub, ast.Call):
+                f = _dotted(sub.func, aliases)
+                if f not in _INPROC_SAFE_PATH_CALLS:
+                    return False
+        return all(_inproc_path_preamble_stmt(b, aliases) for b in node.body)
+    return False
+
+
+def _inproc_top_level_allowed(node, aliases):
+    if _inproc_main_guard(node):
+        return True
+    if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef,
+                         ast.AsyncFunctionDef, ast.ClassDef, ast.Assign,
+                         ast.AnnAssign, ast.Pass)):
+        return True
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) \
+            and isinstance(node.value.value, str):
+        return True
+    if _inproc_path_preamble_stmt(node, aliases):
+        return True
+    return False
+
+
+def is_inproc_eligible(path):
+    """True only for the conservative, side-effect-free unittest.main shape."""
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            src = f.read()
+        tree = ast.parse(src, filename=path)
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+    aliases = _inproc_aliases(tree)
+    mains = [n for n in tree.body if _inproc_main_guard(n)]
+    if len(mains) != 1:
+        return False
+    body = mains[0].body
+    if len(body) != 1:
+        return False
+    call = body[0]
+    if not (isinstance(call, ast.Expr) and isinstance(call.value, ast.Call)
+            and _dotted(call.value.func, aliases) == 'unittest.main'):
+        return False
+    if any(k.arg == 'exit' and isinstance(k.value, ast.Constant)
+           and k.value.value is False for k in call.value.keywords):
+        # exit=False returns results instead of sys.exit(); harmless to run,
+        # but its exit status is always 0 so keep it subprocess-exact anyway.
+        return False
+
+    # Module-level shape: only imports/defs/constants/sys.path preamble.
+    for node in tree.body:
+        if not _inproc_top_level_allowed(node, aliases):
+            return False
+
+    # No top-level subprocess invocation (calls inside methods are fine).
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                             ast.Import, ast.ImportFrom)):
+            continue
+        if _inproc_main_guard(node):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                f = _dotted(sub.func, aliases) or ''
+                if f == 'subprocess' or f.startswith('subprocess.') \
+                        or f in ('open', 'os.remove', 'os.unlink', 'os.rename',
+                                 'os.replace', 'os.makedirs', 'os.mkdir',
+                                 'os.rmdir', 'os.chmod', 'os.utime') \
+                        or f.startswith('shutil.'):
+                    return False
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.Delete, ast.AugAssign)):
+            targets = node.targets if hasattr(node, 'targets') else [node.target]
+            for target in targets:
+                base = _dotted(target, aliases) or ''
+                if base == 'os.environ' or base.startswith('os.environ.') \
+                        or base == 'os.environb' or base.startswith('os.environb.') \
+                        or base == 'sys.argv' or base.startswith('sys.argv.'):
+                    return False
+        if isinstance(node, ast.Call):
+            f = _dotted(node.func, aliases)
+            if not f:
+                continue
+            if f in _INPROC_ALWAYS_FORBIDDEN:
+                return False
+            if f.startswith(_INPROC_FORBIDDEN_PREFIXES):
+                return False
+            if (f.startswith('os.environ.') or f.startswith('os.environb.')) \
+                    and f.rsplit('.', 1)[-1] not in ('get', 'copy', '__getitem__'):
+                return False
+            if f.startswith('sys.argv.'):
+                return False
+    return True
 
 
 def discover(filters):
@@ -268,14 +618,571 @@ def _parse_shard(spec):
     return i, n
 
 
+# ---------------------------------------------------------------------------
+# Persistent in-process worker pool (--inproc).
+#
+# Each worker is a fresh child interpreter of THIS script launched with a
+# hidden flag (so it gets the same -X utf8 mode as a test subprocess), plus a
+# per-task capture file for real stdout/stderr (including writes a test's own
+# child processes make directly to fd 1/2). Initialization pre-imports numpy,
+# grid_router and kicad_parser where available, then restores sys.path so a
+# test never sees paths it would not see when run as a script.
+#
+# A worker runs one job at a time. Eligible jobs execute the unittest file
+# with __name__ == '__main__' in-process; ANY non-zero exit, exception or
+# timeout re-runs that unit in an isolated subprocess (inside the worker for a
+# normal failure, in a replacement worker after a hard timeout). A dirty
+# worker asks to be recycled after a fallback. If the pool itself cannot
+# start or repeatedly dies before becoming ready, the scheduler returns the
+# unrun units and main runs them through the original subprocess path.
+# ---------------------------------------------------------------------------
+
+_INPROC_WORKER_FLAG = '--_run_all_inproc_worker'
+_INPROC_PREIMPORTS = ('numpy', 'grid_router', 'kicad_parser')
+
+
+def _worker_text_stream(fd):
+    return io.TextIOWrapper(io.FileIO(fd, 'w', closefd=False),
+                            encoding='utf-8', errors='replace',
+                            write_through=True, line_buffering=True)
+
+
+def _worker_input_stream(fd):
+    return io.TextIOWrapper(io.FileIO(fd, 'r', closefd=False),
+                            encoding='utf-8', errors='replace')
+
+
+def _inproc_worker_setup(root, tests_dir):
+    """Warm the interpreter without leaving extra paths on sys.path."""
+    saved_path = list(sys.path)
+    try:
+        for path in (tests_dir, root, os.path.join(root, 'rust_router'),
+                     os.path.join(root, 'py_router'),
+                     os.path.join(root, 'py_placer'),
+                     os.path.join(root, 'py_tools')):
+            if path and os.path.isdir(path) and path not in sys.path:
+                sys.path.insert(0, path)
+        for name in _INPROC_PREIMPORTS:
+            try:
+                importlib.import_module(name)
+            except Exception:
+                pass
+    finally:
+        sys.path[:] = saved_path
+
+
+def _run_test_subprocess_worker(job):
+    """The isolated subprocess run, executed by a worker for an ineligible
+    unit or as the fallback after a failed/timed-out in-process attempt."""
+    tdir = job['tdir']
+    env = dict(os.environ, TMPDIR=tdir, TEMP=tdir, TMP=tdir)
+    cmd = [sys.executable, '-X', 'utf8', job['path']] + list(job.get('argv') or [])
+    try:
+        r = subprocess.run(cmd, cwd=job.get('cwd', ROOT),
+                           capture_output=True, text=True,
+                           encoding='utf-8', errors='replace',
+                           timeout=job.get('budget'), env=env)
+    except subprocess.TimeoutExpired:
+        return {'kind': 'timeout'}
+    except OSError as exc:
+        return {'kind': 'result', 'rc': 1, 'stdout': '',
+                'stderr': '%s: %s' % (type(exc).__name__, exc)}
+    return {'kind': 'result', 'rc': r.returncode,
+            'stdout': r.stdout or '', 'stderr': r.stderr or ''}
+
+
+def _exec_test_inproc(job):
+    """Execute one unittest.main() file inside this worker and capture it."""
+    path = job['path']
+    tdir = job['tdir']
+    argv = job.get('argv') or []
+    root = job.get('cwd', ROOT)
+    old_env = dict(os.environ)
+    old_argv = list(sys.argv)
+    old_path = list(sys.path)
+    old_cwd = os.getcwd()
+    old_tempdir = tempfile.tempdir
+    old_main = sys.modules.get('__main__')
+    saved_fd1 = saved_fd2 = None
+    out_path = err_path = None
+    rc = 0
+    started = time.time()
+    try:
+        os.environ['TMPDIR'] = tdir
+        os.environ['TEMP'] = tdir
+        os.environ['TMP'] = tdir
+        tempfile.tempdir = None
+        if old_cwd != root:
+            os.chdir(root)
+        sys.argv = [path] + list(argv)
+        script_dir = os.path.dirname(os.path.abspath(path))
+        sys.path = [script_dir] + [x for x in old_path if x != script_dir]
+
+        mod = types.ModuleType('__main__')
+        mod.__file__ = path
+        mod.__spec__ = None
+        mod.__package__ = None
+        mod.__builtins__ = __builtins__
+        sys.modules['__main__'] = mod
+
+        saved_fd1 = os.dup(1)
+        saved_fd2 = os.dup(2)
+        out_fd, out_path = tempfile.mkstemp(prefix='.inproc_out_', dir=tdir)
+        err_fd, err_path = tempfile.mkstemp(prefix='.inproc_err_', dir=tdir)
+        os.dup2(out_fd, 1)
+        os.dup2(err_fd, 2)
+        os.close(out_fd)
+        os.close(err_fd)
+        sys.stdout = _worker_text_stream(1)
+        sys.stderr = _worker_text_stream(2)
+        sys.stdin = _worker_input_stream(0)
+
+        try:
+            with open(path, encoding='utf-8', errors='replace') as fh:
+                src = fh.read()
+            code = compile(src, path, 'exec')
+            exec(code, mod.__dict__)
+        except SystemExit as exc:
+            c = exc.code
+            if c is None:
+                rc = 0
+            elif isinstance(c, int):
+                rc = int(c)
+            else:
+                print(c, file=sys.stderr)
+                rc = 1
+        except BaseException:
+            traceback.print_exc(file=sys.stderr)
+            rc = 1
+        finally:
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+    finally:
+        if saved_fd1 is not None:
+            try:
+                os.dup2(saved_fd1, 1)
+            except OSError:
+                pass
+            try:
+                os.close(saved_fd1)
+            except OSError:
+                pass
+        if saved_fd2 is not None:
+            try:
+                os.dup2(saved_fd2, 2)
+            except OSError:
+                pass
+            try:
+                os.close(saved_fd2)
+            except OSError:
+                pass
+        try:
+            sys.stdout = _worker_text_stream(1)
+            sys.stderr = _worker_text_stream(2)
+            sys.stdin = _worker_input_stream(0)
+        except Exception:
+            pass
+        sys.argv[:] = old_argv
+        sys.path[:] = old_path
+        try:
+            os.chdir(old_cwd)
+        except OSError:
+            pass
+        os.environ.clear()
+        os.environ.update(old_env)
+        tempfile.tempdir = old_tempdir
+        if old_main is not None:
+            sys.modules['__main__'] = old_main
+        else:
+            sys.modules.pop('__main__', None)
+    stdout = stderr = ''
+    for p in (out_path, err_path):
+        if not p:
+            continue
+        try:
+            with open(p, 'rb') as fh:
+                data = fh.read().decode('utf-8', errors='replace')
+        except OSError:
+            data = ''
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        if p == out_path:
+            stdout = data
+        else:
+            stderr = data
+    return {'kind': 'result', 'rc': rc, 'stdout': stdout, 'stderr': stderr,
+            'elapsed': time.time() - started}
+
+
+def _inproc_worker_handle(job):
+    if job.get('mode') == 'inproc':
+        res = _exec_test_inproc(job)
+        if res.get('kind') == 'result' and res.get('rc') == 0:
+            return {'kind': 'result', 'rc': 0,
+                    'stdout': res.get('stdout', ''),
+                    'stderr': res.get('stderr', ''),
+                    'recycle': False}
+        fb = _run_test_subprocess_worker(job)
+        fb['recycle'] = True
+        fb['fallback_after_inproc'] = True
+        return fb
+    res = _run_test_subprocess_worker(job)
+    res['recycle'] = False
+    return res
+
+
+def _inproc_worker_main(argv):
+    root = argv[0] if len(argv) > 0 else ROOT
+    tests_dir = argv[1] if len(argv) > 1 else TESTS_DIR
+    try:
+        proto_in_fd = os.dup(0)
+        proto_out_fd = os.dup(1)
+        proto_in = os.fdopen(proto_in_fd, 'r', encoding='utf-8',
+                             errors='replace', newline='\n')
+        proto_out = os.fdopen(proto_out_fd, 'w', encoding='utf-8',
+                              errors='replace', buffering=1)
+        devnull_in = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_in, 0)
+        os.close(devnull_in)
+        devnull_out = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_out, 1)
+        os.dup2(devnull_out, 2)
+        os.close(devnull_out)
+    except OSError:
+        return 2
+    sys.stdin = _worker_input_stream(0)
+    sys.stdout = _worker_text_stream(1)
+    sys.stderr = _worker_text_stream(2)
+    _inproc_worker_setup(root, tests_dir)
+    try:
+        proto_out.write(json.dumps({'event': 'ready'}) + '\n')
+        proto_out.flush()
+    except OSError:
+        return 0
+    while True:
+        try:
+            line = proto_in.readline()
+        except OSError:
+            break
+        if not line:
+            break
+        try:
+            job = json.loads(line)
+        except ValueError:
+            continue
+        if job.get('cmd') == 'stop':
+            break
+        res = _inproc_worker_handle(job)
+        try:
+            proto_out.write(json.dumps(res, ensure_ascii=True) + '\n')
+            proto_out.flush()
+        except OSError:
+            break
+        if res.get('recycle'):
+            break
+    return 0
+
+
+def _spawn_inproc_worker(wid, event_q):
+    cmd = [sys.executable, '-X', 'utf8', os.path.abspath(__file__),
+           _INPROC_WORKER_FLAG, ROOT, TESTS_DIR]
+    try:
+        proc = subprocess.Popen(
+            cmd, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=None, text=True, encoding='utf-8', errors='replace',
+            bufsize=1)
+    except OSError:
+        return None
+
+    def reader():
+        try:
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                event_q.put((wid, 'msg', msg))
+        except Exception:
+            pass
+        finally:
+            event_q.put((wid, 'eof', None))
+
+    threading.Thread(target=reader, name='inproc-reader-%d' % wid,
+                     daemon=True).start()
+    return {'id': wid, 'proc': proc, 'ready': False}
+
+
+def _stop_inproc_worker(worker, force=False):
+    if worker is None:
+        return
+    proc = worker['proc']
+    if not force and proc.poll() is None and proc.stdin is not None:
+        try:
+            proc.stdin.write(json.dumps({'cmd': 'stop'}) + '\n')
+            proc.stdin.flush()
+        except Exception:
+            pass
+    try:
+        if proc.stdin is not None:
+            proc.stdin.close()
+    except Exception:
+        pass
+    if force and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=0.5 if force else 1.0)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except Exception:
+        pass
+
+
+def run_inproc_pool(units, jobs, scratch_root, default_timeout, report):
+    """Run `units` through a persistent worker pool. Returns units not run.
+
+    Non-empty return means the pool could not be used cleanly; the caller
+    runs those units through the ordinary isolated subprocess path.
+    """
+    pending = []
+    any_inproc = False
+    for unit in units:
+        path = unit_file(unit)
+        mode = 'inproc' if is_inproc_eligible(path) else 'subproc'
+        any_inproc = any_inproc or mode == 'inproc'
+        pending.append({'unit': unit, 'path': path, 'name': unit_name(unit),
+                        'budget': _declared_budget(path, default_timeout),
+                        'argv': unit_argv(unit), 'mode': mode})
+    if not any_inproc:
+        return list(units)
+    from collections import deque
+    pending = deque(pending)
+    event_q = queue.Queue()
+    workers = {}
+    active = {}
+    wid_next = [0]
+    target = min(max(1, jobs), len(pending)) if pending else 0
+    startup_failures = 0
+    fatal = False
+    reported = set()
+    remaining = []
+
+    def spawn_one():
+        wid = wid_next[0]
+        wid_next[0] += 1
+        w = _spawn_inproc_worker(wid, event_q)
+        if w is None:
+            return False
+        workers[wid] = w
+        return True
+
+    def emit(job, res, t0):
+        name = job['name']
+        budget = job['budget']
+        if res.get('kind') == 'timeout':
+            ok, line = ('timeout', budget), (
+                f'TIME  {name}  (timeout after {budget:.0f}s -- NOT a failed '
+                f'assertion; re-run it alone before treating it as one)')
+        else:
+            ok, line = _classify_result(
+                name, budget, res.get('rc', 1),
+                res.get('stdout', ''), res.get('stderr', ''))
+        report(job['unit'], name, budget, ok, line, time.time() - t0)
+        reported.add(job['unit'])
+
+    try:
+        while not fatal:
+            for _ in range(target):
+                if len(workers) >= target or (not pending and not active):
+                    break
+                if not spawn_one():
+                    fatal = True
+                    break
+            if fatal:
+                break
+            # Dispatch to idle ready workers, one job each.
+            for wid, w in list(workers.items()):
+                if wid in active or not w['ready'] or not pending:
+                    continue
+                job = pending.popleft()
+                tdir = tempfile.mkdtemp(prefix='t', dir=scratch_root)
+                full = dict(job)
+                full['tdir'] = tdir
+                full['cwd'] = ROOT
+                try:
+                    w['proc'].stdin.write(json.dumps(full, ensure_ascii=True) + '\n')
+                    w['proc'].stdin.flush()
+                except Exception:
+                    pending.appendleft(job)
+                    workers.pop(wid, None)
+                    _stop_inproc_worker(w, force=True)
+                    continue
+                # An in-process test is killed by us at its budget. A
+                # subprocess-mode job (ineligible or fallback) lets the worker's
+                # own subprocess.run(timeout=budget) return TimeoutExpired
+                # first, so our kill deadline carries a small grace period.
+                budget = max(0.0, job['budget'])
+                grace = 0.0 if job['mode'] == 'inproc' else min(
+                    10.0, max(2.0, budget * 0.1))
+                active[wid] = {'job': job, 'tdir': tdir,
+                               't0': time.time(),
+                               'deadline': time.time() + budget + grace}
+            if not pending and not active:
+                break
+            if pending and not workers and not active:
+                if not spawn_one():
+                    fatal = True
+                    break
+            now = time.time()
+            if active:
+                wait = min(a['deadline'] for a in active.values()) - now
+                wait = max(0.0, min(wait, 0.5))
+            else:
+                wait = 0.2
+            try:
+                wid, kind, payload = event_q.get(timeout=wait)
+            except queue.Empty:
+                wid = kind = payload = None
+            if kind == 'msg' and wid in workers:
+                w = workers[wid]
+                msg = payload
+                if msg.get('event') == 'ready':
+                    w['ready'] = True
+                    startup_failures = 0
+                elif wid in active:
+                    slot = active.pop(wid)
+                    _rmtree_scratch(slot['tdir'])
+                    emit(slot['job'], msg, slot['t0'])
+                    if msg.get('recycle'):
+                        workers.pop(wid, None)
+                        _stop_inproc_worker(w, force=False)
+            elif kind == 'eof':
+                w = workers.pop(wid, None)
+                if w is not None:
+                    slot = active.pop(wid, None)
+                    if slot is not None:
+                        # Worker crashed mid-task: retry this unit isolated.
+                        _rmtree_scratch(slot['tdir'])
+                        retry = dict(slot['job'])
+                        retry['mode'] = 'subproc'
+                        pending.appendleft(retry)
+                        _stop_inproc_worker(w, force=True)
+                    else:
+                        was_ready = w['ready']
+                        _stop_inproc_worker(w, force=False)
+                        if not was_ready:
+                            startup_failures += 1
+                            if startup_failures > max(3, target * 2):
+                                fatal = True
+            now = time.time()
+            for wid in list(active):
+                if active[wid]['deadline'] <= now:
+                    slot = active.pop(wid)
+                    w = workers.pop(wid, None)
+                    if w is not None:
+                        _stop_inproc_worker(w, force=True)
+                    _rmtree_scratch(slot['tdir'])
+                    job = slot['job']
+                    if job['mode'] == 'inproc':
+                        # Hung in processor: re-run isolated in a subprocess.
+                        retry = dict(job)
+                        retry['mode'] = 'subproc'
+                        retry['_retries'] = 0
+                        pending.appendleft(retry)
+                    elif job.get('_retries', 0) < 1:
+                        retry = dict(job)
+                        retry['mode'] = 'subproc'
+                        retry['_retries'] = job.get('_retries', 0) + 1
+                        pending.appendleft(retry)
+                    else:
+                        # Even the isolated retry did not report back in time.
+                        emit(job, {'kind': 'timeout'}, slot['t0'])
+        if fatal:
+            for wid, slot in list(active.items()):
+                active.pop(wid, None)
+                w = workers.pop(wid, None)
+                if w is not None:
+                    _stop_inproc_worker(w, force=True)
+                _rmtree_scratch(slot['tdir'])
+                remaining.append(slot['job']['unit'])
+            while pending:
+                remaining.append(pending.popleft()['unit'])
+        # normal completion: pending and active are empty
+    finally:
+        for wid, slot in list(active.items()):
+            active.pop(wid, None)
+            w = workers.pop(wid, None)
+            if w is not None:
+                _stop_inproc_worker(w, force=True)
+            _rmtree_scratch(slot['tdir'])
+            if slot['job']['unit'] not in remaining:
+                remaining.append(slot['job']['unit'])
+        while pending:
+            unit = pending.popleft()['unit']
+            if unit not in remaining:
+                remaining.append(unit)
+        for wid, w in list(workers.items()):
+            workers.pop(wid, None)
+            _stop_inproc_worker(w, force=False)
+    return [u for u in remaining if u not in reported]
+
+
+def _classify_result(name, budget, returncode, stdout, stderr):
+    """Map an isolated subprocess exit to the runner's PASS/FAIL/SKIP tuple."""
+    if returncode == SKIP_EXIT:
+        why = ''
+        for line in (stdout or '').splitlines():
+            if line.strip().upper().startswith('SKIP:'):
+                why = line.strip()
+                break
+        if why:
+            return 'skip', 'SKIP  %s  (%s)' % (name, why)
+    if returncode == 0:
+        return True, f'PASS  {name}'
+    tail = (stdout or '')[-800:] + (stderr or '')[-800:]
+    undeclared = ''
+    if returncode == SKIP_EXIT:
+        undeclared = ('  -- exit 77 with no "SKIP: <reason>" line on '
+                      'stdout, so this is a failure, not a self-skip')
+    return False, ('FAIL  %s  (exit %s)%s\n%s'
+                   % (name, returncode, undeclared, tail))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('filters', nargs='*', help='only run files whose name contains a term')
     ap.add_argument('--fast', action='store_true', help='skip integration (CLI/board) tests')
     ap.add_argument('--timeout', type=float, default=600.0, help='per-test timeout in seconds')
-    ap.add_argument('--jobs', '-j', type=int, default=4,
-                    help='run this many tests in parallel (default 4; 1 = serial)')
+    ap.add_argument('--jobs', '-j', type=int, default=None,
+                    help='run this many tests in parallel (default '
+                         'min(10, cpu count); 1 = serial)')
+    ap.add_argument('--inproc', dest='inproc', action='store_true',
+                    default=False, help='run eligible pure unittest.main() '
+                    'files in a persistent in-process worker pool, with '
+                    'automatic isolated-subprocess fallback (opt-in)')
+    ap.add_argument('--no-inproc', dest='inproc', action='store_false',
+                    help='disable --inproc (the default isolated-subprocess path)')
     ap.add_argument('--list', action='store_true', help='list tests + classification, run nothing')
     ap.add_argument('--shard', type=_parse_shard, metavar='I/N', default=None,
                     help='run only the I-th of N disjoint slices (0-based), '
@@ -336,7 +1243,18 @@ def main():
             continue
         to_run.append(f)
 
-    jobs = max(1, args.jobs)
+    if args.jobs is None:
+        jobs = min(10, os.cpu_count() or 4)
+    else:
+        jobs = args.jobs
+    jobs = max(1, jobs)
+
+    # Longest-job-first: use this machine's cache, then the committed
+    # durations table, then file size, so known slow tests start first.
+    local_timings = load_timings_cache()
+    committed_durations = load_durations()
+    to_run = ljf_order(to_run, local_timings, committed_durations)
+
     if jobs > 1 and to_run:
         # Pre-build the shared fixture boards ONCE, serially, before fanning
         # out: fixture_boards.ensure() builds into a shared kicad_files/ path,
@@ -453,16 +1371,26 @@ def main():
 
     t0 = time.time()
     try:
-        if jobs == 1:
-            for f in to_run:
-                record(*run_one(f))
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=jobs) as ex:
-                for name, ok, line in ex.map(run_one, to_run):
-                    record(name, ok, line)
+        remaining = to_run
+        if args.inproc and to_run:
+            def report(unit, name, budget, ok, line, elapsed):
+                if ok is True or (isinstance(ok, tuple) and ok and ok[0] == 'timeout'):
+                    durations[name] = round(elapsed, 1)
+                record(name, ok, line)
+            remaining = run_inproc_pool(to_run, jobs, scratch_root,
+                                        args.timeout, report)
+        if remaining:
+            if jobs == 1:
+                for f in remaining:
+                    record(*run_one(f))
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=jobs) as ex:
+                    for name, ok, line in ex.map(run_one, remaining):
+                        record(name, ok, line)
     finally:
         _rmtree_scratch(scratch_root)
+        save_timings_cache(durations)
 
     dt = time.time() - t0
     # A TIMEOUT AND A FAILED ASSERTION ARE DIFFERENT FACTS: a timeout moving
@@ -531,4 +1459,6 @@ def _rmtree_scratch(path, waits=(0.25, 0.5, 1.0, 2.0)):
 
 
 if __name__ == '__main__':
+    if len(sys.argv) >= 2 and sys.argv[1] == _INPROC_WORKER_FLAG:
+        sys.exit(_inproc_worker_main(sys.argv[2:]))
     sys.exit(main())

@@ -3338,19 +3338,13 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
     else:
         _pw_clr = None
 
+    from clearance_core import (
+        effective_pair_clearance as _cc_pair_clr,
+        segment_violates_rule_area_keepouts as _cc_seg_ko_bad,
+    )
+
     def _pair_clr(other_nid, layer, kind='layer'):
-        if kind == 'track':
-            b = config.track_obstacle_clearance(
-                other_nid, config.layer_clearance(layer, config.obstacle_clearance(other_nid)))
-            if hasattr(config, 'pair_clearance'):
-                b = max(b, config.pair_clearance(net_id, other_nid, layer, kind='track'))
-        else:
-            b = config.layer_clearance(layer, config.obstacle_clearance(other_nid))
-            if hasattr(config, 'pair_clearance'):
-                b = max(b, config.pair_clearance(net_id, other_nid, layer, kind='layer'))
-        if _pw_clr is not None:
-            b = max(b, _pw_clr(pcb_data, net_id, other_nid, layer))
-        return b
+        return _cc_pair_clr(config, pcb_data, net_id, other_nid, layer=layer, kind=kind)
 
     def _max_layer_clearance(layer):
         """Upper bound of pair clearance over every foreign net present."""
@@ -3379,6 +3373,8 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
     _sense_live = bool(protected_branches(pcb_data, net_id))
 
     for (x1, y1, x2, y2, layer) in legs:
+        if _cc_seg_ko_bad(pcb_data, config, net_id, x1, y1, x2, y2, layer, width, eps=EPS):
+            return False
         bb = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
         if _sense_live and terminal_sense_dist(
                 pcb_data, net_id, x1, y1, x2, y2, layer, half) < half + \
@@ -3517,21 +3513,16 @@ def build_base_obstacles(
     if _has_pw_bbo:
         from pairwise_clearances import pair_min_clearance as _pw_bbo
 
+    from clearance_core import effective_pair_clearance as _cc_bbo_pair_clr
+
     def _bbo_clr(other_nid, layer=None, kind='layer'):
-        if kind == 'stack':
-            c = config.stack_clearance(config.obstacle_clearance(other_nid))
-        elif kind == 'track':
-            c = config.track_obstacle_clearance(
-                other_nid, config.layer_clearance(layer, config.obstacle_clearance(other_nid)))
-        else:
-            obs = config.obstacle_clearance(other_nid)
-            c = config.layer_clearance(layer, obs) if layer is not None else obs
-        if exclude_net_ids and hasattr(config, 'pair_clearance'):
-            for _eid in exclude_net_ids:
-                c = max(c, config.pair_clearance(_eid, other_nid, layer, kind=kind))
-        if _pw_bbo is not None:
-            for _eid in exclude_net_ids:
-                c = max(c, _pw_bbo(pcb_data, _eid, other_nid, None if kind == 'stack' else layer))
+        if not exclude_net_ids:
+            return _cc_bbo_pair_clr(config, pcb_data, None, other_nid, layer=layer, kind=kind)
+        c = 0.0
+        for _eid in exclude_net_ids:
+            v = _cc_bbo_pair_clr(config, pcb_data, _eid, other_nid, layer=layer, kind=kind)
+            if v > c:
+                c = v
         return c
 
     obstacles = GridObstacleMap(num_layers)

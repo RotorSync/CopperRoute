@@ -833,7 +833,7 @@ def _via_support_preserved_fast(vias_nid, net_segs_cur, pads_nid, zones_nid,
 
 
 try:
-    from grid_router import fast_net_cyclomatic as _rust_fast_net_cyclomatic
+    from grid_router import cleanup_cyclomatic as _rust_fast_net_cyclomatic
 except Exception:
     _rust_fast_net_cyclomatic = None
 
@@ -3878,7 +3878,69 @@ def _ray_seg_intersection(ax: float, ay: float, bx: float, by: float,
     return None
 
 
+try:
+    from grid_router import fast_net_cycle_rank as _rust_net_cycle_rank
+except ImportError:
+    _rust_net_cycle_rank = None
+
+
 def _net_cycle_rank(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None) -> int:
+    """Exact cleanup rank. Unlike _fast_net_cyclomatic, include SMD contacts."""
+    if not segs:
+        return 0
+    if _rust_net_cycle_rank is None:
+        return _net_cycle_rank_python(segs, vias, pads, tol, copper_layers)
+
+    from connectivity import pad_unflashed_layers
+    from geometry_utils import via_copper_layers
+    from kicad_parser import pad_copper_polygons, pad_drill_capsule
+
+    cu = list(copper_layers) if copper_layers else sorted({s.layer for s in segs})
+    ids = {layer: i for i, layer in enumerate(cu)}
+    packed_pads = []
+    special = {}
+    shapes = {'rect': 0, 'circle': 1, 'oval': 2, 'roundrect': 3}
+    for p in pads or ():
+        if getattr(p, 'pad_type', '') == 'np_thru_hole':
+            continue
+        shape = shapes.get(getattr(p, 'shape', None))
+        if shape is None or pad_copper_polygons(p):
+            # Includes per-layer trapezoids on otherwise analytic padstacks.
+            special[len(packed_pads)] = p
+            shape = 4
+        layers = _expand_pad_layers_fast(getattr(p, 'layers', None), cu)
+        drill = None
+        if pad_is_plated_through(p):
+            layers = layers.difference(pad_unflashed_layers(p, layers))
+            drill = pad_drill_capsule(p)
+        packed_pads.append(((p.global_x, p.global_y), (p.size_x, p.size_y), shape,
+                            getattr(p, 'roundrect_rratio', 0.0) or 0.0,
+                            getattr(p, 'rect_rotation', 0.0) or 0.0,
+                            _pad_bbox_pad_repair(p),
+                            [ids.setdefault(l, len(ids)) for l in layers], drill))
+
+    packed_vias = [((v.x, v.y), (getattr(v, 'size', 0.6) or 0.6) * 0.5 + tol,
+                    [ids[l] for l in via_copper_layers(v, cu)]) for v in vias or ()]
+    packed_segs = [((s.start_x, s.start_y), (s.end_x, s.end_y),
+                    ids.setdefault(s.layer, len(ids)), (s.width or 0.0) * 0.5)
+                   for s in segs]
+    # Keep mixed nets on the fast path. Rust only calls back for bbox hits
+    # on polygon-backed pads, preserving KiCad's per-layer polygon choices.
+    if special:
+        from check_drc import point_to_pad_distance
+        from beautify import _seg_pad_edge_dist_exact
+
+        def special_distance(pad_index, seg_index, point):
+            pad, seg = special[pad_index], segs[seg_index]
+            if point is None:
+                return _seg_pad_edge_dist_exact(seg, pad, copper_layers=cu)
+            return point_to_pad_distance(*point, pad, layer=seg.layer)
+    else:
+        special_distance = None
+    return _rust_net_cycle_rank(packed_segs, packed_vias, packed_pads, tol, special_distance)
+
+
+def _net_cycle_rank_python(segs, vias, pads, tol: float = _STUB_TOL, copper_layers=None) -> int:
     """Compute independent cycle count (E - V + C) for one net's copper matching
     check_cycles.net_cyclomatic (endpoint clusters + via/TH-pad joins + interior
     T-junctions) without importing py_tools."""

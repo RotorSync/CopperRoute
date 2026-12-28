@@ -304,9 +304,48 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
                         _rx2, _ry2 = _ring[(_ri + 1) % _rn]
                         if point_to_segment_distance(vx, vy, _rx1, _ry1, _rx2, _ry2) < _need_ko:
                             return False
+    if getattr(config, 'keepout_enabled', False):
+        _u_need = vr + max(0.0, float(getattr(config, 'clearance', 0.0) or 0.0)) - eps
+        for u_zone in getattr(edge_pcb, 'keepout_zones', None) or ():
+            u_poly = getattr(u_zone, 'points', None)
+            if u_poly is None and isinstance(u_zone, (list, tuple)):
+                u_poly = u_zone
+            if u_poly and len(u_poly) >= 3:
+                if point_in_polygon(vx, vy, u_poly):
+                    return False
+                _un = len(u_poly)
+                for _ui in range(_un):
+                    _ux1, _uy1 = u_poly[_ui]
+                    _ux2, _uy2 = u_poly[(_ui + 1) % _un]
+                    if point_to_segment_distance(vx, vy, _ux1, _uy1, _ux2, _uy2) < _u_need:
+                        return False
     from net_keepouts import via_violates_net_keepouts as _nk_via_bad
     if _nk_via_bad(edge_pcb, net_id, vx, vy, via_size):
         return False
+    # Wave 16B: enforce NPTH copper-to-via hole clearance + pad.local_clearance
+    from obstacle_map import resolve_hole_clearance as _ppt_res_hclr
+    _ppt_hclr = float(_ppt_res_hclr(edge_pcb, config) or 0.0)
+    if _ppt_hclr > 0.0 or any(
+        getattr(_np, 'pad_type', '') == 'np_thru_hole' and (getattr(_np, 'local_clearance', 0.0) or 0.0) > 0.0
+        for _nps in (getattr(pcb_data, 'pads_by_net', None) or {}).values() for _np in _nps
+    ):
+        from kicad_parser import pad_drill_capsule as _ppt_dcap
+        for _nps in (getattr(pcb_data, 'pads_by_net', None) or {}).values():
+            for _np in _nps:
+                if getattr(_np, 'pad_type', '') != 'np_thru_hole':
+                    continue
+                if not ((_np.drill or 0) > 0 or (getattr(_np, 'drill_w', 0) or 0) > 0 or (getattr(_np, 'drill_h', 0) or 0) > 0):
+                    continue
+                (_ax, _ay), (_bx, _by), _hr = _ppt_dcap(_np)
+                if _hr <= 0.0:
+                    continue
+                _need_npth = vr + _hr + max(
+                    float(getattr(config, 'clearance', 0.0) or 0.0) if _ppt_hclr > 0.0 else 0.0,
+                    _ppt_hclr,
+                    float(getattr(_np, 'local_clearance', 0.0) or 0.0),
+                )
+                if point_to_segment_distance(vx, vy, _ax, _ay, _bx, _by) < _need_npth - eps:
+                    return False
 
     # Foreign segments (including foreign graphic copper, respecting own-pad lift)
     own_gfx = graphic_own_pad_nets(pcb_data)
@@ -1214,11 +1253,14 @@ class SharedViaMaps:
               if getattr(config, 'layer_clearances', None) else ())
         nc = (tuple(sorted((config.net_clearances or {}).items()))
               if getattr(config, 'net_clearances', None) else ())
+        tc = (tuple(sorted((config.track_clearances or {}).items()))
+              if getattr(config, 'track_clearances', None) else ())
         ncf = getattr(config, 'net_clearance_floor', None)
+        hc = getattr(config, 'hole_clearance', None)
         return (config.grid_step, config.clearance, config.via_size,
                 config.via_drill, config.hole_to_hole_clearance,
                 config.board_edge_clearance, same_net_pad_clearance,
-                lc, nc, ncf)
+                lc, nc, tc, ncf, hc)
 
     def get(self, config: GridRouteConfig, same_net_pad_clearance: float = -1.0):
         """Whole-board via map for this config, or None when the caller should
@@ -1822,7 +1864,14 @@ def try_tap_pad(
             _cush = config.grid_step / 2
             _rc_kw = {'clearance': config.clearance + _cush}
             if getattr(config, 'net_clearance_floor', None) is not None:
-                _rc_kw['net_clearance_floor'] = config.net_clearance_floor + _cush
+                # Never inflate an already-higher whole-board net_clearance_floor
+                # above its value during fine-tap clearance descent (wiggleport
+                # regression), and never lower it below its declared floor
+                # (coldfire_4L early VIP cascade).
+                _rc_kw['net_clearance_floor'] = max(
+                    config.net_clearance_floor,
+                    config.clearance + _cush,
+                )
             if getattr(config, 'net_clearances', None):
                 _rc_kw['net_clearances'] = {
                     k: v + _cush for k, v in config.net_clearances.items()
