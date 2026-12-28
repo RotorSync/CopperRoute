@@ -9884,7 +9884,7 @@ LIVE_COPPER_MEMOS = (
     '_protection_map_memo', '_locked_net_ids_memo',
     '_foreign_seg_arr_cache', '_foreign_seg_arr_trust',
     '_foreign_via_arr_cache', '_gopn_cache', '_net_graph_cache',
-    '_pourable_anchor_cache', '_tap_spatial_index_cache', '_attach_pts_memo',
+    '_pourable_anchor_cache', '_tap_spatial_index_cache', '_attach_pts_memo', '_chip_active_pads_memo',
     '_blockid_geom_memo', '_via_place_fail_memo')
 
 

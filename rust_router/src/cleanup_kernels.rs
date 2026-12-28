@@ -1,4 +1,6 @@
 //! Exact cleanup kernels. Layer expansion and padstack policy stay in Python.
+use pyo3::exceptions::PyValueError;
+use rustc_hash::FxHashMap;
 use pyo3::prelude::*;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
@@ -710,6 +712,233 @@ impl JogForeignIndex {
     }
 }
 
+
+/// Reusable zero-allocation connectivity evaluator for repeated
+/// `analyze_conn_excluding(graph, excluded_segs, excluded_vias)` calls
+/// (e.g. StrictRemovalModel.trial, 100k+ calls per big board).
+#[pyclass]
+pub struct ConnGraphFast {
+    num_points: usize,
+    num_segments: usize,
+    edges: Vec<(u32, u32)>,
+    pad_ids: Vec<u32>,
+    via_index_repr: Vec<(i64, u32)>,
+    via_point_ids: FxHashMap<i64, Vec<u32>>,
+    // Reusable scratch buffers (zero heap allocation per eval call)
+    parent: Vec<u32>,
+    excl_stamp: Vec<u32>,
+    root_count_stamp: Vec<u32>,
+    root_counts: Vec<u32>,
+    copper_stamp: Vec<u32>,
+    unique_pad_roots: Vec<u32>,
+    pad_roots: Vec<u32>,
+    stamp_gen: u32,
+}
+
+#[inline]
+fn find_root(parent: &mut [u32], mut x: u32) -> u32 {
+    while parent[x as usize] != x {
+        let p = parent[x as usize];
+        let gp = parent[p as usize];
+        parent[x as usize] = gp;
+        x = gp;
+    }
+    x
+}
+
+#[pymethods]
+impl ConnGraphFast {
+    #[new]
+    pub fn new(
+        num_points: usize,
+        edges: Vec<(i64, i64)>,
+        pad_ids: Vec<i64>,
+        via_index_repr: Vec<(i64, i64)>,
+        via_point_ids: Vec<(i64, Vec<i64>)>,
+        num_segments: usize,
+    ) -> PyResult<Self> {
+        if num_points > (u32::MAX as usize) {
+            return Err(PyValueError::new_err("ConnGraphFast: num_points overflow"));
+        }
+        let np_i64 = num_points as i64;
+        let mut e_vec = Vec::with_capacity(edges.len());
+        for (a, b) in edges {
+            if a < 0 || a >= np_i64 || b < 0 || b >= np_i64 {
+                return Err(PyValueError::new_err("ConnGraphFast: edge out of range"));
+            }
+            e_vec.push((a as u32, b as u32));
+        }
+        let mut p_vec = Vec::with_capacity(pad_ids.len());
+        for p in pad_ids {
+            if p < 0 || p >= np_i64 {
+                return Err(PyValueError::new_err("ConnGraphFast: pad_id out of range"));
+            }
+            p_vec.push(p as u32);
+        }
+        let mut vr_vec = Vec::with_capacity(via_index_repr.len());
+        for (j, vid) in via_index_repr {
+            if vid < 0 || vid >= np_i64 {
+                return Err(PyValueError::new_err("ConnGraphFast: via_repr out of range"));
+            }
+            vr_vec.push((j, vid as u32));
+        }
+        let mut vp_map: FxHashMap<i64, Vec<u32>> = FxHashMap::default();
+        for (j, pts) in via_point_ids {
+            let mut vpts = Vec::with_capacity(pts.len());
+            for pt in pts {
+                if pt >= 0 && pt < np_i64 {
+                    vpts.push(pt as u32);
+                }
+            }
+            vp_map.insert(j, vpts);
+        }
+        let n_pads = p_vec.len();
+        Ok(Self {
+            num_points,
+            num_segments,
+            edges: e_vec,
+            pad_ids: p_vec,
+            via_index_repr: vr_vec,
+            via_point_ids: vp_map,
+            parent: vec![0u32; num_points],
+            excl_stamp: vec![0u32; num_points],
+            root_count_stamp: vec![0u32; num_points],
+            root_counts: vec![0u32; num_points],
+            copper_stamp: vec![0u32; num_points],
+            unique_pad_roots: Vec::with_capacity(n_pads),
+            pad_roots: vec![0u32; n_pads],
+            stamp_gen: 0,
+        })
+    }
+
+    /// Evaluate connectivity excluding `excluded_segs` and `excluded_vias`.
+    /// Returns `(num_pad_components, num_copper_components, disconnected_pad_indices)`.
+    pub fn eval(
+        &mut self,
+        excluded_segs: Vec<i64>,
+        excluded_vias: Vec<i64>,
+    ) -> (usize, usize, Vec<usize>) {
+        if self.pad_ids.is_empty() {
+            return (0, 0, Vec::new());
+        }
+        let np = self.num_points;
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.excl_stamp.fill(0);
+            self.root_count_stamp.fill(0);
+            self.copper_stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        let gen = self.stamp_gen;
+
+        for (i, slot) in self.parent.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+
+        // Mark excluded segment endpoints (2*i, 2*i+1)
+        for &s in &excluded_segs {
+            if s >= 0 {
+                let p0 = (s as usize).saturating_mul(2);
+                if p0 < np {
+                    self.excl_stamp[p0] = gen;
+                }
+                if p0 + 1 < np {
+                    self.excl_stamp[p0 + 1] = gen;
+                }
+            }
+        }
+        // Mark excluded via points
+        let has_excl_vias = !excluded_vias.is_empty();
+        if has_excl_vias {
+            for &vj in &excluded_vias {
+                if let Some(pts) = self.via_point_ids.get(&vj) {
+                    for &pt in pts {
+                        self.excl_stamp[pt as usize] = gen;
+                    }
+                }
+            }
+        }
+
+        // Union all non-excluded edges
+        for &(a, b) in &self.edges {
+            if self.excl_stamp[a as usize] == gen || self.excl_stamp[b as usize] == gen {
+                continue;
+            }
+            let ra = find_root(&mut self.parent, a);
+            let rb = find_root(&mut self.parent, b);
+            if ra != rb {
+                self.parent[rb as usize] = ra;
+            }
+        }
+
+        // Count pad roots in first-seen pad order (matches Python defaultdict + max tie-break)
+        self.unique_pad_roots.clear();
+        let mut num_copper: usize = 0;
+        for (idx, &pid) in self.pad_ids.iter().enumerate() {
+            let r = find_root(&mut self.parent, pid);
+            self.pad_roots[idx] = r;
+            let ru = r as usize;
+            if self.root_count_stamp[ru] != gen {
+                self.root_count_stamp[ru] = gen;
+                self.root_counts[ru] = 1;
+                self.unique_pad_roots.push(r);
+            } else {
+                self.root_counts[ru] += 1;
+            }
+            if self.copper_stamp[ru] != gen {
+                self.copper_stamp[ru] = gen;
+                num_copper += 1;
+            }
+        }
+
+        let num_pad_comps = self.unique_pad_roots.len();
+        let mut main_root = self.unique_pad_roots[0];
+        let mut best_cnt = self.root_counts[main_root as usize];
+        for &r in &self.unique_pad_roots[1..] {
+            let c = self.root_counts[r as usize];
+            if c > best_cnt {
+                best_cnt = c;
+                main_root = r;
+            }
+        }
+
+        // Count copper components across non-excluded vias and segments
+        for &(j, vid) in &self.via_index_repr {
+            if has_excl_vias && excluded_vias.contains(&j) {
+                continue;
+            }
+            let r = find_root(&mut self.parent, vid) as usize;
+            if self.copper_stamp[r] != gen {
+                self.copper_stamp[r] = gen;
+                num_copper += 1;
+            }
+        }
+        for i in 0..self.num_segments {
+            let p0 = 2 * i;
+            if p0 < np && self.excl_stamp[p0] == gen {
+                continue;
+            }
+            if p0 < np {
+                let r = find_root(&mut self.parent, p0 as u32) as usize;
+                if self.copper_stamp[r] != gen {
+                    self.copper_stamp[r] = gen;
+                    num_copper += 1;
+                }
+            }
+        }
+
+        let mut disconn = Vec::new();
+        if num_pad_comps > 1 {
+            for (idx, &r) in self.pad_roots.iter().enumerate() {
+                if r != main_root {
+                    disconn.push(idx);
+                }
+            }
+        }
+        (num_pad_comps, num_copper, disconn)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,5 +973,21 @@ mod tests {
             deviation(&Norm(None), &src, &target, 0.5, 0.1, true).unwrap(),
             (false, true)
         );
+    }
+
+    #[test]
+    fn conn_graph_fast_matches_union_find() {
+        let mut cg = ConnGraphFast::new(
+            6,
+            vec![(0, 1), (1, 2), (2, 3), (4, 0), (5, 3)],
+            vec![4, 5],
+            vec![],
+            vec![],
+            2,
+        ).unwrap();
+        assert_eq!(cg.eval(vec![], vec![]), (1, 1, vec![]));
+        assert_eq!(cg.eval(vec![0], vec![]), (2, 2, vec![1]));
+        assert_eq!(cg.eval(vec![1], vec![]), (2, 2, vec![1]));
+        assert_eq!(cg.eval(vec![], vec![]), (1, 1, vec![]));
     }
 }

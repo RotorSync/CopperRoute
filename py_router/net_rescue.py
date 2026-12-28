@@ -847,6 +847,7 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
             parent_pcb, board, cfg, net_id, net_clearances=net_clearances)
         if _inc_obs is not None:
             return _inc_obs
+    _is_win_scope = bool(scope_key and scope_key[0] in ('win', 'win_int'))
     cache = getattr(parent_pcb, '_rescue_map_cache', None)
     if cache is None:
         cache = parent_pcb._rescue_map_cache = OrderedDict()
@@ -884,8 +885,23 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
                         if (_op_cells is None and _op_vias is None) else (None, None))
         entry = (pristine, _op_cells, _op_vias, epoch, _smap, _vmap)
         cache[key] = entry
-        while len(cache) > 4:
-            cache.popitem(last=False)
+        # Enforce bounded caps separately: 32 for small windowed maps, 4 for board-global maps.
+        _n_win = sum(1 for _ck in cache if _ck[1] and _ck[1][0] in ('win', 'win_int'))
+        _n_full = len(cache) - _n_win
+        if _is_win_scope and _n_win > 32:
+            for _ck in list(cache.keys()):
+                if _ck[1] and _ck[1][0] in ('win', 'win_int'):
+                    del cache[_ck]
+                    _n_win -= 1
+                    if _n_win <= 32:
+                        break
+        elif (not _is_win_scope) and _n_full > 4:
+            for _ck in list(cache.keys()):
+                if not (_ck[1] and _ck[1][0] in ('win', 'win_int')):
+                    del cache[_ck]
+                    _n_full -= 1
+                    if _n_full <= 4:
+                        break
     pristine, _op_cells, _op_vias, _, _, _ = entry
     obstacles = pristine.clone_fresh()
     # No restore: the clone is this attempt's own map and is discarded with it.

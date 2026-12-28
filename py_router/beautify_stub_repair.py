@@ -1473,10 +1473,10 @@ def beautify_stub_repair(pcb_data,
             # spatial_adapter; query extra_foreign when track_clearances is active
             # OR in sampled mode (KICAD_SEG_DIST_EXACT=0, Codex R2 P2 #2).
             import single_ended_routing as _ser_bsr
-            if (_tc or not getattr(_ser_bsr, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
+            if (_tc or getattr(pcb_data, '_pairwise_clearances', None) or not getattr(_ser_bsr, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
                 if not _clears_extra_foreign_exact(
                         extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
-                        net_clearances=_nc_use, config=config):
+                        net_clearances=_nc_use, config=config, pcb_data=pcb_data):
                     return False
             return True
         except Exception:
@@ -4577,10 +4577,10 @@ def beautify_t_junction_split(pcb_data,
             if not _clears_holder[idx_c](x1, y1, x2, y2, layer, nid, w):
                 return False
             import single_ended_routing as _ser_tj
-            if (_tc or not getattr(_ser_tj, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
+            if (_tc or getattr(pcb_data, '_pairwise_clearances', None) or not getattr(_ser_tj, '_SEG_DIST_EXACT', True)) and extra_foreign.get(layer):
                 if not _clears_extra_foreign_exact(
                         extra_foreign, layer, nid, x1, y1, x2, y2, w, c_val,
-                        net_clearances=_nc, config=config):
+                        net_clearances=_nc, config=config, pcb_data=pcb_data):
                     return False
             return True
         except Exception:

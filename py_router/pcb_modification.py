@@ -2988,6 +2988,10 @@ class StrictRemovalModel:
         if base_p['num_components'] != 1 or base_p['disconnected_pads']:
             return
         self._g, self._gp = g, gp
+        if isinstance(self._g, dict):
+            self._g["_edges_immutable"] = True
+        if isinstance(self._gp, dict):
+            self._gp["_edges_immutable"] = True
         self._analyze = analyze_conn_excluding
         self._base_strict_comps = base['num_components']
         self._base_strict_disc = frozenset(base['disconnected_pads'])
@@ -7705,7 +7709,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         if kls is None:
             return True
         return (layer in kls or '*.Cu' in kls
-                or (layer in ('F.Cu', 'B.Cu') and 'F&B.Cu' in kls))
+                or (layer in ('F.Cu', 'B.Cu') and ('F&B.Cu' in kls or 'F&B' in kls)))
 
     def keepout_clears(x1, y1, x2, y2, layer, w, net_id):
         if not _keepout_areas:
@@ -14199,6 +14203,22 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         new_net_obj = pcb_data.nets.get(new_net)
         if new_net_obj is not None:
             new_net_obj.pads.append(pad)
+
+    # Invalidate pad-net-derived caches (foreign pad arrays, chip pad memos)
+    # so trusted pad caches never retain pre-swap net_ids (Wave 17 audit fix).
+    for _attr in (
+        '_foreign_pad_arr_cache',
+        '_board_pad_bounds_meta',
+        '_chip_pad_meta_memo',
+        '_chip_active_pads_memo',
+        '_chip_nids_memo',
+    ):
+        if hasattr(pcb_data, _attr):
+            try:
+                delattr(pcb_data, _attr)
+            except Exception:
+                setattr(pcb_data, _attr, None)
+    bump_copper_epoch(pcb_data)
 
 
 def bump_copper_epoch(pcb_data) -> None:

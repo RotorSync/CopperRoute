@@ -2009,6 +2009,13 @@ def _isolate_nested_rip_ledgers(fn):
             _pcb = kwargs.get('pcb_data', None)
             _final_rec = kwargs.get('final_reconcile', True)
         if _pcb is None or _final_rec:
+            if _pcb is not None:
+                _prev_pt = getattr(_pcb, '_foreign_pad_arr_trust', False)
+                _pcb._foreign_pad_arr_trust = True
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    _pcb._foreign_pad_arr_trust = _prev_pt
             return fn(*args, **kwargs)
         _pcb_vars = vars(_pcb)
         _saved = [
@@ -2435,6 +2442,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"Loading {input_file}...")
         pcb_data = parse_kicad_pcb(input_file, guide_layer=guide_corridor_layer,
                                    keepout_layer=keepout_layer)
+        # Pads never move during batch_route; trust cached pad geometry arrays.
+        pcb_data._foreign_pad_arr_trust = True
     else:
         print("Using provided PCB data...")
     # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why not.

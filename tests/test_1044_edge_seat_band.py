@@ -207,13 +207,26 @@ def _seed_band(board, intent, td, seed='0'):
     return res, dict(g['oob_keepout_copper_refs'])
 
 
-def test_a_seed_puts_no_edge_connector_pad_in_the_band():
-    with tempfile.TemporaryDirectory() as td:
-        board, intent, _ip = band_board(td)
-        with band_gate(False):
-            _r0, off = _seed_band(board, intent, td)
+_SHARED_SEED_ON = {}
+
+
+def _get_shared_seed_on():
+    if not _SHARED_SEED_ON:
+        td = tempfile.TemporaryDirectory()
+        board, intent, ipath = band_board(td.name)
         with band_gate(True):
-            res, on = _seed_band(board, intent, td)
+            res, on = _seed_band(board, intent, td.name)
+        _SHARED_SEED_ON.update(td=td, board=board, intent=intent, ipath=ipath,
+                               res=res, on=on, seeded=os.path.join(td.name, 'seed0.kicad_pcb'))
+    return _SHARED_SEED_ON
+
+
+def test_a_seed_puts_no_edge_connector_pad_in_the_band():
+    sh = _get_shared_seed_on()
+    res, on = sh['res'], sh['on']
+    with tempfile.TemporaryDirectory() as td:
+        with band_gate(False):
+            _r0, off = _seed_band(sh['board'], sh['intent'], td)
         assert off.get('J3', 0) > 0.9, off
         assert not on, on
         note = [n for n in res['notes'] if n.startswith('edge connector J3')
@@ -286,11 +299,10 @@ def test_repair_names_the_band_and_its_real_next_move():
     through `_seat_edge`, finds every position in the band, and says so
     ONCE, at its deepest -- with the move a board rule area has (move it, or
     the connector's declaration), never the declared keep-out's `allow`."""
-    with tempfile.TemporaryDirectory() as td:
-        board, intent, _ip = band_board(td)
-        with band_gate(True):
-            res, _band = _seed_band(board, intent, td)
-        seeded = os.path.join(td, 'seed0.kicad_pcb')
+    sh = _get_shared_seed_on()
+    intent = sh['intent']
+    seeded = sh['seeded']
+    if True:
         rep = seeder.repair_placement(
             parse_kicad_pcb(seeded), seeded, intent, group_sources=SOURCES,
             clearance=CLEARANCE)
@@ -330,4 +342,6 @@ if __name__ == '__main__':
             continue
         print(f"--- {t.__name__}")
         t()
+    if 'td' in _SHARED_SEED_ON:
+        _SHARED_SEED_ON['td'].cleanup()
     print('ALL PASS')

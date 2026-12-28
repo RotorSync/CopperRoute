@@ -1906,47 +1906,60 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
         _apm = pcb_data._attach_pts_memo = (_epoch, _raw, _rk)
     attach_points = _apm[1]
 
-    chip_pads = []
-    for ref in chip_refs:
-        footprint = pcb_data.footprints[ref]
-        for pad in footprint.pads:
-            # Only include pads for nets we're tracking
-            if pad.net_id not in net_id_set:
-                continue
-            # Use first copper layer from pad's layers
-            pad_layer = None
-            for layer in pad.layers:
-                if layer.endswith('.Cu') and not layer.startswith('*'):
-                    pad_layer = layer
-                    break
-            if not pad_layer:
-                continue
-            # Skip pads that already have an escape (stub end / via in reach)
-            pts = (attach_points.get(pad.net_id)
-                   if env_knobs.PSEUDO_STUB_RETIRE else None)
-            if pts is not None and len(pts):
+    # Pre-cache static per-pad descriptors once per (min_pads, _fine_only).
+    _pmeta_memo = getattr(pcb_data, '_chip_pad_meta_memo', None)
+    if _pmeta_memo is None:
+        _pmeta_memo = pcb_data._chip_pad_meta_memo = {}
+    _pmeta = _pmeta_memo.get(_rk)
+    if _pmeta is None:
+        _pm_list = []
+        for ref in chip_refs:
+            footprint = pcb_data.footprints[ref]
+            for pad in footprint.pads:
+                pad_layer = None
+                for layer in pad.layers:
+                    if layer.endswith('.Cu') and not layer.startswith('*'):
+                        pad_layer = layer
+                        break
+                if not pad_layer:
+                    continue
                 reach = max(pad.size_x, pad.size_y) / 2.0 + 0.05
-                reach_sq = reach * reach
-                px, py = pad.global_x, pad.global_y
-                if isinstance(pts, list):
-                    if len(pts) >= 32:
-                        pts = _np.array(pts, dtype=_np.float64)
-                        attach_points[pad.net_id] = pts
+                _pm_list.append((pad.net_id, pad.global_x, pad.global_y, pad_layer, reach * reach))
+        _pmeta = _pmeta_memo[_rk] = tuple(_pm_list)
+
+    _retire_on = bool(env_knobs.PSEUDO_STUB_RETIRE)
+    _act_key = (_epoch, _rk, _retire_on)
+    _act_memo = getattr(pcb_data, '_chip_active_pads_memo', None)
+    if _act_memo is not None and _act_memo[0] == _act_key:
+        _active_pads = _act_memo[1]
+    else:
+        if not _retire_on:
+            _active_pads = [(nid, px, py, plyr) for (nid, px, py, plyr, _rsq) in _pmeta]
+        else:
+            _active_pads = []
+            for nid, px, py, plyr, reach_sq in _pmeta:
+                pts = attach_points.get(nid)
+                if pts is not None and len(pts):
+                    if isinstance(pts, list):
+                        if len(pts) >= 32:
+                            pts = _np.array(pts, dtype=_np.float64)
+                            attach_points[nid] = pts
+                            dx = pts[:, 0] - px
+                            dy = pts[:, 1] - py
+                            if bool((dx * dx + dy * dy <= reach_sq).any()):
+                                continue
+                        else:
+                            if any((ax - px) * (ax - px) + (ay - py) * (ay - py) <= reach_sq for ax, ay in pts):
+                                continue
+                    else:
                         dx = pts[:, 0] - px
                         dy = pts[:, 1] - py
                         if bool((dx * dx + dy * dy <= reach_sq).any()):
                             continue
-                    else:
-                        if any((ax - px) * (ax - px) + (ay - py) * (ay - py) <= reach_sq for ax, ay in pts):
-                            continue
-                else:
-                    dx = pts[:, 0] - px
-                    dy = pts[:, 1] - py
-                    if bool((dx * dx + dy * dy <= reach_sq).any()):
-                        continue
-            chip_pads.append((pad.global_x, pad.global_y, pad_layer))
+                _active_pads.append((nid, px, py, plyr))
+        pcb_data._chip_active_pads_memo = (_act_key, _active_pads)
 
-    return chip_pads
+    return [(px, py, plyr) for (nid, px, py, plyr) in _active_pads if nid in net_id_set]
 
 
 def find_pad_nearest_to_position(pcb_data: PCBData, net_id: int, x: float, y: float) -> Optional[Pad]:

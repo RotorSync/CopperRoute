@@ -1482,7 +1482,7 @@ class SpatialClearanceAdapter:
             if kls is None:
                 return True
             return (layer in kls or '*.Cu' in kls
-                    or (layer in ('F.Cu', 'B.Cu') and 'F&B.Cu' in kls))
+                    or (layer in ('F.Cu', 'B.Cu') and ('F&B.Cu' in kls or 'F&B' in kls)))
 
         def clears(x1, y1, x2, y2, layer, net_id, w):
             if not self.available or self._idx is None:
@@ -1509,6 +1509,12 @@ class SpatialClearanceAdapter:
                 return False
             if verdict is None:
                 return _get_fallback()(x1, y1, x2, y2, layer, net_id, w)
+
+            # Pairwise .kicad_dru HV/ISO moats (parity with pcb_modification._make_exact_segment_clearance_checker)
+            if getattr(pcb_data, '_pairwise_clearances', None):
+                from clearance_core import segment_violates_pairwise_moats as _cb_pw_bad
+                if _cb_pw_bad(pcb_data, net_id, x1, y1, x2, y2, layer, w, eps=1e-4):
+                    return False
 
             # Fast non-copper checks (holes, board edge + slots, keepouts)
             minx = x1 if x1 < x2 else x2

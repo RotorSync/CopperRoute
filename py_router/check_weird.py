@@ -667,17 +667,28 @@ def via_support_parts(v, net_segs, net_pads, net_zones, copper_layers):
     # express it: run 11 shipped a board KiCad flagged with 64 dangling
     # vias while this check reported none, because every one of them had
     # copper on exactly one end.
+    vx, vy = v.x, v.y
     by_seg = {}
     for i, s in enumerate(net_segs):
         if s.layer not in span:
             continue
-        if _pt_seg_dist(v.x, v.y, s.start_x, s.start_y,
-                        s.end_x, s.end_y) < r + s.width / 2 - 1e-6:
+        lim = r + s.width * 0.5 - 1e-6
+        sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+        if (vx < (sx if sx < ex else ex) - lim or vx > (ex if sx < ex else sx) + lim
+                or vy < (sy if sy < ey else ey) - lim or vy > (ey if sy < ey else sy) + lim):
+            continue
+        if _pt_seg_dist(vx, vy, sx, sy, ex, ey) < lim:
             by_seg[i] = s.layer
     fixed = set()
+    _pad_margin = max(r - 1e-6, COINCIDENCE_TOL)
     for p in net_pads:
         if getattr(p, 'pad_type', '') == 'np_thru_hole':
             continue  # NPTH pads have no copper
+        if not getattr(p, 'polygons', None):
+            # 0.5*(|sx|+|sy|) >= 0.5*hypot(sx,sy) bounds every rotation angle.
+            _pr = 0.5 * (abs(p.size_x or 0.0) + abs(p.size_y or 0.0)) + _pad_margin + 1e-5
+            if abs(vx - p.global_x) > _pr or abs(vy - p.global_y) > _pr:
+                continue
         if p.drill and p.drill > 0:
             on = set(span)  # plated barrel spans all copper layers
         else:

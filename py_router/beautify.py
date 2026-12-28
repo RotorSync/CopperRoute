@@ -401,7 +401,7 @@ def _seg_touches_poly(seg, poly, margin=0.0):
 
 
 def _clears_extra_foreign_exact(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
-                                clr, net_clearances=None, config=None):
+                                clr, net_clearances=None, config=None, pcb_data=None):
     """Exact clearance against segments added earlier in the same pass, honoring
     pairwise netclasses, per-layer .kicad_dru clearance, and track_clearances."""
     if not extra_foreign:
@@ -422,6 +422,9 @@ def _clears_extra_foreign_exact(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
     qmaxx = x2 if x1 < x2 else x1
     qminy = y1 if y1 < y2 else y2
     qmaxy = y2 if y1 < y2 else y1
+    _has_pw = bool(pcb_data is not None and getattr(pcb_data, '_pairwise_clearances', None))
+    if _has_pw:
+        from pairwise_clearances import pair_min_clearance as _ef_pw_min
     hw = w * 0.5
     for osg in fsegs:
         if osg.net_id == net_id:
@@ -431,6 +434,10 @@ def _clears_extra_foreign_exact(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
             f_clr = max(f_clr, tc_map.get(osg.net_id, 0.0))
         if has_lc:
             f_clr = config.layer_clearance(layer, f_clr)
+        if _has_pw:
+            _p_val = _ef_pw_min(pcb_data, net_id, osg.net_id, layer)
+            if _p_val > f_clr:
+                f_clr = _p_val
         req = f_clr + hw + (osg.width or 0.2) * 0.5
         ox1, oy1, ox2, oy2 = osg.start_x, osg.start_y, osg.end_x, osg.end_y
         if ((ox1 if ox1 > ox2 else ox2) < qminx - req
@@ -930,7 +937,7 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
         if extra_foreign:
             if not _clears_extra_foreign_exact(
                     extra_foreign, layer, net_id, x1, y1, x2, y2, w,
-                    clr, net_clearances=nc, config=config):
+                    clr, net_clearances=nc, config=config, pcb_data=pcb_data):
                 return False
         return True
 

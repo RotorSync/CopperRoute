@@ -2320,6 +2320,61 @@ def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
         for j in excluded_vias:
             excl.update(vpids.get(j, ()))
     if not return_uf:
+        # Fast reusable Rust ConnGraphFast evaluator when graph edges are trusted immutable
+        # (StrictRemovalModel / via_reduce call this 100k+ times on the same graph).
+        if graph.get('_edges_immutable', False):
+            _cg_eval = graph.get('_rust_conn_eval')
+            if _cg_eval is None:
+                try:
+                    from routing_utils import _kernels as _get_k_cg
+                    _kmod_cg = _get_k_cg()
+                    _cg_cls = getattr(_kmod_cg, 'ConnGraphFast', None) if _kmod_cg is not None else None
+                except Exception:
+                    _cg_cls = None
+                if _cg_cls is not None:
+                    _np_cg = graph.get('num_points')
+                    _edges_cg = graph['edges']
+                    _pids_cg = graph['pad_ids']
+                    _nseg_cg = graph.get('num_segments', 0)
+                    if (_np_cg is not None and 0 <= _np_cg <= max(65536, 4 * (len(_edges_cg) + len(_pids_cg) + _nseg_cg + 1))):
+                        try:
+                            _vr_cg = list((graph.get('via_index_repr') or {}).items())
+                            _vp_cg = [(int(k), list(v)) for k, v in (graph.get('via_point_ids') or {}).items()]
+                            _cg_eval = _cg_cls(int(_np_cg), _edges_cg, _pids_cg, _vr_cg, _vp_cg, int(_nseg_cg))
+                        except Exception:
+                            _cg_eval = False
+                    else:
+                        _cg_eval = False
+                else:
+                    _cg_eval = False
+                graph['_rust_conn_eval'] = _cg_eval
+            if _cg_eval:
+                _n_pad_c, _n_cu_c, _disc_idxs = _cg_eval.eval(
+                    list(excluded) if excluded else [],
+                    list(excluded_vias) if excluded_vias else [],
+                )
+                if not _disc_idxs:
+                    return {
+                        'connected': _n_pad_c <= 1,
+                        'num_components': _n_pad_c,
+                        'disconnected_pads': [],
+                        'num_copper_components': _n_cu_c,
+                    }
+                pad_locations = graph['pad_locations']
+                disconnected = []
+                seen_pads = set()
+                for _di in _disc_idxs:
+                    loc = pad_locations[_di]
+                    pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+                    if pad_key not in seen_pads:
+                        seen_pads.add(pad_key)
+                        disconnected.append(loc)
+                return {
+                    'connected': _n_pad_c <= 1,
+                    'num_components': _n_pad_c,
+                    'disconnected_pads': disconnected,
+                    'num_copper_components': _n_cu_c,
+                }
         component_labels = None
         np_mod = None
         _get_kernels = None

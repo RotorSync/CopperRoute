@@ -745,8 +745,24 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     # R2-2: honor the moving net's OWN netclass clearance as the floor, not just
     # foreign nets' excess over global clearance (fixes Wide 0.40mm net moving
     # within 0.35mm of a Default 0.20mm via on flat_hierarchy).
+    from obstacle_map import resolve_hole_clearance as _pf_res_hclr
     eff = max(clearance, net_clearances.get(net_id, clearance)) if net_clearances else clearance
-    npth_clr = max(eff, NPTH_TO_TRACK_CLEARANCE)
+    npth_clr = max(eff, NPTH_TO_TRACK_CLEARANCE, _pf_res_hclr(pcb_data, None))
+    if getattr(pcb_data, '_pairwise_clearances', None):
+        from clearance_core import segment_violates_pairwise_moats as _pf_pw_bad
+        if _pf_pw_bad(pcb_data, net_id, x1, y1, x2, y2, layer, w, eps=1e-4):
+            return False
+    if getattr(pcb_data, '_net_keepouts', None):
+        from clearance_core import segment_violates_rule_area_keepouts as _pf_ko_bad
+        _pf_cfg = type('_PFClr', (), {
+            'clearance': eff,
+            'net_clearances': net_clearances,
+            'keepout_enabled': False,
+            'obstacle_clearance': staticmethod(lambda _nid: max(eff, (net_clearances or {}).get(_nid, eff))),
+            'layer_clearance': staticmethod(lambda _l, _b: _b),
+        })()
+        if _pf_ko_bad(pcb_data, _pf_cfg, net_id, x1, y1, x2, y2, layer, w, eps=1e-4):
+            return False
     win = _scan_window(pcb_data, eff + w / 2.0)
     if field is not None:
         from clearance_field import field_lower_bound
@@ -1127,11 +1143,11 @@ def _is_protected_seg(s, readonly_seg_ids=None):
 
 
 def _clears_extra_foreign(extra_foreign, layer, net_id, x1, y1, x2, y2, w,
-                          clr, net_clearances=None, config=None):
+                          clr, net_clearances=None, config=None, pcb_data=None):
     from beautify import _clears_extra_foreign_exact
     return _clears_extra_foreign_exact(
         extra_foreign, layer, net_id, x1, y1, x2, y2, w,
-        clr, net_clearances=net_clearances, config=config)
+        clr, net_clearances=net_clearances, config=config, pcb_data=pcb_data)
 
 
 
@@ -3428,7 +3444,8 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                             if not _clears_extra_foreign(
                                     extra_foreign, layer, nid,
                                     ns.start_x, ns.start_y, ns.end_x, ns.end_y,
-                                    ns.width, _c_tier, net_clearances=_nc_tier, config=config):
+                                    ns.width, _c_tier, net_clearances=_nc_tier, config=config,
+                                    pcb_data=pcb_data):
                                 ok = False
                                 break
                         if not ok:

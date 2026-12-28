@@ -2157,6 +2157,9 @@ def sync_pristine_window_map_incremental(
         if not (_env_small is not None and _r == 1)
     )
 
+    if (removed_segs or removed_vias) and _active_rungs and not via_rungs_unnormalized:
+        return None
+
     if removed_segs:
         sk = pristine_map.unstamp_segments_direct(
             removed_segs, [excluded_nid], lyrs, res_ws, trk_ws,
@@ -2189,8 +2192,6 @@ def sync_pristine_window_map_incremental(
                 gstep, float(GRID_TIE_EPS), False, seg_clip, _r):
                 return None
 
-    if (removed_segs or removed_vias) and _active_rungs and not via_rungs_unnormalized:
-        return None
     if removed_vias:
         rem_foreign = [v for v in removed_vias if v.net_id != excluded_nid]
         if rem_foreign:
