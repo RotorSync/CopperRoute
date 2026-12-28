@@ -3228,6 +3228,7 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                         config, max_search_radius=1.5,
                         via_size=config.via_size,
                         via_drill=config.via_drill,
+                        same_net_pad_clearance=config.same_net_pad_clearance,
                         verbose=False, fine_for_all=True)
                 except Exception:
                     _tr = None

@@ -98,9 +98,12 @@ def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
         if ast is None:
             continue
         ua, ub = _ast_sides(ast)
-        if not (ua and ub):
+        if not (ua or ub):
             continue
         # Factor top-level && conjuncts into A-only, B-only, and global predicates.
+        # Also handle single-sided rules (e.g. A.hasNetclass('HV_MAINS') or
+        # A.NetName == '*ISO1*'): in KiCad DRC a single-sided clearance rule binds
+        # every matching net against all other nets (GitHub #7).
         conjuncts = _split_and_conjuncts(ast)
         a_parts, b_parts, g_parts, mixed = [], [], [], False
         for c in conjuncts:
@@ -114,10 +117,10 @@ def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
                 b_parts.append(c)
             else:
                 g_parts.append(c)
-        if mixed or not a_parts or not b_parts:
+        if mixed or (not a_parts and not b_parts):
             continue
-        pred_a = _make_and(g_parts + a_parts)
-        pred_b = _make_and(g_parts + b_parts)
+        pred_a = _make_and(g_parts + a_parts) if a_parts else None
+        pred_b = _make_and(g_parts + b_parts) if b_parts else None
         rule_layers = rule.layers_for(copper)
         rule_layers = list(copper) if rule_layers is None else list(rule_layers)
         if not rule_layers:
@@ -130,9 +133,9 @@ def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
             for nid in nids:
                 item_a = rules.item_for_net(nid, 'track', sample_layer)
                 item_b = rules.item_for_net(nid, 'track', sample_layer)
-                if bool(_eval(pred_a, item_a, None, sample_layer)):
+                if pred_a is None or bool(_eval(pred_a, item_a, None, sample_layer)):
                     group_a.add(nid)
-                if bool(_eval(pred_b, None, item_b, sample_layer)):
+                if pred_b is None or bool(_eval(pred_b, None, item_b, sample_layer)):
                     group_b.add(nid)
         except Unsupported:
             continue

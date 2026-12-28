@@ -254,14 +254,22 @@ def _rule_layers(rule, copper_layers, notes) -> Optional[List[str]]:
                 return None  # non-copper / wildcard layer clause: out of subset
         elif item[0] == "condition" and len(item) >= 2:
             expr = item[1]
-            # Only onLayer terms joined by ||: strip every onLayer term and the
-            # join operators; anything left means the expression carries other
-            # predicates (netclass, area, ...) we must not guess at.
+            # Pure onLayer terms joined by ||, OR pure Track-type predicates
+            # (e.g. Outer_Cu_Track_Clearance: "A.Type == 'Track' || B.Type == 'Track'"
+            # paired with a copper (layer outer/inner/X.Cu) clause; GitHub #7).
             found = _ONLAYER.findall(expr)
             residue = _ONLAYER.sub("", expr).replace("||", "").strip()
-            if residue or not found:
-                return None
-            cond_set = [l for l in found if l in copper_layers]
+            if not residue and found:
+                cond_set = [l for l in found if l in copper_layers]
+            else:
+                t_stripped = _TRACK_TYPE.sub("", _ONLAYER.sub("", expr))
+                t_stripped = re.sub(r"[()|&\s]+", "", t_stripped)
+                has_track = bool(_TRACK_TYPE.search(expr))
+                if has_track and not t_stripped and (found or clause_set is not None):
+                    if found:
+                        cond_set = [l for l in found if l in copper_layers]
+                else:
+                    return None
     if clause_set is not None and cond_set is not None:
         return [l for l in clause_set if l in cond_set]
     if clause_set is not None:
@@ -782,9 +790,21 @@ def install_layer_clearances(config, layer_clearances, input_file, pcb_data=None
     # several configs for the same board and would repeat it.
     _key = (os.path.abspath(input_file) if input_file else "",
             tuple(sorted(lmap.items())))
+    _pw_handled = {
+        m.get('rule') for m in (getattr(getattr(config, 'rules', None),
+                                        'pairwise_clearances', None) or ())
+        if isinstance(m, dict) and m.get('rule')
+    }
     if _key not in _ANNOUNCED:
         _ANNOUNCED.add(_key)
         for note in notes:
+            _m_rn = re.match(r"rule '([^']+)':", note)
+            if (_m_rn and _m_rn.group(1) in _pw_handled
+                    and "skipped, KiCad will still enforce it" in note):
+                note = note.replace(
+                    "skipped, KiCad will still enforce it",
+                    "enforced by pairwise clearance rules",
+                )
             print(f"  .kicad_dru: {note}")
         if lmap:
             vals = ", ".join(f"{l}:{v:g}" for l, v in sorted(lmap.items()))

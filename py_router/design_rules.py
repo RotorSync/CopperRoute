@@ -761,6 +761,9 @@ def _cmp_strings(lhs_node, lv: str, rv: str) -> bool:
     if prop == 'layer':
         # KiCad accepts wildcards in layer names ('*.Cu').
         return fnmatch.fnmatchcase(lv, rv) if any(ch in rv for ch in '*?[') else lv == rv
+    if prop in ('netname', 'net'):
+        # KiCad uses wxString::Matches ('*' and '?' wildcards) on NetName / Net (GitHub #7).
+        return _wx_matches(rv, lv) if ('*' in rv or '?' in rv) else lv == rv
     return lv == rv
 
 

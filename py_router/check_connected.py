@@ -1059,28 +1059,54 @@ def _check_net_connectivity_rust(
         copper_reaches_pad_hole = None
 
     _pc_cache = pcb_data.__dict__.setdefault('_conn_pad_pack_cache', {}) if pcb_data is not None else _MOD_CONN_PAD_PACK_CACHE
-    _pads_sig = (
-        net_id, tuple(all_copper_layers), bool(unflashed_hole_only),
-        tuple(
-            (p.global_x, p.global_y, p.size_x, p.size_y,
-             getattr(p, 'shape', 'rect'),
-             getattr(p, 'pad_type', ''),
-             getattr(p, 'rect_rotation', 0.0) or 0.0,
-             getattr(p, 'drill', 0.0) or 0.0,
-             getattr(p, 'drill_w', 0.0) or 0.0,
-             getattr(p, 'drill_h', 0.0) or 0.0,
-             getattr(p, 'drill_offset_x', 0.0) or 0.0,
-             getattr(p, 'drill_offset_y', 0.0) or 0.0,
-             getattr(p, 'roundrect_rratio', 0.0) or 0.0,
-             getattr(p, 'unconnected_layer_mode', 'keep_all'),
-             p.component_ref,
-             tuple(p.layers) if p.layers else (),
-             bool(getattr(p, 'polygons', None)),
-             bool(getattr(p, 'trapezoid_layer_specs', None)),
-             bool(getattr(p, 'trapezoid_polygons', None)))
-            for p in pads
-        ),
-    )
+    # Fast pad signature: avoid 13x getattr() + tuple(p.layers) per pad on every
+    # check_net_connectivity call (18k+ calls on large boards), while still
+    # reading live pose/geometry attributes directly so any pad move or edit
+    # invalidates immediately.
+    _pad_sigs = []
+    _pad_sigs_append = _pad_sigs.append
+    for p in pads:
+        if type(p) is Pad:
+            _ps = getattr(p, '_conn_pad_static_sig', None)
+            if _ps is None:
+                _ps = (
+                    getattr(p, 'shape', 'rect'),
+                    getattr(p, 'pad_type', ''),
+                    getattr(p, 'drill', 0.0) or 0.0,
+                    getattr(p, 'drill_w', 0.0) or 0.0,
+                    getattr(p, 'drill_h', 0.0) or 0.0,
+                    getattr(p, 'drill_offset_x', 0.0) or 0.0,
+                    getattr(p, 'drill_offset_y', 0.0) or 0.0,
+                    getattr(p, 'roundrect_rratio', 0.0) or 0.0,
+                    getattr(p, 'unconnected_layer_mode', 'keep_all'),
+                    p.component_ref,
+                    tuple(p.layers) if p.layers else (),
+                    bool(getattr(p, 'polygons', None)),
+                    bool(getattr(p, 'trapezoid_layer_specs', None)),
+                    bool(getattr(p, 'trapezoid_polygons', None)),
+                )
+                p._conn_pad_static_sig = _ps
+            _pad_sigs_append((p.global_x, p.global_y, p.size_x, p.size_y, p.rect_rotation or 0.0, _ps))
+        else:
+            _pad_sigs_append((
+                p.global_x, p.global_y, p.size_x, p.size_y,
+                getattr(p, 'shape', 'rect'),
+                getattr(p, 'pad_type', ''),
+                getattr(p, 'rect_rotation', 0.0) or 0.0,
+                getattr(p, 'drill', 0.0) or 0.0,
+                getattr(p, 'drill_w', 0.0) or 0.0,
+                getattr(p, 'drill_h', 0.0) or 0.0,
+                getattr(p, 'drill_offset_x', 0.0) or 0.0,
+                getattr(p, 'drill_offset_y', 0.0) or 0.0,
+                getattr(p, 'roundrect_rratio', 0.0) or 0.0,
+                getattr(p, 'unconnected_layer_mode', 'keep_all'),
+                p.component_ref,
+                tuple(p.layers) if p.layers else (),
+                bool(getattr(p, 'polygons', None)),
+                bool(getattr(p, 'trapezoid_layer_specs', None)),
+                bool(getattr(p, 'trapezoid_polygons', None)),
+            ))
+    _pads_sig = (net_id, tuple(all_copper_layers), bool(unflashed_hole_only), tuple(_pad_sigs))
     _cached = _pc_cache.get(_pads_sig) if _pc_cache is not None else None
     if _cached is None:
         _rel_pid = 0

@@ -272,6 +272,48 @@ impl DenseTileDir {
     }
 }
 
+/// Inclusive 16x16 tile window for `GridObstacleMap::clone_window`.
+#[derive(Clone, Copy)]
+struct Window16 {
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+}
+
+impl Window16 {
+    #[inline]
+    fn contains(self, tx: i32, ty: i32) -> bool {
+        tx >= self.tx0 && tx <= self.tx1 && ty >= self.ty0 && ty <= self.ty1
+    }
+
+    #[inline]
+    fn visit(
+        self,
+        dir: &DenseTileDir,
+        coords: &[(i32, i32)],
+        mut f: impl FnMut(i32, i32, usize),
+    ) {
+        let w = self.tx1 as i64 - self.tx0 as i64 + 1;
+        let h = self.ty1 as i64 - self.ty0 as i64 + 1;
+        if w * h <= coords.len() as i64 {
+            for ty in self.ty0..=self.ty1 {
+                for tx in self.tx0..=self.tx1 {
+                    if let Some(i) = dir.get(tx, ty) {
+                        f(tx, ty, i as usize);
+                    }
+                }
+            }
+        } else {
+            for (i, &(tx, ty)) in coords.iter().enumerate() {
+                if self.contains(tx, ty) {
+                    f(tx, ty, i);
+                }
+            }
+        }
+    }
+}
+
 /// 16x16 tiled i32 map for proximity/attraction fields (1 KB/tile, contiguous
 /// storage, dense tile directory + 1-entry hot tile cache). Replaces giant
 /// FxHashMap<u64, i32> on the A* hot path while keeping sparse memory small
@@ -297,6 +339,26 @@ impl Default for TiledI32Map {
 }
 
 impl TiledI32Map {
+    fn clone_window(&self, w: Window16) -> Self {
+        let mut out = Self::new();
+        if self.count == 0 {
+            return out;
+        }
+        w.visit(&self.dir, &self.tile_coords, |tx, ty, i| {
+            let tile = &self.tiles[i];
+            let n = tile.iter().filter(|&&v| v != 0).count();
+            if n == 0 {
+                return;
+            }
+            let idx = out.tiles.len() as u32;
+            out.tiles.push(*tile);
+            out.tile_coords.push((tx, ty));
+            out.dir.insert(tx, ty, idx);
+            out.count += n;
+        });
+        out
+    }
+
     pub fn new() -> Self {
         Self {
             tiles: Vec::new(),
@@ -526,6 +588,34 @@ impl Default for TiledRefCount {
 }
 
 impl TiledRefCount {
+    fn clone_window(&self, w: Window16) -> Self {
+        let mut out = Self::new();
+        if self.count == 0 {
+            return out;
+        }
+        w.visit(&self.dir, &self.tile_coords, |tx, ty, i| {
+            let tile = &self.tiles[i];
+            let n: usize = tile.col_mask.iter().map(|m| m.count_ones() as usize).sum();
+            if n == 0 {
+                return;
+            }
+            let idx = out.tiles.len() as u32;
+            out.tiles.push(tile.clone());
+            out.tile_coords.push((tx, ty));
+            out.dir.insert(tx, ty, idx);
+            out.count += n;
+        });
+        if !self.overflow_counts.is_empty() {
+            for (&key, &count) in &self.overflow_counts {
+                let (gx, gy) = unpack_xy(key);
+                if w.contains(gx >> 4, gy >> 4) {
+                    out.overflow_counts.insert(key, count);
+                }
+            }
+        }
+        out
+    }
+
     /// Extract a 64x64 bitmask tile at 64-tile coords `(tx, ty)` (covering
     /// `[tx*64 .. tx*64+64) x [ty*64 .. ty*64+64)`) from the 16x16 refcount tiles.
     pub(crate) fn extract_64x64_tile(&self, tx: i32, ty: i32) -> [u64; 64] {
@@ -1522,6 +1612,59 @@ const BITMAP_GROW_MARGIN: i32 = 128;
 const BITMAP_MAX_CELLS: i64 = 1 << 26;
 
 impl BlockedBitmap {
+    fn clone_window(&self, w: Window16) -> Self {
+        let mut out = Self::new(self.num_layers);
+        let x0 = w.tx0 << 4;
+        let y0 = w.ty0 << 4;
+        let x1 = (w.tx1 << 4) | 15;
+        let y1 = (w.ty1 << 4) | 15;
+
+        if self.width > 0 {
+            let sx1 = (self.min_x as i64 + self.width as i64 - 1) as i32;
+            let sy1 = (self.min_y as i64 + self.height as i64 - 1) as i32;
+            let a = x0.max(self.min_x);
+            let b = x1.min(sx1);
+            let c = y0.max(self.min_y);
+            let d = y1.min(sy1);
+
+            if a <= b && c <= d {
+                out.min_x = a & !63;
+                out.min_y = c;
+                out.width = ((b | 63) as i64 - out.min_x as i64 + 1) as i32;
+                out.height = (d as i64 - c as i64 + 1) as i32;
+                out.row_words = out.width as usize >> 6;
+                out.words_per_layer = out.row_words * out.height as usize;
+
+                let rw = out.row_words;
+                let xoff = ((out.min_x as i64 - self.min_x as i64) >> 6) as usize;
+                let yoff = (c as i64 - self.min_y as i64) as usize;
+                let first_mask = !0u64 << (a & 63);
+                let last_mask = !0u64 >> (63 - (b & 63));
+
+                out.bits.resize(out.words_per_layer * self.num_layers, 0);
+                for l in 0..self.num_layers {
+                    for row in 0..out.height as usize {
+                        let src = l * self.words_per_layer + (row + yoff) * self.row_words + xoff;
+                        let dst = l * out.words_per_layer + row * rw;
+                        out.bits[dst..dst + rw].copy_from_slice(&self.bits[src..src + rw]);
+                        out.bits[dst] &= first_mask;
+                        out.bits[dst + rw - 1] &= last_mask;
+                    }
+                }
+            }
+        }
+
+        for (l, overflow) in self.overflow.iter().enumerate() {
+            for &key in overflow {
+                let (gx, gy) = unpack_xy(key);
+                if w.contains(gx >> 4, gy >> 4) {
+                    out.set_fast(gx, gy, l);
+                }
+            }
+        }
+        out
+    }
+
     fn new(num_layers: usize) -> Self {
         Self {
             min_x: 0,
@@ -2201,6 +2344,9 @@ pub struct GridObstacleMap {
     /// one refcounted tiled map per rung, rung r stored at index r-1 (rung 0 is
     /// `blocked_vias`).
     pub blocked_vias_rungs: Vec<TiledRefCount>,
+    /// True for rung index `i` when a windowed clone dropped occupied cells outside
+    /// its retained rectangle, preserving rung selection when local occupancy is 0.
+    rung_has_outside: Vec<bool>,
     /// Stub proximity costs: (gx, gy) -> cost (16x16 tiled)
     pub stub_proximity: TiledI32Map,
     /// Layer-specific proximity costs (per-net overlay / delta, 16x16 tiled)
@@ -2257,6 +2403,7 @@ impl GridObstacleMap {
             static_via_bitmap: Arc::new(BlockedBitmap::new(1)),
             blocked_vias: TiledRefCount::new(),
             blocked_vias_rungs: Vec::new(),
+            rung_has_outside: Vec::new(),
             stub_proximity: TiledI32Map::new(),
             layer_proximity_costs: (0..num_layers).map(|_| TiledI32Map::new()).collect(),
             base_layer_proximity: None,
@@ -2360,6 +2507,7 @@ impl GridObstacleMap {
             static_via_bitmap: Arc::clone(&self.static_via_bitmap),
             blocked_vias: self.blocked_vias.clone(),
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
+            rung_has_outside: self.rung_has_outside.clone(),
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
@@ -2392,6 +2540,7 @@ impl GridObstacleMap {
             static_via_bitmap: Arc::clone(&self.static_via_bitmap),
             blocked_vias: self.blocked_vias.clone(),
             blocked_vias_rungs: self.blocked_vias_rungs.clone(),
+            rung_has_outside: self.rung_has_outside.clone(),
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
@@ -2404,6 +2553,65 @@ impl GridObstacleMap {
             source_target_cells: (0..self.num_layers).map(|_| FxHashSet::default()).collect(),
             cross_layer_tracks: self.cross_layer_tracks.clone(),
             attraction_field: self.attraction_field.clone(),
+            endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
+            endpoint_exempt_radius: self.endpoint_exempt_radius,
+            free_via_positions: self.free_via_positions.clone(),
+            obs_id: next_obs_id(),
+            mutation_rev: 0,
+        }
+    }
+
+    /// Fast tile-cropped clone covering `[min_gx..=max_gx] x [min_gy..=max_gy]`
+    /// (rounded outward to 16x16 tile boundaries). Copies only overlapping tiles
+    /// of dynamic maps and masks `blocked_bitmap` to the exact same retained box.
+    pub fn clone_window(&self, min_gx: i32, min_gy: i32, max_gx: i32, max_gy: i32) -> Self {
+        if min_gx > max_gx || min_gy > max_gy {
+            return Self::new(self.num_layers);
+        }
+        let w = Window16 {
+            tx0: min_gx >> 4,
+            ty0: min_gy >> 4,
+            tx1: max_gx >> 4,
+            ty1: max_gy >> 4,
+        };
+        let blocked_vias_rungs: Vec<TiledRefCount> = self
+            .blocked_vias_rungs
+            .iter()
+            .map(|m| m.clone_window(w))
+            .collect();
+        let rung_has_outside: Vec<bool> = self
+            .blocked_vias_rungs
+            .iter()
+            .zip(&blocked_vias_rungs)
+            .enumerate()
+            .map(|(i, (src, dst))| {
+                self.rung_has_outside.get(i).copied().unwrap_or(false) || src.len() > dst.len()
+            })
+            .collect();
+        Self {
+            blocked_cells: self.blocked_cells.iter().map(|m| m.clone_window(w)).collect(),
+            blocked_bitmap: self.blocked_bitmap.clone_window(w),
+            static_blocked_bitmap: Arc::clone(&self.static_blocked_bitmap),
+            static_via_bitmap: Arc::clone(&self.static_via_bitmap),
+            blocked_vias: self.blocked_vias.clone_window(w),
+            blocked_vias_rungs,
+            rung_has_outside,
+            stub_proximity: self.stub_proximity.clone_window(w),
+            layer_proximity_costs: self
+                .layer_proximity_costs
+                .iter()
+                .map(|m| m.clone_window(w))
+                .collect(),
+            base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
+            bga_ball_exempt_net: 0,
+            num_layers: self.num_layers,
+            bga_zones: self.bga_zones.clone(),
+            bga_proximity_radius: self.bga_proximity_radius,
+            allowed_cells: self.allowed_cells.clone(),
+            source_target_cells: (0..self.num_layers).map(|_| FxHashSet::default()).collect(),
+            cross_layer_tracks: self.cross_layer_tracks.clone(),
+            attraction_field: self.attraction_field.iter().map(|m| m.clone_window(w)).collect(),
             endpoint_exempt_positions: self.endpoint_exempt_positions.clone(),
             endpoint_exempt_radius: self.endpoint_exempt_radius,
             free_via_positions: self.free_via_positions.clone(),
@@ -2836,28 +3044,18 @@ impl GridObstacleMap {
     /// #568 / #530: rung-aware via legality.
     #[inline]
     pub fn is_via_blocked_rung(&self, gx: i32, gy: i32, rung: usize) -> bool {
-        if rung >= 1 {
-            if let Some(m) = self.blocked_vias_rungs.get(rung - 1) {
-                if !m.is_empty() {
-                    if m.is_set(gx, gy) {
-                        return true;
-                    }
-                    if self.static_via_bitmap.test(gx, gy, 0) {
-                        return true;
-                    }
-                    if !self.bga_zones.is_empty() {
-                        let key = pack_xy(gx, gy);
-                        for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
-                            if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
-                                return !self.allowed_cells.contains(&key);
-                            }
-                        }
-                    }
-                    return false;
+        if self.active_via_mask(rung).is_set(gx, gy) || self.static_via_bitmap.test(gx, gy, 0) {
+            return true;
+        }
+        if !self.bga_zones.is_empty() {
+            let key = pack_xy(gx, gy);
+            for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
+                if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
+                    return !self.allowed_cells.contains(&key);
                 }
             }
         }
-        self.is_via_blocked(gx, gy)
+        false
     }
 
     /// Batch add blocked cells from numpy array (shape: N x 3, columns: gx, gy, layer)
@@ -6232,6 +6430,18 @@ impl GridObstacleMap {
 // #[pymethods] block: pyo3 wraps every method in that block for Python, and a
 // method returning `&mut FxHashMap` cannot be wrapped.
 impl GridObstacleMap {
+    #[inline]
+    fn active_via_mask(&self, rung: usize) -> &TiledRefCount {
+        if let Some(i) = rung.checked_sub(1) {
+            if let Some(m) = self.blocked_vias_rungs.get(i) {
+                if !m.is_empty() || self.rung_has_outside.get(i).copied().unwrap_or(false) {
+                    return m;
+                }
+            }
+        }
+        &self.blocked_vias
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stamp_segments_direct_impl(
         &mut self,
@@ -7599,6 +7809,25 @@ impl DilatedObstacleView {
     }
 
     #[inline]
+    fn reachability_rows(
+        &mut self,
+        obs: &GridObstacleMap,
+        tx: i32,
+        ty: i32,
+        layer: usize,
+        r: f64,
+    ) -> &[u64; 64] {
+        if r > 0.0 && r.is_finite() && r <= 32.0 {
+            let s = self.get_stencil_idx(r);
+            let i = self.get_or_build_dilated_tile(obs, tx, ty, layer, s) as usize;
+            &self.dil_tiles[i]
+        } else {
+            let i = self.get_or_build_raw_tile(obs, tx, ty, layer) as usize;
+            &self.raw_tiles[i]
+        }
+    }
+
+    #[inline]
     fn point_blocked_r(&mut self, obs: &GridObstacleMap, gx: i32, gy: i32, layer: usize, stencil_idx: usize) -> bool {
         let idx = self.get_or_build_dilated_tile(obs, gx >> 6, gy >> 6, layer, stencil_idx);
         (self.dil_tiles[idx as usize][(gy & 63) as usize] >> (gx & 63)) & 1 != 0
@@ -8282,14 +8511,22 @@ impl GridObstacleMap {
         targets: &[(i32, i32, u8)],
         forbidden_layers_mask: u64,
         via_rung: usize,
+        layer_margins: &[f64],
     ) -> BitsetReachability {
         use std::collections::VecDeque;
 
-        const MAX_TILES_PER_SIDE: usize = 1024;
-        const MAX_TILE_POPS: usize = 16_384;
+        const MAX_TILES_PER_SIDE: usize = 4096;
+        const MAX_TILE_POPS: usize = 65_536;
+        const MAX_VIEW_TILES: usize = 32_768;
         const MAX_PERIM_BLOCKED: usize = 512;
 
-        if sources.is_empty() || targets.is_empty() || self.num_layers == 0 || self.num_layers > 64 {
+        if sources.is_empty()
+            || targets.is_empty()
+            || self.num_layers == 0
+            || self.num_layers > 64
+            || layer_margins.len() != self.num_layers
+            || layer_margins.iter().any(|&r| r > 0.0 && (!r.is_finite() || r > 32.0))
+        {
             return BitsetReachability::Unknown;
         }
 
@@ -8314,14 +8551,7 @@ impl GridObstacleMap {
                 .push(((vx & 63) as u8, (vy & 63) as u8));
         }
 
-        let active_via_mask: &TiledRefCount = if via_rung >= 1 {
-            match self.blocked_vias_rungs.get(via_rung - 1) {
-                Some(m) if !m.is_empty() => m,
-                _ => &self.blocked_vias,
-            }
-        } else {
-            &self.blocked_vias
-        };
+        let active_via_mask: &TiledRefCount = self.active_via_mask(via_rung);
 
         let static_via_ovf_bb: Option<(i32, i32, i32, i32)> = {
             let mut ob: Option<(i32, i32, i32, i32)> = None;
@@ -8440,7 +8670,8 @@ impl GridObstacleMap {
             if ((forbidden_layers_mask >> l) & 1) != 0 {
                 continue;
             }
-            if view.is_raw_blocked(self, gx, gy, l as usize) {
+            let t_rows = view.reachability_rows(self, tx, ty, l as usize, layer_margins[l as usize]);
+            if (t_rows[ly] & bit) != 0 {
                 continue;
             }
             let entry = bwd_tiles.entry(k).or_insert([0u64; 64]);
@@ -8464,6 +8695,8 @@ impl GridObstacleMap {
             if pops >= MAX_TILE_POPS
                 || fwd_tiles.len() > MAX_TILES_PER_SIDE
                 || bwd_tiles.len() > MAX_TILES_PER_SIDE
+                || view.raw_tiles.len() + view.dil_tiles.len() > MAX_VIEW_TILES
+                || via_cache.len() > MAX_VIEW_TILES
             {
                 return BitsetReachability::Unknown;
             }
@@ -8485,10 +8718,10 @@ impl GridObstacleMap {
             let passable = if layer_forb {
                 [0u64; 64]
             } else {
-                let ridx = view.get_or_build_raw_tile(self, tx, ty, l as usize) as usize;
+                let rows = view.reachability_rows(self, tx, ty, l as usize, layer_margins[l as usize]);
                 let mut p = [0u64; 64];
                 for y in 0..64 {
-                    p[y] = !view.raw_tiles[ridx][y];
+                    p[y] = !rows[y];
                 }
                 p
             };
@@ -8552,7 +8785,7 @@ impl GridObstacleMap {
                         }
                     }
                 }
-                let ridx = view.get_or_build_raw_tile(self, ntx, nty, nl as usize) as usize;
+                let rows = *view.reachability_rows(self, ntx, nty, nl as usize, layer_margins[nl as usize]);
                 let mut masked = [0u64; 64];
                 let mut any = false;
                 let (border_buf, border_seen) = if expand_fwd {
@@ -8563,7 +8796,7 @@ impl GridObstacleMap {
                 let base_nx = ntx << 6;
                 let base_ny = nty << 6;
                 for y in 0..64 {
-                    let raw = view.raw_tiles[ridx][y];
+                    let raw = rows[y];
                     let m = inject[y] & !raw;
                     masked[y] = m;
                     if m != 0 {
@@ -8743,7 +8976,7 @@ impl GridObstacleMap {
         }
         let mut keys: Vec<u64> = exhausted_tiles.keys().copied().collect();
         keys.sort_unstable();
-        let mut done_perim = false;
+        let mut done_perim = perim.len() >= MAX_PERIM_BLOCKED;
         for tk in keys {
             if done_perim {
                 break;
@@ -8758,11 +8991,11 @@ impl GridObstacleMap {
             let ty = (raw_ty << 4) >> 4;
             let cur = &exhausted_tiles[&tk];
             let dil = dilate_64x64_8conn(cur);
-            let ridx = view.get_or_build_raw_tile(self, tx, ty, l as usize) as usize;
+            let rows = *view.reachability_rows(self, tx, ty, l as usize, layer_margins[l as usize]);
             let base_x = tx << 6;
             let base_y = ty << 6;
             for y in 0..64 {
-                let mut wall = dil[y] & view.raw_tiles[ridx][y];
+                let mut wall = dil[y] & rows[y];
                 while wall != 0 {
                     let lx = wall.trailing_zeros() as i32;
                     wall &= wall - 1;

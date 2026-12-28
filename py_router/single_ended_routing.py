@@ -4875,6 +4875,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 replace(config, via_size=vd, via_drill=dr,
                         board_edge_clearance=_edge_eff),
                 max_search_radius=_radius, via_size=vd, via_drill=dr,
+                same_net_pad_clearance=config.same_net_pad_clearance,
                 extra_vias=inflight_vias, extra_segments=inflight_segments,
                 try_default=False, fine_for_all=True,
                 distant_trace_radius=0.0, disable_reuse=True,
@@ -5190,19 +5191,71 @@ def _net_pads_near(pcb_data, net_id, cells, coord):
     nearest-first. The via-in-pad second rung iterates these: the closest pad
     (e.g. a cap pad crowded by its neighbours) may refuse a via while another
     endpoint pad of the same side (ottercast C69.1) accepts one."""
+    if not cells:
+        return []
+    raw_pads = pcb_data.pads_by_net.get(net_id)
+    if not raw_pads:
+        return []
+    smd_pads = [
+        (p, p.global_x, p.global_y, p.size_x * 0.5 + 0.05, p.size_y * 0.5 + 0.05)
+        for p in raw_pads if not getattr(p, 'drill', 0)
+    ]
+    if not smd_pads:
+        return []
+    step = coord.grid_step
+    inv_step = 1.0 / step
+    uniq_xy = {(c[0], c[1]) for c in cells}
     found = {}
-    for cell in cells:
-        x, y = coord.to_float(cell[0], cell[1])
-        for p in pcb_data.pads_by_net.get(net_id, []):
-            if getattr(p, 'drill', 0):
+    if len(uniq_xy) * len(smd_pads) <= 512:
+        for gx, gy in uniq_xy:
+            x = gx * step
+            y = gy * step
+            for p, px, py, hx, hy in smd_pads:
+                dx = abs(px - x)
+                if dx <= hx:
+                    dy = abs(py - y)
+                    if dy <= hy:
+                        d = dx + dy
+                        pid = id(p)
+                        prev = found.get(pid)
+                        if prev is None or d < prev[0]:
+                            found[pid] = (d, p)
+    else:
+        import math as _m_npn
+        for p, px, py, hx, hy in smd_pads:
+            gx0 = _m_npn.ceil((px - hx) * inv_step - 1e-12)
+            gx1 = _m_npn.floor((px + hx) * inv_step + 1e-12)
+            gy0 = _m_npn.ceil((py - hy) * inv_step - 1e-12)
+            gy1 = _m_npn.floor((py + hy) * inv_step + 1e-12)
+            if gx0 > gx1 or gy0 > gy1:
                 continue
-            if (abs(p.global_x - x) <= p.size_x / 2 + 0.05 and
-                    abs(p.global_y - y) <= p.size_y / 2 + 0.05):
-                d = abs(p.global_x - x) + abs(p.global_y - y)
-                if id(p) not in found or d < found[id(p)][0]:
-                    found[id(p)] = (d, p)
-    # Geometric tie-break: equidistant pads fell back to `found` insertion
-    # order (the pad walk), which follows board order.
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= len(uniq_xy):
+                best_d = None
+                for gx in range(gx0, gx1 + 1):
+                    dx = abs(px - gx * step)
+                    if dx > hx:
+                        continue
+                    for gy in range(gy0, gy1 + 1):
+                        if (gx, gy) in uniq_xy:
+                            dy = abs(py - gy * step)
+                            if dy <= hy:
+                                d = dx + dy
+                                if best_d is None or d < best_d:
+                                    best_d = d
+                if best_d is not None:
+                    found[id(p)] = (best_d, p)
+            else:
+                best_d = None
+                for gx, gy in uniq_xy:
+                    dx = abs(px - gx * step)
+                    if dx <= hx:
+                        dy = abs(py - gy * step)
+                        if dy <= hy:
+                            d = dx + dy
+                            if best_d is None or d < best_d:
+                                best_d = d
+                if best_d is not None:
+                    found[id(p)] = (best_d, p)
     return [p for _d, p in sorted(found.values(),
                                   key=lambda t: (t[0], t[1].global_x, t[1].global_y,
                                                  str(t[1].pad_number)))]

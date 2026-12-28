@@ -2361,15 +2361,37 @@ def flatten_via_branches(
                     ]
 
                     from check_drc import segment_pad_gap as _seg_pad_gap
+                    from kicad_parser import pad_copper_polygons as _vr_pcp
+
+                    _non_anchor_dst_bboxes = []
+                    for _np in non_anchor_dst_pads:
+                        _polys = _vr_pcp(_np)
+                        if _polys:
+                            _xs = [pt[0] for poly in _polys for pt in poly]
+                            _ys = [pt[1] for poly in _polys for pt in poly]
+                            if _xs and _ys:
+                                _non_anchor_dst_bboxes.append((_np, min(_xs), min(_ys), max(_xs), max(_ys)))
+                                continue
+                        _r_pad = 0.5 * math.hypot(_np.size_x, _np.size_y) + 0.05
+                        _non_anchor_dst_bboxes.append((
+                            _np, _np.global_x - _r_pad, _np.global_y - _r_pad,
+                            _np.global_x + _r_pad, _np.global_y + _r_pad,
+                        ))
 
                     def _cand_hits_non_anchor_pad(cand: List[Segment]) -> bool:
                         """Codex R2 P1 #2: exact pad-shape gap check against non-anchor same-net pads."""
                         for x in cand:
                             hwx = (x.width or 0.0) / 2.0
-                            for p in non_anchor_dst_pads:
-                                if _seg_pad_gap(
-                                    x.start_x, x.start_y, x.end_x, x.end_y, p
-                                ) <= hwx + tol:
+                            lim = hwx + tol
+                            sx, sy, ex, ey = x.start_x, x.start_y, x.end_x, x.end_y
+                            x0 = (sx if sx < ex else ex) - lim
+                            x1 = (ex if sx < ex else sx) + lim
+                            y0 = (sy if sy < ey else ey) - lim
+                            y1 = (ey if sy < ey else sy) + lim
+                            for p, px0, py0, px1, py1 in _non_anchor_dst_bboxes:
+                                if x1 < px0 or x0 > px1 or y1 < py0 or y0 > py1:
+                                    continue
+                                if _seg_pad_gap(sx, sy, ex, ey, p) <= lim:
                                     return True
                         return False
 

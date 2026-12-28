@@ -525,6 +525,23 @@ pub(crate) struct SearchOptions {
 }
 
 impl SearchOptions {
+    fn reachability_margins(&self, num_layers: usize, neck: &NeckZone) -> Vec<f64> {
+        (0..num_layers.min(64))
+            .map(|l| {
+                let r = self.track_margin.at(l);
+                if !(r > 0.0) {
+                    0.0
+                } else if !r.is_finite() || r > 32.0 {
+                    r
+                } else if neck.active {
+                    0.0
+                } else {
+                    r
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn new(
         collinear_vias: bool,
         via_exclusion_radius: i32,
@@ -1578,9 +1595,10 @@ impl GridSearch {
         }
         self.open_set.pop();
         self.iterations += 1;
-        // Fast 64x64 word-parallel reachability check once at >= 8,000 iters on
-        // larger searches: provably detects disconnected islands/halves in <0.2ms
-        // instead of burning 100k-1.5M A* iterations.
+        // Word-parallel 64x64 bidirectional reachability check once at >= 6,000 iters
+        // (strictly after the 5,000-iter probe) on larger searches: provably detects
+        // disconnected islands/halves (including dilated wide-net margins) instead of
+        // burning 100k-1.5M A* iterations.
         if self.iterations >= 8_000
             && !self.reachability_checked
             && self.base_iterations >= 30_000
@@ -1592,11 +1610,13 @@ impl GridSearch {
                     forb_mask |= 1u64 << l;
                 }
             }
+            let margins = self.opts.reachability_margins(obstacles.num_layers, &self.neck_zone);
             if let BitsetReachability::Unreachable(perim) = obstacles.check_bitset_reachability(
                 &self.source_coords,
                 &self.target_coords,
                 forb_mask,
                 self.opts.via_rung,
+                &margins,
             ) {
                 for (bx, by, bl) in perim {
                     sink.on_blocked(bx, by, bl);
@@ -3456,20 +3476,21 @@ impl GridRouter {
             // guarantees best_mu <= w * C* (exact C* when w <= 1.0).
             // In weighted greedy mode (h_weight > 1.0), also apply a bounded
             // post-meet polish window so high-cost-layer detours never stall.
-            // Fast 64x64 word-parallel reachability check once at 6,000 iters if
-            // frontiers have not met yet: proves disconnected windows/islands in
-            // <0.2ms instead of flooding 200k-1.5M A* iterations!
+            // Word-parallel 64x64 reachability check once at 6,000 iters if
+            // frontiers have not met yet (including dilated wide-net margins).
             if total_iters == 6_000
                 && !reachability_checked
                 && best_path.is_none()
                 && budget.max(hard_ceiling) > 8_000
             {
                 reachability_checked = true;
+                let margins = opts.reachability_margins(obstacles.num_layers, &neck_zone);
                 if let BitsetReachability::Unreachable(perim) = obstacles.check_bitset_reachability(
                     &sources,
                     &targets,
                     forbidden_layers_mask,
                     opts.via_rung,
+                    &margins,
                 ) {
                     self.last_exhausted.store(true, AtomicOrdering::Relaxed);
                     let mut merged = fwd_sink.tracker.get_blocked();
@@ -5535,7 +5556,7 @@ mod tests {
                 obs.add_blocked_cell(100, i, l); // wall dividing box in half
             }
         }
-        match obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0) {
+        match obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0, &[0.0, 0.0]) {
             BitsetReachability::Unreachable(perim) => {
                 assert!(!perim.is_empty(), "perimeter wall must be reported");
             }
@@ -5545,7 +5566,49 @@ mod tests {
         // Open a 1-cell gap on layer 1 via source_target override -> Reachable via via bridge!
         obs.add_source_target_cell(100, 100, 1);
         assert!(matches!(
-            obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0),
+            obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0, &[0.0, 0.0]),
+            BitsetReachability::Reachable
+        ));
+        // Dilated margin=2 closes the 1-cell gap -> provably Unreachable!
+        assert!(matches!(
+            obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0, &[2.0, 2.0]),
+            BitsetReachability::Unreachable(_)
+        ));
+        // Sub-2.0 f64 margin (1.99999999) keeps 2-cell clearance exact without f32 rounding.
+        let mut obs_gap = GridObstacleMap::new(1);
+        for i in -10i32..=10i32 {
+            obs_gap.add_blocked_cell(i, -10, 0);
+            obs_gap.add_blocked_cell(i, 10, 0);
+            obs_gap.add_blocked_cell(-10, i, 0);
+            obs_gap.add_blocked_cell(10, i, 0);
+            if i.abs() >= 2 {
+                obs_gap.add_blocked_cell(0, i, 0);
+            }
+        }
+        assert!(matches!(
+            obs_gap.check_bitset_reachability(&[(-5, 0, 0)], &[(5, 0, 0)], 0, 0, &[1.99999999]),
+            BitsetReachability::Reachable
+        ));
+        assert!(matches!(
+            obs_gap.check_bitset_reachability(&[(-5, 0, 0)], &[(5, 0, 0)], 0, 0, &[2.0]),
+            BitsetReachability::Unreachable(_)
+        ));
+        // Window clone parity including negative coords and rung_has_outside preservation
+        let mut obs_w = GridObstacleMap::new(2);
+        obs_w.add_blocked_cell(-65, -17, 0);
+        obs_w.add_blocked_cell(-16, -1, 0);
+        obs_w.add_blocked_cell(500, 500, 0);
+        obs_w.add_blocked_via(-10, -10);
+        obs_w.add_blocked_via_rung(1, 500, 500);
+        let win = obs_w.clone_window(-64, -16, 15, 15);
+        assert!(!win.is_blocked(-65, -17, 0));
+        assert!(win.is_blocked(-16, -1, 0));
+        assert!(!win.is_blocked(500, 500, 0));
+        assert!(win.is_via_blocked(-10, -10));
+        // Rung 1 had occupancy at (500, 500) outside window -> must NOT fall back to rung 0 at (-10, -10)!
+        assert!(!win.is_via_blocked_rung(-10, -10, 1));
+        assert!(matches!(
+            obs.check_bitset_reachability(&[(20, 100, 0)], &[(180, 100, 0)], 0, 0, &[0.0, 0.0]),
             BitsetReachability::Reachable
         ));
 

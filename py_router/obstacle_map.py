@@ -216,7 +216,7 @@ _EDGE_KEEPOUT_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
 _EDGE_KEEPOUT_CACHE_CAP = 64
 
 _BASE_MAP_TEMPLATE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
-_BASE_MAP_TEMPLATE_CACHE_CAP = 6
+_BASE_MAP_TEMPLATE_CACHE_CAP = 16
 _BASE_MAP_WINDOW_TEMPLATE_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP = 4
 _BASE_MAP_SEEN_KEYS: "OrderedDict[tuple, None]" = OrderedDict()
@@ -606,6 +606,7 @@ def _build_or_clone_single_net_template(
     extra_clearance: float, net_clearances: dict, effective_clearance: float,
     coord: GridCoord, num_layers: int, layer_map: Dict[str, int],
     _obstacle_clearance,
+    window_gx_bbox: Optional[Tuple[int, int, int, int]] = None,
 ):
     """Build or reuse an ALL-NETS dynamic GridObstacleMap template on pcb_data
     for single-net builds (`len(nets_to_route) == 1`, `excluded_nid != 0`,
@@ -650,12 +651,15 @@ def _build_or_clone_single_net_template(
         config.via_drill, config.hole_to_hole_clearance,
         _active_rungs,
     )
-    if _cheap_key not in _BASE_MAP_CHEAP_SEEN:
-        while len(_BASE_MAP_CHEAP_SEEN) >= _BASE_MAP_CHEAP_SEEN_CAP:
-            _BASE_MAP_CHEAP_SEEN.popitem(last=False)
-        _BASE_MAP_CHEAP_SEEN[_cheap_key] = None
+    if window_gx_bbox is None:
+        if _cheap_key not in _BASE_MAP_CHEAP_SEEN:
+            while len(_BASE_MAP_CHEAP_SEEN) >= _BASE_MAP_CHEAP_SEEN_CAP:
+                _BASE_MAP_CHEAP_SEEN.popitem(last=False)
+            _BASE_MAP_CHEAP_SEEN[_cheap_key] = None
+            return None
+        _BASE_MAP_CHEAP_SEEN.move_to_end(_cheap_key)
+    elif not hasattr(GridObstacleMap, 'clone_window'):
         return None
-    _BASE_MAP_CHEAP_SEEN.move_to_end(_cheap_key)
 
     # Bail out on boards with net-tie corridors or #441 plated-under-drill pads
     _tie_corridors = _compute_net_tie_corridors(pcb_data, config, coord)
@@ -1075,7 +1079,11 @@ def _build_or_clone_single_net_template(
         cache.move_to_end(tpl_key)
 
     tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift, _c_nc_unused, _all_nids_unused, per_rung_remove = entry
-    out = tpl_map.clone()
+    if window_gx_bbox is not None:
+        out = tpl_map.clone_window(int(window_gx_bbox[0]), int(window_gx_bbox[1]),
+                                   int(window_gx_bbox[2]), int(window_gx_bbox[3]))
+    else:
+        out = tpl_map.clone()
 
     def _unstamp_net(_nid_u):
         _rem = per_net_remove.get(_nid_u)
@@ -1200,6 +1208,37 @@ def _build_or_clone_single_net_template(
     pcb_data._graphic_own_pad_lift = {k: v.copy() for k, v in own_pad_lift.items()}
     pcb_data._graphic_own_pad_via_lift = {k: v.copy() for k, v in own_pad_via_lift.items()}
     return out
+
+
+def build_windowed_single_net_from_template(
+    pcb_data: PCBData,
+    config: GridRouteConfig,
+    excluded_nid: int,
+    net_clearances: Optional[dict],
+    window_gx_bbox: Tuple[int, int, int, int],
+    extra_clearance: float = 0.0,
+) -> Optional[GridObstacleMap]:
+    """Serve a windowed single-net obstacle map from the cached full-board all-nets
+    template via Rust `clone_window()` (<0.05ms), avoiding O(N_windows) full window
+    stamping during net_rescue. Returns None when template eligibility declines so
+    the caller can fall back to the local window build."""
+    if net_clearances is None:
+        net_clearances = {}
+    coord = GridCoord(config.grid_step)
+    num_layers = len(config.layers)
+    layer_map = build_layer_map(config.layers)
+    max_net_clearance = net_clearances.get(excluded_nid, 0.0)
+    effective_clearance = max(config.clearance, max_net_clearance)
+
+    def _obstacle_clearance(net_id):
+        return max(effective_clearance, net_clearances.get(net_id, config.clearance))
+
+    return _build_or_clone_single_net_template(
+        pcb_data, config, excluded_nid,
+        extra_clearance, net_clearances, effective_clearance,
+        coord, num_layers, layer_map, _obstacle_clearance,
+        window_gx_bbox=window_gx_bbox,
+    )
 
 
 class _StaticStampProxy:

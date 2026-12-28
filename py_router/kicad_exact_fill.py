@@ -51,6 +51,7 @@ _patch_swig_iterators()
 EXACT_FILL_TIMEOUT = 300
 
 _REFILL_SCRIPT = """\
+import os
 import sys
 import pcbnew
 src = sys.argv[1]
@@ -84,7 +85,10 @@ filler.Fill(zones)
 # aborts this subprocess (SIGABRT, degrading the fill to the raster model)
 # when the staged project predates KiCad 10.
 pcbnew.SaveBoard(dst, board, aSkipSettings=True)
-print("REFILL_OK", len(list(zones)))
+print("REFILL_OK", len(list(zones)), flush=True)
+# Exit immediately without C++ static destructors (~KIWAY / wxWidgets teardown
+# can SIGSEGV rc=-11 on headless KiCad 9 Linux after SaveBoard succeeded; #7).
+os._exit(0)
 """
 
 
@@ -568,6 +572,12 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         if os.path.isfile(sib_pro):
             shutil.copyfile(sib_pro, os.path.join(tmpdir,
                                                   stem + '.kicad_pro'))
+        sib_dru = os.path.splitext(board_file)[0] + '.kicad_dru'
+        if not os.path.isfile(sib_dru) and project_from:
+            sib_dru = os.path.splitext(project_from)[0] + '.kicad_dru'
+        if os.path.isfile(sib_dru):
+            shutil.copyfile(sib_dru, os.path.join(tmpdir,
+                                                  stem + '.kicad_dru'))
         script = os.path.join(tmpdir, 'refill.py')
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)
@@ -667,6 +677,12 @@ def write_filled_board(board_file: str, dst_file: str,
         if os.path.isfile(sib_pro):
             shutil.copyfile(sib_pro, os.path.join(tmpdir,
                                                   stem + '.kicad_pro'))
+        sib_dru = os.path.splitext(board_file)[0] + '.kicad_dru'
+        if not os.path.isfile(sib_dru) and project_from:
+            sib_dru = os.path.splitext(project_from)[0] + '.kicad_dru'
+        if os.path.isfile(sib_dru):
+            shutil.copyfile(sib_dru, os.path.join(tmpdir,
+                                                  stem + '.kicad_dru'))
         script = os.path.join(tmpdir, 'refill.py')
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)

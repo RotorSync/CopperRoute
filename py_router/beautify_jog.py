@@ -1137,20 +1137,29 @@ def _net_gate_passes(nid,
     from geometry_utils import point_to_segment_distance as _ng_p2s
     from beautify import _seg_pad_edge_dist_exact as _ng_sped
 
-    _ng_via_info = [(v.x, v.y, _ng_vcl(v, _ng_cu_layers)) for v in vias]
-    _ng_pad_info = []
-    _ng_cu_set = set(_ng_cu_layers)
-    for p in pads:
-        if getattr(p, 'pad_type', '') == 'np_thru_hole':
-            continue
-        _is_pth = _ng_pth(p)
-        _decl_cu = set(_ng_epl(getattr(p, 'layers', None) or (), _ng_cu_layers))
-        _unf_set = _ng_unf(p, _ng_cu_layers) if _is_pth else frozenset()
-        _flashed_lyrs = _decl_cu - _unf_set
-        _drill_only_lyrs = (_ng_cu_set - _flashed_lyrs) if _is_pth else frozenset()
-        _ng_pad_info.append((p, getattr(p, 'global_x', getattr(p, 'x', 0.0)),
-                             getattr(p, 'global_y', getattr(p, 'y', 0.0)),
-                             _drill_only_lyrs, _flashed_lyrs))
+    _ng_pad_info = before_cache.get('_ng_pad_info') if before_cache is not None else None
+    _ng_via_info = before_cache.get('_ng_via_info') if before_cache is not None else None
+    if _ng_via_info is None or (before_cache is not None and before_cache.get('_ng_via_len') != len(vias)):
+        _ng_via_info = [(v.x, v.y, _ng_vcl(v, _ng_cu_layers)) for v in vias]
+        if before_cache is not None:
+            before_cache['_ng_via_info'] = _ng_via_info
+            before_cache['_ng_via_len'] = len(vias)
+    if _ng_pad_info is None:
+        _ng_pad_info = []
+        _ng_cu_set = set(_ng_cu_layers)
+        for p in pads:
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            _is_pth = _ng_pth(p)
+            _decl_cu = set(_ng_epl(getattr(p, 'layers', None) or (), _ng_cu_layers))
+            _unf_set = _ng_unf(p, _ng_cu_layers) if _is_pth else frozenset()
+            _flashed_lyrs = _decl_cu - _unf_set
+            _drill_only_lyrs = (_ng_cu_set - _flashed_lyrs) if _is_pth else frozenset()
+            _ng_pad_info.append((p, getattr(p, 'global_x', getattr(p, 'x', 0.0)),
+                                 getattr(p, 'global_y', getattr(p, 'y', 0.0)),
+                                 _drill_only_lyrs, _flashed_lyrs))
+        if before_cache is not None:
+            before_cache['_ng_pad_info'] = _ng_pad_info
 
     def _anchored(x, y, seg):
         _slyr = seg.layer

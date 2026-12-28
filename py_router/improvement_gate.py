@@ -185,6 +185,22 @@ def grade_nets(pcb_data, net_ids, tolerance: float = 0.02,
         vias = vias_by_net.get(net_id, [])
         broken, dis, pairs = _grade_net(pcb_data, net_id, pads, segs, vias,
                                         zones_by_net.get(net_id, []), tolerance)
+        def _pad_num(_p):
+            _px, _py = float(_p[0]), float(_p[1])
+            _cref = _p[3] if len(_p) > 3 else None
+            _best_num = None
+            _best_d = 0.025
+            for _pad in pads:
+                _d = abs(_pad.global_x - _px) + abs(_pad.global_y - _py)
+                if _d <= _best_d:
+                    _ref_ok = (not _cref or _cref == '?' or _pad.component_ref == _cref)
+                    if _ref_ok or _best_num is None:
+                        _best_d = _d
+                        _best_num = str(getattr(_pad, 'pad_number', '?') or '?')
+                        if _ref_ok and _d < 1e-4:
+                            break
+            return _best_num if _best_num is not None else '?'
+
         out[net_id] = {
             'pads': len(pads),
             'broken': broken,
@@ -193,7 +209,7 @@ def grade_nets(pcb_data, net_ids, tolerance: float = 0.02,
             'failed_pads': [
                 {'x': round(float(p[0]), 4), 'y': round(float(p[1]), 4),
                  'component_ref': p[3] if len(p) > 3 else '?',
-                 'pad_number': '?'} for p in dis],
+                 'pad_number': _pad_num(p)} for p in dis],
         }
     return out
 

@@ -1067,6 +1067,8 @@ def finish_design_rules(args, rc=0, *, print_line=True):
         print(f"  {line}")
     if line and not rc and getattr(args, 'strict_sizes', False):
         print(f"  --strict-sizes: {line}")
+        if _ESCALATION != 'off':
+            print("  hint: pass --escalation off with --strict-sizes to prevent narrower taps/routes during routing.")
         return 3
     return rc
 

@@ -1375,6 +1375,9 @@ class ZoneFillModel:
         cached = getattr(self, '_largest_comp', None)
         if cached is not None:
             return cached
+        if self._n == 1:
+            self._largest_comp = 1
+            return 1
         counts = np.bincount(self.labels.ravel())
         counts[0] = 0
         best = int(counts.argmax())

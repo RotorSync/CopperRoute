@@ -1634,7 +1634,7 @@ def try_tap_pad(
     max_search_radius: float,
     via_size: float,
     via_drill: float,
-    same_net_pad_clearance: float = -1.0,
+    same_net_pad_clearance: Optional[float] = None,
     pending_pads: Optional[List[Dict]] = None,
     extra_vias: Optional[List[Dict]] = None,
     extra_segments: Optional[List[Dict]] = None,
@@ -1690,6 +1690,9 @@ def try_tap_pad(
     Returns a TapResult; on success the caller is responsible for adding
     result.via / result.segments to its output lists and to pcb_data.
     """
+    if same_net_pad_clearance is None:
+        _cfg_snpc = getattr(config, 'same_net_pad_clearance', -1.0)
+        same_net_pad_clearance = -1.0 if _cfg_snpc is None else float(_cfg_snpc)
     # Imported lazily: route_planes imports this module at top level.
     from route_planes import (find_via_position, route_via_to_pad,
                               route_multi_source_to_pad)
@@ -2074,7 +2077,7 @@ def tap_pad_with_escalation(
     max_search_radius: float,
     via_size: float,
     via_drill: float,
-    same_net_pad_clearance: float = -1.0,
+    same_net_pad_clearance: Optional[float] = None,
     pending_pads: Optional[List[Dict]] = None,
     extra_vias: Optional[List[Dict]] = None,
     extra_segments: Optional[List[Dict]] = None,
@@ -2108,6 +2111,9 @@ def tap_pad_with_escalation(
     last_failure = TapResult(success=False)
     # Validated once across this mutation-free ladder (callers commit TapResult
     # after return; handle is local and never escapes this call).
+    if same_net_pad_clearance is None:
+        _cfg_snpc = getattr(config, 'same_net_pad_clearance', -1.0)
+        same_net_pad_clearance = -1.0 if _cfg_snpc is None else float(_cfg_snpc)
     _ladder_sidx = _spatial_idx if _spatial_idx is not None else _tap_spatial_index(pcb_data)
     if try_default:
         if _attempted_configs_out is not None:
@@ -2189,7 +2195,13 @@ def tap_pad_with_escalation(
             if result.success:
                 if _warn_escalated_tap and result.via is not None:
                     warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
-                result.params_label = 'fine'
+                _shrunk_any = (
+                    fine_config.track_width < config.track_width - 1e-9
+                    or fine_config.clearance < config.clearance - 1e-9
+                    or fine_via_size < via_size - 1e-9
+                    or fine_via_drill < via_drill - 1e-9
+                )
+                result.params_label = 'fine' if _shrunk_any else 'fine grid'
                 result.clearance_used = fine_config.clearance
                 note_clearance_used(pcb_data, fine_config.clearance,
                                     net_id=getattr(pad, 'net_id', None),

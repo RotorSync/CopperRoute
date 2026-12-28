@@ -2109,6 +2109,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 keep_input_copper: bool = False,
                 smoothing: bool = True,
                 mask_keepouts: Optional[bool] = None,
+                reconcile_budget_s: Optional[float] = None,
                 rip_existing_nets: Optional[List[str]] = None,
                 # Net name patterns whose matches are protected for THIS run
                 # (reason 'user') and persisted to the output .kicad_pro like
@@ -5868,6 +5869,23 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                if n in pcb_data.nets else str(n))
                               for n in _bs)[:12]
                 print(f"  [scope-dbg] disturbed[{_bk}] = {len(_bs)}: {_nmz}")
+    def _resolve_pad_ref_num(_nid_p, _px, _py, _cref=None):
+        _plist = (pcb_data.pads_by_net or {}).get(_nid_p) or ()
+        _best_ref = _cref if (_cref and _cref != '?') else '?'
+        _best_num = '?'
+        _best_d = 0.025
+        for _pad in _plist:
+            _d = abs(_pad.global_x - _px) + abs(_pad.global_y - _py)
+            if _d <= _best_d:
+                _ref_ok = (not _cref or _cref == '?' or _pad.component_ref == _cref)
+                if _ref_ok or _best_num == '?':
+                    _best_d = _d
+                    _best_ref = _pad.component_ref or _best_ref
+                    _best_num = str(getattr(_pad, 'pad_number', '?') or '?')
+                    if _ref_ok and _d < 1e-4:
+                        break
+        return _best_ref, _best_num
+
     for _nid, _res in routed_results.items():
         if _nid in state.diff_pair_by_net_id:
             continue  # diff pairs report via their own path
@@ -5912,8 +5930,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         if _dp:
             _res['failed_pads_info'] = [
                 {'x': _p[0], 'y': _p[1],
-                 'component_ref': _p[3] if len(_p) > 3 else '?',
-                 'pad_number': '?'}
+                 'component_ref': _resolve_pad_ref_num(_nid, _p[0], _p[1], _p[3] if len(_p) > 3 else None)[0],
+                 'pad_number': _resolve_pad_ref_num(_nid, _p[0], _p[1], _p[3] if len(_p) > 3 else None)[1]}
                 for _p in _dp]
         elif _res.get('failed_pads_info'):
             # Authoritatively connected now: drop a stale (stricter-model or
@@ -6009,8 +6027,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             'net_id': _nid,
             'failed_pads': [
                 {'x': _p[0], 'y': _p[1],
-                 'component_ref': _p[3] if len(_p) > 3 else '?',
-                 'pad_number': '?'}
+                 'component_ref': _resolve_pad_ref_num(_nid, _p[0], _p[1], _p[3] if len(_p) > 3 else None)[0],
+                 'pad_number': _resolve_pad_ref_num(_nid, _p[0], _p[1], _p[3] if len(_p) > 3 else None)[1]}
                 for _p in _dp],
         })
 
@@ -6094,7 +6112,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             'net_name': _net_name,
             'net_id': _nid,
             'failed_pads': [
-                {'x': _x, 'y': _y, 'component_ref': '?', 'pad_number': '?'}
+                {'x': _x, 'y': _y,
+                 'component_ref': _resolve_pad_ref_num(_nid, _x, _y)[0],
+                 'pad_number': _resolve_pad_ref_num(_nid, _x, _y)[1]}
                 for (_x, _y) in _frag['fragment_anchors'][1:]],
         })
 
@@ -6261,7 +6281,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             'oracle_only': True,
                             'failed_pads': [
                                 {'x': _a[0], 'y': _a[1],
-                                 'component_ref': '?', 'pad_number': '?'}
+                                 'component_ref': _resolve_pad_ref_num(_onid, _a[0], _a[1])[0] if _onid is not None else '?',
+                                 'pad_number': _resolve_pad_ref_num(_onid, _a[0], _a[1])[1] if _onid is not None else '?'}
                                 for (_a, _b) in _genuine659],
                         })
                         # Forward only links the weld router can actually
@@ -8394,10 +8415,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _dl_tok = None
         try:
             _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
+            _default_rec_budget = max(90.0, min(600.0, (time.monotonic() - _wall_t0) * 0.25))
             try:
-                _rec_budget_outer = float(_env_rec_b_outer) if _env_rec_b_outer is not None else 90.0
+                if reconcile_budget_s is not None:
+                    _rec_budget_outer = float(reconcile_budget_s)
+                elif _env_rec_b_outer is not None:
+                    _rec_budget_outer = float(_env_rec_b_outer)
+                else:
+                    _rec_budget_outer = _default_rec_budget
             except (TypeError, ValueError):
-                _rec_budget_outer = 90.0
+                _rec_budget_outer = _default_rec_budget
             _dl_tok = _RECONCILE_DEADLINE.set(
                 (time.monotonic() + _rec_budget_outer) if _rec_budget_outer > 0 else None
             )
@@ -10127,6 +10154,9 @@ For differential pair routing, use route_diff.py:
                           "KICAD_SMOOTH_ROUTE=0/1 overrides either way.")
     parser.add_argument("--no-mask-keepouts", dest="mask_keepouts", action="store_false", default=None,
                         help="Disable solder-mask artwork (F.Mask / B.Mask) copper/via keep-outs (GitHub #3).")
+    parser.add_argument("--reconcile-budget", type=float, default=None,
+                        help="Wall-clock budget (seconds) for final reconciliation laps. "
+                             "Defaults to max(90s, min(600s, 25%% of routing wall time)) (GitHub #7).")
     parser.add_argument("--keep-input-copper", action="store_true",
                         help="Treat the input file's own copper as read-only: the post-route "
                              "cleanup passes (dead-end sweep, orphan islands, cycle/redundancy "
@@ -10932,6 +10962,7 @@ For differential pair routing, use route_diff.py:
                 incremental_from=args.incremental_from,
                 smoothing=args.smoothing,
                 mask_keepouts=args.mask_keepouts,
+                reconcile_budget_s=args.reconcile_budget,
                 via_size=args.via_size,
                 via_drill=args.via_drill,
                 grid_step=args.grid_step,
