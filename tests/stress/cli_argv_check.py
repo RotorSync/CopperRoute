@@ -329,6 +329,9 @@ REFUSAL_SITES = {
         'if not net_names': ('board', "which nets the patterns match"),
         'call:load_net_clearances': ('file', '_net_clearances_unreadable'),
         'if _NO_PAIRS_MATCHED': ('board', "set by the engine: no pair matched"),
+        'if _HALF_ROUTED_PAIRS': ('after the run', 'half-routed diff pair: exit 1 after routing'),
+        'if args.explicit_pairs and _EXPLICIT_UNROUTED_PAIRS': (
+            'after the run', 'unrouted explicit diff pair: exit 1 after routing'),
         'call:finish_design_rules': ('after the run', '--strict-sizes: exit 3 after routing'),
         'if _rc857': ('after the run', '--strict-sizes: exit 3 after routing'),
     },

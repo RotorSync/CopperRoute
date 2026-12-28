@@ -2836,6 +2836,12 @@ def route_disconnected_regions(
         # connections already added this loop. A narrow bridge beats a split
         # plane.
         if result is None and config.track_width < min_track_width - 1e-9:
+            # GitHub #17: on power nets whose class/power width exceeds config.track_width,
+            # try the net's power width (and intermediate widths) before ever dropping to
+            # a thin signal hairline.
+            _net_pw17 = (config.get_net_track_width(net_id)
+                         if hasattr(config, 'get_net_track_width') else config.track_width)
+            _narrow_max = max(config.track_width, min(min_track_width, _net_pw17))
             if narrow_obstacles is None:
                 print(f"{YELLOW}narrow-map{RESET} ", end="", flush=True)
                 narrow_obstacles, _ = build_base_obstacles(
@@ -2851,7 +2857,7 @@ def route_disconnected_regions(
                         narrow_obstacles, _rp, _vp, layer_map, _tw,
                         config.clearance, track_via_clearance, config,
                         hole_to_hole_clearance)
-            print(f"{YELLOW}narrow-width {config.track_width:.3f}{RESET} ",
+            print(f"{YELLOW}narrow-width {config.track_width:.3f}..{_narrow_max:.3f}{RESET} ",
                   end="", flush=True)
             result, track_width, open_space_via, _ = _try_route_between_regions(
                 full_i, full_j,
@@ -2861,7 +2867,7 @@ def route_disconnected_regions(
                 config=config,
                 bounds=zone_bounds,
                 net_vias=net_vias,
-                max_track_width=config.track_width,
+                max_track_width=_narrow_max,
                 min_track_width=config.track_width,
                 max_iterations=min(max_iterations * 5, 1_000_000),
                 coord=coord,

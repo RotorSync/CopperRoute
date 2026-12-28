@@ -330,19 +330,52 @@ def compute_pour_barriers(pcb_data, layers, routed_ids, net_names,
         return [], None
     islands, source, why = fill_islands(pcb_data, wanted)
     terms = _terminal_points(pcb_data, routed_ids)
+    from net_queries import expand_pad_layers as _pg_epl
+
+    def _layer_terms(lyr: str) -> np.ndarray:
+        routed = set(routed_ids or ())
+        pts: List[Tuple[float, float]] = []
+        for nid in routed:
+            for p in (pcb_data.pads_by_net or {}).get(nid, []) or []:
+                if (p.drill or 0) > 0 or lyr in _pg_epl(p.layers or [], [lyr]):
+                    pts.append((p.global_x, p.global_y))
+        for v in pcb_data.vias:
+            if v.net_id in routed:
+                pts.append((v.x, v.y))
+        for s in pcb_data.segments:
+            if s.net_id in routed and s.layer == lyr:
+                pts.append((s.start_x, s.start_y))
+                pts.append((s.end_x, s.end_y))
+        return np.asarray(pts, dtype=np.float64) if pts else np.empty((0, 2), dtype=np.float64)
+
     barriers: List[dict] = []
     rows: List[dict] = []
+    _lterms_cache: Dict[str, np.ndarray] = {}
     for key in sorted(wanted):
         net, layer = key
         a_pts, a_item = _anchor_points(pcb_data, net_of[key], layer)
         floor = _min_island_area(zones_of[key])
         blocked: List[list] = []
+        blocked_tracks_only: List[list] = []
         crossable = minor = 0
+        is_inner = layer not in ('F.Cu', 'B.Cu')
+        if is_inner and layer not in _lterms_cache:
+            _lterms_cache[layer] = _layer_terms(layer)
         for poly in islands.get(key) or []:
             if len(poly) < 3:
                 continue
             hull = IslandHull(poly, grid_step)
             if hull.contains(terms).any():
+                # GitHub #17: on inner power layers (In*.Cu), an F.Cu/B.Cu SMD pad
+                # projects inside the pour's XY footprint but does not live on the
+                # inner layer. If NO routed terminal lives on this inner layer, guard
+                # it as a track-only barrier (vias may still pass through, tracks
+                # cannot slice the power plane).
+                if is_inner and not hull.contains(_lterms_cache[layer]).any():
+                    anchors = len(set(a_item[hull.contains(a_pts)].tolist()))
+                    if anchors >= 2 or (anchors == 1 and _poly_area(poly) >= floor):
+                        blocked_tracks_only.append([(float(x), float(y)) for x, y in poly])
+                        continue
                 crossable += 1
                 continue
             anchors = len(set(a_item[hull.contains(a_pts)].tolist()))
@@ -353,11 +386,15 @@ def compute_pour_barriers(pcb_data, layers, routed_ids, net_names,
         if blocked:
             barriers.append({'net': net, 'layer': layer, 'polygons': blocked,
                              'clearance': clearance.get(key)})
-        if blocked or crossable or minor:
+        if blocked_tracks_only:
+            barriers.append({'net': net, 'layer': layer, 'polygons': blocked_tracks_only,
+                             'clearance': clearance.get(key), 'tracks_only': True})
+        all_blocked = blocked + blocked_tracks_only
+        if all_blocked or crossable or minor:
             rows.append({'net': net, 'layer': layer,
-                         'blocked_islands': len(blocked),
+                         'blocked_islands': len(all_blocked),
                          'blocked_mm2': round(sum(_poly_area(p)
-                                                  for p in blocked), 1),
+                                                  for p in all_blocked), 1),
                          'crossable_islands': crossable,
                          'minor_islands': minor})
     report = {'source': source, 'why': why, 'pours': rows}

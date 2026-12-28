@@ -118,6 +118,8 @@ from grid_router import GridObstacleMap, GridRouter
 #: return (0, 0, 0.0), which main discarded, so the process exited 0 and a
 #: chained caller walked past an unrouted board.
 _NO_PAIRS_MATCHED = False
+_HALF_ROUTED_PAIRS: List[str] = []
+_EXPLICIT_UNROUTED_PAIRS: List[str] = []
 
 
 def protection_candidates(routed_results, pcb_data, pairs=None):
@@ -463,6 +465,10 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         If return_results=False: (successful_count, failed_count, total_time)
         If return_results=True: (successful_count, failed_count, total_time, results_data)
     """
+    global _NO_PAIRS_MATCHED, _HALF_ROUTED_PAIRS, _EXPLICIT_UNROUTED_PAIRS
+    _NO_PAIRS_MATCHED = False
+    _HALF_ROUTED_PAIRS = []
+    _EXPLICIT_UNROUTED_PAIRS = []
     # Diff-pair coupling gap may never sit below `clearance` (#441). KiCad grades a
     # pair's P<->N coupling under the plain copper-clearance rule (P and N are
     # different nets), so a gap tighter than clearance is flagged as a clearance
@@ -1035,7 +1041,6 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
         # A precise sentinel. Inferring this from a (0, 0) return conflates it
         # with a legitimate run in which every pair DEFERRED to single-ended
         # routing -- also 0 routed, 0 failed, and not an error at all.
-        global _NO_PAIRS_MATCHED
         _NO_PAIRS_MATCHED = True
         print(f"Error: No differential pairs found matching the patterns!")
         print("  Differential pairs must have _P/_N, P/N, or +/- suffixes.")
@@ -2166,6 +2171,32 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
     _dr857 = narrowed_summary()
     if _dr857 is not None:
         summary['design_rules'] = _dr857
+    # GitHub #16: detect half-routed diff pairs (one leg routed, sibling leg unrouted)
+    # and unrouted legs on explicitly requested --explicit-pair entries.
+    _fb16 = se_fallback_summary or {}
+    _fb16_routed = set(_fb16.get('routed') or ())
+    _fb16_partial = set(_fb16.get('partial') or ())
+    _fb16_failed = set(_fb16.get('failed') or ())
+    _exp16_pairs = set()
+    if explicit_pairs:
+        for _ep in explicit_pairs:
+            if len(_ep) == 2:
+                _exp16_pairs.add((_ep[0], _ep[1]))
+                _exp16_pairs.add((_ep[1], _ep[0]))
+    for pair_name, pair in diff_pair_ids_to_route:
+        _pn = pair.p_net_name
+        _nn = pair.n_net_name
+        _p_has = (pair.p_net_id in routed_results) or (_pn in _fb16_routed) or (_pn in _fb16_partial)
+        _n_has = (pair.n_net_id in routed_results) or (_nn in _fb16_routed) or (_nn in _fb16_partial)
+        _p_fail = (_pn in _fb16_failed) or (not _p_has and pair_name in failed_diff_pairs)
+        _n_fail = (_nn in _fb16_failed) or (not _n_has and pair_name in failed_diff_pairs)
+        if (_p_has != _n_has) and (_p_fail or _n_fail):
+            _HALF_ROUTED_PAIRS.append(pair_name)
+        if (_pn, _nn) in _exp16_pairs and (not _p_has or not _n_has or _p_fail or _n_fail or pair_name in _member_incomplete):
+            _EXPLICIT_UNROUTED_PAIRS.append(pair_name)
+    if _HALF_ROUTED_PAIRS:
+        summary['half_routed_pairs'] = sorted(set(_HALF_ROUTED_PAIRS))
+
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
 
     # Write output file or return results for direct application
@@ -2830,9 +2861,17 @@ Examples:
     # own instead of as a single glob containing a comma (which matches nothing).
     all_patterns = [p.strip() for token in all_patterns for p in token.split(',') if p.strip()]
 
-    # Default to "*" (all nets) if no patterns specified
+    # Default to "*" (all nets) if no patterns specified -- UNLESS
+    # --explicit-pair was passed, in which case scope to those explicit pairs
+    # rather than silently auto-matching every pair on the board (GitHub #16).
     if not all_patterns:
-        all_patterns = ["*"]
+        if args.explicit_pairs:
+            all_patterns = list(dict.fromkeys(
+                net for pair in args.explicit_pairs for net in pair if net))
+            print(f"No --nets specified; scoping to {len(args.explicit_pairs)} "
+                  f"--explicit-pair(s): {all_patterns}")
+        else:
+            all_patterns = ["*"]
 
     # Warn loudly about any pattern that matches no REAL net, instead of silently
     # routing fewer pairs than asked for (issue #143). expand_net_patterns passes
@@ -3024,6 +3063,18 @@ Examples:
               "so nothing was routed. Exiting non-zero so a chained caller "
               "does not read this as success.", file=sys.stderr)
         sys.exit(2)
+
+    if _HALF_ROUTED_PAIRS:
+        print(f"route_diff: half-routed differential pair(s) (one leg routed, "
+              f"sibling leg unrouted): {', '.join(sorted(set(_HALF_ROUTED_PAIRS)))}. "
+              f"Exiting non-zero (GitHub #16).", file=sys.stderr)
+        sys.exit(1)
+
+    if args.explicit_pairs and _EXPLICIT_UNROUTED_PAIRS:
+        print(f"route_diff: explicitly requested --explicit-pair(s) left unrouted/incomplete: "
+              f"{', '.join(sorted(set(_EXPLICIT_UNROUTED_PAIRS)))}. "
+              f"Exiting non-zero (GitHub #16).", file=sys.stderr)
+        sys.exit(1)
 
     # #857: the Design rules line and --strict-sizes exit 3, shared with
     # every routing CLI (found reviewing #1282: route_diff accepted the flag

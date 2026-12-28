@@ -199,6 +199,9 @@ class RuleItem:
     plated: bool = True
     # the rule areas the item lies in, for an areas=True condition only
     areas: FrozenSet[str] = frozenset()
+    # drill/slot hole dimensions (mm) for Hole_Size_X / Hole_Size_Y rules (#15)
+    hole_size_x: float = 0.0
+    hole_size_y: float = 0.0
 
 
 @dataclass
@@ -427,7 +430,7 @@ _TOKEN = re.compile(r"""
     )""", re.VERBOSE)
 
 _SUPPORTED_PROPS = {'netclass', 'netname', 'net', 'type', 'layer', 'pad_type',
-                    'via_type'}
+                    'via_type', 'hole_size_x', 'hole_size_y', 'hole_size', 'drill'}
 _SUPPORTED_FUNCS = {'hasnetclass', 'hasexactnetclass', 'onlayer', 'existsonlayer',
                     'ismicrovia', 'isblindburiedvia', 'isplated',
                     'memberoffootprint', 'memberofgroup', 'indiffpair'}
@@ -440,6 +443,24 @@ _KNOWN_UNSUPPORTED_FUNCS = {
     'iscoupleddiffpair', 'fromto', 'memberofsheet', 'memberofsheetorchildren',
     'hascomponentclass', 'getfield', 'isbetween',
 }
+
+
+_LEN_UNIT_MM = {
+    '': 1.0,
+    'mm': 1.0,
+    'mil': 0.0254,
+    'in': 25.4,
+    'um': 0.001,
+    'nm': 1e-6,
+}
+_LEN_RE = re.compile(r'^(-?\d+(?:\.\d+)?)\s*(mm|mil|in|um|nm)?$')
+
+
+def _parse_length_mm(tok: str) -> Optional[float]:
+    m = _LEN_RE.match(tok.strip())
+    if not m:
+        return None
+    return float(m.group(1)) * _LEN_UNIT_MM[m.group(2) or '']
 
 
 def _tokens(src: str):
@@ -512,11 +533,19 @@ class _Parser:
     def cmp(self):
         lhs = self.term()
         k, v = self.peek()
-        if k == 'op' and v in ('==', '!='):
+        if k == 'op' and v in ('==', '!=', '<', '>', '<=', '>='):
             self.take()
             rhs = self.term()
+            if v in ('<', '>', '<=', '>='):
+                # Only allow numeric comparisons on modelled numeric props / numeric literals
+                _num_props = {'hole_size_x', 'hole_size_y', 'hole_size', 'drill'}
+                def _is_num_node(nd):
+                    return (nd[0] == 'num'
+                            or (nd[0] == 'prop' and nd[2] in _num_props))
+                if not (_is_num_node(lhs) and _is_num_node(rhs)):
+                    raise Unsupported(f"numeric comparison/arithmetic ({v})")
             return ('cmp', v, lhs, rhs)
-        if k == 'op' and v in ('<', '>', '<=', '>=', '+', '-', '*', '/'):
+        if k == 'op' and v in ('+', '-', '*', '/'):
             raise Unsupported(f"numeric comparison/arithmetic ({v})")
         return lhs
 
@@ -527,7 +556,10 @@ class _Parser:
             return ('lit', v[1:-1])
         if k == 'num':
             self.take()
-            raise Unsupported("numeric literal outside a supported comparison")
+            val_mm = _parse_length_mm(v)
+            if val_mm is None:
+                raise Unsupported(f"unparseable numeric literal {v!r}")
+            return ('num', val_mm)
         if k == 'name':
             self.take()
             if '.' not in v:
@@ -727,10 +759,26 @@ def _eval(node, a: RuleItem, b: Optional[RuleItem], layer: Optional[str],
         _, cop, lhs, rhs = node
         lv = _value(lhs, a, b, layer, ctx)
         rv = _value(rhs, a, b, layer, ctx)
+        if cop in ('<', '>', '<=', '>='):
+            if lv is None or rv is None:
+                return False
+            try:
+                lf, rf = float(lv), float(rv)
+            except (TypeError, ValueError):
+                return False
+            if cop == '<':
+                return lf < rf - 1e-9
+            if cop == '>':
+                return lf > rf + 1e-9
+            if cop == '<=':
+                return lf <= rf + 1e-9
+            return lf >= rf - 1e-9
         if lhs[0] == 'prop' and rhs[0] == 'prop' and lhs[2] == 'net' and rhs[2] == 'net':
             eq = (lv == rv)
         elif isinstance(lv, str) and isinstance(rv, str):
             eq = _cmp_strings(lhs, lv, rv)
+        elif isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+            eq = abs(float(lv) - float(rv)) <= 1e-9
         else:
             eq = (lv == rv)
         return eq if cop == '==' else not eq
@@ -777,7 +825,7 @@ def _item(which: str, a: RuleItem, b: Optional[RuleItem]) -> Optional[RuleItem]:
 
 def _value(node, a, b, layer, ctx=None):
     op = node[0]
-    if op == 'lit':
+    if op == 'lit' or op == 'num':
         return node[1]
     if op == 'L':
         return layer or ''
@@ -805,6 +853,12 @@ def _value(node, a, b, layer, ctx=None):
             return it.pad_type or ''
         if name == 'via_type':
             return it.via_type or ''
+        if name == 'hole_size_x':
+            return float(it.hole_size_x or 0.0)
+        if name == 'hole_size_y':
+            return float(it.hole_size_y or 0.0)
+        if name in ('hole_size', 'drill'):
+            return max(float(it.hole_size_x or 0.0), float(it.hole_size_y or 0.0))
     if op == 'call':
         return _call(node, a, b, layer, ctx)
     raise Unsupported(f"value of {op}")
@@ -1109,6 +1163,11 @@ class DesignRules:
 
     def item_for_pad(self, pad, layer: Optional[str] = None) -> RuleItem:
         ref = getattr(pad, 'component_ref', None)
+        _d = float(getattr(pad, 'drill', 0.0) or 0.0)
+        _dw = float(getattr(pad, 'drill_w', 0.0) or 0.0)
+        _dh = float(getattr(pad, 'drill_h', 0.0) or 0.0)
+        _hsx = _dw if _dw > 0.0 else _d
+        _hsy = _dh if _dh > 0.0 else _d
         return RuleItem(
             type='pad', net_id=int(getattr(pad, 'net_id', 0) or 0),
             net_name=getattr(pad, 'net_name', '') or self.net_names.get(getattr(pad, 'net_id', 0), ''),
@@ -1120,7 +1179,41 @@ class DesignRules:
             xy=(getattr(pad, 'global_x', None), getattr(pad, 'global_y', None))
             if getattr(pad, 'global_x', None) is not None else None,
             clearance_override=(getattr(pad, 'local_clearance', 0) or None),
-            plated=(getattr(pad, 'pad_type', '') != 'np_thru_hole'))
+            plated=(getattr(pad, 'pad_type', '') != 'np_thru_hole'),
+            hole_size_x=_hsx,
+            hole_size_y=_hsy)
+
+    def has_custom_hole_clearance_rules(self) -> bool:
+        cached = getattr(self, '_has_custom_hc_rules', None)
+        if cached is not None:
+            return cached
+        res = any(
+            r.unsupported is None and 'hole_clearance' in (r.constraints or {})
+            for r in (self.rules or ())
+        )
+        self._has_custom_hc_rules = res
+        return res
+
+    def pad_custom_hole_clearance(self, pad) -> float:
+        """Minimum custom .kicad_dru `hole_clearance` (mm) targeting `pad`, or 0.0."""
+        if not self.has_custom_hole_clearance_rules():
+            return 0.0
+        a = self.item_for_pad(pad)
+        # Evaluate with a generic foreign track item B so single-item (A.*) and
+        # pad-vs-copper rules both match cleanly.
+        b = RuleItem(type='track', net_id=-1, net_name='__foreign__')
+        best = 0.0
+        for r in self.rules:
+            if r.unsupported is not None or 'hole_clearance' not in r.constraints:
+                continue
+            spec = r.constraints['hole_clearance']
+            mv = spec.get('min') if isinstance(spec, dict) else None
+            if mv is None or mv <= best:
+                continue
+            if _rule_matches(r, a, b, None, self.copper_layers,
+                             ('hole_clearance', self._net_name_set)):
+                best = float(mv)
+        return best
 
     # ---------------- resolution ----------------
 

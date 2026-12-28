@@ -5633,12 +5633,25 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
     # net-INDEPENDENTLY (same-net included), but exempts copper that actually
     # touches the pad -- copper_exempt=(cx, cy, copper half-extent) carries
     # the landing-disc approximation of that connected-copper exemption.
+    _dru_hc_rules = None
+    if pcb_file and os.path.isfile(os.path.splitext(pcb_file)[0] + '.kicad_dru'):
+        try:
+            _dr_cand = _cached_design_rules_from_project(
+                pcb_data, pcb_file, copper_layers=_board_copper)
+            if _dr_cand.has_custom_hole_clearance_rules():
+                _dru_hc_rules = _dr_cand
+        except Exception:
+            _dru_hc_rules = None
     holes = []
     for pad_net, pads in pads_by_net.items():
         for pad in pads:
             if pad.drill <= 0:
                 continue
             lc = getattr(pad, 'local_clearance', 0.0) or 0.0
+            if _dru_hc_rules is not None:
+                _rhc_drc = _dru_hc_rules.pad_custom_hole_clearance(pad)
+                if _rhc_drc > lc:
+                    lc = _rhc_drc
             if _pad_no_cu(pad):
                 hp1, hp2, hr = pad_drill_capsule(pad)
                 holes.append((hp1, hp2, hr, pad_net,

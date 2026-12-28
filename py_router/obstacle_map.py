@@ -2453,7 +2453,9 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
             net_clearances if net_clearances else None,
             _tc_dict,
             float(extra_clearance),
-            float(config.via_size),
+            float(max(config.via_size,
+                      (config.via_drill + 2.0 * (resolve_hole_clearance(pcb_data, config) - effective_clearance))
+                      if (config.via_drill > 0 and resolve_hole_clearance(pcb_data, config) > 0) else 0.0)),
             float(coord.grid_step),
             float(GRID_TIE_EPS),
             bool(_own_pad_nets),
@@ -4035,7 +4037,7 @@ def add_pour_barrier_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
             if track_mask.any():
                 t_gx, t_gy = _box_masked_cells(gx_lo, gy_lo, nx, track_mask)
                 _block_cells_sel(obstacles, t_gx, t_gy, [li])
-            if via_mask.any():
+            if not b.get('tracks_only', False) and via_mask.any():
                 v_gx, v_gy = _box_masked_cells(gx_lo, gy_lo, nx, via_mask)
                 obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
 
@@ -5259,6 +5261,72 @@ def add_drill_hole_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
         block_via_cells_near_drills(obstacles, _circles, config.via_drill,
                                     _clr, config.grid_step)
 
+
+    # GitHub #15 Bug 1: KiCad enforces min_hole_clearance from PLATED VIA DRILLS
+    # to different-net copper (tracks and vias). When via.drill/2 + _hole_clr
+    # exceeds via.size/2 + clearance (i.e. min_hole_clearance > clearance +
+    # annular_ring), stamp the extra keep-out around foreign plated via drills.
+    if _hole_clr > 0:
+        _pvia_track_drills = []
+        _pvia_via_drills = []
+        _ann_new = max(0.0, (config.via_size - config.via_drill) / 2.0)
+        for _v in pcb_data.vias:
+            if _v.net_id in nets_to_route_set or not (_v.drill and _v.drill > 0):
+                continue
+            _vsz = _v.size if getattr(_v, 'size', 0.0) and _v.size > 0 else config.via_size
+            _vann = max(0.0, (_vsz - _v.drill) / 2.0)
+            if _hole_clr > config.clearance + _vann + 1e-9:
+                _pvia_track_drills.append((_v.x, _v.y, _v.drill))
+            _v_hclr = _hole_clr + _ann_new + 0.005
+            if (_v_hclr > config.hole_to_hole_clearance + 1e-9
+                    and _v.drill / 2.0 + _hole_clr > _vsz / 2.0 + config.clearance + 1e-9):
+                _pvia_via_drills.append((_v.x, _v.y, _v.drill))
+        if _pvia_track_drills:
+            block_track_cells_near_drills(
+                obstacles, _pvia_track_drills, config.track_width,
+                _hole_clr + extra_clearance, config.grid_step,
+                list(range(len(config.layers))),
+            )
+        if _pvia_via_drills:
+            block_via_cells_near_drills(
+                obstacles, _pvia_via_drills, config.via_drill,
+                _hole_clr + _ann_new + 0.005, config.grid_step,
+            )
+
+    # GitHub #15 Bug 2: Custom .kicad_dru `hole_clearance` rules (including
+    # Hole_Size_X / Hole_Size_Y slot rules, e.g. USB-C shield PTH slots >= 0.305mm).
+    _rules15 = getattr(config, 'rules', None)
+    if _rules15 is not None and getattr(_rules15, 'has_custom_hole_clearance_rules', lambda: False)():
+        _dru_hc_tracks: Dict[float, list] = {}
+        _dru_hc_vias: Dict[float, list] = {}
+        _ann_new15 = max(0.0, (config.via_size - config.via_drill) / 2.0)
+        for _nid15, _pads15 in pcb_data.pads_by_net.items():
+            for _pad15 in _pads15:
+                if not (_pad15.drill and _pad15.drill > 0):
+                    continue
+                _has_cu15 = _pad_has_copper(_pad15)
+                if _has_cu15 and _nid15 in nets_to_route_set:
+                    continue  # own-net copper must still connect to plated pad
+                _rhc = _rules15.pad_custom_hole_clearance(_pad15)
+                if _rhc <= 0.0:
+                    continue
+                _circs15 = pad_drill_circles(_pad15)
+                if _rhc > config.clearance + 1e-9:
+                    _dru_hc_tracks.setdefault(round(_rhc, 5), []).extend(_circs15)
+                _vreq15 = _rhc + _ann_new15 + 0.005
+                if _vreq15 > config.hole_to_hole_clearance + 1e-9:
+                    _dru_hc_vias.setdefault(round(_vreq15, 5), []).extend(_circs15)
+        for _hc_val, _holes_list in _dru_hc_tracks.items():
+            block_track_cells_near_drills(
+                obstacles, _holes_list, config.track_width,
+                _hc_val + extra_clearance, config.grid_step,
+                list(range(len(config.layers))),
+            )
+        for _vhc_val, _holes_list in _dru_hc_vias.items():
+            block_via_cells_near_drills(
+                obstacles, _holes_list, config.via_drill,
+                _vhc_val, config.grid_step,
+            )
 
 def add_net_stubs_as_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
                                 net_id: int, config: GridRouteConfig,

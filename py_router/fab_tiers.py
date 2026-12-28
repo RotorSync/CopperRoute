@@ -1360,7 +1360,46 @@ def set_policy_from_args(args, pcb_path=None):
             floors = {}
             graded = None
             rules = {}
+            # GitHub #17: even when sibling .kicad_pro is absent, honor any
+            # unconditional min constraints in sibling .kicad_dru (via_diameter,
+            # hole_size, track_width, clearance) so --escalation board does not
+            # plunge below declared DRU floors.
+            try:
+                _dru_ft = os.path.splitext(pcb_path)[0] + '.kicad_dru'
+                if os.path.isfile(_dru_ft):
+                    from design_rules import parse_dru as _pdru_ft
+                    with open(_dru_ft, 'r', encoding='utf-8') as _dfh:
+                        _dr_rules, _ = _pdru_ft(_dfh.read())
+                    _dru_map = {
+                        'via_diameter': 'via_diameter',
+                        'hole_size': 'via_drill',
+                        'via_drill': 'via_drill',
+                        'track_width': 'track_width',
+                        'clearance': 'clearance',
+                        'hole_to_hole': 'hole_to_hole',
+                    }
+                    for _dr in _dr_rules:
+                        if getattr(_dr, 'condition', None) is not None:
+                            continue
+                        for _ck, _cd in (getattr(_dr, 'constraints', None) or {}).items():
+                            _fk = _dru_map.get(_ck)
+                            _cm = _cd.get('min') if isinstance(_cd, dict) else None
+                            if _fk and _cm is not None and float(_cm) > floors.get(_fk, 0.0):
+                                floors[_fk] = float(_cm)
+            except Exception:
+                pass
     policy = getattr(args, 'escalation', None) or DEFAULT_ESCALATION
+    if pcb_path and policy == 'board' and not os.path.isfile(os.path.splitext(pcb_path)[0] + '.kicad_pro'):
+        print(f"  WARNING: --escalation board with no sibling .kicad_pro beside "
+              f"{os.path.basename(pcb_path)}; preserving via/DRU floors where declared "
+              f"(copy the .kicad_pro alongside the PCB for full project rules).")
+        if not getattr(args, 'no_fix_drc_settings', False):
+            _vs_cli = getattr(args, 'via_size', None)
+            _vd_cli = getattr(args, 'via_drill', None)
+            if isinstance(_vs_cli, (int, float)) and _vs_cli > 0 and 'via_diameter' not in floors:
+                floors['via_diameter'] = float(_vs_cli)
+            if isinstance(_vd_cli, (int, float)) and _vd_cli > 0 and 'via_drill' not in floors:
+                floors['via_drill'] = float(_vd_cli)
     writeback = not getattr(args, 'no_fix_drc_settings', False)
     floors = board_policy_floors(
         policy, floors, {k: getattr(args, k, None) for k in _REQUEST_FLOOR_KEY},
