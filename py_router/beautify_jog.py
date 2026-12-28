@@ -1568,6 +1568,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     for _z in getattr(pcb_data, 'zones', ()) or ():
         _zones_by_net_all[_z.net_id].append(_z)
 
+    from pcb_modification import (_enter_trust_foreign_caches as _bj_enter_trust,
+                                  _exit_trust_foreign_caches as _bj_exit_trust)
+    _bj_trust_tok = _bj_enter_trust(pcb_data)
     try:
       for (nid, layer), segs in by_net_layer.items():
         if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
@@ -2762,14 +2765,17 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
       if _bj_deadline is not None and _bj_time.monotonic() >= _bj_deadline:
         _bj_timed_out = True
     finally:
-        if _mutated_pcb:
-            from pcb_modification import bump_copper_epoch as _bj_bump_ep
-            pcb_data.segments = saved_pcb_segs
-            _bj_bump_ep(pcb_data)
-            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
-                pcb_data._foreign_seg_arr_cache = None
-            if spatial_adapter is not None and not _local_bj_adapter:
-                spatial_adapter.sync_from_pcb(pcb_data, force=True)
+        try:
+            if _mutated_pcb:
+                from pcb_modification import bump_copper_epoch as _bj_bump_ep
+                pcb_data.segments = saved_pcb_segs
+                _bj_bump_ep(pcb_data)
+                if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                    pcb_data._foreign_seg_arr_cache = None
+                if spatial_adapter is not None and not _local_bj_adapter:
+                    spatial_adapter.sync_from_pcb(pcb_data, force=True)
+        finally:
+            _bj_exit_trust(pcb_data, _bj_trust_tok)
         try:
             del pcb_data._beautify_clr
             pcb_data.__dict__.pop('_beautify_nc', None)

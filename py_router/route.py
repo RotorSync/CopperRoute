@@ -1043,6 +1043,15 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
         else:
             return 0, 0, 0
 
+        # Pads never mutate during post-collapse polish; priming and trusting
+        # pad bounds/arrays avoids thousands of repeated pad-geometry digests.
+        try:
+            from single_ended_routing import _ensure_pad_bounds_meta as _epbm_pcp
+            _epbm_pcp(board)
+            board._foreign_pad_arr_trust = True
+        except Exception:
+            pass
+
         name_of = {nid: n.name for nid, n in board.nets.items()}
         final_sig = copper_signature(board.segments, board.vias, name_of.get)
         left = {n: Counter(c) for n, c in (input_signature or {}).items()}
@@ -2011,6 +2020,12 @@ def _isolate_nested_rip_ledgers(fn):
         if _pcb is None or _final_rec:
             if _pcb is not None:
                 _prev_pt = getattr(_pcb, '_foreign_pad_arr_trust', False)
+                if not _prev_pt and getattr(_pcb, 'pads_by_net', None) is not None:
+                    try:
+                        from single_ended_routing import _ensure_pad_bounds_meta as _epbm_wrap
+                        _epbm_wrap(_pcb)
+                    except Exception:
+                        pass
                 _pcb._foreign_pad_arr_trust = True
                 try:
                     return fn(*args, **kwargs)

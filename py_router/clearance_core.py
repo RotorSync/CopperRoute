@@ -81,6 +81,208 @@ def effective_npth_clearance(
     return c
 
 
+_MOAT_GRID_CELL = 4.0
+
+
+def _get_moat_rules_index(pcb_data, moats):
+    sig = (
+        id(moats),
+        len(moats),
+        tuple((float(m['clearance']), frozenset(m['group_a']), frozenset(m['group_b']), frozenset(m['layers'])) for m in moats),
+    )
+    cached = getattr(pcb_data, '_moat_rules_cache', None)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    by_net_layer = {}
+    all_nids = set()
+    all_layers = set()
+    for m in moats:
+        clr = float(m['clearance'])
+        ga = m['group_a']
+        gb = m['group_b']
+        layers = m['layers']
+        all_nids.update(ga)
+        all_nids.update(gb)
+        all_layers.update(layers)
+        for lyr in layers:
+            for nid in ga:
+                d = by_net_layer.get((nid, lyr))
+                if d is None:
+                    d = {}
+                    by_net_layer[(nid, lyr)] = d
+                for onid in gb:
+                    if onid != nid and clr > d.get(onid, 0.0):
+                        d[onid] = clr
+            for nid in gb:
+                d = by_net_layer.get((nid, lyr))
+                if d is None:
+                    d = {}
+                    by_net_layer[(nid, lyr)] = d
+                for onid in ga:
+                    if onid != nid and clr > d.get(onid, 0.0):
+                        d[onid] = clr
+    packed = {k: (d, max(d.values())) for k, d in by_net_layer.items() if d}
+    res = (packed, frozenset(all_nids), frozenset(all_layers))
+    try:
+        pcb_data._moat_rules_cache = (sig, res)
+    except Exception:
+        pass
+    return res
+
+
+def _get_moat_copper_grid(pcb_data, all_nids, all_layers):
+    segs = getattr(pcb_data, 'segments', None) or ()
+    vias = getattr(pcb_data, 'vias', None) or ()
+    stail = segs[-1] if segs else None
+    vtail = vias[-1] if vias else None
+    base_sig = (
+        id(segs), len(segs), id(vias), len(vias),
+        getattr(pcb_data, '_copper_epoch', 0),
+        all_nids, all_layers,
+        (stail.start_x, stail.start_y, stail.end_x, stail.end_y,
+         stail.layer, stail.width, stail.net_id) if stail is not None else None,
+        (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None,
+    )
+    trust = getattr(pcb_data, '_foreign_seg_arr_trust', False)
+    cached = getattr(pcb_data, '_moat_copper_grid_cache', None)
+    if trust and cached is not None and cached[0] == base_sig:
+        return cached[1]
+    if not trust:
+        try:
+            from grid_router import fast_copper_geom_digest as _fcgd
+        except Exception:
+            _fcgd = None
+        if _fcgd is not None:
+            _cd = _fcgd(segs, vias)
+            full_sig = base_sig + (_cd,) if _cd is not None else None
+        else:
+            full_sig = base_sig + (
+                tuple((s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+                      for s in segs if s.net_id in all_nids and s.layer in all_layers),
+                tuple((v.net_id, v.x, v.y, v.size) for v in vias if v.net_id in all_nids),
+            )
+        if full_sig is not None and cached is not None and cached[2] == full_sig:
+            return cached[1]
+    else:
+        full_sig = None
+
+    inv = 1.0 / _MOAT_GRID_CELL
+    seg_grid = {}
+    via_grid = {}
+    import math as _m
+    _floor = _m.floor
+
+    for s in segs:
+        snid = s.net_id
+        if snid not in all_nids:
+            continue
+        sl = s.layer
+        if sl not in all_layers:
+            continue
+        x1, y1, x2, y2 = s.start_x, s.start_y, s.end_x, s.end_y
+        shw = (s.width or 0.0) * 0.5
+        sx0 = (x1 if x1 <= x2 else x2) - shw
+        sx1 = (x2 if x1 <= x2 else x1) + shw
+        sy0 = (y1 if y1 <= y2 else y2) - shw
+        sy1 = (y2 if y1 <= y2 else y1) + shw
+        rec = (snid, x1, y1, x2, y2, shw, sx0, sx1, sy0, sy1, id(s))
+        cx0 = _floor(sx0 * inv)
+        cx1 = _floor(sx1 * inv)
+        cy0 = _floor(sy0 * inv)
+        cy1 = _floor(sy1 * inv)
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                key = (sl, cx, cy)
+                lst = seg_grid.get(key)
+                if lst is None:
+                    seg_grid[key] = [rec]
+                else:
+                    lst.append(rec)
+
+    for v in vias:
+        vnid = v.net_id
+        if vnid not in all_nids:
+            continue
+        vx, vy = v.x, v.y
+        vr = (v.size or 0.0) * 0.5
+        rec = (vnid, vx, vy, vr, id(v))
+        cx0 = _floor((vx - vr) * inv)
+        cx1 = _floor((vx + vr) * inv)
+        cy0 = _floor((vy - vr) * inv)
+        cy1 = _floor((vy + vr) * inv)
+        for cx in range(cx0, cx1 + 1):
+            for cy in range(cy0, cy1 + 1):
+                key = (cx, cy)
+                lst = via_grid.get(key)
+                if lst is None:
+                    via_grid[key] = [rec]
+                else:
+                    lst.append(rec)
+
+    val = (seg_grid, via_grid)
+    try:
+        pcb_data._moat_copper_grid_cache = (base_sig, val, full_sig)
+    except Exception:
+        pass
+    return val
+
+
+def _get_moat_pad_grid(pcb_data, all_nids, all_layers):
+    pbn = getattr(pcb_data, 'pads_by_net', None) or {}
+    trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
+    base_sig = (id(pbn), all_nids, all_layers)
+    cached = getattr(pcb_data, '_moat_pad_grid_cache', None)
+    if trust and cached is not None and cached[0] == base_sig:
+        return cached[1]
+    if not trust:
+        from single_ended_routing import _pad_geom_sig
+        full_sig = (base_sig, _pad_geom_sig(pbn))
+        if cached is not None and cached[2] == full_sig:
+            return cached[1]
+    else:
+        full_sig = None
+
+    inv = 1.0 / _MOAT_GRID_CELL
+    import math as _m
+    _floor = _m.floor
+    pad_grid = {}
+    for nid in all_nids:
+        pads = pbn.get(nid)
+        if not pads:
+            continue
+        for p in pads:
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            pls = getattr(p, 'layers', ()) or ()
+            if '*.Cu' in pls or (getattr(p, 'drill', 0.0) or 0.0):
+                target_layers = all_layers
+            else:
+                target_layers = [l for l in pls if l in all_layers]
+                if not target_layers:
+                    continue
+            px, py = p.global_x, p.global_y
+            pr = max(getattr(p, 'size_x', 0.0) or 0.0, getattr(p, 'size_y', 0.0) or 0.0) * 0.75
+            rec = (nid, px, py, pr, p, id(p))
+            cx0 = _floor((px - pr) * inv)
+            cx1 = _floor((px + pr) * inv)
+            cy0 = _floor((py - pr) * inv)
+            cy1 = _floor((py + pr) * inv)
+            for lyr in target_layers:
+                for cx in range(cx0, cx1 + 1):
+                    for cy in range(cy0, cy1 + 1):
+                        key = (lyr, cx, cy)
+                        lst = pad_grid.get(key)
+                        if lst is None:
+                            pad_grid[key] = [rec]
+                        else:
+                            lst.append(rec)
+    try:
+        pcb_data._moat_pad_grid_cache = (base_sig, pad_grid, full_sig)
+    except Exception:
+        pass
+    return pad_grid
+
+
 def segment_violates_pairwise_moats(
     pcb_data,
     net_id: int,
@@ -98,72 +300,93 @@ def segment_violates_pairwise_moats(
     moats = getattr(pcb_data, '_pairwise_clearances', None)
     if not moats or not net_id:
         return False
-    # Collect opposing net -> required moat clearance on `layer`
-    req_by_other = {}
-    for m in moats:
-        if layer not in m['layers']:
-            continue
-        ga, gb, clr = m['group_a'], m['group_b'], float(m['clearance'])
-        if net_id in ga:
-            for onid in gb:
-                if onid != net_id and clr > req_by_other.get(onid, 0.0):
-                    req_by_other[onid] = clr
-        if net_id in gb:
-            for onid in ga:
-                if onid != net_id and clr > req_by_other.get(onid, 0.0):
-                    req_by_other[onid] = clr
-    if not req_by_other:
+    by_net_layer, all_nids, all_layers = _get_moat_rules_index(pcb_data, moats)
+    entry = by_net_layer.get((net_id, layer))
+    if entry is None:
         return False
+    req_by_other, max_clr = entry
 
     from geometry_utils import point_to_segment_distance, segment_to_segment_distance
     from check_drc import segment_pad_gap
+    import math as _m
 
     hw = width * 0.5
-    max_clr = max(req_by_other.values())
+    reach = hw + max_clr
     bx0, bx1 = (x1, x2) if x1 <= x2 else (x2, x1)
     by0, by1 = (y1, y2) if y1 <= y2 else (y2, y1)
+    inv = 1.0 / _MOAT_GRID_CELL
+    qcx0 = _m.floor((bx0 - reach) * inv)
+    qcx1 = _m.floor((bx1 + reach) * inv)
+    qcy0 = _m.floor((by0 - reach) * inv)
+    qcy1 = _m.floor((by1 + reach) * inv)
+    multi_cell = (qcx1 > qcx0) or (qcy1 > qcy0)
 
-    for s in getattr(pcb_data, 'segments', None) or ():
-        if s.layer != layer:
-            continue
-        mclr = req_by_other.get(s.net_id)
-        if mclr is None:
-            continue
-        need = hw + (s.width or 0.0) * 0.5 + mclr
-        if (max(s.start_x, s.end_x) < bx0 - need or min(s.start_x, s.end_x) > bx1 + need
-                or max(s.start_y, s.end_y) < by0 - need or min(s.start_y, s.end_y) > by1 + need):
-            continue
-        if segment_to_segment_distance(x1, y1, x2, y2, s.start_x, s.start_y, s.end_x, s.end_y) < need - eps:
-            return True
+    seg_grid, via_grid = _get_moat_copper_grid(pcb_data, all_nids, all_layers)
+    if seg_grid:
+        seen_s = set() if multi_cell else None
+        for cx in range(qcx0, qcx1 + 1):
+            for cy in range(qcy0, qcy1 + 1):
+                bucket = seg_grid.get((layer, cx, cy))
+                if not bucket:
+                    continue
+                for snid, sx1_, sy1_, sx2_, sy2_, shw, sbx0, sbx1, sby0, sby1, sid in bucket:
+                    mclr = req_by_other.get(snid)
+                    if mclr is None:
+                        continue
+                    if seen_s is not None:
+                        if sid in seen_s:
+                            continue
+                        seen_s.add(sid)
+                    need_core = hw + mclr
+                    if (sbx1 < bx0 - need_core or sbx0 > bx1 + need_core
+                            or sby1 < by0 - need_core or sby0 > by1 + need_core):
+                        continue
+                    if segment_to_segment_distance(x1, y1, x2, y2, sx1_, sy1_, sx2_, sy2_) < need_core + shw - eps:
+                        return True
 
-    for v in getattr(pcb_data, 'vias', None) or ():
-        mclr = req_by_other.get(v.net_id)
-        if mclr is None:
-            continue
-        need = hw + (v.size or 0.0) * 0.5 + mclr
-        if v.x < bx0 - need or v.x > bx1 + need or v.y < by0 - need or v.y > by1 + need:
-            continue
-        if point_to_segment_distance(v.x, v.y, x1, y1, x2, y2) < need - eps:
-            return True
+    if via_grid:
+        seen_v = set() if multi_cell else None
+        for cx in range(qcx0, qcx1 + 1):
+            for cy in range(qcy0, qcy1 + 1):
+                bucket = via_grid.get((cx, cy))
+                if not bucket:
+                    continue
+                for vnid, vx, vy, vr, vid in bucket:
+                    mclr = req_by_other.get(vnid)
+                    if mclr is None:
+                        continue
+                    if seen_v is not None:
+                        if vid in seen_v:
+                            continue
+                        seen_v.add(vid)
+                    need = hw + vr + mclr
+                    if vx < bx0 - need or vx > bx1 + need or vy < by0 - need or vy > by1 + need:
+                        continue
+                    if point_to_segment_distance(vx, vy, x1, y1, x2, y2) < need - eps:
+                        return True
 
-    pbn = getattr(pcb_data, 'pads_by_net', None) or {}
-    for onid, mclr in req_by_other.items():
-        pads = pbn.get(onid)
-        if not pads:
-            continue
-        for p in pads:
-            if getattr(p, 'pad_type', '') == 'np_thru_hole':
-                continue
-            pls = getattr(p, 'layers', ()) or ()
-            if '*.Cu' not in pls and layer not in pls and not (getattr(p, 'drill', 0.0) or 0.0):
-                continue
-            pr = max(getattr(p, 'size_x', 0.0) or 0.0, getattr(p, 'size_y', 0.0) or 0.0) * 0.75
-            need = hw + mclr
-            if (p.global_x + pr < bx0 - need or p.global_x - pr > bx1 + need
-                    or p.global_y + pr < by0 - need or p.global_y - pr > by1 + need):
-                continue
-            if segment_pad_gap(x1, y1, x2, y2, p) < need - eps:
-                return True
+    pad_grid = _get_moat_pad_grid(pcb_data, all_nids, all_layers)
+    if pad_grid:
+        seen_p = set() if multi_cell else None
+        for cx in range(qcx0, qcx1 + 1):
+            for cy in range(qcy0, qcy1 + 1):
+                bucket = pad_grid.get((layer, cx, cy))
+                if not bucket:
+                    continue
+                for pnid, px, py, pr, pad, pid in bucket:
+                    mclr = req_by_other.get(pnid)
+                    if mclr is None:
+                        continue
+                    if seen_p is not None:
+                        if pid in seen_p:
+                            continue
+                        seen_p.add(pid)
+                    need = hw + mclr
+                    if (px + pr < bx0 - need or px - pr > bx1 + need
+                            or py + pr < by0 - need or py - pr > by1 + need):
+                        continue
+                    if segment_pad_gap(x1, y1, x2, y2, pad) < need - eps:
+                        return True
     return False
 
 

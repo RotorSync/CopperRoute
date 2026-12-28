@@ -14212,6 +14212,10 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_chip_pad_meta_memo',
         '_chip_active_pads_memo',
         '_chip_nids_memo',
+        '_moat_pad_grid_cache',
+        '_moat_copper_grid_cache',
+        '_pfm_static_sig_cache',
+        '_pfm_init_pk_cache',
     ):
         if hasattr(pcb_data, _attr):
             try:

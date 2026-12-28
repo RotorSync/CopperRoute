@@ -67,8 +67,27 @@ except ImportError:
     _rust_fill_label_components = None
     _rust_fill_find_round_pinch_bridges = None
 
-_STATIC_BASE_CACHE_LIMIT = 12
+_STATIC_BASE_CACHE_LIMIT = 192
+_STATIC_BASE_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _STATIC_BASE_CACHE = OrderedDict()
+_STATIC_BASE_CACHE_BYTES = 0
+_GIVE_WAY_CACHE_LIMIT = 512
+_GIVE_WAY_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_GIVE_WAY_CACHE = OrderedDict()
+_GIVE_WAY_CACHE_BYTES = 0
+
+
+def _sb_entry_bytes(entry):
+    f, c = entry[0], entry[1]
+    return (f.nbytes if f is not None else 0) + (c.nbytes if c is not None else 0)
+
+
+def _gw_entry_bytes(entry):
+    total = 0
+    for item in entry:
+        if item is not None and item[4] is not None:
+            total += item[4].nbytes
+    return total
 
 _CACHE_ATTR = '_plane_fill_models'
 
@@ -574,17 +593,77 @@ def _foreign_ops(geo, guard_base, nc, hc, cm):
     return ops
 
 
-def _higher_pours(pcb_data, zone):
-    """The pours of other nets on `zone`'s layer that KiCad fills before it,
-    highest priority first."""
+def _zone_poly_bbox(zone):
+    poly = getattr(zone, 'polygon', None)
+    if not poly:
+        return None
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _zone_foreign_bounds(pcb_data, zone, net_clearances=None,
+                         conservative=False, hole_clearance=None):
+    """Exact (x0, y0, gx1, gy1, margin) outside which no foreign segment/via
+    can affect `zone`'s fill, core, or pinch-bridge records."""
+    zc = zone.clearance if zone.clearance is not None else defaults.PLANE_ZONE_CLEARANCE
+    mth = zone.min_thickness if zone.min_thickness is not None else defaults.PLANE_MIN_THICKNESS
+    grid = _zone_grid(zone, mth)
+    if grid is None:
+        return None
+    x0, y0, cell, nx, ny = grid
+    gx1 = x0 + nx * cell
+    gy1 = y0 + ny * cell
+    _nc = net_clearances if net_clearances is not None else (getattr(pcb_data, _NC_ATTR, None) or {})
+    if env_knobs.NO_FILL_NETCLASS:
+        _nc = {}
+    max_nc = max(_nc.values(), default=0.0) if _nc else 0.0
+    guard_max = max(zc, _nc.get(zone.net_id, 0.0), max_nc)
+    _hc = float(kicad_fill_hole_clearance(pcb_data) if hole_clearance is None else (hole_clearance or 0.0))
+    _cm = (mth / 2.0 + cell / 2.0 + 0.01) if conservative else 0.0
+    _er = 0.0 if conservative else max(0.0, mth / 2.0 - 0.0005)
+    margin = max(guard_max, _hc) + _cm + _er + _PINCH_REACH + cell + 0.1
+    return (x0, y0, gx1, gy1, margin)
+
+
+def _higher_pours(pcb_data, zone, net_clearances=None):
+    """The pours of other nets on `zone`'s layer that KiCad fills before it
+    and whose outline+clearance can reach `zone`'s bounding box, highest
+    priority first."""
     prio = getattr(zone, 'priority', 0) or 0
-    return sorted(
-        (o for o in getattr(pcb_data, 'zones', None) or ()
-         if o is not zone and getattr(o, 'layer', None) == zone.layer
-         and (not zone.net_id or o.net_id != zone.net_id)
-         and len(getattr(o, 'polygon', None) or ()) >= 3
-         and (getattr(o, 'priority', 0) or 0) > prio),
-        key=lambda o: -(getattr(o, 'priority', 0) or 0))
+    zbb = _zone_poly_bbox(zone)
+    if zbb is None:
+        return []
+    zx0, zy0, zx1, zy1 = zbb
+    zc = zone.clearance if zone.clearance is not None else defaults.PLANE_ZONE_CLEARANCE
+    mth = zone.min_thickness if zone.min_thickness is not None else defaults.PLANE_MIN_THICKNESS
+    if net_clearances is not None:
+        _nc = {} if env_knobs.NO_FILL_NETCLASS else net_clearances
+    else:
+        _nc = {} if env_knobs.NO_FILL_NETCLASS else (getattr(pcb_data, _NC_ATTR, None) or {})
+    z_guard = max(zc, _nc.get(zone.net_id, 0.0))
+    base_pad = mth + 0.5
+    out = []
+    for o in getattr(pcb_data, 'zones', None) or ():
+        if (o is zone or getattr(o, 'layer', None) != zone.layer
+                or (zone.net_id and o.net_id == zone.net_id)
+                or (getattr(o, 'priority', 0) or 0) <= prio):
+            continue
+        opoly = getattr(o, 'polygon', None)
+        if not opoly or len(opoly) < 3:
+            continue
+        oxs = [p[0] for p in opoly]
+        oys = [p[1] for p in opoly]
+        oc = getattr(o, 'clearance', None)
+        ogap = max(z_guard, oc if oc is not None else defaults.PLANE_ZONE_CLEARANCE,
+                   _nc.get(o.net_id, 0.0))
+        pad = ogap + base_pad
+        if (max(oxs) + pad < zx0 or min(oxs) - pad > zx1
+                or max(oys) + pad < zy0 or min(oys) - pad > zy1):
+            continue
+        out.append(o)
+    out.sort(key=lambda o: -(getattr(o, 'priority', 0) or 0))
+    return out
 
 
 def _rings_sig(rings):
@@ -1049,24 +1128,38 @@ class ZoneFillModel:
         # building the static base once per exact structural key and copying it before
         # stamping dynamic foreign tracks/vias/filled-graphics/higher-pours is bit-exact.
         _bi = pcb_data.board_info
-        _pads_snap = tuple(
-            (p.net_id, p.global_x, p.global_y, p.size_x, p.size_y,
-             p.shape, p.pad_type, p.drill, tuple(p.layers),
-             getattr(p, 'rect_rotation', 0), getattr(p, 'local_clearance', 0),
-             getattr(p, 'hole_x', None), getattr(p, 'hole_y', None),
-             getattr(p, 'drill_w', 0), getattr(p, 'drill_h', 0),
-             getattr(p, 'rotation', 0), _rings_sig(getattr(p, 'polygons', None)))
-            for plist in pcb_data.pads_by_net.values() for p in plist)
+        _outers = _outer_rings_for_board(_bi)
+        _pbn_init = pcb_data.pads_by_net
+        _n_pads_init = sum(len(pl) for pl in _pbn_init.values())
+        _pk_key = (id(_pbn_init), _n_pads_init)
+        _pk_cache = getattr(pcb_data, '_pfm_init_pk_cache', None)
+        if (_pk_cache is not None and _pk_cache[0] == _pk_key
+                and getattr(pcb_data, '_foreign_pad_arr_trust', False)):
+            _pads_snap = _pk_cache[1]
+        else:
+            _pads_snap = tuple(
+                (p.net_id, p.global_x, p.global_y, p.size_x, p.size_y,
+                 p.shape, p.pad_type, p.drill, tuple(p.layers),
+                 getattr(p, 'rect_rotation', 0), getattr(p, 'local_clearance', 0),
+                 getattr(p, 'hole_x', None), getattr(p, 'hole_y', None),
+                 getattr(p, 'drill_w', 0), getattr(p, 'drill_h', 0),
+                 getattr(p, 'rotation', 0), _rings_sig(getattr(p, 'polygons', None)))
+                for plist in _pbn_init.values() for p in plist)
+            try:
+                setattr(pcb_data, '_pfm_init_pk_cache', (_pk_key, _pads_snap))
+            except (AttributeError, TypeError):
+                pass
         _keepouts_snap = tuple(
             (tuple(sorted(ko.get('layers') or ())),
              _rings_sig([ko.get('polygon') or []] + list(ko.get('holes') or [])))
             for ko in getattr(_bi, 'keepouts', None) or ()
             if not ko.get('copper_pour_allowed', True))
-        _outers = _outer_rings_for_board(_bi)
+        _outers_sig = _rings_sig(_outers)
+        _cutouts_sig = _rings_sig(getattr(_bi, 'board_cutouts', None))
+        _edge_sig = _rings_sig(getattr(_bi, 'board_edge_contours', None))
         _static_snap_key = (
-            _zone_sig(zone), _pads_snap, _keepouts_snap, _rings_sig(_outers),
-            _rings_sig(getattr(_bi, 'board_cutouts', None)),
-            _rings_sig(getattr(_bi, 'board_edge_contours', None)),
+            _zone_sig(zone), _pads_snap, _keepouts_snap, _outers_sig,
+            _cutouts_sig, _edge_sig,
             _edge_gap(pcb_data, guard_base), _hc, self.conservative, _cm, _er,
             guard_base, sub, tuple(sorted(_nc.items())),
         )
@@ -1155,19 +1248,32 @@ class ZoneFillModel:
                         _stamp_ring_band(_r)
                 guard = guard_base
 
-            _STATIC_BASE_CACHE[_static_snap_key] = (
+            global _STATIC_BASE_CACHE_BYTES
+            _sb_val = (
                 free.copy(),
                 core.copy() if core is not None else None,
                 tuple(_carves),
                 tuple(_clips),
                 tuple(_outer_rings),
             )
-            while len(_STATIC_BASE_CACHE) > _STATIC_BASE_CACHE_LIMIT:
-                _STATIC_BASE_CACHE.popitem(last=False)
+            _sb_sz = _sb_entry_bytes(_sb_val)
+            if _sb_sz <= _STATIC_BASE_CACHE_MAX_BYTES:
+                _old_sb = _STATIC_BASE_CACHE.pop(_static_snap_key, None)
+                if _old_sb is not None:
+                    _STATIC_BASE_CACHE_BYTES -= _sb_entry_bytes(_old_sb)
+                _STATIC_BASE_CACHE[_static_snap_key] = _sb_val
+                _STATIC_BASE_CACHE_BYTES += _sb_sz
+                while (len(_STATIC_BASE_CACHE) > _STATIC_BASE_CACHE_LIMIT
+                       or _STATIC_BASE_CACHE_BYTES > _STATIC_BASE_CACHE_MAX_BYTES):
+                    _, _ev_sb = _STATIC_BASE_CACHE.popitem(last=False)
+                    _STATIC_BASE_CACHE_BYTES -= _sb_entry_bytes(_ev_sb)
 
         # Dynamic copper: foreign tracks/vias and filled graphic shapes
+        _max_nc_init = max(_nc.values(), default=0.0) if _nc else 0.0
+        _fc_margin = max(guard_base, _max_nc_init, _hc) + _cm + _er + _PINCH_REACH + cell + 0.1
         ops = []
-        for items in _foreign_copper(pcb_data, net_id, layer):
+        for items in _foreign_copper(pcb_data, net_id, layer,
+                                     bbox=(x0, y0, gx1, gy1), margin=_fc_margin):
             for item in items:
                 ops.extend(_foreign_ops(_copper_geo(item), guard_base, _nc, _hc, _cm))
         _carve_many(ops)
@@ -1257,23 +1363,66 @@ class ZoneFillModel:
                     k[np.ix_(vi, vj)] = kept[np.ix_(io[vi], jo[vj])]
                 k = _dilate_disc(k, rad)[pad:pad + n_x, pad:pad + n_y]
                 return k & ring_in
+            _gw_kv = getattr(om, '_kept_version', None) if (kept is not None and om is not None) else None
+            _gw_key = (
+                x0, y0, cell, nx, ny, sub, self.conservative, _cm, _er, gap,
+                _rings_sig(rings),
+                _gw_kv if kept is not None else False,
+                (om.x0, om.y0, om.cell, om.nx, om.ny) if (kept is not None and om is not None) else None,
+            )
+            _gw_hit = _GIVE_WAY_CACHE.get(_gw_key) if (_gw_kv is not None or kept is None) else None
+            if _gw_hit is not None:
+                _GIVE_WAY_CACHE.move_to_end(_gw_key)
+                _f_entry, _c_entry, _g_entry = _gw_hit
+                if _f_entry is not None:
+                    fi0, fi1, fj0, fj1, fmask = _f_entry
+                    free[fi0:fi1, fj0:fj1] &= fmask
+                if core is None:
+                    return
+                if _c_entry is not None:
+                    ci0, ci1, cj0, cj1, cmask = _c_entry
+                    core[ci0:ci1, cj0:cj1] &= cmask
+                if _g_entry is not None:
+                    _gave_way.append(_g_entry)
+                return
+
             R = gap + _cm
             i0, i1, j0, j1 = _win(bx0 - R, bx1 + R, by0 - R, by1 + R,
                                   cell, nx, ny)
+            _f_entry = None
             if i0 < i1 and j0 < j1:
-                free[i0:i1, j0:j1] &= ~near(cxs[i0:i1], cys[j0:j1], cell, R)
-            if core is None:
-                return
-            Rc = gap + _er
-            i0, i1, j0, j1 = _win(bx0 - Rc, bx1 + Rc, by0 - Rc, by1 + Rc,
-                                  fc, fnx, fny)
-            if i0 >= i1 or j0 >= j1:
-                return
-            core[i0:i1, j0:j1] &= ~near(fxs[i0:i1], fys[j0:j1], fc, Rc)
-            _gave_way.append((i0, i1, j0, j1,
-                              near(fxs[i0:i1], fys[j0:j1], fc, gap)))
+                _fkeep = ~near(cxs[i0:i1], cys[j0:j1], cell, R)
+                free[i0:i1, j0:j1] &= _fkeep
+                _f_entry = (i0, i1, j0, j1, _fkeep)
+            _c_entry = None
+            _g_entry = None
+            if core is not None:
+                Rc = gap + _er
+                ci0, ci1, cj0, cj1 = _win(bx0 - Rc, bx1 + Rc, by0 - Rc, by1 + Rc,
+                                          fc, fnx, fny)
+                if ci0 < ci1 and cj0 < cj1:
+                    _ckeep = ~near(fxs[ci0:ci1], fys[cj0:cj1], fc, Rc)
+                    core[ci0:ci1, cj0:cj1] &= _ckeep
+                    _c_entry = (ci0, ci1, cj0, cj1, _ckeep)
+                    _g_entry = (ci0, ci1, cj0, cj1,
+                                near(fxs[ci0:ci1], fys[cj0:cj1], fc, gap))
+                    _gave_way.append(_g_entry)
+            if _gw_kv is not None or kept is None:
+                global _GIVE_WAY_CACHE_BYTES
+                _gw_val = (_f_entry, _c_entry, _g_entry)
+                _gw_sz = _gw_entry_bytes(_gw_val)
+                if _gw_sz <= _GIVE_WAY_CACHE_MAX_BYTES:
+                    _old_gw = _GIVE_WAY_CACHE.pop(_gw_key, None)
+                    if _old_gw is not None:
+                        _GIVE_WAY_CACHE_BYTES -= _gw_entry_bytes(_old_gw)
+                    _GIVE_WAY_CACHE[_gw_key] = _gw_val
+                    _GIVE_WAY_CACHE_BYTES += _gw_sz
+                    while (len(_GIVE_WAY_CACHE) > _GIVE_WAY_CACHE_LIMIT
+                           or _GIVE_WAY_CACHE_BYTES > _GIVE_WAY_CACHE_MAX_BYTES):
+                        _, _ev_gw = _GIVE_WAY_CACHE.popitem(last=False)
+                        _GIVE_WAY_CACHE_BYTES -= _gw_entry_bytes(_ev_gw)
 
-        higher = _higher_pours(pcb_data, zone)
+        higher = _higher_pours(pcb_data, zone, net_clearances=_nc)
         if higher and _higher_models is None:
             _higher_models = _resolve_higher(pcb_data, higher)
         for o in higher:
@@ -1676,11 +1825,36 @@ def set_board_net_clearances(pcb_data, net_clearances):
                 del _MODELS_BY_ZONE_ID[key]
 
 
-def _foreign_copper(pcb_data, net_id, layer):
-    """Foreign vias and tracks with copper on the zone's layer."""
-    return ([v for v in pcb_data.vias if (not net_id or v.net_id != net_id) and via_on_layer(v, layer)],
-            [s for s in pcb_data.segments
-             if (not net_id or s.net_id != net_id) and s.layer == layer])
+def _foreign_copper(pcb_data, net_id, layer, bbox=None, margin=0.0):
+    """Foreign vias and tracks with copper on the zone's layer, optionally
+    filtered to items whose copper/drill extent + `margin` can intersect `bbox`."""
+    if bbox is None:
+        return ([v for v in pcb_data.vias if (not net_id or v.net_id != net_id) and via_on_layer(v, layer)],
+                [s for s in pcb_data.segments
+                 if (not net_id or s.net_id != net_id) and s.layer == layer])
+    bx0, by0, bx1, by1 = bbox
+    m = margin
+    vias_out = []
+    for v in pcb_data.vias:
+        if (net_id and v.net_id == net_id) or not via_on_layer(v, layer):
+            continue
+        vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5 + m
+        if v.x + vr < bx0 or v.x - vr > bx1 or v.y + vr < by0 or v.y - vr > by1:
+            continue
+        vias_out.append(v)
+    segs_out = []
+    for s in pcb_data.segments:
+        if s.layer != layer or (net_id and s.net_id == net_id):
+            continue
+        sr = (s.width or 0.0) * 0.5 + m
+        x1, x2 = s.start_x, s.end_x
+        if (x2 if x1 <= x2 else x1) + sr < bx0 or (x1 if x1 <= x2 else x2) - sr > bx1:
+            continue
+        y1, y2 = s.start_y, s.end_y
+        if (y2 if y1 <= y2 else y1) + sr < by0 or (y1 if y1 <= y2 else y2) - sr > by1:
+            continue
+        segs_out.append(s)
+    return (vias_out, segs_out)
 
 
 def _zone_sig(zone):
@@ -1785,9 +1959,13 @@ def _cached_model(pcb_data, zone, resolved=None):
     deps = tuple((_zone_sig(o), None if getattr(o, 'teardrop', False)
                   else getattr(resolved[id(o)][0], '_kept_version', None))
                  for o in higher)
-    foreign = tuple(_copper_geo(it)
-                    for items in _foreign_copper(pcb_data, zone.net_id, zone.layer)
-                    for it in items)
+    _zfb = _zone_foreign_bounds(pcb_data, zone)
+    if _zfb is not None:
+        _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer,
+                                    bbox=_zfb[:4], margin=_zfb[4])
+    else:
+        _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer)
+    foreign = tuple(_copper_geo(it) for items in _fc_items for it in items)
     sig = (_static_sig(pcb_data, zone), foreign, deps)
     key = (zone.net_id, zone.layer, id(zone))
     model = cache.get(key)

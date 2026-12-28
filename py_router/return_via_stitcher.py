@@ -548,23 +548,111 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
     via_layers = [_via_span_layers(v) for v in vias]
     tol = 1e-4  # exact physical contact (0.1 um), never bridge gapped copper!
 
+    # Build spatial index of segments & vias up front for BOTH pad seeding and BFS
+    from geometry_utils import segments_intersect as _si_conn
+    _use_cas_grid = (len(segs) + len(vias)) > 32
+    if _use_cas_grid:
+        _inv_cc = 0.5
+        _cas_sgrid: Dict[Tuple[str, int, int], List[int]] = {}
+        _cas_long_segs: Dict[str, List[int]] = {}
+        _cas_vgrid: Dict[Tuple[int, int], List[int]] = {}
+        _cas_max_hw = 0.0
+        _cas_max_vr = 0.0
+        for i, s in enumerate(segs):
+            hw = (s.width or 0.0) * 0.5
+            if hw > _cas_max_hw:
+                _cas_max_hw = hw
+            sx0 = (s.start_x if s.start_x <= s.end_x else s.end_x) - hw
+            sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
+            sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
+            sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
+            gx0 = int(math.floor(sx0 * _inv_cc))
+            gx1 = int(math.floor(sx1 * _inv_cc))
+            gy0 = int(math.floor(sy0 * _inv_cc))
+            gy1 = int(math.floor(sy1 * _inv_cc))
+            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
+                _cas_long_segs.setdefault(s.layer, []).append(i)
+            else:
+                for gx in range(gx0, gx1 + 1):
+                    for gy in range(gy0, gy1 + 1):
+                        _cas_sgrid.setdefault((s.layer, gx, gy), []).append(i)
+        for j, v in enumerate(vias):
+            vr_j = (getattr(v, "size", 0.6) or 0.6) * 0.5
+            if vr_j > _cas_max_vr:
+                _cas_max_vr = vr_j
+            _cas_vgrid.setdefault((int(math.floor(v.x * _inv_cc)), int(math.floor(v.y * _inv_cc))), []).append(j)
+
     # Seed segments & vias touching any real pad (on a SHARED copper layer!)
     for pad, pl_set in real_pads:
+        px, py = pad.global_x, pad.global_y
         pr = math.hypot(float(getattr(pad, "size_x", 0.0) or 0.0) / 2.0,
                         float(getattr(pad, "size_y", 0.0) or 0.0) / 2.0) + 0.05
-        for i, s in enumerate(segs):
-            if visited_s[i] or s.layer not in pl_set:
+        _ppolys = getattr(pad, "polygons", None)
+        if _ppolys:
+            for _poly in _ppolys:
+                for _pt in _poly:
+                    _pd = math.hypot(_pt[0] - px, _pt[1] - py) + 0.05
+                    if _pd > pr:
+                        pr = _pd
+        if _use_cas_grid:
+            _rs_p = pr + tol
+            _pgx0 = int(math.floor((px - _rs_p) * _inv_cc))
+            _pgx1 = int(math.floor((px + _rs_p) * _inv_cc))
+            _pgy0 = int(math.floor((py - _rs_p) * _inv_cc))
+            _pgy1 = int(math.floor((py + _rs_p) * _inv_cc))
+            if (_pgx1 - _pgx0 + 1) * (_pgy1 - _pgy0 + 1) > 64:
+                _s_iter = range(n_s)
+            else:
+                _s_cands_p = set()
+                for _pl in pl_set:
+                    _ls = _cas_long_segs.get(_pl)
+                    if _ls:
+                        _s_cands_p.update(_ls)
+                    for _gx in range(_pgx0, _pgx1 + 1):
+                        for _gy in range(_pgy0, _pgy1 + 1):
+                            _b = _cas_sgrid.get((_pl, _gx, _gy))
+                            if _b:
+                                _s_cands_p.update(_b)
+                _s_iter = _s_cands_p
+            _rv_p = pr + _cas_max_vr + tol
+            _vgx0 = int(math.floor((px - _rv_p) * _inv_cc))
+            _vgx1 = int(math.floor((px + _rv_p) * _inv_cc))
+            _vgy0 = int(math.floor((py - _rv_p) * _inv_cc))
+            _vgy1 = int(math.floor((py + _rv_p) * _inv_cc))
+            if (_vgx1 - _vgx0 + 1) * (_vgy1 - _vgy0 + 1) > 64:
+                _v_iter = range(n_v)
+            else:
+                _v_cands_p = []
+                for _gx in range(_vgx0, _vgx1 + 1):
+                    for _gy in range(_vgy0, _vgy1 + 1):
+                        _b = _cas_vgrid.get((_gx, _gy))
+                        if _b:
+                            _v_cands_p.extend(_b)
+                _v_iter = _v_cands_p
+        else:
+            _s_iter = range(n_s)
+            _v_iter = range(n_v)
+
+        for i in _s_iter:
+            if visited_s[i]:
                 continue
-            d, cx, cy = _point_to_seg_closest(pad.global_x, pad.global_y,
+            s = segs[i]
+            if s.layer not in pl_set:
+                continue
+            d, cx, cy = _point_to_seg_closest(px, py,
                                               s.start_x, s.start_y, s.end_x, s.end_y)
             if d <= pr + (s.width or 0.0) / 2.0 + tol:
                 if point_to_pad_distance(cx, cy, pad) <= (s.width or 0.0) / 2.0 + tol:
                     visited_s[i] = True
                     queue.append(("s", i))
-        for j, v in enumerate(vias):
+        for j in _v_iter:
             if visited_v[j] or not (via_layers[j] & pl_set):
                 continue
-            if point_to_pad_distance(v.x, v.y, pad) <= v.size / 2.0 + tol:
+            v = vias[j]
+            vr = v.size / 2.0 + tol
+            if abs(v.x - px) > pr + vr or abs(v.y - py) > pr + vr:
+                continue
+            if point_to_pad_distance(v.x, v.y, pad) <= vr:
                 visited_v[j] = True
                 queue.append(("v", j))
 
@@ -629,39 +717,7 @@ def _connected_anchor_sets(norm_pcb, rnid: int, layers: List[str],
                         except Exception:
                             pass
 
-    # Spatial-index segments and vias for O(S + V) BFS propagation
-    from geometry_utils import segments_intersect as _si_conn
-    _use_cas_grid = (len(segs) + len(vias)) > 32
-    if _use_cas_grid:
-        _inv_cc = 0.5
-        _cas_sgrid: Dict[Tuple[str, int, int], List[int]] = {}
-        _cas_long_segs: Dict[str, List[int]] = {}
-        _cas_vgrid: Dict[Tuple[int, int], List[int]] = {}
-        _cas_max_hw = 0.0
-        _cas_max_vr = 0.0
-        for i, s in enumerate(segs):
-            hw = (s.width or 0.0) * 0.5
-            if hw > _cas_max_hw:
-                _cas_max_hw = hw
-            sx0 = (s.start_x if s.start_x <= s.end_x else s.end_x) - hw
-            sx1 = (s.end_x if s.start_x <= s.end_x else s.start_x) + hw
-            sy0 = (s.start_y if s.start_y <= s.end_y else s.end_y) - hw
-            sy1 = (s.end_y if s.start_y <= s.end_y else s.start_y) + hw
-            gx0 = int(math.floor(sx0 * _inv_cc))
-            gx1 = int(math.floor(sx1 * _inv_cc))
-            gy0 = int(math.floor(sy0 * _inv_cc))
-            gy1 = int(math.floor(sy1 * _inv_cc))
-            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
-                _cas_long_segs.setdefault(s.layer, []).append(i)
-            else:
-                for gx in range(gx0, gx1 + 1):
-                    for gy in range(gy0, gy1 + 1):
-                        _cas_sgrid.setdefault((s.layer, gx, gy), []).append(i)
-        for j, v in enumerate(vias):
-            vr_j = (getattr(v, "size", 0.6) or 0.6) * 0.5
-            if vr_j > _cas_max_vr:
-                _cas_max_vr = vr_j
-            _cas_vgrid.setdefault((int(math.floor(v.x * _inv_cc)), int(math.floor(v.y * _inv_cc))), []).append(j)
+    # (Spatial index already built above for pad seeding + BFS)
 
     # BFS propagation through physically touching segments & vias on shared layers
     while queue:

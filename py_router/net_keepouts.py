@@ -374,10 +374,20 @@ def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.n
     if key not in cache:
         rec = _Recorder()
         _stamper(pcb_data, idx)(rec, config)
-        cells = (np.unique(np.concatenate(rec.cells), axis=0) if rec.cells
-                 else np.empty((0, 3), dtype=np.int32))
-        vias = (np.unique(np.concatenate(rec.vias), axis=0) if rec.vias
-                else np.empty((0, 2), dtype=np.int32))
+        try:
+            from grid_router import concat_dedup_i32_rows_rs as _dedup_rs
+        except Exception:
+            _dedup_rs = None
+        if rec.cells:
+            cells = (_dedup_rs(rec.cells, 3) if _dedup_rs is not None
+                     else np.unique(np.concatenate(rec.cells), axis=0))
+        else:
+            cells = np.empty((0, 3), dtype=np.int32)
+        if rec.vias:
+            vias = (_dedup_rs(rec.vias, 2) if _dedup_rs is not None
+                    else np.unique(np.concatenate(rec.vias), axis=0))
+        else:
+            vias = np.empty((0, 2), dtype=np.int32)
         cache[key] = (cells, vias)
     return cache[key]
 

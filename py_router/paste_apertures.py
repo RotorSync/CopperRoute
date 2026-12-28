@@ -572,17 +572,19 @@ def _memo_sig(objs):
 
 def _memo_get(pcb_data, attr, objs):
     hit = getattr(pcb_data, attr, None)
-    if (hit is None or len(hit[0]) != len(objs)
-            or not all(a is b for a, b in zip(hit[0], objs))):
+    if hit is None or len(hit[0]) != len(objs):
+        return False, None
+    # Paste apertures and footprints must be identical containers; segments
+    # (objs[1]) are often replaced with a new list during savepoint/restore or
+    # cleanup steps without touching graphic copper, so verify via _graphic_sig.
+    if hit[0][0] is not objs[0] or hit[0][2] is not objs[2]:
         return False, None
     sig = _memo_sig(objs)
-    if hit[1] == sig:
+    if hit[0][1] is objs[1] and hit[1] == sig:
         return True, hit[2]
-    # Only the segment COUNT moved: if the graphic copper is the same objects,
-    # the answer still holds. Refresh the cheap key and reuse it.
     if hit[1][:2] == sig[:2] and hit[1][3] == sig[3] and hit[3] == _graphic_sig(objs[1]):
         try:
-            setattr(pcb_data, attr, (hit[0], sig, hit[2], hit[3]))
+            setattr(pcb_data, attr, (tuple(objs), sig, hit[2], hit[3]))
         except Exception:
             pass
         return True, hit[2]

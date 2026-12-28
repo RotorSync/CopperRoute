@@ -398,77 +398,141 @@ def _rasterize_domain_halo(
     if nx <= 0 or ny <= 0:
         return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
 
-    t_masks = {li: np.zeros((ny, nx), dtype=bool) for li in active_idxs} if tracks else {}
-    v_mask = np.zeros((ny, nx), dtype=bool) if vias else None
-    disk_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
+    try:
+        from grid_router import paint_domain_halo_rs as _paint_halo_rs
+    except Exception:
+        _paint_halo_rs = None
 
-    def _get_disk(r_cells: int):
-        hit = disk_cache.get(r_cells)
-        if hit is None:
-            hit = disk_cache[r_cells] = _disk_offsets(r_cells)
-        return hit
+    if _paint_halo_rs is not None:
+        t_circles: Dict[int, list] = {li: [] for li in active_idxs} if tracks else {}
+        t_capsules: Dict[int, list] = {li: [] for li in active_idxs} if tracks else {}
+        v_circles: list = []
+        v_capsules: list = []
 
-    def _paint_circle(cx: float, cy: float, r_mm: float, layer_ids: List[int], for_via: bool):
-        gx, gy = coord.to_grid(cx, cy)
-        rc = int(np.ceil(r_mm / step))
-        if gx + rc < gx0 or gx - rc > gx1 or gy + rc < gy0 or gy - rc > gy1:
-            return
-        dx, dy = _get_disk(rc)
-        lx = (gx - gx0) + dx
-        ly = (gy - gy0) + dy
-        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
-        if not sel.any():
-            return
-        lx, ly = lx[sel], ly[sel]
-        if for_via:
-            v_mask[ly, lx] = True
+        for px, py, pr, p_idxs, is_th in o_pads:
+            if tracks and p_idxs:
+                tr = pr + t_clear
+                for li in p_idxs:
+                    t_circles[li].append((px, py, tr))
+            if vias and (is_th or p_idxs):
+                v_circles.append((px, py, pr + v_clear))
+
+        for x1, y1, x2, y2, sw, li in o_segs:
+            if tracks and li is not None:
+                t_capsules[li].append((x1, y1, x2, y2, sw + t_clear))
+            if vias:
+                v_capsules.append((x1, y1, x2, y2, sw + v_clear))
+
+        for vx, vy, vr in o_vias:
+            if tracks:
+                tr = vr + t_clear
+                for li in active_idxs:
+                    t_circles[li].append((vx, vy, tr))
+            if vias:
+                v_circles.append((vx, vy, vr + v_clear))
+
+        t_masks = {}
+        if tracks:
+            for li in active_idxs:
+                if t_circles[li] or t_capsules[li]:
+                    t_masks[li] = _paint_halo_rs(
+                        ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                        t_circles[li], t_capsules[li])
+                else:
+                    t_masks[li] = np.zeros((ny, nx), dtype=bool)
+        if vias:
+            if v_circles or v_capsules:
+                v_mask = _paint_halo_rs(
+                    ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                    v_circles, v_capsules)
+            else:
+                v_mask = np.zeros((ny, nx), dtype=bool)
         else:
-            for li in layer_ids:
-                t_masks[li][ly, lx] = True
+            v_mask = None
+    else:
+        t_masks = {li: np.zeros((ny, nx), dtype=bool) for li in active_idxs} if tracks else {}
+        v_mask = np.zeros((ny, nx), dtype=bool) if vias else None
+        disk_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
-    def _paint_capsule(x1: float, y1: float, x2: float, y2: float, r_mm: float,
-                       layer_ids: List[int], for_via: bool):
-        sx0 = max(bx0, min(x1, x2) - r_mm)
-        sx1 = min(bx1, max(x1, x2) + r_mm)
-        sy0 = max(by0, min(y1, y2) - r_mm)
-        sy1 = min(by1, max(y1, y2) + r_mm)
-        if sx0 > sx1 or sy0 > sy1:
-            return
-        cg0, rg0 = coord.to_grid(sx0, sy0)
-        cg1, rg1 = coord.to_grid(sx1, sy1)
-        cg0 = max(cg0, gx0); cg1 = min(cg1, gx1)
-        rg0 = max(rg0, gy0); rg1 = min(rg1, gy1)
-        if cg1 < cg0 or rg1 < rg0:
-            return
-        xs1d = np.arange(cg0, cg1 + 1, dtype=np.int32)
-        ys1d = np.arange(rg0, rg1 + 1, dtype=np.int32)
-        gxx, gyy = np.meshgrid(xs1d, ys1d, indexing='xy')
-        fx = gxx.astype(np.float64) * step
-        fy = gyy.astype(np.float64) * step
-        vx, vy = x2 - x1, y2 - y1
-        len2 = vx * vx + vy * vy
-        if len2 > 1e-12:
-            t = np.clip(((fx - x1) * vx + (fy - y1) * vy) / len2, 0.0, 1.0)
-            px = x1 + t * vx
-            py = y1 + t * vy
-        else:
-            px, py = x1, y1
-        m = ((fx - px) ** 2 + (fy - py) ** 2) <= (r_mm + 1e-6) ** 2
-        if not m.any():
-            return
-        rslice = slice(rg0 - gy0, rg1 - gy0 + 1)
-        cslice = slice(cg0 - gx0, cg1 - gx0 + 1)
-        if for_via:
-            v_mask[rslice, cslice] |= m
-        else:
-            for li in layer_ids:
-                t_masks[li][rslice, cslice] |= m
+        def _get_disk(r_cells: int):
+            hit = disk_cache.get(r_cells)
+            if hit is None:
+                hit = disk_cache[r_cells] = _disk_offsets(r_cells)
+            return hit
 
-    for px, py, pr, p_idxs, is_th in o_pads:
-        if tracks and p_idxs:
-            _paint_circle(px, py, pr + t_clear, p_idxs, False)
-        if vias and (is_th or p_idxs):
-            _paint_circle(px, py, pr + v_clear, [], True)
+        def _paint_circle(cx: float, cy: float, r_mm: float, layer_ids: List[int], for_via: bool):
+            gx, gy = coord.to_grid(cx, cy)
+            rc = int(np.ceil(r_mm / step))
+            if gx + rc < gx0 or gx - rc > gx1 or gy + rc < gy0 or gy - rc > gy1:
+                return
+            dx, dy = _get_disk(rc)
+            lx = (gx - gx0) + dx
+            ly = (gy - gy0) + dy
+            sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
+            if not sel.any():
+                return
+            lx, ly = lx[sel], ly[sel]
+            if for_via:
+                v_mask[ly, lx] = True
+            else:
+                for li in layer_ids:
+                    t_masks[li][ly, lx] = True
+
+        def _paint_capsule(x1: float, y1: float, x2: float, y2: float, r_mm: float,
+                           layer_ids: List[int], for_via: bool):
+            sx0 = max(bx0, min(x1, x2) - r_mm)
+            sx1 = min(bx1, max(x1, x2) + r_mm)
+            sy0 = max(by0, min(y1, y2) - r_mm)
+            sy1 = min(by1, max(y1, y2) + r_mm)
+            if sx0 > sx1 or sy0 > sy1:
+                return
+            cg0, rg0 = coord.to_grid(sx0, sy0)
+            cg1, rg1 = coord.to_grid(sx1, sy1)
+            cg0 = max(cg0, gx0); cg1 = min(cg1, gx1)
+            rg0 = max(rg0, gy0); rg1 = min(rg1, gy1)
+            if cg1 < cg0 or rg1 < rg0:
+                return
+            xs1d = np.arange(cg0, cg1 + 1, dtype=np.int32)
+            ys1d = np.arange(rg0, rg1 + 1, dtype=np.int32)
+            gxx, gyy = np.meshgrid(xs1d, ys1d, indexing='xy')
+            fx = gxx.astype(np.float64) * step
+            fy = gyy.astype(np.float64) * step
+            vx, vy = x2 - x1, y2 - y1
+            len2 = vx * vx + vy * vy
+            if len2 > 1e-12:
+                t = np.clip(((fx - x1) * vx + (fy - y1) * vy) / len2, 0.0, 1.0)
+                px = x1 + t * vx
+                py = y1 + t * vy
+            else:
+                px, py = x1, y1
+            m = ((fx - px) ** 2 + (fy - py) ** 2) <= (r_mm + 1e-6) ** 2
+            if not m.any():
+                return
+            rslice = slice(rg0 - gy0, rg1 - gy0 + 1)
+            cslice = slice(cg0 - gx0, cg1 - gx0 + 1)
+            if for_via:
+                v_mask[rslice, cslice] |= m
+            else:
+                for li in layer_ids:
+                    t_masks[li][rslice, cslice] |= m
+
+        for px, py, pr, p_idxs, is_th in o_pads:
+            if tracks and p_idxs:
+                _paint_circle(px, py, pr + t_clear, p_idxs, False)
+            if vias and (is_th or p_idxs):
+                _paint_circle(px, py, pr + v_clear, [], True)
+
+        for x1, y1, x2, y2, sw, li in o_segs:
+            if tracks and li is not None:
+                _paint_capsule(x1, y1, x2, y2, sw + t_clear, [li], False)
+            if vias:
+                _paint_capsule(x1, y1, x2, y2, sw + v_clear, [], True)
+
+        for vx, vy, vr in o_vias:
+            if tracks:
+                _paint_circle(vx, vy, vr + t_clear, active_idxs, False)
+            if vias:
+                _paint_circle(vx, vy, vr + v_clear, [], True)
 
     for poly, z_track_idxs, z_on_rule in o_zones:
         margin = max(t_clear, v_clear) + step
@@ -492,18 +556,6 @@ def _rasterize_domain_halo(
                 lx = zx - gx0; ly = zy - gy0
                 sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
                 v_mask[ly[sel], lx[sel]] = True
-
-    for x1, y1, x2, y2, sw, li in o_segs:
-        if tracks and li is not None:
-            _paint_capsule(x1, y1, x2, y2, sw + t_clear, [li], False)
-        if vias:
-            _paint_capsule(x1, y1, x2, y2, sw + v_clear, [], True)
-
-    for vx, vy, vr in o_vias:
-        if tracks:
-            _paint_circle(vx, vy, vr + t_clear, active_idxs, False)
-        if vias:
-            _paint_circle(vx, vy, vr + v_clear, [], True)
 
     # Extract sealed boundary shell (O(perimeter) cells on large moats, full on small)
     t_parts = []
