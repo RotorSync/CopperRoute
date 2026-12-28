@@ -12900,7 +12900,15 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
                         for _gy in range(gy0, gy1 + 1):
                             hole_grid[(_gx, _gy)].append(rec)
 
-    # Unplated (NPTH) pad holes carry a COPPER-to-hole clearance (#441).
+    # Unplated (NPTH) pad holes carry a COPPER-to-hole clearance (#441, Issue #13):
+    # fold the board's resolved min_hole_clearance into `pc` so vias are never
+    # nudged below the board's declared NPTH hole_clearance (e.g. 0.25mm).
+    _vn_hole_clr = 0.0
+    try:
+        from obstacle_map import resolve_hole_clearance as _vn_res_hclr
+        _vn_hole_clr = float(_vn_res_hclr(pcb_data, config) or 0.0)
+    except Exception:
+        _vn_hole_clr = 0.0
     npth_holes = []
     npth_grid = defaultdict(list)
     long_npth = []
@@ -12911,7 +12919,7 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
                 continue
             if not ((p.drill or 0) > 0 or (getattr(p, 'drill_w', 0) or 0) > 0 or (getattr(p, 'drill_h', 0) or 0) > 0):
                 continue
-            pc = getattr(p, 'local_clearance', 0.0) or 0.0
+            pc = max(float(getattr(p, 'local_clearance', 0.0) or 0.0), _vn_hole_clr)
             (ax, ay), (bx, by), hr = _vn_dcap(p)
             if hr <= 0:
                 continue

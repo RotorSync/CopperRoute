@@ -884,6 +884,7 @@ def stitch_return_vias(
     enabled: Optional[bool] = None,
     verbose: bool = False,
     time_budget_s: Optional[float] = 15.0,
+    allowed_return_net_ids: Optional[Set[int]] = None,
 ) -> Dict[str, Any]:
     """Place exact-clearance-gated GND return stitching vias near uncovered signal vias."""
     _ = respect_keep_input_copper  # stitcher is strictly additive; never mutates existing copper
@@ -1904,7 +1905,7 @@ def stitch_return_vias(
                 skipped += len(uncovered_vias) - _sv_idx
                 break
             rnid = model.return_net_for(sv)
-            if rnid is None:
+            if rnid is None or (allowed_return_net_ids is not None and rnid not in allowed_return_net_ids):
                 skipped += 1
                 continue
 

@@ -1379,8 +1379,12 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     # neighbour necks to the pairwise max(classOwn, classForeign), not the flat
     # global clearance. Inert on an all-Default board.
     nc = getattr(config, 'net_clearances', None) or None
-    own = (config.obstacle_clearance(net_id)
-           if hasattr(config, 'obstacle_clearance') else config.clearance)
+    if hasattr(config, 'pair_clearance'):
+        own = config.pair_clearance(net_id, net_id)
+    elif hasattr(config, 'obstacle_clearance'):
+        own = config.obstacle_clearance(net_id)
+    else:
+        own = config.clearance
     def touches(s):
         for tx, ty in term_pts:
             if (abs(s.start_x - tx) < 1e-6 and abs(s.start_y - ty) < 1e-6) or \
@@ -3559,13 +3563,18 @@ def _free_on_pad_cells(pad, layer_idx, config, obstacles, coord,
     # The landing rule is shared with placement's keep-out channel (#1031),
     # which must not accept a pose this function would find no cell on.
     from net_queries import pad_landing_extent
+    _land_w = config.track_width
+    _pnid = getattr(pad, 'net_id', 0) or 0
+    _layers = getattr(config, 'layers', None) or ()
+    if _pnid > 0 and 0 <= layer_idx < len(_layers) and hasattr(config, 'get_net_track_width'):
+        _land_w = max(_land_w, config.get_net_track_width(_pnid, _layers[layer_idx]))
     # getattr: connectivity._EndpointStub (zero size, no `shape`) reaches
     # here from the end-of-run reconciliation; it must yield no cells, not
     # raise.
     _ext = pad_landing_extent(pad.size_x, pad.size_y,
                               getattr(pad, 'shape', None),
                               getattr(pad, 'rect_rotation', 0.0),
-                              config.track_width)
+                              _land_w)
     if _ext is None:
         return []
     half_x, half_y, round_outline = _ext
@@ -4742,7 +4751,7 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # preference, not a prohibition -- the flag's job is to spend the easy
     # sites off-pad, not to refuse the hard ones.
     _prefer_off_pad = getattr(config, 'same_net_pad_clearance', -1.0) > 0
-    _allow_in_pad = True
+    _allow_in_pad = not _prefer_off_pad
     _escape_radius = max(0.0, env_knobs.ESCAPE_STUB_RADIUS)
     if not _allow_in_pad and _escape_radius <= 0:
         # #907 filed this as "no fallback by design". There IS a fallback --
@@ -4941,53 +4950,8 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # diagnosis uses: lift this flag's cells, ask if a site appears, put them
     # back. Only a pad the flag ALONE seals falls through; one sealed by real
     # copper keeps its honest failure.
-    if (_prefer_off_pad and _escape_radius > 0
-            and (tap_res is None or not tap_res.success
-                 or tap_res.via is None)):
-        try:
-            from routing_diagnostics import snpc_seal_probe
-            _sealed = snpc_seal_probe(pad_obj, net_id, pcb_data, config,
-                                      obstacles, reach_mm=_escape_radius)
-        except Exception:  # noqa: BLE001 -- a probe must never break a route
-            _sealed = False
-        if _sealed:
-            # The tap builds its OWN obstacle map from the config it is given,
-            # so the flag has to be lifted there too -- probing the route's map
-            # and then handing the tap a config that still carries the keep-out
-            # asks the same sealed question twice and gets the same no.
-            _inpad_cfg = replace(config, same_net_pad_clearance=-1.0)
-            for vd, dr in via_pairs:
-                tap_res = tap_pad_with_escalation(
-                    pad_obj, pad_layer, net_id, pcb_data,
-                    replace(_inpad_cfg, via_size=vd, via_drill=dr,
-                            board_edge_clearance=_edge_eff),
-                    max_search_radius=0.0, via_size=vd, via_drill=dr,
-                    extra_vias=inflight_vias, extra_segments=inflight_segments,
-                    try_default=False, fine_for_all=True,
-                    distant_trace_radius=0.0, disable_reuse=True,
-                    _attempted_configs_out=_attempted_cfgs)
-                if tap_res.success and tap_res.via is not None:
-                    _tv2 = tap_res.via
-                    from si_enforce import via_violates_mounting_hole, segment_violates_mounting_hole
-                    if via_violates_mounting_hole(pcb_data, net_id, _tv2['x'], _tv2['y'], _tv2['size'], config):
-                        tap_res = None
-                        continue
-                    _esc2_bad = False
-                    for _es2 in (getattr(tap_res, 'segments', None) or ()):
-                        _sx1 = _es2['start'][0] if isinstance(_es2, dict) else _es2.start_x
-                        _sy1 = _es2['start'][1] if isinstance(_es2, dict) else _es2.start_y
-                        _sx2 = _es2['end'][0] if isinstance(_es2, dict) else _es2.end_x
-                        _sy2 = _es2['end'][1] if isinstance(_es2, dict) else _es2.end_y
-                        _sw = _es2.get('width', config.track_width) if isinstance(_es2, dict) else _es2.width
-                        _sl = _es2.get('layer', pad_layer) if isinstance(_es2, dict) else _es2.layer
-                        if segment_violates_mounting_hole(pcb_data, net_id, _sx1, _sy1, _sx2, _sy2, _sw, _sl, config):
-                            _esc2_bad = True
-                            break
-                    if _esc2_bad:
-                        tap_res = None
-                        continue
-                    _used_radius = 0.0
-                    break
+    # #9: when config.same_net_pad_clearance > 0, treat it as a hard prohibition:
+    # do NOT invoke snpc_seal_probe to lift same_net_pad_clearance=-1.0 and drop an in-pad via.
     if tap_res is None or not tap_res.success or tap_res.via is None:
         _is_bga_ball = False
         _fp_ref = getattr(pad_obj, 'component_ref', None)

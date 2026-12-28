@@ -1092,7 +1092,18 @@ class TestCodexR2BlockerRegressions(unittest.TestCase):
                 ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
             )
             self.assertIsNone(res)
-        # Because seal-probe retry forwarded _attempted_configs_out (0.10mm), track at 0.39mm MUST NOT be blamed!
+        # Issue #9: explicit same_net_pad_clearance > 0 strictly forbids in-pad
+        # (max_search_radius=0.0) fallback, so only off-pad retries run.
+        # Verify _attempted_configs_out forwarding when in-pad fallback IS permitted
+        # (same_net_pad_clearance == 0.0).
+        cfg_vip = replace(cfg, same_net_pad_clearance=0.0)
+        pcb._via_unblock_blame = {}
+        with patch("plane_pad_tap.tap_pad_with_escalation", side_effect=fake_tap):
+            res2 = _place_shrunk_via_in_pad_impl(
+                pad_b2, obs, cfg_vip, pcb, 1, GridCoord(0.05),
+                ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"],
+            )
+            self.assertIsNone(res2)
         self.assertNotIn(9, getattr(pcb, "_via_unblock_blame", {}).get(1, set()))
 
     def test_r3_2_underpad_offset_drill_hole_x_contact(self):

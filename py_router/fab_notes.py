@@ -248,6 +248,10 @@ def via_protection_stamps(vias, input_snapshot, pcb_data):
             where = '%s.%s' % (_get(p, 'component_ref', '?'), _get(p, 'pad_number', '?'))
         sites.append(where)
         own = _get(v, 'tenting_attrs', None) or {}
+        match = _input_match(v, snap_by_net)
+        if match is None:
+            # Brand-new via placed on a via-in-pad or paste site relative to input.
+            n_site_created += 1
         if is_filled_and_capped(effective_via_protection(own, setup)):
             n_protected += 1
             continue
@@ -260,7 +264,6 @@ def via_protection_stamps(vias, input_snapshot, pcb_data):
         # that input via had (handed BACK, whatever it says).
         base = dict(own)
         restored = False
-        match = _input_match(v, snap_by_net)
         if match is not None:
             in_spec = match[3] if len(match) > 3 else {}
             was_site = match[4] if len(match) > 4 else None

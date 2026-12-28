@@ -317,7 +317,10 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
             continue
         if getattr(seg, 'graphic', False) and net_id in own_gfx.get(id(seg), ()):
             continue
-        clr = config.layer_clearance(seg.layer, config.obstacle_clearance(seg.net_id))
+        _obs_sc = config.obstacle_clearance(seg.net_id)
+        if hasattr(config, 'pair_clearance'):
+            _obs_sc = max(_obs_sc, config.pair_clearance(net_id, seg.net_id, seg.layer, kind='layer'))
+        clr = config.layer_clearance(seg.layer, _obs_sc)
         if getattr(edge_pcb, '_pairwise_clearances', None):
             from pairwise_clearances import pair_min_clearance as _pw_clr
             clr = max(clr, _pw_clr(edge_pcb, net_id, seg.net_id, seg.layer))
@@ -330,7 +333,10 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
     for v in pcb_data.vias:
         d = math.hypot(vx - v.x, vy - v.y)
         if v.net_id != net_id:
-            clr = config.stack_clearance(config.obstacle_clearance(v.net_id))
+            _obs_vc = config.stack_clearance(config.obstacle_clearance(v.net_id))
+            if hasattr(config, 'pair_clearance'):
+                _obs_vc = max(_obs_vc, config.pair_clearance(net_id, v.net_id, kind='stack'))
+            clr = _obs_vc
             if getattr(edge_pcb, '_pairwise_clearances', None):
                 from pairwise_clearances import pair_min_clearance as _pw_clr
                 clr = max(clr, _pw_clr(edge_pcb, net_id, v.net_id, None))
@@ -358,6 +364,11 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
                     d_p = math.hypot(vx - p.global_x, vy - p.global_y)
                     if d_p > 1e-6 and d_p < via_drill / 2.0 + p_drill / 2.0 + h2h - eps:
                         return False
+                _snpc_l = getattr(config, 'same_net_pad_clearance', -1.0)
+                if (_snpc_l is not None and _snpc_l > 0 and not p_drill
+                        and not _pad_has_no_copper(p)):
+                    if point_to_pad_distance(vx, vy, p) < vr + _snpc_l - eps:
+                        return False
                 continue
             if _pad_has_no_copper(p):
                 continue
@@ -365,8 +376,18 @@ def _tap_via_site_legal(via_pos: Tuple[float, float], via_size: float,
             obs_c = config.obstacle_clearance(pnid)
             if '*.Cu' in (getattr(p, 'layers', None) or ()) or not p_lyrs:
                 clr = config.stack_clearance(obs_c)
+                if hasattr(config, 'pair_clearance'):
+                    clr = max(clr, config.pair_clearance(net_id, pnid, kind='stack'))
+                if getattr(edge_pcb, '_pairwise_clearances', None):
+                    from pairwise_clearances import pair_min_clearance as _pw_clr
+                    clr = max(clr, _pw_clr(edge_pcb, net_id, pnid, None))
             else:
                 clr = max(config.layer_clearance(l, obs_c) for l in p_lyrs)
+                if hasattr(config, 'pair_clearance'):
+                    clr = max(clr, max(config.pair_clearance(net_id, pnid, l, kind='layer') for l in p_lyrs))
+                if getattr(edge_pcb, '_pairwise_clearances', None):
+                    from pairwise_clearances import pair_min_clearance as _pw_clr
+                    clr = max(clr, max(_pw_clr(edge_pcb, net_id, pnid, l) for l in p_lyrs))
             clr = config.pad_override_clearance(clr, p)
             if point_to_pad_distance(vx, vy, p) < vr + clr - eps:
                 return False
@@ -1189,9 +1210,15 @@ class SharedViaMaps:
 
     @staticmethod
     def _key(config: GridRouteConfig, same_net_pad_clearance: float) -> Tuple:
+        lc = (tuple(sorted((config.layer_clearances or {}).items()))
+              if getattr(config, 'layer_clearances', None) else ())
+        nc = (tuple(sorted((config.net_clearances or {}).items()))
+              if getattr(config, 'net_clearances', None) else ())
+        ncf = getattr(config, 'net_clearance_floor', None)
         return (config.grid_step, config.clearance, config.via_size,
                 config.via_drill, config.hole_to_hole_clearance,
-                config.board_edge_clearance, same_net_pad_clearance)
+                config.board_edge_clearance, same_net_pad_clearance,
+                lc, nc, ncf)
 
     def get(self, config: GridRouteConfig, same_net_pad_clearance: float = -1.0):
         """Whole-board via map for this config, or None when the caller should
@@ -1575,7 +1602,10 @@ def _same_net_copper_targets(pad, pad_layer, net_id, local, pcb_data, config,
         track_half = config.track_width / 2
         pad_reach = max(pad.size_x, pad.size_y) / 2
         step = max(config.grid_step, 0.1)
-        r = pad_reach + config.clearance + track_half
+        _t_clr = (config.pair_clearance(net_id, net_id, pad_layer, kind='layer')
+                  if hasattr(config, 'pair_clearance')
+                  else config.layer_clearance(pad_layer, config.clearance))
+        r = pad_reach + _t_clr + track_half
         while r <= radius:
             ring = []
             for k in range(16):
@@ -1715,8 +1745,13 @@ def try_tap_pad(
         # (#189 via-in-pad unblock). Conservative: full via diameter + clearance +
         # a couple grid cells of slack, and make_local_window still pulls in items
         # within its _ITEM_MARGIN beyond the window, so no near obstacle is missed.
+        _max_clr_w = max(
+            [config.clearance]
+            + list((getattr(config, 'net_clearances', None) or {}).values())
+            + list((getattr(config, 'layer_clearances', None) or {}).values())
+        )
         half_size = (max(pad.size_x, pad.size_y) / 2 + via_size
-                     + config.clearance + 2 * config.grid_step)
+                     + _max_clr_w + 2 * config.grid_step)
     _lc_key = half_size if _local_cache is not None else None
     _lc_hit = _local_cache.get(_lc_key) if _lc_key is not None else None
     if _lc_hit is not None:
@@ -1784,8 +1819,23 @@ def try_tap_pad(
         # retry, where the clearance is checked with zero margin.
         routing_config = config
         if routing_clearance_cushion:
-            routing_config = replace(
-                config, clearance=config.clearance + config.grid_step / 2)
+            _cush = config.grid_step / 2
+            _rc_kw = {'clearance': config.clearance + _cush}
+            if getattr(config, 'net_clearance_floor', None) is not None:
+                _rc_kw['net_clearance_floor'] = config.net_clearance_floor + _cush
+            if getattr(config, 'net_clearances', None):
+                _rc_kw['net_clearances'] = {
+                    k: v + _cush for k, v in config.net_clearances.items()
+                }
+            if getattr(config, 'layer_clearances', None):
+                _rc_kw['layer_clearances'] = {
+                    k: v + _cush for k, v in config.layer_clearances.items()
+                }
+            if getattr(config, 'track_clearances', None):
+                _rc_kw['track_clearances'] = {
+                    k: v + _cush for k, v in config.track_clearances.items()
+                }
+            routing_config = replace(config, **_rc_kw)
         ro = _memo_window_build(
             pcb_data, build_routing_obstacle_map, wkey, local, routing_config,
             net_id, pad_layer, skip_pad_blocking=False, verbose=False)
@@ -2015,8 +2065,12 @@ def try_tap_pad(
     # rule OR if moving the via pushed it into foreign copper / drill spacing.
     via_pos, _edge_moved = clamp_tap_via_to_edge(
         via_pos, pad, pcb_data, config, via_size)
+    _vgx, _vgy = coord.to_grid(via_pos[0], via_pos[1])
+    _vfx, _vfy = coord.to_float(_vgx, _vgy)
+    _off_grid = (abs(via_pos[0] - _vfx) > 1e-6
+                 or abs(via_pos[1] - _vfy) > 1e-6)
     if not _tap_via_site_legal(via_pos, via_size, via_drill, net_id,
-                               local, config, check_copper=_edge_moved,
+                               local, config, check_copper=(_edge_moved or _off_grid),
                                pad=pad, zone_filter=zone_filter,
                                board_pcb=pcb_data):
         return TapResult(success=False, via_blocked=True)

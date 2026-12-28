@@ -154,6 +154,21 @@ class _ReplayStampProxy:
         self.ops.append(('sv1', (int(gx), int(gy))))
         self._real.add_static_blocked_via(gx, gy)
 
+    def stamp_keepout_polygon(self, outer, holes, track_clear, via_clear,
+                              grid_step, tie_eps, layer_idxs,
+                              block_tracks, block_vias, clip=None):
+        # Issue #8: record native Rust rule-area keepout stamps so cached
+        # static replays (later nets + final reconciliation) never drop them!
+        args = (
+            list(outer), [list(h) for h in holes],
+            float(track_clear), float(via_clear),
+            float(grid_step), float(tie_eps),
+            list(layer_idxs), bool(block_tracks), bool(block_vias),
+            tuple(clip) if clip is not None else None,
+        )
+        self.ops.append(('kp', args))
+        self._real.stamp_keepout_polygon(*args)
+
     def __getattr__(self, name):
         return getattr(self._real, name)
 
@@ -188,6 +203,8 @@ def _replay_ops(obstacles, ops):
             obstacles.add_static_blocked_cell(data[0], data[1], data[2])
         elif kind == 'sv1':
             obstacles.add_static_blocked_via(data[0], data[1])
+        elif kind == 'kp':
+            obstacles.stamp_keepout_polygon(*data)
 
 
 def _remove_recorded_ops(obstacles, ops):
@@ -5200,8 +5217,12 @@ def add_drill_hole_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
     # also carries #441's ring-uncovered plated holes, which check_drc's via
     # arm does not grade.
     if npth_holes and _hole_clr > 0:
+        # Issue #13: add a 5um safety cushion on the NPTH via-copper stamp so
+        # coarse-grid quantization / tie-OPEN boundary rounding never lands a
+        # via a few microns below the board's declared min_hole_clearance.
         _via_hole_clr = (max(config.clearance, _hole_clr)
-                         + (config.via_size - config.via_drill) / 2.0)
+                         + (config.via_size - config.via_drill) / 2.0
+                         + 0.005)
         if _via_hole_clr > config.hole_to_hole_clearance + 1e-9:
             block_via_cells_near_drills(obstacles, npth_holes, config.via_drill,
                                         _via_hole_clr, config.grid_step)

@@ -41,6 +41,14 @@ def _ast_sides(node) -> Tuple[bool, bool]:
     return ua, ub
 
 
+def _split_or_branches(node) -> List[object]:
+    """Flatten top-level ('or', left, right) disjuncts (handles symmetric
+    KiCad idioms like '(A_iso && B_gnd) || (B_iso && A_gnd)'; Issue #12)."""
+    if isinstance(node, tuple) and len(node) == 3 and node[0] == 'or':
+        return _split_or_branches(node[1]) + _split_or_branches(node[2])
+    return [node]
+
+
 def _split_and_conjuncts(node) -> List[object]:
     """Flatten top-level ('and', left, right) conjuncts."""
     if isinstance(node, tuple) and len(node) == 3 and node[0] == 'and':
@@ -100,68 +108,78 @@ def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
         ua, ub = _ast_sides(ast)
         if not (ua or ub):
             continue
-        # Factor top-level && conjuncts into A-only, B-only, and global predicates.
-        # Also handle single-sided rules (e.g. A.hasNetclass('HV_MAINS') or
-        # A.NetName == '*ISO1*'): in KiCad DRC a single-sided clearance rule binds
-        # every matching net against all other nets (GitHub #7).
-        conjuncts = _split_and_conjuncts(ast)
-        a_parts, b_parts, g_parts, mixed = [], [], [], False
-        for c in conjuncts:
-            ca, cb = _ast_sides(c)
-            if ca and cb:
-                mixed = True
-                break
-            elif ca:
-                a_parts.append(c)
-            elif cb:
-                b_parts.append(c)
-            else:
-                g_parts.append(c)
-        if mixed or (not a_parts and not b_parts):
-            continue
-        pred_a = _make_and(g_parts + a_parts) if a_parts else None
-        pred_b = _make_and(g_parts + b_parts) if b_parts else None
         rule_layers = rule.layers_for(copper)
         rule_layers = list(copper) if rule_layers is None else list(rule_layers)
         if not rule_layers:
             continue
-        # Check whether any conjunct depends on layer; if not, evaluate once.
-        sample_layer = rule_layers[0]
-        try:
-            group_a: Set[int] = set()
-            group_b: Set[int] = set()
-            for nid in nids:
-                item_a = rules.item_for_net(nid, 'track', sample_layer)
-                item_b = rules.item_for_net(nid, 'track', sample_layer)
-                if pred_a is None or bool(_eval(pred_a, item_a, None, sample_layer)):
-                    group_a.add(nid)
-                if pred_b is None or bool(_eval(pred_b, None, item_b, sample_layer)):
-                    group_b.add(nid)
-        except Unsupported:
-            continue
-        except Exception:
-            continue
-        if not group_a or not group_b:
-            continue
-        # Skip degenerate rules that match every net against every net (those
-        # are board-wide clearances, not pairwise moats).
-        if len(group_a) == len(nids) and len(group_b) == len(nids):
-            continue
-        # Only track rules that raise clearance above the board minimum.
         bmin = (getattr(rules, 'board_min', None) or {}).get('min_clearance') or 0.0
         if req_clr <= bmin + 1e-6:
             continue
-        out.append({
-            'rule': rule.name,
-            'clearance': float(req_clr),
-            'layers': frozenset(rule_layers),
-            'group_a': frozenset(group_a),
-            'group_b': frozenset(group_b),
-        })
+        sample_layer = rule_layers[0]
+        branches = _split_or_branches(ast)
+        # Every branch must be cleanly factorable into A-only / B-only conjuncts
+        # so we never partially honour a rule with an unmodelled branch.
+        branch_pairs: List[Tuple[FrozenSet[int], FrozenSet[int]]] = []
+        all_branches_ok = True
+        for br in branches:
+            conjuncts = _split_and_conjuncts(br)
+            a_parts, b_parts, g_parts, mixed = [], [], [], False
+            for c in conjuncts:
+                ca, cb = _ast_sides(c)
+                if ca and cb:
+                    mixed = True
+                    break
+                elif ca:
+                    a_parts.append(c)
+                elif cb:
+                    b_parts.append(c)
+                else:
+                    g_parts.append(c)
+            if mixed or (not a_parts and not b_parts):
+                all_branches_ok = False
+                break
+            pred_a = _make_and(g_parts + a_parts) if a_parts else None
+            pred_b = _make_and(g_parts + b_parts) if b_parts else None
+            try:
+                group_a: Set[int] = set()
+                group_b: Set[int] = set()
+                for nid in nids:
+                    item_a = rules.item_for_net(nid, 'track', sample_layer)
+                    item_b = rules.item_for_net(nid, 'track', sample_layer)
+                    if pred_a is None or bool(_eval(pred_a, item_a, None, sample_layer)):
+                        group_a.add(nid)
+                    if pred_b is None or bool(_eval(pred_b, None, item_b, sample_layer)):
+                        group_b.add(nid)
+            except (Unsupported, Exception):
+                all_branches_ok = False
+                break
+            if not group_a or not group_b:
+                continue
+            if len(group_a) == len(nids) and len(group_b) == len(nids):
+                all_branches_ok = False
+                break
+            ga_f, gb_f = frozenset(group_a), frozenset(group_b)
+            # Deduplicate symmetric mirrors ((A, B) == (B, A))
+            canon = (ga_f, gb_f) if (len(ga_f), sorted(ga_f)) <= (len(gb_f), sorted(gb_f)) else (gb_f, ga_f)
+            if canon not in branch_pairs:
+                branch_pairs.append(canon)
+        if not all_branches_ok or not branch_pairs:
+            continue
+        rl_f = frozenset(rule_layers)
+        for ga_f, gb_f in branch_pairs:
+            out.append({
+                'rule': rule.name,
+                'clearance': float(req_clr),
+                'layers': rl_f,
+                'group_a': ga_f,
+                'group_b': gb_f,
+            })
         if not getattr(rule, 'honoured', None):
+            tot_a = len(set().union(*(p[0] for p in branch_pairs)))
+            tot_b = len(set().union(*(p[1] for p in branch_pairs)))
             rule.honoured = (
                 f"honoured as pairwise moat clearance ({req_clr:g}mm between "
-                f"{len(group_a)} and {len(group_b)} net(s))"
+                f"{tot_a} and {tot_b} net(s))"
             )
     return out
 

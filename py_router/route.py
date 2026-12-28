@@ -566,10 +566,28 @@ def _final_regrade(pcb_data, output_file: str, return_results: bool,
     _by_run_set = set(record.get('broken_by_run') or ())
     if _by_run_set:
         _br = sorted(_by_run_set)
-        print(f"  {RED}Broken by this run, outside its routing scope (connected "
-              f"on the input; ripped and not restored): "
-              f"{', '.join(_br[:12])}"
-              + (f" (+{len(_br) - 12} more)" if len(_br) > 12 else '') + RESET)
+        _zone_net_names = {
+            name_of.get(z.net_id)
+            for z in (getattr(pcb_data, 'zones', None) or ())
+            if getattr(z, 'net_id', 0) in name_of
+        }
+        _pour_cut_br = [
+            n for n in _br
+            if n in _zone_net_names
+            and not orig_seg_by_net.get(_in_id.get(n, -1))
+            and not orig_via_by_net.get(_in_id.get(n, -1))
+        ]
+        _ripped_br = [n for n in _br if n not in set(_pour_cut_br)]
+        if _ripped_br:
+            print(f"  {RED}Broken by this run, outside its routing scope (connected "
+                  f"on the input; ripped and not restored): "
+                  f"{', '.join(_ripped_br[:12])}"
+                  + (f" (+{len(_ripped_br) - 12} more)" if len(_ripped_br) > 12 else '') + RESET)
+        if _pour_cut_br:
+            print(f"  {RED}Broken by this run, outside its routing scope (zone pour "
+                  f"fragmented by new copper; not ripped): "
+                  f"{', '.join(_pour_cut_br[:12])}"
+                  + (f" (+{len(_pour_cut_br) - 12} more)" if len(_pour_cut_br) > 12 else '') + RESET)
     _out_scope = sorted({n for n in fs + osn
                          + [d['net_name'] for d in record['failed_multipoint']]
                          if n not in _scope_set and n not in _by_run_set})
@@ -1153,9 +1171,26 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
             except ImportError:
                 _srv_pcp = None
             if _srv_pcp is not None:
+                # Issue #13: do not inject vias onto an unowned pour net that was
+                # excluded from an explicit --nets subset AND had zero tracks/vias
+                # on the input board. Full-board runs allow all return nets.
+                _allowed_rv_nids = None
+                if scope_names:
+                    _all_board_net_names = {
+                        n.name for n in (getattr(board, 'nets', None) or {}).values()
+                        if getattr(n, 'name', '')
+                    }
+                    if len(scope_names) < len(_all_board_net_names):
+                        _in_cu_nids = ({s.net_id for s in (getattr(pcb_data, 'segments', None) or ()) if s.net_id}
+                                       | {v.net_id for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id})
+                        _allowed_rv_nids = {
+                            nid for nid, n in (getattr(board, 'nets', None) or {}).items()
+                            if getattr(n, 'name', '') in scope_names or nid in _in_cu_nids
+                        }
                 _rv_res = _srv_pcp(
                     board, board_cfg, results=None,
-                    respect_keep_input_copper=keep_input_copper)
+                    respect_keep_input_copper=keep_input_copper,
+                    allowed_return_net_ids=_allowed_rv_nids)
                 rv_vias = list((_rv_res or {}).get('vias') or ())
                 rv_segs = list((_rv_res or {}).get('segments') or ())
         if rv_vias:
@@ -6449,7 +6484,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         'layer_swaps': total_layer_swaps,
         'successful': successful,
         'failed': failed,
-        'total_time': round(total_time, 2),
+        'main_loop_time_s': round(total_time, 2),
+        'total_time': round(time.monotonic() - _wall_t0, 2),
         'wall_time_s': round(time.monotonic() - _wall_t0, 2),
         'phase_times_s': dict(_phase_times),
         'total_iterations': total_iterations,
@@ -6475,8 +6511,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         from fab_tiers import escalation_summary
         _dr = escalation_summary()
         _rules = getattr(config, 'rules', None)
-        if _rules is not None:
-            _dr['unsupported_rules'] = [n for n, _why in _rules.unsupported()]
+        _unsup_names = ([n for n, _why in _rules.unsupported()]
+                        if _rules is not None else [])
+        for _sk_rn in (getattr(config, '_dru_skipped_rules', None) or ()):
+            if _sk_rn not in _unsup_names:
+                _unsup_names.append(_sk_rn)
+        if _rules is not None or _unsup_names:
+            _dr['unsupported_rules'] = _unsup_names
         summary['design_rules'] = _dr
     except Exception as _dre:                                   # noqa: BLE001
         summary['design_rules'] = {'error': str(_dre)}
@@ -9477,11 +9518,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             for _sm_wt in _SUMMARY_SINK:
                 if isinstance(_sm_wt, dict):
                     _sm_wt['wall_time_s'] = _final_wall_s
+                    _sm_wt['total_time'] = _final_wall_s
                     _sm_wt['phase_times_s'] = dict(_final_pt)
             _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0],
                                       _FINAL_REGRADE[0])
             if _merged is not None:
                 _merged['wall_time_s'] = _final_wall_s
+                _merged['total_time'] = _final_wall_s
                 _merged['phase_times_s'] = dict(_final_pt)
             _json_doc1173 = _merged
             # #962: set on the MERGED document. The printed JSON_SUMMARY

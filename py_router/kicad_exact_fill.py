@@ -58,32 +58,24 @@ src = sys.argv[1]
 dst = sys.argv[2]
 if len(sys.argv) > 3:
     sys.path.insert(0, sys.argv[3])   # py_router, for kicad_exact_fill
+print("STAGE:load", flush=True)
 board = pcbnew.LoadBoard(src)
 if board is None:
-    # LoadBoard returns None (no exception) on a file it rejects;
-    # ZONE_FILLER(None) then SEGFAULTS in C++ -- a macOS crash-report popup
-    # per occurrence during test runs. Exit cleanly; the caller already
-    # degrades to the raster model on any non-REFILL_OK outcome.
-    print("REFILL_FAIL LoadBoard returned None")
+    print("REFILL_FAIL LoadBoard returned None", flush=True)
     sys.exit(3)
-# LoadBoard's net propagation REASSIGNS the netcode of a via/track that
-# touches a STALE fill (no knockout around it yet) to the zone's net, so
-# filling as-loaded keeps NO knockout around it -- phantom pour joins for
-# exactly the copper the fill was meant to pull back from. Restore the
-# FILE's stored netcodes before filling (mez_rx: 24 fanout vias per load).
+print("STAGE:repin", flush=True)
 try:
     from kicad_exact_fill import repin_netcodes_from_file
     n = repin_netcodes_from_file(board, src)
     if n:
-        print("REPIN", n)
+        print("REPIN", n, flush=True)
 except Exception as e:
-    print("(net repin skipped:", e, ")")
+    print("(net repin skipped:", e, ")", flush=True)
+print("STAGE:fill", flush=True)
 filler = pcbnew.ZONE_FILLER(board)
 zones = board.Zones()
 filler.Fill(zones)
-# aSkipSettings: dst is parsed for island polygons only; the settings save
-# aborts this subprocess (SIGABRT, degrading the fill to the raster model)
-# when the staged project predates KiCad 10.
+print("STAGE:save", flush=True)
 pcbnew.SaveBoard(dst, board, aSkipSettings=True)
 print("REFILL_OK", len(list(zones)), flush=True)
 # Exit immediately without C++ static destructors (~KIWAY / wxWidgets teardown
@@ -596,16 +588,100 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
-        # 3rd arg: py_router dir, so the script can import kicad_exact_fill
-        # for the net re-pin (LoadBoard flips netcodes over stale fills).
-        r = subprocess.run([kpy, script, staged, filled,
-                            os.path.dirname(os.path.abspath(__file__))],
+        def _valid_filled_board(path: str) -> bool:
+            if not os.path.isfile(path) or os.path.getsize(path) < 64:
+                return False
+            try:
+                with open(path, 'r', encoding='utf-8', errors='replace') as _vf:
+                    _head = _vf.read(256)
+                return '(kicad_pcb' in _head
+            except OSError:
+                return False
+
+        def _strip_filled_polygons(text: str) -> str:
+            # Strip pre-existing (filled_polygon ...) blocks before retrying a
+            # headless pcbnew SIGSEGV (KiCad 9 can crash on stale input fills).
+            out_parts = []
+            pos = 0
+            n_t = len(text)
+            needle = '(filled_polygon'
+            while True:
+                idx = text.find(needle, pos)
+                if idx < 0:
+                    out_parts.append(text[pos:])
+                    break
+                out_parts.append(text[pos:idx])
+                depth = 0
+                j = idx
+                in_q = False
+                esc = False
+                while j < n_t:
+                    ch = text[j]
+                    if esc:
+                        esc = False
+                    elif ch == '\\' and in_q:
+                        esc = True
+                    elif ch == '"':
+                        in_q = not in_q
+                    elif not in_q:
+                        if ch == '(':
+                            depth += 1
+                        elif ch == ')':
+                            depth -= 1
+                            if depth == 0:
+                                j += 1
+                                break
+                    j += 1
+                pos = j
+            return ''.join(out_parts)
+
+        py_dir = os.path.dirname(os.path.abspath(__file__))
+        r = subprocess.run([kpy, script, staged, filled, py_dir],
                            capture_output=True, text=True, timeout=timeout)
-        if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
-            _why = (r.stderr or '').strip()[-200:]
+        _ok_out = ('REFILL_OK' in (r.stdout or '') and os.path.isfile(filled))
+        # Issue #10: if pcbnew crashed with a signal (e.g. rc=-11 SIGSEGV) AFTER
+        # SaveBoard wrote a valid file, accept the written file; otherwise retry
+        # once on a copy with stale (filled_polygon ...) blocks stripped.
+        if not _ok_out and r.returncode < 0 and _valid_filled_board(filled):
+            _ok_out = True
+        if not _ok_out and r.returncode < 0:
+            try:
+                with open(staged, 'r', encoding='utf-8', errors='replace') as _sf:
+                    _raw_st = _sf.read()
+                if '(filled_polygon' in _raw_st:
+                    _stripped = _strip_filled_polygons(_raw_st)
+                    _staged2 = os.path.join(tmpdir, stem + '_nofill.kicad_pcb')
+                    with open(_staged2, 'w', encoding='utf-8') as _sf2:
+                        _sf2.write(_stripped)
+                    # Copy sibling .kicad_pro / .kicad_dru beside _staged2
+                    from copy_board import SIBLING_EXTS as _SIB_EXTS_RF
+                    for _sext in _SIB_EXTS_RF:
+                        if _sext != '.kicad_pro' and _sext != '.kicad_dru':
+                            continue
+                        _s_src = os.path.join(tmpdir, stem + _sext)
+                        if os.path.isfile(_s_src):
+                            shutil.copyfile(_s_src, os.path.join(tmpdir, stem + '_nofill' + _sext))
+                    try:
+                        os.unlink(filled)
+                    except OSError:
+                        pass
+                    r2 = subprocess.run([kpy, script, _staged2, filled, py_dir],
+                                        capture_output=True, text=True, timeout=timeout)
+                    if ('REFILL_OK' in (r2.stdout or '') and os.path.isfile(filled)) or (
+                            r2.returncode < 0 and _valid_filled_board(filled)):
+                        r = r2
+                        _ok_out = True
+            except Exception:
+                pass
+        if not _ok_out:
+            _stages = [ln.strip() for ln in (r.stdout or '').splitlines() if ln.strip().startswith('STAGE:')]
+            _last_st = f' last={_stages[-1]}' if _stages else ''
+            _why = ((r.stderr or '').strip()[-200:] + _last_st).strip()
             if verbose:
                 print(f"  (exact-fill refill failed: rc={r.returncode} {_why})")
-            if _mk is not None:
+            # Do not permanently memoise signal crashes (rc < 0, e.g. transient
+            # headless SIGSEGV) so later consumers can still retry cleanly (#10).
+            if _mk is not None and r.returncode >= 0:
                 if len(_REFILL_FAILED) >= _REFILL_MEMO_CAP:
                     _REFILL_FAILED.clear()
                 _REFILL_FAILED.add(_mk)

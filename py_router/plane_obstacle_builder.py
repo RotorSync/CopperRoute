@@ -443,6 +443,30 @@ def _foreign_filled_graphic_interiors(pcb_data: PCBData, coord: GridCoord,
     return out
 
 
+def _pair_or_obs_clr(config: GridRouteConfig, exclude_net_id: Optional[int],
+                     other_net_id: int, layer: Optional[str] = None,
+                     kind: str = 'layer', pcb_data: Optional[PCBData] = None) -> float:
+    """Resolve foreign-item clearance without dropping max(exclude, other)."""
+    if kind == 'stack':
+        base = config.stack_clearance(config.obstacle_clearance(other_net_id))
+        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
+            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, kind='stack'))
+    elif kind == 'track':
+        base_l = config.layer_clearance(layer, config.obstacle_clearance(other_net_id))
+        base = config.track_obstacle_clearance(other_net_id, base_l)
+        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
+            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, layer, kind='track'))
+    else:
+        obs = config.obstacle_clearance(other_net_id)
+        base = config.layer_clearance(layer, obs) if layer is not None else obs
+        if exclude_net_id is not None and hasattr(config, 'pair_clearance'):
+            base = max(base, config.pair_clearance(exclude_net_id, other_net_id, layer, kind='layer'))
+    if pcb_data is not None and exclude_net_id is not None and getattr(pcb_data, '_pairwise_clearances', None):
+        from pairwise_clearances import pair_min_clearance
+        base = max(base, pair_min_clearance(pcb_data, exclude_net_id, other_net_id, None if kind == 'stack' else layer))
+    return base
+
+
 def build_via_obstacle_map(
     pcb_data: PCBData,
     config: GridRouteConfig,
@@ -517,9 +541,10 @@ def build_via_obstacle_map(
         _half_cfg_via = config.via_size / 2
         _v_xyr = [
             (via.x, via.y,
-             via.size / 2 + _half_cfg_via + config.stack_clearance(
-                 config.clearance if via.net_id == exclude_net_id
-                 else config.obstacle_clearance(via.net_id)) + grid_cushion)
+             via.size / 2 + _half_cfg_via + (
+                 config.stack_clearance(config.clearance) if via.net_id == exclude_net_id
+                 else _pair_or_obs_clr(config, exclude_net_id, via.net_id, kind='stack', pcb_data=pcb_data)
+             ) + grid_cushion)
             for via in pcb_data.vias
         ]
         if _v_xyr:
@@ -527,9 +552,8 @@ def build_via_obstacle_map(
     else:
         _via_via_chunks = []
         for via in pcb_data.vias:
-            _clr = (config.clearance if via.net_id == exclude_net_id
-                    else config.obstacle_clearance(via.net_id))
-            _clr = config.stack_clearance(_clr)
+            _clr = (config.stack_clearance(config.clearance) if via.net_id == exclude_net_id
+                    else _pair_or_obs_clr(config, exclude_net_id, via.net_id, kind='stack', pcb_data=pcb_data))
             gx, gy = coord.to_grid(via.x, via.y)
             r_mm = via.size / 2 + config.via_size / 2 + _clr + grid_cushion
             rg = coord.to_grid_dist_safe(r_mm) + 1
@@ -558,10 +582,11 @@ def build_via_obstacle_map(
         _lay_clr = config.layer_clearance
         _has_lc = bool(getattr(config, "layer_clearances", None))
         _has_nc = bool(getattr(config, "net_clearances", None))
+        _has_pw = bool(getattr(pcb_data, "_pairwise_clearances", None))
         _ncf = getattr(config, "net_clearance_floor", None)
         _base_c = max(_ncf, config.clearance) if _ncf is not None else config.clearance
         _v_half = config.via_size / 2
-        if not _has_lc and not _has_nc:
+        if not _has_lc and not _has_nc and not _has_pw:
             _s_xyr = [
                 (s.start_x, s.start_y, s.end_x, s.end_y,
                  _v_half + s.width / 2 + _base_c + grid_cushion)
@@ -571,7 +596,9 @@ def build_via_obstacle_map(
         else:
             _s_xyr = [
                 (s.start_x, s.start_y, s.end_x, s.end_y,
-                 _v_half + s.width / 2 + _lay_clr(s.layer, _obs_clr(s.net_id)) + grid_cushion)
+                 _v_half + s.width / 2
+                 + _pair_or_obs_clr(config, exclude_net_id, s.net_id, layer=s.layer, kind='layer', pcb_data=pcb_data)
+                 + grid_cushion)
                 for s in pcb_data.segments
                 if s.net_id != exclude_net_id and s.layer.endswith(".Cu")
             ]
@@ -584,8 +611,7 @@ def build_via_obstacle_map(
             if seg.net_id == exclude_net_id or not seg.layer.endswith(".Cu"):
                 continue
             seg_expansion_mm = (config.via_size / 2 + seg.width / 2
-                                + config.layer_clearance(
-                                    seg.layer, config.obstacle_clearance(seg.net_id))
+                                + _pair_or_obs_clr(config, exclude_net_id, seg.net_id, layer=seg.layer, kind='layer', pcb_data=pcb_data)
                                 + grid_cushion)
             _va = segment_blocked_spans(seg.start_x, seg.start_y,
                                         seg.end_x, seg.end_y,
@@ -623,17 +649,16 @@ def build_via_obstacle_map(
                 continue
             pad_clearance = same_net_pad_clearance if is_target_net else None
             _base_net_clr = (pad_clearance if pad_clearance is not None
-                             else config.obstacle_clearance(net_id))
+                             else _pair_or_obs_clr(config, exclude_net_id, net_id))
             for pad in pads:
                 pad_count += 1
                 clr = _base_net_clr
                 if pad_clearance is None:
-                    if _has_lc_p:
-                        _pls = [l for l in (pad.layers or ()) if l.endswith(".Cu") and l != "*.Cu"]
-                        if "*.Cu" in (pad.layers or ()) or not _pls:
-                            clr = config.stack_clearance(clr)
-                        else:
-                            clr = max(config.layer_clearance(l, clr) for l in _pls)
+                    _pls = [l for l in (pad.layers or ()) if l.endswith(".Cu") and l != "*.Cu"]
+                    if "*.Cu" in (pad.layers or ()) or not _pls:
+                        clr = _pair_or_obs_clr(config, exclude_net_id, net_id, kind='stack', pcb_data=pcb_data)
+                    elif _has_lc_p or getattr(pcb_data, "_pairwise_clearances", None):
+                        clr = max(_pair_or_obs_clr(config, exclude_net_id, net_id, layer=l, kind='layer', pcb_data=pcb_data) for l in _pls)
                     clr = config.pad_override_clearance(clr, pad)
                 margin = _v_half_p + clr + _half_gs
                 if getattr(pad, "polygons", None):
@@ -663,7 +688,7 @@ def build_via_obstacle_map(
                 continue
             pad_clearance = same_net_pad_clearance if is_target_net else None
             for pad in pads:
-                _add_pad_via_obstacle(obstacles, pad, coord, config, clearance_override=pad_clearance)
+                _add_pad_via_obstacle(obstacles, pad, coord, config, clearance_override=pad_clearance, exclude_net_id=exclude_net_id, pcb_data=pcb_data)
                 pad_count += 1
     # #962: the target net's solder-paste OPENINGS, at the same clearance its
     # pads get. The pad loop above sees the declared pad; the opening can be
@@ -742,7 +767,9 @@ def _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode, layer_idx=N
 
 def _add_pad_via_obstacle(obstacles: GridObstacleMap, pad: Pad,
                            coord: GridCoord, config: GridRouteConfig,
-                           clearance_override: float = None):
+                           clearance_override: float = None,
+                           exclude_net_id: Optional[int] = None,
+                           pcb_data: Optional[PCBData] = None):
     """Add a pad as via blocking obstacle using rectangular shape with rounded corners.
 
     clearance_override: if not None, use this edge-to-edge clearance instead of
@@ -753,18 +780,18 @@ def _add_pad_via_obstacle(obstacles: GridObstacleMap, pad: Pad,
     half_height = pad.size_y / 2
     # Add half grid step buffer to account for grid quantization errors.
     # Foreign pads are priced at their net's netclass clearance (#434).
-    clearance = (config.obstacle_clearance(pad.net_id)
+    clearance = (_pair_or_obs_clr(config, exclude_net_id, pad.net_id, pcb_data=pcb_data)
                  if clearance_override is None else clearance_override)
     # #498: a via barrel meets the pad's copper on each layer the pad carries
     # it -> max over the per-layer resolution ('*.Cu' = the whole stack).
     # FOREIGN pads only: an explicit override (same-net pads) is not a KiCad
     # clearance pair and keeps its value.
-    if clearance_override is None and getattr(config, 'layer_clearances', None):
+    if clearance_override is None and (getattr(config, 'layer_clearances', None) or (pcb_data is not None and getattr(pcb_data, '_pairwise_clearances', None))):
         _pls = [l for l in (pad.layers or []) if l.endswith('.Cu') and l != '*.Cu']
         if '*.Cu' in (pad.layers or []) or not _pls:
-            clearance = config.stack_clearance(clearance)
+            clearance = _pair_or_obs_clr(config, exclude_net_id, pad.net_id, kind='stack', pcb_data=pcb_data)
         else:
-            clearance = max(config.layer_clearance(l, clearance) for l in _pls)
+            clearance = max(_pair_or_obs_clr(config, exclude_net_id, pad.net_id, layer=l, kind='layer', pcb_data=pcb_data) for l in _pls)
     # Honor a per-pad local clearance override (fiducial keep-clear rings etc.)
     # unless an explicit same-net override was supplied.
     if clearance_override is None:
@@ -1277,7 +1304,8 @@ def build_routing_obstacle_map(
     exclude_net_id: int,
     route_layer: str,
     skip_pad_blocking: bool = False,
-    verbose: bool = True
+    verbose: bool = True,
+    track_width: Optional[float] = None,
 ) -> GridObstacleMap:
     """
     Build obstacle map for A* routing on a specific layer.
@@ -1302,7 +1330,7 @@ def build_routing_obstacle_map(
     # Use THIS layer's routing width for keep-out math (issue #173 parity with
     # route.py's per-layer via/track expansion); == config.track_width unless
     # per-layer widths are set (impedance routing).
-    route_track_w = config.get_track_width(route_layer)
+    route_track_w = track_width if track_width is not None else config.get_track_width(route_layer)
 
     # Calculate grid dimensions for info
     board_bounds = pcb_data.board_info.board_bounds
@@ -1343,8 +1371,7 @@ def build_routing_obstacle_map(
                     # board global), else copper routes within the pad's
                     # required clearance (no-net fiducial DRC, upduino #146).
                     pad_clr = config.pad_override_clearance(
-                        config.layer_clearance(  # #498: on route_layer
-                            route_layer, config.obstacle_clearance(net_id)),
+                        _pair_or_obs_clr(config, exclude_net_id, net_id, layer=route_layer, kind='layer', pcb_data=pcb_data),
                         pad)
                     # Half-grid discretization cushion, matching this file's own
                     # VIA stamps and build_base_obstacles (#173) -- the segment
@@ -1409,9 +1436,8 @@ def build_routing_obstacle_map(
         _tw_half = route_track_w / 2
         _s_xyr = [
             (s.start_x, s.start_y, s.end_x, s.end_y,
-             _tw_half + s.width / 2 + config.track_obstacle_clearance(
-                 s.net_id, config.layer_clearance(
-                     route_layer, config.obstacle_clearance(s.net_id))))
+             _tw_half + s.width / 2 + _pair_or_obs_clr(
+                 config, exclude_net_id, s.net_id, layer=route_layer, kind='track', pcb_data=pcb_data))
             for s in pcb_data.segments
             if s.net_id != exclude_net_id and s.layer == route_layer
         ]
@@ -1425,10 +1451,8 @@ def build_routing_obstacle_map(
             if seg.net_id == exclude_net_id or seg.layer != route_layer:
                 continue
             seg_expansion_mm = (route_track_w / 2 + seg.width / 2
-                                + config.track_obstacle_clearance(
-                                    seg.net_id, config.layer_clearance(
-                                        route_layer,
-                                        config.obstacle_clearance(seg.net_id))))
+                                + _pair_or_obs_clr(
+                                    config, exclude_net_id, seg.net_id, layer=route_layer, kind='track', pcb_data=pcb_data))
             _ca = segment_blocked_spans(seg.start_x, seg.start_y,
                                         seg.end_x, seg.end_y,
                                         seg_expansion_mm, coord.grid_step)
@@ -1468,8 +1492,7 @@ def build_routing_obstacle_map(
         # clearance envelope (#70). The grid-circle-on-quantised-cell form lost up
         # to ~half a cell on the via side.
         r_mm = (via.size / 2 + route_track_w / 2
-                + config.layer_clearance(  # #498: the route meets it on route_layer
-                    route_layer, config.obstacle_clearance(via.net_id))
+                + _pair_or_obs_clr(config, exclude_net_id, via.net_id, layer=route_layer, kind='layer', pcb_data=pcb_data)
                 + config.grid_step / 2)
         rg = coord.to_grid_dist_safe(r_mm)
         r_sq = (r_mm - GRID_TIE_EPS) ** 2   # tie -> OPEN; twin in obstacle_cache

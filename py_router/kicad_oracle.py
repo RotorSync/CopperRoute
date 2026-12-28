@@ -241,6 +241,9 @@ def _fast_connectivity_project(board_file: str):
         shutil.copyfile(board_file, staged_pcb)
         with open(staged_pro, 'w', encoding='utf-8') as f:
             json.dump(proj, f, indent=2)
+        sibling_dru = os.path.splitext(board_file)[0] + '.kicad_dru'
+        if os.path.isfile(sibling_dru):
+            shutil.copyfile(sibling_dru, os.path.join(tmpdir, stem + '.kicad_dru'))
         return staged_pcb, tmpdir
     except Exception:
         return board_file, None
@@ -323,12 +326,51 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         out = f.name
     staged, tmpdir = _fast_connectivity_project(board_file)
     t0 = time.monotonic()
+    def _cli_has_refill_zones(cli_bin: str) -> bool:
+        cache = getattr(_fast_connectivity_project, '_refill_flag_cache', None)
+        if cache is None:
+            cache = {}
+            _fast_connectivity_project._refill_flag_cache = cache
+        if cli_bin in cache:
+            return cache[cli_bin]
+        try:
+            hr = subprocess.run([cli_bin, 'pcb', 'drc', '--help'],
+                                capture_output=True, text=True, timeout=10)
+            ok = '--refill-zones' in ((hr.stdout or '') + (hr.stderr or ''))
+        except Exception:
+            ok = False
+        cache[cli_bin] = ok
+        return ok
+
     try:
-        r = subprocess.run(
-            [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
-             '-o', out, '--severity-all', '--refill-zones'],
-            capture_output=True, text=True, timeout=timeout)
+        cmd = [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
+               '-o', out, '--severity-all']
+        if _cli_has_refill_zones(kicad_cli):
+            cmd.append('--refill-zones')
+        else:
+            # KiCad 9 kicad-cli rejects --refill-zones (Issue #10): pre-fill
+            # the staged copy via pcbnew.ZONE_FILLER before running kicad-cli.
+            try:
+                from kicad_exact_fill import find_kicad_python, _REFILL_SCRIPT
+                kpy = find_kicad_python()
+                if kpy and tmpdir:
+                    rf_script = os.path.join(tmpdir, '_oracle_refill.py')
+                    with open(rf_script, 'w', encoding='utf-8') as _rfh:
+                        _rfh.write(_REFILL_SCRIPT)
+                    rf_dst = os.path.join(tmpdir, os.path.splitext(os.path.basename(staged))[0] + '_rf.kicad_pcb')
+                    _rfr = subprocess.run(
+                        [kpy, rf_script, staged, rf_dst,
+                         os.path.dirname(os.path.abspath(__file__))],
+                        capture_output=True, text=True, timeout=min(timeout, 180))
+                    if os.path.isfile(rf_dst) and os.path.getsize(rf_dst) > 64:
+                        shutil.copyfile(rf_dst, staged)
+            except Exception:
+                pass
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode not in (0, 5):  # 5 = violations exist, still wrote json
+            _err_s = (r.stderr or r.stdout or '').strip()[:200]
+            if _err_s:
+                print(f"  KiCad-oracle recheck: kicad-cli exited rc={r.returncode}: {_err_s}")
             return None
         with open(out) as f:
             data = json.load(f)

@@ -237,10 +237,13 @@ def _rule_layers(rule, copper_layers, notes) -> Optional[List[str]]:
     outer = [l for l in copper_layers if l in ("F.Cu", "B.Cu")]
     inner = [l for l in copper_layers if l not in ("F.Cu", "B.Cu")]
     clause_set = cond_set = None
+    # Pass 1: resolve (layer ...) clause BEFORE (condition ...) so rules where
+    # (condition "A.Type == 'Track' || B.Type == 'Track'") precedes (layer outer)
+    # (e.g. Outer_Cu_Track_Clearance, Issue #12) see clause_set already populated!
     for item in rule:
-        if not isinstance(item, list) or not item:
+        if not isinstance(item, list) or len(item) < 2:
             continue
-        if item[0] == "layer" and len(item) >= 2:
+        if item[0] == "layer":
             arg = item[1]
             if arg == "outer":
                 clause_set = list(outer)
@@ -252,11 +255,12 @@ def _rule_layers(rule, copper_layers, notes) -> Optional[List[str]]:
                 clause_set = []  # a copper layer this board doesn't have
             else:
                 return None  # non-copper / wildcard layer clause: out of subset
-        elif item[0] == "condition" and len(item) >= 2:
+    # Pass 2: evaluate (condition ...) clauses
+    for item in rule:
+        if not isinstance(item, list) or len(item) < 2:
+            continue
+        if item[0] == "condition":
             expr = item[1]
-            # Pure onLayer terms joined by ||, OR pure Track-type predicates
-            # (e.g. Outer_Cu_Track_Clearance: "A.Type == 'Track' || B.Type == 'Track'"
-            # paired with a copper (layer outer/inner/X.Cu) clause; GitHub #7).
             found = _ONLAYER.findall(expr)
             residue = _ONLAYER.sub("", expr).replace("||", "").strip()
             if not residue and found:
@@ -795,6 +799,17 @@ def install_layer_clearances(config, layer_clearances, input_file, pcb_data=None
                                         'pairwise_clearances', None) or ())
         if isinstance(m, dict) and m.get('rule')
     }
+    _skipped_rules = []
+    for note in notes:
+        _m_rn = re.match(r"rule '([^']+)':", note)
+        if _m_rn and "skipped, KiCad will still enforce it" in note:
+            _rname = _m_rn.group(1)
+            if _rname not in _pw_handled and _rname not in _skipped_rules:
+                _skipped_rules.append(_rname)
+    try:
+        config._dru_skipped_rules = tuple(_skipped_rules)
+    except Exception:
+        pass
     if _key not in _ANNOUNCED:
         _ANNOUNCED.add(_key)
         for note in notes:

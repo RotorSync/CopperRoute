@@ -2186,7 +2186,9 @@ def repair_planes(
             # dropped (the rip existed to clear that corridor); its pad may
             # then re-grade disconnected -- the honest pre-existing state.
             _still_open = []
-            for _cid in _casualties:
+            _custody_check_ids = list(dict.fromkeys(
+                list(_casualties) + list(inplace_reconnected_ids)))
+            for _cid in _custody_check_ids:
                 if _cid in pcb_data.nets:
                     from check_connected import check_net_connectivity as _cnc_r
                     _rr = _cnc_r(_cid,
@@ -2285,14 +2287,54 @@ def repair_planes(
                           # lists, its via keeping its protection spec.
                           from rip_restore import _stub_subset, _copper_conflicts
                           _ss, _sv = _stub_subset(pcb_data, _cid, _osegs, _ovias)
+                          _ss_ids = {id(_x) for _x in _ss}
+                          _sv_ids = {id(_x) for _x in _sv}
+                          _ordered_segs = list(_ss) + [
+                              _x for _x in _osegs if id(_x) not in _ss_ids]
+                          _ordered_vias = list(_sv) + [
+                              _x for _x in _ovias if id(_x) not in _sv_ids]
                           _have_s = {id(_x) for _x in pcb_data.segments}
                           _have_v = {id(_x) for _x in pcb_data.vias}
-                          _ks = [_x for _x in _ss if id(_x) not in _have_s
-                                 and not _copper_conflicts(
-                                     pcb_data, config, {_cid}, [_x], [])]
-                          _kv = [_x for _x in _sv if id(_x) not in _have_v
-                                 and not _copper_conflicts(
-                                     pcb_data, config, {_cid}, [], [_x])]
+                          _seen_seg_geom = {
+                              (_s.layer,
+                               tuple(sorted((
+                                   (round(_s.start_x, 3), round(_s.start_y, 3)),
+                                   (round(_s.end_x, 3), round(_s.end_y, 3)),
+                               ))),
+                               round(_s.width, 4))
+                              for _s in pcb_data.segments if _s.net_id == _cid
+                          }
+                          _seen_via_geom = {
+                              (round(_v.x, 3), round(_v.y, 3))
+                              for _v in pcb_data.vias if _v.net_id == _cid
+                          }
+                          _ks = []
+                          for _x in _ordered_segs:
+                              if id(_x) in _have_s:
+                                  continue
+                              _sk = (_x.layer,
+                                     tuple(sorted((
+                                         (round(_x.start_x, 3), round(_x.start_y, 3)),
+                                         (round(_x.end_x, 3), round(_x.end_y, 3)),
+                                     ))),
+                                     round(_x.width, 4))
+                              if _sk in _seen_seg_geom:
+                                  continue
+                              if not _copper_conflicts(
+                                      pcb_data, config, {_cid}, [_x], []):
+                                  _seen_seg_geom.add(_sk)
+                                  _ks.append(_x)
+                          _kv = []
+                          for _x in _ordered_vias:
+                              if id(_x) in _have_v:
+                                  continue
+                              _vk = (round(_x.x, 3), round(_x.y, 3))
+                              if _vk in _seen_via_geom:
+                                  continue
+                              if not _copper_conflicts(
+                                      pcb_data, config, {_cid}, [], [_x]):
+                                  _seen_via_geom.add(_vk)
+                                  _kv.append(_x)
                           if _ks or _kv:
                               pcb_data.segments.extend(_ks)
                               pcb_data.vias.extend(_kv)
@@ -2302,9 +2344,11 @@ def repair_planes(
                                        'end': (_x.end_x, _x.end_y),
                                        'width': _x.width, 'layer': _x.layer,
                                        'net_id': _x.net_id})
-                                  _prov_seg(_x.net_id, _x.layer, _x.start_x,
-                                            _x.start_y, _x.end_x, _x.end_y,
-                                            'custody-stub')
+                                  _prov_seg(
+                                      _x.net_id, _x.layer, _x.start_x,
+                                      _x.start_y, _x.end_x, _x.end_y,
+                                      'custody-stub' if id(_x) in _ss_ids
+                                      else 'custody-piece')
                               for _x in _kv:
                                   all_new_vias.append(
                                       {'x': _x.x, 'y': _x.y, 'size': _x.size,
@@ -2315,13 +2359,33 @@ def repair_planes(
                                        'tenting_attrs': dict(
                                            getattr(_x, 'tenting_attrs', None)
                                            or {})})
-                                  _prov_via(_x.net_id, _x.x, _x.y,
-                                            'custody-stub')
+                                  _prov_via(
+                                      _x.net_id, _x.x, _x.y,
+                                      'custody-stub' if id(_x) in _sv_ids
+                                      else 'custody-piece')
                               _cust['stub'] = _cust.get('stub', 0) + 1
-                              print(f"  {YELLOW}  kept its escape stub "
-                                    f"({len(_ks)} seg(s), {len(_kv)} via(s)) so "
-                                    f"its pads keep their landing sites (#468)"
-                                    f"{RESET}")
+                              _rr_piece = _cnc_r(
+                                  _cid,
+                                  [s for s in pcb_data.segments if s.net_id == _cid],
+                                  [v for v in pcb_data.vias if v.net_id == _cid],
+                                  pcb_data.pads_by_net.get(_cid, []),
+                                  [z for z in (getattr(pcb_data, 'zones', None) or [])
+                                   if z.net_id == _cid],
+                                  pcb_data=pcb_data)
+                              if _rr_piece.get('connected'):
+                                  if _cid in _still_open:
+                                      _still_open.remove(_cid)
+                                  while _cid in ripped_net_ids:
+                                      ripped_net_ids.remove(_cid)
+                                  if _cid not in inplace_reconnected_ids:
+                                      inplace_reconnected_ids.append(_cid)
+                                  print(f"  {YELLOW}  kept {len(_ks)}/{len(_osegs)} seg(s), "
+                                        f"{len(_kv)}/{len(_ovias)} via(s) via piece-level "
+                                        f"custody restore (connected){RESET}")
+                              else:
+                                  print(f"  {YELLOW}  kept {len(_ks)}/{len(_osegs)} seg(s), "
+                                        f"{len(_kv)}/{len(_ovias)} via(s) via piece-level "
+                                        f"custody restore (#468){RESET}")
                           continue
                       # Corridor still clear: drop the failed reroute and
                       # reinstate the original (in-memory + write-list).
@@ -3178,16 +3242,18 @@ def repair_planes(
     # reconnect pass); anything ELSE this pass broke is a repair bug -- surface
     # it loudly so the pipeline reconnects it instead of shipping it silently.
     _regressed_293 = []
-    if _pre_connected_293:
+    _audit_293_ids = set(_pre_connected_293 or ()) | set(inplace_reconnected_ids or ())
+    if _audit_293_ids:
         _segs_now: Dict[int, list] = {}
         for _s in pcb_data.segments:
             _segs_now.setdefault(_s.net_id, []).append(_s)
         _vias_now: Dict[int, list] = {}
         for _v in pcb_data.vias:
             _vias_now.setdefault(_v.net_id, []).append(_v)
-        for _nid in sorted(_pre_connected_293):
-            if _nid in (ripped_net_ids or []) or \
-               _nid in {pr[0] for pr in partial_restores}:
+        for _nid in sorted(_audit_293_ids):
+            if (_nid in (ripped_net_ids or [])
+                    or _nid in {pr[0] for pr in partial_restores}) \
+                    and _nid not in inplace_reconnected_ids:
                 continue  # ripped/partial nets are reported for reconnect separately
             _pads = pcb_data.pads_by_net.get(_nid, [])
             _r = _cnc293(_nid, _segs_now.get(_nid, []), _vias_now.get(_nid, []),
@@ -3305,6 +3371,20 @@ def repair_planes(
 
     _reconcile_write_list_vs_board('final')
 
+    _exclude_out_ids = (
+        set(ripped_net_ids) | set(partial_ids) | set(inplace_reconnected_ids))
+    _removed_seg_obj_ids = {id(_s) for _s in file_strip_segments}
+    _kept_input_segs = [
+        _s for _s in _orig_segments
+        if _s.net_id not in _exclude_out_ids
+        and id(_s) not in _removed_seg_obj_ids
+    ]
+    all_new_segments[:], _dropped_dup_segs = _deduplicate_exact_segments(
+        all_new_segments, existing_segments=_kept_input_segs,
+        pcb_data=pcb_data)
+    if _dropped_dup_segs:
+        print(f"  Deduplicated {_dropped_dup_segs} exact-geometry stacked segment(s)")
+
     if return_results:
         # GUI/stress parity (gap closure): the CLI main runs post-passes on
         # its written file that the GUI path used to skip -- the shared
@@ -3400,6 +3480,18 @@ def repair_planes(
         # The GUI deletes every returned net's old board copper before adding
         # all_new_*; partial nets' kept pieces ride the emissions, so include
         # them in the deletion set (strip-and-replace parity).
+        _gui_excl = (
+            set(ripped_net_ids) | set(partial_ids)
+            | set(inplace_reconnected_ids))
+        _gui_strip_seg_ids = {id(_s) for _s in _strip_segments}
+        _gui_kept_input = [
+            _s for _s in _orig_segments
+            if _s.net_id not in _gui_excl
+            and id(_s) not in _gui_strip_seg_ids
+        ]
+        all_new_segments[:], _ = _deduplicate_exact_segments(
+            all_new_segments, existing_segments=_gui_kept_input,
+            pcb_data=pcb_data)
         if progress_callback:
             progress_callback(1, 1, "Plane repair complete")
         return (total_routes, total_regions, all_new_vias, all_new_segments,
@@ -3432,6 +3524,7 @@ def repair_planes(
         from cleanup_pipeline import verify_written_file_parity
         _ledger_scope = sorted(set(net_ids)
                                | set(ripped_net_ids) | set(partial_ids)
+                               | set(inplace_reconnected_ids)
                                | {d['net_id'] for d in all_new_segments}
                                | {d['net_id'] for d in all_new_vias})
         verify_written_file_parity(output_file, pcb_data, _ledger_scope,
@@ -3453,6 +3546,54 @@ def repair_planes(
     repair_planes.handed_back_cap_moves = list(
         getattr(pcb_data, '_pending_cap_moves', None) or [])
     return (total_routes, total_regions)
+
+
+def _exact_segment_key(net_id, layer, x1, y1, x2, y2, width):
+    """Canonical rounded exact-geometry key matching check_weird._check_stacked."""
+    a = (round(float(x1), 3), round(float(y1), 3))
+    b = (round(float(x2), 3), round(float(y2), 3))
+    lo, hi = (a, b) if a <= b else (b, a)
+    return (int(net_id), str(layer), lo, hi, round(float(width), 4))
+
+
+def _deduplicate_exact_segments(segments: List[Dict], existing_segments: List = None,
+                                pcb_data=None):
+    """Drop duplicate new segment dicts (and duplicates of kept input copper).
+
+    Also drops matching duplicate objects from ``pcb_data.segments`` when supplied
+    so the in-memory board model and written output stay in 1-to-1 parity.
+    """
+    seen = set()
+    for s in (existing_segments or ()):
+        seen.add(_exact_segment_key(
+            s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width))
+    kept = []
+    dropped = 0
+    dropped_keys = set()
+    for seg in segments:
+        sx1, sy1 = seg['start']
+        sx2, sy2 = seg['end']
+        key = _exact_segment_key(
+            seg['net_id'], seg['layer'], sx1, sy1, sx2, sy2, seg['width'])
+        if key in seen:
+            dropped += 1
+            dropped_keys.add(key)
+            continue
+        seen.add(key)
+        kept.append(seg)
+    if pcb_data is not None and getattr(pcb_data, 'segments', None):
+        board_seen = set()
+        board_kept = []
+        for s in pcb_data.segments:
+            bkey = _exact_segment_key(
+                s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+            if bkey in board_seen:
+                continue
+            board_seen.add(bkey)
+            board_kept.append(s)
+        if len(board_kept) != len(pcb_data.segments):
+            pcb_data.segments[:] = board_kept
+    return kept, dropped
 
 
 def _write_output(input_file: str, output_file: str, segments: List[Dict], vias: List[Dict] = None,
@@ -3496,6 +3637,9 @@ def _write_output(input_file: str, output_file: str, segments: List[Dict], vias:
             content, removed_vias, net_id_to_name=net_id_to_name)
         if _nrv:
             print(f"  Stripped {_nrv} in-memory-removed input via(s) from the output")
+
+    # Deduplicate segment dicts before writing S-expressions (#11)
+    segments, _ = _deduplicate_exact_segments(segments)
 
     # Generate segment S-expressions
     segment_sexprs = []
