@@ -448,6 +448,74 @@ impl TiledI32Map {
         }
     }
 
+    /// Wave 31A-2: Batch `set_max` over `(N, 4)` `[layer, gx, gy, cost]` rows for a
+    /// `layers: &mut [TiledI32Map]` slice using an 8-slot direct-mapped `(layer, tkey) -> tile_idx`
+    /// register/stack cache (eliminates ~90% of `DenseTileDir` lookups on spatially local batches).
+    #[inline]
+    fn set_max_lxyc_slice(layers: &mut [TiledI32Map], sl: &[i32]) {
+        let num_layers = layers.len();
+        // Direct-mapped 16-entry cache: (packed_layer_tkey, tile_idx); u32::MAX = empty.
+        let mut c_key = [0u64; 16];
+        let mut c_l = [usize::MAX; 16];
+        let mut c_idx = [u32::MAX; 16];
+        for c in sl.chunks_exact(4) {
+            let layer = c[0] as usize;
+            let cost = c[3];
+            if layer >= num_layers || cost <= 0 {
+                continue;
+            }
+            let gx = c[1];
+            let gy = c[2];
+            let tx = gx >> PROX_TILE_BITS;
+            let ty = gy >> PROX_TILE_BITS;
+            let tkey = pack_xy(tx, ty);
+            let h = (((tx as u32).wrapping_mul(7) ^ (ty as u32).wrapping_mul(13) ^ (layer as u32).wrapping_mul(31)) & 15) as usize;
+            let t = if c_l[h] == layer && c_key[h] == tkey && c_idx[h] != u32::MAX {
+                c_idx[h] as usize
+            } else {
+                let ti = layers[layer].ensure_tile(tkey, tx, ty);
+                c_l[h] = layer;
+                c_key[h] = tkey;
+                c_idx[h] = ti as u32;
+                ti
+            };
+            let m = &mut layers[layer];
+            let slot = &mut m.tiles[t][Self::slot_of(gx, gy)];
+            if *slot == 0 {
+                m.count += 1;
+                *slot = cost;
+            } else if cost > *slot {
+                *slot = cost;
+            }
+        }
+    }
+
+    /// Wave 31B: Tile-level count of cells nonzero in `self` and zero in `base`.
+    fn count_nonzero_not_in(&self, base: &TiledI32Map) -> usize {
+        if self.count == 0 {
+            return 0;
+        }
+        let mut extra = 0usize;
+        for (ti, tile) in self.tiles.iter().enumerate() {
+            let (tx, ty) = self.tile_coords[ti];
+            if let Some(bi) = base.dir.get(tx, ty) {
+                let btile = &base.tiles[bi as usize];
+                for k in 0..PROX_TILE_CELLS {
+                    if tile[k] > 0 && btile[k] == 0 {
+                        extra += 1;
+                    }
+                }
+            } else {
+                for &v in tile.iter() {
+                    if v > 0 {
+                        extra += 1;
+                    }
+                }
+            }
+        }
+        extra
+    }
+
     #[inline]
     pub fn add_cost(&mut self, gx: i32, gy: i32, cost: i32) {
         if cost <= 0 {
@@ -2275,13 +2343,7 @@ impl ProximityField {
         let num_layers = self.num_layers;
         let layers = Arc::make_mut(&mut self.layers);
         if let Some(sl) = arr.as_slice() {
-            for c in sl.chunks_exact(4) {
-                let layer = c[0] as usize;
-                let cost = c[3];
-                if layer < num_layers && cost > 0 {
-                    layers[layer].set_max(c[1], c[2], cost);
-                }
-            }
+            TiledI32Map::set_max_lxyc_slice(layers, sl);
             return Ok(());
         }
         for row in arr.rows() {
@@ -3014,11 +3076,7 @@ impl GridObstacleMap {
                 if let Some(bm) = base.get(l) {
                     total += bm.len();
                     if !ov.is_empty() {
-                        ov.for_each_nonzero(|gx, gy, _| {
-                            if bm.get(gx, gy) == 0 {
-                                total += 1;
-                            }
-                        });
+                        total += ov.count_nonzero_not_in(bm);
                     }
                 } else {
                     total += ov.len();
@@ -3035,6 +3093,12 @@ impl GridObstacleMap {
         (blocked_cells_count, blocked_vias_count, stub_proximity_count,
          layer_proximity_count, cross_layer_count, source_target_count, free_vias_count,
          blocked_vias_small_count)
+    }
+
+    /// Wave 31B: O(1) getter for `free_via_positions.len()` without scanning proximity maps.
+    #[inline]
+    pub fn free_via_count(&self) -> usize {
+        self.free_via_positions.len()
     }
 
     /// #422: Promote ALL current dynamic blocked cells/vias into the permanent
@@ -6212,11 +6276,17 @@ impl GridObstacleMap {
         }
         let radius_sq = (radius as i64) * (radius as i64);
         let radius_f = radius as f32;
-        if radius <= 64 && stubs.len() > 1 {
+        if radius <= 64 {
+            // Wave 31A-1: Precompute row spans of the disk and stamp each stub
+            // tile-by-tile (4-9 tile lookups per stub instead of ~1,600!).
             let side = (2i64 * (radius as i64) + 1) as usize;
-            let mut disk: Vec<(i32, i32, i32)> = Vec::with_capacity(side * side);
+            let mut disk_grid = vec![0i32; side * side];
+            let mut row_xrange: Vec<(i32, i32)> = Vec::with_capacity(side);
             for dy in -radius..=radius {
                 let dy2 = (dy as i64) * (dy as i64);
+                let row_off = ((dy + radius) as usize) * side;
+                let mut xmin = i32::MAX;
+                let mut xmax = i32::MIN;
                 for dx in -radius..=radius {
                     let dist_sq = (dx as i64) * (dx as i64) + dy2;
                     if dist_sq <= radius_sq {
@@ -6224,14 +6294,104 @@ impl GridObstacleMap {
                         let proximity = 1.0 - (dist / radius_f);
                         let cost = (proximity * max_cost as f32) as i32;
                         if cost > 0 {
-                            disk.push((dx, dy, cost));
+                            disk_grid[row_off + ((dx + radius) as usize)] = cost;
+                            if dx < xmin { xmin = dx; }
+                            if dx > xmax { xmax = dx; }
                         }
                     }
                 }
+                row_xrange.push((xmin, xmax));
             }
+            let r64 = radius as i64;
             for (gcx, gcy) in stubs {
-                for &(dx, dy, cost) in &disk {
-                    self.stub_proximity.set_max(gcx.saturating_add(dx), gcy.saturating_add(dy), cost);
+                let cx64 = gcx as i64;
+                let cy64 = gcy as i64;
+                // Guard against i32 saturation near extremes (exact parity with saturating_add)
+                if cx64 - r64 < (i32::MIN as i64) || cx64 + r64 > (i32::MAX as i64)
+                    || cy64 - r64 < (i32::MIN as i64) || cy64 + r64 > (i32::MAX as i64)
+                {
+                    for (ri, &(xmin, xmax)) in row_xrange.iter().enumerate() {
+                        if xmin > xmax { continue; }
+                        let dy = (ri as i32) - radius;
+                        let gy = gcy.saturating_add(dy);
+                        let row_off = ri * side;
+                        for dx in xmin..=xmax {
+                            let cost = disk_grid[row_off + ((dx + radius) as usize)];
+                            if cost > 0 {
+                                self.stub_proximity.set_max(gcx.saturating_add(dx), gy, cost);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let x_lo = gcx - radius;
+                let x_hi = gcx + radius;
+                let y_lo = gcy - radius;
+                let y_hi = gcy + radius;
+                let tx0 = x_lo >> PROX_TILE_BITS;
+                let tx1 = x_hi >> PROX_TILE_BITS;
+                let ty0 = y_lo >> PROX_TILE_BITS;
+                let ty1 = y_hi >> PROX_TILE_BITS;
+                for ty in ty0..=ty1 {
+                    let tile_y0 = ty << PROX_TILE_BITS;
+                    let gy0 = y_lo.max(tile_y0);
+                    let gy1 = y_hi.min(tile_y0 + PROX_TILE_MASK);
+                    for tx in tx0..=tx1 {
+                        let tile_x0 = tx << PROX_TILE_BITS;
+                        let gx0 = x_lo.max(tile_x0);
+                        let gx1 = x_hi.min(tile_x0 + PROX_TILE_MASK);
+                        // Skip empty corner tiles before allocating a tile
+                        let mut any_in_tile = false;
+                        for gy in gy0..=gy1 {
+                            let (xmin, xmax) = row_xrange[(gy - y_lo) as usize];
+                            if xmin <= xmax {
+                                let rx0 = (gcx + xmin).max(gx0);
+                                let rx1 = (gcx + xmax).min(gx1);
+                                if rx0 <= rx1 {
+                                    any_in_tile = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !any_in_tile {
+                            continue;
+                        }
+                        let tkey = pack_xy(tx, ty);
+                        let ti = self.stub_proximity.ensure_tile(tkey, tx, ty);
+                        let tile = &mut self.stub_proximity.tiles[ti];
+                        let mut added = 0usize;
+                        for gy in gy0..=gy1 {
+                            let ri = (gy - y_lo) as usize;
+                            let (xmin, xmax) = row_xrange[ri];
+                            if xmin > xmax {
+                                continue;
+                            }
+                            let rx0 = (gcx + xmin).max(gx0);
+                            let rx1 = (gcx + xmax).min(gx1);
+                            if rx0 > rx1 {
+                                continue;
+                            }
+                            let d_off = ri * side + ((rx0 - x_lo) as usize);
+                            let t_off = (((gy & PROX_TILE_MASK) << PROX_TILE_BITS) | (rx0 & PROX_TILE_MASK)) as usize;
+                            let len = (rx1 - rx0 + 1) as usize;
+                            let d_sl = &disk_grid[d_off..d_off + len];
+                            let t_sl = &mut tile[t_off..t_off + len];
+                            for k in 0..len {
+                                let cost = d_sl[k];
+                                if cost <= 0 {
+                                    continue;
+                                }
+                                let prev = t_sl[k];
+                                if prev == 0 {
+                                    t_sl[k] = cost;
+                                    added += 1;
+                                } else if cost > prev {
+                                    t_sl[k] = cost;
+                                }
+                            }
+                        }
+                        self.stub_proximity.count += added;
+                    }
                 }
             }
         } else {
@@ -6689,13 +6849,7 @@ impl GridObstacleMap {
         let num_layers = self.num_layers;
         if let Some(sl) = arr.as_slice() {
             if arr.ncols() == 4 {
-                for c in sl.chunks_exact(4) {
-                    let layer = c[0] as usize;
-                    let cost = c[3];
-                    if layer < num_layers && cost > 0 {
-                        self.layer_proximity_costs[layer].set_max(c[1], c[2], cost);
-                    }
-                }
+                TiledI32Map::set_max_lxyc_slice(&mut self.layer_proximity_costs, sl);
                 return;
             }
         }
@@ -13026,5 +13180,67 @@ mod wave12_tests {
         // Inside L at 0.25mm from edge (0.25, 3.5) -> (1, 14): track tie (0.25 >= 0.25-1e-6) allowed, via (< 0.5) blocked!
         assert!(!has(&ts, 1, 14));
         assert!(has(&vs, 1, 14));
+    }
+
+    #[test]
+    fn test_wave31a_b_tiled_proximity_batch_stub_disk_and_stats_parity() {
+        // 31A-1: tile-by-tile stub disk stamping bit-exact vs per-cell set_max
+        let stubs = vec![(-17, -15), (0, 0), (15, 16), (31, -33), (16, 15)];
+        for &radius in &[1i32, 8, 19, 37] {
+            let mut obs_fast = GridObstacleMap::new(2);
+            obs_fast.add_stub_proximity_costs_batch(stubs.clone(), radius, 5000);
+            let mut ref_map = TiledI32Map::new();
+            let radius_sq = (radius as i64) * (radius as i64);
+            let radius_f = radius as f32;
+            for &(gcx, gcy) in &stubs {
+                for dy in -radius..=radius {
+                    let dy2 = (dy as i64) * (dy as i64);
+                    for dx in -radius..=radius {
+                        let d2 = (dx as i64) * (dx as i64) + dy2;
+                        if d2 <= radius_sq {
+                            let cost = ((1.0 - (d2 as f32).sqrt() / radius_f) * 5000.0) as i32;
+                            if cost > 0 {
+                                ref_map.set_max(gcx + dx, gcy + dy, cost);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(obs_fast.stub_proximity.len(), ref_map.len(), "len mismatch for r={radius}");
+            ref_map.for_each_nonzero(|gx, gy, c| {
+                assert_eq!(obs_fast.stub_proximity.get(gx, gy), c, "val mismatch at ({gx},{gy}) r={radius}");
+            });
+        }
+
+        // 31A-2 + 31B: set_max_lxyc_slice + count_nonzero_not_in exact parity
+        let mut fast_layers = vec![TiledI32Map::new(), TiledI32Map::new()];
+        let mut ref_layers = vec![TiledI32Map::new(), TiledI32Map::new()];
+        let mut rows: Vec<i32> = Vec::new();
+        for i in 0..4000i32 {
+            let l = (i & 1) as i32;
+            let gx = ((i * 7) % 97) - 40;
+            let gy = ((i * 13) % 89) - 35;
+            let cost = ((i * 29) % 1000) - 50; // includes <= 0
+            rows.extend_from_slice(&[l, gx, gy, cost]);
+            if cost > 0 {
+                ref_layers[l as usize].set_max(gx, gy, cost);
+            }
+        }
+        TiledI32Map::set_max_lxyc_slice(&mut fast_layers, &rows);
+        for l in 0..2 {
+            assert_eq!(fast_layers[l].len(), ref_layers[l].len());
+            ref_layers[l].for_each_nonzero(|gx, gy, c| {
+                assert_eq!(fast_layers[l].get(gx, gy), c);
+            });
+        }
+        // count_nonzero_not_in parity
+        let extra = fast_layers[0].count_nonzero_not_in(&fast_layers[1]);
+        let mut ref_extra = 0usize;
+        fast_layers[0].for_each_nonzero(|gx, gy, _| {
+            if fast_layers[1].get(gx, gy) == 0 {
+                ref_extra += 1;
+            }
+        });
+        assert_eq!(extra, ref_extra);
     }
 }

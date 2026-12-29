@@ -1909,8 +1909,10 @@ def _pin_pfm_copper_grid(pcb_data):
 
 try:
     from grid_router import fast_copper_geom_digest as _PFM_FAST_COPPER_GEOM_DIGEST
+    from grid_router import build_pfm_copper_grid_rs as _PFM_BUILD_COPPER_GRID_RS
 except Exception:
     _PFM_FAST_COPPER_GEOM_DIGEST = None
+    _PFM_BUILD_COPPER_GRID_RS = None
 
 
 def _get_pfm_copper_grid(pcb_data):
@@ -1959,35 +1961,38 @@ def _get_pfm_copper_grid(pcb_data):
             pin[0] = (base_sig, cached[1])
         return cached[1]
 
-    inv = 1.0 / _PFM_GRID_CELL
-    _floor = math.floor
-    seg_grid = {}
-    via_grid = {}
-    max_sr = 0.0
-    max_vr = 0.0
-    for idx, s in enumerate(segs):
-        sr = (s.width or 0.0) * 0.5
-        if sr > max_sr:
-            max_sr = sr
-        x1, x2 = s.start_x, s.end_x
-        y1, y2 = s.start_y, s.end_y
-        sx0, sx1 = (x1, x2) if x1 <= x2 else (x2, x1)
-        sy0, sy1 = (y1, y2) if y1 <= y2 else (y2, y1)
-        rec = (idx, s, s.net_id, sx0, sx1, sy0, sy1, sr)
-        sl = s.layer
-        for cx in range(_floor((sx0 - sr) * inv), _floor((sx1 + sr) * inv) + 1):
-            for cy in range(_floor((sy0 - sr) * inv), _floor((sy1 + sr) * inv) + 1):
-                seg_grid.setdefault((sl, cx, cy), []).append(rec)
-    for idx, v in enumerate(vias):
-        vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5
-        if vr > max_vr:
-            max_vr = vr
-        vx, vy = v.x, v.y
-        rec = (idx, v, v.net_id, vx, vy, vr)
-        for cx in range(_floor((vx - vr) * inv), _floor((vx + vr) * inv) + 1):
-            for cy in range(_floor((vy - vr) * inv), _floor((vy + vr) * inv) + 1):
-                via_grid.setdefault((cx, cy), []).append(rec)
-    res = (seg_grid, via_grid, max_sr, max_vr)
+    res = (_PFM_BUILD_COPPER_GRID_RS(segs, vias, _PFM_GRID_CELL)
+           if _PFM_BUILD_COPPER_GRID_RS is not None else None)
+    if res is None:
+        inv = 1.0 / _PFM_GRID_CELL
+        _floor = math.floor
+        seg_grid = {}
+        via_grid = {}
+        max_sr = 0.0
+        max_vr = 0.0
+        for idx, s in enumerate(segs):
+            sr = (s.width or 0.0) * 0.5
+            if sr > max_sr:
+                max_sr = sr
+            x1, x2 = s.start_x, s.end_x
+            y1, y2 = s.start_y, s.end_y
+            sx0, sx1 = (x1, x2) if x1 <= x2 else (x2, x1)
+            sy0, sy1 = (y1, y2) if y1 <= y2 else (y2, y1)
+            rec = (idx, s, s.net_id, sx0, sx1, sy0, sy1, sr)
+            sl = s.layer
+            for cx in range(_floor((sx0 - sr) * inv), _floor((sx1 + sr) * inv) + 1):
+                for cy in range(_floor((sy0 - sr) * inv), _floor((sy1 + sr) * inv) + 1):
+                    seg_grid.setdefault((sl, cx, cy), []).append(rec)
+        for idx, v in enumerate(vias):
+            vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5
+            if vr > max_vr:
+                max_vr = vr
+            vx, vy = v.x, v.y
+            rec = (idx, v, v.net_id, vx, vy, vr)
+            for cx in range(_floor((vx - vr) * inv), _floor((vx + vr) * inv) + 1):
+                for cy in range(_floor((vy - vr) * inv), _floor((vy + vr) * inv) + 1):
+                    via_grid.setdefault((cx, cy), []).append(rec)
+        res = (seg_grid, via_grid, max_sr, max_vr)
     try:
         pcb_data._pfm_copper_grid_cache = (base_sig, res, full_sig, _tgen if full_sig is not None else None)
     except Exception:

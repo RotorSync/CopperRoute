@@ -7584,7 +7584,8 @@ def _free_via_cells_on_entry(obstacles, pcb_data, net_id: int, config,
     for v in main_result.get('new_vias') or ():
         cand.add(coord.to_grid(v.x, v.y))
     held = [c for c in sorted(cand) if obstacles.is_free_via(c[0], c[1])]
-    return held if len(held) == obstacles.get_stats()[6] else None
+    _fvc = obstacles.free_via_count() if hasattr(obstacles, 'free_via_count') else obstacles.get_stats()[6]
+    return held if len(held) == _fvc else None
 
 
 def _restore_tap_scaffolding(obstacles,
@@ -7599,7 +7600,8 @@ def _restore_tap_scaffolding(obstacles,
     obstacles.clear_allowed_cells()
     if free_vias is None:
         return
-    if (obstacles.get_stats()[6] != len(free_vias)
+    _fvc = obstacles.free_via_count() if hasattr(obstacles, 'free_via_count') else obstacles.get_stats()[6]
+    if (_fvc != len(free_vias)
             or not all(obstacles.is_free_via(gx, gy) for gx, gy in free_vias)):
         obstacles.clear_free_vias()
         if free_vias:

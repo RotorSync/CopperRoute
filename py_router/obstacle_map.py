@@ -36,6 +36,7 @@ except ImportError:
 
 try:
     from grid_router import fast_copper_geom_digest as _rust_copper_geom_digest
+    from grid_router import snapshot_window_copper_maps_rs as _rust_snapshot_window_copper_maps
     from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
     from grid_router import fast_window_value_digest as _rust_window_value_digest
@@ -48,6 +49,7 @@ try:
         _RUST_WIN_DIGEST_HAS_NESTED = False
 except ImportError:
     _rust_copper_geom_digest = None
+    _rust_snapshot_window_copper_maps = None
     _rust_tap_spatial_digest = None
     _rust_tap_window_items_digest = None
     _rust_window_value_digest = None
@@ -2250,6 +2252,15 @@ def sync_pristine_window_map_incremental(
 
 
 def snapshot_window_copper_maps(window_board: PCBData, excluded_nid: int):
+    if _rust_snapshot_window_copper_maps is not None and (
+        excluded_nid is None
+        or (type(excluded_nid) is int and -(1 << 63) <= excluded_nid <= (1 << 63) - 1)
+    ):
+        _rs = _rust_snapshot_window_copper_maps(
+            window_board.segments, window_board.vias, excluded_nid
+        )
+        if _rs is not None:
+            return _rs
     seg_map = {}
     for sg in window_board.segments:
         if sg.net_id == excluded_nid:

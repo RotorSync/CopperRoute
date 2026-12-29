@@ -695,18 +695,55 @@ fn fast_copper_list_digest(
         let lp = seg_list.as_ptr();
         unsafe {
             let n = pyo3::ffi::PyList_Size(lp);
+            let schema = if n > 0 {
+                if let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) {
+                    VerifiedDictSchema::try_for_item(py, first_ref.as_ptr(), [layer_attr_ptr])?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
                 seg_ptr_hash = seg_ptr_hash.wrapping_mul(MUL).wrapping_add(item as usize as u64);
-                let lobj = pyo3::ffi::PyObject_GetAttr(item, layer_attr_ptr);
-                if lobj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
+                let mut lobj_owned = false;
+                let mut _dref: Option<OwnedPyRef> = None;
+                let lobj = if let Some(ref sc) = schema {
+                    if let Some(d) = sc.get_instance_dict(py, item)? {
+                        let o = sc.lookup(py, d.as_ptr(), 0)?;
+                        if !o.is_null() {
+                            _dref = Some(d);
+                            o
+                        } else {
+                            lobj_owned = true;
+                            let o2 = pyo3::ffi::PyObject_GetAttr(item, layer_attr_ptr);
+                            if o2.is_null() {
+                                return Err(PyErr::fetch(py));
+                            }
+                            o2
+                        }
+                    } else {
+                        lobj_owned = true;
+                        let o2 = pyo3::ffi::PyObject_GetAttr(item, layer_attr_ptr);
+                        if o2.is_null() {
+                            return Err(PyErr::fetch(py));
+                        }
+                        o2
+                    }
+                } else {
+                    lobj_owned = true;
+                    let o2 = pyo3::ffi::PyObject_GetAttr(item, layer_attr_ptr);
+                    if o2.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    o2
+                };
                 let lh_u64 = if lobj == last_lobj {
-                    pyo3::ffi::Py_DECREF(lobj);
+                    if lobj_owned { pyo3::ffi::Py_DECREF(lobj); }
                     last_lh
                 } else {
                     let mut found_lh: Option<u64> = None;
@@ -717,20 +754,21 @@ fn fast_copper_list_digest(
                         }
                     }
                     if let Some(h) = found_lh {
-                        pyo3::ffi::Py_DECREF(lobj);
+                        if lobj_owned { pyo3::ffi::Py_DECREF(lobj); }
                         last_lobj = lobj;
                         last_lh = h;
                         h
                     } else {
                         let Some(h) = hash_layer_obj(lobj) else {
-                            pyo3::ffi::Py_DECREF(lobj);
+                            if lobj_owned { pyo3::ffi::Py_DECREF(lobj); }
                             return Ok(None);
                         };
                         if layer_hash_cache.len() < 24 && pyo3::ffi::PyUnicode_CheckExact(lobj) != 0 {
+                            if !lobj_owned { pyo3::ffi::Py_INCREF(lobj); }
                             last_lobj = lobj;
                             last_lh = h;
                             layer_hash_cache.push((OwnedPyRef(lobj), h));
-                        } else {
+                        } else if lobj_owned {
                             pyo3::ffi::Py_DECREF(lobj);
                         }
                         h
@@ -920,6 +958,46 @@ unsafe fn mix_opt_borrowed(
 /// `PyObject_GetAttr` MRO walks, refcount churn, and thousands of `AttributeError`
 /// exception allocations on optional dataclass fields like `graphic_filled`,
 /// `graphic_ring`, and `via_type`.
+#[inline]
+unsafe fn cached_types_ptrs(
+    py: Python<'_>,
+) -> PyResult<(*mut pyo3::ffi::PyObject, *mut pyo3::ffi::PyObject)> {
+    static TYPES_PTRS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    if let Some(&(gs, mp)) = TYPES_PTRS.get() {
+        return Ok((gs as *mut pyo3::ffi::PyObject, mp as *mut pyo3::ffi::PyObject));
+    }
+    let types_mod = py.import("types")?;
+    let getset_obj = types_mod.getattr("GetSetDescriptorType")?;
+    let mapproxy_obj = types_mod.getattr("MappingProxyType")?;
+    let gs = getset_obj.as_ptr();
+    let mp = mapproxy_obj.as_ptr();
+    pyo3::ffi::Py_INCREF(gs);
+    pyo3::ffi::Py_INCREF(mp);
+    if TYPES_PTRS.set((gs as usize, mp as usize)).is_err() {
+        pyo3::ffi::Py_DECREF(gs);
+        pyo3::ffi::Py_DECREF(mp);
+        if let Some(&(egs, emp)) = TYPES_PTRS.get() {
+            return Ok((egs as *mut pyo3::ffi::PyObject, emp as *mut pyo3::ffi::PyObject));
+        }
+    }
+    Ok((gs, mp))
+}
+
+#[inline]
+unsafe fn tuple_set_checked(
+    py: Python<'_>,
+    tup: *mut pyo3::ffi::PyObject,
+    pos: pyo3::ffi::Py_ssize_t,
+    val: *mut pyo3::ffi::PyObject,
+) -> PyResult<()> {
+    if val.is_null() {
+        pyo3::ffi::Py_DECREF(tup);
+        return Err(PyErr::fetch(py));
+    }
+    pyo3::ffi::PyTuple_SetItem(tup, pos, val);
+    Ok(())
+}
+
 pub(crate) struct VerifiedDictSchema<const N: usize> {
     _tp_pin: OwnedPyRef,
     tp: *mut pyo3::ffi::PyTypeObject,
@@ -948,11 +1026,7 @@ impl<const N: usize> VerifiedDictSchema<N> {
         if (pyo3::ffi::PyType_GetFlags(tp) & pyo3::ffi::Py_TPFLAGS_HEAPTYPE) == 0 {
             return Ok(None);
         }
-        let types_mod = py.import("types")?;
-        let getset_obj = types_mod.getattr("GetSetDescriptorType")?;
-        let mapproxy_obj = types_mod.getattr("MappingProxyType")?;
-        let getset_tp = getset_obj.as_ptr();
-        let mapproxy_tp = mapproxy_obj.as_ptr();
+        let (getset_tp, mapproxy_tp) = cached_types_ptrs(py)?;
 
         let tp_bound = Bound::from_borrowed_ptr(py, tp as *mut pyo3::ffi::PyObject);
         let mro_obj = tp_bound.getattr("__mro__")?;
@@ -1567,6 +1641,689 @@ fn build_tap_seg_buckets_rs<'py>(
         rest_dict.set_item((cx, cy), blist)?;
     }
     Ok(Some((art_list, rest_dict)))
+}
+
+
+/// Wave 31C-1: Fast Rust implementation of `obstacle_map.snapshot_window_copper_maps`.
+///
+/// Uses `VerifiedDictSchema` + zero-callback exact scalar checks.
+/// Returns:
+/// - `Ok(None)` to fall back to Python on non-standard types/subclasses
+/// - `Ok(Some((None, None)))` when a non-excluded graphic segment is encountered
+/// - `Ok(Some((Some(seg_map), Some(via_map))))` matching the exact Python structure.
+#[pyfunction]
+#[pyo3(signature = (segs, vias, excluded_nid=None))]
+#[allow(clippy::type_complexity)]
+fn snapshot_window_copper_maps_rs<'py>(
+    py: Python<'py>,
+    segs: &Bound<'py, PyAny>,
+    vias: &Bound<'py, PyAny>,
+    excluded_nid: Option<i64>,
+) -> PyResult<Option<(Option<Bound<'py, pyo3::types::PyDict>>, Option<Bound<'py, pyo3::types::PyDict>>)>> {
+    let Ok(seg_list) = segs.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let Ok(via_list) = vias.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let sp = seg_list.as_ptr();
+    let vp = via_list.as_ptr();
+    let ns = unsafe { pyo3::ffi::PyList_Size(sp) } as usize;
+    let nv = unsafe { pyo3::ffi::PyList_Size(vp) } as usize;
+
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+
+    let k_vx = pyo3::intern!(py, "x").as_ptr();
+    let k_vy = pyo3::intern!(py, "y").as_ptr();
+    let k_vs = pyo3::intern!(py, "size").as_ptr();
+    let k_vd = pyo3::intern!(py, "drill").as_ptr();
+    let k_vl = pyo3::intern!(py, "layers").as_ptr();
+
+    let seg_map = pyo3::types::PyDict::new(py);
+    let via_map = pyo3::types::PyDict::new(py);
+
+    unsafe {
+        if ns > 0 {
+            let Some(first_s) = OwnedPyRef::borrow_from_list(sp, 0) else {
+                return Err(PyErr::fetch(py));
+            };
+            let Some(sc) = VerifiedDictSchema::try_for_item(
+                py,
+                first_s.as_ptr(),
+                [k_nid, k_g, k_sx, k_sy, k_ex, k_ey, k_w, k_l],
+            )? else {
+                return Ok(None);
+            };
+            for i in 0..ns {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(sp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                let Some(dref) = sc.get_instance_dict(py, item)? else {
+                    return Ok(None);
+                };
+                let dp = dref.as_ptr();
+                let o_nid = sc.lookup(py, dp, 0)?;
+                if o_nid.is_null() || pyo3::ffi::PyLong_CheckExact(o_nid) == 0 {
+                    return Ok(None);
+                }
+                let nid = pyo3::ffi::PyLong_AsLongLong(o_nid);
+                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                if excluded_nid == Some(nid) {
+                    continue;
+                }
+                let Some(is_g) = exact_py_opt_bool(sc.lookup(py, dp, 1)?) else {
+                    return Ok(None);
+                };
+                if is_g {
+                    return Ok(Some((None, None)));
+                }
+                let o_sx = sc.lookup(py, dp, 2)?;
+                let o_sy = sc.lookup(py, dp, 3)?;
+                let o_ex = sc.lookup(py, dp, 4)?;
+                let o_ey = sc.lookup(py, dp, 5)?;
+                let o_w = sc.lookup(py, dp, 6)?;
+                let o_l = sc.lookup(py, dp, 7)?;
+                if o_sx.is_null() || o_sy.is_null() || o_ex.is_null()
+                    || o_ey.is_null() || o_w.is_null() || o_l.is_null()
+                {
+                    return Ok(None);
+                }
+                // Build exact Python tuples: (sg, (net_id, start_x, start_y, end_x, end_y, width, layer))
+                let inner = pyo3::ffi::PyTuple_New(7);
+                if inner.is_null() { return Err(PyErr::fetch(py)); }
+                for (pos, ptr) in [o_nid, o_sx, o_sy, o_ex, o_ey, o_w, o_l].iter().enumerate() {
+                    pyo3::ffi::Py_INCREF(*ptr);
+                    pyo3::ffi::PyTuple_SetItem(inner, pos as pyo3::ffi::Py_ssize_t, *ptr);
+                }
+                let outer = pyo3::ffi::PyTuple_New(2);
+                if outer.is_null() {
+                    pyo3::ffi::Py_DECREF(inner);
+                    return Err(PyErr::fetch(py));
+                }
+                pyo3::ffi::Py_INCREF(item);
+                pyo3::ffi::PyTuple_SetItem(outer, 0, item);
+                pyo3::ffi::PyTuple_SetItem(outer, 1, inner);
+                let key = pyo3::ffi::PyLong_FromSize_t(item as usize);
+                if key.is_null() {
+                    pyo3::ffi::Py_DECREF(outer);
+                    return Err(PyErr::fetch(py));
+                }
+                let rc = pyo3::ffi::PyDict_SetItem(seg_map.as_ptr(), key, outer);
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(outer);
+                if rc < 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
+        }
+
+        if nv > 0 {
+            let Some(first_v) = OwnedPyRef::borrow_from_list(vp, 0) else {
+                return Err(PyErr::fetch(py));
+            };
+            let Some(vsc) = VerifiedDictSchema::try_for_item(
+                py,
+                first_v.as_ptr(),
+                [k_nid, k_vx, k_vy, k_vs, k_vd, k_vl],
+            )? else {
+                return Ok(None);
+            };
+            for i in 0..nv {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(vp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                let Some(dref) = vsc.get_instance_dict(py, item)? else {
+                    return Ok(None);
+                };
+                let dp = dref.as_ptr();
+                let o_nid = vsc.lookup(py, dp, 0)?;
+                let o_x = vsc.lookup(py, dp, 1)?;
+                let o_y = vsc.lookup(py, dp, 2)?;
+                let o_s = vsc.lookup(py, dp, 3)?;
+                let o_d = vsc.lookup(py, dp, 4)?;
+                let o_l = vsc.lookup(py, dp, 5)?;
+                if o_nid.is_null() || o_x.is_null() || o_y.is_null()
+                    || o_s.is_null() || o_d.is_null()
+                {
+                    return Ok(None);
+                }
+                // Match `tuple(v.layers) if getattr(v, 'layers', None) else None`
+                let layers_tup: *mut pyo3::ffi::PyObject = if o_l.is_null() || o_l == pyo3::ffi::Py_None() {
+                    let none = pyo3::ffi::Py_None();
+                    pyo3::ffi::Py_INCREF(none);
+                    none
+                } else if pyo3::ffi::PyList_CheckExact(o_l) != 0 {
+                    let ln = pyo3::ffi::PyList_Size(o_l);
+                    if ln == 0 {
+                        let none = pyo3::ffi::Py_None();
+                        pyo3::ffi::Py_INCREF(none);
+                        none
+                    } else {
+                        let t = pyo3::ffi::PyTuple_New(ln);
+                        if t.is_null() { return Err(PyErr::fetch(py)); }
+                        for j in 0..ln {
+                            let el = pyo3::ffi::PyList_GetItem(o_l, j);
+                            pyo3::ffi::Py_INCREF(el);
+                            pyo3::ffi::PyTuple_SetItem(t, j, el);
+                        }
+                        t
+                    }
+                } else if pyo3::ffi::PyTuple_CheckExact(o_l) != 0 {
+                    let ln = pyo3::ffi::PyTuple_Size(o_l);
+                    if ln == 0 {
+                        let none = pyo3::ffi::Py_None();
+                        pyo3::ffi::Py_INCREF(none);
+                        none
+                    } else {
+                        pyo3::ffi::Py_INCREF(o_l);
+                        o_l
+                    }
+                } else {
+                    return Ok(None);
+                };
+
+                let inner = pyo3::ffi::PyTuple_New(6);
+                if inner.is_null() {
+                    pyo3::ffi::Py_DECREF(layers_tup);
+                    return Err(PyErr::fetch(py));
+                }
+                for (pos, ptr) in [o_nid, o_x, o_y, o_s, o_d].iter().enumerate() {
+                    pyo3::ffi::Py_INCREF(*ptr);
+                    pyo3::ffi::PyTuple_SetItem(inner, pos as pyo3::ffi::Py_ssize_t, *ptr);
+                }
+                pyo3::ffi::PyTuple_SetItem(inner, 5, layers_tup); // steals ref
+
+                let outer = pyo3::ffi::PyTuple_New(2);
+                if outer.is_null() {
+                    pyo3::ffi::Py_DECREF(inner);
+                    return Err(PyErr::fetch(py));
+                }
+                pyo3::ffi::Py_INCREF(item);
+                pyo3::ffi::PyTuple_SetItem(outer, 0, item);
+                pyo3::ffi::PyTuple_SetItem(outer, 1, inner);
+                let key = pyo3::ffi::PyLong_FromSize_t(item as usize);
+                if key.is_null() {
+                    pyo3::ffi::Py_DECREF(outer);
+                    return Err(PyErr::fetch(py));
+                }
+                let rc = pyo3::ffi::PyDict_SetItem(via_map.as_ptr(), key, outer);
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(outer);
+                if rc < 0 {
+                    return Err(PyErr::fetch(py));
+                }
+            }
+        }
+    }
+    Ok(Some((Some(seg_map), Some(via_map))))
+}
+
+/// Wave 31C-2: Fast Rust spatial-grid builder for `plane_fill_model._get_pfm_copper_grid`.
+///
+/// Builds `(seg_grid, via_grid, max_sr, max_vr)` using `VerifiedDictSchema` + zero-callback
+/// exact scalar checks, matching the exact tuple schemas and cell ordering of Python.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn build_pfm_copper_grid_rs<'py>(
+    py: Python<'py>,
+    segs: &Bound<'py, PyAny>,
+    vias: &Bound<'py, PyAny>,
+    cell_size: f64,
+) -> PyResult<Option<(Bound<'py, pyo3::types::PyDict>, Bound<'py, pyo3::types::PyDict>, f64, f64)>> {
+    if !(cell_size.is_finite() && cell_size > 0.0) {
+        return Ok(None);
+    }
+    let inv = 1.0 / cell_size;
+    if !inv.is_finite() {
+        return Ok(None);
+    }
+    let Ok(seg_list) = segs.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let Ok(via_list) = vias.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let sp = seg_list.as_ptr();
+    let vp = via_list.as_ptr();
+    let ns = unsafe { pyo3::ffi::PyList_Size(sp) } as usize;
+    let nv = unsafe { pyo3::ffi::PyList_Size(vp) } as usize;
+
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_vx = pyo3::intern!(py, "x").as_ptr();
+    let k_vy = pyo3::intern!(py, "y").as_ptr();
+    let k_vs = pyo3::intern!(py, "size").as_ptr();
+    let k_vd = pyo3::intern!(py, "drill").as_ptr();
+
+    struct SegRecMeta {
+        idx: usize,
+        o_nid: OwnedPyRef,
+        o_sx0: OwnedPyRef,
+        o_sx1: OwnedPyRef,
+        o_sy0: OwnedPyRef,
+        o_sy1: OwnedPyRef,
+        sr: f64,
+    }
+    let mut layer_objs: Vec<(OwnedPyRef, String)> = Vec::with_capacity(8);
+    let mut layer_ptr_map: Vec<(*mut pyo3::ffi::PyObject, usize)> = Vec::with_capacity(16);
+    let mut last_lptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    let mut last_lidx: usize = 0;
+
+    let mut seg_metas: Vec<SegRecMeta> = Vec::with_capacity(ns);
+    let mut seg_buckets: rustc_hash::FxHashMap<(usize, i32, i32), Vec<usize>> =
+        rustc_hash::FxHashMap::default();
+    let mut seg_order: Vec<(usize, i32, i32)> = Vec::new();
+    let mut max_sr: f64 = 0.0;
+    let mut total_seg_entries: usize = 0;
+
+    unsafe {
+        if ns > 0 {
+            let Some(first_s) = OwnedPyRef::borrow_from_list(sp, 0) else {
+                return Err(PyErr::fetch(py));
+            };
+            let Some(sc) = VerifiedDictSchema::try_for_item(
+                py,
+                first_s.as_ptr(),
+                [k_nid, k_l, k_sx, k_sy, k_ex, k_ey, k_w],
+            )? else {
+                return Ok(None);
+            };
+            for i in 0..ns {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(sp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                let Some(dref) = sc.get_instance_dict(py, item)? else {
+                    return Ok(None);
+                };
+                let dp = dref.as_ptr();
+                let o_nid = sc.lookup(py, dp, 0)?;
+                let o_l = sc.lookup(py, dp, 1)?;
+                if o_nid.is_null() || o_l.is_null()
+                    || pyo3::ffi::PyLong_CheckExact(o_nid) == 0
+                    || pyo3::ffi::PyUnicode_CheckExact(o_l) == 0
+                {
+                    return Ok(None);
+                }
+                let o_x1 = sc.lookup(py, dp, 2)?;
+                let o_y1 = sc.lookup(py, dp, 3)?;
+                let o_x2 = sc.lookup(py, dp, 4)?;
+                let o_y2 = sc.lookup(py, dp, 5)?;
+                let Some(x1) = exact_py_f64(o_x1) else { return Ok(None); };
+                let Some(y1) = exact_py_f64(o_y1) else { return Ok(None); };
+                let Some(x2) = exact_py_f64(o_x2) else { return Ok(None); };
+                let Some(y2) = exact_py_f64(o_y2) else { return Ok(None); };
+                let o_w = sc.lookup(py, dp, 6)?;
+                if o_w.is_null() {
+                    // Missing attribute: fall back so Python raises AttributeError.
+                    return Ok(None);
+                }
+                let wv = if o_w == pyo3::ffi::Py_None() {
+                    0.0
+                } else {
+                    let Some(v) = exact_py_f64(o_w) else { return Ok(None); };
+                    if v == 0.0 { 0.0 } else { v }
+                };
+                if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && wv.is_finite()) {
+                    return Ok(None);
+                }
+                let sr = wv * 0.5;
+                if sr > max_sr { max_sr = sr; }
+                let (sx0, sx1, p_sx0, p_sx1) = if x1 <= x2 { (x1, x2, o_x1, o_x2) } else { (x2, x1, o_x2, o_x1) };
+                let (sy0, sy1, p_sy0, p_sy1) = if y1 <= y2 { (y1, y2, o_y1, o_y2) } else { (y2, y1, o_y2, o_y1) };
+                let cx0_f = ((sx0 - sr) * inv).floor();
+                let cx1_f = ((sx1 + sr) * inv).floor();
+                let cy0_f = ((sy0 - sr) * inv).floor();
+                let cy1_f = ((sy1 + sr) * inv).floor();
+                if !(cx0_f.is_finite() && cx1_f.is_finite() && cy0_f.is_finite() && cy1_f.is_finite())
+                    || cx0_f < (i32::MIN / 2) as f64 || cx1_f > (i32::MAX / 2) as f64
+                    || cy0_f < (i32::MIN / 2) as f64 || cy1_f > (i32::MAX / 2) as f64
+                {
+                    return Ok(None);
+                }
+                let cx0 = cx0_f as i32;
+                let cx1 = cx1_f as i32;
+                let cy0 = cy0_f as i32;
+                let cy1 = cy1_f as i32;
+                if cx1 >= cx0 && cy1 >= cy0 {
+                    let span = ((cx1 as i64) - (cx0 as i64) + 1).saturating_mul((cy1 as i64) - (cy0 as i64) + 1);
+                    if span > 65_536 {
+                        return Ok(None);
+                    }
+                    total_seg_entries = total_seg_entries.saturating_add(span as usize);
+                    if total_seg_entries > 20_000_000 {
+                        return Ok(None);
+                    }
+                }
+                let lidx = if o_l == last_lptr {
+                    last_lidx
+                } else if let Some(&(_, idx)) = layer_ptr_map.iter().find(|&&(p, _)| p == o_l) {
+                    last_lptr = o_l;
+                    last_lidx = idx;
+                    idx
+                } else {
+                    let b_str = Bound::from_borrowed_ptr(py, o_l);
+                    let Ok(py_str) = b_str.downcast::<pyo3::types::PyString>() else {
+                        return Ok(None);
+                    };
+                    let s_cow = py_str.to_cow()?;
+                    let s_ref: &str = s_cow.as_ref();
+                    let idx = if let Some(ex) = layer_objs.iter().position(|(_, s)| s == s_ref) {
+                        ex
+                    } else {
+                        pyo3::ffi::Py_INCREF(o_l);
+                        let ni = layer_objs.len();
+                        layer_objs.push((OwnedPyRef(o_l), s_ref.to_owned()));
+                        ni
+                    };
+                    if layer_ptr_map.len() < 64 {
+                        layer_ptr_map.push((o_l, idx));
+                    }
+                    last_lptr = o_l;
+                    last_lidx = idx;
+                    idx
+                };
+                let rec_i = seg_metas.len();
+                pyo3::ffi::Py_INCREF(o_nid);
+                pyo3::ffi::Py_INCREF(p_sx0);
+                pyo3::ffi::Py_INCREF(p_sx1);
+                pyo3::ffi::Py_INCREF(p_sy0);
+                pyo3::ffi::Py_INCREF(p_sy1);
+                seg_metas.push(SegRecMeta {
+                    idx: i,
+                    o_nid: OwnedPyRef(o_nid),
+                    o_sx0: OwnedPyRef(p_sx0),
+                    o_sx1: OwnedPyRef(p_sx1),
+                    o_sy0: OwnedPyRef(p_sy0),
+                    o_sy1: OwnedPyRef(p_sy1),
+                    sr,
+                });
+                for cx in cx0..=cx1 {
+                    for cy in cy0..=cy1 {
+                        let k = (lidx, cx, cy);
+                        match seg_buckets.entry(k) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                e.get_mut().push(rec_i);
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                seg_order.push(k);
+                                e.insert(vec![rec_i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct ViaRecMeta {
+        idx: usize,
+        o_nid: OwnedPyRef,
+        o_vx: OwnedPyRef,
+        o_vy: OwnedPyRef,
+        vr: f64,
+    }
+    let mut via_metas: Vec<ViaRecMeta> = Vec::with_capacity(nv);
+    let mut via_buckets: rustc_hash::FxHashMap<(i32, i32), Vec<usize>> =
+        rustc_hash::FxHashMap::default();
+    let mut via_order: Vec<(i32, i32)> = Vec::new();
+    let mut max_vr: f64 = 0.0;
+    let mut total_via_entries: usize = 0;
+
+    unsafe {
+        if nv > 0 {
+            let Some(first_v) = OwnedPyRef::borrow_from_list(vp, 0) else {
+                return Err(PyErr::fetch(py));
+            };
+            let Some(vsc) = VerifiedDictSchema::try_for_item(
+                py,
+                first_v.as_ptr(),
+                [k_nid, k_vx, k_vy, k_vs, k_vd],
+            )? else {
+                return Ok(None);
+            };
+            for i in 0..nv {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(vp, i as pyo3::ffi::Py_ssize_t) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                let Some(dref) = vsc.get_instance_dict(py, item)? else {
+                    return Ok(None);
+                };
+                let dp = dref.as_ptr();
+                let o_nid = vsc.lookup(py, dp, 0)?;
+                if o_nid.is_null() || pyo3::ffi::PyLong_CheckExact(o_nid) == 0 {
+                    return Ok(None);
+                }
+                let o_vx = vsc.lookup(py, dp, 1)?;
+                let o_vy = vsc.lookup(py, dp, 2)?;
+                let Some(vx) = exact_py_f64(o_vx) else { return Ok(None); };
+                let Some(vy) = exact_py_f64(o_vy) else { return Ok(None); };
+                let o_vs = vsc.lookup(py, dp, 3)?;
+                if o_vs.is_null() {
+                    // Missing attribute: fall back so Python raises AttributeError.
+                    return Ok(None);
+                }
+                let vs = if o_vs == pyo3::ffi::Py_None() {
+                    0.0
+                } else {
+                    let Some(v) = exact_py_f64(o_vs) else { return Ok(None); };
+                    if v == 0.0 { 0.0 } else { v }
+                };
+                let o_vd = vsc.lookup(py, dp, 4)?;
+                let vd = if o_vd.is_null() || o_vd == pyo3::ffi::Py_None() {
+                    0.0
+                } else {
+                    let Some(v) = exact_py_f64(o_vd) else { return Ok(None); };
+                    if v == 0.0 { 0.0 } else { v }
+                };
+                if !(vx.is_finite() && vy.is_finite() && vs.is_finite() && vd.is_finite()) {
+                    return Ok(None);
+                }
+                let vr = vs.max(vd) * 0.5;
+                if vr > max_vr { max_vr = vr; }
+                let cx0_f = ((vx - vr) * inv).floor();
+                let cx1_f = ((vx + vr) * inv).floor();
+                let cy0_f = ((vy - vr) * inv).floor();
+                let cy1_f = ((vy + vr) * inv).floor();
+                if !(cx0_f.is_finite() && cx1_f.is_finite() && cy0_f.is_finite() && cy1_f.is_finite())
+                    || cx0_f < (i32::MIN / 2) as f64 || cx1_f > (i32::MAX / 2) as f64
+                    || cy0_f < (i32::MIN / 2) as f64 || cy1_f > (i32::MAX / 2) as f64
+                {
+                    return Ok(None);
+                }
+                let cx0 = cx0_f as i32;
+                let cx1 = cx1_f as i32;
+                let cy0 = cy0_f as i32;
+                let cy1 = cy1_f as i32;
+                if cx1 >= cx0 && cy1 >= cy0 {
+                    let span = ((cx1 as i64) - (cx0 as i64) + 1).saturating_mul((cy1 as i64) - (cy0 as i64) + 1);
+                    if span > 65_536 {
+                        return Ok(None);
+                    }
+                    total_via_entries = total_via_entries.saturating_add(span as usize);
+                    if total_via_entries > 20_000_000 {
+                        return Ok(None);
+                    }
+                }
+                let rec_i = via_metas.len();
+                pyo3::ffi::Py_INCREF(o_nid);
+                pyo3::ffi::Py_INCREF(o_vx);
+                pyo3::ffi::Py_INCREF(o_vy);
+                via_metas.push(ViaRecMeta {
+                    idx: i,
+                    o_nid: OwnedPyRef(o_nid),
+                    o_vx: OwnedPyRef(o_vx),
+                    o_vy: OwnedPyRef(o_vy),
+                    vr,
+                });
+                for cx in cx0..=cx1 {
+                    for cy in cy0..=cy1 {
+                        let k = (cx, cy);
+                        match via_buckets.entry(k) {
+                            std::collections::hash_map::Entry::Occupied(mut e) => {
+                                e.get_mut().push(rec_i);
+                            }
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                via_order.push(k);
+                                e.insert(vec![rec_i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build ONE shared Python record tuple per segment / via (exact same object shared across cells!)
+    let mut seg_rec_objs: Vec<OwnedPyRef> = Vec::with_capacity(seg_metas.len());
+    unsafe {
+        for m in &seg_metas {
+            let item = pyo3::ffi::PyList_GetItem(sp, m.idx as pyo3::ffi::Py_ssize_t);
+            let tup = pyo3::ffi::PyTuple_New(8);
+            if tup.is_null() { return Err(PyErr::fetch(py)); }
+            tuple_set_checked(py, tup, 0, pyo3::ffi::PyLong_FromSize_t(m.idx))?;
+            pyo3::ffi::Py_INCREF(item);
+            pyo3::ffi::PyTuple_SetItem(tup, 1, item);
+            let p_nid = m.o_nid.as_ptr();
+            pyo3::ffi::Py_INCREF(p_nid);
+            pyo3::ffi::PyTuple_SetItem(tup, 2, p_nid);
+            let p_sx0 = m.o_sx0.as_ptr();
+            pyo3::ffi::Py_INCREF(p_sx0);
+            pyo3::ffi::PyTuple_SetItem(tup, 3, p_sx0);
+            let p_sx1 = m.o_sx1.as_ptr();
+            pyo3::ffi::Py_INCREF(p_sx1);
+            pyo3::ffi::PyTuple_SetItem(tup, 4, p_sx1);
+            let p_sy0 = m.o_sy0.as_ptr();
+            pyo3::ffi::Py_INCREF(p_sy0);
+            pyo3::ffi::PyTuple_SetItem(tup, 5, p_sy0);
+            let p_sy1 = m.o_sy1.as_ptr();
+            pyo3::ffi::Py_INCREF(p_sy1);
+            pyo3::ffi::PyTuple_SetItem(tup, 6, p_sy1);
+            tuple_set_checked(py, tup, 7, pyo3::ffi::PyFloat_FromDouble(m.sr))?;
+            seg_rec_objs.push(OwnedPyRef(tup));
+        }
+    }
+    let mut via_rec_objs: Vec<OwnedPyRef> = Vec::with_capacity(via_metas.len());
+    unsafe {
+        for m in &via_metas {
+            let item = pyo3::ffi::PyList_GetItem(vp, m.idx as pyo3::ffi::Py_ssize_t);
+            let tup = pyo3::ffi::PyTuple_New(6);
+            if tup.is_null() { return Err(PyErr::fetch(py)); }
+            tuple_set_checked(py, tup, 0, pyo3::ffi::PyLong_FromSize_t(m.idx))?;
+            pyo3::ffi::Py_INCREF(item);
+            pyo3::ffi::PyTuple_SetItem(tup, 1, item);
+            let p_nid = m.o_nid.as_ptr();
+            pyo3::ffi::Py_INCREF(p_nid);
+            pyo3::ffi::PyTuple_SetItem(tup, 2, p_nid);
+            let p_vx = m.o_vx.as_ptr();
+            pyo3::ffi::Py_INCREF(p_vx);
+            pyo3::ffi::PyTuple_SetItem(tup, 3, p_vx);
+            let p_vy = m.o_vy.as_ptr();
+            pyo3::ffi::Py_INCREF(p_vy);
+            pyo3::ffi::PyTuple_SetItem(tup, 4, p_vy);
+            tuple_set_checked(py, tup, 5, pyo3::ffi::PyFloat_FromDouble(m.vr))?;
+            via_rec_objs.push(OwnedPyRef(tup));
+        }
+    }
+
+    let seg_grid = pyo3::types::PyDict::new(py);
+    for k @ (lidx, cx, cy) in seg_order {
+        let Some(indices) = seg_buckets.remove(&k) else { continue; };
+        unsafe {
+            let blist = pyo3::ffi::PyList_New(indices.len() as pyo3::ffi::Py_ssize_t);
+            if blist.is_null() { return Err(PyErr::fetch(py)); }
+            for (pos, &ri) in indices.iter().enumerate() {
+                let rptr = seg_rec_objs[ri].as_ptr();
+                pyo3::ffi::Py_INCREF(rptr);
+                pyo3::ffi::PyList_SetItem(blist, pos as pyo3::ffi::Py_ssize_t, rptr);
+            }
+            let key = pyo3::ffi::PyTuple_New(3);
+            if key.is_null() {
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            let lptr = layer_objs[lidx].0.as_ptr();
+            pyo3::ffi::Py_INCREF(lptr);
+            pyo3::ffi::PyTuple_SetItem(key, 0, lptr);
+            let py_cx = pyo3::ffi::PyLong_FromLong(cx as std::os::raw::c_long);
+            if py_cx.is_null() {
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            pyo3::ffi::PyTuple_SetItem(key, 1, py_cx);
+            let py_cy = pyo3::ffi::PyLong_FromLong(cy as std::os::raw::c_long);
+            if py_cy.is_null() {
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            pyo3::ffi::PyTuple_SetItem(key, 2, py_cy);
+            let rc = pyo3::ffi::PyDict_SetItem(seg_grid.as_ptr(), key, blist);
+            pyo3::ffi::Py_DECREF(key);
+            pyo3::ffi::Py_DECREF(blist);
+            if rc < 0 {
+                return Err(PyErr::fetch(py));
+            }
+        }
+    }
+    let via_grid = pyo3::types::PyDict::new(py);
+    for k @ (cx, cy) in via_order {
+        let Some(indices) = via_buckets.remove(&k) else { continue; };
+        unsafe {
+            let blist = pyo3::ffi::PyList_New(indices.len() as pyo3::ffi::Py_ssize_t);
+            if blist.is_null() { return Err(PyErr::fetch(py)); }
+            for (pos, &ri) in indices.iter().enumerate() {
+                let rptr = via_rec_objs[ri].as_ptr();
+                pyo3::ffi::Py_INCREF(rptr);
+                pyo3::ffi::PyList_SetItem(blist, pos as pyo3::ffi::Py_ssize_t, rptr);
+            }
+            let key = pyo3::ffi::PyTuple_New(2);
+            if key.is_null() {
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            let py_cx = pyo3::ffi::PyLong_FromLong(cx as std::os::raw::c_long);
+            if py_cx.is_null() {
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            pyo3::ffi::PyTuple_SetItem(key, 0, py_cx);
+            let py_cy = pyo3::ffi::PyLong_FromLong(cy as std::os::raw::c_long);
+            if py_cy.is_null() {
+                pyo3::ffi::Py_DECREF(key);
+                pyo3::ffi::Py_DECREF(blist);
+                return Err(PyErr::fetch(py));
+            }
+            pyo3::ffi::PyTuple_SetItem(key, 1, py_cy);
+            let rc = pyo3::ffi::PyDict_SetItem(via_grid.as_ptr(), key, blist);
+            pyo3::ffi::Py_DECREF(key);
+            pyo3::ffi::Py_DECREF(blist);
+            if rc < 0 {
+                return Err(PyErr::fetch(py));
+            }
+        }
+    }
+    Ok(Some((seg_grid, via_grid, max_sr, max_vr)))
 }
 
 #[pyfunction]
@@ -5119,6 +5876,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest, m)?)?;
     m.add_function(wrap_pyfunction!(extract_foreign_seg_arrays_rs, m)?)?;
     m.add_function(wrap_pyfunction!(build_tap_seg_buckets_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(snapshot_window_copper_maps_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(build_pfm_copper_grid_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest_parts, m)?)?;
     m.add_function(wrap_pyfunction!(fast_pads_by_net_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
