@@ -1697,6 +1697,10 @@ def pad_landing_extent(size_x: float, size_y: float, shape: str,
     return half_x, half_y, shape in ('circle', 'oval')
 
 
+_EXPAND_PAD_LAYERS_CACHE: Dict[Tuple[Tuple[str, ...], Tuple[str, ...]], Tuple[str, ...]] = {}
+_EXPAND_PAD_LAYERS_CACHE_MAX = 512
+
+
 def expand_pad_layers(pad_layers: List[str], routing_layers: List[str]) -> List[str]:
     """
     Expand wildcard layer specifications to actual layer names.
@@ -1711,34 +1715,27 @@ def expand_pad_layers(pad_layers: List[str], routing_layers: List[str]) -> List[
     Returns:
         List of expanded layer names (no wildcards)
     """
+    # Wave 37C: Pure-function memoization (called 330k+ times with ~15 distinct keys).
+    key = (tuple(pad_layers), tuple(routing_layers))
+    cached = _EXPAND_PAD_LAYERS_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     expanded = []
-    for layer in pad_layers:
+    for layer in key[0]:
         if layer == "*.Cu":
-            # Expand to all copper routing layers
-            expanded.extend(routing_layers)
+            expanded.extend(key[1])
         elif layer in ("F&B.Cu", "F&B"):
-            # KiCad's OTHER copper layer-set token: front and back only, never
-            # the inners. It ends in ".Cu" but is not a layer, so the
-            # `endswith` branch below used to pass it through VERBATIM -- and
-            # "F&B.Cu" matches no real layer name, so every consumer scoping by
-            # this silently gave such a pad NO copper layer at all: unroutable
-            # to the router, invisible to the connectivity and clearance
-            # scopes. The bare "F&B" spelling is accepted because
-            # obstacle_map.py, plane_fill_model.py and pcb_modification.py all
-            # already accept both for zone layer tokens.
-            expanded.extend(["F.Cu", "B.Cu"])
+            expanded.extend(("F.Cu", "B.Cu"))
         elif layer.endswith(".Cu"):
-            # Regular copper layer
             expanded.append(layer)
-        # Skip non-copper layers like "*.Mask", "*.Paste", etc.
-    # Remove duplicates while preserving routing_layers order (deterministic)
     unique = set(expanded)
-    layer_order = {layer: i for i, layer in enumerate(routing_layers)}
-    # Tie-break on the layer NAME: every layer absent from routing_layers maps
-    # to the same fallback rank, so they tied and fell back to `unique` order --
-    # and `unique` is a set of STRINGS, whose order CPython randomizes per
-    # process. Layer order feeds pad expansion and per-layer passes.
-    return sorted(unique, key=lambda l: (layer_order.get(l, len(routing_layers)), l))
+    layer_order = {layer: i for i, layer in enumerate(key[1])}
+    n_rt = len(key[1])
+    res = tuple(sorted(unique, key=lambda l: (layer_order.get(l, n_rt), l)))
+    if len(_EXPAND_PAD_LAYERS_CACHE) >= _EXPAND_PAD_LAYERS_CACHE_MAX:
+        _EXPAND_PAD_LAYERS_CACHE.pop(next(iter(_EXPAND_PAD_LAYERS_CACHE)))
+    _EXPAND_PAD_LAYERS_CACHE[key] = res
+    return list(res)
 
 
 def get_all_unrouted_net_ids(pcb_data: PCBData) -> List[int]:

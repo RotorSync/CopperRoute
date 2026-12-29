@@ -558,13 +558,33 @@ def build_via_obstacle_map(
     # snapped cell) so diagonally off-grid vias cannot under-block by up to
     # grid_step/sqrt(2) - grid_step/2. Mirrors precompute_via_placement_obstacles
     # cell-for-cell so SharedViaMaps reference counting stays exact.
+    # Wave 37D: Per-call memo for _pair_or_obs_clr (eliminates repeated net/layer clearance lookups).
+    _via_stack_clr_cache = {}
+    _seg_layer_clr_cache = {}
+    _same_net_stack_clr = config.stack_clearance(config.clearance)
+
+    def _cached_stack_clr(obs_nid: int) -> float:
+        c = _via_stack_clr_cache.get(obs_nid)
+        if c is None:
+            c = _pair_or_obs_clr(config, exclude_net_id, obs_nid, kind='stack', pcb_data=pcb_data)
+            _via_stack_clr_cache[obs_nid] = c
+        return c
+
+    def _cached_layer_clr(obs_nid: int, lyr: str) -> float:
+        k = (obs_nid, lyr)
+        c = _seg_layer_clr_cache.get(k)
+        if c is None:
+            c = _pair_or_obs_clr(config, exclude_net_id, obs_nid, layer=lyr, kind='layer', pcb_data=pcb_data)
+            _seg_layer_clr_cache[k] = c
+        return c
+
     if hasattr(obstacles, "stamp_plane_vias_exact"):
         _half_cfg_via = config.via_size / 2
         _v_xyr = [
             (via.x, via.y,
              via.size / 2 + _half_cfg_via + (
-                 config.stack_clearance(config.clearance) if via.net_id == exclude_net_id
-                 else _pair_or_obs_clr(config, exclude_net_id, via.net_id, kind='stack', pcb_data=pcb_data)
+                 _same_net_stack_clr if via.net_id == exclude_net_id
+                 else _cached_stack_clr(via.net_id)
              ) + grid_cushion)
             for via in pcb_data.vias
         ]
@@ -618,7 +638,7 @@ def build_via_obstacle_map(
             _s_xyr = [
                 (s.start_x, s.start_y, s.end_x, s.end_y,
                  _v_half + s.width / 2
-                 + _pair_or_obs_clr(config, exclude_net_id, s.net_id, layer=s.layer, kind='layer', pcb_data=pcb_data)
+                 + _cached_layer_clr(s.net_id, s.layer)
                  + grid_cushion)
                 for s in pcb_data.segments
                 if s.net_id != exclude_net_id and s.layer.endswith(".Cu")
@@ -1568,10 +1588,17 @@ def build_routing_obstacle_map(
     seg_count = 0
     if hasattr(obstacles, "stamp_plane_seg_capsules_layer_direct"):
         _tw_half = route_track_w / 2
+        _rt_seg_clr_cache = {}
+        def _cached_rt_track_clr(obs_nid: int) -> float:
+            c = _rt_seg_clr_cache.get(obs_nid)
+            if c is None:
+                c = _pair_or_obs_clr(
+                    config, exclude_net_id, obs_nid, layer=route_layer, kind='track', pcb_data=pcb_data)
+                _rt_seg_clr_cache[obs_nid] = c
+            return c
         _s_xyr = [
             (s.start_x, s.start_y, s.end_x, s.end_y,
-             _tw_half + s.width / 2 + _pair_or_obs_clr(
-                 config, exclude_net_id, s.net_id, layer=route_layer, kind='track', pcb_data=pcb_data))
+             _tw_half + s.width / 2 + _cached_rt_track_clr(s.net_id))
             for s in pcb_data.segments
             if s.net_id != exclude_net_id and s.layer == route_layer
         ]

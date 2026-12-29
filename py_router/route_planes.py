@@ -222,89 +222,116 @@ def find_via_position(
     # (grid_router 0.16.0), replacing an O(radius^2) per-cell is_via_blocked()
     # spiral - the wide-radius plane-tap search was thousands of FFI calls. Fall
     # back to the spiral if the binary predates the batch query.
-    if hasattr(obstacles, 'open_via_cells_within'):
-        open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
+    # Wave 37B: Fast Rust tile-cached open-via scan returning (raw_count, (M, 2) int32 ndarray)
+    # with optional disk/rect/via-bin filtering directly in Rust (zero Python tuple list / np.unique).
+    if hasattr(obstacles, 'open_via_cells_within_np'):
+        _cand_bin = 0
+        if config is not None and max_radius_grid >= 32:
+            _cand_bin = max(1, int(round(config.via_size / coord.grid_step / 2)))
+        _skip_disks = (
+            [(int(fx), int(fy)) for fx, fy in failed_route_positions]
+            if (failed_route_positions and skip_radius_sq > 0) else None
+        )
+        _skip_rects = (
+            [(int(a), int(b), int(c), int(d)) for a, b, c, d in pending_pad_zones]
+            if pending_pad_zones else None
+        )
+        # Apply via_bin in Rust only when position_filter is None (when position_filter
+        # is provided, binning MUST happen AFTER position_filter so filtered-out cells
+        # never consume a bin!).
+        _raw_n, _oc_arr = obstacles.open_via_cells_within_np(
+            int(pad_gx), int(pad_gy), int(max_radius_grid),
+            _skip_disks, int(skip_radius_sq), _skip_rects,
+            4000, _cand_bin if position_filter is None else 0,
+        )
+        if len(_oc_arr):
+            if position_filter is not None:
+                via_bin = _cand_bin if _raw_n > 4000 else 0
+                seen_bins = set()
+                _step = coord.grid_step
+                for gx, gy in _oc_arr.tolist():
+                    fx, fy = gx * _step, gy * _step
+                    if not position_filter(fx, fy):
+                        continue
+                    if via_bin:
+                        bin_key = (gx // via_bin, gy // via_bin)
+                        if bin_key in seen_bins:
+                            continue
+                        seen_bins.add(bin_key)
+                    dx, dy = gx - pad_gx, gy - pad_gy
+                    valid_positions.append((dx * dx + dy * dy, (fx, fy), gx, gy))
+            else:
+                _sgx = _oc_arr[:, 0].astype(np.int64)
+                _sgy = _oc_arr[:, 1].astype(np.int64)
+                _dsq = (_sgx - pad_gx) ** 2 + (_sgy - pad_gy) ** 2
+                _fxs = _sgx * coord.grid_step
+                _fys = _sgy * coord.grid_step
+                valid_positions.extend(
+                    (int(d), (float(x), float(y)), int(g), int(h))
+                    for d, x, y, g, h in zip(_dsq.tolist(), _fxs.tolist(),
+                                             _fys.tolist(), _sgx.tolist(),
+                                             _sgy.tolist()))
     else:
-        open_cells = []
-        for radius in range(1, max_radius_grid + 1):
-            for dx in range(-radius, radius + 1):
-                for dy in range(-radius, radius + 1):
-                    if abs(dx) != radius and abs(dy) != radius:
-                        continue
-                    gx, gy = pad_gx + dx, pad_gy + dy
-                    if not obstacles.is_via_blocked(gx, gy):
-                        open_cells.append((gx, gy))
-
-    # Thin candidate via sites to ~1 per via-radius bin (#263). A wide forced-via
-    # search (max_search_radius 10mm at 0.05 grid = ~125k cells) otherwise
-    # enumerates and seeds EVERY open cell as an A* source, and repeats it per
-    # via-size rung x per fine-clearance config -- the dominant cost on a boxed-in
-    # pad amid open space (e.g. daisho U1.W18). Candidate vias closer than a via
-    # radius are redundant (a via at either connects the same), so bin by
-    # via-radius and keep the NEAREST open cell per bin (open_cells is nearest-
-    # first). Cuts the doomed search ~an order of magnitude while preserving spatial
-    # coverage across the radius. Only kicks in on large searches so small/normal
-    # taps keep exact behavior. (config -- which carries via_size -- is passed by
-    # both call sites; the None-guard is just null-safety for the optional param.)
-    via_bin = 0
-    if config is not None and len(open_cells) > 4000:
-        via_bin = max(1, int(round(config.via_size / coord.grid_step / 2)))
-
-    # Vectorized candidate filtering (#263 follow-up): the per-cell Python loop
-    # over the batched open-cell query was ~12s of the scalenode route_planes
-    # step (125k cells x filters, repeated per pad). The failed-position and
-    # pending-pad filters are pure arithmetic -- run them as array passes, in
-    # the ORIGINAL order (both run before bin consumption, so a bin is never
-    # consumed by a cell one of them would have skipped). Only position_filter
-    # (an arbitrary Python predicate) still needs a per-cell loop, and it now
-    # runs over the pre-filtered survivors only.
-    if open_cells:
-        _oc = np.asarray(open_cells, dtype=np.int64).reshape(-1, 2)
-        _ogx, _ogy = _oc[:, 0], _oc[:, 1]
-        _keep = np.ones(len(_oc), dtype=bool)
-        if failed_route_positions and skip_radius_sq > 0:
-            for _fgx, _fgy in failed_route_positions:
-                _keep &= ((_ogx - _fgx) ** 2 + (_ogy - _fgy) ** 2
-                          > skip_radius_sq)
-        for _mnx, _mny, _mxx, _mxy in pending_pad_zones:
-            _keep &= ~((_ogx >= _mnx) & (_ogx <= _mxx)
-                       & (_ogy >= _mny) & (_ogy <= _mxy))
-        _sel = np.nonzero(_keep)[0]
-
-        if position_filter is not None:
-            # Arbitrary predicate: per-cell loop over survivors, binning after
-            # the filter exactly as before.
-            seen_bins = set()
-            for _i in _sel.tolist():
-                gx, gy = int(_ogx[_i]), int(_ogy[_i])
-                fx, fy = coord.to_float(gx, gy)
-                if not position_filter(fx, fy):
-                    continue
-                if via_bin:
-                    bin_key = (gx // via_bin, gy // via_bin)
-                    if bin_key in seen_bins:
-                        continue
-                    seen_bins.add(bin_key)
-                dx, dy = gx - pad_gx, gy - pad_gy
-                valid_positions.append(
-                    (dx * dx + dy * dy, coord.to_float(gx, gy), gx, gy))
+        if hasattr(obstacles, 'open_via_cells_within'):
+            open_cells = obstacles.open_via_cells_within(pad_gx, pad_gy, max_radius_grid)
         else:
-            if via_bin and _sel.size:
-                _bins = np.stack([_ogx[_sel] // via_bin,
-                                  _ogy[_sel] // via_bin], axis=1)
-                # First occurrence per bin; open_cells is nearest-first, so
-                # np.sort(first-index) preserves keep-the-nearest semantics.
-                _, _first = np.unique(_bins, axis=0, return_index=True)
-                _sel = _sel[np.sort(_first)]
-            _sgx, _sgy = _ogx[_sel], _ogy[_sel]
-            _dsq = (_sgx - pad_gx) ** 2 + (_sgy - pad_gy) ** 2
-            _fxs = _sgx * coord.grid_step
-            _fys = _sgy * coord.grid_step
-            valid_positions.extend(
-                (int(d), (float(x), float(y)), int(g), int(h))
-                for d, x, y, g, h in zip(_dsq.tolist(), _fxs.tolist(),
-                                         _fys.tolist(), _sgx.tolist(),
-                                         _sgy.tolist()))
+            open_cells = []
+            for radius in range(1, max_radius_grid + 1):
+                for dx in range(-radius, radius + 1):
+                    for dy in range(-radius, radius + 1):
+                        if abs(dx) != radius and abs(dy) != radius:
+                            continue
+                        gx, gy = pad_gx + dx, pad_gy + dy
+                        if not obstacles.is_via_blocked(gx, gy):
+                            open_cells.append((gx, gy))
+
+        via_bin = 0
+        if config is not None and len(open_cells) > 4000:
+            via_bin = max(1, int(round(config.via_size / coord.grid_step / 2)))
+
+        if open_cells:
+            _oc = np.asarray(open_cells, dtype=np.int64).reshape(-1, 2)
+            _ogx, _ogy = _oc[:, 0], _oc[:, 1]
+            _keep = np.ones(len(_oc), dtype=bool)
+            if failed_route_positions and skip_radius_sq > 0:
+                for _fgx, _fgy in failed_route_positions:
+                    _keep &= ((_ogx - _fgx) ** 2 + (_ogy - _fgy) ** 2
+                              > skip_radius_sq)
+            for _mnx, _mny, _mxx, _mxy in pending_pad_zones:
+                _keep &= ~((_ogx >= _mnx) & (_ogx <= _mxx)
+                           & (_ogy >= _mny) & (_ogy <= _mxy))
+            _sel = np.nonzero(_keep)[0]
+
+            if position_filter is not None:
+                seen_bins = set()
+                for _i in _sel.tolist():
+                    gx, gy = int(_ogx[_i]), int(_ogy[_i])
+                    fx, fy = coord.to_float(gx, gy)
+                    if not position_filter(fx, fy):
+                        continue
+                    if via_bin:
+                        bin_key = (gx // via_bin, gy // via_bin)
+                        if bin_key in seen_bins:
+                            continue
+                        seen_bins.add(bin_key)
+                    dx, dy = gx - pad_gx, gy - pad_gy
+                    valid_positions.append(
+                        (dx * dx + dy * dy, coord.to_float(gx, gy), gx, gy))
+            else:
+                if via_bin and _sel.size:
+                    _bins = np.stack([_ogx[_sel] // via_bin,
+                                      _ogy[_sel] // via_bin], axis=1)
+                    _, _first = np.unique(_bins, axis=0, return_index=True)
+                    _sel = _sel[np.sort(_first)]
+                _sgx, _sgy = _ogx[_sel], _ogy[_sel]
+                _dsq = (_sgx - pad_gx) ** 2 + (_sgy - pad_gy) ** 2
+                _fxs = _sgx * coord.grid_step
+                _fys = _sgy * coord.grid_step
+                valid_positions.extend(
+                    (int(d), (float(x), float(y)), int(g), int(h))
+                    for d, x, y, g, h in zip(_dsq.tolist(), _fxs.tolist(),
+                                             _fys.tolist(), _sgx.tolist(),
+                                             _sgy.tolist()))
 
     # The Rust query is already nearest-first; sort anyway so the fallback path
     # (and any future unordered source) is correct.

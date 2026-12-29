@@ -927,6 +927,15 @@ impl TiledRefCount {
         }
     }
 
+    /// Return the 16-column bitmask slice for 16x16 tile `(tx, ty)`, if allocated.
+    #[inline]
+    pub fn col_mask_at(&self, tx: i32, ty: i32) -> Option<&[u16; 16]> {
+        if self.count == 0 {
+            return None;
+        }
+        self.dir.get(tx, ty).map(|i| &self.tiles[i as usize].col_mask)
+    }
+
     /// Hot-path occupancy test: true iff refcount > 0.
     #[inline]
     pub fn is_set(&self, gx: i32, gy: i32) -> bool {
@@ -4657,9 +4666,156 @@ impl GridObstacleMap {
             let cr_inner_w = half_w - corner_radius;
             let cr_inner_h = half_h - corner_radius;
 
+            // Wave 37A: Analytical O(expand_x) interval solver for axis-aligned pads
+            // with exact float boundary verification (bit-exact with scalar loop).
+            let can_fast_axis = !rotated
+                && half_w >= 0.0
+                && half_h >= 0.0
+                && margin > 0.0
+                && corner_radius >= 0.0
+                && corner_radius <= half_w.min(half_h) + 1e-12
+                && half_w.is_finite()
+                && half_h.is_finite()
+                && margin.is_finite()
+                && corner_radius.is_finite()
+                && off_x.is_finite()
+                && off_y.is_finite();
+            let inv_step = 1.0 / grid_step;
+            let outer_x_lim = half_w + margin + corner_buffer;
+            let inner_x_lim = half_w + margin;
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            fn axis_cell_blocked(
+                cx0: f64,
+                ax: f64,
+                cy0: f64,
+                half_w: f64,
+                half_h: f64,
+                corner_radius: f64,
+                inner_half_w: f64,
+                inner_half_h: f64,
+                cr_inner_w: f64,
+                cr_inner_h: f64,
+                margin_sq: f64,
+                buffered_margin_sq: f64,
+            ) -> bool {
+                let ay = cy0.abs();
+                let eff_sq = if ax > inner_half_w && ay > inner_half_h {
+                    buffered_margin_sq
+                } else {
+                    margin_sq
+                };
+                let dist_sq = if corner_radius > 0.0 && ax > cr_inner_w && ay > cr_inner_h {
+                    let dxc = ax - cr_inner_w;
+                    let dyc = ay - cr_inner_h;
+                    let d = (dxc * dxc + dyc * dyc).sqrt() - corner_radius;
+                    if d > 0.0 { d * d } else { 0.0 }
+                } else {
+                    let clx = cx0.clamp(-half_w, half_w);
+                    let cly = cy0.clamp(-half_h, half_h);
+                    let dx = cx0 - clx;
+                    let dy = cy0 - cly;
+                    dx * dx + dy * dy
+                };
+                dist_sq < eff_sq
+            }
+
             for ex in -expand_x..=expand_x {
                 let gx = pad_gx + ex;
                 let cx0 = (ex as f64) * grid_step - off_x;
+                if can_fast_axis {
+                    let ax = cx0.abs();
+                    if ax > outer_x_lim + 1e-9 {
+                        continue;
+                    }
+                    if ax < inner_x_lim {
+                        // Inside inner_x_lim, every |cy0| <= half_h has dist_sq < margin_sq <= eff_sq,
+                        // and for |cy0| > half_h both dist_sq and eff_sq are monotonic -> single interval!
+                        let eff_m = if ax > inner_half_w {
+                            margin + corner_buffer
+                        } else {
+                            margin
+                        };
+                        let max_ay = if corner_radius > 0.0 && ax > cr_inner_w {
+                            let dxc = ax - cr_inner_w;
+                            let r_tot = corner_radius + eff_m;
+                            let rem = r_tot * r_tot - dxc * dxc;
+                            if rem > 0.0 { cr_inner_h + rem.sqrt() } else { cr_inner_h }
+                        } else {
+                            let dx = if ax > half_w { ax - half_w } else { 0.0 };
+                            let rem = eff_m * eff_m - dx * dx;
+                            if rem > 0.0 { half_h + rem.sqrt() } else { half_h }
+                        };
+                        let mut lo_ey = (((off_y - max_ay) * inv_step).ceil() as i32)
+                            .clamp(-expand_y, expand_y + 1);
+                        let mut hi_ey = (((off_y + max_ay) * inv_step).floor() as i32)
+                            .clamp(-expand_y - 1, expand_y);
+                        if lo_ey > hi_ey {
+                            // Ensure we don't miss a 1-cell interval around off_y/grid_step
+                            let mid = ((off_y * inv_step).round() as i32).clamp(-expand_y, expand_y);
+                            if axis_cell_blocked(
+                                cx0, ax, (mid as f64) * grid_step - off_y,
+                                half_w, half_h, corner_radius, inner_half_w, inner_half_h,
+                                cr_inner_w, cr_inner_h, margin_sq, buffered_margin_sq,
+                            ) {
+                                lo_ey = mid;
+                                hi_ey = mid;
+                            }
+                        }
+                        if lo_ey <= hi_ey {
+                            while lo_ey > -expand_y
+                                && axis_cell_blocked(
+                                    cx0, ax, ((lo_ey - 1) as f64) * grid_step - off_y,
+                                    half_w, half_h, corner_radius, inner_half_w, inner_half_h,
+                                    cr_inner_w, cr_inner_h, margin_sq, buffered_margin_sq,
+                                )
+                            {
+                                lo_ey -= 1;
+                            }
+                            while lo_ey <= hi_ey
+                                && !axis_cell_blocked(
+                                    cx0, ax, (lo_ey as f64) * grid_step - off_y,
+                                    half_w, half_h, corner_radius, inner_half_w, inner_half_h,
+                                    cr_inner_w, cr_inner_h, margin_sq, buffered_margin_sq,
+                                )
+                            {
+                                lo_ey += 1;
+                            }
+                            while hi_ey < expand_y
+                                && axis_cell_blocked(
+                                    cx0, ax, ((hi_ey + 1) as f64) * grid_step - off_y,
+                                    half_w, half_h, corner_radius, inner_half_w, inner_half_h,
+                                    cr_inner_w, cr_inner_h, margin_sq, buffered_margin_sq,
+                                )
+                            {
+                                hi_ey += 1;
+                            }
+                            while hi_ey >= lo_ey
+                                && !axis_cell_blocked(
+                                    cx0, ax, (hi_ey as f64) * grid_step - off_y,
+                                    half_w, half_h, corner_radius, inner_half_w, inner_half_h,
+                                    cr_inner_w, cr_inner_h, margin_sq, buffered_margin_sq,
+                                )
+                            {
+                                hi_ey -= 1;
+                            }
+                            if lo_ey <= hi_ey {
+                                let lo = pad_gy + lo_ey;
+                                let hi = pad_gy + hi_ey;
+                                if layer.is_none() {
+                                    self.blocked_vias.add_span(gx, lo, hi);
+                                } else {
+                                    if gx < min_x { min_x = gx; }
+                                    if gx > max_x { max_x = gx; }
+                                    if lo < min_y { min_y = lo; }
+                                    if hi > max_y { max_y = hi; }
+                                    cell_spans.push((gx, lo, hi));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let mut run_lo: Option<i32> = None;
                 for ey in -expand_y..=expand_y {
                     let cy0 = (ey as f64) * grid_step - off_y;
@@ -7211,6 +7367,127 @@ impl GridObstacleMap {
         }
         cells.sort_by_key(|c| c.0);
         cells.into_iter().map(|c| (c.1, c.2)).collect()
+    }
+
+    /// Wave 37B: Fast tile-cached open-via scan returning `(raw_open_count, (M, 2) int32 ndarray)`
+    /// in exact nearest-first `(dy, dx)` tie-break order. Optionally applies `skip_disks`,
+    /// `skip_rects`, and `via_bin` deduplication (when `raw_open_count > via_bin_threshold`
+    /// and `via_bin > 0`) directly in Rust, eliminating Python tuple allocation, `np.asarray`,
+    /// and 2D `np.unique(..., axis=0)`.
+    #[pyo3(signature = (cx, cy, radius, skip_disks=None, skip_radius_sq=0, skip_rects=None, via_bin_threshold=4000, via_bin=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_via_cells_within_np<'py>(
+        &self,
+        py: Python<'py>,
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        skip_disks: Option<Vec<(i32, i32)>>,
+        skip_radius_sq: i64,
+        skip_rects: Option<Vec<(i32, i32, i32, i32)>>,
+        via_bin_threshold: usize,
+        via_bin: i32,
+    ) -> PyResult<(usize, Bound<'py, PyArray2<i32>>)> {
+        if radius <= 0 {
+            let empty = numpy::ndarray::Array2::<i32>::zeros((0, 2));
+            return Ok((0, empty.into_pyarray(py)));
+        }
+        let has_static = !self.static_via_bitmap.is_layer_empty(0);
+        let has_dyn = !self.blocked_vias.is_empty();
+        let has_bga = !self.bga_zones.is_empty();
+        let mut cells: Vec<(i64, i32, i32)> = Vec::new();
+        for dy in -radius..=radius {
+            let gy = cy.wrapping_add(dy);
+            let ty = gy >> REF_TILE_BITS;
+            let y_bit = 1u16 << ((gy & REF_TILE_MASK) as usize);
+            let dy_sq = (dy as i64) * (dy as i64);
+            let mut cur_tx = i32::MIN;
+            let mut cur_mask: Option<&[u16; 16]> = None;
+            for dx in -radius..=radius {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let gx = cx.wrapping_add(dx);
+                if has_dyn {
+                    let tx = gx >> REF_TILE_BITS;
+                    if tx != cur_tx {
+                        cur_tx = tx;
+                        cur_mask = self.blocked_vias.col_mask_at(tx, ty);
+                    }
+                    if let Some(cm) = cur_mask {
+                        if (cm[(gx & REF_TILE_MASK) as usize] & y_bit) != 0 {
+                            continue;
+                        }
+                    }
+                }
+                if has_static && self.static_via_bitmap.test(gx, gy, 0) {
+                    continue;
+                }
+                if has_bga {
+                    let mut bga_blocked = false;
+                    for &(min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
+                        if gx >= min_gx && gx <= max_gx && gy >= min_gy && gy <= max_gy {
+                            bga_blocked = !self.allowed_cells.contains(&pack_xy(gx, gy));
+                            break;
+                        }
+                    }
+                    if bga_blocked {
+                        continue;
+                    }
+                }
+                let d2 = (dx as i64) * (dx as i64) + dy_sq;
+                cells.push((d2, gx, gy));
+            }
+        }
+        let raw_count = cells.len();
+        if raw_count == 0 {
+            let empty = numpy::ndarray::Array2::<i32>::zeros((0, 2));
+            return Ok((0, empty.into_pyarray(py)));
+        }
+        cells.sort_by_key(|c| c.0);
+
+        let disks = skip_disks.as_deref().unwrap_or(&[]);
+        let rects = skip_rects.as_deref().unwrap_or(&[]);
+        let do_disks = !disks.is_empty() && skip_radius_sq > 0;
+        let do_rects = !rects.is_empty();
+        let do_bin = via_bin > 0 && raw_count > via_bin_threshold;
+        let mut seen_bins: FxHashSet<u64> = FxHashSet::default();
+        let skip_r2_128 = skip_radius_sq as i128;
+
+        let mut flat: Vec<i32> = Vec::with_capacity(if do_bin { raw_count.min(8192) * 2 } else { raw_count * 2 });
+        'cell: for &(_, gx, gy) in &cells {
+            if do_disks {
+                let gx128 = gx as i128;
+                let gy128 = gy as i128;
+                for &(fx, fy) in disks {
+                    let ddx = gx128 - (fx as i128);
+                    let ddy = gy128 - (fy as i128);
+                    if ddx * ddx + ddy * ddy <= skip_r2_128 {
+                        continue 'cell;
+                    }
+                }
+            }
+            if do_rects {
+                for &(mnx, mny, mxx, mxy) in rects {
+                    if gx >= mnx && gx <= mxx && gy >= mny && gy <= mxy {
+                        continue 'cell;
+                    }
+                }
+            }
+            if do_bin {
+                let bx = gx.div_euclid(via_bin);
+                let by = gy.div_euclid(via_bin);
+                if !seen_bins.insert(pack_xy(bx, by)) {
+                    continue 'cell;
+                }
+            }
+            flat.push(gx);
+            flat.push(gy);
+        }
+        let n_out = flat.len() / 2;
+        let arr = numpy::ndarray::Array2::from_shape_vec((n_out, 2), flat)
+            .map_err(|e| PyValueError::new_err(format!("open_via_cells_within_np shape: {e}")))?;
+        Ok((raw_count, arr.into_pyarray(py)))
     }
 
     /// Check if position is within BGA proximity radius of any BGA zone
