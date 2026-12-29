@@ -881,7 +881,8 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_pairwise_clearance_cells', '_pairwise_clearance_spans',
                    '_pairwise_static_geom', '_pairwise_static_masks',
                    '_pairwise_dyn_masks', '_pairwise_baked_masks',
-                   '_pairwise_mask_span_memo', '_pairwise_max_clip_area'):
+                   '_pairwise_mask_span_memo', '_pairwise_max_clip_area',
+                   '_pfm_copper_grid_cache', '_tap_bi_elem_memo', '_net_keepout_bboxes'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
@@ -928,6 +929,16 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                                     wmin_x, wmin_y, wmax_x, wmax_y)
     ]
     local.board_info = board_info
+    local._parent_pcb_data = pcb_data
+    local._window_orig_seg_len = len(local.segments)
+    local._window_orig_via_len = len(local.vias)
+    local._window_seg_list_id = id(local.segments)
+    local._window_via_list_id = id(local.vias)
+    local._window_seg_ids = tuple(id(s) for s in local.segments)
+    local._window_via_ids = tuple(id(v) for v in local.vias)
+    local._window_pads_net_id = id(local.pads_by_net)
+    local._window_zones_id = id(getattr(local, 'zones', None))
+    local._window_parent_epoch = getattr(pcb_data, '_copper_epoch', 0)
     if getattr(pcb_data, 'keepout_zones', None):
         local.keepout_zones = [
             z for z in pcb_data.keepout_zones
@@ -1104,8 +1115,98 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                    _window_value(getattr(footprints[ref], 'net_tie_groups', None)))
                   for ref in sorted(owners) if ref in footprints)
     pads = tuple((net, copper(items, Pad, 2)) for net, items in local.pads_by_net.items())
+    # Fast path for board_info: make_local_window copies parent.board_info and
+    # only filters keepouts/cutouts/mask_artwork + updates board_bounds, leaving
+    # the underlying polygon dicts/lists untouched. Memoize per-container snapshots
+    # on parent._tap_bi_elem_memo (pinned by object identity + len) so 3,000+
+    # local windows do not recursively re-walk 15 keepout polygons (30M calls!).
+    _bi_memo = parent.__dict__.get('_tap_bi_elem_memo')
+    if _bi_memo is None:
+        _bi_memo = parent.__dict__['_tap_bi_elem_memo'] = {}
+    elif len(_bi_memo) > 2048:
+        _bi_memo.clear()
+
+    _p_epoch = getattr(parent, '_copper_epoch', 0)
+
+    def _pts_sig(pts):
+        if not pts:
+            return ()
+        return tuple((float(q[0]), float(q[1])) for q in pts)
+
+    def _elem_content_sig(elem):
+        if isinstance(elem, dict):
+            poly = elem.get('polygon') or ()
+            holes = elem.get('holes') or ()
+            polys = elem.get('polygons') or ()
+            layers = elem.get('layers')
+            if isinstance(layers, set):
+                layers_sig = tuple(sorted(layers))
+            elif isinstance(layers, (list, tuple)):
+                layers_sig = tuple(layers)
+            else:
+                layers_sig = layers
+            known_keys = {
+                'polygon', 'holes', 'polygons', 'layers', 'tracks_allowed',
+                'vias_allowed', 'clearance', 'keep_in', 'copper_pour_allowed',
+                '_rust_poly_cache', '_bbox_cache',
+            }
+            extras = tuple(
+                (ek2, _window_value(elem[ek2]))
+                for ek2 in sorted(elem.keys())
+                if ek2 not in known_keys
+            )
+            return (
+                len(elem),
+                tuple(sorted(elem.keys())),
+                _pts_sig(poly),
+                tuple(_pts_sig(h) for h in holes),
+                tuple(
+                    (_pts_sig(p), tuple(_pts_sig(h) for h in (hs or ())))
+                    for p, hs in polys
+                ),
+                layers_sig,
+                elem.get('tracks_allowed'),
+                elem.get('vias_allowed'),
+                elem.get('clearance'),
+                elem.get('keep_in'),
+                elem.get('copper_pour_allowed'),
+                extras,
+            )
+        if isinstance(elem, (list, tuple)):
+            if elem and isinstance(elem[0], (list, tuple)):
+                return tuple(_elem_content_sig(e) for e in elem)
+            return tuple(elem)
+        return None
+
+    def _fast_bi_field(k, v):
+        if k in ('keepouts', 'mask_artwork', 'mask_keepouts', 'board_cutouts',
+                 'board_outline', 'board_outlines'):
+            if not v:
+                return ()
+            if isinstance(v, list):
+                out = []
+                for elem in v:
+                    csig = _elem_content_sig(elem)
+                    ek = (_p_epoch, k, id(elem), csig)
+                    eh = _bi_memo.get(ek)
+                    if eh is not None and eh[0] is elem:
+                        out.append(eh[1])
+                    else:
+                        ev = _window_value(elem)
+                        _bi_memo[ek] = (elem, ev)
+                        out.append(ev)
+                return tuple(out)
+        return _window_value(v)
+
+    _lbi = local.board_info
+    _lbi_fields = tuple(
+        (k, _fast_bi_field(k, v))
+        for k, v in vars(_lbi).items()
+        if not k.startswith('_')
+    )
+    _lbi_snap = (type(_lbi), _lbi_fields)
     key = (copper(local.segments, Segment, 0), copper(local.vias, Via, 1), pads, owned,
-           _window_value(local.board_info), _window_value(getattr(local, 'keepout_zones', None)),
+           _lbi_snap, _window_value(getattr(local, 'keepout_zones', None)),
            _window_value(getattr(local, 'sense_branches', None)))
     return key, refs
 

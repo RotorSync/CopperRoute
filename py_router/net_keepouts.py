@@ -318,10 +318,12 @@ def attach(pcb_data, keepouts: Optional[List[dict]]) -> None:
         pcb_data.__dict__.pop('_net_keepouts', None)
         pcb_data.__dict__.pop('_net_keepout_cells', None)
         pcb_data.__dict__.pop('_net_keepout_spans', None)
+        pcb_data.__dict__.pop('_net_keepout_bboxes', None)
         return
     pcb_data._net_keepouts = list(keepouts)
     pcb_data._net_keepout_cells = {}
     pcb_data._net_keepout_spans = {}
+    pcb_data._net_keepout_bboxes = {}
 
 
 class _Recorder:
@@ -339,6 +341,107 @@ class _Recorder:
     def add_blocked_vias_batch(self, arr):
         """Record (N, 2) via cells."""
         self.vias.append(np.asarray(arr, dtype=np.int32))
+
+
+class _SpanRecorder:
+    """Captures vertical spans directly from add_rule_area_keepout_obstacles via
+    the Rust exact scanline polygon stamper and 2D-mask span converter, avoiding
+    million-point intermediate cell arrays and sorting on 0.025mm rescue grids."""
+
+    def __init__(self, kp_spans_fn, m2s_fn, cc2s_fn, merge_fn):
+        self._kp_spans = kp_spans_fn
+        self._m2s = m2s_fn
+        self._cc2s = cc2s_fn
+        self._merge = merge_fn
+        self.cell_spans: List[np.ndarray] = []
+        self.via_spans: List[np.ndarray] = []
+
+    def stamp_keepout_polygon(
+        self, outer_poly, holes, track_clear, via_clear,
+        grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None,
+    ):
+        cs, vs = self._kp_spans(
+            outer_poly, holes, track_clear, via_clear, grid_step, tie_eps,
+            [int(li) for li in layer_idxs], bool(block_tracks), bool(block_vias), clip,
+        )
+        if len(cs):
+            self.cell_spans.append(cs)
+        if len(vs):
+            self.via_spans.append(vs)
+
+    def add_blocked_2d_mask(self, mask2d, gx0, gy0, layer_idxs, is_via=False):
+        m = np.ascontiguousarray(mask2d, dtype=bool)
+        if is_via:
+            vs = self._m2s(m, int(gx0), int(gy0), -1, 0)
+            if len(vs):
+                self.via_spans.append(vs)
+        else:
+            for li in layer_idxs:
+                cs = self._m2s(m, int(gx0), int(gy0), int(li), 0)
+                if len(cs):
+                    self.cell_spans.append(cs)
+
+    def add_blocked_cells_batch(self, arr):
+        a = np.asarray(arr, dtype=np.int32)
+        if len(a):
+            self.cell_spans.append(self._cc2s([a], 3))
+
+    def add_blocked_vias_batch(self, arr):
+        a = np.asarray(arr, dtype=np.int32)
+        if len(a):
+            self.via_spans.append(self._cc2s([a], 2))
+
+    def finish(self):
+        if not self.cell_spans:
+            c_out = np.empty((0, 4), dtype=np.int32)
+        elif len(self.cell_spans) == 1:
+            c_out = self.cell_spans[0]
+        else:
+            c_out = self._merge(self.cell_spans, 4)
+        if not self.via_spans:
+            v_out = np.empty((0, 3), dtype=np.int32)
+        elif len(self.via_spans) == 1:
+            v_out = self.via_spans[0]
+        else:
+            v_out = self._merge(self.via_spans, 3)
+        return c_out, v_out
+
+
+def _ko_geom_sig(ko):
+    poly = ko.get('polygon') or ()
+    holes = ko.get('holes') or ()
+    polys = ko.get('polygons') or ()
+    return (
+        tuple((float(pt[0]), float(pt[1])) for pt in poly),
+        tuple(tuple((float(pt[0]), float(pt[1])) for pt in h) for h in holes),
+        tuple(
+            (tuple((float(pt[0]), float(pt[1])) for pt in p),
+             tuple(tuple((float(pt[0]), float(pt[1])) for pt in h) for h in (hs or ())))
+            for p, hs in polys
+        ),
+        ko.get('clearance'),
+        ko.get('tracks_allowed'),
+        ko.get('vias_allowed'),
+        ko.get('keep_in'),
+        tuple(sorted(ko.get('layers'))) if isinstance(ko.get('layers'), set) else ko.get('layers'),
+    )
+
+
+def _ko_bbox(pcb_data, ko) -> Tuple[float, float, float, float]:
+    """Cached polygon bbox stored on `pcb_data` (never mutates shared keepout dicts),
+    pinned by object identity and validated against current polygon vertices."""
+    bmap = pcb_data.__dict__.setdefault('_net_keepout_bboxes', {})
+    kid = id(ko)
+    poly = ko.get('polygon') or ()
+    psig = tuple((float(pt[0]), float(pt[1])) for pt in poly)
+    ent = bmap.get(kid)
+    if ent is not None and ent[0] is ko and ent[1] == psig:
+        return ent[2]
+    xs = [pt[0] for pt in poly]
+    ys = [pt[1] for pt in poly]
+    bb = (min(xs), min(ys), max(xs), max(ys))
+    bmap[kid] = (ko, psig, bb)
+    return bb
 
 
 def _binding(pcb_data, net_ids: Iterable[int]) -> Tuple[int, ...]:
@@ -458,7 +561,9 @@ def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.n
     alone, a window's clipped cells would be handed to a whole-board route
     at the same geometry, which would then see only part of the region."""
     clip = getattr(pcb_data.board_info, 'board_bounds', None)
-    base_key = (idx, config.grid_step, config.track_width, config.clearance,
+    _kos_ref = getattr(pcb_data, '_net_keepouts', None) or ()
+    _geom_sig = tuple(_ko_geom_sig(_kos_ref[ki]) for ki in idx if 0 <= ki < len(_kos_ref))
+    base_key = (idx, _geom_sig, config.grid_step, config.track_width, config.clearance,
                 config.via_size, config.via_drill, tuple(config.layers))
     key = base_key + (clip,)
     cache: Dict = pcb_data.__dict__.setdefault('_net_keepout_cells', {})
@@ -467,17 +572,25 @@ def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.n
         # is already cached on pcb_data, slice directly instead of re-rasterizing.
         has_ki = _has_keep_in(pcb_data, idx)
         if clip is not None and not has_ki:
-            for k_ex, val_ex in cache.items():
-                if k_ex[:-1] == base_key and _clip_encloses(k_ex[-1], clip):
-                    c_sl, v_sl = _slice_cells_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
-                    if len(cache) > 128:
-                        # Evict only narrow sub-window entries, keep wide base entries
-                        for kd in [kd for kd in list(cache.keys()) if kd[-1] is not None and not _clip_encloses(kd[-1], clip)]:
-                            cache.pop(kd, None)
-                            if len(cache) <= 96:
-                                break
-                    cache[key] = (c_sl, v_sl)
-                    return c_sl, v_sl
+            # Check own cache first, then parent board's read-only cache (make_local_window)
+            _parent_nk = getattr(pcb_data, '_parent_pcb_data', None)
+            _search_caches = [cache]
+            if (_parent_nk is not None
+                    and getattr(_parent_nk, '_net_keepouts', None) is getattr(pcb_data, '_net_keepouts', None)):
+                _pc = _parent_nk.__dict__.get('_net_keepout_cells')
+                if _pc:
+                    _search_caches.append(_pc)
+            for _sc in _search_caches:
+                for k_ex, val_ex in _sc.items():
+                    if k_ex[:-1] == base_key and _clip_encloses(k_ex[-1], clip):
+                        c_sl, v_sl = _slice_cells_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
+                        if len(cache) > 128:
+                            for kd in [kd for kd in list(cache.keys()) if kd[-1] is not None and not _clip_encloses(kd[-1], clip)]:
+                                cache.pop(kd, None)
+                                if len(cache) <= 96:
+                                    break
+                        cache[key] = (c_sl, v_sl)
+                        return c_sl, v_sl
         # Bbox-prefilter keepouts against `clip` before rasterizing: most local
         # rescue windows do not intersect distant guard keep-out polygons at all.
         if clip is not None and not has_ki:
@@ -492,12 +605,7 @@ def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.n
                     continue
                 ko_ov = ko.get('clearance')
                 km = (max(float(ko_ov), 0.0) + max(config.track_width, config.via_size) * 0.5 + config.grid_step) if ko_ov is not None else max_m
-                bb = ko.get('_bbox_cache')
-                if bb is None:
-                    xs = [pt[0] for pt in poly]
-                    ys = [pt[1] for pt in poly]
-                    bb = (min(xs), min(ys), max(xs), max(ys))
-                    ko['_bbox_cache'] = bb
+                bb = _ko_bbox(pcb_data, ko)
                 if bb[2] + km >= cx0 and bb[0] - km <= cx1 and bb[3] + km >= cy0 and bb[1] - km <= cy1:
                     active_idx.append(ki)
             if not active_idx:
@@ -531,7 +639,9 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
     keep-outs `idx`, slicing from a wider cached span entry when `clip` is a
     local rescue sub-window."""
     clip = getattr(pcb_data.board_info, 'board_bounds', None)
-    base_key = (idx, config.grid_step, config.track_width, config.clearance,
+    _kos_ref = getattr(pcb_data, '_net_keepouts', None) or ()
+    _geom_sig = tuple(_ko_geom_sig(_kos_ref[ki]) for ki in idx if 0 <= ki < len(_kos_ref))
+    base_key = (idx, _geom_sig, config.grid_step, config.track_width, config.clearance,
                 config.via_size, config.via_drill, tuple(config.layers))
     key = base_key + (clip,)
     scache: Dict = pcb_data.__dict__.setdefault('_net_keepout_spans', {})
@@ -540,21 +650,40 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
         return hit
     has_ki = _has_keep_in(pcb_data, idx)
     if clip is not None and not has_ki:
-        for k_ex, val_ex in scache.items():
-            if k_ex[:-1] == base_key and _clip_encloses(k_ex[-1], clip):
-                if val_ex[0] is not None:
-                    res = _slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
-                    if len(scache) > 128:
-                        for kd in [kd for kd in list(scache.keys()) if kd[-1] is not None and not _clip_encloses(kd[-1], clip)]:
-                            scache.pop(kd, None)
-                            if len(scache) <= 96:
-                                break
-                    scache[key] = res
-                    return res
+        _parent_nk = getattr(pcb_data, '_parent_pcb_data', None)
+        _search_scaches = [scache]
+        if (_parent_nk is not None
+                and getattr(_parent_nk, '_net_keepouts', None) is getattr(pcb_data, '_net_keepouts', None)):
+            _psc = _parent_nk.__dict__.get('_net_keepout_spans')
+            if _psc:
+                _search_scaches.append(_psc)
+        for _ssc in _search_scaches:
+            for k_ex, val_ex in _ssc.items():
+                if k_ex[:-1] == base_key and _clip_encloses(k_ex[-1], clip):
+                    if val_ex[0] is not None:
+                        res = _slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
+                        if len(scache) > 128:
+                            for kd in [kd for kd in list(scache.keys()) if kd[-1] is not None and not _clip_encloses(kd[-1], clip)]:
+                                scache.pop(kd, None)
+                                if len(scache) <= 96:
+                                    break
+                        scache[key] = res
+                        return res
     try:
-        from grid_router import concat_cells_to_vertical_spans_rs as _cc2s
+        from grid_router import (
+            concat_cells_to_vertical_spans_rs as _cc2s,
+            keepout_polygon_vertical_spans_rs as _kp2s,
+            mask2d_to_vertical_spans_rs as _m2s,
+            merge_vertical_spans_rs as _mvs,
+        )
     except Exception:
-        _cc2s = None
+        _kp2s = None
+        _m2s = None
+        _mvs = None
+        try:
+            from grid_router import concat_cells_to_vertical_spans_rs as _cc2s
+        except Exception:
+            _cc2s = None
     if _cc2s is not None:
         if clip is not None and not has_ki:
             kos_all = pcb_data._net_keepouts
@@ -568,12 +697,7 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
                     continue
                 ko_ov = ko.get('clearance')
                 km = (max(float(ko_ov), 0.0) + max(config.track_width, config.via_size) * 0.5 + config.grid_step) if ko_ov is not None else max_m
-                bb = ko.get('_bbox_cache')
-                if bb is None:
-                    xs = [pt[0] for pt in poly]
-                    ys = [pt[1] for pt in poly]
-                    bb = (min(xs), min(ys), max(xs), max(ys))
-                    ko['_bbox_cache'] = bb
+                bb = _ko_bbox(pcb_data, ko)
                 if bb[2] + km >= cx0 and bb[0] - km <= cx1 and bb[3] + km >= cy0 and bb[1] - km <= cy1:
                     active_idx.append(ki)
             if not active_idx:
@@ -584,11 +708,16 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
             eff_idx = tuple(active_idx)
         else:
             eff_idx = idx
-        rec = _Recorder()
-        _stamper(pcb_data, eff_idx)(rec, config)
-        c_sp = _cc2s(rec.cells, 3) if rec.cells else np.empty((0, 4), dtype=np.int32)
-        v_sp = _cc2s(rec.vias, 2) if rec.vias else np.empty((0, 3), dtype=np.int32)
-        res = (c_sp, v_sp)
+        if _kp2s is not None and _m2s is not None and _mvs is not None:
+            srec = _SpanRecorder(_kp2s, _m2s, _cc2s, _mvs)
+            _stamper(pcb_data, eff_idx)(srec, config)
+            res = srec.finish()
+        else:
+            rec = _Recorder()
+            _stamper(pcb_data, eff_idx)(rec, config)
+            c_sp = _cc2s(rec.cells, 3) if rec.cells else np.empty((0, 4), dtype=np.int32)
+            v_sp = _cc2s(rec.vias, 2) if rec.vias else np.empty((0, 3), dtype=np.int32)
+            res = (c_sp, v_sp)
         if len(scache) > 128 and clip is not None:
             for kd in [kd for kd in list(scache.keys()) if kd[-1] is not None and not _clip_encloses(kd[-1], clip)]:
                 scache.pop(kd, None)

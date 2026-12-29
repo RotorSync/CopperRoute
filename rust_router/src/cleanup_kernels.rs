@@ -1033,6 +1033,14 @@ fn py_round_i32(v: f64) -> i32 {
     }
 }
 
+#[inline]
+fn seg_dist_sq_pt(fx: f64, fy: f64, x1: f64, y1: f64, vx: f64, vy: f64, inv_len2: f64) -> f64 {
+    let t = (((fx - x1) * vx + (fy - y1) * vy) * inv_len2).clamp(0.0, 1.0);
+    let dx = fx - (x1 + t * vx);
+    let dy = fy - (y1 + t * vy);
+    dx * dx + dy * dy
+}
+
 fn paint_domain_halo_into(
     mask: &mut [bool],
     ny: usize,
@@ -1050,11 +1058,69 @@ fn paint_domain_halo_into(
     if ny == 0 || nx == 0 || step <= 0.0 || mask.len() < ny * nx {
         return;
     }
+    if nx > (i32::MAX as usize) || ny > (i32::MAX as usize) {
+        return;
+    }
+    let Some(gx1) = gx0.checked_add((nx as i32) - 1) else {
+        return;
+    };
+    let Some(gy1) = gy0.checked_add((ny as i32) - 1) else {
+        return;
+    };
     let inv_step = 1.0 / step;
-    let gx1 = gx0 + (nx as i32) - 1;
-    let gy1 = gy0 + (ny as i32) - 1;
+
+    // Track per-row unpainted [row_lo[r], row_hi[r]) bounds and saturated row count.
+    // Whenever a paint span trims row_lo/row_hi until empty, mark row saturated;
+    // when all rows are saturated, stop immediately without touching remaining objects.
+    let mut row_lo: Vec<usize> = vec![0; ny];
+    let mut row_hi: Vec<usize> = vec![nx; ny];
+    let mut full_rows: usize = 0;
+
+    #[inline]
+    fn fill_row_span(
+        mask: &mut [bool],
+        nx: usize,
+        row: usize,
+        lx0: usize,
+        lx1: usize,
+        row_lo: &mut [usize],
+        row_hi: &mut [usize],
+        full_rows: &mut usize,
+    ) {
+        let rlo = row_lo[row];
+        let rhi = row_hi[row];
+        if rlo >= rhi {
+            return;
+        }
+        let fl0 = lx0.max(rlo);
+        let fl1_excl = (lx1 + 1).min(rhi);
+        if fl0 >= fl1_excl {
+            return;
+        }
+        let row_off = row * nx;
+        mask[row_off + fl0..row_off + fl1_excl].fill(true);
+        let mut nlo = rlo;
+        let mut nhi = rhi;
+        if fl0 == rlo {
+            nlo = fl1_excl;
+        }
+        if fl1_excl == rhi {
+            nhi = fl0;
+        }
+        if nlo >= nhi {
+            row_lo[row] = nx;
+            row_hi[row] = 0;
+            *full_rows += 1;
+        } else {
+            row_lo[row] = nlo;
+            row_hi[row] = nhi;
+        }
+    }
 
     for &(cx, cy, r_mm) in circles {
+        if full_rows == ny {
+            return;
+        }
         let gx = py_round_i32(cx * inv_step);
         let gy = py_round_i32(cy * inv_step);
         let rc = (r_mm / step).ceil() as i32;
@@ -1065,7 +1131,10 @@ fn paint_domain_halo_into(
             let lx = gx - gx0;
             let ly = gy - gy0;
             if lx >= 0 && lx < (nx as i32) && ly >= 0 && ly < (ny as i32) {
-                mask[(ly as usize) * nx + (lx as usize)] = true;
+                fill_row_span(
+                    mask, nx, ly as usize, lx as usize, lx as usize,
+                    &mut row_lo, &mut row_hi, &mut full_rows,
+                );
             }
             continue;
         }
@@ -1073,6 +1142,10 @@ fn paint_domain_halo_into(
         let dy_lo = (-rc).max(gy0 - gy);
         let dy_hi = rc.min(gy1 - gy);
         for dy in dy_lo..=dy_hi {
+            let row = (gy + dy - gy0) as usize;
+            if row_lo[row] >= row_hi[row] {
+                continue;
+            }
             let rem = r2 - (dy as i64) * (dy as i64);
             let mut dx_max = (rem as f64).sqrt().floor() as i32;
             while ((dx_max as i64) + 1) * ((dx_max as i64) + 1) <= rem {
@@ -1086,12 +1159,20 @@ fn paint_domain_halo_into(
             if lx1 < (lx0 as i32) {
                 continue;
             }
-            let row_off = ((gy + dy - gy0) as usize) * nx;
-            mask[row_off + lx0..=row_off + (lx1 as usize)].fill(true);
+            fill_row_span(
+                mask, nx, row, lx0, lx1 as usize,
+                &mut row_lo, &mut row_hi, &mut full_rows,
+            );
+            if full_rows == ny {
+                return;
+            }
         }
     }
 
     for &(x1, y1, x2, y2, r_mm) in capsules {
+        if full_rows == ny {
+            return;
+        }
         let sx0 = bx0.max(x1.min(x2) - r_mm);
         let sx1 = bx1.min(x1.max(x2) + r_mm);
         let sy0 = by0.max(y1.min(y2) - r_mm);
@@ -1112,41 +1193,145 @@ fn paint_domain_halo_into(
         let r_lim = r_mm + 1e-6;
         let r_lim2 = r_lim * r_lim;
         if len2 > 1e-12 {
+            let inv_len2 = 1.0 / len2;
+            let len = len2.sqrt();
+            let nx_off = -vy * (r_lim / len);
+            let ny_off = vx * (r_lim / len);
+            let vy_abs_ok = vy.abs() > 1e-12;
+            let inv_vy = if vy_abs_ok { 1.0 / vy } else { 0.0 };
             for rg in rg0..=rg1 {
+                let row = (rg - gy0) as usize;
+                if row_lo[row] >= row_hi[row] {
+                    continue;
+                }
                 let fy = (rg as f64) * step;
+                let mut x_min = f64::INFINITY;
+                let mut x_max = f64::NEG_INFINITY;
                 let dy1 = fy - y1;
-                let row_off = ((rg - gy0) as usize) * nx;
-                let dy1_vy = dy1 * vy;
-                for cg in cg0..=cg1 {
-                    let fx = (cg as f64) * step;
-                    let t = (((fx - x1) * vx + dy1_vy) / len2).clamp(0.0, 1.0);
-                    let dx = fx - (x1 + t * vx);
-                    let dy = fy - (y1 + t * vy);
-                    if dx * dx + dy * dy <= r_lim2 {
-                        mask[row_off + ((cg - gx0) as usize)] = true;
+                let rem1 = r_lim2 - dy1 * dy1;
+                if rem1 >= 0.0 {
+                    let dx = rem1.sqrt();
+                    let lo = x1 - dx;
+                    let hi = x1 + dx;
+                    if lo < x_min { x_min = lo; }
+                    if hi > x_max { x_max = hi; }
+                }
+                let dy2 = fy - y2;
+                let rem2 = r_lim2 - dy2 * dy2;
+                if rem2 >= 0.0 {
+                    let dx = rem2.sqrt();
+                    let lo = x2 - dx;
+                    let hi = x2 + dx;
+                    if lo < x_min { x_min = lo; }
+                    if hi > x_max { x_max = hi; }
+                }
+                if vy_abs_ok {
+                    // Two parallel offset edges: (p1 +- n_off) -> (p2 +- n_off)
+                    for sign in [-1.0_f64, 1.0_f64] {
+                        let ay = y1 + sign * ny_off;
+                        let t = (fy - ay) * inv_vy;
+                        if t >= 0.0 && t <= 1.0 {
+                            let xh = (x1 + sign * nx_off) + t * vx;
+                            if xh < x_min { x_min = xh; }
+                            if xh > x_max { x_max = xh; }
+                        }
+                    }
+                }
+                if !x_min.is_finite() || !x_max.is_finite() {
+                    continue;
+                }
+                let mut c_lo = ((x_min * inv_step).floor() as i32).max(cg0);
+                let mut c_hi = ((x_max * inv_step).ceil() as i32).min(cg1);
+                if c_lo > c_hi {
+                    continue;
+                }
+                // Exact 1-2 cell boundary snap to match pixelwise `<= r_lim2` bit-for-bit.
+                while c_lo > cg0
+                    && seg_dist_sq_pt(((c_lo - 1) as f64) * step, fy, x1, y1, vx, vy, inv_len2)
+                        <= r_lim2
+                {
+                    c_lo -= 1;
+                }
+                while c_lo <= c_hi
+                    && seg_dist_sq_pt((c_lo as f64) * step, fy, x1, y1, vx, vy, inv_len2)
+                        > r_lim2
+                {
+                    c_lo += 1;
+                }
+                if c_lo > c_hi {
+                    continue;
+                }
+                while c_hi < cg1
+                    && seg_dist_sq_pt(((c_hi + 1) as f64) * step, fy, x1, y1, vx, vy, inv_len2)
+                        <= r_lim2
+                {
+                    c_hi += 1;
+                }
+                while c_hi >= c_lo
+                    && seg_dist_sq_pt((c_hi as f64) * step, fy, x1, y1, vx, vy, inv_len2)
+                        > r_lim2
+                {
+                    c_hi -= 1;
+                }
+                if c_lo <= c_hi {
+                    fill_row_span(
+                        mask, nx, row, (c_lo - gx0) as usize, (c_hi - gx0) as usize,
+                        &mut row_lo, &mut row_hi, &mut full_rows,
+                    );
+                    if full_rows == ny {
+                        return;
                     }
                 }
             }
         } else {
             for rg in rg0..=rg1 {
+                let row = (rg - gy0) as usize;
+                if row_lo[row] >= row_hi[row] {
+                    continue;
+                }
                 let fy = (rg as f64) * step;
                 let dy = fy - y1;
                 let dy2 = dy * dy;
                 if dy2 > r_lim2 {
                     continue;
                 }
-                let row_off = ((rg - gy0) as usize) * nx;
-                for cg in cg0..=cg1 {
-                    let fx = (cg as f64) * step;
-                    let dx = fx - x1;
-                    if dx * dx + dy2 <= r_lim2 {
-                        mask[row_off + ((cg - gx0) as usize)] = true;
+                let dx = (r_lim2 - dy2).sqrt();
+                let mut c_lo = (((x1 - dx) * inv_step).floor() as i32).max(cg0);
+                let mut c_hi = (((x1 + dx) * inv_step).ceil() as i32).min(cg1);
+                if c_lo > c_hi {
+                    continue;
+                }
+                while c_lo > cg0 {
+                    let fx = ((c_lo - 1) as f64) * step - x1;
+                    if fx * fx + dy2 <= r_lim2 { c_lo -= 1; } else { break; }
+                }
+                while c_lo <= c_hi {
+                    let fx = (c_lo as f64) * step - x1;
+                    if fx * fx + dy2 > r_lim2 { c_lo += 1; } else { break; }
+                }
+                if c_lo > c_hi {
+                    continue;
+                }
+                while c_hi < cg1 {
+                    let fx = ((c_hi + 1) as f64) * step - x1;
+                    if fx * fx + dy2 <= r_lim2 { c_hi += 1; } else { break; }
+                }
+                while c_hi >= c_lo {
+                    let fx = (c_hi as f64) * step - x1;
+                    if fx * fx + dy2 > r_lim2 { c_hi -= 1; } else { break; }
+                }
+                if c_lo <= c_hi {
+                    fill_row_span(
+                        mask, nx, row, (c_lo - gx0) as usize, (c_hi - gx0) as usize,
+                        &mut row_lo, &mut row_hi, &mut full_rows,
+                    );
+                    if full_rows == ny {
+                        return;
                     }
                 }
             }
         }
     }
-
 }
 
 fn paint_domain_halo_impl(
@@ -1381,36 +1566,50 @@ pub fn cells_to_vertical_spans_rs<'py>(
 }
 
 fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec<bool> {
-    if shell_wall <= 0 || ny <= (2 * shell_wall as usize) || nx <= (2 * shell_wall as usize) {
+    if shell_wall <= 0 {
         return src.to_vec();
     }
-    let mut eroded = src.to_vec();
-    let mut h = vec![false; ny * nx];
-    let mut v = vec![false; ny * nx];
-    for _ in 0..shell_wall {
-        h.fill(false);
+    let k = shell_wall as usize;
+    let w = 2 * k + 1;
+    if ny < w || nx < w {
+        return src.to_vec();
+    }
+    // Exact O(1)-per-pixel 2-pass separable box erosion:
+    // k iterations of 3x3 AND-erosion (with out-of-bounds = false) is mathematically
+    // identical to one (2k+1)x(2k+1) box AND-erosion = horizontal w-run AND vertical w-run.
+    let mut h_ok = vec![false; ny * nx];
+    for r in 0..ny {
+        let row = r * nx;
+        let mut run = 0usize;
+        for c in 0..nx {
+            if src[row + c] {
+                run += 1;
+                if run >= w {
+                    h_ok[row + c - k] = true;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+    let mut eroded = vec![false; ny * nx];
+    let mut any_eroded = false;
+    for c in k..(nx - k) {
+        let mut run = 0usize;
         for r in 0..ny {
-            let row = r * nx;
-            for c in 1..(nx - 1) {
-                h[row + c] = eroded[row + c - 1] && eroded[row + c] && eroded[row + c + 1];
+            if h_ok[r * nx + c] {
+                run += 1;
+                if run >= w {
+                    eroded[(r - k) * nx + c] = true;
+                    any_eroded = true;
+                }
+            } else {
+                run = 0;
             }
         }
-        v.fill(false);
-        let mut any_true = false;
-        for r in 1..(ny - 1) {
-            let rm1 = (r - 1) * nx;
-            let r0 = r * nx;
-            let rp1 = (r + 1) * nx;
-            for c in 0..nx {
-                let b = h[rm1 + c] && h[r0 + c] && h[rp1 + c];
-                v[r0 + c] = b;
-                any_true |= b;
-            }
-        }
-        std::mem::swap(&mut eroded, &mut v);
-        if !any_true {
-            return src.to_vec();
-        }
+    }
+    if !any_eroded {
+        return src.to_vec();
     }
     let mut out = vec![false; ny * nx];
     for i in 0..(ny * nx) {
@@ -1489,6 +1688,54 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
     let snx = sc1 - sc0 + 1;
 
     let mut flat: Vec<i32> = Vec::new();
+    // Exact O(nx) fast path for a 100% solid rectangle (common on 0.025mm rescue
+    // windows inside an isolation moat): avoids allocating and eroding (ny, nx).
+    let is_all_true = r_min == 0 && r_max == ny - 1 && c_min == 0 && c_max == nx - 1
+        && src_slice.iter().all(|&b| b);
+    if is_all_true {
+        if nx > (i32::MAX as usize) || ny > (i32::MAX as usize) {
+            return Err(PyValueError::new_err("mask dimensions exceed i32::MAX"));
+        }
+        let y_end = gy0.checked_add((ny as i32) - 1)
+            .ok_or_else(|| PyValueError::new_err("gy0 + ny overflow"))?;
+        let _x_end = gx0.checked_add((nx as i32) - 1)
+            .ok_or_else(|| PyValueError::new_err("gx0 + nx overflow"))?;
+        let k = if shell_wall > 0 && ny.saturating_mul(nx) > 40_000 { shell_wall as usize } else { 0 };
+        let w = 2 * k + 1;
+        if k > 0 && ny >= w && nx >= w {
+            let y_top_hi = gy0 + (k as i32) - 1;
+            let y_bot_lo = gy0 + ((ny - k) as i32);
+            for x in 0..nx {
+                let gx = gx0 + (x as i32);
+                if x < k || x >= nx - k {
+                    flat.push(gx);
+                    flat.push(gy0);
+                    flat.push(y_end);
+                    if layer >= 0 { flat.push(layer); }
+                } else {
+                    flat.push(gx);
+                    flat.push(gy0);
+                    flat.push(y_top_hi);
+                    if layer >= 0 { flat.push(layer); }
+                    flat.push(gx);
+                    flat.push(y_bot_lo);
+                    flat.push(y_end);
+                    if layer >= 0 { flat.push(layer); }
+                }
+            }
+        } else {
+            for x in 0..nx {
+                flat.push(gx0 + (x as i32));
+                flat.push(gy0);
+                flat.push(y_end);
+                if layer >= 0 { flat.push(layer); }
+            }
+        }
+        let m = flat.len() / out_cols;
+        let arr = numpy::ndarray::Array2::from_shape_vec((m, out_cols), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        return Ok(arr.into_pyarray(py));
+    }
     if shell_wall > 0 && true_count > 40_000 {
         let mut sub = vec![false; sny * snx];
         for r in 0..sny {
@@ -1661,5 +1908,130 @@ mod tests {
         assert!(sh[0 * nx + 7]);
         assert!(sh[4 * nx + 7]);
         assert!(!sh[5 * nx + 5]);
+    }
+
+    #[test]
+    fn analytical_capsule_matches_bruteforce_bit_exact() {
+        let ny = 65usize;
+        let nx = 73usize;
+        let gx0 = -10i32;
+        let gy0 = 5i32;
+        let step = 0.025f64;
+        let bx0 = (gx0 as f64) * step;
+        let by0 = (gy0 as f64) * step;
+        let bx1 = ((gx0 + nx as i32 - 1) as f64) * step;
+        let by1 = ((gy0 + ny as i32 - 1) as f64) * step;
+        let capsules = vec![
+            (-0.1, 0.2, 1.4, 0.2, 0.18),     // horizontal
+            (0.5, 0.15, 0.5, 1.6, 0.22),     // vertical
+            (-0.2, 0.1, 1.5, 1.55, 0.27),    // diagonal
+            (1.3, 0.25, 0.0, 1.45, 0.13),    // reverse diagonal
+            (0.6, 0.8, 0.6, 0.8, 0.19),      // degenerate zero-length
+            (0.2, 0.9, 0.2005, 0.9002, 0.31),// tiny segment
+            (-2.0, -2.0, 4.0, 4.0, 0.45),    // clipped on all sides
+        ];
+        for cap in &capsules {
+            let fast = paint_domain_halo_impl(
+                ny, nx, gx0, gy0, bx0, by0, bx1, by1, step, &[], &[*cap],
+            );
+            // Reference brute-force pixelwise check
+            let mut ref_m = vec![false; ny * nx];
+            let (x1, y1, x2, y2, r_mm) = *cap;
+            let sx0 = bx0.max(x1.min(x2) - r_mm);
+            let sx1 = bx1.min(x1.max(x2) + r_mm);
+            let sy0 = by0.max(y1.min(y2) - r_mm);
+            let sy1 = by1.min(y1.max(y2) + r_mm);
+            if sx0 <= sx1 && sy0 <= sy1 {
+                let inv_step = 1.0 / step;
+                let cg0 = py_round_i32(sx0 * inv_step).max(gx0);
+                let cg1 = py_round_i32(sx1 * inv_step).min(gx0 + nx as i32 - 1);
+                let rg0 = py_round_i32(sy0 * inv_step).max(gy0);
+                let rg1 = py_round_i32(sy1 * inv_step).min(gy0 + ny as i32 - 1);
+                let vx = x2 - x1;
+                let vy = y2 - y1;
+                let len2 = vx * vx + vy * vy;
+                let r_lim2 = (r_mm + 1e-6) * (r_mm + 1e-6);
+                for rg in rg0..=rg1 {
+                    let fy = (rg as f64) * step;
+                    for cg in cg0..=cg1 {
+                        let fx = (cg as f64) * step;
+                        let d2 = if len2 > 1e-12 {
+                            let t = (((fx - x1) * vx + (fy - y1) * vy) / len2).clamp(0.0, 1.0);
+                            let dx = fx - (x1 + t * vx);
+                            let dy = fy - (y1 + t * vy);
+                            dx * dx + dy * dy
+                        } else {
+                            let dx = fx - x1;
+                            let dy = fy - y1;
+                            dx * dx + dy * dy
+                        };
+                        if d2 <= r_lim2 {
+                            ref_m[((rg - gy0) as usize) * nx + ((cg - gx0) as usize)] = true;
+                        }
+                    }
+                }
+            }
+            assert_eq!(fast, ref_m, "mismatch for capsule {:?}", cap);
+        }
+    }
+
+    #[test]
+    fn separable_shell_matches_iterative_3x3_bit_exact() {
+        fn ref_shell(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec<bool> {
+            if shell_wall <= 0 || ny <= (2 * shell_wall as usize) || nx <= (2 * shell_wall as usize) {
+                return src.to_vec();
+            }
+            let mut eroded = src.to_vec();
+            let mut h = vec![false; ny * nx];
+            let mut v = vec![false; ny * nx];
+            for _ in 0..shell_wall {
+                h.fill(false);
+                for r in 0..ny {
+                    for c in 1..(nx - 1) {
+                        h[r * nx + c] = eroded[r * nx + c - 1] && eroded[r * nx + c] && eroded[r * nx + c + 1];
+                    }
+                }
+                v.fill(false);
+                let mut any_t = false;
+                for r in 1..(ny - 1) {
+                    for c in 0..nx {
+                        let b = h[(r - 1) * nx + c] && h[r * nx + c] && h[(r + 1) * nx + c];
+                        v[r * nx + c] = b;
+                        any_t |= b;
+                    }
+                }
+                std::mem::swap(&mut eroded, &mut v);
+                if !any_t { return src.to_vec(); }
+            }
+            (0..ny * nx).map(|i| src[i] && !eroded[i]).collect()
+        }
+
+        let ny = 41usize;
+        let nx = 47usize;
+        // Complex mask with blob + hole + thin bar + corner touch
+        let mut src = vec![false; ny * nx];
+        for r in 0..ny {
+            for c in 0..nx {
+                let dr = (r as i32) - 20;
+                let dc = (c as i32) - 22;
+                if dr * dr + dc * dc <= 17 * 17 {
+                    src[r * nx + c] = true;
+                }
+                if r < 14 && c < 14 {
+                    src[r * nx + c] = true;
+                }
+            }
+        }
+        // Carve a small hole
+        src[19 * nx + 21] = false;
+        src[20 * nx + 21] = false;
+        for wall in [0, 1, 2, 5, 8] {
+            assert_eq!(mask2d_shell_impl(&src, ny, nx, wall), ref_shell(&src, ny, nx, wall));
+        }
+        // All-true mask
+        let all_t = vec![true; ny * nx];
+        for wall in [1, 5, 20, 21] {
+            assert_eq!(mask2d_shell_impl(&all_t, ny, nx, wall), ref_shell(&all_t, ny, nx, wall));
+        }
     }
 }

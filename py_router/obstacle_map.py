@@ -3833,13 +3833,30 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                     wgx1, wgy1 = coord.to_grid(cx1, cy1)
                     wnx = wgx1 - wgx0 + 1
                     wny = wgy1 - wgy0 + 1
-                    if 0 < wnx * wny <= 250_000:
-                        wmask = np.ones(wnx * wny, dtype=bool)
-                        wgx, wgy = _box_masked_cells(wgx0, wgy0, wnx, wmask)
-                        if block_tracks:
-                            _block_cells_sel(obstacles, wgx, wgy, layer_idxs)
-                        if block_vias:
-                            obstacles.add_blocked_vias_batch(np.column_stack([wgx, wgy]))
+                    if wnx > 0 and wny > 0:
+                        if hasattr(obstacles, 'add_blocked_2d_mask'):
+                            wmask2 = np.ones((wny, wnx), dtype=bool)
+                            if block_tracks:
+                                obstacles.add_blocked_2d_mask(wmask2, wgx0, wgy0, layer_idxs, is_via=False)
+                            if block_vias:
+                                obstacles.add_blocked_2d_mask(wmask2, wgx0, wgy0, None, is_via=True)
+                        elif (hasattr(obstacles, 'add_blocked_cell_spans_batch')
+                              and hasattr(obstacles, 'add_blocked_via_spans_batch')):
+                            gxs = np.arange(wgx0, wgx1 + 1, dtype=np.int32)
+                            base_sp = np.column_stack([gxs, np.full_like(gxs, wgy0), np.full_like(gxs, wgy1)])
+                            if block_tracks:
+                                for li in layer_idxs:
+                                    col = np.full((len(gxs), 1), li, dtype=np.int32)
+                                    obstacles.add_blocked_cell_spans_batch(np.hstack([base_sp, col]))
+                            if block_vias:
+                                obstacles.add_blocked_via_spans_batch(base_sp)
+                        elif wnx * wny <= 250_000:
+                            wmask = np.ones(wnx * wny, dtype=bool)
+                            wgx, wgy = _box_masked_cells(wgx0, wgy0, wnx, wmask)
+                            if block_tracks:
+                                _block_cells_sel(obstacles, wgx, wgy, layer_idxs)
+                            if block_vias:
+                                obstacles.add_blocked_vias_batch(np.column_stack([wgx, wgy]))
                 continue
             u_gx_lo, u_gy_lo = coord.to_grid(ux0, uy0)
             u_gx_hi, u_gy_hi = coord.to_grid(ux1, uy1)
@@ -3891,21 +3908,29 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                     allowed_via[uidx] |= p_allow_v[p_band][sel]
             track_mask = near_or_in & (~allowed_track)
             via_mask = near_or_in & (~allowed_via)
-            if block_tracks and track_mask.any():
-                t_gx, t_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, track_mask)
-                _block_cells_sel(obstacles, t_gx, t_gy, layer_idxs)
-            if block_vias and via_mask.any():
-                v_gx, v_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, via_mask)
-                obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
+            if hasattr(obstacles, 'add_blocked_2d_mask'):
+                if block_tracks and track_mask.any():
+                    obstacles.add_blocked_2d_mask(
+                        track_mask.reshape((u_ny, u_nx)), u_gx_lo, u_gy_lo, layer_idxs, is_via=False)
+                if block_vias and via_mask.any():
+                    obstacles.add_blocked_2d_mask(
+                        via_mask.reshape((u_ny, u_nx)), u_gx_lo, u_gy_lo, None, is_via=True)
+            else:
+                if block_tracks and track_mask.any():
+                    t_gx, t_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, track_mask)
+                    _block_cells_sel(obstacles, t_gx, t_gy, layer_idxs)
+                if block_vias and via_mask.any():
+                    v_gx, v_gy = _box_masked_cells(u_gx_lo, u_gy_lo, u_nx, via_mask)
+                    obstacles.add_blocked_vias_batch(np.column_stack([v_gx, v_gy]))
             continue
 
         # Fast Rust exact polygon keepout stamper (zero NumPy allocations; exact
         # scanline ray-cast + banded edge distance including holes).
         if hasattr(obstacles, "stamp_keepout_polygon"):
+            _op_f = [(float(p[0]), float(p[1])) for p in poly]
+            _hl_f = [[(float(p[0]), float(p[1])) for p in h] for h in (ko.get("holes") or []) if len(h) >= 3]
             _kcache = ko.get("_rust_poly_cache")
-            if _kcache is None:
-                _op_f = [(float(p[0]), float(p[1])) for p in poly]
-                _hl_f = [[(float(p[0]), float(p[1])) for p in h] for h in (ko.get("holes") or []) if len(h) >= 3]
+            if _kcache is None or _kcache[0] != _op_f or _kcache[1] != _hl_f:
                 _xs_k = [p[0] for p in _op_f]
                 _ys_k = [p[1] for p in _op_f]
                 _kcache = (_op_f, _hl_f, min(_xs_k), max(_xs_k), min(_ys_k), max(_ys_k))
@@ -3964,7 +3989,7 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
             for hole in holes:
                 if len(hole) < 3:
                     continue
-                h_margin = max(track_clear, via_clear)
+                h_margin = max(_ko_track_clear, _ko_via_clear)
                 h_gx_lo, h_gy_lo, h_nx, h_ny, h_inside, h_edge = _rasterize_polygon_box(
                     hole, coord, h_margin, clip_bounds=clip)
                 if h_inside is None:
@@ -3979,8 +4004,8 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                 h_sel_edge = h_edge[h_inside][sel]
                 # Complement of the blocking test above -- shift by the same
                 # epsilon or a ring cell could be both blocked and unblocked.
-                track_mask[idx[h_sel_edge >= track_clear - GRID_TIE_EPS]] = False
-                via_mask[idx[h_sel_edge >= via_clear - GRID_TIE_EPS]] = False
+                track_mask[idx[h_sel_edge >= _ko_track_clear - GRID_TIE_EPS]] = False
+                via_mask[idx[h_sel_edge >= _ko_via_clear - GRID_TIE_EPS]] = False
 
         if block_tracks and track_mask.any():
             t_gx, t_gy = _box_masked_cells(o_gx_lo, o_gy_lo, o_nx, track_mask)

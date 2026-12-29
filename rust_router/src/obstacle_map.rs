@@ -3867,264 +3867,34 @@ impl GridObstacleMap {
         clip: Option<(f64, f64, f64, f64)>,
     ) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        if outer_poly.len() < 3 || grid_step <= 0.0 || (!block_tracks && !block_vias) {
-            return;
-        }
-        let margin = track_clear.max(via_clear) + grid_step;
-        let mut o_min_x = f64::INFINITY;
-        let mut o_max_x = f64::NEG_INFINITY;
-        let mut o_min_y = f64::INFINITY;
-        let mut o_max_y = f64::NEG_INFINITY;
-        for &(x, y) in &outer_poly {
-            if x < o_min_x { o_min_x = x; }
-            if x > o_max_x { o_max_x = x; }
-            if y < o_min_y { o_min_y = y; }
-            if y > o_max_y { o_max_y = y; }
-        }
-        let mut cmin_x = o_min_x - margin;
-        let mut cmax_x = o_max_x + margin;
-        let mut cmin_y = o_min_y - margin;
-        let mut cmax_y = o_max_y + margin;
-        if let Some((cx0, cy0, cx1, cy1)) = clip {
-            if cx0 > cmin_x { cmin_x = cx0; }
-            if cy0 > cmin_y { cmin_y = cy0; }
-            if cx1 < cmax_x { cmax_x = cx1; }
-            if cy1 < cmax_y { cmax_y = cy1; }
-            if cmin_x > cmax_x || cmin_y > cmax_y {
-                return;
+        let (t_spans, v_spans) = compute_keepout_polygon_spans(
+            &outer_poly, &holes, track_clear, via_clear, grid_step, tie_eps,
+            block_tracks, block_vias, clip,
+        );
+        if block_tracks && !t_spans.is_empty() {
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for &(gx, lo, hi) in &t_spans {
+                if gx < min_x { min_x = gx; }
+                if gx > max_x { max_x = gx; }
+                if lo < min_y { min_y = lo; }
+                if hi > max_y { max_y = hi; }
             }
-        }
-        let gx_lo = (cmin_x / grid_step).round_ties_even() as i32;
-        let gx_hi = (cmax_x / grid_step).round_ties_even() as i32;
-        let gy_lo = (cmin_y / grid_step).round_ties_even() as i32;
-        let gy_hi = (cmax_y / grid_step).round_ties_even() as i32;
-        if gx_hi < gx_lo || gy_hi < gy_lo {
-            return;
-        }
-        let nx = (gx_hi - gx_lo + 1) as usize;
-        let t_thr = track_clear - tie_eps;
-        let v_thr = via_clear - tie_eps;
-        let t_thr_sq = if t_thr > 0.0 { t_thr * t_thr } else { -1.0 };
-        let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
-        let max_thr = t_thr.max(v_thr).max(0.0);
-
-        struct Edge {
-            x1: f64, y1: f64, x2: f64, y2: f64,
-            dx: f64, dy: f64, len_sq: f64,
-            min_x: f64, max_x: f64, min_y: f64, max_y: f64,
-        }
-        fn build_edges(poly: &[(f64, f64)]) -> (Vec<Edge>, f64, f64, f64, f64) {
-            let n = poly.len();
-            let mut edges = Vec::with_capacity(n);
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            for i in 0..n {
-                let (x1, y1) = poly[i];
-                let (x2, y2) = poly[(i + 1) % n];
-                let dx = x2 - x1;
-                let dy = y2 - y1;
-                let ex0 = x1.min(x2);
-                let ex1 = x1.max(x2);
-                let ey0 = y1.min(y2);
-                let ey1 = y1.max(y2);
-                if ex0 < min_x { min_x = ex0; }
-                if ex1 > max_x { max_x = ex1; }
-                if ey0 < min_y { min_y = ey0; }
-                if ey1 > max_y { max_y = ey1; }
-                edges.push(Edge {
-                    x1, y1, x2, y2, dx, dy,
-                    len_sq: dx * dx + dy * dy,
-                    min_x: ex0, max_x: ex1, min_y: ey0, max_y: ey1,
-                });
-            }
-            (edges, min_x, max_x, min_y, max_y)
-        }
-        #[inline]
-        fn pt_edge_dist_sq(px: f64, py: f64, e: &Edge) -> f64 {
-            if e.len_sq < 1e-10 {
-                let rx = px - e.x1;
-                let ry = py - e.y1;
-                return rx * rx + ry * ry;
-            }
-            let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
-            let cx = e.x1 + t * e.dx;
-            let cy = e.y1 + t * e.dy;
-            let rx = px - cx;
-            let ry = py - cy;
-            rx * rx + ry * ry
-        }
-
-        let (o_edges, _, _, _, _) = build_edges(&outer_poly);
-        let hole_data: Vec<(Vec<Edge>, f64, f64, f64, f64)> = holes
-            .iter()
-            .filter(|h| h.len() >= 3)
-            .map(|h| build_edges(h))
-            .collect();
-
-        // Track per-column active vertical runs so we emit minimal vertical spans.
-        let mut t_run_lo: Vec<Option<i32>> = if block_tracks { vec![None; nx] } else { Vec::new() };
-        let mut v_run_lo: Vec<Option<i32>> = if block_vias { vec![None; nx] } else { Vec::new() };
-        let mut t_spans: Vec<(i32, i32, i32)> = Vec::new();
-        let mut v_spans: Vec<(i32, i32, i32)> = Vec::new();
-        let mut x_cross: Vec<f64> = Vec::with_capacity(16);
-        let mut row_o_edges: Vec<usize> = Vec::with_capacity(o_edges.len());
-        let mut h_cross: Vec<f64> = Vec::with_capacity(16);
-
-        for gy in gy_lo..=gy_hi {
-            let py = (gy as f64) * grid_step;
-            x_cross.clear();
-            row_o_edges.clear();
-            for (ei, e) in o_edges.iter().enumerate() {
-                if (e.y1 > py) != (e.y2 > py) {
-                    x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
-                }
-                if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
-                    row_o_edges.push(ei);
-                }
-            }
-            x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
-            let n_cross = x_cross.len();
-
-            // Pre-filter holes whose y-extent overlaps py
-            let mut active_holes: Vec<(usize, Vec<f64>, Vec<usize>)> = Vec::new();
-            for (hi_idx, (he, _, _, hmin_y, hmax_y)) in hole_data.iter().enumerate() {
-                if py < *hmin_y || py > *hmax_y {
-                    continue;
-                }
-                h_cross.clear();
-                let mut h_row_edges = Vec::new();
-                for (ei, e) in he.iter().enumerate() {
-                    if (e.y1 > py) != (e.y2 > py) {
-                        h_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
-                    }
-                    if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
-                        h_row_edges.push(ei);
-                    }
-                }
-                if !h_cross.is_empty() {
-                    h_cross.sort_unstable_by(|a, b| a.total_cmp(b));
-                    active_holes.push((hi_idx, h_cross.clone(), h_row_edges));
-                }
-            }
-
-            let mut cidx = 0usize;
-            for col in 0..nx {
-                let gx = gx_lo + col as i32;
-                let px = (gx as f64) * grid_step;
-                while cidx < n_cross && x_cross[cidx] <= px {
-                    cidx += 1;
-                }
-                let inside = ((n_cross - cidx) & 1) == 1;
-                let (mut tb, mut vb) = if inside {
-                    (block_tracks, block_vias)
-                } else if row_o_edges.is_empty() {
-                    (false, false)
-                } else {
-                    let mut min_d2 = f64::INFINITY;
-                    for &ei in &row_o_edges {
-                        let e = &o_edges[ei];
-                        if px < e.min_x - max_thr || px > e.max_x + max_thr {
-                            continue;
-                        }
-                        let d2 = pt_edge_dist_sq(px, py, e);
-                        if d2 < min_d2 {
-                            min_d2 = d2;
-                        }
-                    }
-                    (block_tracks && min_d2 < t_thr_sq, block_vias && min_d2 < v_thr_sq)
-                };
-
-                if (tb || vb) && !active_holes.is_empty() {
-                    for (hi_idx, hc, hre) in &active_holes {
-                        let (he, hmin_x, hmax_x, _, _) = &hole_data[*hi_idx];
-                        if px < *hmin_x || px > *hmax_x {
-                            continue;
-                        }
-                        // Count crossings strictly > px
-                        let pos = hc.partition_point(|&xc| xc <= px);
-                        if ((hc.len() - pos) & 1) == 1 {
-                            let mut h_min_d2 = f64::INFINITY;
-                            for &ei in hre {
-                                let e = &he[ei];
-                                if px < e.min_x - max_thr || px > e.max_x + max_thr {
-                                    continue;
-                                }
-                                let d2 = pt_edge_dist_sq(px, py, e);
-                                if d2 < h_min_d2 {
-                                    h_min_d2 = d2;
-                                }
-                            }
-                            if tb && h_min_d2 >= t_thr_sq {
-                                tb = false;
-                            }
-                            if vb && h_min_d2 >= v_thr_sq {
-                                vb = false;
-                            }
-                            if !tb && !vb {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if block_tracks {
-                    if tb {
-                        if t_run_lo[col].is_none() {
-                            t_run_lo[col] = Some(gy);
-                        }
-                    } else if let Some(lo) = t_run_lo[col].take() {
-                        t_spans.push((gx, lo, gy - 1));
-                    }
-                }
-                if block_vias {
-                    if vb {
-                        if v_run_lo[col].is_none() {
-                            v_run_lo[col] = Some(gy);
-                        }
-                    } else if let Some(lo) = v_run_lo[col].take() {
-                        v_spans.push((gx, lo, gy - 1));
-                    }
-                }
-            }
-        }
-        if block_tracks {
-            for col in 0..nx {
-                if let Some(lo) = t_run_lo[col].take() {
-                    t_spans.push((gx_lo + col as i32, lo, gy_hi));
-                }
-            }
-            if !t_spans.is_empty() {
-                let mut min_x = i32::MAX;
-                let mut max_x = i32::MIN;
-                let mut min_y = i32::MAX;
-                let mut max_y = i32::MIN;
-                for &(gx, lo, hi) in &t_spans {
-                    if gx < min_x { min_x = gx; }
-                    if gx > max_x { max_x = gx; }
-                    if lo < min_y { min_y = lo; }
-                    if hi > max_y { max_y = hi; }
-                }
-                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
-                let bm = &mut self.blocked_bitmap;
-                for &li in &layer_idxs {
-                    if li < self.num_layers {
-                        for &(gx, lo, hi) in &t_spans {
-                            self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
-                                bm.set_fast(gx, gy, li);
-                            });
-                        }
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            let bm = &mut self.blocked_bitmap;
+            for &li in &layer_idxs {
+                if li < self.num_layers {
+                    for &(gx, lo, hi) in &t_spans {
+                        self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
+                            bm.set_fast(gx, gy, li);
+                        });
                     }
                 }
             }
         }
         if block_vias {
-            for col in 0..nx {
-                if let Some(lo) = v_run_lo[col].take() {
-                    v_spans.push((gx_lo + col as i32, lo, gy_hi));
-                }
-            }
             for &(gx, lo, hi) in &v_spans {
                 self.blocked_vias.add_span(gx, lo, hi);
             }
@@ -9896,6 +9666,410 @@ pub fn points_in_poly_batch_rs(
     }
     out
 }
+
+
+/// Compute exact vertical `(gx, y_lo, y_hi)` spans for a polygon keepout (with
+/// optional holes) using exact scanline ray-casting and banded edge distance.
+/// Shared by `GridObstacleMap::stamp_keepout_polygon` and
+/// `keepout_polygon_vertical_spans_rs`.
+pub(crate) fn compute_keepout_polygon_spans(
+    outer_poly: &[(f64, f64)],
+    holes: &[Vec<(f64, f64)>],
+    track_clear: f64,
+    via_clear: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    block_tracks: bool,
+    block_vias: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> (Vec<(i32, i32, i32)>, Vec<(i32, i32, i32)>) {
+    if outer_poly.len() < 3 || grid_step <= 0.0 || (!block_tracks && !block_vias) {
+        return (Vec::new(), Vec::new());
+    }
+    let margin = track_clear.max(via_clear) + grid_step;
+    let mut o_min_x = f64::INFINITY;
+    let mut o_max_x = f64::NEG_INFINITY;
+    let mut o_min_y = f64::INFINITY;
+    let mut o_max_y = f64::NEG_INFINITY;
+    for &(x, y) in outer_poly {
+        if x < o_min_x { o_min_x = x; }
+        if x > o_max_x { o_max_x = x; }
+        if y < o_min_y { o_min_y = y; }
+        if y > o_max_y { o_max_y = y; }
+    }
+    let mut cmin_x = o_min_x - margin;
+    let mut cmax_x = o_max_x + margin;
+    let mut cmin_y = o_min_y - margin;
+    let mut cmax_y = o_max_y + margin;
+    if let Some((cx0, cy0, cx1, cy1)) = clip {
+        if cx0 > cmin_x { cmin_x = cx0; }
+        if cy0 > cmin_y { cmin_y = cy0; }
+        if cx1 < cmax_x { cmax_x = cx1; }
+        if cy1 < cmax_y { cmax_y = cy1; }
+        if cmin_x > cmax_x || cmin_y > cmax_y {
+            return (Vec::new(), Vec::new());
+        }
+    }
+    let gx_lo = (cmin_x / grid_step).round_ties_even() as i32;
+    let gx_hi = (cmax_x / grid_step).round_ties_even() as i32;
+    let gy_lo = (cmin_y / grid_step).round_ties_even() as i32;
+    let gy_hi = (cmax_y / grid_step).round_ties_even() as i32;
+    if gx_hi < gx_lo || gy_hi < gy_lo {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(nx_span) = gx_hi.checked_sub(gx_lo).and_then(|d| d.checked_add(1)) else {
+        return (Vec::new(), Vec::new());
+    };
+    if nx_span <= 0 || nx_span > 50_000_000 {
+        return (Vec::new(), Vec::new());
+    }
+    let nx = nx_span as usize;
+    let t_thr = track_clear - tie_eps;
+    let v_thr = via_clear - tie_eps;
+    let t_thr_sq = if t_thr > 0.0 { t_thr * t_thr } else { -1.0 };
+    let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
+    let max_thr = t_thr.max(v_thr).max(0.0);
+
+    struct Edge {
+        x1: f64, y1: f64, _x2: f64, y2: f64,
+        dx: f64, dy: f64, len_sq: f64,
+        min_x: f64, max_x: f64, min_y: f64, max_y: f64,
+    }
+    fn build_edges(poly: &[(f64, f64)]) -> (Vec<Edge>, f64, f64, f64, f64) {
+        let n = poly.len();
+        let mut edges = Vec::with_capacity(n);
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for i in 0..n {
+            let (x1, y1) = poly[i];
+            let (x2, y2) = poly[(i + 1) % n];
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let ex0 = x1.min(x2);
+            let ex1 = x1.max(x2);
+            let ey0 = y1.min(y2);
+            let ey1 = y1.max(y2);
+            if ex0 < min_x { min_x = ex0; }
+            if ex1 > max_x { max_x = ex1; }
+            if ey0 < min_y { min_y = ey0; }
+            if ey1 > max_y { max_y = ey1; }
+            edges.push(Edge {
+                x1, y1, _x2: x2, y2, dx, dy,
+                len_sq: dx * dx + dy * dy,
+                min_x: ex0, max_x: ex1, min_y: ey0, max_y: ey1,
+            });
+        }
+        (edges, min_x, max_x, min_y, max_y)
+    }
+    #[inline]
+    fn pt_edge_dist_sq(px: f64, py: f64, e: &Edge) -> f64 {
+        if e.len_sq < 1e-10 {
+            let rx = px - e.x1;
+            let ry = py - e.y1;
+            return rx * rx + ry * ry;
+        }
+        let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+        let cx = e.x1 + t * e.dx;
+        let cy = e.y1 + t * e.dy;
+        let rx = px - cx;
+        let ry = py - cy;
+        rx * rx + ry * ry
+    }
+
+    let (o_edges, _, _, _, _) = build_edges(outer_poly);
+    let hole_data: Vec<(Vec<Edge>, f64, f64, f64, f64)> = holes
+        .iter()
+        .filter(|h| h.len() >= 3)
+        .map(|h| build_edges(h))
+        .collect();
+
+    let mut t_run_lo: Vec<Option<i32>> = if block_tracks { vec![None; nx] } else { Vec::new() };
+    let mut v_run_lo: Vec<Option<i32>> = if block_vias { vec![None; nx] } else { Vec::new() };
+    let mut t_spans: Vec<(i32, i32, i32)> = Vec::new();
+    let mut v_spans: Vec<(i32, i32, i32)> = Vec::new();
+    let mut x_cross: Vec<f64> = Vec::with_capacity(16);
+    let mut row_o_edges: Vec<usize> = Vec::with_capacity(o_edges.len());
+    let mut h_cross: Vec<f64> = Vec::with_capacity(16);
+
+    for gy in gy_lo..=gy_hi {
+        let py = (gy as f64) * grid_step;
+        x_cross.clear();
+        row_o_edges.clear();
+        for (ei, e) in o_edges.iter().enumerate() {
+            if (e.y1 > py) != (e.y2 > py) {
+                x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+            }
+            if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                row_o_edges.push(ei);
+            }
+        }
+        x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+        let n_cross = x_cross.len();
+
+        let mut active_holes: Vec<(usize, Vec<f64>, Vec<usize>)> = Vec::new();
+        for (hi_idx, (he, _, _, hmin_y, hmax_y)) in hole_data.iter().enumerate() {
+            if py < *hmin_y || py > *hmax_y {
+                continue;
+            }
+            h_cross.clear();
+            let mut h_row_edges = Vec::new();
+            for (ei, e) in he.iter().enumerate() {
+                if (e.y1 > py) != (e.y2 > py) {
+                    h_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                }
+                if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                    h_row_edges.push(ei);
+                }
+            }
+            if !h_cross.is_empty() {
+                h_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+                active_holes.push((hi_idx, h_cross.clone(), h_row_edges));
+            }
+        }
+
+        let mut cidx = 0usize;
+        for col in 0..nx {
+            let gx = gx_lo + col as i32;
+            let px = (gx as f64) * grid_step;
+            while cidx < n_cross && x_cross[cidx] <= px {
+                cidx += 1;
+            }
+            let inside = ((n_cross - cidx) & 1) == 1;
+            let (mut tb, mut vb) = if inside {
+                (block_tracks, block_vias)
+            } else if row_o_edges.is_empty() {
+                (false, false)
+            } else {
+                let mut min_d2 = f64::INFINITY;
+                for &ei in &row_o_edges {
+                    let e = &o_edges[ei];
+                    if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                        continue;
+                    }
+                    let d2 = pt_edge_dist_sq(px, py, e);
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+                (block_tracks && min_d2 < t_thr_sq, block_vias && min_d2 < v_thr_sq)
+            };
+
+            if (tb || vb) && !active_holes.is_empty() {
+                for (hi_idx, hc, hre) in &active_holes {
+                    let (he, hmin_x, hmax_x, _, _) = &hole_data[*hi_idx];
+                    if px < *hmin_x || px > *hmax_x {
+                        continue;
+                    }
+                    let pos = hc.partition_point(|&xc| xc <= px);
+                    if ((hc.len() - pos) & 1) == 1 {
+                        let mut h_min_d2 = f64::INFINITY;
+                        for &ei in hre {
+                            let e = &he[ei];
+                            if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                                continue;
+                            }
+                            let d2 = pt_edge_dist_sq(px, py, e);
+                            if d2 < h_min_d2 {
+                                h_min_d2 = d2;
+                            }
+                        }
+                        if tb && h_min_d2 >= t_thr_sq {
+                            tb = false;
+                        }
+                        if vb && h_min_d2 >= v_thr_sq {
+                            vb = false;
+                        }
+                        if !tb && !vb {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if block_tracks {
+                if tb {
+                    if t_run_lo[col].is_none() {
+                        t_run_lo[col] = Some(gy);
+                    }
+                } else if let Some(lo) = t_run_lo[col].take() {
+                    t_spans.push((gx, lo, gy - 1));
+                }
+            }
+            if block_vias {
+                if vb {
+                    if v_run_lo[col].is_none() {
+                        v_run_lo[col] = Some(gy);
+                    }
+                } else if let Some(lo) = v_run_lo[col].take() {
+                    v_spans.push((gx, lo, gy - 1));
+                }
+            }
+        }
+    }
+    if block_tracks {
+        for col in 0..nx {
+            if let Some(lo) = t_run_lo[col].take() {
+                t_spans.push((gx_lo + col as i32, lo, gy_hi));
+            }
+        }
+    }
+    if block_vias {
+        for col in 0..nx {
+            if let Some(lo) = v_run_lo[col].take() {
+                v_spans.push((gx_lo + col as i32, lo, gy_hi));
+            }
+        }
+    }
+    (t_spans, v_spans)
+}
+
+#[pyfunction]
+#[pyo3(signature = (outer_poly, holes, track_clear, via_clear, grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None))]
+pub fn keepout_polygon_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    outer_poly: Vec<(f64, f64)>,
+    holes: Vec<Vec<(f64, f64)>>,
+    track_clear: f64,
+    via_clear: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    layer_idxs: Vec<i32>,
+    block_tracks: bool,
+    block_vias: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<i32>>)> {
+    let (t_spans, v_spans) = compute_keepout_polygon_spans(
+        &outer_poly, &holes, track_clear, via_clear, grid_step, tie_eps,
+        block_tracks, block_vias, clip,
+    );
+    let mut c_flat: Vec<i32> = Vec::with_capacity(t_spans.len().saturating_mul(layer_idxs.len()).saturating_mul(4));
+    if block_tracks && !t_spans.is_empty() && !layer_idxs.is_empty() {
+        for &li in &layer_idxs {
+            for &(gx, lo, hi) in &t_spans {
+                c_flat.push(gx);
+                c_flat.push(lo);
+                c_flat.push(hi);
+                c_flat.push(li);
+            }
+        }
+    }
+    let mut v_flat: Vec<i32> = Vec::with_capacity(v_spans.len().saturating_mul(3));
+    if block_vias && !v_spans.is_empty() {
+        for &(gx, lo, hi) in &v_spans {
+            v_flat.push(gx);
+            v_flat.push(lo);
+            v_flat.push(hi);
+        }
+    }
+    let cm = c_flat.len() / 4;
+    let vm = v_flat.len() / 3;
+    let c_arr = numpy::ndarray::Array2::from_shape_vec((cm, 4), c_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let v_arr = numpy::ndarray::Array2::from_shape_vec((vm, 3), v_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((c_arr.into_pyarray(py), v_arr.into_pyarray(py)))
+}
+
+/// Merge and deduplicate a list of vertical span arrays:
+/// - `ncols == 4`: `(gx, y_lo, y_hi, layer)`
+/// - `ncols == 3`: `(gx, y_lo, y_hi)`
+/// Overlapping or adjacent spans on the same `(gx, layer)` (or `gx`) are coalesced.
+#[pyfunction]
+pub fn merge_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    arrays: Vec<PyReadonlyArray2<'py, i32>>,
+    ncols: usize,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    if ncols != 3 && ncols != 4 {
+        return Err(PyValueError::new_err("merge_vertical_spans_rs expects ncols 3 or 4"));
+    }
+    if ncols == 4 {
+        let mut spans: Vec<(i32, i32, i32, i32)> = Vec::new();
+        for a in &arrays {
+            let v = a.as_array();
+            if v.ncols() != 4 {
+                return Err(PyValueError::new_err("expected shape (N, 4)"));
+            }
+            for r in 0..v.nrows() {
+                let gx = v[(r, 0)];
+                let lo = v[(r, 1)];
+                let hi = v[(r, 2)];
+                let li = v[(r, 3)];
+                if lo <= hi {
+                    spans.push((li, gx, lo, hi));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut flat: Vec<i32> = Vec::with_capacity(spans.len() * 4);
+        let mut i = 0usize;
+        while i < spans.len() {
+            let (li, gx, lo, mut hi) = spans[i];
+            i += 1;
+            while i < spans.len() && spans[i].0 == li && spans[i].1 == gx {
+                if spans[i].2 <= hi.saturating_add(1) {
+                    if spans[i].3 > hi {
+                        hi = spans[i].3;
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+            flat.push(li);
+        }
+        let m = flat.len() / 4;
+        let arr = numpy::ndarray::Array2::from_shape_vec((m, 4), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    } else {
+        let mut spans: Vec<(i32, i32, i32)> = Vec::new();
+        for a in &arrays {
+            let v = a.as_array();
+            if v.ncols() != 3 {
+                return Err(PyValueError::new_err("expected shape (N, 3)"));
+            }
+            for r in 0..v.nrows() {
+                let gx = v[(r, 0)];
+                let lo = v[(r, 1)];
+                let hi = v[(r, 2)];
+                if lo <= hi {
+                    spans.push((gx, lo, hi));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut flat: Vec<i32> = Vec::with_capacity(spans.len() * 3);
+        let mut i = 0usize;
+        while i < spans.len() {
+            let (gx, lo, mut hi) = spans[i];
+            i += 1;
+            while i < spans.len() && spans[i].0 == gx {
+                if spans[i].1 <= hi.saturating_add(1) {
+                    if spans[i].2 > hi {
+                        hi = spans[i].2;
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+        }
+        let m = flat.len() / 3;
+        let arr = numpy::ndarray::Array2::from_shape_vec((m, 3), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(arr.into_pyarray(py))
+    }
+}
+
 
 #[cfg(test)]
 mod wave12_tests {

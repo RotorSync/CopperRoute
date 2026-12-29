@@ -392,6 +392,17 @@ def _crop_masks_to_clip(gx0: int, gy0: int, nx: int, ny: int,
     return ix0, iy0, sub_t, sub_v
 
 
+def _zone_geom_sig(z):
+    poly = getattr(z, 'polygon', None) or ()
+    return (
+        getattr(z, 'net_id', None),
+        getattr(z, 'layer', ''),
+        tuple(getattr(z, 'layers', None) or ()),
+        tuple((q[0], q[1]) for q in poly),
+        tuple(tuple((q[0], q[1]) for q in h) for h in (getattr(z, 'holes', None) or ())),
+    )
+
+
 def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
                             active_layers: FrozenSet[str],
                             all_layers: Tuple[str, ...],
@@ -415,10 +426,7 @@ def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
         if pads_by_net.get(nid)
     )
     zone_sig = tuple(
-        (getattr(z, 'net_id', None), getattr(z, 'layer', ''),
-         tuple(getattr(z, 'layers', None) or ()),
-         len(getattr(z, 'polygon', None) or ()),
-         (z.polygon[0] if getattr(z, 'polygon', None) else None))
+        _zone_geom_sig(z)
         for z in zones_all
         if getattr(z, 'net_id', None) in other_nids
     )
@@ -466,6 +474,8 @@ def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
 
 
 def _is_full_board_clip(pcb_data, clip) -> bool:
+    if getattr(pcb_data, '_parent_pcb_data', None) is not None:
+        return False
     if clip is None:
         return True
     # Record the largest clip area ever seen on this pcb_data as the full board;
@@ -514,13 +524,90 @@ def _rasterize_domain_masks(
                  round(extra_clearance, 5), tracks, vias)
     dyn_cache: Dict = pcb_data.__dict__.setdefault('_pairwise_dyn_masks', {})
 
+    _coarse_empty_t = set()
+    _coarse_empty_v = False
     # Fast path 1: sub-window crop from an already-computed wider dynamic mask
+    # (checks own cache first, then parent board's read-only cache for local rescue windows).
     if clip is not None and sig is not None:
         _gb_n = len(geom_base)
         for dk, dv in dyn_cache.items():
             if dk[:_gb_n] == geom_base and dv[0] == sig and _pw_clip_encloses(dk[_gb_n], clip):
                 _, d_gx0, d_gy0, d_nx, d_ny, _, _, _, _, d_tm, d_vm, _, _ = dv
                 return _crop_masks_to_clip(d_gx0, d_gy0, d_nx, d_ny, d_tm, d_vm, clip, coord)
+        _parent_pw = getattr(pcb_data, '_parent_pcb_data', None)
+        _loc_segs = getattr(pcb_data, 'segments', None)
+        _loc_vias = getattr(pcb_data, 'vias', None)
+        _parent_ok = (
+            _parent_pw is not None
+            and getattr(_parent_pw, '_pairwise_clearances', None) is getattr(pcb_data, '_pairwise_clearances', None)
+            and id(_loc_segs) == getattr(pcb_data, '_window_seg_list_id', None)
+            and id(_loc_vias) == getattr(pcb_data, '_window_via_list_id', None)
+            and len(_loc_segs or ()) == getattr(pcb_data, '_window_orig_seg_len', -1)
+            and len(_loc_vias or ()) == getattr(pcb_data, '_window_orig_via_len', -1)
+            and tuple(id(s) for s in (_loc_segs or ())) == getattr(pcb_data, '_window_seg_ids', None)
+            and tuple(id(v) for v in (_loc_vias or ())) == getattr(pcb_data, '_window_via_ids', None)
+            and id(getattr(pcb_data, 'pads_by_net', None)) == getattr(pcb_data, '_window_pads_net_id', None)
+            and id(getattr(pcb_data, 'zones', None)) == getattr(pcb_data, '_window_zones_id', None)
+            and getattr(pcb_data, '_window_parent_epoch', None) == getattr(_parent_pw, '_copper_epoch', 0)
+            and getattr(pcb_data, '_copper_epoch', 0) == getattr(_parent_pw, '_copper_epoch', 0)
+        )
+        _coarse_empty_t = set()
+        _coarse_empty_v = False
+        if _parent_ok:
+            _p_dyn = _parent_pw.__dict__.get('_pairwise_dyn_masks')
+            if _p_dyn:
+                _p_sig = None
+                for dk, dv in _p_dyn.items():
+                    if dk[:_gb_n] == geom_base and _pw_clip_encloses(dk[_gb_n], clip):
+                        if _p_sig is None:
+                            _p_sig = _domain_copper_sig(_parent_pw, other_nids)
+                        if dv[0] == _p_sig:
+                            _, d_gx0, d_gy0, d_nx, d_ny, _, _, _, _, d_tm, d_vm, _, _ = dv
+                            return _crop_masks_to_clip(d_gx0, d_gy0, d_nx, d_ny, d_tm, d_vm, clip, coord)
+                # Fast path 1b (100% exact): for a finer grid_step local window
+                # (e.g. 0.025mm rescue), check parent's coarser (e.g. 0.1mm)
+                # dynamic mask over [clip - 2*coarse_step, clip + 2*coarse_step].
+                # When min(t_clear, v_clear) >= 1.5 * coarse_step, any fine cell
+                # inside clip within halo radius R of copper forces at least one
+                # coarse cell within 2*coarse_step of clip to be True; therefore
+                # an all-False coarse crop proves that layer is 100% empty on clip!
+                for dk, dv in _p_dyn.items():
+                    c_step = dk[4]
+                    if not (c_step > step and min(t_clear, v_clear) >= 1.5 * c_step):
+                        continue
+                    if (dk[0] == geom_base[0] and dk[1] == geom_base[1]
+                            and dk[2] == geom_base[2] and dk[3] == geom_base[3]
+                            and dk[5] == geom_base[5] and dk[6] == geom_base[6]
+                            and dk[7] == geom_base[7] and dk[8] == geom_base[8]
+                            and dk[9] == geom_base[9]):
+                        pad_c = 2.0 * c_step
+                        exp_clip = (clip[0] - pad_c, clip[1] - pad_c, clip[2] + pad_c, clip[3] + pad_c)
+                        if not _pw_clip_encloses(dk[_gb_n], exp_clip):
+                            continue
+                        if _p_sig is None:
+                            _p_sig = _domain_copper_sig(_parent_pw, other_nids)
+                        if dv[0] != _p_sig:
+                            continue
+                        _, d_gx0, d_gy0, d_nx, d_ny, _, _, _, _, d_tm, d_vm, _, _ = dv
+                        c_coord = GridCoord(c_step)
+                        cgx0, cgy0 = c_coord.to_grid(exp_clip[0], exp_clip[1])
+                        cgx1, cgy1 = c_coord.to_grid(exp_clip[2], exp_clip[3])
+                        rx0 = max(0, cgx0 - d_gx0)
+                        ry0 = max(0, cgy0 - d_gy0)
+                        rx1 = min(d_nx, cgx1 - d_gx0 + 1)
+                        ry1 = min(d_ny, cgy1 - d_gy0 + 1)
+                        if rx0 < rx1 and ry0 < ry1:
+                            if tracks:
+                                for li in active_idxs:
+                                    cm = d_tm.get(li)
+                                    if cm is None or not cm[ry0:ry1, rx0:rx1].any():
+                                        _coarse_empty_t.add(li)
+                            if vias and (d_vm is None or not d_vm[ry0:ry1, rx0:rx1].any()):
+                                _coarse_empty_v = True
+                            if ((not tracks or len(_coarse_empty_t) == len(active_idxs))
+                                    and (not vias or _coarse_empty_v)):
+                                return 0, 0, {}, None
+                        break
 
     is_wide = _is_full_board_clip(pcb_data, clip)
 
@@ -598,14 +685,18 @@ def _rasterize_domain_masks(
             t_masks = {}
             if tracks:
                 for li in active_idxs:
-                    if t_circles[li] or t_capsules[li]:
+                    if li in _coarse_empty_t:
+                        t_masks[li] = np.zeros((ny, nx), dtype=bool)
+                    elif t_circles[li] or t_capsules[li]:
                         t_masks[li] = _paint_halo_rs(
                             ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
                             t_circles[li], t_capsules[li])
                     else:
                         t_masks[li] = np.zeros((ny, nx), dtype=bool)
             if vias:
-                if v_circles or v_capsules:
+                if _coarse_empty_v:
+                    v_mask = np.zeros((ny, nx), dtype=bool)
+                elif v_circles or v_capsules:
                     v_mask = _paint_halo_rs(
                         ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
                         v_circles, v_capsules)
@@ -613,28 +704,42 @@ def _rasterize_domain_masks(
                     v_mask = np.zeros((ny, nx), dtype=bool)
             else:
                 v_mask = None
-            for poly, z_track_idxs, z_on_rule in o_zones:
-                margin = max(t_clear, v_clear) + step
-                zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
-                    poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
-                if z_in is None:
-                    continue
-                if tracks and z_track_idxs:
-                    zm_t = z_in | (z_ed < t_clear - GRID_TIE_EPS)
-                    if zm_t.any():
-                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_t)
-                        lx = zx - gx0; ly = zy - gy0
-                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
-                        lx, ly = lx[sel], ly[sel]
-                        for li in z_track_idxs:
-                            t_masks[li][ly, lx] = True
-                if vias and z_on_rule:
-                    zm_v = z_in | (z_ed < v_clear - GRID_TIE_EPS)
-                    if zm_v.any():
-                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_v)
-                        lx = zx - gx0; ly = zy - gy0
-                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
-                        v_mask[ly[sel], lx[sel]] = True
+            if o_zones:
+                _t_full = {li: bool(t_masks[li].all()) for li in active_idxs} if tracks else {}
+                _v_full = bool(v_mask.all()) if vias else True
+                for poly, z_track_idxs, z_on_rule in o_zones:
+                    need_t = [li for li in z_track_idxs if not _t_full.get(li, True)] if (tracks and z_track_idxs) else []
+                    need_v = bool(vias and z_on_rule and not _v_full)
+                    if not need_t and not need_v:
+                        continue
+                    margin = max(t_clear if need_t else 0.0, v_clear if need_v else 0.0) + step
+                    zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
+                        poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
+                    if z_in is None:
+                        continue
+                    dx0 = max(0, zgx - gx0)
+                    dy0 = max(0, zgy - gy0)
+                    dx1 = min(nx, zgx + znx - gx0)
+                    dy1 = min(ny, zgy + zny - gy0)
+                    if dx0 >= dx1 or dy0 >= dy1:
+                        continue
+                    sx0 = dx0 + gx0 - zgx
+                    sy0 = dy0 + gy0 - zgy
+                    sx1 = sx0 + (dx1 - dx0)
+                    sy1 = sy0 + (dy1 - dy0)
+                    if need_t:
+                        zm_t2 = (z_in | (z_ed < t_clear - GRID_TIE_EPS)).reshape((zny, znx))[sy0:sy1, sx0:sx1]
+                        if zm_t2.any():
+                            for li in need_t:
+                                t_masks[li][dy0:dy1, dx0:dx1] |= zm_t2
+                                if t_masks[li].all():
+                                    _t_full[li] = True
+                    if need_v:
+                        zm_v2 = (z_in | (z_ed < v_clear - GRID_TIE_EPS)).reshape((zny, znx))[sy0:sy1, sx0:sx1]
+                        if zm_v2.any():
+                            v_mask[dy0:dy1, dx0:dx1] |= zm_v2
+                            if v_mask.all():
+                                _v_full = True
             return gx0, gy0, t_masks, v_mask
 
     # Whole-board incremental path
@@ -681,10 +786,7 @@ def _rasterize_domain_masks(
         if pads_by_net_w.get(nid)
     )
     w_zone_sig = tuple(
-        (getattr(z, 'net_id', None), getattr(z, 'layer', ''),
-         tuple(getattr(z, 'layers', None) or ()),
-         len(getattr(z, 'polygon', None) or ()),
-         (z.polygon[0] if getattr(z, 'polygon', None) else None))
+        _zone_geom_sig(z)
         for z in zones_all_w
         if getattr(z, 'net_id', None) in other_nids
     )
@@ -1147,11 +1249,18 @@ def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
     )
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
     pad_sig = tuple(
-        (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y) for p in pads_by_net[nid]))
+        (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y,
+                     getattr(p, 'pad_type', ''), tuple(p.layers or ()))
+                    for p in pads_by_net[nid]))
         for nid in sorted(other_nids)
         if pads_by_net.get(nid)
     )
-    return (getattr(pcb_data, '_copper_epoch', 0), seg_sig, via_sig, pad_sig)
+    zone_sig = tuple(
+        _zone_geom_sig(z)
+        for z in (getattr(pcb_data, 'zones', None) or ())
+        if getattr(z, 'net_id', None) in other_nids
+    )
+    return (getattr(pcb_data, '_copper_epoch', 0), seg_sig, via_sig, pad_sig, zone_sig)
 
 
 def _cells_for(pcb_data, net_ids: Iterable[int], config,

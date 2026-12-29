@@ -75,6 +75,10 @@ _GIVE_WAY_CACHE_LIMIT = 512
 _GIVE_WAY_CACHE_MAX_BYTES = 128 * 1024 * 1024
 _GIVE_WAY_CACHE = OrderedDict()
 _GIVE_WAY_CACHE_BYTES = 0
+_RING_NEAR_CACHE_LIMIT = 512
+_RING_NEAR_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_RING_NEAR_CACHE = OrderedDict()
+_RING_NEAR_CACHE_BYTES = 0
 
 
 def _sb_entry_bytes(entry):
@@ -1319,10 +1323,22 @@ class ZoneFillModel:
                 by0 = om.y0 + jj.min() * om.cell
                 by1 = om.y0 + (jj.max() + 1) * om.cell
 
+            _rings_key = _rings_sig(rings)
+
             def _ring_near(xs_, ys_, R):
                 """Within R of the pour's outline: inside it (even-odd), or
-                within R of an edge."""
+                within R of an edge. Memoized by static (rings, grid axes, R)."""
+                global _RING_NEAR_CACHE_BYTES
+                if len(xs_) == 0 or len(ys_) == 0:
+                    return np.zeros((len(xs_), len(ys_)), dtype=bool)
+                rk = (_rings_key, float(xs_[0]), float(xs_[-1]), len(xs_),
+                      float(ys_[0]), float(ys_[-1]), len(ys_), float(R))
+                rhit = _RING_NEAR_CACHE.get(rk)
+                if rhit is not None:
+                    _RING_NEAR_CACHE.move_to_end(rk)
+                    return rhit
                 ring_in = _rings_inside_rows(xs_, ys_, rings).T
+                R2 = R * R
                 for ring in rings:
                     for q in range(len(ring)):
                         ax, ay = ring[q - 1]
@@ -1340,15 +1356,21 @@ class ZoneFillModel:
                         t = np.clip((X * ux + Y * uy) / l2, 0.0, 1.0) \
                             if l2 > 0 else 0.0
                         ring_in[a0:a1, b0:b1] |= \
-                            (X - t * ux) ** 2 + (Y - t * uy) ** 2 < R * R
+                            (X - t * ux) ** 2 + (Y - t * uy) ** 2 < R2
+                ring_in.setflags(write=False)
+                _RING_NEAR_CACHE[rk] = ring_in
+                _RING_NEAR_CACHE_BYTES += ring_in.nbytes
+                while ((len(_RING_NEAR_CACHE) > _RING_NEAR_CACHE_LIMIT
+                        or _RING_NEAR_CACHE_BYTES > _RING_NEAR_CACHE_MAX_BYTES)
+                       and _RING_NEAR_CACHE):
+                    _, _ev = _RING_NEAR_CACHE.popitem(last=False)
+                    _RING_NEAR_CACHE_BYTES -= _ev.nbytes
                 return ring_in
 
             def near(xs_, ys_, step, R):
                 ring_in = _ring_near(xs_, ys_, R)
                 if kept is None:
                     return ring_in
-                # the kept fill sampled on the window grown by the disc, so
-                # fill just past the window's edge grows into it too
                 rad = (R + om.cell / 2.0) / step
                 pad = int(math.floor(rad)) + 1
                 n_x, n_y = len(xs_), len(ys_)
@@ -1360,7 +1382,21 @@ class ZoneFillModel:
                 vj = (jo >= 0) & (jo < om.ny)
                 k = np.zeros((len(xp), len(yp)), dtype=bool)
                 if vi.any() and vj.any():
-                    k[np.ix_(vi, vj)] = kept[np.ix_(io[vi], jo[vj])]
+                    vi_idx = np.flatnonzero(vi)
+                    vj_idx = np.flatnonzero(vj)
+                    iv = io[vi_idx]
+                    jv = jo[vj_idx]
+                    if (abs(om.cell - step) <= 1e-12
+                            and vi_idx[-1] - vi_idx[0] + 1 == len(vi_idx)
+                            and vj_idx[-1] - vj_idx[0] + 1 == len(vj_idx)
+                            and iv[-1] - iv[0] + 1 == len(iv)
+                            and jv[-1] - jv[0] + 1 == len(jv)
+                            and (len(iv) < 2 or iv[1] == iv[0] + 1)
+                            and (len(jv) < 2 or jv[1] == jv[0] + 1)):
+                        k[vi_idx[0]:vi_idx[-1] + 1, vj_idx[0]:vj_idx[-1] + 1] = \
+                            kept[iv[0]:iv[-1] + 1, jv[0]:jv[-1] + 1]
+                    else:
+                        k[np.ix_(vi_idx, vj_idx)] = kept[np.ix_(iv, jv)]
                 k = _dilate_disc(k, rad)[pad:pad + n_x, pad:pad + n_y]
                 return k & ring_in
             _gw_kv = getattr(om, '_kept_version', None) if (kept is not None and om is not None) else None
@@ -1825,6 +1861,76 @@ def set_board_net_clearances(pcb_data, net_clearances):
                 del _MODELS_BY_ZONE_ID[key]
 
 
+_PFM_GRID_CELL = 4.0
+
+
+def _get_pfm_copper_grid(pcb_data):
+    """Cached 4mm spatial grid over pcb_data.segments (by layer) and pcb_data.vias,
+    keyed with exact geometry digest when untrusted (mirrors clearance_core)."""
+    segs = pcb_data.segments
+    vias = pcb_data.vias
+    stail = segs[-1] if segs else None
+    vtail = vias[-1] if vias else None
+    base_sig = (
+        id(segs), len(segs), id(vias), len(vias),
+        getattr(pcb_data, '_copper_epoch', 0),
+        (stail.start_x, stail.start_y, stail.end_x, stail.end_y,
+         stail.layer, stail.width, stail.net_id) if stail is not None else None,
+        (vtail.x, vtail.y, vtail.size, getattr(vtail, 'drill', 0.0),
+         vtail.net_id) if vtail is not None else None,
+    )
+    cached = getattr(pcb_data, '_pfm_copper_grid_cache', None)
+    try:
+        from grid_router import fast_copper_geom_digest as _fcgd
+    except Exception:
+        _fcgd = None
+    if _fcgd is not None:
+        _cd = _fcgd(segs, vias)
+        full_sig = base_sig + (_cd,) if _cd is not None else None
+    else:
+        full_sig = base_sig + (
+            tuple((s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width) for s in segs),
+            tuple((v.net_id, v.x, v.y, v.size, getattr(v, 'drill', 0.0)) for v in vias),
+        )
+    if full_sig is not None and cached is not None and cached[2] == full_sig:
+        return cached[1]
+
+    inv = 1.0 / _PFM_GRID_CELL
+    _floor = math.floor
+    seg_grid = {}
+    via_grid = {}
+    max_sr = 0.0
+    max_vr = 0.0
+    for idx, s in enumerate(segs):
+        sr = (s.width or 0.0) * 0.5
+        if sr > max_sr:
+            max_sr = sr
+        x1, x2 = s.start_x, s.end_x
+        y1, y2 = s.start_y, s.end_y
+        sx0, sx1 = (x1, x2) if x1 <= x2 else (x2, x1)
+        sy0, sy1 = (y1, y2) if y1 <= y2 else (y2, y1)
+        rec = (idx, s, s.net_id, sx0, sx1, sy0, sy1, sr)
+        sl = s.layer
+        for cx in range(_floor((sx0 - sr) * inv), _floor((sx1 + sr) * inv) + 1):
+            for cy in range(_floor((sy0 - sr) * inv), _floor((sy1 + sr) * inv) + 1):
+                seg_grid.setdefault((sl, cx, cy), []).append(rec)
+    for idx, v in enumerate(vias):
+        vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5
+        if vr > max_vr:
+            max_vr = vr
+        vx, vy = v.x, v.y
+        rec = (idx, v, v.net_id, vx, vy, vr)
+        for cx in range(_floor((vx - vr) * inv), _floor((vx + vr) * inv) + 1):
+            for cy in range(_floor((vy - vr) * inv), _floor((vy + vr) * inv) + 1):
+                via_grid.setdefault((cx, cy), []).append(rec)
+    res = (seg_grid, via_grid, max_sr, max_vr)
+    try:
+        pcb_data._pfm_copper_grid_cache = (base_sig, res, full_sig)
+    except Exception:
+        pass
+    return res
+
+
 def _foreign_copper(pcb_data, net_id, layer, bbox=None, margin=0.0):
     """Foreign vias and tracks with copper on the zone's layer, optionally
     filtered to items whose copper/drill extent + `margin` can intersect `bbox`."""
@@ -1834,26 +1940,65 @@ def _foreign_copper(pcb_data, net_id, layer, bbox=None, margin=0.0):
                  if (not net_id or s.net_id != net_id) and s.layer == layer])
     bx0, by0, bx1, by1 = bbox
     m = margin
-    vias_out = []
-    for v in pcb_data.vias:
-        if (net_id and v.net_id == net_id) or not via_on_layer(v, layer):
-            continue
-        vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5 + m
-        if v.x + vr < bx0 or v.x - vr > bx1 or v.y + vr < by0 or v.y - vr > by1:
-            continue
-        vias_out.append(v)
-    segs_out = []
-    for s in pcb_data.segments:
-        if s.layer != layer or (net_id and s.net_id == net_id):
-            continue
-        sr = (s.width or 0.0) * 0.5 + m
-        x1, x2 = s.start_x, s.end_x
-        if (x2 if x1 <= x2 else x1) + sr < bx0 or (x1 if x1 <= x2 else x2) - sr > bx1:
-            continue
-        y1, y2 = s.start_y, s.end_y
-        if (y2 if y1 <= y2 else y1) + sr < by0 or (y1 if y1 <= y2 else y2) - sr > by1:
-            continue
-        segs_out.append(s)
+    seg_grid, via_grid, max_sr, max_vr = _get_pfm_copper_grid(pcb_data)
+    inv = 1.0 / _PFM_GRID_CELL
+    _floor = math.floor
+
+    v_hits = []
+    if via_grid:
+        vx0 = _floor((bx0 - m - max_vr) * inv)
+        vx1 = _floor((bx1 + m + max_vr) * inv)
+        vy0 = _floor((by0 - m - max_vr) * inv)
+        vy1 = _floor((by1 + m + max_vr) * inv)
+        seen_v = set() if (vx1 > vx0 or vy1 > vy0) else None
+        for cx in range(vx0, vx1 + 1):
+            for cy in range(vy0, vy1 + 1):
+                bucket = via_grid.get((cx, cy))
+                if not bucket:
+                    continue
+                for idx, v, vnid, vx, vy, vr0 in bucket:
+                    if net_id and vnid == net_id:
+                        continue
+                    if seen_v is not None:
+                        if idx in seen_v:
+                            continue
+                        seen_v.add(idx)
+                    vr = vr0 + m
+                    if vx + vr < bx0 or vx - vr > bx1 or vy + vr < by0 or vy - vr > by1:
+                        continue
+                    if not via_on_layer(v, layer):
+                        continue
+                    v_hits.append((idx, v))
+        if len(v_hits) > 1:
+            v_hits.sort(key=lambda t: t[0])
+    vias_out = [v for _, v in v_hits]
+
+    s_hits = []
+    if seg_grid:
+        sx0_c = _floor((bx0 - m - max_sr) * inv)
+        sx1_c = _floor((bx1 + m + max_sr) * inv)
+        sy0_c = _floor((by0 - m - max_sr) * inv)
+        sy1_c = _floor((by1 + m + max_sr) * inv)
+        seen_s = set() if (sx1_c > sx0_c or sy1_c > sy0_c) else None
+        for cx in range(sx0_c, sx1_c + 1):
+            for cy in range(sy0_c, sy1_c + 1):
+                bucket = seg_grid.get((layer, cx, cy))
+                if not bucket:
+                    continue
+                for idx, s, snid, sx0, sx1, sy0, sy1, sr0 in bucket:
+                    if net_id and snid == net_id:
+                        continue
+                    if seen_s is not None:
+                        if idx in seen_s:
+                            continue
+                        seen_s.add(idx)
+                    sr = sr0 + m
+                    if sx1 + sr < bx0 or sx0 - sr > bx1 or sy1 + sr < by0 or sy0 - sr > by1:
+                        continue
+                    s_hits.append((idx, s))
+        if len(s_hits) > 1:
+            s_hits.sort(key=lambda t: t[0])
+    segs_out = [s for _, s in s_hits]
     return (vias_out, segs_out)
 
 
