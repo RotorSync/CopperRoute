@@ -1856,6 +1856,13 @@ def oracle_via_rungs(config, pcb_data, net_id):
     return out
 
 
+def _oracle_seg_key(net_id, layer, x1, y1, x2, y2, width):
+    a = (round(float(x1), 5), round(float(y1), 5))
+    b = (round(float(x2), 5), round(float(y2), 5))
+    lo, hi = (a, b) if a <= b else (b, a)
+    return (int(net_id), str(layer), lo, hi, round(float(width), 5))
+
+
 def oracle_reconnect(board_file: str, net_names, config,
                      track_via_clearance: float,
                      hole_to_hole_clearance: float,
@@ -2284,6 +2291,11 @@ def oracle_reconnect(board_file: str, net_names, config,
         # sites state the decision instead of relying on a default.
         _new_via_attrs = None
         new_sexprs = []
+        _seen_seg_keys = {
+            _oracle_seg_key(_s.net_id, _s.layer, _s.start_x, _s.start_y,
+                            _s.end_x, _s.end_y, _s.width)
+            for _s in pcb_data.segments
+        }
         content_dirty = False
         progress = False
 
@@ -2604,13 +2616,20 @@ def oracle_reconnect(board_file: str, net_names, config,
                                         net_id=net_id,
                                         requested=config.clearance,
                                         site='oracle rescue')
+                    _n_e2_new = 0
                     for _s in _e2segs:
+                        _sk = _oracle_seg_key(net_id, _s.layer, _s.start_x, _s.start_y,
+                                              _s.end_x, _s.end_y, _s.width)
+                        if _sk in _seen_seg_keys:
+                            continue
+                        _seen_seg_keys.add(_sk)
                         new_sexprs.append(generate_segment_sexpr(
                             (_s.start_x, _s.start_y), (_s.end_x, _s.end_y),
                             _s.width, _s.layer, net_id,
                             net_name if v10 else None))
                         pcb_data.segments.append(_s)
                         emitted_segments.append(_s)
+                        _n_e2_new += 1
                     for _v in _e2vias:
                         new_sexprs.append(generate_via_sexpr(
                             _v.x, _v.y, _v.size, _v.drill,
@@ -2620,11 +2639,12 @@ def oracle_reconnect(board_file: str, net_names, config,
                             via_type=_v.via_type))
                         pcb_data.vias.append(_v)
                         emitted_vias.append(_v)
-                    print(f"    {net_name}: exact-fill strap OK (escalated: "
-                          f"{len(_e2segs)} seg(s), {len(_e2vias)} via(s))")
-                    routed += 1
-                    progress = True
-                    return 'welded', None
+                    if _n_e2_new or _e2vias:
+                        print(f"    {net_name}: exact-fill strap OK (escalated: "
+                              f"{_n_e2_new} seg(s), {len(_e2vias)} via(s))")
+                        routed += 1
+                        progress = True
+                        return 'welded', None
                 print(f"    {net_name}: ({ax:.2f},{ay:.2f})"
                       f"<->({bx:.2f},{by:.2f})  FAILED "
                       f"(exact-fill strap unroutable)")
@@ -3090,13 +3110,20 @@ def oracle_reconnect(board_file: str, net_names, config,
                                         net_id=net_id,
                                         requested=config.clearance,
                                         site='oracle rescue')
+                    _n_e1_new = 0
                     for _s in _esegs:
+                        _sk = _oracle_seg_key(net_id, _s.layer, _s.start_x, _s.start_y,
+                                              _s.end_x, _s.end_y, _s.width)
+                        if _sk in _seen_seg_keys:
+                            continue
+                        _seen_seg_keys.add(_sk)
                         new_sexprs.append(generate_segment_sexpr(
                             (_s.start_x, _s.start_y), (_s.end_x, _s.end_y),
                             _s.width, _s.layer, net_id,
                             net_name if v10 else None))
                         pcb_data.segments.append(_s)
                         emitted_segments.append(_s)
+                        _n_e1_new += 1
                     for _v in _evias:
                         new_sexprs.append(generate_via_sexpr(
                             _v.x, _v.y, _v.size, _v.drill,
@@ -3106,15 +3133,16 @@ def oracle_reconnect(board_file: str, net_names, config,
                             via_type=_v.via_type))
                         pcb_data.vias.append(_v)
                         emitted_vias.append(_v)
-                    print(f"    {net_name}: ({ax:.2f},{ay:.2f})"
-                          f"<->({bx:.2f},{by:.2f})  OK (escalated: grid "
-                          f"{_esc_cfg.grid_step}, clearance "
-                          f"{_esc_cfg.clearance:.4g}, track "
-                          f"{_esc_cfg.track_width:.4g}; {len(_esegs)} "
-                          f"seg(s), {len(_evias)} via(s))")
-                    routed += 1
-                    progress = True
-                    continue
+                    if _n_e1_new or _evias:
+                        print(f"    {net_name}: ({ax:.2f},{ay:.2f})"
+                              f"<->({bx:.2f},{by:.2f})  OK (escalated: grid "
+                              f"{_esc_cfg.grid_step}, clearance "
+                              f"{_esc_cfg.clearance:.4g}, track "
+                              f"{_esc_cfg.track_width:.4g}; {_n_e1_new} "
+                              f"seg(s), {len(_evias)} via(s))")
+                        routed += 1
+                        progress = True
+                        continue
                 # STRANDED-FRAGMENT DELETION (quickfeather XTAL_O class):
                 # a link whose cluster is PAD-LESS copper (rip/reroute debris
                 # the connectivity verdict never counts -- "connected" is
@@ -3162,6 +3190,11 @@ def oracle_reconnect(board_file: str, net_names, config,
                     _dv_ids = {id(x) for x in _dvias}
                     pcb_data.segments[:] = [s for s in pcb_data.segments
                                             if id(s) not in _ds_ids]
+                    _seen_seg_keys = {
+                        _oracle_seg_key(_s.net_id, _s.layer, _s.start_x, _s.start_y,
+                                        _s.end_x, _s.end_y, _s.width)
+                        for _s in pcb_data.segments
+                    }
                     pcb_data.vias[:] = [v for v in pcb_data.vias
                                         if id(v) not in _dv_ids]
                     # Mirror the deletion into the RESULT emit lists too --
@@ -3326,12 +3359,22 @@ def oracle_reconnect(board_file: str, net_names, config,
             # #1169: wide where the net's own width fits, narrow at the pinch.
             _legs = widen_link_legs(route_points, used_width, pcb_data,
                                     net_id, config)
+            _emitted_legs = []
             for x1, y1, x2, y2, l1, _lw in _legs:
+                _sk = _oracle_seg_key(net_id, l1, x1, y1, x2, y2, _lw)
+                if _sk in _seen_seg_keys:
+                    continue
+                _seen_seg_keys.add(_sk)
+                _emitted_legs.append((x1, y1, x2, y2, l1, _lw))
                 new_sexprs.append(generate_segment_sexpr(
                     (x1, y1), (x2, y2), _lw, l1, net_id,
                     net_name if v10 else None))
                 n_segs += 1
             for (p1, p2, _l) in _extra_conn:
+                _sk = _oracle_seg_key(net_id, _l, p1[0], p1[1], p2[0], p2[1], used_width)
+                if _sk in _seen_seg_keys:
+                    continue
+                _seen_seg_keys.add(_sk)
                 new_sexprs.append(generate_segment_sexpr(
                     p1, p2, used_width, _l, net_id,
                     net_name if v10 else None))
@@ -3362,7 +3405,7 @@ def oracle_reconnect(board_file: str, net_names, config,
             # this round rebuild their obstacle maps from pcb_data, so the
             # copper just routed must exist there -- two different-net links
             # squeezing through one congested pocket otherwise cross.
-            for x1, y1, x2, y2, l1, _lw in _legs:
+            for x1, y1, x2, y2, l1, _lw in _emitted_legs:
                 _sobj = _Seg(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
                              width=_lw, layer=l1, net_id=net_id)
                 pcb_data.segments.append(_sobj)
@@ -3398,8 +3441,11 @@ def oracle_reconnect(board_file: str, net_names, config,
                                   f"KiCad-oracle round {rnd + 1}: welded "
                                   f"{net_name} ({n_segs} seg, "
                                   f"{len(via_positions)} via)")
-            routed += 1
-            progress = True
+            if n_segs > 0 or via_positions:
+                routed += 1
+                progress = True
+            else:
+                failed += 1
 
         _note_net_names(pcb_data)   # #1133: this round's ids, by name
         if new_sexprs or content_dirty:

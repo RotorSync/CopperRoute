@@ -33,6 +33,16 @@ import routing_defaults as defaults
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'rust_router')))
 import rust_alloc  # noqa: E402,F401  # issue #419: set MIMALLOC_PURGE_DELAY before grid_router loads
 from grid_router import GridObstacleMap
+try:
+    from grid_router import (
+        rasterize_cutout_cells_rs as _rasterize_cutout_cells_rs,
+        board_edge_cell_mask_rs as _board_edge_cell_mask_rs,
+        board_edge_blocked_cells_rs as _board_edge_blocked_cells_rs,
+    )
+except ImportError:
+    _rasterize_cutout_cells_rs = None
+    _board_edge_cell_mask_rs = None
+    _board_edge_blocked_cells_rs = None
 
 
 def _precompute_circle_offsets(radius_sq: float) -> np.ndarray:
@@ -941,7 +951,8 @@ def _board_edge_cell_mask_cached(pcb_data, coord: GridCoord, board_outline,
     # keys must never assume the caller's outline is the whole board's.
     if not board_outline:
         _ol_fp = None
-    elif isinstance(board_outline[0][0], (int, float)):
+    elif (len(board_outline[0]) > 0
+          and isinstance(board_outline[0][0], (int, float, np.number))):
         _ol_fp = _cutout_fingerprint(board_outline)  # single ring
     else:
         _ol_fp = tuple(_cutout_fingerprint(o)        # #304 multi-outline
@@ -1002,21 +1013,39 @@ def _rasterize_cutout_cached(pcb_data, cutout_idx: int, cutout, coord: GridCoord
            tuple(round(b, 6) for b in clip_bounds) if clip_bounds else None)
     hit = _lru_get(cache, key)
     if hit is None:
-        c_gx_lo, c_gy_lo, c_nx, c_ny, c_inside, c_edge = _rasterize_polygon_box(
-            cutout, coord, clearance, clip_bounds=clip_bounds)
-        if c_inside is None:
-            hit = (None,)
-        else:
-            _clr = clearance - GRID_TIE_EPS      # tie -> OPEN
-            cmask = (c_edge < _clr) if band_only \
-                else (c_inside | (c_edge < _clr))
-            # #546 memory: store the MASKED CELLS only -- every consumer
-            # reduces the (cgx, cgy, cmask) triple to exactly this array,
-            # and the triple for a board-clipped inner contour was ~7 MB
-            # against ~1-2 MB of actual band cells (the recheck phase's
-            # full-radius windows ballooned the old cache to gigabytes).
-            cgx, cgy = _box_masked_cells(c_gx_lo, c_gy_lo, c_nx, cmask)
-            hit = (np.column_stack([cgx, cgy]),)
+        _rs_done = False
+        if _rasterize_cutout_cells_rs is not None and len(cutout) >= 3:
+            try:
+                _poly_pts = [(float(pt[0]), float(pt[1])) for pt in cutout]
+                _cb = (
+                    (float(clip_bounds[0]), float(clip_bounds[1]),
+                     float(clip_bounds[2]), float(clip_bounds[3]))
+                    if clip_bounds is not None else None
+                )
+                _rs_cells = _rasterize_cutout_cells_rs(
+                    _poly_pts, float(coord.grid_step), float(clearance),
+                    float(GRID_TIE_EPS), bool(band_only), _cb,
+                )
+                hit = (_rs_cells,)
+                _rs_done = True
+            except (ValueError, TypeError, OverflowError):
+                _rs_done = False
+        if not _rs_done:
+            c_gx_lo, c_gy_lo, c_nx, c_ny, c_inside, c_edge = _rasterize_polygon_box(
+                cutout, coord, clearance, clip_bounds=clip_bounds)
+            if c_inside is None:
+                hit = (None,)
+            else:
+                _clr = clearance - GRID_TIE_EPS      # tie -> OPEN
+                cmask = (c_edge < _clr) if band_only \
+                    else (c_inside | (c_edge < _clr))
+                # #546 memory: store the MASKED CELLS only -- every consumer
+                # reduces the (cgx, cgy, cmask) triple to exactly this array,
+                # and the triple for a board-clipped inner contour was ~7 MB
+                # against ~1-2 MB of actual band cells (the recheck phase's
+                # full-radius windows ballooned the old cache to gigabytes).
+                cgx, cgy = _box_masked_cells(c_gx_lo, c_gy_lo, c_nx, cmask)
+                hit = (np.column_stack([cgx, cgy]),)
         _lru_put(cache, key, hit, _CUTOUT_CACHE_MAX)
         # Byte budget on top of the entry cap: entries are usually small,
         # but a pathological board could still stack big ones.
@@ -1030,6 +1059,32 @@ def _rasterize_cutout_cached(pcb_data, cutout_idx: int, cutout, coord: GridCoord
     return hit[0]
 
 
+def _normalize_outline_rings(board_outline):
+    """Normalize single-ring or multi-ring board_outline into (rings_f, ol_fp).
+
+    Returns (None, None) if empty or if any ring has fewer than 3 vertices so
+    callers fall back to the Python reference for degenerate 2-point rings.
+    """
+    if not board_outline:
+        return None, None
+    first = board_outline[0]
+    if (isinstance(first, tuple)
+            or (isinstance(first, (list, np.ndarray))
+                and len(first) == 2
+                and isinstance(first[0], (int, float, np.number)))):
+        rings_raw = [board_outline]
+        single = True
+    else:
+        rings_raw = list(board_outline)
+        single = False
+    if not rings_raw or any(len(r) < 3 for r in rings_raw):
+        return None, None
+    rings_f = [[(float(pt[0]), float(pt[1])) for pt in r] for r in rings_raw]
+    ol_fp = (_cutout_fingerprint(rings_raw[0]) if single
+             else tuple(_cutout_fingerprint(r) for r in rings_raw))
+    return rings_f, ol_fp
+
+
 def _board_edge_cell_mask(coord: GridCoord, board_outline, gmin_x: int, gmin_y: int,
                           gmax_x: int, gmax_y: int, grid_margin: int, edge_clearance: float):
     """Cells to block for a polygon board outline: those whose centre is outside the
@@ -1037,6 +1092,18 @@ def _board_edge_cell_mask(coord: GridCoord, board_outline, gmin_x: int, gmin_y: 
     ray cast + edge-distance (the same kernels the signal router uses). Returns
     (gx_flat, gy_flat, mask)."""
     gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
+    if _board_edge_cell_mask_rs is not None and board_outline:
+        try:
+            _rings_f, _ = _normalize_outline_rings(board_outline)
+            if _rings_f is not None:
+                mask = _board_edge_cell_mask_rs(
+                    _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                    int(grid_margin), float(coord.grid_step), float(edge_clearance),
+                    float(GRID_TIE_EPS),
+                )
+                return gx_flat, gy_flat, mask
+        except (ValueError, TypeError, OverflowError, IndexError):
+            pass
     # #546: row-scanline inside test + threshold-banded edge distance (see
     # obstacle_map._scanline_inside_rows) -- the dense (cells x edges) kernels
     # made this the second-hottest call of the crkbd plane repair.
@@ -1111,14 +1178,38 @@ def _add_board_edge_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
     if use_polygon:
         # Polygon board: rasterize the outline bbox + margin in one shot. Every
         # cell outside the board (ray-cast) is blocked, plus inside cells within the
-        # via edge clearance. Same vectorized kernels as the signal router's
-        # obstacle_map._add_polygon_edge_obstacles - the per-cell Python scan and
-        # its band optimization are no longer needed (issue #81).
-        gx_flat, gy_flat, via_mask = _board_edge_cell_mask_cached(
-            pcb_data, coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
-            grid_margin, via_edge_clearance)
-        if via_mask.any():
-            obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[via_mask], gy_flat[via_mask]]))
+        # via edge clearance. Use Rust direct (K, 2) blocked-cells cache when available
+        # to avoid building full-board meshgrids on every via-map build (#24).
+        _vcells_done = False
+        if _board_edge_blocked_cells_rs is not None and board_outline:
+            try:
+                _rings_f, _ol_fp = _normalize_outline_rings(board_outline)
+                if _rings_f is not None:
+                    _ec_cache = getattr(pcb_data, '_edge_via_cells_cache', None)
+                    if _ec_cache is None:
+                        _ec_cache = {}
+                        pcb_data._edge_via_cells_cache = _ec_cache
+                    _ec_key = (_ol_fp, round(coord.grid_step, 9), gmin_x, gmin_y, gmax_x, gmax_y,
+                               grid_margin, round(via_edge_clearance, 9))
+                    _vcells = _lru_get(_ec_cache, _ec_key)
+                    if _vcells is None:
+                        _vcells = _board_edge_blocked_cells_rs(
+                            _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                            int(grid_margin), float(coord.grid_step), float(via_edge_clearance),
+                            float(GRID_TIE_EPS),
+                        )
+                        _lru_put(_ec_cache, _ec_key, _vcells, _EDGE_MASK_CACHE_MAX)
+                    if len(_vcells):
+                        obstacles.add_blocked_vias_batch(_vcells)
+                    _vcells_done = True
+            except (ValueError, TypeError, OverflowError, IndexError):
+                _vcells_done = False
+        if not _vcells_done:
+            gx_flat, gy_flat, via_mask = _board_edge_cell_mask_cached(
+                pcb_data, coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
+                grid_margin, via_edge_clearance)
+            if via_mask.any():
+                obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[via_mask], gy_flat[via_mask]]))
     else:
         # Rectangular board - simple bounding box band, vectorized.
         gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)

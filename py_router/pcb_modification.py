@@ -1905,7 +1905,8 @@ class PlaneCleanupDelta(NamedTuple):
 
 def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float = 0.1,
                                  grid_step: float = 0.05,
-                                 progress_callback=None) -> "PlaneCleanupDelta":
+                                 progress_callback=None,
+                                 track_width: float = None) -> "PlaneCleanupDelta":
     """Board-level core of the plane-copper cleanup (issues #84, #308, #319).
 
     Runs the ONE shared run_post_route_cleanup pipeline the signal fronts use --
@@ -1932,21 +1933,44 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float = 0.1,
         return PlaneCleanupDelta([], [], [], 0)
 
     plane_results: list = []
-    _cfg = SimpleNamespace(clearance=clearance, grid_step=grid_step)
+    _cfg = SimpleNamespace(clearance=clearance, grid_step=grid_step, track_width=track_width)
     _outcome = run_post_route_cleanup(
         plane_results, pcb, scope, _cfg,
         label='Plane ', phantom=False, via_nudge=False, neck=False,
         microshift_max_shift=grid_step,
         progress_callback=progress_callback)
+    _raw_conns = [s for r in plane_results for s in (r.get('new_segments') or [])]
+    _segs_rm = list(_outcome.input_strip_segments)
+    if _raw_conns:
+        _conn_ids = {id(s) for s in _raw_conns}
+        _rm_ids = {id(s) for s in _segs_rm}
+        def _sk_cpc(s):
+            a = (round(float(s.start_x), 5), round(float(s.start_y), 5))
+            b = (round(float(s.end_x), 5), round(float(s.end_y), 5))
+            lo, hi = (a, b) if a <= b else (b, a)
+            return (int(s.net_id), str(s.layer), lo, hi, round(float(s.width), 5))
+        _existing_sk = {
+            _sk_cpc(s) for s in pcb.segments
+            if id(s) not in _conn_ids and id(s) not in _rm_ids
+        }
+        _dedup_conns = []
+        for s in _raw_conns:
+            sk = _sk_cpc(s)
+            if sk in _existing_sk:
+                continue
+            _existing_sk.add(sk)
+            _dedup_conns.append(s)
+        _raw_conns = _dedup_conns
     return PlaneCleanupDelta(
-        connectors=[s for r in plane_results for s in (r.get('new_segments') or [])],
-        segments_to_remove=list(_outcome.input_strip_segments),
+        connectors=_raw_conns,
+        segments_to_remove=_segs_rm,
         vias_to_remove=list(getattr(_outcome, 'input_strip_vias', None) or []),
         snapped=_outcome.counts.get('stub_gaps_snapped', 0))
 
 
 def clean_plane_copper(output_file: str, plane_net_names, clearance: float = 0.1,
-                       grid_step: float = 0.05) -> Tuple[int, int]:
+                       grid_step: float = 0.05,
+                       track_width: float = None) -> Tuple[int, int]:
     """FILE front for the plane-copper cleanup: parse the plane tool's OUTPUT
     FILE, compute the cleanup delta via compute_plane_copper_cleanup (the shared
     board-level core), and rewrite the file (stripping removed segments/vias,
@@ -1963,7 +1987,7 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float = 0.1
     pcb = parse_kicad_pcb(output_file)
     with open(output_file, 'r', encoding='utf-8') as f:
         content = f.read()
-    delta = compute_plane_copper_cleanup(pcb, plane_net_names, clearance, grid_step)
+    delta = compute_plane_copper_cleanup(pcb, plane_net_names, clearance, grid_step, track_width=track_width)
     if delta.is_empty:
         return 0, 0
 

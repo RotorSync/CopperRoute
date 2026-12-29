@@ -4760,7 +4760,8 @@ Examples:
     if not args.dry_run and _wrote_output:
         from pcb_modification import clean_plane_copper
         _snapped, _removed = clean_plane_copper(args.output_file, net_names,
-                                                args.clearance, args.grid_step)
+                                                args.clearance, args.grid_step,
+                                                track_width=args.track_width)
         if _snapped or _removed:
             print(f"Plane cleanup: closed {_snapped} stub gap(s), trimmed {_removed} dead-end segment(s)")
         # Castellated landings (run-6 fix 1.7): tap/join copper that landed in

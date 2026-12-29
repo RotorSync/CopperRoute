@@ -69,6 +69,7 @@ import re
 # Outcome of the end-of-run self-reconnect of rip-blocker-nets casualties
 # (#347); read by main() for the JSON_SUMMARY. None = no reconnect ran.
 LAST_RIPPED_RECONNECT: Optional[Dict] = None
+LAST_FORCED_VIA_REMOVED: List[Dict] = []
 
 # Casualty nets that ship STILL OPEN -- ripped to clear a corridor, not
 # reconnected, and not restorable. Run-7 finding A10: this state reached a red
@@ -1046,6 +1047,8 @@ def repair_planes(
     # OUTSIDE the copper choke points, so record it by snapshot-diffing pcb_data
     # at each phase. Local (not attached) so the internal reconnect batch_route
     # calls don't collide. baseline captured now; deltas captured below.
+    global LAST_FORCED_VIA_REMOVED
+    LAST_FORCED_VIA_REMOVED = []
     from route_trace import start_plane_trace as _start_plane_trace
     _ptrace = _start_plane_trace(pcb_data, output_file)
 
@@ -1502,6 +1505,7 @@ def repair_planes(
                 layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
                 hole_to_hole_clearance=hole_to_hole_clearance,
                 return_results=True, pcb_data=pcb_data,
+                keep_input_copper=True,
                 # #540 item 2: price the OTHER pending casualties' corridors
                 # (this batch's own nets excluded -- theirs to reclaim).
                 # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
@@ -2117,6 +2121,7 @@ def repair_planes(
                         if progress_callback else None),
                     cancel_check=cancel_check,
                     return_results=True, pcb_data=pcb_data,
+                    keep_input_copper=True,
                     # #540 item 2: the end-of-run batch routes the casualties
                     # themselves, so only ghosts NOT in this batch remain --
                     # normally none, but a cancel/partial path can leave some.
@@ -2858,6 +2863,10 @@ def repair_planes(
                         if progress_callback else None),
                     cancel_check=cancel_check,
                     return_results=True, pcb_data=pcb_data,
+                    # Issue #11: when --rip-blocker-nets is off, never let the
+                    # guaranteed-join gate auto-rip or strip pre-existing signal
+                    # nets via route.py's _pe_auto / _pe_tx_only pools.
+                    keep_input_copper=(not rip_blocker_nets),
                     # #540 item 2: gate straps must not squat the pending
                     # casualties' corridors either.
                     # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
@@ -3007,6 +3016,7 @@ def repair_planes(
             # this pad's count -- see pad_repair_made_progress.
             _cur_dp = res.get('disconnected_pads') or []
             _sweep_pads = res.get('disconnected_pads', [])
+            _tried_sweep_pads = set()
             for _sw_idx, (fx, fy, _flayer, fref) in enumerate(_sweep_pads):
                 if cancel_check and cancel_check():
                     print("    (cancelled)")
@@ -3015,6 +3025,12 @@ def repair_planes(
                 if pp is None:
                     continue
                 pad, pad_cands = pp
+                # Issue #24: a multi-layer/TH pad can appear once per disconnected
+                # layer in disconnected_pads, but `for _cand in pad_cands:` already
+                # tries every candidate layer on the first visit -- skip duplicates.
+                if id(pad) in _tried_sweep_pads:
+                    continue
+                _tried_sweep_pads.add(id(pad))
                 # #527: the via ladder below (sizes x layers x full-radius
                 # searches) can take many seconds per pad -- report each one.
                 if progress_callback:
@@ -3121,6 +3137,12 @@ def repair_planes(
                         if name not in failed_repair_pads:
                             failed_repair_pads.append(name)
                             total_pads_repaired = max(0, total_pads_repaired - 1)
+                        LAST_FORCED_VIA_REMOVED.append({
+                            "net": net_name,
+                            "pad": name,
+                            "x": round(float(result.via['x']), 4),
+                            "y": round(float(result.via['y']), 4),
+                        })
                         print(f"{RED}STILL FLOATING (forced via at "
                               f"({result.via['x']:.2f}, {result.via['y']:.2f}) reaches "
                               f"no plane copper - removed){RESET}")
@@ -3418,7 +3440,7 @@ def repair_planes(
             _res_wrap = []
             _out = run_post_route_cleanup(
                 _res_wrap, pcb_data, _scope,
-                SimpleNamespace(clearance=clearance, grid_step=grid_step),
+                SimpleNamespace(clearance=clearance, grid_step=grid_step, track_width=track_width),
                 label='Plane ', phantom=False, via_nudge=False, neck=False,
                 microshift_max_shift=grid_step,
                 # 13 passes that reported nothing: the status bar sat on the
@@ -4045,7 +4067,8 @@ Examples:
     if not args.dry_run:
         from pcb_modification import clean_plane_copper
         _snapped, _removed = clean_plane_copper(args.output_file, net_names,
-                                                args.clearance, args.grid_step)
+                                                args.clearance, args.grid_step,
+                                                track_width=args.track_width)
         if _snapped or _removed:
             print(f"Plane cleanup: closed {_snapped} stub gap(s), trimmed {_removed} dead-end segment(s)")
         # Castellated landings (run-6 fix 1.7): reconnect/tap copper that
@@ -4208,6 +4231,8 @@ Examples:
     }
     if LAST_RIPPED_RECONNECT is not None:
         _summary["ripped_reconnect"] = LAST_RIPPED_RECONNECT
+    if LAST_FORCED_VIA_REMOVED:
+        _summary["forced_via_removed"] = list(LAST_FORCED_VIA_REMOVED)
     if LAST_RIPPED_CUSTODY is not None:
         _summary["ripped_custody"] = LAST_RIPPED_CUSTODY
     # A10: nets this step ripped and could neither reconnect nor restore. They

@@ -4169,6 +4169,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pe_net = pcb_data.nets.get(_nid)
                 if not _pe_net or not _pe_net.name:
                     continue
+                # Issue #11 / #6: never auto-register unowned ground/isolated-ground
+                # nets (e.g. GND_ISO1, GND_ISO2) as transactional rip victims.
+                _pe_tx_base = _pe_net.name.rsplit('/', 1)[-1].upper()
+                if (_pe_tx_base in ('GND', 'AGND', 'DGND', 'PGND', 'GNDA', 'GNDD',
+                                    'GNDPWR', 'VSS', 'AVSS', 'DVSS', 'EARTH', 'SGND', 'CGND')
+                        or _pe_tx_base.startswith('GND_') or _pe_tx_base.endswith('_GND')):
+                    continue
                 _n_pads_tx = len(pcb_data.pads_by_net.get(_nid, ()))
                 if _n_pads_tx < 2:
                     continue
@@ -7890,7 +7897,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     from pcb_modification import clean_plane_copper
                     _cs, _cr = clean_plane_copper(
                         output_file, sorted(set(_zn)),
-                        config.clearance, config.grid_step)
+                        config.clearance, config.grid_step,
+                        track_width=config.track_width)
                     print(f"  [finalize timing] cleanup leg: "
                           f"{_time9.time() - _t9:.1f}s")
                     if _cs or _cr:

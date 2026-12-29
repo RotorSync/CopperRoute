@@ -1953,10 +1953,12 @@ class PlanesTab(wx.Panel):
             # Runs on the UI thread, so it reports through _apply_status (which
             # forces the repaint) rather than the engine-thread callback. This
             # is the shared 13-pass pipeline -- it named none of its passes.
+            track_width = cfg.get('track_width') or defaults.TRACK_WIDTH
             delta = compute_plane_copper_cleanup(
                 pcb, names, clearance, grid_step,
                 progress_callback=(lambda c, t, m:
-                                   self._apply_status(f"{m} ({c}/{t})" if t else m)))
+                                   self._apply_status(f"{m} ({c}/{t})" if t else m)),
+                track_width=track_width)
             if delta.is_empty:
                 return
 

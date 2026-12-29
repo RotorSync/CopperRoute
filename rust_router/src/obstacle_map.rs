@@ -12119,6 +12119,500 @@ pub fn merge_vertical_spans_rs<'py>(
 }
 
 
+
+/// Shared internal scanline + per-edge banded distance helper for closed polygons.
+/// Uses exact Python `_scanline_inside_rows` (`xi = (x2-x1)*(py-y1)/dy + x1`,
+/// strict `xi > px`) and exact `_banded_edge_distance_rows` (`dist_sq.sqrt() < clr`).
+#[inline]
+fn poly_first_col_ge(
+    x: f64,
+    gx_lo: i32,
+    nx: usize,
+    grid_step: f64,
+    inv_step: f64,
+    box_x0: f64,
+    box_x1: f64,
+) -> usize {
+    if !x.is_finite() {
+        return if x.is_sign_negative() { 0 } else { nx };
+    }
+    if x <= box_x0 {
+        return 0;
+    }
+    if x > box_x1 {
+        return nx;
+    }
+    let scaled = (x * inv_step).floor();
+    let lo_f = gx_lo as f64;
+    let hi_f = lo_f + (nx as f64);
+    let mut col = if !scaled.is_finite() || scaled <= lo_f {
+        0usize
+    } else if scaled >= hi_f {
+        nx
+    } else {
+        (scaled - lo_f) as usize
+    };
+    while col > 0 && (((gx_lo + (col - 1) as i32) as f64) * grid_step) >= x {
+        col -= 1;
+    }
+    while col < nx && (((gx_lo + col as i32) as f64) * grid_step) < x {
+        col += 1;
+    }
+    col
+}
+
+#[inline]
+fn poly_first_col_gt(
+    x: f64,
+    gx_lo: i32,
+    nx: usize,
+    grid_step: f64,
+    inv_step: f64,
+    box_x0: f64,
+    box_x1: f64,
+) -> usize {
+    let mut col = poly_first_col_ge(x, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+    while col < nx && (((gx_lo + col as i32) as f64) * grid_step) <= x {
+        col += 1;
+    }
+    col
+}
+
+struct PolyEdge2D {
+    x1: f64,
+    y1: f64,
+    y2: f64,
+    dx: f64,
+    dy: f64,
+    len_sq: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+}
+
+fn build_poly_edges(ring: &[(f64, f64)]) -> Vec<PolyEdge2D> {
+    let n = ring.len();
+    let mut edges = Vec::with_capacity(n);
+    for i in 0..n {
+        let (x1, y1) = ring[i];
+        let (x2, y2) = ring[(i + 1) % n];
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        edges.push(PolyEdge2D {
+            x1,
+            y1,
+            y2,
+            dx,
+            dy,
+            len_sq: dx * dx + dy * dy,
+            min_x: x1.min(x2),
+            max_x: x1.max(x2),
+            min_y: y1.min(y2),
+            max_y: y1.max(y2),
+        });
+    }
+    edges
+}
+
+/// OR even-odd interior of `edges` into row-major `inside[ny * nx]` (`gx` fastest).
+fn or_ring_inside_mask(
+    edges: &[PolyEdge2D],
+    gx_lo: i32,
+    gy_lo: i32,
+    nx: usize,
+    ny: usize,
+    grid_step: f64,
+    inv_step: f64,
+    inside: &mut [bool],
+) {
+    if nx == 0 || ny == 0 || edges.is_empty() {
+        return;
+    }
+    let box_x0 = (gx_lo as f64) * grid_step;
+    let box_x1 = ((gx_lo + (nx as i32) - 1) as f64) * grid_step;
+    let box_y0 = (gy_lo as f64) * grid_step;
+    let box_y1 = ((gy_lo + (ny as i32) - 1) as f64) * grid_step;
+    // Only edges whose y-span can cross some py in [box_y0, box_y1] can ever
+    // satisfy `(e.y1 > py) != (e.y2 > py)`.
+    let active: Vec<&PolyEdge2D> = edges
+        .iter()
+        .filter(|e| e.dy != 0.0 && e.min_y <= box_y1 && e.max_y > box_y0)
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let mut x_cross: Vec<f64> = Vec::with_capacity(16);
+    for row in 0..ny {
+        let py = ((gy_lo + row as i32) as f64) * grid_step;
+        x_cross.clear();
+        for e in &active {
+            if (e.y1 > py) != (e.y2 > py) {
+                // Exact expression from _scanline_inside_rows: (x2 - x1) * (py - y1) / dy + x1
+                x_cross.push(e.dx * (py - e.y1) / e.dy + e.x1);
+            }
+        }
+        let nc = x_cross.len();
+        if nc == 0 {
+            continue;
+        }
+        x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+        let row_off = row * nx;
+        // A point px is inside iff count of x_cross strictly > px is ODD.
+        // With sorted crossings c[0] <= c[1] <= ... <= c[nc-1]:
+        // - If nc is odd: px < c[0] has nc (odd) crossings > px -> inside [0 .. first_col_ge(c[0]))
+        // - For pairs (c[k], c[k+1]) where (nc - 1 - k) is odd: c[k] <= px < c[k+1] -> inside!
+        let mut idx = 0usize;
+        if (nc & 1) == 1 {
+            let c_end = poly_first_col_ge(x_cross[0], gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+            if c_end > 0 {
+                inside[row_off..row_off + c_end].fill(true);
+            }
+            idx = 1;
+        }
+        while idx + 1 < nc {
+            let c_lo = poly_first_col_ge(x_cross[idx], gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+            let c_hi = poly_first_col_ge(x_cross[idx + 1], gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+            if c_lo < c_hi {
+                inside[row_off + c_lo..row_off + c_hi].fill(true);
+            }
+            idx += 2;
+        }
+    }
+}
+
+/// Stamp `mask[idx] = true` for every cell within strict `dist < thr` of any edge
+/// in `edges` (matching `_banded_edge_distance_rows` + `dist < clr`).
+/// When `only_where_false` is true, skips cells where `mask[idx]` is already true.
+#[allow(clippy::too_many_arguments)]
+fn stamp_edges_band_mask(
+    edges: &[PolyEdge2D],
+    gx_lo: i32,
+    gy_lo: i32,
+    nx: usize,
+    ny: usize,
+    grid_step: f64,
+    inv_step: f64,
+    thr: f64,
+    mask: &mut [bool],
+) {
+    if nx == 0 || ny == 0 || edges.is_empty() || !(thr > 0.0) {
+        return;
+    }
+    let box_x0 = (gx_lo as f64) * grid_step;
+    let box_x1 = ((gx_lo + (nx as i32) - 1) as f64) * grid_step;
+    let box_y0 = (gy_lo as f64) * grid_step;
+    let box_y1 = ((gy_lo + (ny as i32) - 1) as f64) * grid_step;
+    // Slight pad on bbox query matches _banded_edge_distance_rows(threshold=clr+step)
+    let pad = thr + grid_step;
+    for e in edges {
+        let r0 = poly_first_col_ge(e.min_y - pad, gy_lo, ny, grid_step, inv_step, box_y0, box_y1);
+        let r1 = poly_first_col_gt(e.max_y + pad, gy_lo, ny, grid_step, inv_step, box_y0, box_y1);
+        if r0 >= r1 {
+            continue;
+        }
+        let c0 = poly_first_col_ge(e.min_x - pad, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+        let c1 = poly_first_col_gt(e.max_x + pad, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+        if c0 >= c1 {
+            continue;
+        }
+        let short_seg = e.len_sq < 1e-10;
+        for row in r0..r1 {
+            let py = ((gy_lo + row as i32) as f64) * grid_step;
+            let row_off = row * nx;
+            if short_seg {
+                let ry = py - e.y1;
+                if ry.abs() >= thr {
+                    continue;
+                }
+                let ry2 = ry * ry;
+                for col in c0..c1 {
+                    let idx = row_off + col;
+                    if mask[idx] {
+                        continue;
+                    }
+                    let px = ((gx_lo + col as i32) as f64) * grid_step;
+                    let rx = px - e.x1;
+                    let d2 = rx * rx + ry2;
+                    if d2.sqrt() < thr {
+                        mask[idx] = true;
+                    }
+                }
+            } else {
+                let py_m_y1 = py - e.y1;
+                let py_dy = py_m_y1 * e.dy;
+                for col in c0..c1 {
+                    let idx = row_off + col;
+                    if mask[idx] {
+                        continue;
+                    }
+                    let px = ((gx_lo + col as i32) as f64) * grid_step;
+                    // Exact expression from _banded_edge_distance_rows: divide by len_sq
+                    let t = (((px - e.x1) * e.dx + py_dy) / e.len_sq).clamp(0.0, 1.0);
+                    let cx = e.x1 + t * e.dx;
+                    let cy = e.y1 + t * e.dy;
+                    let rx = px - cx;
+                    let ry = py - cy;
+                    let d2 = rx * rx + ry * ry;
+                    if d2.sqrt() < thr {
+                        mask[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bit-exact Rust kernel for `plane_obstacle_builder._rasterize_cutout_cached` (#24).
+/// Returns `(K, 2) int32` array of `[gx, gy]` cells blocked by a cutout or milled
+/// inner contour (`band_only=True`), or `None` when degenerate/clipped away.
+#[pyfunction]
+#[pyo3(signature = (poly, grid_step, clearance, tie_eps, band_only=false, clip=None))]
+pub fn rasterize_cutout_cells_rs<'py>(
+    py: Python<'py>,
+    poly: Vec<(f64, f64)>,
+    grid_step: f64,
+    clearance: f64,
+    tie_eps: f64,
+    band_only: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> PyResult<Option<Bound<'py, PyArray2<i32>>>> {
+    if poly.len() < 3 {
+        return Ok(None);
+    }
+    if !(grid_step.is_finite() && grid_step > 0.0 && clearance.is_finite() && tie_eps.is_finite()) {
+        return Err(PyValueError::new_err(
+            "rasterize_cutout_cells_rs: non-finite scalar parameter",
+        ));
+    }
+    let inv_step = 1.0 / grid_step;
+    if !inv_step.is_finite() {
+        return Err(PyValueError::new_err("rasterize_cutout_cells_rs: inv_step overflow"));
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &poly {
+        if !(x.is_finite() && y.is_finite()) {
+            return Err(PyValueError::new_err(
+                "rasterize_cutout_cells_rs: non-finite polygon vertex",
+            ));
+        }
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    // Match `_rasterize_polygon_box(cutout, coord, clearance, clip_bounds)` margin = clearance
+    let mut cmin_x = min_x - clearance;
+    let mut cmax_x = max_x + clearance;
+    let mut cmin_y = min_y - clearance;
+    let mut cmax_y = max_y + clearance;
+    if let Some((cx0, cy0, cx1, cy1)) = clip {
+        if !(cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite()) {
+            return Err(PyValueError::new_err("rasterize_cutout_cells_rs: non-finite clip"));
+        }
+        if cx0 > cmin_x { cmin_x = cx0; }
+        if cy0 > cmin_y { cmin_y = cy0; }
+        if cx1 < cmax_x { cmax_x = cx1; }
+        if cy1 < cmax_y { cmax_y = cy1; }
+        if cmin_x > cmax_x || cmin_y > cmax_y {
+            return Ok(None);
+        }
+    }
+    let gx_lo_f = (cmin_x * inv_step).round_ties_even();
+    let gx_hi_f = (cmax_x * inv_step).round_ties_even();
+    let gy_lo_f = (cmin_y * inv_step).round_ties_even();
+    let gy_hi_f = (cmax_y * inv_step).round_ties_even();
+    if !(gx_lo_f.is_finite() && gx_hi_f.is_finite() && gy_lo_f.is_finite() && gy_hi_f.is_finite())
+        || gx_lo_f < (i32::MIN / 2) as f64 || gx_hi_f > (i32::MAX / 2) as f64
+        || gy_lo_f < (i32::MIN / 2) as f64 || gy_hi_f > (i32::MAX / 2) as f64
+    {
+        return Err(PyValueError::new_err("rasterize_cutout_cells_rs: grid coord overflow"));
+    }
+    let gx_lo = gx_lo_f as i32;
+    let gx_hi = gx_hi_f as i32;
+    let gy_lo = gy_lo_f as i32;
+    let gy_hi = gy_hi_f as i32;
+    if gx_hi < gx_lo || gy_hi < gy_lo {
+        return Ok(None);
+    }
+    let nx = (gx_hi as i64 - gx_lo as i64 + 1) as usize;
+    let ny = (gy_hi as i64 - gy_lo as i64 + 1) as usize;
+    let total = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("rasterize_cutout_cells_rs: cell count overflow"))?;
+    if total > 100_000_000 {
+        return Err(pyo3::exceptions::PyMemoryError::new_err(
+            "rasterize_cutout_cells_rs: cell count exceeds limit",
+        ));
+    }
+
+    let edges = build_poly_edges(&poly);
+    let mut mask = vec![false; total];
+    if !band_only {
+        or_ring_inside_mask(&edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, &mut mask);
+    }
+    let thr = clearance - tie_eps;
+    if thr > 0.0 {
+        stamp_edges_band_mask(&edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, thr, &mut mask);
+    }
+
+    let count = mask.iter().filter(|&&b| b).count();
+    let mut flat = Vec::with_capacity(count * 2);
+    for row in 0..ny {
+        let gy = gy_lo + row as i32;
+        let row_sl = &mask[row * nx..(row + 1) * nx];
+        for (col, &b) in row_sl.iter().enumerate() {
+            if b {
+                flat.push(gx_lo + col as i32);
+                flat.push(gy);
+            }
+        }
+    }
+    let arr = numpy::ndarray::Array2::from_shape_vec((count, 2), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Some(arr.into_pyarray(py)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_board_edge_mask_core(
+    rings: &[Vec<(f64, f64)>],
+    gmin_x: i32,
+    gmin_y: i32,
+    gmax_x: i32,
+    gmax_y: i32,
+    grid_margin: i32,
+    grid_step: f64,
+    edge_clearance: f64,
+    tie_eps: f64,
+) -> Result<(i32, i32, usize, usize, Vec<bool>), &'static str> {
+    if !(grid_step.is_finite() && grid_step > 0.0 && edge_clearance.is_finite() && tie_eps.is_finite()) {
+        return Err("board_edge_cell_mask_rs: non-finite scalar parameter");
+    }
+    if grid_margin < 0 {
+        return Err("board_edge_cell_mask_rs: negative grid_margin");
+    }
+    let inv_step = 1.0 / grid_step;
+    if !inv_step.is_finite() {
+        return Err("board_edge_cell_mask_rs: inv_step overflow");
+    }
+    let gx_lo = gmin_x.checked_sub(grid_margin).ok_or("board_edge_cell_mask_rs: gx_lo overflow")?;
+    let gx_hi = gmax_x.checked_add(grid_margin).ok_or("board_edge_cell_mask_rs: gx_hi overflow")?;
+    let gy_lo = gmin_y.checked_sub(grid_margin).ok_or("board_edge_cell_mask_rs: gy_lo overflow")?;
+    let gy_hi = gmax_y.checked_add(grid_margin).ok_or("board_edge_cell_mask_rs: gy_hi overflow")?;
+    if gx_hi < gx_lo || gy_hi < gy_lo {
+        return Ok((gx_lo, gy_lo, 0, 0, Vec::new()));
+    }
+    let nx = (gx_hi as i64 - gx_lo as i64 + 1) as usize;
+    let ny = (gy_hi as i64 - gy_lo as i64 + 1) as usize;
+    let total = nx.checked_mul(ny).ok_or("board_edge_cell_mask_rs: cell count overflow")?;
+    if total > 100_000_000 {
+        return Err("MEMORY_LIMIT: board_edge_cell_mask_rs: cell count exceeds limit");
+    }
+
+    let mut all_edges: Vec<PolyEdge2D> = Vec::new();
+    let mut inside = vec![false; total];
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        for &(x, y) in ring {
+            if !(x.is_finite() && y.is_finite()) {
+                return Err("board_edge_cell_mask_rs: non-finite outline vertex");
+            }
+        }
+        let edges = build_poly_edges(ring);
+        or_ring_inside_mask(&edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, &mut inside);
+        all_edges.extend(edges);
+    }
+
+    // Invert in-place: outside any ring -> blocked (true); inside -> initially false,
+    // then inside cells within edge_clearance - tie_eps of any edge become blocked (true).
+    for b in &mut inside {
+        *b = !*b;
+    }
+    let mut mask = inside;
+    let thr = edge_clearance - tie_eps;
+    if thr > 0.0 && !all_edges.is_empty() {
+        stamp_edges_band_mask(&all_edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, thr, &mut mask);
+    }
+    Ok((gx_lo, gy_lo, nx, ny, mask))
+}
+
+/// Bit-exact Rust twin of `plane_obstacle_builder._board_edge_cell_mask` (#24).
+/// Returns a flat 1D bool array in `(ny, nx)` row-major order (`gx` fastest).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn board_edge_cell_mask_rs<'py>(
+    py: Python<'py>,
+    rings: Vec<Vec<(f64, f64)>>,
+    gmin_x: i32,
+    gmin_y: i32,
+    gmax_x: i32,
+    gmax_y: i32,
+    grid_margin: i32,
+    grid_step: f64,
+    edge_clearance: f64,
+    tie_eps: f64,
+) -> PyResult<Bound<'py, numpy::PyArray1<bool>>> {
+    let (_gx_lo, _gy_lo, _nx, _ny, mask) = compute_board_edge_mask_core(
+        &rings, gmin_x, gmin_y, gmax_x, gmax_y, grid_margin, grid_step, edge_clearance, tie_eps,
+    )
+    .map_err(|msg| {
+        if msg.starts_with("MEMORY_LIMIT:") {
+            pyo3::exceptions::PyMemoryError::new_err(msg)
+        } else {
+            PyValueError::new_err(msg)
+        }
+    })?;
+    Ok(numpy::PyArray1::from_vec(py, mask))
+}
+
+/// Bit-exact Rust helper returning `(K, 2) int32` blocked `[gx, gy]` cells for a
+/// polygon board outline (eliminates 96 MB meshgrid allocation in `_add_board_edge_via_obstacles`).
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn board_edge_blocked_cells_rs<'py>(
+    py: Python<'py>,
+    rings: Vec<Vec<(f64, f64)>>,
+    gmin_x: i32,
+    gmin_y: i32,
+    gmax_x: i32,
+    gmax_y: i32,
+    grid_margin: i32,
+    grid_step: f64,
+    edge_clearance: f64,
+    tie_eps: f64,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let (gx_lo, gy_lo, nx, ny, mask) = compute_board_edge_mask_core(
+        &rings, gmin_x, gmin_y, gmax_x, gmax_y, grid_margin, grid_step, edge_clearance, tie_eps,
+    )
+    .map_err(|msg| {
+        if msg.starts_with("MEMORY_LIMIT:") {
+            pyo3::exceptions::PyMemoryError::new_err(msg)
+        } else {
+            PyValueError::new_err(msg)
+        }
+    })?;
+    let count = mask.iter().filter(|&&b| b).count();
+    let mut flat = Vec::with_capacity(count * 2);
+    for row in 0..ny {
+        let gy = gy_lo + row as i32;
+        let row_sl = &mask[row * nx..(row + 1) * nx];
+        for (col, &b) in row_sl.iter().enumerate() {
+            if b {
+                flat.push(gx_lo + col as i32);
+                flat.push(gy);
+            }
+        }
+    }
+    let arr = numpy::ndarray::Array2::from_shape_vec((count, 2), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
 #[cfg(test)]
 mod wave12_tests {
     use super::*;
@@ -12198,5 +12692,47 @@ mod wave12_tests {
         ).unwrap();
         assert_eq!(ts_out.len(), 5);
         assert_eq!(vs_out.len(), 5);
+    }
+
+    #[test]
+    fn test_issue24_cutout_and_board_edge_mask_cores() {
+        // L-shaped concave polygon (non-convex, tests even-odd scanline + banded edge dist)
+        let l_ring = vec![
+            (0.0, 0.0), (4.0, 0.0), (4.0, 2.0),
+            (2.0, 2.0), (2.0, 4.0), (0.0, 4.0),
+        ];
+        let (gx_lo, gy_lo, nx, ny, mask) = compute_board_edge_mask_core(
+            &[l_ring.clone()], 0, 0, 16, 16, 2, 0.25, 0.5, 1e-6,
+        ).unwrap();
+        assert_eq!((gx_lo, gy_lo, nx, ny), (-2, -2, 21, 21));
+        let at = |gx: i32, gy: i32| mask[((gy - gy_lo) as usize) * nx + ((gx - gx_lo) as usize)];
+        // Deep interior of L bottom-left (1.0, 1.0) -> (4, 4): dist to all edges is 1.0 >= 0.5 -> OPEN
+        assert!(!at(4, 4), "deep interior (1,1) should be open");
+        // Concave cutout quadrant (3.0, 3.0) -> (12, 12): outside L -> BLOCKED
+        assert!(at(12, 12), "concave exterior (3,3) should be blocked");
+        // Inside near edge (0.25, 1.0) -> (1, 4): dist = 0.25 < 0.5 -> BLOCKED
+        assert!(at(1, 4), "inside near edge should be blocked");
+        // Exact boundary tie at (0.5, 1.0) -> (2, 4): dist = 0.5 >= 0.5 - 1e-6 -> OPEN
+        assert!(!at(2, 4), "exact clearance tie should stay open");
+        // Outside margin (-0.5, -0.5) -> (-2, -2): outside -> BLOCKED
+        assert!(at(-2, -2), "outside margin should be blocked");
+
+        // Multi-ring board outline: second island at (6..8, 0..2)
+        let island2 = vec![(6.0, 0.0), (8.0, 0.0), (8.0, 2.0), (6.0, 2.0)];
+        let (gx_lo2, gy_lo2, nx2, _ny2, mask2) = compute_board_edge_mask_core(
+            &[l_ring, island2], 0, 0, 32, 16, 1, 0.25, 0.25, 1e-6,
+        ).unwrap();
+        let at2 = |gx: i32, gy: i32| mask2[((gy - gy_lo2) as usize) * nx2 + ((gx - gx_lo2) as usize)];
+        // Center of island2 (7.0, 1.0) -> (28, 4): dist = 1.0 >= 0.25 -> OPEN
+        assert!(!at2(28, 4), "second ring interior should be open");
+        // Gap between islands (5.0, 1.0) -> (20, 4): outside both -> BLOCKED
+        assert!(at2(20, 4), "gap between rings should be blocked");
+
+        // Invalid parameters rejected cleanly
+        assert!(compute_board_edge_mask_core(&[], 0, 0, 4, 4, -1, 0.25, 0.25, 1e-6).is_err());
+        assert!(compute_board_edge_mask_core(&[], 0, 0, 4, 4, 0, 0.0, 0.25, 1e-6).is_err());
+        assert!(compute_board_edge_mask_core(
+            &[vec![(f64::NAN, 0.0), (1.0, 0.0), (0.0, 1.0)]], 0, 0, 4, 4, 0, 0.25, 0.25, 1e-6
+        ).is_err());
     }
 }
