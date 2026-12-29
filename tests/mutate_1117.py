@@ -162,18 +162,19 @@ ROWS = [
      "        if False and not (",
      (SWAP,), 'KILLED'),
     ('swap-ignores-the-first-parts-claim', 'q',
-     "                _declared_admits(self.declared_rotations.get(ra), pb.rot,\n"
-     "                                 pa.rot)",
+     "                _declared_admits(self.declared_rotations.get(ra), ta, pa.rot)",
      "                True",
      (SWAP,), 'KILLED'),
     ('swap-ignores-the-second-parts-claim', 'q',
-     "                and _declared_admits(self.declared_rotations.get(rb), pa.rot,\n"
+     "                and _declared_admits(self.declared_rotations.get(rb), tb,\n"
      "                                     pb.rot)):",
      "                and True):",
      (SWAP,), 'KILLED'),
     ('swap-gate-armed-only-by-zones', 'q',
-     "                             or state.declared_rotations)",
-     "                             or False)",
+     "                                 or state.declared_rotations)\n"
+     "                                    and not state.swap_intent_ok(ra, rb)):",
+     "                                 or False)\n"
+     "                                    and not state.swap_intent_ok(ra, rb)):",
      (OPTIMIZE,), 'KILLED'),
     ('angle-neutral-swap-refused', 'q',
      "    if current is not None and _same_angle(rot, current):",

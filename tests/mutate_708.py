@@ -177,10 +177,10 @@ ROWS = [
     # ---- the group-move probe -----------------------------------------
     ('the-group-probe-goes-back-to-the-absolute-pose', 'q',
      "                if math.hypot(p.x + sdx - p.seed_x,\n"
-     "                              p.y + sdy - p.seed_y) > max_disp + 1e-9:",
+     "                              p.y + sdy - p.seed_y) > _slim + 1e-9:",
      "                if math.hypot(snap_to_grid(p.x + sdx, lattice) - p.seed_x,\n"
      "                              snap_to_grid(p.y + sdy, lattice)\n"
-     "                              - p.seed_y) > max_disp + 1e-9:",
+     "                              - p.seed_y) > _slim + 1e-9:",
      (T_SNAP,), 'KILLED'),
 
     ('the-group-offset-snaps-the-absolute-pose', 'q',

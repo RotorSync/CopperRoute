@@ -150,7 +150,9 @@ ROWS = [
      "                            pass",
      (T1206,), 'KILLED'),
     ('the-nudge-fills-bounds-only', 'quench',
+     "                # an angle read its drilled pads at rot 0.\n"
      "                part.ensure_rotation(rot)",
+     "                # an angle read its drilled pads at rot 0.\n"
      "                if rot not in part.bounds_by_rot:\n"
      "                    part.bounds_by_rot[rot] = _rotate_local_bounds(*part.bounds_by_rot[0.0], rot)",
      (T1206,), 'KILLED'),
@@ -168,7 +170,9 @@ ROWS = [
      "                            p_dst.ensure_rotation(0.0)",
      (T1206,), 'KILLED'),
     ('the-nudge-ensures-rot-0', 'quench',
+     "                # an angle read its drilled pads at rot 0.\n"
      "                part.ensure_rotation(rot)",
+     "                # an angle read its drilled pads at rot 0.\n"
      "                part.ensure_rotation(0.0)",
      (T1206,), 'KILLED'),
 ]

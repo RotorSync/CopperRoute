@@ -489,12 +489,11 @@ def perturb_swaps(state, blocks: Dict[str, Sequence[str]], rng: random.Random,
         # their slot orientations (respecting any declared rotation claims).
         rot_pairs = [(pa.rot, pb.rot)]
         if abs((pa.rot - pb.rot + 180.0) % 360.0 - 180.0) > 1e-6:
+            from .quench import _declared_admits
             admits_a = (declared is None or a not in declared
-                        or any(abs((pb.rot - r + 180.0) % 360.0 - 180.0) < 1e-6
-                               for r in declared[a]))
+                        or _declared_admits(declared[a], pb.rot, pa.rot))
             admits_b = (declared is None or b not in declared
-                        or any(abs((pa.rot - r + 180.0) % 360.0 - 180.0) < 1e-6
-                               for r in declared[b]))
+                        or _declared_admits(declared[b], pa.rot, pb.rot))
             if admits_a and admits_b:
                 rot_pairs.append((pb.rot, pa.rot))
 
@@ -784,6 +783,7 @@ def _quench_metrics(m: Dict) -> Dict:
             # Pad+drill layer tallies (AABB gate currency; absent -> 0 when
             # the layer is off, keeping old-metric candidates comparable).
             'pad_conflict_pairs': leg.get('pad_conflict_pairs', 0),
+            'pad_intersection_pairs': leg.get('pad_intersection_pairs', 0),
             'pad_shortfall': leg.get('pad_shortfall', 0.0),
             'hole_shortfall': leg.get('hole_shortfall', 0.0),
             # #1031: parts with an ILLEGAL pad in a rule-area keep-out band.

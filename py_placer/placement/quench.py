@@ -575,9 +575,12 @@ def _airwires_for_points(points: List[Tuple[float, float]], net_id: int):
             for i, j, _ in edges]
 
 
+_EMPTY_AW = np.zeros((0, 5), dtype=float)
+
+
 def _aw_array(airwires) -> np.ndarray:
     if not airwires:
-        return np.zeros((0, 5))
+        return _EMPTY_AW
     return np.asarray(airwires, dtype=float)
 
 
@@ -2884,57 +2887,40 @@ class QuenchState:
             skip_containers = (ref in self.container_refs)
             c_refs = self.container_refs
             r0, r1, r2, r3 = rect
-            if nb_refs is not None:
-                for other_ref in nb_refs:
+            _has_nb = nb_refs is not None
+            for _item in (nb_refs if _has_nb else self._sweep_others(rects, clr)):
+                if _has_nb:
+                    other_ref = _item
                     if other_ref == ref or (exclude and other_ref in exclude):
                         continue
                     if skip_containers or other_ref in c_refs:
                         continue    # run-6: container = frame, not body
                     other = parts[other_ref]
-                    if tht or other.has_tht:
-                        gap = part.gap_to(other, rects)
-                        if gap is not None and gap < clr:
-                            legal = False
-                            if self._why is not None:
-                                self._veto('courtyard', other_ref, path='tht')
-                            break
-                        continue
-                    if other.side != p_side:
-                        continue
-                    r = other.live_rect()
-                    if (r2 + clr <= r[0] or r[2] + clr <= r0
-                            or r3 + clr <= r[1] or r[3] + clr <= r1):
-                        continue                    # provably clear
-                    if rect_gap(rect, r) < clr:
-                        legal = False
-                        if self._why is not None:
-                            self._veto('courtyard', other_ref, path='smd')
-                        break
-            else:
-                for other_ref, other in self._sweep_others(rects, clr):
+                else:
+                    other_ref, other = _item
                     if other_ref == ref or (exclude and other_ref in exclude):
                         continue
                     if skip_containers or other_ref in c_refs:
                         continue    # run-6: container = frame, not body
-                    if tht or other.has_tht:
-                        gap = part.gap_to(other, rects)
-                        if gap is not None and gap < clr:
-                            legal = False
-                            if self._why is not None:
-                                self._veto('courtyard', other_ref, path='tht')
-                            break
-                        continue
-                    if other.side != p_side:
-                        continue
-                    r = other.live_rect()
-                    if (r2 + clr <= r[0] or r[2] + clr <= r0
-                            or r3 + clr <= r[1] or r[3] + clr <= r1):
-                        continue                    # provably clear
-                    if rect_gap(rect, r) < clr:
+                if tht or other.has_tht:
+                    gap = part.gap_to(other, rects)
+                    if gap is not None and gap < clr:
                         legal = False
                         if self._why is not None:
-                            self._veto('courtyard', other_ref, path='smd')
+                            self._veto('courtyard', other_ref, path='tht')
                         break
+                    continue
+                if other.side != p_side:
+                    continue
+                r = other.live_rect()
+                if (r2 + clr <= r[0] or r[2] + clr <= r0
+                        or r3 + clr <= r[1] or r[3] + clr <= r1):
+                    continue                    # provably clear
+                if rect_gap(rect, r) < clr:
+                    legal = False
+                    if self._why is not None:
+                        self._veto('courtyard', other_ref, path='smd')
+                    break
         if legal and self.pin_frame_refs:
             # #1212: a pin frame's PINS. Its rect is skipped above (a frame,
             # not a body), so without this a part was seated on a Teensy pin
@@ -3424,6 +3410,8 @@ class QuenchState:
             return False
         if cur.pad_overlap and not base.pad_overlap:
             return False
+        if cur.stack and not base.stack:
+            return False
         # #1266: pads on the other part's graphic copper, on their own licence
         if cur.gpad > base.gpad + EPS_IMPROVE or (cur.gstack
                                                   and not base.gstack):
@@ -3560,7 +3548,7 @@ class QuenchState:
         return float(np.sum(lengths))
 
     def nets_cost(self, net_airwires_subset: Dict[int, List],
-                  other_airwires: np.ndarray):
+                  other_airwires: np.ndarray, *, cost_only: bool = False):
         """Length + crossing cost of the given nets' airwires, counting
         crossings against `other_airwires` and among themselves.
 
@@ -3572,9 +3560,13 @@ class QuenchState:
         for lst in net_airwires_subset.values():
             own.extend(lst)
         own_arr = _aw_array(own)
-        length = self._weighted_length(own_arr)
-        n_out, w_out = _count_crossings_np(own_arr, other_airwires, self._net_w)
-        n_in, w_in = _count_crossings_within(own_arr, self._net_w)
+        length = self._weighted_length(own_arr) if (not cost_only or self.length_weight != 0.0) else 0.0
+        if cost_only and self.crossing_penalty == 0.0:
+            n_out = n_in = 0
+            w_out = w_in = 0.0
+        else:
+            n_out, w_out = _count_crossings_np(own_arr, other_airwires, self._net_w)
+            n_in, w_in = _count_crossings_within(own_arr, self._net_w)
         cost = (self.length_weight * length
                 + self.crossing_penalty * (w_out + w_in))
         if self._corridor_boxes:
@@ -4194,6 +4186,15 @@ class QuenchState:
         # that union is exactly {seed angle + 90k} over every movable part of
         # the group, which is the closure of what a swap can hand over and a
         # nudge can then rotate within.
+        # Materialize declared rotations BEFORE building neighbor lists so
+        # non-orthogonal declared angles (e.g. 45 deg) are covered by the
+        # pruning envelope and group rotation union.
+        for ref, p in self.parts.items():
+            if not p.locked:
+                decl = self.declared_rotations.get(ref)
+                if decl is not None:
+                    for dr in _candidate_rotations(p, True, decl):
+                        p.ensure_rotation(dr % 360)
         group_rots: Dict[str, set] = {}
         for p in self.parts.values():
             if not p.locked:
@@ -4230,6 +4231,10 @@ class QuenchState:
                 box = (lr if tr is None else
                        (min(lr[0], tr[0]), min(lr[1], tr[1]),
                         max(lr[2], tr[2]), max(lr[3], tr[3])))
+                fb = self.fab_rect(ref, p.x, p.y, p.rot)
+                if fb is not None:
+                    box = (min(box[0], fb[0]), min(box[1], fb[1]),
+                           max(box[2], fb[2]), max(box[3], fb[3]))
                 if self.legality_ctx is not None:
                     pp = self.legality_ctx.parts.get(ref)
                     pe = pp.extent(p.x, p.y, p.rot) if pp is not None else None
@@ -4254,6 +4259,10 @@ class QuenchState:
                     boxes += [p.tht_by_rot[r] if r in p.tht_by_rot
                               else _rotate_local_bounds(*p.tht_by_rot[0.0], r)
                               for r in group_rots[p.footprint_name]]
+                for r in group_rots[p.footprint_name]:
+                    fb = self.fab_rect(ref, 0.0, 0.0, r)
+                    if fb is not None:
+                        boxes.append(fb)
                 boxes += _pad_ext_boxes(ref, group_rots[p.footprint_name])
                 u0 = min(b[0] for b in boxes)
                 u1 = min(b[1] for b in boxes)
@@ -4274,10 +4283,16 @@ class QuenchState:
                 if self.legality_ctx is not None:
                     pa = self.legality_ctx.parts.get(ref)
                     pb = self.legality_ctx.parts.get(oref)
-                    if pa is not None and pa.max_floor > reach:
-                        reach = pa.max_floor
-                    if pb is not None and pb.max_floor > reach:
-                        reach = pb.max_floor
+                    if pa is not None:
+                        if pa.max_floor > reach:
+                            reach = pa.max_floor
+                        if pa.hole_reach > reach:
+                            reach = pa.hole_reach
+                    if pb is not None:
+                        if pb.max_floor > reach:
+                            reach = pb.max_floor
+                        if pb.hole_reach > reach:
+                            reach = pb.hole_reach
                 m = ba + bb + max(reach,
                                   p.halo + self.parts[oref].halo) + 1e-9
                 if (ra[2] + m >= rb[0] and rb[2] + m >= ra[0]
@@ -4605,7 +4620,8 @@ def _tether_over_limit(state) -> Dict[str, int]:
     return out
 
 
-def _group_offsets(state, refs, max_disp: float, step: float, lattice: float):
+def _group_offsets(state, refs, max_disp: float, step: float, lattice: float,
+                   seed_limit: Optional[float] = None):
     """Rigid (dx, dy) offsets a whole block may take (#459).
 
     The block translates as one body, so a single offset applies to every
@@ -4652,11 +4668,12 @@ def _group_offsets(state, refs, max_disp: float, step: float, lattice: float):
             # -- was tested against a pose the block never takes. The gap was
             # under 0.07mm at the raster and is under a lattice step now, but
             # it was always the wrong quantity.
+            _slim = max_disp if seed_limit is None else seed_limit
             ok = True
             for ref in refs:
                 p = state.parts[ref]
                 if math.hypot(p.x + sdx - p.seed_x,
-                              p.y + sdy - p.seed_y) > max_disp + 1e-9:
+                              p.y + sdy - p.seed_y) > _slim + 1e-9:
                     ok = False
                     break
             if not ok:
@@ -5102,6 +5119,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
     array_order = {f"array:{a.get('name')}": set(a.get('order_refs') or ())
                    for a in (intent_gate or {}).get('arrays') or ()}
     swaps_skipped_rigid_total = 0
+    last_pass_stats = None
     if state._tether_active:
         _rules = sorted({t.rule for t in state._tether_terms})
         print(f"Tethers (#1043): {len(state._tether_terms)} term(s) held "
@@ -5139,7 +5157,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
             involved = set()
             for r in refs:
                 involved.update(state.parts[r].nets)
-            other_aw = state.airwires_excluding(involved)
+            other_aw = (state.airwires_excluding(involved)
+                        if state.crossing_penalty != 0.0 else _EMPTY_AW)
             member_set = set(refs)
 
             def eval_group(ddx, ddy):
@@ -5148,7 +5167,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                     state.parts[r].rot) for r in refs}
                 subset = {n: state._build_net_airwires(n, overrides=ov)
                           for n in sorted(involved)}
-                net_cost, _ = state.nets_cost(subset, other_aw)
+                net_cost, _ = state.nets_cost(subset, other_aw, cost_only=True)
                 # Intra-group geometry is invariant under a rigid translate, so
                 # excluding those pairs both avoids double-counting each internal
                 # halo pair and keeps the term comparable across candidates.
@@ -5197,7 +5216,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
                 continue            # #1052: a rigid member moves with its group
             part = state.parts[ref]
             involved = set(part.nets)
-            other_aw = state.airwires_excluding(involved)
+            other_aw = (state.airwires_excluding(involved)
+                        if state.crossing_penalty != 0.0 else _EMPTY_AW)
             # Precompute stationary partner pad points per net once per part,
             # split into (before_ref, after_ref) in sorted net_refs order so
             # MST point ordering is bit-identical to _net_points().
@@ -5241,7 +5261,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                         else:
                             _pts = (_pre + _post) if _post else _pre
                         subset[_nid] = _airwires_for_points(_pts, _nid)
-                net_cost, _ = state.nets_cost(subset, other_aw)
+                net_cost, _ = state.nets_cost(subset, other_aw, cost_only=True)
                 geo_cost = state.part_geometry_cost(ref, x, y, rot)
                 return net_cost + geo_cost
 
@@ -5268,8 +5288,14 @@ def quench(pcb_data: PCBData, pcb_file: str,
                     if not state.candidate_valid(ref, cx, cy, rot):
                         continue
                     c = eval_at(cx, cy, rot)
-                    if c < best[0] - EPS_IMPROVE:
-                        best = (c, cx, cy, rot)
+                    if c >= best[0] - EPS_IMPROVE:
+                        continue
+                    if min_gain_per_mm > 0.0:
+                        _md = math.hypot(cx - part.x, cy - part.y)
+                        _rc = 0.5 if rot != part.rot else 0.0
+                        if current_cost - c <= EPS_IMPROVE + min_gain_per_mm * (_md + _rc):
+                            continue
+                    best = (c, cx, cy, rot)
 
             moved_dist = math.hypot(best[1] - part.x, best[2] - part.y)
             rot_charge = 0.5 if best[3] != part.rot else 0.0
@@ -5348,7 +5374,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
                         for p_dst, inherited in ((pa, pb.rot % 360), (pb, pa.rot % 360)):
                             p_dst.ensure_rotation(inherited)
                         involved = set(pa.nets) | set(pb.nets)
-                        other_aw = state.airwires_excluding(involved)
+                        other_aw = (state.airwires_excluding(involved)
+                                    if state.crossing_penalty != 0.0 else _EMPTY_AW)
 
                         def eval_pair(ax, ay, arot, bx, by, brot):
                             # Two-part override through the shared helper. This
@@ -5362,7 +5389,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                                   rb: pb.pad_globals(bx, by, brot)}
                             subset = {n: state._build_net_airwires(n, overrides=ov)
                                       for n in sorted(involved)}
-                            net_cost, _ = state.nets_cost(subset, other_aw)
+                            net_cost, _ = state.nets_cost(subset, other_aw, cost_only=True)
                             geo = (state.part_geometry_cost(ra, ax, ay, arot,
                                                             exclude={rb})
                                    + state.part_geometry_cost(rb, bx, by, brot,
@@ -5497,6 +5524,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                                    step, lattice) if (held or released)             else False
 
         stats = state.total_cost()
+        last_pass_stats = stats
         group_note = f" blocks={group_moves}" if group_moves else ""
         swap_note = (f" swap-capped={swaps_skipped}"
                      if verbose and swaps_skipped else "")
@@ -5523,6 +5551,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
 
     # --- optional coarse-to-fine local refinement stage ---
     refine_info = None
+    refine_changed = False
     if (not stopped and fine_step is not None
             and fine_step > 0.0 and fine_step < step - 1e-9):
         fine_lattice = lattice if lattice <= fine_step + 1e-9 else grid_step
@@ -5546,7 +5575,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
                 involved_g: Set[int] = set()
                 for ref in refs:
                     involved_g.update(state.parts[ref].nets)
-                other_aw_g = state.airwires_excluding(involved_g)
+                other_aw_g = (state.airwires_excluding(involved_g)
+                              if state.crossing_penalty != 0.0 else _EMPTY_AW)
                 ref_set = set(refs)
 
                 def eval_group_fine(ddx, ddy):
@@ -5557,7 +5587,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                           for r in refs}
                     subset = {n: state._build_net_airwires(n, overrides=ov)
                               for n in sorted(involved_g)}
-                    net_cost, _ = state.nets_cost(subset, other_aw_g)
+                    net_cost, _ = state.nets_cost(subset, other_aw_g, cost_only=True)
                     geo = sum(state.part_geometry_cost(
                                   r, state.parts[r].x + ddx,
                                   state.parts[r].y + ddy,
@@ -5568,24 +5598,28 @@ def quench(pcb_data: PCBData, pcb_file: str,
                 base_cost = eval_group_fine(0.0, 0.0)
                 best_g = (base_cost, 0.0, 0.0)
                 for ddx, ddy in _group_offsets(state, refs, local_radius,
-                                               fine_step, fine_lattice):
-                    if any(math.hypot(state.parts[r].x + ddx - state.parts[r].seed_x,
-                                      state.parts[r].y + ddy - state.parts[r].seed_y)
-                           > max_displacement + 1e-9 for r in refs):
-                        continue
+                                               fine_step, fine_lattice,
+                                               seed_limit=max_displacement):
                     if not state.group_move_valid(refs, ddx, ddy):
                         continue
                     c = eval_group_fine(ddx, ddy)
-                    if c < best_g[0] - EPS_IMPROVE:
-                        best_g = (c, ddx, ddy)
+                    if c >= best_g[0] - EPS_IMPROVE:
+                        continue
+                    if min_gain_per_mm > 0.0:
+                        if base_cost - c <= EPS_IMPROVE + min_gain_per_mm * math.hypot(ddx, ddy):
+                            continue
+                    best_g = (c, ddx, ddy)
                 if (base_cost - best_g[0] > EPS_IMPROVE
                         + min_gain_per_mm * math.hypot(best_g[1], best_g[2])
                         and (best_g[1], best_g[2]) != (0.0, 0.0)):
                     fimproved += base_cost - best_g[0]
                     fmoves += 1
+                    refine_changed = True
                     moved_as_block[name] = moved_as_block.get(name, 0) + 1
                     state.apply_group_move(refs, best_g[1], best_g[2])
             if stopped:
+                fine_moves_total += fmoves
+                fine_gain_total += fimproved
                 break
             # Single-part local fine nudge + rotate
             for _mi, ref in enumerate(movable):
@@ -5596,7 +5630,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
                     continue
                 part = state.parts[ref]
                 involved = set(part.nets)
-                other_aw = state.airwires_excluding(involved)
+                other_aw = (state.airwires_excluding(involved)
+                            if state.crossing_penalty != 0.0 else _EMPTY_AW)
                 _static_net_pts = {}
                 for _nid in involved:
                     _pre, _post = [], []
@@ -5637,7 +5672,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                             else:
                                 _pts = (_pre + _post) if _post else _pre
                             subset[_nid] = _airwires_for_points(_pts, _nid)
-                    net_cost, _ = state.nets_cost(subset, other_aw)
+                    net_cost, _ = state.nets_cost(subset, other_aw, cost_only=True)
                     geo_cost = state.part_geometry_cost(ref, x, y, rot)
                     return net_cost + geo_cost
 
@@ -5657,8 +5692,14 @@ def quench(pcb_data: PCBData, pcb_file: str,
                         if not state.candidate_valid(ref, cx, cy, rot):
                             continue
                         c = eval_at_fine(cx, cy, rot)
-                        if c < best_f[0] - EPS_IMPROVE:
-                            best_f = (c, cx, cy, rot)
+                        if c >= best_f[0] - EPS_IMPROVE:
+                            continue
+                        if min_gain_per_mm > 0.0:
+                            _md_f = math.hypot(cx - part.x, cy - part.y)
+                            _rc_f = 0.5 if rot != part.rot else 0.0
+                            if current_cost - c <= EPS_IMPROVE + min_gain_per_mm * (_md_f + _rc_f):
+                                continue
+                        best_f = (c, cx, cy, rot)
 
                 moved_dist = math.hypot(best_f[1] - part.x, best_f[2] - part.y)
                 rot_charge = 0.5 if best_f[3] != part.rot else 0.0
@@ -5667,6 +5708,7 @@ def quench(pcb_data: PCBData, pcb_file: str,
                     gain = current_cost - best_f[0]
                     fimproved += gain
                     fmoves += 1
+                    refine_changed = True
                     state.apply_move(ref, best_f[1], best_f[2], best_f[3])
             fine_moves_total += fmoves
             fine_gain_total += fimproved
@@ -5686,7 +5728,9 @@ def quench(pcb_data: PCBData, pcb_file: str,
             'gain': round(fine_gain_total, 4),
         }
 
-    after = state.total_cost()
+    after = (last_pass_stats
+             if last_pass_stats is not None and not refine_changed
+             else state.total_cost())
     print(f"Quench complete: length {before['length']:.1f} -> {after['length']:.1f}mm, "
           f"crossings {before['crossings']} -> {after['crossings']}, "
           f"hpwl {before['hpwl']:.1f} -> {after['hpwl']:.1f}mm, "

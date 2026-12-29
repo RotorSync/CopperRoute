@@ -620,9 +620,13 @@ def _inside(rect, box, tol=1e-3) -> bool:
 def pads_beneath(fp, boxes):
     """The package box (of `boxes`) the part's copper pads all lie within --
     the BGA it is BENEATH -- else None."""
-    rects = [(p.global_x - p.size_x / 2, p.global_y - p.size_y / 2,
-              p.global_x + p.size_x / 2, p.global_y + p.size_y / 2)
-             for p in fp.pads if any(str(l).endswith('.Cu') for l in p.layers)]
+    rects = []
+    for p in fp.pads:
+        if not any(str(l).endswith('.Cu') for l in p.layers):
+            continue
+        hx, hy = pad_half_extents(p)
+        rects.append((p.global_x - hx, p.global_y - hy,
+                      p.global_x + hx, p.global_y + hy))
     if not rects:
         return None
     u = (min(r[0] for r in rects), min(r[1] for r in rects),
@@ -750,6 +754,13 @@ class _Cap:
             off_y = p.global_y - fp.y
             half_x, half_y = pad_half_extents(p)
             self.pads.append((off_x, off_y, half_x, half_y, p.net_id))
+            if not hasattr(self, '_pad_tilt'):
+                self._pad_tilt = []
+            _tilt = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
+            if abs(_tilt - 90.0 * round(_tilt / 90.0)) < 1e-6:
+                self._pad_tilt.append((half_x, half_y, 0.0))
+            else:
+                self._pad_tilt.append((p.size_x / 2.0, p.size_y / 2.0, _tilt))
             # The GEOMETRY filter above stays loose on purpose (see the
             # comment), but a FLOOR must not: PadClearanceModel.pad_floor
             # reads local_clearance unconditionally, and an np_thru_hole
@@ -820,11 +831,19 @@ class _Cap:
             rad = math.radians(-delta)
             c, s = math.cos(rad), math.sin(rad)
             swap = round(delta) % 180 == 90
+            ortho = abs(delta - 90.0 * round(delta / 90.0)) < 1e-9
+            tilts = getattr(self, '_pad_tilt', ())
             cache = []
-            for off_x, off_y, hx, hy, net in self.pads:
+            for i, (off_x, off_y, hx, hy, net) in enumerate(self.pads):
                 ox = off_x * c - off_y * s
                 oy = off_x * s + off_y * c
-                HX, HY = (hy, hx) if swap else (hx, hy)
+                if ortho:
+                    HX, HY = (hy, hx) if swap else (hx, hy)
+                else:
+                    px, py, tilt = tilts[i] if i < len(tilts) else (hx, hy, 0.0)
+                    t = math.radians(tilt - delta)
+                    tc, ts = abs(math.cos(t)), abs(math.sin(t))
+                    HX, HY = px * tc + py * ts, px * ts + py * tc
                 cache.append((ox, oy, HX, HY, net))
             self._pad_cache[key] = cache
             if cache:

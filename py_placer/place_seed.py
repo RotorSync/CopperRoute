@@ -174,15 +174,17 @@ import sys
 PLAN_REFUSED_EXIT = 5
 
 
-def _split_pinned(graded, output_file, intent):
+def _split_pinned(graded, output_file, intent, pcb_data=None):
     """(own, pinned): the grade errors the seed is answerable for, and the
     ones that sit on a part it was told not to move -- `(locked yes)` in the
     written file (which is where `must_lock` lands after stamping) or matched
     by a `must_lock` pattern. Block-level findings (no `ref`) are always own.
     """
     import fnmatch
-    from kicad_parser import parse_kicad_pcb
-    locked = {r for r, f in parse_kicad_pcb(output_file).footprints.items()
+    if pcb_data is None:
+        from kicad_parser import parse_kicad_pcb
+        pcb_data = parse_kicad_pcb(output_file)
+    locked = {r for r, f in pcb_data.footprints.items()
               if getattr(f, 'locked', False)}
     pats = tuple(getattr(intent, 'must_lock', ()) or ())
 
@@ -348,26 +350,28 @@ def split_pad_pairs(worst, seeded, unseated, late=(), before=None):
     return mine, against_unseated
 
 
-def body_gate_pairs(pcb_data, pcb_file, clearance, intent):
+def body_gate_pairs(pcb_data, pcb_file, clearance, intent,
+                    *, include_pad_stacks: bool = False):
     """#1258: check_assembly's GATING body pairs at `pcb_data`'s poses,
-    `(containment, courtyard)`.
+    `(containment, courtyard)` (or `(containment, courtyard, pad_stacks)` when
+    `include_pad_stacks=True`).
 
     The call check_assembly makes -- `grade_body_overlap` at the project's
     own courtyard severity, with the intent's `overlap_waivers` -- read where
-    check_assembly reads its verdict: `containment_blocking_pairs` (a body
-    wholly or mostly inside another's; it gates whatever a class waiver says,
-    so glasgow's J3 <-> SW1 is `waived:edge_class` and still NOT BUILDABLE)
-    and `courtyard_blocking_pairs` (a courtyard interpenetration past the
-    run-23 floors, which check_assembly gates when a member moved against
-    its baseline). Called, never mirrored: a copy here could disagree with
+    check_assembly reads its verdict: `containment_blocking_pairs`,
+    `courtyard_blocking_pairs`, and (exact cross-footprint pad stacks)
+    `blocking_pairs`. Called, never mirrored: a copy here could disagree with
     the verdict it answers to.
     """
     from placement.legality import grade_body_overlap
     g = grade_body_overlap(
         pcb_data, clearance, pcb_file=pcb_file,
         intent_waivers=intent.waiver_pairs() if intent is not None else ())
-    return (list(g.get('containment_blocking_pairs') or ()),
-            list(g.get('courtyard_blocking_pairs') or ()))
+    cont = list(g.get('containment_blocking_pairs') or ())
+    cy = list(g.get('courtyard_blocking_pairs') or ())
+    if include_pad_stacks:
+        return cont, cy, list(g.get('blocking_pairs') or ())
+    return cont, cy
 
 
 def _pair_needs_before(pairs, mine, late):
@@ -714,7 +718,7 @@ def error_rules(errors):
 
 
 def gate_reason(unseated, own, my_pads, hole_delta, band=(), oob=(),
-                contained=(), courtyard=()):
+                contained=(), courtyard=(), pad_stacks=()):
     """The one stderr line that says WHY this seed did not pass its gate.
 
     Two failures reach exit 4 and they are not the same failure, so the line
@@ -744,7 +748,7 @@ def gate_reason(unseated, own, my_pads, hole_delta, band=(), oob=(),
     and exited 0 on a board check_assembly calls NOT BUILDABLE.
     """
     if not (unseated or own or my_pads or hole_delta or band or oob
-            or contained or courtyard):
+            or contained or courtyard or pad_stacks):
         return None
     tail = " It was still written, for inspection."
     if unseated:
@@ -792,6 +796,9 @@ def gate_reason(unseated, own, my_pads, hole_delta, band=(), oob=(),
     if courtyard:
         ch.append(f"courtyards interpenetrating past check_assembly's "
                   f"blocking floors on {_pairs(courtyard)}")
+    if pad_stacks:
+        ch.append(f"physically intersecting pads on {_pairs(pad_stacks)}, "
+                  f"which cannot be assembled")
     return ("place_seed: the seed satisfies its intent but leaves "
             + " and ".join(ch) + "." + tail)
 
@@ -1515,7 +1522,7 @@ Examples:
                                      group_sources=sources,
                                      clearance=args.clearance,
                                      board_edge_clearance=args.board_edge_clearance)
-            own, pinned = _split_pinned(graded, args.output_file, intent)
+            own, pinned = _split_pinned(graded, args.output_file, intent, pcb_data=pcb_out)
             _print_grade(own, pinned)
             summary['grade_errors'] = len(own)
             summary['grade_error_rules'] = error_rules(own)
@@ -1598,8 +1605,9 @@ Examples:
             # courtyard gate is moved-vs-baseline there, and this pass's
             # baseline is --baseline when given, else its own input.
             from placement.legality import moved_refs as _moved_refs
-            _cont_d, _cy_d = body_gate_pairs(pcb_out, args.output_file,
-                                             args.clearance, intent)
+            _cont_d, _cy_d, _stack_d = body_gate_pairs(
+                pcb_out, args.output_file, args.clearance, intent,
+                include_pad_stacks=True)
             _moved_d = _moved_refs(pcb_out, pcb)
             _cy_moved = (_moved_refs(pcb_out, parse_kicad_pcb(args.baseline))
                          if args.baseline else _moved_d)
@@ -1607,6 +1615,8 @@ Examples:
                 _cont_d, _pinned_in, _moved_d, bool(args.repair))
             _cy_c, _cy_p, _cy_i = repair_pair_split(
                 _cy_d, _pinned_in, _cy_moved, False)
+            _stack_c, _stack_p, _stack_i = repair_pair_split(
+                _stack_d, _pinned_in, _moved_d, bool(args.repair))
             for _rows, _fmt, _what in (
                     (_cont_c, describe_containment,
                      f"containment pair(s) -- a drawn body inside "
@@ -1646,7 +1656,7 @@ Examples:
                                                     for q in _cy_p]
             summary['courtyard_blocking_inherited'] = [courtyard_row(q)
                                                        for q in _cy_i]
-            if _cont_c or _cy_c:
+            if _cont_c or _cy_c or _stack_c:
                 exit_rc = 4
                 _ch = []
                 if _cont_c:
@@ -1658,6 +1668,10 @@ Examples:
                                "check_assembly's blocking floors on "
                                + ', '.join(f"{q.a} <-> {q.b}"
                                            for q in _cy_c))
+                if _stack_c:
+                    _ch.append("physically intersecting pads on "
+                               + ', '.join(f"{q.a} <-> {q.b}"
+                                           for q in _stack_c))
                 print(f"place_seed: the {_pass} leaves " + " and ".join(_ch)
                       + ", which check_assembly calls NOT BUILDABLE. It was "
                         "still written, for inspection.", file=sys.stderr)
@@ -2138,7 +2152,8 @@ Examples:
                       f" -> {_cost['crossings']}, hpwl "
                       f"{replicate_records[0]['polish_metrics']['hpwl']:.1f}"
                       f" -> {_cost['hpwl']:.1f}mm")
-    own, pinned = _split_pinned(graded, args.output_file, intent)
+    _final_pcb = parse_kicad_pcb(args.output_file)
+    own, pinned = _split_pinned(graded, args.output_file, intent, pcb_data=_final_pcb)
     _print_grade(own, pinned)
     # THE GATE LOOKS AT THE COPPER IT JUST ARRANGED (run 27).
     #
@@ -2167,7 +2182,7 @@ Examples:
                                   # #1241: every input pair, the baseline a
                                   # later move's pair is judged against.
                                   worst_n=0)
-    _pads_out = grade_pad_legality(parse_kicad_pcb(args.output_file),
+    _pads_out = grade_pad_legality(_final_pcb,
                                    args.clearance,
                                    edge_margin=args.board_edge_clearance,
                                    pcb_file=args.output_file,
@@ -2194,7 +2209,7 @@ Examples:
     # (`split_pad_pairs`' `late`, the band's own test below), as the
     # off-board channel charges an out-of-scope move.
     _late = set()
-    for _r, _fo in parse_kicad_pcb(args.output_file).footprints.items():
+    for _r, _fo in _final_pcb.footprints.items():
         _fi = pcb.footprints.get(_r)
         if (_r not in _seeded and _fi is not None and pose_moved(
                 (_fi.x, _fi.y, _fi.rotation or 0.0),
@@ -2214,8 +2229,14 @@ Examples:
     # silence in the totals.
     _their_pads = max(0, (_pads_out.get('pad_conflicts') or 0)
                       - len(_my_pads) - len(_unseated_pads))
-    _hole_delta = max(0, (_pads_out.get('hole_conflicts') or 0)
-                      - (_pads_in.get('hole_conflicts') or 0))
+    if 'hole_conflict_pairs' in _pads_out and 'hole_conflict_pairs' in _pads_in:
+        from placement.pose_ops import new_pairs as _new_pairs
+        _new_hole_pairs = _new_pairs(_pads_in, _pads_out, 'hole_conflict_pairs')
+        _hole_delta = len(_new_hole_pairs)
+    else:
+        _new_hole_pairs = []
+        _hole_delta = max(0, (_pads_out.get('hole_conflicts') or 0)
+                          - (_pads_in.get('hole_conflicts') or 0))
     if _my_pads:
         print(f"  {len(_my_pads)} pad conflict(s) among the parts this seed "
               f"placed: "
@@ -2281,7 +2302,7 @@ Examples:
     # run (`place_seed X X`) has overwritten it, and would read every part as
     # unmoved and every lock this run stamped as the input's.
     _in_fps = pcb.footprints
-    _out_fps = parse_kicad_pcb(args.output_file).footprints
+    _out_fps = _final_pcb.footprints
     _overrun = _pads_out.get('oob_pad_copper_overrun_mm') or {}
     _overrun_in = _pads_in.get('oob_pad_copper_overrun_mm') or {}
 
@@ -2356,9 +2377,9 @@ Examples:
                  if not getattr(f, 'locked', False)
                  and (seed_refs is None or r in seed_refs)}
     _body_mine = _stage1 | (_in_scope - set(result['unseated']))
-    _cont_out, _cy_out = body_gate_pairs(
-        parse_kicad_pcb(args.output_file), args.output_file, args.clearance,
-        intent)
+    _cont_out, _cy_out, _stack_out = body_gate_pairs(
+        _final_pcb, args.output_file, args.clearance,
+        intent, include_pad_stacks=True)
     _body_in = []
 
     def _before(pairs, which):
@@ -2368,7 +2389,8 @@ Examples:
             return None
         if not _body_in:
             _body_in.append(body_gate_pairs(pcb, args.input_file,
-                                            args.clearance, intent))
+                                            args.clearance, intent,
+                                            include_pad_stacks=True))
         return pair_areas(_body_in[0][which])
     _cont_seeded, _cont_unseated, _cont_inherited = split_body_pairs(
         _cont_out, _body_mine, result['unseated'], late=_late,
@@ -2376,6 +2398,9 @@ Examples:
     _cy_seeded, _cy_unseated, _cy_inherited = split_body_pairs(
         _cy_out, _body_mine, result['unseated'], late=_late,
         before=_before(_cy_out, 1))
+    _stack_seeded, _stack_unseated, _stack_inherited = split_body_pairs(
+        _stack_out, _body_mine, result['unseated'], late=_late,
+        before=_before(_stack_out, 2))
     for _rows, _fmt, _what in (
             (_cont_seeded, describe_containment,
              "containment pair(s) among the parts this seed placed -- a "
@@ -2520,7 +2545,7 @@ Examples:
                'output': args.output_file}
     summary['pad_edge_before'] = _pads_in['pad_edge']
     summary['pad_edge_after'] = _pads_out['pad_edge']
-    _written = parse_kicad_pcb(args.output_file).footprints
+    _written = _final_pcb.footprints
     summary['edge_floor_fallback'] = seeder.floor_records_at_poses(
         summary['edge_floor_fallback'],
         {r: (f.x, f.y, f.rotation) for r, f in _written.items()})
@@ -2540,7 +2565,8 @@ Examples:
                           band=[r for r, _a in _band_seeded],
                           contained=[(q.a, q.b) for q in _cont_seeded],
                           courtyard=[(q.a, q.b) for q in _cy_seeded],
-                          oob=[r for r, _a in _oob_seeded + _oob_locked])
+                          oob=[r for r, _a in _oob_seeded + _oob_locked],
+                          pad_stacks=[(q.a, q.b) for q in _stack_seeded])
     if _reason is None:
         _reason = fixed_pose_reason(summary)
     if _reason is not None:

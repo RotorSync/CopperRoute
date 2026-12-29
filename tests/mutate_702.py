@@ -122,16 +122,16 @@ ROWS = [
     # Re-anchored for #1117 (`or state.declared_rotations` joined the
     # condition); the mutation still deletes the whole conjunct.
     ('delete-the-conjunct-from-the-SWAP-phase', 'q',
-     "                        if ((state._intent_active or state._tether_active\n"
-     "                             or state.declared_rotations)\n"
-     "                                and not state.swap_intent_ok(ra, rb)):\n",
-     "                        if False:\n",
+     "                            if ((state._intent_active or state._tether_active\n"
+     "                                 or state.declared_rotations)\n"
+     "                                    and not state.swap_intent_ok(ra, rb)):\n",
+     "                            if False:\n",
      (T702,), 'KILLED'),
 
     ('the-swap-conjunct-tests-only-one-half', 'q',
-     "        return (self.intent_ok(ra, pb.x, pb.y, pb.rot)\n"
-     "                and self.intent_ok(rb, pa.x, pa.y, pa.rot)\n",
-     "        return (self.intent_ok(rb, pa.x, pa.y, pa.rot)\n",
+     "        return (self.intent_ok(ra, pb.x, pb.y, ta)\n"
+     "                and self.intent_ok(rb, pa.x, pa.y, tb)\n",
+     "        return (self.intent_ok(rb, pa.x, pa.y, tb)\n",
      (T702,), 'KILLED'),
 
     # ---- the monotone rule --------------------------------------------------

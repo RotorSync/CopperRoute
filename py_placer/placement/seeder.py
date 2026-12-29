@@ -4117,7 +4117,7 @@ def _seat_edge(state, ref: str, entry: Dict, must_lock: Set[str],
             if other == ref or other in ex or other not in state.parts:
                 continue
             sf = ctx.pair_shortfall(ref, other, pose_a=(px, py, rot))
-            if sf.pad > 1e-6 or sf.hole > 1e-6:
+            if sf.pad > 1e-6 or sf.hole > 1e-6 or sf.stack:
                 return False
         return True
 
@@ -5644,12 +5644,24 @@ def decap_graded_distance(pcb_data, state, cap: str, chips, placed
     return _g.elect_live(_posed(cap), cands)
 
 
-def _decap_rail(nets, net_refs) -> Optional[int]:
-    """A decap's rail: of its nets with two or more owners, the one with the
-    FEWEST owners (GND has the most), ties by net id (#1105: shared by the
-    pin stages and `decap_pin_forecast`)."""
-    return min((nid for nid in nets if len(net_refs.get(nid, ())) >= 2),
-               key=lambda nid: (len(net_refs[nid]), nid), default=None)
+def _decap_rail(nets, net_refs, pcb_data=None) -> Optional[int]:
+    """A decap's rail: of its nets with two or more owners, prefer non-ground
+    nets (matching `groups._cap_power_nets` so isolated/PLL grounds like
+    /GNDPLL0 do not beat /VCCPLL0), then pick the one with the FEWEST owners,
+    ties by net id (#1105: shared by the pin stages and `decap_pin_forecast`)."""
+    eligible = [nid for nid in nets if len(net_refs.get(nid, ())) >= 2]
+    if not eligible:
+        return None
+    if pcb_data is not None:
+        from net_queries import is_ground_net_name
+        nets_map = getattr(pcb_data, 'nets', None) or {}
+        non_gnd = [
+            nid for nid in eligible
+            if not is_ground_net_name(getattr(nets_map.get(nid), 'name', '') or '')
+        ]
+        if non_gnd:
+            eligible = non_gnd
+    return min(eligible, key=lambda nid: (len(net_refs[nid]), nid))
 
 
 def decap_pin_forecast(pcb_data, intent, blocks, *,
@@ -5734,7 +5746,7 @@ def decap_pin_forecast(pcb_data, intent, blocks, *,
     late_owners: Set[str] = set()
     backup_owners: Set[str] = set()
     for cap in sorted(scope):
-        rail = _decap_rail(nets_of.get(cap, ()), net_refs)
+        rail = _decap_rail(nets_of.get(cap, ()), net_refs, pcb_data)
         owners = [r for r in net_refs.get(rail, ())
                   if r != cap and _decap_owner_ok(r, chips)] if rail else []
         if not owners:
@@ -6299,7 +6311,7 @@ def seed_from_intent(pcb_data, pcb_file: str, intent, rng: random.Random, *,
                     sf = ctx.pair_shortfall(
                         ref, other,
                         pose_a=(round(px, 3), round(py, 3), part.rot))
-                    if sf.pad > 1e-6 or sf.hole > 1e-6:
+                    if sf.pad > 1e-6 or sf.hole > 1e-6 or sf.stack:
                         hit.append(other)
                 return hit
 
@@ -7161,7 +7173,7 @@ def seed_from_intent(pcb_data, pcb_file: str, intent, rng: random.Random, *,
         avail = [r for r in _order(sorted(unplaced)) if r in decap_scope]
         rail_of: Dict[str, int] = {}
         for ref in avail:
-            rail = _decap_rail(state.parts[ref].nets, state.net_refs)
+            rail = _decap_rail(state.parts[ref].nets, state.net_refs, pcb_data)
             if rail is not None:
                 rail_of[ref] = rail
         rails = set(rail_of.values())
@@ -7502,7 +7514,7 @@ def seed_from_intent(pcb_data, pcb_file: str, intent, rng: random.Random, *,
         queue = ([r for r in queue if r not in decap_scope]
                  + [r for r in queue if r in decap_scope])
     if late_on and late_left:
-        _late_rails = {_decap_rail(state.parts[r].nets, state.net_refs)
+        _late_rails = {_decap_rail(state.parts[r].nets, state.net_refs, pcb_data)
                        for r in queue if r in decap_scope} - {None}
         _own = [i for i, r in enumerate(queue) if _decap_owner_ok(r, chips)
                 and any(n in _late_rails for n in state.parts[r].nets)]
@@ -8192,10 +8204,7 @@ def _decap_target(state, pcb_data, cap: str, ic: str, pad_number=None):
     if pad_number is not None:
         pads = [p for p in fp.pads if str(p.pad_number) == str(pad_number)]
     else:
-        rail = min((nid for nid in part.nets
-                    if len(state.net_refs.get(nid, ())) >= 2),
-                   key=lambda nid: (len(state.net_refs[nid]), nid),
-                   default=None)
+        rail = _decap_rail(part.nets, state.net_refs, pcb_data)
         pads = [p for p in fp.pads if rail is not None and p.net_id == rail]
         if not pads:
             # The cap's smallest net is not on this IC (watchy C14: its

@@ -386,6 +386,10 @@ def rank_poses(pcb_data, board_path: str, ref: str, *, radius: float = 2.0,
                 'corridor_cut': base['corridor_cut'],
             }
 
+    _ensure_rot = getattr(part, 'ensure_rotation', None)
+    if _ensure_rot is not None:
+        for _r in rots:
+            _ensure_rot(_r % 360)
     for dx, dy in _offsets(radius, step):
         # THE SWEEP, which `--limit` never bounded: limit truncates the sorted
         # RESULT on the last line of this function, while every candidate here

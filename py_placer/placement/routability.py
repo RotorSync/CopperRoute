@@ -1545,16 +1545,12 @@ def pair_channel_widths(pcb_data, *, clearance: float,
             gap = rect_gap(a.rect, b.rect)
             if gap <= 0 or gap > radius_mm:
                 continue
-            chan = (max(min(a.rect[0], b.rect[0]),
-                        min(a.rect[2], b.rect[2])),
-                    max(min(a.rect[1], b.rect[1]),
-                        min(a.rect[3], b.rect[3])),
-                    min(max(a.rect[0], b.rect[0]),
-                        max(a.rect[2], b.rect[2])),
-                    min(max(a.rect[1], b.rect[1]),
-                        max(a.rect[3], b.rect[3])))
+            xs = sorted((a.rect[0], a.rect[2], b.rect[0], b.rect[2]))
+            ys = sorted((a.rect[1], a.rect[3], b.rect[1], b.rect[3]))
+            chan = (xs[1], ys[1], xs[2], ys[2])
+            shared_sides = a.sides & b.sides
             inside = [s.ref for s in small
-                      if (s.sides & a.sides)
+                      if (s.sides & shared_sides)
                       and rect_gap(s.rect, chan) < 0]
             rows.append({'a': a.ref, 'b': b.ref,
                          'channel_mm': round(gap, 3),

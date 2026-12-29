@@ -1278,16 +1278,27 @@ pub fn count_crossings_rs<'py>(
         .map_err(|_| PyValueError::new_err("b: expected C-contiguous float64 array"))?;
     let n_a = a_ro.shape()[0];
     let n_b = b_ro.shape()[0];
-    let w_opt = match net_w {
-        Some(obj) => as_aligned_c_f64_1d(py, obj, "net_w")?,
-        None => None,
+    let has_explicit_w = match net_w {
+        Some(obj) => !obj.is_none(),
+        None => false,
     };
-    let w_slice = match &w_opt {
-        Some(ro) => Some(
-            ro.as_slice()
-                .map_err(|_| PyValueError::new_err("net_w: expected C-contiguous float64 array"))?,
-        ),
-        None => None,
+    let w_opt = if has_explicit_w {
+        as_aligned_c_f64_1d(py, net_w.unwrap(), "net_w")?
+    } else {
+        None
+    };
+    let w_slice: Option<&[f64]> = if has_explicit_w {
+        match &w_opt {
+            Some(ro) => Some(
+                ro.as_slice()
+                    .map_err(|_| PyValueError::new_err("net_w: expected C-contiguous float64 array"))?,
+            ),
+            // Explicitly passed empty 1D array: pass empty slice so non-empty
+            // airwire lookups fail with out-of-bounds instead of silently unweighted.
+            None => Some(&[]),
+        }
+    } else {
+        None
     };
     count_crossings_impl(a_slice, n_a, b_slice, n_b, w_slice).map_err(PyValueError::new_err)
 }
@@ -1537,6 +1548,9 @@ fn polylabel_radius_impl(
     rings.push(exterior);
     for hole in interiors {
         if hole.len() >= 3 {
+            if hole.iter().any(|&(x, y)| !x.is_finite() || !y.is_finite()) {
+                return 0.0;
+            }
             rings.push(hole.as_slice());
         }
     }

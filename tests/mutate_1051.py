@@ -776,8 +776,10 @@ ROWS = [
      (T_QB + '::test_a_ref_in_two_groups_is_deduped_and_disclosed',),
      'KILLED'),
     ('nudge-moves-a-held-member', 'qu',
-     "            if ref in held:",
-     "            if False:",
+     "            if ref in held:\n"
+     "                continue            # #1052: a rigid member moves with its group",
+     "            if False:\n"
+     "                continue            # #1052: a rigid member moves with its group",
      (T_QB + '::test_member_leaves_only_through_a_disclosed_release',
       T_QB + '::test_seeded_row_keeps_formation_through_the_polish'), 'KILLED'),
     ('rigid-swap-across-groups', 'qu',
@@ -895,10 +897,10 @@ ROWS = [
     # Re-anchored for #1117, which added `or state.declared_rotations` to
     # this condition; the mutation still drops only the tether term.
     ('swap-gate-tethers-only-not-asked', 'qu',
-     "                        if ((state._intent_active or state._tether_active\n"
-     "                             or state.declared_rotations)",
-     "                        if ((state._intent_active\n"
-     "                             or state.declared_rotations)",
+     "                            if ((state._intent_active or state._tether_active\n"
+     "                                 or state.declared_rotations)",
+     "                            if ((state._intent_active\n"
+     "                                 or state.declared_rotations)",
      (T_H + '::test_a_tethers_only_quench_gates_swaps_and_drops_icless_clusters',
       T_QB + '::test_a_swap_that_strands_a_cap_is_refused_on_the_tether',),
      'KILLED'),

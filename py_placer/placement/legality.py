@@ -4014,7 +4014,7 @@ class PartPads:
                  'holes_local', 'holes_extent', 'n_pads', '_pad_cache',
                  '_hole_cache', '_keepout_cache', '_ext_cache', 'pad_floors',
                  'max_floor', 'clearance', 'hole_reach', 'holes_req',
-                 'pad_sides', '_ext_side_cache', '_last_ext_pose', '_last_ext')
+                 'pad_sides', '_ext_side_cache', '_last_ext_pose', '_last_ext', '_last_pr_pose', '_last_pr_out')
 
     def __init__(self, fp, clearance: float, model=None,
                  copper_holes: bool = True, npth_floor: float = None):
@@ -4251,6 +4251,8 @@ class PartPads:
         self._ext_cache: Dict[float, Tuple[float, float, float, float]] = {}
         self._last_ext_pose = None
         self._last_ext = None
+        self._last_pr_pose = None
+        self._last_pr_out = None
         self._ext_side_cache: Dict[Tuple[float, str], tuple] = {}
 
     def _delta_key(self, rot: float) -> float:
@@ -4293,10 +4295,13 @@ class PartPads:
 
     def pad_rects(self, x: float, y: float, rot: float):
         """[(x0, y0, x1, y1, net_id, pside)] at the given pose."""
-        out = []
-        for ox, oy, HX, HY, net, pside in self._rotated(rot):
-            cx, cy = x + ox, y + oy
-            out.append((cx - HX, cy - HY, cx + HX, cy + HY, net, pside))
+        pose = (x, y, rot)
+        if pose == self._last_pr_pose:
+            return self._last_pr_out
+        out = tuple((x + ox - HX, y + oy - HY, x + ox + HX, y + oy + HY, net, pside)
+                    for ox, oy, HX, HY, net, pside in self._rotated(rot))
+        self._last_pr_pose = pose
+        self._last_pr_out = out
         return out
 
     def hole_circles(self, x: float, y: float, rot: float):

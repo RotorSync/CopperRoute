@@ -103,6 +103,18 @@ def _file_blocks(pcb_file: str) -> list:
     return blocks
 
 
+def _file_version_key(pcb_file: str):
+    import os as _os
+    try:
+        st = _os.stat(pcb_file)
+        return (_os.path.abspath(pcb_file), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+_SIDES_BBOX_CACHE: Dict[tuple, Dict[str, Dict[str, Bbox]]] = {}
+
+
 def extract_locked_refs(pcb_file: str) -> Set[str]:
     """
     Find all footprints marked as locked in the PCB file.
@@ -113,10 +125,15 @@ def extract_locked_refs(pcb_file: str) -> Set[str]:
 
     locked = set()
     for ref, fp_text in blocks:
-        # Check for (locked yes) before the first pad
-        # It appears early in the footprint block, before properties
-        first_pad = fp_text.find('(pad ')
-        search_region = fp_text[:first_pad] if first_pad > 0 else fp_text[:500]
+        # Footprint-level (locked yes): appears in the block header, before the
+        # first nested element. Bound the search there (matching kicad_parser.py)
+        # so a locked pad or nested graphic does not lock the footprint.
+        hdr_end = len(fp_text)
+        for tok in ('(property', '(pad', '(fp_'):
+            idx = fp_text.find(tok)
+            if idx != -1 and idx < hdr_end:
+                hdr_end = idx
+        search_region = fp_text[:hdr_end]
         if (re.search(r'\(locked(?:\s+yes)?\)', search_region)  # (locked) 2021 nightlies
                 or 'locked' in footprint_head_flags(fp_text)):  # KiCad 6: bare
             locked.add(ref)
@@ -219,6 +236,10 @@ def extract_courtyard_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
     without overlapping in copper; `extract_courtyard_bboxes` keeps the legacy
     union-of-sides view for callers that don't model side.
     """
+    vkey = _file_version_key(pcb_file)
+    ckey = ('crtyd', vkey) if vkey is not None else None
+    if ckey is not None and ckey in _SIDES_BBOX_CACHE:
+        return {r: dict(s) for r, s in _SIDES_BBOX_CACHE[ckey].items()}
     blocks = _file_blocks(pcb_file)
 
     result: Dict[str, Dict[str, Bbox]] = {}
@@ -228,6 +249,10 @@ def extract_courtyard_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
         by_side = _courtyard_points_by_side(fp_text)
         if by_side:
             result[ref] = {side: _bbox(pts) for side, pts in by_side.items()}
+    if ckey is not None:
+        if len(_SIDES_BBOX_CACHE) > 24:
+            _SIDES_BBOX_CACHE.clear()
+        _SIDES_BBOX_CACHE[ckey] = {r: dict(s) for r, s in result.items()}
     return result
 
 
@@ -237,6 +262,10 @@ def extract_fab_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
     courtyard margin, so a cross-footprint fab intersection is two parts
     physically colliding -- the discriminating channel between a real stack
     and a legitimate shell-overhang courtyard kiss."""
+    vkey = _file_version_key(pcb_file)
+    ckey = ('fab', vkey) if vkey is not None else None
+    if ckey is not None and ckey in _SIDES_BBOX_CACHE:
+        return {r: dict(s) for r, s in _SIDES_BBOX_CACHE[ckey].items()}
     blocks = _file_blocks(pcb_file)
     result: Dict[str, Dict[str, Bbox]] = {}
     for ref, fp_text in blocks:
@@ -245,6 +274,10 @@ def extract_fab_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
         by_side = _courtyard_points_by_side(fp_text, _FAB_LAYER)
         if by_side:
             result[ref] = {side: _bbox(pts) for side, pts in by_side.items()}
+    if ckey is not None:
+        if len(_SIDES_BBOX_CACHE) > 24:
+            _SIDES_BBOX_CACHE.clear()
+        _SIDES_BBOX_CACHE[ckey] = {r: dict(s) for r, s in result.items()}
     return result
 
 
@@ -261,6 +294,10 @@ def extract_silk_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
     pad bbox rather than substituting it, and why nothing here applies an
     expansion. `placement.body.body_geometry` is the only intended consumer.
     """
+    vkey = _file_version_key(pcb_file)
+    ckey = ('silk', vkey) if vkey is not None else None
+    if ckey is not None and ckey in _SIDES_BBOX_CACHE:
+        return {r: dict(s) for r, s in _SIDES_BBOX_CACHE[ckey].items()}
     blocks = _file_blocks(pcb_file)
     result: Dict[str, Dict[str, Bbox]] = {}
     for ref, fp_text in blocks:
@@ -269,6 +306,10 @@ def extract_silk_sides(pcb_file: str) -> Dict[str, Dict[str, Bbox]]:
         by_side = _courtyard_points_by_side(fp_text, _SILK_LAYER)
         if by_side:
             result[ref] = {side: _bbox(pts) for side, pts in by_side.items()}
+    if ckey is not None:
+        if len(_SIDES_BBOX_CACHE) > 24:
+            _SIDES_BBOX_CACHE.clear()
+        _SIDES_BBOX_CACHE[ckey] = {r: dict(s) for r, s in result.items()}
     return result
 
 

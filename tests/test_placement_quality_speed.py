@@ -119,6 +119,17 @@ def test_rust_count_crossings():
             if got[0] != exp[0] or abs(got[1] - exp[1]) > 1e-9:
                 ok = False
                 break
+    check("grid_router.count_crossings_rs loaded", hasattr(grid_router, 'count_crossings_rs'))
+    _empty_w_err = False
+    try:
+        grid_router.count_crossings_rs(
+            np.array([[0.0, 0.0, 10.0, 10.0, 1.0]]),
+            np.array([[0.0, 10.0, 10.0, 0.0, 2.0]]),
+            np.zeros(0, dtype=np.float64),
+        )
+    except ValueError:
+        _empty_w_err = True
+    check("count_crossings_rs raises on explicit empty net_w", _empty_w_err)
     check("count_crossings_rs matches NumPy reference (40 trials, weighted+unweighted)", ok)
 
 
@@ -170,6 +181,9 @@ def test_rust_mst():
                 if ga != ea or gb != eb or abs(gd - ed) > 1e-12:
                     ok = False
                     break
+    check("grid_router.compute_mst_edges_rs loaded", hasattr(grid_router, 'compute_mst_edges_rs'))
+    check("direct compute_mst_edges_rs call succeeds",
+          len(grid_router.compute_mst_edges_rs([(0.0, 0.0), (3.0, 4.0)], False)) == 1)
     check("compute_mst_edges_rs bit-exact parity (grids, ties, random, Euclidean+Manhattan)", ok)
 
 
@@ -193,6 +207,12 @@ def test_rust_polylabel():
         worst_err = max(worst_err, err)
         if err > 5e-4:
             ok = False
+    check("grid_router.polylabel_radius_rs loaded", hasattr(grid_router, 'polylabel_radius_rs'))
+    check("polylabel_radius_rs returns 0.0 on NaN hole coordinate (M8)",
+          grid_router.polylabel_radius_rs(
+              [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+              [[(2.0, 2.0), (float('nan'), 2.0), (4.0, 4.0)]],
+              1e-4) == 0.0)
     check("polylabel_radius_rs matches Shapely polylabel within tolerance",
           ok, f"worst_err={worst_err:.2e}")
 
@@ -419,7 +439,7 @@ def test_portfolio_swap_rotation_fallback():
     st2 = _MiniState()
     poses_decl = portfolio.perturb_swaps(
         st2, {'blk': ['A', 'B']}, random.Random(0), 1,
-        declared={'A': (0.0,)})
+        declared={'A': (None, (0.0,))})
     check("perturb_swaps respects declared rotations and refuses forbidden turn",
           poses_decl == [], str(poses_decl))
 
