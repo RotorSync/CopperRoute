@@ -1955,6 +1955,26 @@ def segments_intersect(a1: Tuple[float, float], a2: Tuple[float, float],
     return (ccw(a1, b1, b2) != ccw(a2, b1, b2)) and (ccw(a1, a2, b1) != ccw(a1, a2, b2))
 
 
+_MST_EDGES_RS = None
+_MST_EDGES_RS_TRIED = False
+
+
+def _get_mst_edges_rs():
+    global _MST_EDGES_RS, _MST_EDGES_RS_TRIED
+    if not _MST_EDGES_RS_TRIED:
+        _MST_EDGES_RS_TRIED = True
+        try:
+            import os as _os, sys as _sys
+            _rr = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', 'rust_router'))
+            if _os.path.isdir(_rr) and _rr not in _sys.path:
+                _sys.path.insert(0, _rr)
+            import grid_router
+            _MST_EDGES_RS = getattr(grid_router, 'compute_mst_edges_rs', None)
+        except Exception:
+            _MST_EDGES_RS = None
+    return _MST_EDGES_RS
+
+
 def compute_mst_edges(points: List[Tuple[float, float]], use_manhattan: bool = False) -> List[Tuple[int, int, float]]:
     """Compute minimum spanning tree edges between points using Prim's algorithm.
 
@@ -1974,6 +1994,9 @@ def compute_mst_edges(points: List[Tuple[float, float]], use_manhattan: bool = F
         else:
             dist = math.sqrt((points[0][0] - points[1][0])**2 + (points[0][1] - points[1][1])**2)
         return [(0, 1, dist)]
+    rs = _get_mst_edges_rs()
+    if rs is not None:
+        return rs(points, bool(use_manhattan))
 
     # Prim's algorithm, vectorized with numpy. The per-step frontier update and
     # min-selection are O(n) array ops instead of Python loops, so the whole MST

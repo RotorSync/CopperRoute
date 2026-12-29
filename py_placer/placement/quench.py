@@ -581,6 +581,26 @@ def _aw_array(airwires) -> np.ndarray:
     return np.asarray(airwires, dtype=float)
 
 
+_COUNT_CROSSINGS_RS = None
+_COUNT_CROSSINGS_RS_TRIED = False
+
+
+def _get_count_crossings_rs():
+    global _COUNT_CROSSINGS_RS, _COUNT_CROSSINGS_RS_TRIED
+    if not _COUNT_CROSSINGS_RS_TRIED:
+        _COUNT_CROSSINGS_RS_TRIED = True
+        try:
+            import os as _os, sys as _sys
+            _rr = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', '..', 'rust_router'))
+            if _os.path.isdir(_rr) and _rr not in _sys.path:
+                _sys.path.insert(0, _rr)
+            import grid_router
+            _COUNT_CROSSINGS_RS = getattr(grid_router, 'count_crossings_rs', None)
+        except Exception:
+            _COUNT_CROSSINGS_RS = None
+    return _COUNT_CROSSINGS_RS
+
+
 def _count_crossings_np(a: np.ndarray, b: np.ndarray,
                         net_w: Optional[np.ndarray] = None):
     """Count crossings between airwire sets a (n,5) and b (m,5), skipping
@@ -595,6 +615,9 @@ def _count_crossings_np(a: np.ndarray, b: np.ndarray,
     """
     if len(a) == 0 or len(b) == 0:
         return 0, 0.0
+    rs = _get_count_crossings_rs()
+    if rs is not None:
+        return rs(a, b, net_w)
     eps = 0.001
     a1x = a[:, 0][:, None]; a1y = a[:, 1][:, None]
     a2x = a[:, 2][:, None]; a2y = a[:, 3][:, None]
@@ -971,6 +994,8 @@ class _NearWatched:
     def __setattr__(self, name, value):
         object.__setattr__(self, name, value)
         if name in _NearWatched._GEOM_FIELDS:
+            if hasattr(self, '_live_rect'):
+                object.__setattr__(self, '_live_rect', None)
             # getattr: construction, a copy or an unpickle may write a
             # geometry field before the watch list exists.
             for dirty in getattr(self, '_ix_watch', ()):
@@ -987,12 +1012,13 @@ class _Part(_NearWatched):
                  'seed_x', 'seed_y', 'x', 'y', 'rot', 'locked',
                  'nets', 'halo', 'footprint_name', 'orig_rot',
                  'side', 'has_tht', 'sides', 'tht_by_rot', 'padbox_local',
-                 'padbox_by_rot', 'grade_by_rot', '_live_rects',
+                 'padbox_by_rot', 'grade_by_rot', '_live_rects', '_live_rect',
                  '_pg_rot', '_pg_pose')
 
     def __init__(self, ref, fp, courtyard_sides, locked, halo_base, halo_coef,
                  body_local=None):
         self._live_rects = None
+        self._live_rect = None
         self.ref = ref
         self.footprint_name = fp.footprint_name
         self.pads_local = [(p.local_x, p.local_y, p.net_id)
@@ -1109,6 +1135,7 @@ class _Part(_NearWatched):
                                                        rot)
             added = True
         if added:
+            object.__setattr__(self, '_live_rect', None)
             self._near_stale()
 
     def rect(self, x=None, y=None, rot=None):
@@ -1119,6 +1146,16 @@ class _Part(_NearWatched):
         if b is None:
             b = self.bounds_by_rot[0.0]
         return (x + b[0], y + b[1], x + b[2], y + b[3])
+
+    def live_rect(self):
+        """Cached live-pose `rect()`, invalidated automatically on pose or
+        rotation-table changes without altering `rect()`'s own field reads."""
+        hit = self._live_rect
+        if hit is not None:
+            return hit
+        got = self.rect()
+        object.__setattr__(self, '_live_rect', got)
+        return got
 
     def grade_rect(self, x=None, y=None, rot=None):
         """The rect the floorplan GRADE reads for this part at a pose:
@@ -2210,15 +2247,20 @@ class QuenchState:
         rects = part.rects(x, y, rot)
         rect = rects[0]
         pen = self._edge_penalty(rect, ref)
+        parts = self.parts
         if self._neighbors is not None and ref in self._neighbors:
-            others = ((o, self.parts[o]) for o in self._neighbors[ref])
+            for other_ref in self._neighbors[ref]:
+                if other_ref == ref or (exclude and other_ref in exclude):
+                    continue
+                other = parts[other_ref]
+                pen += self._halo_pair_penalty(part, rect, other, other.live_rect(),
+                                               rects_a=rects)
         else:
-            others = self.parts.items()
-        for other_ref, other in others:
-            if other_ref == ref or (exclude and other_ref in exclude):
-                continue
-            pen += self._halo_pair_penalty(part, rect, other, other.rect(),
-                                           rects_a=rects)
+            for other_ref, other in parts.items():
+                if other_ref == ref or (exclude and other_ref in exclude):
+                    continue
+                pen += self._halo_pair_penalty(part, rect, other, other.live_rect(),
+                                               rects_a=rects)
         # #548. Hooked HERE because this is the one function all three
         # evaluators call -- the nudge pass, the group pass and the swap pass --
         # and it already carries the `exclude` semantics the latter two need.
@@ -2833,49 +2875,66 @@ class QuenchState:
                 legal = False
         elif legal:
             clr = self.clearance
-            if self._neighbors is not None and ref in self._neighbors:
-                others = ((o, self.parts[o]) for o in self._neighbors[ref])
-            else:
-                others = self._sweep_others(rects, clr)
+            parts = self.parts
+            nb_refs = (self._neighbors[ref]
+                       if (self._neighbors is not None and ref in self._neighbors)
+                       else None)
             tht = part.has_tht
+            p_side = part.side
             skip_containers = (ref in self.container_refs)
-            for other_ref, other in others:
-                if other_ref == ref or (exclude and other_ref in exclude):
-                    continue
-                if skip_containers or other_ref in self.container_refs:
-                    continue    # run-6: container = frame, not body
-                if tht or other.has_tht:
-                    # Either part reaches the far side: fall through to the
-                    # shared-side rule, which needs both parts' rect pairs.
-                    gap = part.gap_to(other, rects)
-                    if gap is not None and gap < clr:
+            c_refs = self.container_refs
+            r0, r1, r2, r3 = rect
+            if nb_refs is not None:
+                for other_ref in nb_refs:
+                    if other_ref == ref or (exclude and other_ref in exclude):
+                        continue
+                    if skip_containers or other_ref in c_refs:
+                        continue    # run-6: container = frame, not body
+                    other = parts[other_ref]
+                    if tht or other.has_tht:
+                        gap = part.gap_to(other, rects)
+                        if gap is not None and gap < clr:
+                            legal = False
+                            if self._why is not None:
+                                self._veto('courtyard', other_ref, path='tht')
+                            break
+                        continue
+                    if other.side != p_side:
+                        continue
+                    r = other.live_rect()
+                    if (r2 + clr <= r[0] or r[2] + clr <= r0
+                            or r3 + clr <= r[1] or r[3] + clr <= r1):
+                        continue                    # provably clear
+                    if rect_gap(rect, r) < clr:
                         legal = False
                         if self._why is not None:
-                            self._veto('courtyard', other_ref, path='tht')
+                            self._veto('courtyard', other_ref, path='smd')
                         break
-                    continue
-                # Fast path: two plain SMD parts, same side. The per-axis test is
-                # an early-OUT, not the verdict -- clearing it on any axis proves
-                # the true gap clears too, but failing it does not prove the
-                # reverse, because the gap is EUCLIDEAN. Two rects offset
-                # diagonally by (0.2, 0.2) at clearance 0.25 fail every axis while
-                # rect_gap is hypot(0.2,0.2)=0.283, i.e. legal. Using the axis
-                # test as the answer made candidate_valid REJECT poses that
-                # violation_parts (:577) and _halo_pair_penalty (:447) both score
-                # as legal -- so violation()==0 did not imply the hard gate
-                # passes, and the unfreeze branch could walk a part into a pose
-                # the ordinary gate forbids.
-                if other.side != part.side:
-                    continue
-                r = other.rect()
-                if (rect[2] + clr <= r[0] or r[2] + clr <= rect[0]
-                        or rect[3] + clr <= r[1] or r[3] + clr <= rect[1]):
-                    continue                    # provably clear
-                if rect_gap(rect, r) < clr:
-                    legal = False
-                    if self._why is not None:
-                        self._veto('courtyard', other_ref, path='smd')
-                    break
+            else:
+                for other_ref, other in self._sweep_others(rects, clr):
+                    if other_ref == ref or (exclude and other_ref in exclude):
+                        continue
+                    if skip_containers or other_ref in c_refs:
+                        continue    # run-6: container = frame, not body
+                    if tht or other.has_tht:
+                        gap = part.gap_to(other, rects)
+                        if gap is not None and gap < clr:
+                            legal = False
+                            if self._why is not None:
+                                self._veto('courtyard', other_ref, path='tht')
+                            break
+                        continue
+                    if other.side != p_side:
+                        continue
+                    r = other.live_rect()
+                    if (r2 + clr <= r[0] or r[2] + clr <= r0
+                            or r3 + clr <= r[1] or r[3] + clr <= r1):
+                        continue                    # provably clear
+                    if rect_gap(rect, r) < clr:
+                        legal = False
+                        if self._why is not None:
+                            self._veto('courtyard', other_ref, path='smd')
+                        break
         if legal and self.pin_frame_refs:
             # #1212: a pin frame's PINS. Its rect is skipped above (a frame,
             # not a body), so without this a part was seated on a Teensy pin
@@ -2990,7 +3049,7 @@ class QuenchState:
             return False
         return self._tether_gate(ref, x, y, rot)
 
-    def swap_intent_ok(self, ra, rb) -> bool:
+    def swap_intent_ok(self, ra, rb, arot=None, brot=None) -> bool:
         """May these two parts exchange poses, declared-intent-wise? (#702)
 
         The swap phase does not call `candidate_valid` on ANY path, and that is
@@ -3006,22 +3065,23 @@ class QuenchState:
         there is no ordering hazard between them.
         """
         pa, pb = self.parts[ra], self.parts[rb]
+        ta = pb.rot if arot is None else arot
+        tb = pa.rot if brot is None else brot
         # #1117: a declared ROTATION binds a ref the same way. The swap hands
         # each part the other's angle, and the #893 pin lived only in the
         # nudge's candidate list, so two parts of one footprint declared at
         # different angles traded them and the seed graded clean (there is
         # no rule_rotation to catch it).
         if self.declared_rotations and not (
-                _declared_admits(self.declared_rotations.get(ra), pb.rot,
-                                 pa.rot)
-                and _declared_admits(self.declared_rotations.get(rb), pa.rot,
+                _declared_admits(self.declared_rotations.get(ra), ta, pa.rot)
+                and _declared_admits(self.declared_rotations.get(rb), tb,
                                      pb.rot)):
             return False
-        return (self.intent_ok(ra, pb.x, pb.y, pb.rot)
-                and self.intent_ok(rb, pa.x, pa.y, pa.rot)
+        return (self.intent_ok(ra, pb.x, pb.y, ta)
+                and self.intent_ok(rb, pa.x, pa.y, tb)
                 and (not self._tether_active
-                     or self.tether_ok({ra: (pb.x, pb.y, pb.rot),
-                                        rb: (pa.x, pa.y, pa.rot)})))
+                     or self.tether_ok({ra: (pb.x, pb.y, ta),
+                                        rb: (pa.x, pa.y, tb)})))
 
     # ----- #1043 tethers ----------------------------------------------------
 
@@ -3337,7 +3397,7 @@ class QuenchState:
             return self._neighbors[ref]
         return [o for o in self.parts if o != ref]
 
-    def swap_pads_ok(self, ra, rb):
+    def swap_pads_ok(self, ra, rb, arot=None, brot=None):
         """May two parts exchange poses, pad/hole-wise? The exchange preserves
         courtyard occupancy but NOT nets -- identical copper, exchanged net
         assignments can land a pad inside a foreign (or locked) part's
@@ -3347,8 +3407,8 @@ class QuenchState:
         if self.legality_ctx is None:
             return True
         pa, pb = self.parts[ra], self.parts[rb]
-        pose_a = (pb.x, pb.y, pb.rot)
-        pose_b = (pa.x, pa.y, pa.rot)
+        pose_a = (pb.x, pb.y, pb.rot if arot is None else arot)
+        pose_b = (pa.x, pa.y, pa.rot if brot is None else brot)
         if not self.legality_ctx.pads_ok(ra, *pose_a,
                                          self._pad_neighbors(ra),
                                          exclude={rb}):
@@ -4660,6 +4720,50 @@ def _candidate_positions(part: _Part, max_disp: float, step: float,
     return out
 
 
+def _fine_candidate_positions(part: _Part, max_disp: float, local_radius: float,
+                              fine_step: float, fine_lattice: float):
+    """Local fine-grid candidates around `(part.x, part.y)`, strictly clamped
+    within `max_disp` of `(part.seed_x, part.seed_y)` after lattice snap."""
+    seen = set()
+    out = []
+    n = int(local_radius / fine_step)
+    for ix in range(-n, n + 1):
+        for iy in range(-n, n + 1):
+            dx = snap_to_grid(ix * fine_step, fine_lattice)
+            dy = snap_to_grid(iy * fine_step, fine_lattice)
+            if math.hypot(dx, dy) > local_radius + 1e-9:
+                continue
+            cx = part.x + dx
+            cy = part.y + dy
+            if math.hypot(cx - part.seed_x, cy - part.seed_y) > max_disp + 1e-9:
+                continue
+            key = (round(cx, 4), round(cy, 4))
+            if key not in seen:
+                seen.add(key)
+                out.append((cx, cy))
+    return out
+
+
+def _swap_symmetry_deltas(pa: _Part, pb: _Part) -> Tuple[float, ...]:
+    """Angle offsets (degrees) that preserve BOTH parts' occupied courtyard
+    bounds verbatim, so occupied-space invariance still holds during a swap.
+    Always starts with 0.0; adds 180.0 for 180-deg-symmetric SMD footprints
+    and 90.0/270.0 for square SMD footprints."""
+    if pa.has_tht or pb.has_tht:
+        return (0.0,)
+    b0 = pa.bounds_by_rot[0.0]
+    deltas = [0.0]
+    if (_bounds_match(b0, pa.bounds_by_rot[180.0])
+            and _bounds_match(pb.bounds_by_rot[0.0], pb.bounds_by_rot[180.0])):
+        deltas.append(180.0)
+        if (_bounds_match(b0, pa.bounds_by_rot[90.0])
+                and _bounds_match(b0, pa.bounds_by_rot[270.0])
+                and _bounds_match(pb.bounds_by_rot[0.0], pb.bounds_by_rot[90.0])
+                and _bounds_match(pb.bounds_by_rot[0.0], pb.bounds_by_rot[270.0])):
+            deltas.extend((90.0, 270.0))
+    return tuple(deltas)
+
+
 def _candidate_rotations(part: _Part, allow_rotations: bool,
                          declared=None) -> List[float]:
     """Rotation candidates for a nudge move.
@@ -4760,7 +4864,11 @@ def quench(pcb_data: PCBData, pcb_file: str,
            # gated on tests/test_placement_ab.py, not a tidy-up.
            body_model: bool = False,
            # #893: the pin-order facing term. Appended, 0.0 by default.
-           facing_weight: float = 0.0) -> List[Dict]:
+           facing_weight: float = 0.0,
+           # Opt-in placement quality knobs (off by default to preserve all
+           # unarmed bit-identity baselines).
+           swap_rotations: bool = False,
+           fine_step: Optional[float] = None) -> List[Dict]:
     """Greedy quench: iterate over parts, accept only cost-reducing moves.
 
     align_weight / align_radius / align_span, orient_weight: the #548 tidiness
@@ -5090,12 +5198,49 @@ def quench(pcb_data: PCBData, pcb_file: str,
             part = state.parts[ref]
             involved = set(part.nets)
             other_aw = state.airwires_excluding(involved)
+            # Precompute stationary partner pad points per net once per part,
+            # split into (before_ref, after_ref) in sorted net_refs order so
+            # MST point ordering is bit-identical to _net_points().
+            _static_net_pts = {}
+            for _nid in involved:
+                _pre, _post = [], []
+                _seen = False
+                for _ro in state.net_refs[_nid]:
+                    if _ro == ref:
+                        _seen = True
+                        continue
+                    _dst = _post if _seen else _pre
+                    for _gx, _gy, _pn in state.parts[_ro].pad_globals():
+                        if _pn == _nid:
+                            _dst.append((_gx, _gy))
+                _static_net_pts[_nid] = (_pre, _post)
 
             def eval_at(x, y, rot):
-                subset = {n: state._build_net_airwires(
-                    n, override_ref=ref,
-                    override_pads=part.pad_globals(x, y, rot))
-                    for n in involved}
+                pads = part.pad_globals(x, y, rot)
+                if len(involved) == 1:
+                    _n0 = next(iter(involved))
+                    _pre, _post = _static_net_pts[_n0]
+                    _rp = [(gx, gy) for gx, gy, pn in pads if pn == _n0]
+                    _pts = (_pre + _rp + _post) if _post else (_pre + _rp)
+                    subset = {_n0: _airwires_for_points(_pts, _n0)}
+                else:
+                    _by_n = {}
+                    for gx, gy, pn in pads:
+                        if pn in involved:
+                            _lst = _by_n.get(pn)
+                            if _lst is None:
+                                _by_n[pn] = [(gx, gy)]
+                            else:
+                                _lst.append((gx, gy))
+                    subset = {}
+                    for _nid in involved:
+                        _pre, _post = _static_net_pts[_nid]
+                        _rp = _by_n.get(_nid)
+                        if _rp:
+                            _pts = (_pre + _rp + _post) if _post else (_pre + _rp)
+                        else:
+                            _pts = (_pre + _post) if _post else _pre
+                        subset[_nid] = _airwires_for_points(_pts, _nid)
                 net_cost, _ = state.nets_cost(subset, other_aw)
                 geo_cost = state.part_geometry_cost(ref, x, y, rot)
                 return net_cost + geo_cost
@@ -5244,39 +5389,95 @@ def quench(pcb_data: PCBData, pcb_file: str,
                                     pb, pb.rect(bx, by, brot))
                             return net_cost + geo
 
-                        # Pad/hole gate BEFORE the expensive pair evaluation:
-                        # identical copper, exchanged nets can short against a
-                        # neighbor the old assignment shared a net with.
-                        if not state.swap_pads_ok(ra, rb):
-                            swaps_skipped_shape += 1
-                            continue
-                        # Declared intent (#702). Counted and PRINTED under its
-                        # own name: this file already carries the scar for a
-                        # silent swap rejection -- "two instances of one
-                        # footprint that never swap look exactly like a pair
-                        # with nothing to gain".
-                        if ((state._intent_active or state._tether_active
-                             or state.declared_rotations)
-                                and not state.swap_intent_ok(ra, rb)):
-                            state._note_swap_refusal(ra, rb)
-                            swaps_skipped_intent += 1
-                            continue
-                        cur = eval_pair(pa.x, pa.y, pa.rot, pb.x, pb.y, pb.rot)
-                        swapped = eval_pair(pb.x, pb.y, pb.rot,
-                                            pa.x, pa.y, pa.rot)
-                        swap_dist = 2.0 * math.hypot(pa.x - pb.x, pa.y - pb.y)
-                        if cur - swapped > EPS_IMPROVE + min_gain_per_mm * swap_dist:
-                            gain = cur - swapped
-                            improved += gain
-                            moves += 1
-                            ax, ay, arot = pa.x, pa.y, pa.rot
-                            state.apply_move(ra, pb.x, pb.y, pb.rot)
-                            state.apply_move(rb, ax, ay, arot)
-                            if verbose:
-                                da = math.hypot(pa.x - pa.seed_x, pa.y - pa.seed_y)
-                                db = math.hypot(pb.x - pb.seed_x, pb.y - pb.seed_y)
-                                print(f"  swap {ra} <-> {rb} gain={gain:.1f}"
-                                      f" (d[{ra}]={da:.1f}mm, d[{rb}]={db:.1f}mm)")
+                        if not (swap_rotations and allow_rotations):
+                            # Pad/hole gate BEFORE the expensive pair evaluation:
+                            # identical copper, exchanged nets can short against a
+                            # neighbor the old assignment shared a net with.
+                            if not state.swap_pads_ok(ra, rb):
+                                swaps_skipped_shape += 1
+                                continue
+                            # Declared intent (#702). Counted and PRINTED under its
+                            # own name: this file already carries the scar for a
+                            # silent swap rejection -- "two instances of one
+                            # footprint that never swap look exactly like a pair
+                            # with nothing to gain".
+                            if ((state._intent_active or state._tether_active
+                                 or state.declared_rotations)
+                                    and not state.swap_intent_ok(ra, rb)):
+                                state._note_swap_refusal(ra, rb)
+                                swaps_skipped_intent += 1
+                                continue
+                            cur = eval_pair(pa.x, pa.y, pa.rot, pb.x, pb.y, pb.rot)
+                            swapped = eval_pair(pb.x, pb.y, pb.rot,
+                                                pa.x, pa.y, pa.rot)
+                            swap_dist = 2.0 * math.hypot(pa.x - pb.x, pa.y - pb.y)
+                            if cur - swapped > EPS_IMPROVE + min_gain_per_mm * swap_dist:
+                                gain = cur - swapped
+                                improved += gain
+                                moves += 1
+                                ax, ay, arot = pa.x, pa.y, pa.rot
+                                state.apply_move(ra, pb.x, pb.y, pb.rot)
+                                state.apply_move(rb, ax, ay, arot)
+                                if verbose:
+                                    da = math.hypot(pa.x - pa.seed_x, pa.y - pa.seed_y)
+                                    db = math.hypot(pb.x - pb.seed_x, pb.y - pb.seed_y)
+                                    print(f"  swap {ra} <-> {rb} gain={gain:.1f}"
+                                          f" (d[{ra}]={da:.1f}mm, d[{rb}]={db:.1f}mm)")
+                        else:
+                            # Rotation-aware swap: test symmetry-preserving
+                            # angle flips (e.g. 180-deg flip on 2-pad passives)
+                            # that keep occupied courtyard bounds identical.
+                            sym_deltas = _swap_symmetry_deltas(pa, pb)
+                            intent_check = bool(state._intent_active
+                                                or state._tether_active
+                                                or state.declared_rotations)
+                            best_swap = None
+                            any_pad_ok = False
+                            any_intent_ok = False
+                            for da_deg in sym_deltas:
+                                ta = (pb.rot + da_deg) % 360
+                                pa.ensure_rotation(ta)
+                                for db_deg in sym_deltas:
+                                    tb = (pa.rot + db_deg) % 360
+                                    pb.ensure_rotation(tb)
+                                    if not state.swap_pads_ok(ra, rb, arot=ta, brot=tb):
+                                        continue
+                                    any_pad_ok = True
+                                    if intent_check and not state.swap_intent_ok(
+                                            ra, rb, arot=ta, brot=tb):
+                                        continue
+                                    any_intent_ok = True
+                                    c_sw = eval_pair(pb.x, pb.y, ta, pa.x, pa.y, tb)
+                                    rot_extra = (0.5 if da_deg != 0.0 else 0.0) + (
+                                        0.5 if db_deg != 0.0 else 0.0)
+                                    if best_swap is None or (
+                                            c_sw + min_gain_per_mm * rot_extra
+                                            < best_swap[0] + min_gain_per_mm * best_swap[3]
+                                            - EPS_IMPROVE):
+                                        best_swap = (c_sw, ta, tb, rot_extra)
+                            if not any_pad_ok:
+                                swaps_skipped_shape += 1
+                                continue
+                            if intent_check and not any_intent_ok:
+                                state._note_swap_refusal(ra, rb)
+                                swaps_skipped_intent += 1
+                                continue
+                            cur = eval_pair(pa.x, pa.y, pa.rot, pb.x, pb.y, pb.rot)
+                            swap_dist = 2.0 * math.hypot(pa.x - pb.x, pa.y - pb.y)
+                            swapped, ta, tb, rot_extra = best_swap
+                            if (cur - swapped > EPS_IMPROVE
+                                    + min_gain_per_mm * (swap_dist + rot_extra)):
+                                gain = cur - swapped
+                                improved += gain
+                                moves += 1
+                                ax, ay = pa.x, pa.y
+                                state.apply_move(ra, pb.x, pb.y, ta)
+                                state.apply_move(rb, ax, ay, tb)
+                                if verbose:
+                                    da = math.hypot(pa.x - pa.seed_x, pa.y - pa.seed_y)
+                                    db = math.hypot(pb.x - pb.seed_x, pb.y - pb.seed_y)
+                                    print(f"  swap {ra}({ta:.0f}) <-> {rb}({tb:.0f}) gain={gain:.1f}"
+                                          f" (d[{ra}]={da:.1f}mm, d[{rb}]={db:.1f}mm)")
 
         # --- rigid releases and rejoins (#1051/#1052) ---
         # At the END of the pass, not at first sight: every movable part
@@ -5320,6 +5521,171 @@ def quench(pcb_data: PCBData, pcb_file: str,
         if moves == 0 and not changed:
             break
 
+    # --- optional coarse-to-fine local refinement stage ---
+    refine_info = None
+    if (not stopped and fine_step is not None
+            and fine_step > 0.0 and fine_step < step - 1e-9):
+        fine_lattice = lattice if lattice <= fine_step + 1e-9 else grid_step
+        local_radius = min(max_displacement, max(2.0 * step, 4.0 * fine_step))
+        fine_max_passes = max(2, max_passes // 2)
+        fine_passes = 0
+        fine_moves_total = 0
+        fine_gain_total = 0.0
+        for fpass in range(1, fine_max_passes + 1):
+            if cancel_check is not None and cancel_check():
+                stopped = True
+                break
+            fine_passes = fpass
+            fmoves = 0
+            fimproved = 0.0
+            # Rigid block fine translate
+            for name, refs in blocks.items():
+                if cancel_check is not None and cancel_check():
+                    stopped = True
+                    break
+                involved_g: Set[int] = set()
+                for ref in refs:
+                    involved_g.update(state.parts[ref].nets)
+                other_aw_g = state.airwires_excluding(involved_g)
+                ref_set = set(refs)
+
+                def eval_group_fine(ddx, ddy):
+                    ov = {r: state.parts[r].pad_globals(
+                              state.parts[r].x + ddx,
+                              state.parts[r].y + ddy,
+                              state.parts[r].rot)
+                          for r in refs}
+                    subset = {n: state._build_net_airwires(n, overrides=ov)
+                              for n in sorted(involved_g)}
+                    net_cost, _ = state.nets_cost(subset, other_aw_g)
+                    geo = sum(state.part_geometry_cost(
+                                  r, state.parts[r].x + ddx,
+                                  state.parts[r].y + ddy,
+                                  state.parts[r].rot, exclude=ref_set)
+                              for r in refs)
+                    return net_cost + geo
+
+                base_cost = eval_group_fine(0.0, 0.0)
+                best_g = (base_cost, 0.0, 0.0)
+                for ddx, ddy in _group_offsets(state, refs, local_radius,
+                                               fine_step, fine_lattice):
+                    if any(math.hypot(state.parts[r].x + ddx - state.parts[r].seed_x,
+                                      state.parts[r].y + ddy - state.parts[r].seed_y)
+                           > max_displacement + 1e-9 for r in refs):
+                        continue
+                    if not state.group_move_valid(refs, ddx, ddy):
+                        continue
+                    c = eval_group_fine(ddx, ddy)
+                    if c < best_g[0] - EPS_IMPROVE:
+                        best_g = (c, ddx, ddy)
+                if (base_cost - best_g[0] > EPS_IMPROVE
+                        + min_gain_per_mm * math.hypot(best_g[1], best_g[2])
+                        and (best_g[1], best_g[2]) != (0.0, 0.0)):
+                    fimproved += base_cost - best_g[0]
+                    fmoves += 1
+                    moved_as_block[name] = moved_as_block.get(name, 0) + 1
+                    state.apply_group_move(refs, best_g[1], best_g[2])
+            if stopped:
+                break
+            # Single-part local fine nudge + rotate
+            for _mi, ref in enumerate(movable):
+                if cancel_check is not None and cancel_check():
+                    stopped = True
+                    break
+                if ref in held:
+                    continue
+                part = state.parts[ref]
+                involved = set(part.nets)
+                other_aw = state.airwires_excluding(involved)
+                _static_net_pts = {}
+                for _nid in involved:
+                    _pre, _post = [], []
+                    _seen = False
+                    for _ro in state.net_refs[_nid]:
+                        if _ro == ref:
+                            _seen = True
+                            continue
+                        _dst = _post if _seen else _pre
+                        for _gx, _gy, _pn in state.parts[_ro].pad_globals():
+                            if _pn == _nid:
+                                _dst.append((_gx, _gy))
+                    _static_net_pts[_nid] = (_pre, _post)
+
+                def eval_at_fine(x, y, rot):
+                    pads = part.pad_globals(x, y, rot)
+                    if len(involved) == 1:
+                        _n0 = next(iter(involved))
+                        _pre, _post = _static_net_pts[_n0]
+                        _rp = [(gx, gy) for gx, gy, pn in pads if pn == _n0]
+                        _pts = (_pre + _rp + _post) if _post else (_pre + _rp)
+                        subset = {_n0: _airwires_for_points(_pts, _n0)}
+                    else:
+                        _by_n = {}
+                        for gx, gy, pn in pads:
+                            if pn in involved:
+                                _lst = _by_n.get(pn)
+                                if _lst is None:
+                                    _by_n[pn] = [(gx, gy)]
+                                else:
+                                    _lst.append((gx, gy))
+                        subset = {}
+                        for _nid in involved:
+                            _pre, _post = _static_net_pts[_nid]
+                            _rp = _by_n.get(_nid)
+                            if _rp:
+                                _pts = (_pre + _rp + _post) if _post else (_pre + _rp)
+                            else:
+                                _pts = (_pre + _post) if _post else _pre
+                            subset[_nid] = _airwires_for_points(_pts, _nid)
+                    net_cost, _ = state.nets_cost(subset, other_aw)
+                    geo_cost = state.part_geometry_cost(ref, x, y, rot)
+                    return net_cost + geo_cost
+
+                current_cost = eval_at_fine(part.x, part.y, part.rot)
+                rotations = _candidate_rotations(
+                    part, allow_rotations, state.declared_rotations.get(ref))
+                for rot in rotations:
+                    part.ensure_rotation(rot)
+
+                best_f = (current_cost, part.x, part.y, part.rot)
+                for cx, cy in _fine_candidate_positions(
+                        part, max_displacement, local_radius,
+                        fine_step, fine_lattice):
+                    for rot in rotations:
+                        if (cx, cy, rot) == (part.x, part.y, part.rot):
+                            continue
+                        if not state.candidate_valid(ref, cx, cy, rot):
+                            continue
+                        c = eval_at_fine(cx, cy, rot)
+                        if c < best_f[0] - EPS_IMPROVE:
+                            best_f = (c, cx, cy, rot)
+
+                moved_dist = math.hypot(best_f[1] - part.x, best_f[2] - part.y)
+                rot_charge = 0.5 if best_f[3] != part.rot else 0.0
+                if (current_cost - best_f[0] > EPS_IMPROVE
+                        + min_gain_per_mm * (moved_dist + rot_charge)):
+                    gain = current_cost - best_f[0]
+                    fimproved += gain
+                    fmoves += 1
+                    state.apply_move(ref, best_f[1], best_f[2], best_f[3])
+            fine_moves_total += fmoves
+            fine_gain_total += fimproved
+            fstats = state.total_cost()
+            print(f"Refine {fpass} (step={fine_step:g}mm): {fmoves} moves, "
+                  f"gain {fimproved:.1f} -> length={fstats['length']:.1f}mm "
+                  f"crossings={fstats['crossings']} halo={fstats['halo']:.1f} "
+                  f"edge={fstats['edge']:.1f} total={fstats['total']:.1f}")
+            if stopped or fmoves == 0:
+                break
+        refine_info = {
+            'fine_step': fine_step,
+            'fine_lattice': fine_lattice,
+            'local_radius': local_radius,
+            'passes': fine_passes,
+            'moves': fine_moves_total,
+            'gain': round(fine_gain_total, 4),
+        }
+
     after = state.total_cost()
     print(f"Quench complete: length {before['length']:.1f} -> {after['length']:.1f}mm, "
           f"crossings {before['crossings']} -> {after['crossings']}, "
@@ -5339,6 +5705,8 @@ def quench(pcb_data: PCBData, pcb_file: str,
         # report the same thing.
         metrics_out['board_grid'] = dict(lattice_evidence,
                                          resolved=lattice)
+        if refine_info is not None:
+            metrics_out['refine'] = refine_info
         # #702: what the declared-intent gate actually DID. Always present when
         # a gate was built, and `rejected: 0` is a real answer -- without this
         # key, "the gate refused nothing" and "the gate was never wired" are

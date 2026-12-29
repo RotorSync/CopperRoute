@@ -13,6 +13,8 @@
 //! unaligned-pointer UB even for zero-length NumPy views while keeping
 //! ordinary aligned C-contiguous arrays zero-copy.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::mem::align_of;
 
 use rustc_hash::FxHashMap;
@@ -94,6 +96,52 @@ fn as_aligned_c_f64_2d<'py>(
     let typed = arr_owned
         .downcast::<PyArray2<f64>>()
         .map_err(|_| PyValueError::new_err(format!("{name}: expected a 2D float64 array")))?;
+    if !is_strictly_aligned_c::<f64>(typed.as_untyped()) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: unable to materialize aligned float64 array"
+        )));
+    }
+    Ok(Some(typed.readonly()))
+}
+
+/// Normalize `obj` into a strictly pointer-aligned C-contiguous 1D float64
+/// NumPy array. Returns `Ok(None)` for empty `(0,)` arrays.
+fn as_aligned_c_f64_1d<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<Option<PyReadonlyArray1<'py, f64>>> {
+    if let Ok(untyped) = obj.downcast::<PyUntypedArray>() {
+        if untyped.ndim() == 1 && untyped.shape()[0] == 0 {
+            return Ok(None);
+        }
+        if is_strictly_aligned_c::<f64>(untyped) {
+            if let Ok(typed) = obj.downcast::<PyArray1<f64>>() {
+                return Ok(Some(typed.readonly()));
+            }
+        }
+    }
+    let np = py.import("numpy")?;
+    let arr = np.call_method1("require", (obj, np.getattr("float64")?, ("C", "A")))?;
+    let untyped = arr
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 1D float64 array")))?;
+    if untyped.ndim() != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{name}: expected a 1D float64 array"
+        )));
+    }
+    if untyped.shape()[0] == 0 {
+        return Ok(None);
+    }
+    let arr_owned = if is_strictly_aligned_c::<f64>(untyped) {
+        arr
+    } else {
+        arr.call_method0("copy")?
+    };
+    let typed = arr_owned
+        .downcast::<PyArray1<f64>>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected a 1D float64 array")))?;
     if !is_strictly_aligned_c::<f64>(typed.as_untyped()) {
         return Err(PyValueError::new_err(format!(
             "{name}: unable to materialize aligned float64 array"
@@ -1064,6 +1112,503 @@ pub fn component_labels<'py>(
     Ok(out.into_pyarray(py).unbind())
 }
 
+
+// ---------------------------------------------------------------------------
+// Placement geometry kernels: airwire crossings, Prim MST, polylabel radius
+// ---------------------------------------------------------------------------
+
+#[inline(always)]
+fn ccw_strict(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> bool {
+    (cy - ay) * (bx - ax) > (by - ay) * (cx - ax)
+}
+
+#[derive(Clone, Copy)]
+struct BSeg {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    net: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+    w: f64,
+}
+
+fn count_crossings_impl(
+    a_slice: &[f64],
+    n_a: usize,
+    b_slice: &[f64],
+    n_b: usize,
+    net_w: Option<&[f64]>,
+) -> Result<(usize, f64), String> {
+    if n_a == 0 || n_b == 0 {
+        return Ok((0, 0.0));
+    }
+    let has_w = net_w.is_some();
+    let w_slice = net_w.unwrap_or(&[]);
+    let w_len = w_slice.len();
+
+    let mut b_segs = Vec::with_capacity(n_b);
+    for j in 0..n_b {
+        let base = j * 5;
+        let x1 = b_slice[base];
+        let y1 = b_slice[base + 1];
+        let x2 = b_slice[base + 2];
+        let y2 = b_slice[base + 3];
+        let net = b_slice[base + 4];
+        let w = if has_w {
+            let idx = net as isize;
+            if idx < 0 || (idx as usize) >= w_len {
+                return Err(format!("net_w index {idx} out of bounds for length {w_len}"));
+            }
+            w_slice[idx as usize]
+        } else {
+            0.0
+        };
+        let (min_x, max_x) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+        let (min_y, max_y) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
+        b_segs.push(BSeg {
+            x1,
+            y1,
+            x2,
+            y2,
+            net,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            w,
+        });
+    }
+
+    let eps = 0.001_f64;
+    let aabb_slack = 1e-9_f64;
+    let mut count: usize = 0;
+    let mut weighted: f64 = 0.0;
+
+    for i in 0..n_a {
+        let base = i * 5;
+        let a1x = a_slice[base];
+        let a1y = a_slice[base + 1];
+        let a2x = a_slice[base + 2];
+        let a2y = a_slice[base + 3];
+        let a_net = a_slice[base + 4];
+        let wa = if has_w {
+            let idx = a_net as isize;
+            if idx < 0 || (idx as usize) >= w_len {
+                return Err(format!("net_w index {idx} out of bounds for length {w_len}"));
+            }
+            w_slice[idx as usize]
+        } else {
+            0.0
+        };
+        let (a_min_x, a_max_x) = if a1x <= a2x { (a1x, a2x) } else { (a2x, a1x) };
+        let (a_min_y, a_max_y) = if a1y <= a2y { (a1y, a2y) } else { (a2y, a1y) };
+
+        for bs in &b_segs {
+            if a_max_x + aabb_slack < bs.min_x
+                || bs.max_x + aabb_slack < a_min_x
+                || a_max_y + aabb_slack < bs.min_y
+                || bs.max_y + aabb_slack < a_min_y
+            {
+                continue;
+            }
+            if a_net == bs.net {
+                continue;
+            }
+            if ((a1x - bs.x1).abs() < eps && (a1y - bs.y1).abs() < eps)
+                || ((a1x - bs.x2).abs() < eps && (a1y - bs.y2).abs() < eps)
+                || ((a2x - bs.x1).abs() < eps && (a2y - bs.y1).abs() < eps)
+                || ((a2x - bs.x2).abs() < eps && (a2y - bs.y2).abs() < eps)
+            {
+                continue;
+            }
+            let inter = (ccw_strict(a1x, a1y, bs.x1, bs.y1, bs.x2, bs.y2)
+                != ccw_strict(a2x, a2y, bs.x1, bs.y1, bs.x2, bs.y2))
+                && (ccw_strict(a1x, a1y, a2x, a2y, bs.x1, bs.y1)
+                    != ccw_strict(a1x, a1y, a2x, a2y, bs.x2, bs.y2));
+            if inter {
+                count += 1;
+                if has_w {
+                    let mw = if wa.is_nan() || bs.w.is_nan() {
+                        f64::NAN
+                    } else if wa >= bs.w {
+                        wa
+                    } else {
+                        bs.w
+                    };
+                    weighted += mw;
+                }
+            }
+        }
+    }
+
+    if has_w {
+        Ok((count, weighted))
+    } else {
+        Ok((count, count as f64))
+    }
+}
+
+/// Bit-exact Rust kernel for `placement.quench._count_crossings_np`.
+///
+/// Accepts (N, 5) and (M, 5) float64 arrays `[x1, y1, x2, y2, net_id]` and
+/// optional 1D float64 `net_w` lookup, returning `(count, weighted)`.
+#[pyfunction]
+#[pyo3(signature = (a, b, net_w=None))]
+pub fn count_crossings_rs<'py>(
+    py: Python<'py>,
+    a: &Bound<'py, PyAny>,
+    b: &Bound<'py, PyAny>,
+    net_w: Option<&Bound<'py, PyAny>>,
+) -> PyResult<(usize, f64)> {
+    let a_opt = as_aligned_c_f64_2d(py, a, "a", 5)?;
+    let b_opt = as_aligned_c_f64_2d(py, b, "b", 5)?;
+    let (a_ro, b_ro) = match (a_opt, b_opt) {
+        (Some(ar), Some(br)) => (ar, br),
+        _ => return Ok((0, 0.0)),
+    };
+    let a_slice = a_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("a: expected C-contiguous float64 array"))?;
+    let b_slice = b_ro
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("b: expected C-contiguous float64 array"))?;
+    let n_a = a_ro.shape()[0];
+    let n_b = b_ro.shape()[0];
+    let w_opt = match net_w {
+        Some(obj) => as_aligned_c_f64_1d(py, obj, "net_w")?,
+        None => None,
+    };
+    let w_slice = match &w_opt {
+        Some(ro) => Some(
+            ro.as_slice()
+                .map_err(|_| PyValueError::new_err("net_w: expected C-contiguous float64 array"))?,
+        ),
+        None => None,
+    };
+    count_crossings_impl(a_slice, n_a, b_slice, n_b, w_slice).map_err(PyValueError::new_err)
+}
+
+fn compute_mst_edges_impl(points: &[(f64, f64)], use_manhattan: bool) -> Vec<(usize, usize, f64)> {
+    let n = points.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    if n == 2 {
+        let dx = points[0].0 - points[1].0;
+        let dy = points[0].1 - points[1].1;
+        let dist = if use_manhattan {
+            dx.abs() + dy.abs()
+        } else {
+            (dx * dx + dy * dy).sqrt()
+        };
+        return vec![(0, 1, dist)];
+    }
+
+    let mut in_tree = vec![false; n];
+    let mut nearest = vec![0usize; n];
+    let mut min_dist = vec![f64::INFINITY; n];
+
+    in_tree[0] = true;
+    let (x0, y0) = points[0];
+    for j in 1..n {
+        let dx = points[j].0 - x0;
+        let dy = points[j].1 - y0;
+        min_dist[j] = if use_manhattan {
+            dx.abs() + dy.abs()
+        } else {
+            (dx * dx + dy * dy).sqrt()
+        };
+    }
+
+    let mut edges = Vec::with_capacity(n - 1);
+    for _ in 0..(n - 1) {
+        let mut best_j = 0usize;
+        let mut best_dist = f64::INFINITY;
+        let mut found_nan = false;
+        for j in 1..n {
+            if in_tree[j] {
+                continue;
+            }
+            let d = min_dist[j];
+            if d.is_nan() {
+                best_j = j;
+                best_dist = d;
+                found_nan = true;
+                break;
+            }
+            if d < best_dist {
+                best_dist = d;
+                best_j = j;
+            }
+        }
+        if found_nan || !best_dist.is_finite() {
+            break;
+        }
+        in_tree[best_j] = true;
+        edges.push((nearest[best_j], best_j, best_dist));
+        let (xb, yb) = points[best_j];
+        for j in 1..n {
+            if in_tree[j] {
+                continue;
+            }
+            let dx = points[j].0 - xb;
+            let dy = points[j].1 - yb;
+            let d = if use_manhattan {
+                dx.abs() + dy.abs()
+            } else {
+                (dx * dx + dy * dy).sqrt()
+            };
+            if d < min_dist[j] {
+                min_dist[j] = d;
+                nearest[j] = best_j;
+            }
+        }
+    }
+    edges
+}
+
+/// Bit-exact Prim MST kernel for `connectivity.compute_mst_edges`.
+///
+/// Strict-`<` tie-breaking matches NumPy `argmin` (first index wins).
+#[pyfunction]
+#[pyo3(signature = (points, use_manhattan=false))]
+pub fn compute_mst_edges_rs(
+    points: Vec<(f64, f64)>,
+    use_manhattan: bool,
+) -> Vec<(usize, usize, f64)> {
+    compute_mst_edges_impl(&points, use_manhattan)
+}
+
+// --- Polylabel (pole of inaccessibility) inscribed-circle radius ------------
+
+#[inline(always)]
+fn point_seg_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let mut x = ax;
+    let mut y = ay;
+    let mut dx = bx - x;
+    let mut dy = by - y;
+    if dx != 0.0 || dy != 0.0 {
+        let t = ((px - x) * dx + (py - y) * dy) / (dx * dx + dy * dy);
+        if t > 1.0 {
+            x = bx;
+            y = by;
+        } else if t > 0.0 {
+            x += dx * t;
+            y += dy * t;
+        }
+    }
+    dx = px - x;
+    dy = py - y;
+    dx * dx + dy * dy
+}
+
+fn signed_poly_dist(px: f64, py: f64, rings: &[&[(f64, f64)]]) -> f64 {
+    let mut inside = false;
+    let mut min_dist_sq = f64::INFINITY;
+    for ring in rings {
+        let len = ring.len();
+        if len < 2 {
+            continue;
+        }
+        let mut j = len - 1;
+        for i in 0..len {
+            let (ax, ay) = ring[i];
+            let (bx, by) = ring[j];
+            if (ay > py) != (by > py)
+                && px < (bx - ax) * (py - ay) / (by - ay) + ax
+            {
+                inside = !inside;
+            }
+            let d2 = point_seg_dist_sq(px, py, ax, ay, bx, by);
+            if d2 < min_dist_sq {
+                min_dist_sq = d2;
+            }
+            j = i;
+        }
+    }
+    let d = if min_dist_sq.is_finite() {
+        min_dist_sq.sqrt()
+    } else {
+        0.0
+    };
+    if inside { d } else { -d }
+}
+
+#[derive(Clone, Copy)]
+struct PolyCell {
+    x: f64,
+    y: f64,
+    h: f64,
+    d: f64,
+    max_d: f64,
+}
+
+impl PolyCell {
+    #[inline]
+    fn new(x: f64, y: f64, h: f64, rings: &[&[(f64, f64)]]) -> Self {
+        let d = signed_poly_dist(x, y, rings);
+        let max_d = d + h * std::f64::consts::SQRT_2;
+        Self { x, y, h, d, max_d }
+    }
+}
+
+impl PartialEq for PolyCell {
+    fn eq(&self, other: &Self) -> bool {
+        self.max_d.to_bits() == other.max_d.to_bits()
+    }
+}
+impl Eq for PolyCell {}
+
+impl PartialOrd for PolyCell {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PolyCell {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.max_d.total_cmp(&other.max_d)
+    }
+}
+
+fn exterior_centroid(ring: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let len = ring.len();
+    if len < 3 {
+        return None;
+    }
+    let mut area2 = 0.0_f64;
+    let mut cx = 0.0_f64;
+    let mut cy = 0.0_f64;
+    let mut j = len - 1;
+    for i in 0..len {
+        let (ax, ay) = ring[j];
+        let (bx, by) = ring[i];
+        let f = ax * by - bx * ay;
+        cx += (ax + bx) * f;
+        cy += (ay + by) * f;
+        area2 += f;
+        j = i;
+    }
+    if area2.abs() < 1e-18 {
+        None
+    } else {
+        Some((cx / (3.0 * area2), cy / (3.0 * area2)))
+    }
+}
+
+fn polylabel_radius_impl(
+    exterior: &[(f64, f64)],
+    interiors: &[Vec<(f64, f64)>],
+    tolerance: f64,
+) -> f64 {
+    if exterior.len() < 3 {
+        return 0.0;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in exterior {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    let cell_size = width.min(height);
+    if cell_size <= 0.0 || !cell_size.is_finite() {
+        return 0.0;
+    }
+    let tol = if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance
+    } else {
+        1e-4
+    };
+
+    let mut rings: Vec<&[(f64, f64)]> = Vec::with_capacity(1 + interiors.len());
+    rings.push(exterior);
+    for hole in interiors {
+        if hole.len() >= 3 {
+            rings.push(hole.as_slice());
+        }
+    }
+
+    let h = cell_size / 2.0;
+    let mut heap = BinaryHeap::new();
+
+    let nx = (width / cell_size).ceil().max(1.0) as usize;
+    let ny = (height / cell_size).ceil().max(1.0) as usize;
+    if nx.saturating_mul(ny) <= 4096 {
+        let mut x = min_x;
+        for _ in 0..nx {
+            let mut y = min_y;
+            for _ in 0..ny {
+                heap.push(PolyCell::new(x + h, y + h, h, &rings));
+                y += cell_size;
+            }
+            x += cell_size;
+        }
+    } else {
+        let big_h = width.max(height) / 2.0;
+        heap.push(PolyCell::new(min_x + width / 2.0, min_y + height / 2.0, big_h, &rings));
+    }
+
+    let mut best = if let Some((cx, cy)) = exterior_centroid(exterior) {
+        PolyCell::new(cx, cy, 0.0, &rings)
+    } else {
+        PolyCell::new(min_x + width / 2.0, min_y + height / 2.0, 0.0, &rings)
+    };
+    let bbox_cell = PolyCell::new(min_x + width / 2.0, min_y + height / 2.0, 0.0, &rings);
+    if bbox_cell.d > best.d {
+        best = bbox_cell;
+    }
+
+    let max_pops: usize = 500_000;
+    let mut pops: usize = 0;
+    while let Some(cell) = heap.pop() {
+        if cell.d > best.d {
+            best = cell;
+        }
+        if cell.max_d - best.d <= tol {
+            break;
+        }
+        pops += 1;
+        if pops >= max_pops {
+            break;
+        }
+        let nh = cell.h / 2.0;
+        if nh <= 0.0 {
+            continue;
+        }
+        heap.push(PolyCell::new(cell.x - nh, cell.y - nh, nh, &rings));
+        heap.push(PolyCell::new(cell.x + nh, cell.y - nh, nh, &rings));
+        heap.push(PolyCell::new(cell.x - nh, cell.y + nh, nh, &rings));
+        heap.push(PolyCell::new(cell.x + nh, cell.y + nh, nh, &rings));
+    }
+
+    if best.d > 0.0 { best.d } else { 0.0 }
+}
+
+/// Radius of the largest inscribed circle inside a polygon (exterior ring +
+/// optional interior hole rings), to `tolerance` mm via Mapbox polylabel.
+#[pyfunction]
+#[pyo3(signature = (exterior, interiors, tolerance=1e-4))]
+pub fn polylabel_radius_rs(
+    exterior: Vec<(f64, f64)>,
+    interiors: Vec<Vec<(f64, f64)>>,
+    tolerance: f64,
+) -> f64 {
+    polylabel_radius_impl(&exterior, &interiors, tolerance)
+}
+
 #[cfg(test)]
 mod wt9_capsule_tests {
     use super::*;
@@ -1161,5 +1706,97 @@ mod wt9_capsule_tests {
                 "mismatch for case ({x1}, {y1})->({x2}, {y2}), m={margin}, step={grid_step}, eps={tie_eps}"
             );
         }
+    }
+
+    #[test]
+    fn count_crossings_matches_bruteforce_fuzz() {
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_f = || -> f64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+        let eps = 0.001_f64;
+        for trial in 0..50 {
+            let na = (trial % 25) + 1;
+            let nb = ((trial * 7) % 30) + 1;
+            let mut a = Vec::with_capacity(na * 5);
+            let mut b = Vec::with_capacity(nb * 5);
+            for _ in 0..na {
+                a.push(next_f() * 20.0);
+                a.push(next_f() * 20.0);
+                a.push(next_f() * 20.0);
+                a.push(next_f() * 20.0);
+                a.push(((next_f() * 8.0) as usize) as f64);
+            }
+            for _ in 0..nb {
+                b.push(next_f() * 20.0);
+                b.push(next_f() * 20.0);
+                b.push(next_f() * 20.0);
+                b.push(next_f() * 20.0);
+                b.push(((next_f() * 8.0) as usize) as f64);
+            }
+            let weights: Vec<f64> = (0..10).map(|i| 1.0 + 0.5 * (i as f64)).collect();
+            let (fc, fw) = count_crossings_impl(&a, na, &b, nb, Some(&weights)).unwrap();
+            let mut bc = 0usize;
+            let mut bw = 0.0_f64;
+            for i in 0..na {
+                let (a1x, a1y, a2x, a2y, an) = (a[i*5], a[i*5+1], a[i*5+2], a[i*5+3], a[i*5+4]);
+                for j in 0..nb {
+                    let (b1x, b1y, b2x, b2y, bn) = (b[j*5], b[j*5+1], b[j*5+2], b[j*5+3], b[j*5+4]);
+                    if an == bn { continue; }
+                    if ((a1x - b1x).abs() < eps && (a1y - b1y).abs() < eps)
+                        || ((a1x - b2x).abs() < eps && (a1y - b2y).abs() < eps)
+                        || ((a2x - b1x).abs() < eps && (a2y - b1y).abs() < eps)
+                        || ((a2x - b2x).abs() < eps && (a2y - b2y).abs() < eps)
+                    {
+                        continue;
+                    }
+                    let inter = (ccw_strict(a1x, a1y, b1x, b1y, b2x, b2y)
+                        != ccw_strict(a2x, a2y, b1x, b1y, b2x, b2y))
+                        && (ccw_strict(a1x, a1y, a2x, a2y, b1x, b1y)
+                            != ccw_strict(a1x, a1y, a2x, a2y, b2x, b2y));
+                    if inter {
+                        bc += 1;
+                        bw += weights[an as usize].max(weights[bn as usize]);
+                    }
+                }
+            }
+            assert_eq!(fc, bc, "count mismatch on trial {trial}");
+            assert!((fw - bw).abs() < 1e-12, "weight mismatch on trial {trial}: {fw} vs {bw}");
+        }
+    }
+
+    #[test]
+    fn compute_mst_edges_exact_tie_breaking_and_lengths() {
+        let sq = vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let edges = compute_mst_edges_impl(&sq, false);
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges[0].0, 0);
+        assert_eq!(edges[0].1, 1);
+        assert!((edges[0].2 - 1.0).abs() < 1e-12);
+        let total: f64 = edges.iter().map(|e| e.2).sum();
+        assert!((total - 3.0).abs() < 1e-12);
+
+        let m_edges = compute_mst_edges_impl(&[(0.0, 0.0), (1.0, 2.0), (3.0, 2.0)], true);
+        assert_eq!(m_edges, vec![(0, 1, 3.0), (1, 2, 2.0)]);
+    }
+
+    #[test]
+    fn polylabel_radius_matches_exact_shapes() {
+        let rect = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 2.0), (0.0, 2.0), (0.0, 0.0)];
+        let r = polylabel_radius_impl(&rect, &[], 1e-4);
+        assert!((r - 1.0).abs() <= 2e-4, "rect r={r}");
+
+        let lshape = vec![
+            (0.0, 0.0), (5.0, 0.0), (5.0, 1.0),
+            (1.0, 1.0), (1.0, 5.0), (0.0, 5.0), (0.0, 0.0),
+        ];
+        let rl = polylabel_radius_impl(&lshape, &[], 1e-4);
+        let expected_l = 2.0 - std::f64::consts::SQRT_2; assert!((rl - expected_l).abs() <= 2e-4, "L-shape r={rl}");
+
+        let outer = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 0.0)];
+        let hole = vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0), (3.0, 3.0)];
+        let rh = polylabel_radius_impl(&outer, &[hole], 1e-4);
+        let expected_h = 3.0 * (2.0 - std::f64::consts::SQRT_2); assert!((rh - expected_h).abs() <= 2e-4, "holed square r={rh}");
     }
 }

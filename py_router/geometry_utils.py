@@ -464,10 +464,37 @@ def _areal_parts(geom):
 areal_parts = _areal_parts
 
 
+_POLYLABEL_RS = None
+_POLYLABEL_RS_TRIED = False
+
+
+def _get_polylabel_rs():
+    global _POLYLABEL_RS, _POLYLABEL_RS_TRIED
+    if not _POLYLABEL_RS_TRIED:
+        _POLYLABEL_RS_TRIED = True
+        try:
+            import os as _os, sys as _sys
+            _rr = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..', 'rust_router'))
+            if _os.path.isdir(_rr) and _rr not in _sys.path:
+                _sys.path.insert(0, _rr)
+            import grid_router
+            _POLYLABEL_RS = getattr(grid_router, 'polylabel_radius_rs', None)
+        except Exception:
+            _POLYLABEL_RS = None
+    return _POLYLABEL_RS
+
+
 def _inscribed_radius(poly) -> float:
     """Radius of the largest circle inside `poly`, to `THICKNESS_TOL_MM`.
-    shapely 2.1 has `maximum_inscribed_circle`; before it, `polylabel` finds
-    the same centre (the pole of inaccessibility)."""
+    Uses Rust Mapbox polylabel (`polylabel_radius_rs`) when available;
+    falls back to shapely 2.1's `maximum_inscribed_circle` or pure-Python
+    `polylabel`."""
+    rs = _get_polylabel_rs()
+    if rs is not None:
+        ext = [(float(c[0]), float(c[1])) for c in poly.exterior.coords]
+        holes = [[(float(c[0]), float(c[1])) for c in r.coords]
+                 for r in poly.interiors]
+        return float(rs(ext, holes, THICKNESS_TOL_MM))
     import shapely
     mic = getattr(shapely, 'maximum_inscribed_circle', None)
     if mic is not None:

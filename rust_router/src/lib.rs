@@ -5941,6 +5941,9 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::point_segment_distances, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::poly_keepout_cells, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::component_labels, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::count_crossings_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::compute_mst_edges_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::polylabel_radius_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_carve_segments, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_and_fine, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;

@@ -446,7 +446,8 @@ def perturb_poses(state, refs: Sequence[str],
 
 
 def perturb_swaps(state, blocks: Dict[str, Sequence[str]], rng: random.Random,
-                  n_swaps: int, attempts: int = SAMPLE_ATTEMPTS) -> List[Dict]:
+                  n_swaps: int, attempts: int = SAMPLE_ATTEMPTS, *,
+                  declared: Optional[Dict[str, Tuple[float, ...]]] = None) -> List[Dict]:
     """Exchange the positions of two free members of one block, n_swaps times.
 
     This is the rearrangement the quench's own swap phase cannot reach: its
@@ -483,40 +484,63 @@ def perturb_swaps(state, blocks: Dict[str, Sequence[str]], rng: random.Random,
         a, b = rng.sample(members, 2)
         pa, pb = state.parts[a], state.parts[b]
         ax, ay, bx, by = pa.x, pa.y, pb.x, pb.y
-        if not state.candidate_valid(a, bx, by, pa.rot, exclude={b}):
-            continue
-        if not state.candidate_valid(b, ax, ay, pb.rot, exclude={a}):
-            continue
-        # candidate_valid excluded the partner, so the two NEW poses were
-        # never tested against each other; do it exactly.
-        if getattr(state, 'courtyards_ignored', False):
-            # #1104: courtyards waived, so the two NEW poses are tested
-            # against each other the way the waived seat tests a pair: pads
-            # and holes at their own requirement, drills, bodies.
-            if pa.sides & pb.sides:
-                from .seeder import _drill_conflict
-                ctx = state.legality_ctx
-                if ctx is not None:
-                    sf = ctx.pair_shortfall(a, b, pose_a=(bx, by, pa.rot),
-                                            pose_b=(ax, ay, pb.rot))
-                    if (sf.pad > 1e-9 or sf.pad_overlap or sf.stack
-                            or sf.hole > 1e-9):
+        # Try keeping each part's own orientation first; if that fails and the
+        # two parts sit in differently-oriented slots, fall back to trading
+        # their slot orientations (respecting any declared rotation claims).
+        rot_pairs = [(pa.rot, pb.rot)]
+        if abs((pa.rot - pb.rot + 180.0) % 360.0 - 180.0) > 1e-6:
+            admits_a = (declared is None or a not in declared
+                        or any(abs((pb.rot - r + 180.0) % 360.0 - 180.0) < 1e-6
+                               for r in declared[a]))
+            admits_b = (declared is None or b not in declared
+                        or any(abs((pa.rot - r + 180.0) % 360.0 - 180.0) < 1e-6
+                               for r in declared[b]))
+            if admits_a and admits_b:
+                rot_pairs.append((pb.rot, pa.rot))
+
+        chosen = None
+        for ra_new, rb_new in rot_pairs:
+            pa.ensure_rotation(ra_new)
+            pb.ensure_rotation(rb_new)
+            if not state.candidate_valid(a, bx, by, ra_new, exclude={b}):
+                continue
+            if not state.candidate_valid(b, ax, ay, rb_new, exclude={a}):
+                continue
+            # candidate_valid excluded the partner, so the two NEW poses were
+            # never tested against each other; do it exactly.
+            if getattr(state, 'courtyards_ignored', False):
+                # #1104: courtyards waived, so the two NEW poses are tested
+                # against each other the way the waived seat tests a pair: pads
+                # and holes at their own requirement, drills, bodies.
+                if pa.sides & pb.sides:
+                    from .seeder import _drill_conflict
+                    ctx = state.legality_ctx
+                    if ctx is not None:
+                        sf = ctx.pair_shortfall(a, b, pose_a=(bx, by, ra_new),
+                                                pose_b=(ax, ay, rb_new))
+                        if (sf.pad > 1e-9 or sf.pad_overlap or sf.stack
+                                or sf.hole > 1e-9):
+                            continue
+                    if _drill_conflict(state, a, (bx, by, ra_new), b,
+                                       (ax, ay, rb_new)):
                         continue
-                if _drill_conflict(state, a, (bx, by, pa.rot), b,
-                                   (ax, ay, pb.rot)):
-                    continue
-            gap = None
-        else:
-            gap = pa.gap_to(pb, pa.rects(bx, by, pa.rot),
-                            pb.rects(ax, ay, pb.rot))
-        if gap is not None and gap < state.clearance:
+                gap = None
+            else:
+                gap = pa.gap_to(pb, pa.rects(bx, by, ra_new),
+                                pb.rects(ax, ay, rb_new))
+            if gap is not None and gap < state.clearance:
+                continue
+            chosen = (ra_new, rb_new)
+            break
+        if chosen is None:
             continue
-        state.apply_move(a, bx, by, pa.rot)
-        state.apply_move(b, ax, ay, pb.rot)
+        ra_new, rb_new = chosen
+        state.apply_move(a, bx, by, ra_new)
+        state.apply_move(b, ax, ay, rb_new)
         poses[a] = {'reference': a, 'new_x': bx, 'new_y': by,
-                    'new_rotation': pa.rot}
+                    'new_rotation': ra_new}
         poses[b] = {'reference': b, 'new_x': ax, 'new_y': ay,
-                    'new_rotation': pb.rot}
+                    'new_rotation': rb_new}
         made += 1
     return [poses[r] for r in sorted(poses)]
 
@@ -711,7 +735,7 @@ def generate(input_file: str, out_dir: str, *, seed: int = 0,
                         f'{(i - 1) // len(strategies)}')
         elif strategy == 'swap':
             n_swaps = rng.randint(1, 3)
-            poses = perturb_swaps(oracle, swap_blocks or {}, rng, n_swaps)
+            poses = perturb_swaps(oracle, swap_blocks or {}, rng, n_swaps, declared=_declared)
             if not poses and not swap_blocks:
                 note = 'swap: no blocks resolved (pass --intent or --group-by)'
         else:

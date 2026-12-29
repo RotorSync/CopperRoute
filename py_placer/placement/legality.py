@@ -89,11 +89,15 @@ def rotate_local_bounds(lmin_x, lmin_y, lmax_x, lmax_y, rotation):
 
 def rect_gap(a, b):
     """Smallest axis-aligned gap between two rects (negative if overlapping)."""
-    dx = max(a[0] - b[2], b[0] - a[2])
-    dy = max(a[1] - b[3], b[1] - a[3])
-    if dx < 0 and dy < 0:
-        return max(dx, dy)  # overlap amount (negative)
-    return math.hypot(max(dx, 0), max(dy, 0)) if (dx > 0 and dy > 0) else max(dx, dy)
+    dx1 = a[0] - b[2]
+    dx2 = b[0] - a[2]
+    dx = dx1 if dx1 > dx2 else dx2
+    dy1 = a[1] - b[3]
+    dy2 = b[1] - a[3]
+    dy = dy1 if dy1 > dy2 else dy2
+    if dx > 0.0 and dy > 0.0:
+        return math.hypot(dx, dy)
+    return dx if dx > dy else dy
 
 
 def rect_overlap_shortfall(a, b, clearance):
@@ -563,6 +567,8 @@ def far_geom(r):
 
 def far_gap(ra, rb) -> float:
     """`rect_gap` between two rects either of which may be a `FarSide`."""
+    if type(ra) is tuple and type(rb) is tuple:
+        return rect_gap(ra, rb)
     return min(rect_gap(a, b) for a in far_boxes(ra) for b in far_boxes(rb))
 
 
@@ -814,6 +820,13 @@ def pair_min_gap(a_sides, a_side, a_rect, a_tht,
     reduces to plain courtyard-vs-courtyard, which is what keeps the existing
     behaviour (and the existing tests) unchanged.
     """
+    if a_tht is None and b_tht is None:
+        if (a_side != b_side or a_rect is None or b_rect is None
+                or a_side not in a_sides or a_side not in b_sides):
+            return None
+        if type(a_rect) is tuple and type(b_rect) is tuple:
+            return rect_gap(a_rect, b_rect)
+        return far_gap(a_rect, b_rect)
     best = None
     for s in (a_sides & b_sides):
         ra = rect_on(s, a_side, a_rect, a_tht)
@@ -4001,7 +4014,7 @@ class PartPads:
                  'holes_local', 'holes_extent', 'n_pads', '_pad_cache',
                  '_hole_cache', '_keepout_cache', '_ext_cache', 'pad_floors',
                  'max_floor', 'clearance', 'hole_reach', 'holes_req',
-                 'pad_sides', '_ext_side_cache')
+                 'pad_sides', '_ext_side_cache', '_last_ext_pose', '_last_ext')
 
     def __init__(self, fp, clearance: float, model=None,
                  copper_holes: bool = True, npth_floor: float = None):
@@ -4236,6 +4249,8 @@ class PartPads:
         self._hole_cache: Dict[float, list] = {}
         self._keepout_cache: Dict[float, list] = {}
         self._ext_cache: Dict[float, Tuple[float, float, float, float]] = {}
+        self._last_ext_pose = None
+        self._last_ext = None
         self._ext_side_cache: Dict[Tuple[float, str], tuple] = {}
 
     def _delta_key(self, rot: float) -> float:
@@ -4357,10 +4372,14 @@ class PartPads:
         return ext or None
 
     def extent(self, x: float, y: float, rot: float):
+        pose = (x, y, rot)
+        if pose == self._last_ext_pose:
+            return self._last_ext
         e = self.extent_local(rot)
-        if e is None:
-            return None
-        return (x + e[0], y + e[1], x + e[2], y + e[3])
+        res = None if e is None else (x + e[0], y + e[1], x + e[2], y + e[3])
+        self._last_ext_pose = pose
+        self._last_ext = res
+        return res
 
     def hole_extent_rects(self, x: float, y: float, rot: float):
         """[(x0, y0, x1, y1)] one box per NPTH hole at its EXTENT radius (the
@@ -5342,9 +5361,46 @@ class LegalityContext:
                 why.update(check='keepout_band', blocker=None)
             return False
         pose = (x, y, rot)
+        parts = self.parts
+        pa = parts[ref]
+        ea = pa.extent(x, y, rot)
+        gr = self.graphics
+        ref_has_gr = bool(gr and ref in gr)
+        model = self._floors
+        base_clr = self.clearance
+        if model is not None:
+            pa_base_reach = max(base_clr, model.base, pa.max_floor)
+        else:
+            pa_base_reach = base_clr
+        pa_hole_reach = pa.hole_reach
+        pose_of = self.pose_of
+        ea0 = ea1 = ea2 = ea3 = 0.0
+        if ea is not None:
+            ea0, ea1, ea2, ea3 = ea
         for nb in neighbors:
             if nb == ref or (exclude is not None and nb in exclude):
                 continue
+            if not ref_has_gr and (not gr or nb not in gr):
+                if ea is None:
+                    continue
+                pb = parts.get(nb)
+                if pb is None:
+                    continue
+                pxb, pyb, prb = pose_of(nb)
+                eb = pb.extent(pxb, pyb, prb)
+                if eb is None:
+                    continue
+                reach = pa_base_reach
+                if model is not None and pb.max_floor > reach:
+                    reach = pb.max_floor
+                if pa_hole_reach > reach:
+                    reach = pa_hole_reach
+                if pb.hole_reach > reach:
+                    reach = pb.hole_reach
+                r_chk = reach - EPS
+                if (ea2 + r_chk <= eb[0] or eb[2] + r_chk <= ea0
+                        or ea3 + r_chk <= eb[1] or eb[3] + r_chk <= ea1):
+                    continue
             cur = self.pair_shortfall(ref, nb, pose_a=pose)
             if cur is ZERO_SHORTFALL:
                 continue

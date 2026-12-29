@@ -43,11 +43,17 @@ def _offsets(radius: float, step: float):
         r = ring * step
         ring_pts = []
         k = max(1, int(round(r / step)))
-        for i in range(-k, k + 1):
-            for j in range(-k, k + 1):
-                if max(abs(i), abs(j)) != k:
-                    continue                      # perimeter of this ring only
-                ring_pts.append((i * step, j * step))
+        # Enumerate the 4 perimeter sides directly in O(k) in the exact same
+        # (i, j) order as the nested loop so distance ties preserve identical order.
+        ks = k * step
+        for j in range(-k, k + 1):
+            ring_pts.append((-ks, j * step))
+        for i in range(-k + 1, k):
+            xs = i * step
+            ring_pts.append((xs, -ks))
+            ring_pts.append((xs, ks))
+        for j in range(-k, k + 1):
+            ring_pts.append((ks, j * step))
         ring_pts.sort(key=lambda d: (d[0] * d[0] + d[1] * d[1]))
         out.extend(ring_pts)
     return out
@@ -265,6 +271,121 @@ def rank_poses(pcb_data, board_path: str, ref: str, *, radius: float = 2.0,
     _esc = getattr(st, 'escape_board_term', None)
     escape_open = _esc is not None and _esc(ref) is not None
     escape_admitted = 0
+
+    # Fast exact incremental cost evaluator for standard QuenchState (O(deg)
+    # per candidate instead of O(N^2) full total_cost + apply_move round-trip).
+    _fast_eval = None
+    if (hasattr(st, 'airwires_excluding')
+            and hasattr(st, '_halo_pair_penalty')
+            and hasattr(st, '_edge_penalty')
+            and getattr(st, 'orient_weight', 0.0) == 0.0
+            and getattr(st, 'facing_weight', 0.0) == 0.0
+            and not getattr(st, '_corridor_boxes', ())):
+        from placement.quench import (
+            _airwires_for_points, _aw_array,
+            _count_crossings_np, _count_crossings_within,
+        )
+        _involved = set(part.nets)
+        _other_aw = st.airwires_excluding(_involved)
+        _static_pts = {}
+        _static_bbox = {}
+        for _nid in _involved:
+            _pre, _post = [], []
+            _seen = False
+            _mnx = _mny = float('inf')
+            _mxx = _mxy = float('-inf')
+            _cnt = 0
+            for _ro in st.net_refs[_nid]:
+                if _ro == ref:
+                    _seen = True
+                    continue
+                _dst = _post if _seen else _pre
+                for _gx, _gy, _pn in st.parts[_ro].pad_globals():
+                    if _pn == _nid:
+                        _dst.append((_gx, _gy))
+                        if _gx < _mnx: _mnx = _gx
+                        if _gx > _mxx: _mxx = _gx
+                        if _gy < _mny: _mny = _gy
+                        if _gy > _mxy: _mxy = _gy
+                        _cnt += 1
+            _static_pts[_nid] = (_pre, _post)
+            _static_bbox[_nid] = (_mnx, _mxx, _mny, _mxy, _cnt)
+
+        _other_parts = [(r_o, p_o) for r_o, p_o in st.parts.items() if r_o != ref]
+        _has_align = getattr(st, 'align_weight', 0.0) > 0.0
+        _net_w = st._net_w
+        _lw = st.length_weight
+        _cp = st.crossing_penalty
+
+        def _part_terms(px, py, prot):
+            pads = part.pad_globals(px, py, prot)
+            by_n = {}
+            for gx, gy, pn in pads:
+                if pn in _involved:
+                    lst = by_n.get(pn)
+                    if lst is None:
+                        by_n[pn] = [(gx, gy)]
+                    else:
+                        lst.append((gx, gy))
+            sub_aws = []
+            sub_hpwl = 0.0
+            for _nid in _involved:
+                _pre, _post = _static_pts[_nid]
+                _rp = by_n.get(_nid)
+                if _rp:
+                    _pts = (_pre + _rp + _post) if _post else (_pre + _rp)
+                else:
+                    _pts = (_pre + _post) if _post else _pre
+                sub_aws.extend(_airwires_for_points(_pts, _nid))
+                mnx, mxx, mny, mxy, cnt = _static_bbox[_nid]
+                if _rp:
+                    for gx, gy in _rp:
+                        if gx < mnx: mnx = gx
+                        if gx > mxx: mxx = gx
+                        if gy < mny: mny = gy
+                        if gy > mxy: mxy = gy
+                        cnt += 1
+                if cnt > 1:
+                    sub_hpwl += (mxx - mnx) + (mxy - mny)
+            sub_arr = _aw_array(sub_aws)
+            sub_len = st._weighted_length(sub_arr)
+            c_out, w_out = _count_crossings_np(sub_arr, _other_aw, _net_w)
+            c_in, w_in = _count_crossings_within(sub_arr, _net_w)
+            sub_x = c_out + c_in
+            sub_wx = w_out + w_in
+
+            rects = part.rects(px, py, prot)
+            rect = rects[0]
+            edge = st._edge_penalty(rect, ref)
+            halo = 0.0
+            for _ro, _po in _other_parts:
+                halo += st._halo_pair_penalty(part, rect, _po, _po.live_rect(),
+                                               rects_a=rects)
+            align = st._align_cost(ref, rect) if _has_align else 0.0
+            return sub_len, sub_x, sub_wx, halo, edge, sub_hpwl, align
+
+        _b_len, _b_x, _b_wx, _b_halo, _b_edge, _b_hpwl, _b_align = _part_terms(x0, y0, rot0)
+
+        def _fast_eval(px, py, prot):
+            s_len, s_x, s_wx, s_halo, s_edge, s_hpwl, s_align = _part_terms(px, py, prot)
+            d_len = s_len - _b_len
+            d_wx = s_wx - _b_wx
+            d_halo = s_halo - _b_halo
+            d_edge = s_edge - _b_edge
+            d_align = s_align - _b_align
+            return {
+                'total': base['total'] + _lw * d_len + _cp * d_wx + d_halo + d_edge + d_align,
+                'length': base['length'] + d_len,
+                'crossings': base['crossings'] + (s_x - _b_x),
+                'halo': base['halo'] + d_halo,
+                'edge': base['edge'] + d_edge,
+                'hpwl': base['hpwl'] + (s_hpwl - _b_hpwl),
+                'align': base['align'] + d_align,
+                'orient': base['orient'],
+                'facing': base['facing'],
+                'corridor_cut': base['corridor_cut'],
+            }
+
     for dx, dy in _offsets(radius, step):
         # THE SWEEP, which `--limit` never bounded: limit truncates the sorted
         # RESULT on the last line of this function, while every candidate here
@@ -300,9 +421,12 @@ def rank_poses(pcb_data, board_path: str, ref: str, *, radius: float = 2.0,
                     legal = bool(st.candidate_valid(ref, x, y, rot))
                 finally:
                     st.escape_closed.discard(ref)
-            st.apply_move(ref, x, y, rot)
-            cost = st.total_cost()
-            st.apply_move(ref, x0, y0, rot0)          # always restore
+            if _fast_eval is not None:
+                cost = _fast_eval(x, y, rot)
+            else:
+                st.apply_move(ref, x, y, rot)
+                cost = st.total_cost()
+                st.apply_move(ref, x0, y0, rot0)      # always restore
             inv = ref_inversions(st, ref, x, y, rot)
             row = {
                 'x': round(x, 4), 'y': round(y, 4), 'rot': rot,
@@ -343,8 +467,10 @@ def rank_poses(pcb_data, board_path: str, ref: str, *, radius: float = 2.0,
         diagnostics['in_place_evaluated'] = any(
             _same_rot(r, rot0) for r in rots)
         diagnostics['input_rotation'] = rot0
-    # cost, then least disturbance, then a stable rotation order
-    scored.sort(key=lambda p: (p['cost'], p['dist_mm'], p['rot']))
+    # cost, then least disturbance, then fewer forced pin-order inversions,
+    # then a stable rotation order
+    scored.sort(key=lambda p: (p['cost'], p['dist_mm'],
+                               p['components']['inversions'], p['rot']))
     return scored[:limit]
 
 

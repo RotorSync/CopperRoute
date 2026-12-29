@@ -8493,24 +8493,43 @@ def plan_check(intent: Intent, pcb_data, pcb_file: str, *,
     # #1162: on the reading the budget is graded in (check_assembly's drawn
     # outlines), from the grade's own exact pairs restricted to locked ones.
     fixed_refs = sorted(r for r in ctx.parts if r in ctx.locked)
-    _fixed = set(fixed_refs)
     fixed_pairs = []
-    for a_, b_, _rc, area in sorted(_ctx_overlap_exact(ctx)[2],
-                                    key=lambda p_: (p_[0], p_[1])):
-        if a_ in _fixed and b_ in _fixed:
-            if area > legality.EPS:
-                fixed_pairs.append((a_, b_, area))
-                out.append(Violation(
-                    rule='plan_fixed_overlap',
-                    severity=intent.severity_of('plan_fixed_overlap', WARN),
-                    ref=a_,
-                    message=(f"{a_} and {b_} are both LOCKED in the board and "
-                             f"their courtyards overlap by {area:.3f}mm2 -- "
-                             f"in every placement, since the seeder moves "
-                             f"neither"),
-                    measured={'pair': [a_, b_],
-                              'overlap_area_mm2': round(area, 4)},
-                    expected={'overlap_area_mm2': 0.0}))
+    if len(fixed_refs) >= 2 and not getattr(ctx.state, 'courtyards_ignored', False):
+        _st_fx = ctx.state
+        _cont_fx = set(getattr(_st_fx, 'container_refs', ()) or ())
+        _frefs = [r for r in fixed_refs if r not in _cont_fx]
+        if len(_frefs) >= 2:
+            if ctx._overlap_exact is not None:
+                _fixed = set(_frefs)
+                _fx_pairs = [p_ for p_ in ctx._overlap_exact[2]
+                             if p_[0] in _fixed and p_[1] in _fixed]
+            else:
+                _gps_fx = ctx.parts
+                if hasattr(_st_fx, 'pose'):
+                    _poses_fx = {r: tuple(_st_fx.pose(r)) for r in _frefs}
+                else:
+                    _poses_fx = {r: (_st_fx.parts[r].x, _st_fx.parts[r].y,
+                                     _st_fx.parts[r].rot)
+                                 for r in _frefs if r in _st_fx.parts}
+                _fx_pairs = legality.courtyard_overlap_pairs(
+                    _ctx_census(ctx), _frefs, _poses_fx,
+                    rect_of=lambda r: (_gps_fx[r].sides, _gps_fx[r].side,
+                                       _gps_fx[r].rect, _gps_fx[r].tht_rect))[2]
+            for a_, b_, _rc, area in sorted(_fx_pairs,
+                                            key=lambda p_: (p_[0], p_[1])):
+                if area > legality.EPS:
+                    fixed_pairs.append((a_, b_, area))
+                    out.append(Violation(
+                        rule='plan_fixed_overlap',
+                        severity=intent.severity_of('plan_fixed_overlap', WARN),
+                        ref=a_,
+                        message=(f"{a_} and {b_} are both LOCKED in the board and "
+                                 f"their courtyards overlap by {area:.3f}mm2 -- "
+                                 f"in every placement, since the seeder moves "
+                                 f"neither"),
+                        measured={'pair': [a_, b_],
+                                  'overlap_area_mm2': round(area, 4)},
+                        expected={'overlap_area_mm2': 0.0}))
     budget = (intent.legality_budget or {}).get('overlap_area')
     fixed_total = sum(x[2] for x in fixed_pairs)
     if budget is not None and fixed_total > float(budget) + legality.EPS:

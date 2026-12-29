@@ -105,6 +105,17 @@ Examples:
                         help="Disable rotation moves")
     parser.add_argument("--no-swap", action="store_true",
                         help="Disable same-footprint swap moves")
+    parser.add_argument("--swap-rotations", action="store_true",
+                        help="During same-footprint swaps, also test "
+                             "symmetry-preserving angle flips (e.g. 180 deg "
+                             "on 2-pad passives) to untangle crossings")
+    parser.add_argument("--refine", action="store_true",
+                        help="Run a local coarse-to-fine polish pass at half "
+                             "of --step (clamped to --grid-step) after the "
+                             "main quench converges")
+    parser.add_argument("--fine-step", type=float, default=None,
+                        help="Explicit step in mm for the local coarse-to-fine "
+                             "polish pass (must be strictly less than --step)")
     parser.add_argument("--max-passes", type=int, default=10,
                         help="Max quench passes (default: 10)")
     parser.add_argument("--group-by", default="none",
@@ -153,6 +164,14 @@ Examples:
         if args.swap_max_displacement > args.max_displacement:
             parser.error("--swap-max-displacement must not exceed "
                          "--max-displacement")
+    fine_step = args.fine_step
+    if fine_step is not None:
+        if fine_step <= 0:
+            parser.error("--fine-step must be > 0")
+        if fine_step >= args.step:
+            parser.error("--fine-step must be strictly less than --step")
+    elif args.refine and args.step > args.grid_step + 1e-9:
+        fine_step = max(args.grid_step, round(args.step / 2.0, 4))
 
     # #702: the intent is loaded BEFORE record_invocation, because an exit 2 on
     # an unreadable one touches no file -- and a manifest that carries a
@@ -279,6 +298,8 @@ Examples:
         min_gain_per_mm=args.min_gain_per_mm,
         move_unconnected=args.move_unconnected,
         intent_gate=intent_gate,
+        swap_rotations=args.swap_rotations,
+        fine_step=fine_step,
     )
 
     print(f"{len(placements)} parts moved")
