@@ -2281,7 +2281,10 @@ def _copper_savepoint(board):
         # Isolate mutable derived caches from the checkpoint's objects.
         for key in ('_rescue_map_cache', '_plane_fill_models',
                     '_foreign_seg_arr_cache', '_foreign_via_arr_cache',
-                    '_nr_copper_buckets'):
+                    '_nr_copper_buckets',
+                    '_wt4_ref_static_voids_pf',
+                    '_wt4_ref_dyn_sig_pf_cache',
+                    '_wt4_ref_dyn_poured_pf_cache'):
             vars(board).pop(key, None)
         # Working-map lift records are bound to the outer working_obstacles map;
         # isolate them during speculative builds and restore UNCONDITIONALLY on

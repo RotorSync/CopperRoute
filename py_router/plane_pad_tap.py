@@ -882,7 +882,11 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_pairwise_static_geom', '_pairwise_static_masks',
                    '_pairwise_dyn_masks', '_pairwise_baked_masks',
                    '_pairwise_mask_span_memo', '_pairwise_max_clip_area',
-                   '_pfm_copper_grid_cache', '_pfm_digest_pin', '_moat_domain_grids', '_tap_bi_elem_memo', '_net_keepout_bboxes'):
+                   '_pfm_copper_grid_cache', '_pfm_digest_pin', '_moat_domain_grids', '_tap_bi_elem_memo', '_net_keepout_bboxes',
+                   '_wt4_ref_plane_meta', '_wt4_ref_static_voids', '_wt4_ref_static_voids_pf',
+                   '_wt4_ref_pours_meta', '_wt4_ref_seg_runs_cache',
+                   '_wt4_ref_dyn_sig_cache', '_wt4_ref_dyn_poured_cache',
+                   '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 

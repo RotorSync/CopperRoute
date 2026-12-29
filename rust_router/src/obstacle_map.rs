@@ -510,6 +510,85 @@ impl TiledI32Map {
         }
     }
 
+    /// Tile-level max-merge from `other` into `self`, skipping any cells in `exempt`.
+    /// Returns the number of positive cells from `other` that were not exempted.
+    pub(crate) fn merge_max_from_exempt(
+        &mut self,
+        other: &TiledI32Map,
+        exempt: Option<&LayerExempt>,
+    ) -> usize {
+        if other.count == 0 {
+            return 0;
+        }
+        let mut stamped = 0usize;
+        for (ti, src_tile) in other.tiles.iter().enumerate() {
+            let (tx, ty) = other.tile_coords[ti];
+            let bx = (tx as i64) << PROX_TILE_BITS;
+            let by = (ty as i64) << PROX_TILE_BITS;
+            let tile_overlaps = match exempt {
+                Some(ex) => {
+                    bx <= ex.max_x as i64
+                        && bx + (PROX_TILE_MASK as i64) >= ex.min_x as i64
+                        && by <= ex.max_y as i64
+                        && by + (PROX_TILE_MASK as i64) >= ex.min_y as i64
+                }
+                None => false,
+            };
+            if tile_overlaps {
+                let ex = exempt.unwrap();
+                let bx32 = bx as i32;
+                let by32 = by as i32;
+                for s in 0..PROX_TILE_CELLS {
+                    let v = src_tile[s];
+                    if v > 0 {
+                        let gx = bx32 | (s & (PROX_TILE_MASK as usize)) as i32;
+                        let gy = by32 | (s >> PROX_TILE_BITS) as i32;
+                        if !ex.set.contains(&(gx, gy)) {
+                            self.set_max(gx, gy, v);
+                            stamped += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Fast path: tile is disjoint from exempt bbox.
+            if let Some(dst_idx_u32) = self.dir.get(tx, ty) {
+                let dst_tile = &mut self.tiles[dst_idx_u32 as usize];
+                let mut added = 0usize;
+                for s in 0..PROX_TILE_CELLS {
+                    let v = src_tile[s];
+                    if v > 0 {
+                        stamped += 1;
+                        let cur = dst_tile[s];
+                        if cur == 0 {
+                            dst_tile[s] = v;
+                            added += 1;
+                        } else if v > cur {
+                            dst_tile[s] = v;
+                        }
+                    }
+                }
+                self.count += added;
+            } else {
+                let mut nz = 0usize;
+                for &v in src_tile.iter() {
+                    if v > 0 {
+                        nz += 1;
+                    }
+                }
+                if nz > 0 {
+                    let idx = self.tiles.len() as u32;
+                    self.tiles.push(*src_tile);
+                    self.tile_coords.push((tx, ty));
+                    self.dir.insert(tx, ty, idx);
+                    self.count += nz;
+                    stamped += nz;
+                }
+            }
+        }
+        stamped
+    }
+
     pub fn clear(&mut self) {
         self.tiles.clear();
         self.tile_coords.clear();
@@ -2006,6 +2085,104 @@ impl BlockedBitmap {
     }
 }
 
+/// Per-layer exempt cell set with bounding box for fast tile/row rejection.
+pub(crate) struct LayerExempt {
+    pub(crate) lidx: i32,
+    pub(crate) min_x: i32,
+    pub(crate) max_x: i32,
+    pub(crate) min_y: i32,
+    pub(crate) max_y: i32,
+    pub(crate) set: rustc_hash::FxHashSet<(i32, i32)>,
+}
+
+fn build_layer_exempt(
+    exempt_by_layer: &[(i32, PyReadonlyArray2<i32>)],
+) -> PyResult<Vec<LayerExempt>> {
+    let mut ex_layers: Vec<LayerExempt> = Vec::with_capacity(exempt_by_layer.len());
+    for (lidx, pts_arr) in exempt_by_layer {
+        let pv = pts_arr.as_array();
+        if pv.nrows() == 0 {
+            continue;
+        }
+        if pv.ncols() != 2 {
+            return Err(PyValueError::new_err(
+                "exempt_by_layer entries must have shape (N, 2)",
+            ));
+        }
+        if let Some(existing) = ex_layers.iter_mut().find(|e| e.lidx == *lidx) {
+            existing.set.reserve(pv.nrows());
+            if let Some(sl) = pv.as_slice() {
+                for c in sl.chunks_exact(2) {
+                    let (x, y) = (c[0], c[1]);
+                    if x < existing.min_x { existing.min_x = x; }
+                    if x > existing.max_x { existing.max_x = x; }
+                    if y < existing.min_y { existing.min_y = y; }
+                    if y > existing.max_y { existing.max_y = y; }
+                    existing.set.insert((x, y));
+                }
+            } else {
+                for row in pv.rows() {
+                    let (x, y) = (row[0], row[1]);
+                    if x < existing.min_x { existing.min_x = x; }
+                    if x > existing.max_x { existing.max_x = x; }
+                    if y < existing.min_y { existing.min_y = y; }
+                    if y > existing.max_y { existing.max_y = y; }
+                    existing.set.insert((x, y));
+                }
+            }
+            continue;
+        }
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        let mut set = rustc_hash::FxHashSet::default();
+        set.reserve(pv.nrows());
+        if let Some(sl) = pv.as_slice() {
+            for c in sl.chunks_exact(2) {
+                let (x, y) = (c[0], c[1]);
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+                set.insert((x, y));
+            }
+        } else {
+            for row in pv.rows() {
+                let (x, y) = (row[0], row[1]);
+                if x < min_x { min_x = x; }
+                if x > max_x { max_x = x; }
+                if y < min_y { min_y = y; }
+                if y > max_y { max_y = y; }
+                set.insert((x, y));
+            }
+        }
+        ex_layers.push(LayerExempt {
+            lidx: *lidx,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            set,
+        });
+    }
+    Ok(ex_layers)
+}
+
+#[inline]
+fn is_cell_exempt(ex_layers: &[LayerExempt], l: i32, x: i32, y: i32) -> bool {
+    for ex in ex_layers {
+        if ex.lidx == l {
+            return x >= ex.min_x
+                && x <= ex.max_x
+                && y >= ex.min_y
+                && y <= ex.max_y
+                && ex.set.contains(&(x, y));
+        }
+    }
+    false
+}
+
 /// Persistent Arc-backed per-layer proximity field for zero-copy attachment
 /// onto `GridObstacleMap` (eliminates re-inserting 500k-1M unchanged static/
 /// fragility/track proximity rows on every net prepare).
@@ -2102,6 +2279,146 @@ impl ProximityField {
 
     pub fn is_empty(&self) -> bool {
         self.layers.iter().all(|m| m.is_empty())
+    }
+
+    /// Insert (N, 2) int32 [gx, gy] cells onto a single layer with constant `cost`
+    /// via per-cell max (avoids allocating an intermediate (N, 4) array).
+    pub fn add_layer_xy_const(
+        &mut self,
+        layer: usize,
+        xy: PyReadonlyArray2<i32>,
+        cost: i32,
+    ) -> PyResult<()> {
+        let arr = xy.as_array();
+        if arr.ncols() != 2 {
+            return Err(PyValueError::new_err(
+                "ProximityField.add_layer_xy_const expects array of shape (N, 2)",
+            ));
+        }
+        if arr.nrows() == 0 || cost <= 0 || layer >= self.num_layers {
+            return Ok(());
+        }
+        let layers = Arc::make_mut(&mut self.layers);
+        let lmap = &mut layers[layer];
+        if let Some(sl) = arr.as_slice() {
+            for c in sl.chunks_exact(2) {
+                lmap.set_max(c[0], c[1], cost);
+            }
+        } else {
+            for row in arr.rows() {
+                lmap.set_max(row[0], row[1], cost);
+            }
+        }
+        Ok(())
+    }
+
+    /// Rasterize Bresenham slot-penalty segments directly into `self.layers[lidx]`
+    /// via per-cell max (zero intermediate FxHashMap / sort / numpy array).
+    pub fn rasterize_slot_field(
+        &mut self,
+        lidx: usize,
+        segs: Vec<(i32, i32, i32, i32, usize)>,
+        offsets_list: Vec<Vec<(i32, i32, i32)>>,
+        sample_every: usize,
+    ) -> PyResult<()> {
+        if lidx >= self.num_layers || segs.is_empty() {
+            return Ok(());
+        }
+        let step_every = sample_every.max(1);
+        let layers = Arc::make_mut(&mut self.layers);
+        let lmap = &mut layers[lidx];
+        for &(gx1, gy1, gx2, gy2, bi) in &segs {
+            if bi >= offsets_list.len() {
+                continue;
+            }
+            let offs = &offsets_list[bi];
+            if offs.is_empty() {
+                continue;
+            }
+            let dx = (gx2 as i64 - gx1 as i64).abs();
+            let dy = (gy2 as i64 - gy1 as i64).abs();
+            let sx: i64 = if gx1 < gx2 { 1 } else { -1 };
+            let sy: i64 = if gy1 < gy2 { 1 } else { -1 };
+            let mut err = dx - dy;
+            let mut gx = gx1 as i64;
+            let mut gy = gy1 as i64;
+            let gx2_64 = gx2 as i64;
+            let gy2_64 = gy2 as i64;
+            let mut idx = 0usize;
+            loop {
+                if idx % step_every == 0 {
+                    for &(odx, ody, ov) in offs {
+                        if ov > 0 {
+                            let cx = gx + odx as i64;
+                            let cy = gy + ody as i64;
+                            if cx >= i32::MIN as i64
+                                && cx <= i32::MAX as i64
+                                && cy >= i32::MIN as i64
+                                && cy <= i32::MAX as i64
+                            {
+                                lmap.set_max(cx as i32, cy as i32, ov);
+                            }
+                        }
+                    }
+                }
+                if gx == gx2_64 && gy == gy2_64 {
+                    break;
+                }
+                let e2 = err * 2;
+                if e2 > -dy {
+                    err -= dy;
+                    gx += sx;
+                }
+                if e2 < dx {
+                    err += dx;
+                    gy += sy;
+                }
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Export positive cells as a deterministic sorted (N, 4) int32 [layer, gx, gy, cost] array.
+    #[pyo3(signature = (skip_layers=None))]
+    pub fn to_array<'py>(
+        &self,
+        py: Python<'py>,
+        skip_layers: Option<Vec<usize>>,
+    ) -> PyResult<Bound<'py, PyArray2<i32>>> {
+        let mut total = 0usize;
+        for (l, m) in self.layers.iter().enumerate() {
+            if skip_layers.as_ref().map_or(false, |sk| sk.contains(&l)) {
+                continue;
+            }
+            total += m.len();
+        }
+        if total == 0 {
+            let empty = numpy::ndarray::Array2::<i32>::zeros((0, 4));
+            return Ok(empty.into_pyarray(py));
+        }
+        let mut flat = Vec::with_capacity(total * 4);
+        let mut layer_items: Vec<(i32, i32, i32)> = Vec::new();
+        for (l, m) in self.layers.iter().enumerate() {
+            if skip_layers.as_ref().map_or(false, |sk| sk.contains(&l)) || m.is_empty() {
+                continue;
+            }
+            layer_items.clear();
+            layer_items.reserve(m.len());
+            m.for_each_nonzero(|gx, gy, v| layer_items.push((gx, gy, v)));
+            layer_items.sort_unstable_by_key(|&(gx, gy, _)| (gx, gy));
+            let li = l as i32;
+            for &(gx, gy, v) in &layer_items {
+                flat.push(li);
+                flat.push(gx);
+                flat.push(gy);
+                flat.push(v);
+            }
+        }
+        let nrows = flat.len() / 4;
+        let out = numpy::ndarray::Array2::from_shape_vec((nrows, 4), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(out.into_pyarray(py))
     }
 }
 
@@ -6024,6 +6341,115 @@ impl GridObstacleMap {
         }
     }
 
+    /// Zero-copy batch set of one or more (N, 4) [layer, gx, gy, cost] arrays
+    /// directly into `self.layer_proximity_costs`, skipping any cell in `exempt_by_layer`.
+    /// Eliminates `np.concatenate` and `filter_own_pad_exempt_rs` intermediate allocations.
+    pub fn set_layer_proximity_batches_exempt(
+        &mut self,
+        batches: Vec<PyReadonlyArray2<i32>>,
+        exempt_by_layer: Vec<(i32, PyReadonlyArray2<i32>)>,
+    ) -> PyResult<usize> {
+        if batches.is_empty() {
+            return Ok(0);
+        }
+        let ex_layers = build_layer_exempt(&exempt_by_layer)?;
+        let num_layers = self.num_layers;
+        let mut stamped = 0usize;
+        let mut touched = false;
+        for costs in &batches {
+            let arr = costs.as_array();
+            if arr.nrows() == 0 {
+                continue;
+            }
+            if arr.ncols() != 4 {
+                return Err(PyValueError::new_err(
+                    "set_layer_proximity_batches_exempt expects (N, 4) arrays",
+                ));
+            }
+            touched = true;
+            if let Some(sl) = arr.as_slice() {
+                if ex_layers.is_empty() {
+                    for c in sl.chunks_exact(4) {
+                        let l = c[0];
+                        let cost = c[3];
+                        if l >= 0 && (l as usize) < num_layers && cost > 0 {
+                            self.layer_proximity_costs[l as usize].set_max(c[1], c[2], cost);
+                            stamped += 1;
+                        }
+                    }
+                } else {
+                    for c in sl.chunks_exact(4) {
+                        let l = c[0];
+                        let cost = c[3];
+                        if l >= 0
+                            && (l as usize) < num_layers
+                            && cost > 0
+                            && !is_cell_exempt(&ex_layers, l, c[1], c[2])
+                        {
+                            self.layer_proximity_costs[l as usize].set_max(c[1], c[2], cost);
+                            stamped += 1;
+                        }
+                    }
+                }
+            } else {
+                for row in arr.rows() {
+                    let l = row[0];
+                    let cost = row[3];
+                    if l >= 0
+                        && (l as usize) < num_layers
+                        && cost > 0
+                        && (ex_layers.is_empty()
+                            || !is_cell_exempt(&ex_layers, l, row[1], row[2]))
+                    {
+                        self.layer_proximity_costs[l as usize].set_max(row[1], row[2], cost);
+                        stamped += 1;
+                    }
+                }
+            }
+        }
+        if touched {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        }
+        Ok(stamped)
+    }
+
+    /// Tile-level max-merge of a persistent `ProximityField` directly into
+    /// `self.layer_proximity_costs`, skipping any cell in `exempt_by_layer` and
+    /// any layer in `skip_layers`.
+    #[pyo3(signature = (field, exempt_by_layer, skip_layers=None))]
+    pub fn merge_layer_proximity_field_exempt(
+        &mut self,
+        field: &ProximityField,
+        exempt_by_layer: Vec<(i32, PyReadonlyArray2<i32>)>,
+        skip_layers: Option<Vec<usize>>,
+    ) -> PyResult<usize> {
+        if field.num_layers != self.num_layers {
+            return Err(PyValueError::new_err(
+                "ProximityField num_layers must match GridObstacleMap num_layers",
+            ));
+        }
+        if field.is_empty() {
+            return Ok(0);
+        }
+        let ex_layers = build_layer_exempt(&exempt_by_layer)?;
+        let mut stamped = 0usize;
+        for l in 0..self.num_layers {
+            if skip_layers.as_ref().map_or(false, |sk| sk.contains(&l)) {
+                continue;
+            }
+            if field.layers[l].is_empty() {
+                continue;
+            }
+            let ex = ex_layers.iter().find(|e| e.lidx == l as i32);
+            stamped += self.layer_proximity_costs[l]
+                .merge_max_from_exempt(&field.layers[l], ex);
+        }
+        if stamped > 0 {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        }
+        Ok(stamped)
+    }
+
     /// Attach (or clear with None) a persistent Arc-shared base ProximityField
     /// in O(1) time. Effective layer proximity cost at any cell is
     /// `max(base_cost, overlay_cost)`.
@@ -8459,6 +8885,78 @@ mod tests {
     }
 
     #[test]
+    fn tiled_merge_max_from_exempt_skips_only_exempt_cells() {
+        let mut src = TiledI32Map::new();
+        src.set_max(10, 10, 500);
+        src.set_max(11, 10, 600);
+        src.set_max(100, 100, 700);
+        src.set_max(-5, -5, 800);
+
+        let mut dst = TiledI32Map::new();
+        dst.set_max(10, 10, 200);
+        dst.set_max(11, 10, 900);
+
+        let mut set = rustc_hash::FxHashSet::default();
+        set.insert((10, 10));
+        set.insert((-5, -5));
+        let ex = LayerExempt {
+            lidx: 0,
+            min_x: -5,
+            max_x: 10,
+            min_y: -5,
+            max_y: 10,
+            set,
+        };
+        let stamped = dst.merge_max_from_exempt(&src, Some(&ex));
+        assert_eq!(stamped, 2);
+        assert_eq!(dst.get(10, 10), 200);
+        assert_eq!(dst.get(11, 10), 900);
+        assert_eq!(dst.get(100, 100), 700);
+        assert_eq!(dst.get(-5, -5), 0);
+        assert_eq!(dst.len(), 3);
+    }
+
+    #[test]
+    fn dedup_max_lxyc_flat_dense_and_sparse_parity() {
+        let rows = vec![
+            1, 5, 2, 100,
+            0, -3, 4, 50,
+            0, -3, 4, 250,
+            0, -3, 3, -10,
+            1, 5, 2, 80,
+            1, 4, 9, 300,
+        ];
+        let out = dedup_max_lxyc_flat(&rows);
+        assert_eq!(
+            out,
+            vec![
+                0, -3, 3, -10,
+                0, -3, 4, 250,
+                1, 4, 9, 300,
+                1, 5, 2, 100,
+            ]
+        );
+        let mixed = vec![
+            1, 0, 0, 10,
+            1, 100_000, 100_000, 20,
+            0, 2, 2, 30,
+            0, 2, 2, 40,
+            1, 0, 0, 15,
+        ];
+        let out_m = dedup_max_lxyc_flat(&mixed);
+        assert_eq!(
+            out_m,
+            vec![
+                0, 2, 2, 40,
+                1, 0, 0, 15,
+                1, 100_000, 100_000, 20,
+            ]
+        );
+        let min_rows = vec![0, 1, 1, i32::MIN, 0, 1, 2, 5];
+        assert_eq!(dedup_max_lxyc_flat(&min_rows), vec![0, 1, 1, i32::MIN, 0, 1, 2, 5]);
+    }
+
+    #[test]
     fn dense_tile_dir_and_cell_block_probe_exact_parity() {
         // Dense + negative + extreme outlier coordinates in TiledI32Map & TiledRefCount
         let mut tm = TiledI32Map::new();
@@ -9345,6 +9843,9 @@ pub fn rasterize_slot_field_rs<'py>(
         loop {
             if idx % step_every == 0 {
                 for &(odx, ody, ov) in offs {
+                    if ov <= 0 {
+                        continue;
+                    }
                     let cx = gx + odx;
                     let cy = gy + ody;
                     let k = (((cx as i64) & 0xFFFF_FFFF) as u64) << 32 | (((cy as i64) & 0xFFFF_FFFF) as u64);
@@ -9390,6 +9891,181 @@ pub fn rasterize_slot_field_rs<'py>(
     Ok(arr.into_pyarray(py))
 }
 
+/// Pure-Rust core of `dedup_max_lxyc_rs`: reduces flat `[l, x, y, c]` rows to
+/// sorted unique `(l, x, y)` keeping max `c`. Uses a dense column-major max-grid
+/// per layer (O(N), zero hashing, zero quicksort) when the layer bbox is compact,
+/// falling back to FxHashMap + sort for sparse/extreme coordinates.
+fn dedup_max_lxyc_flat(rows: &[i32]) -> Vec<i32> {
+    let nrows = rows.len() / 4;
+    if nrows == 0 {
+        return Vec::new();
+    }
+    struct LayerBBox {
+        lidx: i32,
+        count: usize,
+        min_x: i32,
+        max_x: i32,
+        min_y: i32,
+        max_y: i32,
+    }
+    let mut layers: Vec<LayerBBox> = Vec::with_capacity(4);
+    let mut has_i32_min = false;
+    for chunk in rows.chunks_exact(4) {
+        let l = chunk[0];
+        let x = chunk[1];
+        let y = chunk[2];
+        if chunk[3] == i32::MIN {
+            has_i32_min = true;
+        }
+        if let Some(lb) = layers.iter_mut().find(|b| b.lidx == l) {
+            lb.count += 1;
+            if x < lb.min_x { lb.min_x = x; }
+            if x > lb.max_x { lb.max_x = x; }
+            if y < lb.min_y { lb.min_y = y; }
+            if y > lb.max_y { lb.max_y = y; }
+        } else {
+            layers.push(LayerBBox {
+                lidx: l,
+                count: 1,
+                min_x: x,
+                max_x: x,
+                min_y: y,
+                max_y: y,
+            });
+        }
+    }
+    layers.sort_unstable_by_key(|b| b.lidx);
+
+    const MAX_DENSE_CELLS: i64 = 8_000_000;
+    let mut flat: Vec<i32> = Vec::with_capacity(nrows.min(1_000_000) * 4);
+    let single_layer = layers.len() == 1;
+    let mut fallback_layers: Vec<i32> = Vec::new();
+    for lb in &layers {
+        let w = lb.max_x as i64 - lb.min_x as i64 + 1;
+        let h = lb.max_y as i64 - lb.min_y as i64 + 1;
+        let area = w.saturating_mul(h);
+        let density_limit = (lb.count as i64).saturating_mul(16).max(65_536);
+        let use_dense = !has_i32_min && w > 0 && h > 0 && area <= MAX_DENSE_CELLS && area <= density_limit;
+        if !use_dense {
+            fallback_layers.push(lb.lidx);
+            continue;
+        }
+        let wu = w as usize;
+        let hu = h as usize;
+        // Column-major [dx * hu + dy] so emitting dx=0..wu, dy=0..hu is exact (l, x, y) sorted order!
+        let mut grid = vec![i32::MIN; wu * hu];
+        let min_x = lb.min_x;
+        let min_y = lb.min_y;
+        let target_l = lb.lidx;
+        if single_layer {
+            for chunk in rows.chunks_exact(4) {
+                let idx = ((chunk[1] as i64 - min_x as i64) as usize) * hu
+                    + ((chunk[2] as i64 - min_y as i64) as usize);
+                let c = chunk[3];
+                if c > grid[idx] {
+                    grid[idx] = c;
+                }
+            }
+        } else {
+            for chunk in rows.chunks_exact(4) {
+                if chunk[0] == target_l {
+                    let idx = ((chunk[1] as i64 - min_x as i64) as usize) * hu
+                        + ((chunk[2] as i64 - min_y as i64) as usize);
+                    let c = chunk[3];
+                    if c > grid[idx] {
+                        grid[idx] = c;
+                    }
+                }
+            }
+        }
+        for dx in 0..wu {
+            let x = (min_x as i64 + dx as i64) as i32;
+            let col_base = dx * hu;
+            for dy in 0..hu {
+                let c = grid[col_base + dy];
+                if c != i32::MIN {
+                    flat.push(target_l);
+                    flat.push(x);
+                    flat.push((min_y as i64 + dy as i64) as i32);
+                    flat.push(c);
+                }
+            }
+        }
+    }
+
+    if !fallback_layers.is_empty() {
+        if fallback_layers.len() == layers.len() {
+            let mut map: rustc_hash::FxHashMap<(i32, i32, i32), i32> =
+                rustc_hash::FxHashMap::default();
+            map.reserve(nrows);
+            for chunk in rows.chunks_exact(4) {
+                let key = (chunk[0], chunk[1], chunk[2]);
+                let cost = chunk[3];
+                map.entry(key)
+                    .and_modify(|c| {
+                        if cost > *c {
+                            *c = cost;
+                        }
+                    })
+                    .or_insert(cost);
+            }
+            let mut items: Vec<((i32, i32, i32), i32)> = map.into_iter().collect();
+            items.sort_unstable_by_key(|&(k, _)| k);
+            flat.clear();
+            flat.reserve(items.len() * 4);
+            for ((l, x, y), c) in items {
+                flat.push(l);
+                flat.push(x);
+                flat.push(y);
+                flat.push(c);
+            }
+        } else {
+            let mut by_layer: Vec<(i32, Vec<i32>)> = Vec::with_capacity(layers.len());
+            let mut pos = 0usize;
+            for lb in &layers {
+                if fallback_layers.contains(&lb.lidx) {
+                    let mut map: rustc_hash::FxHashMap<(i32, i32), i32> =
+                        rustc_hash::FxHashMap::default();
+                    map.reserve(lb.count);
+                    for chunk in rows.chunks_exact(4) {
+                        if chunk[0] == lb.lidx {
+                            let cost = chunk[3];
+                            map.entry((chunk[1], chunk[2]))
+                                .and_modify(|c| {
+                                    if cost > *c {
+                                        *c = cost;
+                                    }
+                                })
+                                .or_insert(cost);
+                        }
+                    }
+                    let mut items: Vec<((i32, i32), i32)> = map.into_iter().collect();
+                    items.sort_unstable_by_key(|&(k, _)| k);
+                    let mut lf = Vec::with_capacity(items.len() * 4);
+                    for ((x, y), c) in items {
+                        lf.push(lb.lidx);
+                        lf.push(x);
+                        lf.push(y);
+                        lf.push(c);
+                    }
+                    by_layer.push((lb.lidx, lf));
+                } else {
+                    let start = pos;
+                    while pos < flat.len() && flat[pos] == lb.lidx {
+                        pos += 4;
+                    }
+                    by_layer.push((lb.lidx, flat[start..pos].to_vec()));
+                }
+            }
+            flat.clear();
+            for (_, lf) in by_layer {
+                flat.extend_from_slice(&lf);
+            }
+        }
+    }
+    flat
+}
+
 /// Fast Rust twin of `plane_fragility.py:_dedup_max`: reduces `(N, 4)` int32
 /// `[layer, gx, gy, cost]` to one row per `(layer, gx, gy)` keeping max cost.
 #[pyfunction]
@@ -9403,43 +10079,24 @@ pub fn dedup_max_lxyc_rs<'py>(
         let empty = numpy::ndarray::Array2::<i32>::zeros((0, 4));
         return Ok(empty.into_pyarray(py));
     }
-    let mut map: rustc_hash::FxHashMap<(i32, i32, i32), i32> = rustc_hash::FxHashMap::default();
-    map.reserve(nrows);
-    if let Some(sl) = view.as_slice() {
-        for chunk in sl.chunks_exact(4) {
-            let key = (chunk[0], chunk[1], chunk[2]);
-            let cost = chunk[3];
-            map.entry(key)
-                .and_modify(|c| {
-                    if cost > *c {
-                        *c = cost;
-                    }
-                })
-                .or_insert(cost);
-        }
+    if view.ncols() != 4 {
+        return Err(PyValueError::new_err(
+            "dedup_max_lxyc_rs expects array of shape (N, 4)",
+        ));
+    }
+    let flat = if let Some(sl) = view.as_slice() {
+        dedup_max_lxyc_flat(sl)
     } else {
+        let mut owned = Vec::with_capacity(nrows * 4);
         for row in view.rows() {
-            let key = (row[0], row[1], row[2]);
-            let cost = row[3];
-            map.entry(key)
-                .and_modify(|c| {
-                    if cost > *c {
-                        *c = cost;
-                    }
-                })
-                .or_insert(cost);
+            owned.push(row[0]);
+            owned.push(row[1]);
+            owned.push(row[2]);
+            owned.push(row[3]);
         }
-    }
-    let mut items: Vec<((i32, i32, i32), i32)> = map.into_iter().collect();
-    items.sort_unstable_by_key(|&(k, _)| k);
-    let n = items.len();
-    let mut flat = Vec::with_capacity(n * 4);
-    for ((l, x, y), c) in items {
-        flat.push(l);
-        flat.push(x);
-        flat.push(y);
-        flat.push(c);
-    }
+        dedup_max_lxyc_flat(&owned)
+    };
+    let n = flat.len() / 4;
     let out = numpy::ndarray::Array2::from_shape_vec((n, 4), flat)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     Ok(out.into_pyarray(py))
@@ -9457,37 +10114,12 @@ pub fn filter_own_pad_exempt_rs<'py>(
     if nrows == 0 || exempt_by_layer.is_empty() {
         return Ok(view.to_owned().into_pyarray(py));
     }
-    struct LayerEx {
-        lidx: i32,
-        min_x: i32,
-        max_x: i32,
-        min_y: i32,
-        max_y: i32,
-        set: rustc_hash::FxHashSet<(i32, i32)>,
+    if view.ncols() != 4 {
+        return Err(PyValueError::new_err(
+            "filter_own_pad_exempt_rs expects array of shape (N, 4)",
+        ));
     }
-    let mut ex_layers: Vec<LayerEx> = Vec::with_capacity(exempt_by_layer.len());
-    for (lidx, pts_arr) in &exempt_by_layer {
-        let pv = pts_arr.as_array();
-        if pv.nrows() == 0 {
-            continue;
-        }
-        let mut min_x = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut min_y = i32::MAX;
-        let mut max_y = i32::MIN;
-        let mut set = rustc_hash::FxHashSet::default();
-        set.reserve(pv.nrows());
-        for row in pv.rows() {
-            let x = row[0];
-            let y = row[1];
-            if x < min_x { min_x = x; }
-            if x > max_x { max_x = x; }
-            if y < min_y { min_y = y; }
-            if y > max_y { max_y = y; }
-            set.insert((x, y));
-        }
-        ex_layers.push(LayerEx { lidx: *lidx, min_x, max_x, min_y, max_y, set });
-    }
+    let ex_layers = build_layer_exempt(&exempt_by_layer)?;
     if ex_layers.is_empty() {
         return Ok(view.to_owned().into_pyarray(py));
     }
@@ -9495,41 +10127,17 @@ pub fn filter_own_pad_exempt_rs<'py>(
     let mut kept = 0usize;
     if let Some(sl) = view.as_slice() {
         for chunk in sl.chunks_exact(4) {
-            let l = chunk[0];
-            let x = chunk[1];
-            let y = chunk[2];
-            let mut drop = false;
-            for ex in &ex_layers {
-                if ex.lidx == l {
-                    if x >= ex.min_x && x <= ex.max_x && y >= ex.min_y && y <= ex.max_y && ex.set.contains(&(x, y)) {
-                        drop = true;
-                    }
-                    break;
-                }
-            }
-            if !drop {
+            if !is_cell_exempt(&ex_layers, chunk[0], chunk[1], chunk[2]) {
                 flat.extend_from_slice(chunk);
                 kept += 1;
             }
         }
     } else {
         for row in view.rows() {
-            let l = row[0];
-            let x = row[1];
-            let y = row[2];
-            let mut drop = false;
-            for ex in &ex_layers {
-                if ex.lidx == l {
-                    if x >= ex.min_x && x <= ex.max_x && y >= ex.min_y && y <= ex.max_y && ex.set.contains(&(x, y)) {
-                        drop = true;
-                    }
-                    break;
-                }
-            }
-            if !drop {
-                flat.push(l);
-                flat.push(x);
-                flat.push(y);
+            if !is_cell_exempt(&ex_layers, row[0], row[1], row[2]) {
+                flat.push(row[0]);
+                flat.push(row[1]);
+                flat.push(row[2]);
                 flat.push(row[3]);
                 kept += 1;
             }

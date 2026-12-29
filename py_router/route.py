@@ -1979,6 +1979,40 @@ _RECONCILE_TX_RIP_NAMES: _contextvars.ContextVar = _contextvars.ContextVar(
 )
 from net_rescue import _RECONCILE_DEADLINE
 
+
+def _compute_default_reconcile_budget(elapsed_s: float, n_targets: int) -> float:
+    """Default wall-clock budget (seconds) for final reconciliation.
+
+    Small/medium boards (< 40 failed targets) keep the historical 25% / 600s cap
+    so fast boards stay tight. Dense boards (>= 40 failed targets) scale to 35%
+    up to a 1200s cap so multi-lap reconciliation is not cut off after lap 1.
+    """
+    dense = int(n_targets or 0) >= 40
+    frac = 0.35 if dense else 0.25
+    cap = 1200.0 if dense else 600.0
+    return max(90.0, min(cap, max(0.0, float(elapsed_s)) * frac))
+
+
+def _reconcile_lap2_grace_extension(
+    lap_idx: int,
+    budget_explicit: bool,
+    budget_s: float,
+    elapsed_since_rec_start: float,
+    last_lap_recovered: int,
+    lap1_elapsed: float,
+) -> float:
+    """Return bounded extra seconds for lap 2 when lap 1 actively recovered nets
+    but consumed the default budget on its own. Never extends explicit budgets."""
+    if (
+        lap_idx == 1
+        and not budget_explicit
+        and budget_s > 0.0
+        and elapsed_since_rec_start >= budget_s
+        and last_lap_recovered >= 5
+    ):
+        return min(600.0, max(120.0, max(0.0, float(lap1_elapsed)) * 0.75))
+    return 0.0
+
 _NESTED_CALL_LEDGERS = (
     '_preexisting_rips',
     '_rip_saved',
@@ -8478,22 +8512,27 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             if _esc_on_tx else None
         )
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)
-        _dl_tok = None
+        _dl_tokens = []
         try:
             _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
-            _default_rec_budget = max(90.0, min(600.0, (time.monotonic() - _wall_t0) * 0.25))
+            _default_rec_budget = _compute_default_reconcile_budget(
+                time.monotonic() - _wall_t0, len(_rec_names)
+            )
+            _rec_budget_explicit = False
             try:
                 if reconcile_budget_s is not None:
                     _rec_budget_outer = float(reconcile_budget_s)
+                    _rec_budget_explicit = True
                 elif _env_rec_b_outer is not None:
                     _rec_budget_outer = float(_env_rec_b_outer)
+                    _rec_budget_explicit = True
                 else:
                     _rec_budget_outer = _default_rec_budget
             except (TypeError, ValueError):
                 _rec_budget_outer = _default_rec_budget
-            _dl_tok = _RECONCILE_DEADLINE.set(
+            _dl_tokens.append(_RECONCILE_DEADLINE.set(
                 (time.monotonic() + _rec_budget_outer) if _rec_budget_outer > 0 else None
-            )
+            ))
             _rk = dict(_reconcile_kwargs)
             # force_reroute must NOT forward: the strip already happened in
             # THIS run; a forwarded flag would re-strip the retried nets'
@@ -8732,10 +8771,22 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rt = 0.0
                 _rec_t0 = time.monotonic()
                 _rec_budget_s = _rec_budget_outer
+                _last_lap_rok = 0
+                _lap1_elapsed = 0.0
                 for _lap10 in range(3):
                     if _lap10 > 0 and _rec_budget_s > 0 and (time.monotonic() - _rec_t0) >= _rec_budget_s:
-                        print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
-                        break
+                        _ext_s = _reconcile_lap2_grace_extension(
+                            _lap10, _rec_budget_explicit, _rec_budget_s,
+                            time.monotonic() - _rec_t0, _last_lap_rok, _lap1_elapsed,
+                        )
+                        if _ext_s > 0.0:
+                            _rec_budget_s = (time.monotonic() - _rec_t0) + _ext_s
+                            _dl_tokens.append(_RECONCILE_DEADLINE.set(time.monotonic() + _ext_s))
+                            print(f"  Reconciliation: lap 1 recovered {_last_lap_rok} nets; granting bounded lap-2 grace (+{_ext_s:.0f}s)")
+                        else:
+                            print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
+                            break
+                    _lap_t0 = time.monotonic()
                     # GUI-parity reconciliation (gap-closure): re-invoke against
                     # the SAME in-memory board (the copper this run just
                     # committed lives in pcb_data, not in any file) and merge
@@ -8771,6 +8822,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _rok += _lrok
                     _rfail = _lrfail
                     _rt += _lrt
+                    _last_lap_rok = _lrok
+                    if _lap10 == 0:
+                        _lap1_elapsed = time.monotonic() - _lap_t0
                     _our_new_segs = set()
                     for _r in results_data.get('results', []):
                         for _s in (_r.get('new_segments') or []):
@@ -8861,15 +8915,30 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _rfail, _rt = 0, 0.0
                 _rec_t0 = time.monotonic()
                 _rec_budget_s = _rec_budget_outer
+                _last_lap_rok = 0
+                _lap1_elapsed = 0.0
                 for _lap10 in range(3):
                     if _lap10 > 0 and _rec_budget_s > 0 and (time.monotonic() - _rec_t0) >= _rec_budget_s:
-                        print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
-                        break
+                        _ext_s = _reconcile_lap2_grace_extension(
+                            _lap10, _rec_budget_explicit, _rec_budget_s,
+                            time.monotonic() - _rec_t0, _last_lap_rok, _lap1_elapsed,
+                        )
+                        if _ext_s > 0.0:
+                            _rec_budget_s = (time.monotonic() - _rec_t0) + _ext_s
+                            _dl_tokens.append(_RECONCILE_DEADLINE.set(time.monotonic() + _ext_s))
+                            print(f"  Reconciliation: lap 1 recovered {_last_lap_rok} nets; granting bounded lap-2 grace (+{_ext_s:.0f}s)")
+                        else:
+                            print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
+                            break
+                    _lap_t0 = time.monotonic()
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _rec_names, **_rk)
                     _rok += _lrok
                     _rfail = _lrfail
                     _rt += _lrt
+                    _last_lap_rok = _lrok
+                    if _lap10 == 0:
+                        _lap1_elapsed = time.monotonic() - _lap_t0
                     # #572: fresh forced-link blocker hints justify a lap
                     # even without recoveries -- lap N failed against a
                     # named pre-existing wall this authority now opens.
@@ -8893,8 +8962,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
         finally:
-            if _dl_tok is not None:
-                _RECONCILE_DEADLINE.reset(_dl_tok)
+            for _tok in reversed(_dl_tokens):
+                _RECONCILE_DEADLINE.reset(_tok)
             _RECONCILE_TX_RIP_NAMES.reset(_tx_tok)
 
     # POST-RECONCILIATION VIA NUDGE. run_post_route_cleanup (and with it
