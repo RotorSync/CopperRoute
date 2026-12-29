@@ -844,6 +844,246 @@ unsafe fn mix_opt_exact_attr(
     Ok(ok)
 }
 
+/// Check if a class-level default value is an immutable scalar (safe to reuse
+/// across instances without descriptor/aliasing hazards).
+#[inline]
+unsafe fn is_safe_class_default(v: *mut pyo3::ffi::PyObject) -> bool {
+    if pyo3::ffi::Py_IsNone(v) != 0
+        || pyo3::ffi::PyBool_Check(v) != 0
+        || pyo3::ffi::PyLong_CheckExact(v) != 0
+        || pyo3::ffi::PyFloat_CheckExact(v) != 0
+        || pyo3::ffi::PyUnicode_CheckExact(v) != 0
+        || pyo3::ffi::PyBytes_CheckExact(v) != 0
+    {
+        return true;
+    }
+    if pyo3::ffi::PyTuple_CheckExact(v) != 0 && pyo3::ffi::PyTuple_Size(v) == 0 {
+        return true;
+    }
+    false
+}
+
+/// Mix an already-borrowed exact `float` or exact `i64` `int` object using the
+/// exact same tags as `mix_f64_attr`. Falls back to `mix_f64_attr` if `v.is_null()`
+/// so missing required attributes raise the exact same `AttributeError`.
+#[inline]
+unsafe fn mix_f64_borrowed(
+    py: Python<'_>,
+    item: *mut pyo3::ffi::PyObject,
+    attr: *mut pyo3::ffi::PyObject,
+    v: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> PyResult<bool> {
+    if v.is_null() {
+        return mix_f64_attr(py, item, attr, h1, h2);
+    }
+    if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+        let f = pyo3::ffi::PyFloat_AsDouble(v);
+        if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        mix128(h1, h2, 0x7002_0001);
+        mix128(h1, h2, canon_f64_bits(f));
+        return Ok(true);
+    }
+    if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+        let mut overflow: std::os::raw::c_int = 0;
+        let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut overflow);
+        if overflow == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            mix128(h1, h2, 0x7002_0002);
+            mix128(h1, h2, iv as u64);
+            return Ok(true);
+        }
+        pyo3::ffi::PyErr_Clear();
+        return Ok(false);
+    }
+    Ok(false)
+}
+
+#[inline]
+unsafe fn mix_opt_borrowed(
+    v: *mut pyo3::ffi::PyObject,
+    missing_tag: u64,
+    h1: &mut u64,
+    h2: &mut u64,
+) -> bool {
+    if v.is_null() {
+        mix128(h1, h2, missing_tag);
+        return true;
+    }
+    mix_pyobj_exact(v, h1, h2, 0)
+}
+
+/// Verified direct `__dict__` lookup schema for a single Python class (checked ONCE
+/// per call; GC-pinned for the duration of the call). Eliminates per-attribute
+/// `PyObject_GetAttr` MRO walks, refcount churn, and thousands of `AttributeError`
+/// exception allocations on optional dataclass fields like `graphic_filled`,
+/// `graphic_ring`, and `via_type`.
+struct VerifiedDictSchema<const N: usize> {
+    _tp_pin: OwnedPyRef,
+    tp: *mut pyo3::ffi::PyTypeObject,
+    k_dict: *mut pyo3::ffi::PyObject,
+    keys: [*mut pyo3::ffi::PyObject; N],
+    defaults: [Option<OwnedPyRef>; N],
+}
+
+impl<const N: usize> VerifiedDictSchema<N> {
+    unsafe fn try_for_item(
+        py: Python<'_>,
+        item: *mut pyo3::ffi::PyObject,
+        keys: [*mut pyo3::ffi::PyObject; N],
+    ) -> PyResult<Option<Self>> {
+        let tp = pyo3::ffi::Py_TYPE(item);
+        if tp.is_null() || pyo3::ffi::PyType_Check(tp as *mut pyo3::ffi::PyObject) == 0 {
+            return Ok(None);
+        }
+        // Reject custom metaclasses (exact `type` only -> immune to metaclass
+        // __getattribute__/__mro__/__dict__ spoofing) and non-heap C types (whose
+        // C-level `tp_getattro` slot may not be `PyObject_GenericGetAttr`).
+        let py_type_ptr = (&raw mut pyo3::ffi::PyType_Type) as *mut pyo3::ffi::PyTypeObject;
+        if pyo3::ffi::Py_TYPE(tp as *mut pyo3::ffi::PyObject) != py_type_ptr {
+            return Ok(None);
+        }
+        if (pyo3::ffi::PyType_GetFlags(tp) & pyo3::ffi::Py_TPFLAGS_HEAPTYPE) == 0 {
+            return Ok(None);
+        }
+        let types_mod = py.import("types")?;
+        let getset_obj = types_mod.getattr("GetSetDescriptorType")?;
+        let mapproxy_obj = types_mod.getattr("MappingProxyType")?;
+        let getset_tp = getset_obj.as_ptr();
+        let mapproxy_tp = mapproxy_obj.as_ptr();
+
+        let tp_bound = Bound::from_borrowed_ptr(py, tp as *mut pyo3::ffi::PyObject);
+        let mro_obj = tp_bound.getattr("__mro__")?;
+        let Ok(mro_tup) = mro_obj.downcast::<pyo3::types::PyTuple>() else {
+            return Ok(None);
+        };
+        let mro_len = mro_tup.len();
+        if mro_len < 2 {
+            return Ok(None);
+        }
+        let last_cls = mro_tup.get_item(mro_len - 1)?;
+        if last_cls.as_ptr() != (&raw mut pyo3::ffi::PyBaseObject_Type) as *mut pyo3::ffi::PyObject {
+            return Ok(None);
+        }
+
+        let mut defaults: [Option<OwnedPyRef>; N] = std::array::from_fn(|_| None);
+        for i in 0..(mro_len - 1) {
+            let cls = mro_tup.get_item(i)?;
+            let cls_ptr = cls.as_ptr();
+            if pyo3::ffi::Py_TYPE(cls_ptr) != py_type_ptr {
+                return Ok(None);
+            }
+            if (pyo3::ffi::PyType_GetFlags(cls_ptr as *mut pyo3::ffi::PyTypeObject)
+                & pyo3::ffi::Py_TPFLAGS_HEAPTYPE)
+                == 0
+            {
+                return Ok(None);
+            }
+            let cdict = cls.getattr("__dict__")?;
+            let cdict_tp = pyo3::ffi::Py_TYPE(cdict.as_ptr()) as *mut pyo3::ffi::PyObject;
+            if cdict_tp != mapproxy_tp {
+                return Ok(None);
+            }
+            if cdict.contains("__getattribute__")? || cdict.contains("__getattr__")? {
+                return Ok(None);
+            }
+            if cdict.contains("__dict__")? {
+                let dd = cdict.get_item("__dict__")?;
+                let dd_tp = pyo3::ffi::Py_TYPE(dd.as_ptr()) as *mut pyo3::ffi::PyObject;
+                if dd_tp != getset_tp {
+                    return Ok(None);
+                }
+            }
+            for j in 0..N {
+                let k_bound = Bound::from_borrowed_ptr(py, keys[j]);
+                if cdict.contains(&k_bound)? {
+                    let cv = cdict.get_item(&k_bound)?;
+                    if cv.hasattr("__get__")? || cv.hasattr("__set__")? || cv.hasattr("__delete__")? {
+                        return Ok(None);
+                    }
+                    if !is_safe_class_default(cv.as_ptr()) {
+                        return Ok(None);
+                    }
+                    if defaults[j].is_none() {
+                        pyo3::ffi::Py_INCREF(cv.as_ptr());
+                        defaults[j] = Some(OwnedPyRef(cv.as_ptr()));
+                    }
+                }
+            }
+        }
+
+        let k_dict = pyo3::intern!(py, "__dict__").as_ptr();
+        let test_d = pyo3::ffi::PyObject_GetAttr(item, k_dict);
+        if test_d.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        let is_exact_dict = pyo3::ffi::PyDict_CheckExact(test_d) != 0;
+        pyo3::ffi::Py_DECREF(test_d);
+        if !is_exact_dict {
+            return Ok(None);
+        }
+
+        pyo3::ffi::Py_INCREF(tp as *mut pyo3::ffi::PyObject);
+        Ok(Some(Self {
+            _tp_pin: OwnedPyRef(tp as *mut pyo3::ffi::PyObject),
+            tp,
+            k_dict,
+            keys,
+            defaults,
+        }))
+    }
+
+    #[inline]
+    unsafe fn get_instance_dict(
+        &self,
+        py: Python<'_>,
+        item: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<OwnedPyRef>> {
+        if pyo3::ffi::Py_TYPE(item) != self.tp {
+            return Ok(None);
+        }
+        let d = pyo3::ffi::PyObject_GetAttr(item, self.k_dict);
+        if d.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        if pyo3::ffi::PyDict_CheckExact(d) == 0 {
+            pyo3::ffi::Py_DECREF(d);
+            return Ok(None);
+        }
+        Ok(Some(OwnedPyRef(d)))
+    }
+
+    #[inline]
+    unsafe fn lookup(
+        &self,
+        py: Python<'_>,
+        d: *mut pyo3::ffi::PyObject,
+        idx: usize,
+    ) -> PyResult<*mut pyo3::ffi::PyObject> {
+        let v = pyo3::ffi::PyDict_GetItemWithError(d, self.keys[idx]);
+        if !v.is_null() {
+            return Ok(v);
+        }
+        if !pyo3::ffi::PyErr_Occurred().is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        Ok(match &self.defaults[idx] {
+            Some(r) => r.as_ptr(),
+            None => std::ptr::null_mut(),
+        })
+    }
+}
+
 /// Fast 128-bit single-pass spatial-index digest for `plane_pad_tap._tap_spatial_index`.
 ///
 /// Captures the exact same fields as `_seg_index_key` + via/pad location tuples
@@ -912,12 +1152,40 @@ fn fast_tap_spatial_digest_parts(
             let n = pyo3::ffi::PyList_Size(lp);
             n_segs = n as usize;
             mix128(&mut sh1, &mut sh2, n as u64);
+            let seg_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(), [k_sx, k_sy, k_ex, k_ey, k_w, k_g, k_gr, k_or, k_l],
+                )?
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut sh1, &mut sh2, item as usize as u64);
+                if let Some(ref sc) = seg_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        if !mix_f64_borrowed(py, item, k_sx, sc.lookup(py, d, 0)?, &mut sh1, &mut sh2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_sy, sc.lookup(py, d, 1)?, &mut sh1, &mut sh2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ex, sc.lookup(py, d, 2)?, &mut sh1, &mut sh2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ey, sc.lookup(py, d, 3)?, &mut sh1, &mut sh2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_w, sc.lookup(py, d, 4)?, &mut sh1, &mut sh2)? { return Ok(None); }
+                        if !mix_opt_borrowed(sc.lookup(py, d, 5)?, 0xDEAD_BEEF_0000_0001, &mut sh1, &mut sh2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0xDEAD_BEEF_0000_0001, &mut sh1, &mut sh2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 7)?, 0xDEAD_BEEF_0000_0001, &mut sh1, &mut sh2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 8)?, 0xDEAD_BEEF_0000_0001, &mut sh1, &mut sh2)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
                 if !mix_f64_attr(py, item, k_sx, &mut sh1, &mut sh2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_sy, &mut sh1, &mut sh2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_ex, &mut sh1, &mut sh2)? { return Ok(None); }
@@ -1169,12 +1437,43 @@ fn fast_copper_geom_digest(
             let n = pyo3::ffi::PyList_Size(lp);
             n_segs = n as usize;
             mix128(&mut h1, &mut h2, n as u64);
+            let seg_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(),
+                    [k_sx, k_sy, k_ex, k_ey, k_w, k_nid, k_l, k_g, k_gf, k_gr, k_or],
+                )?
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut h1, &mut h2, item as usize as u64);
+                if let Some(ref sc) = seg_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        if !mix_f64_borrowed(py, item, k_sx, sc.lookup(py, d, 0)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_sy, sc.lookup(py, d, 1)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ex, sc.lookup(py, d, 2)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ey, sc.lookup(py, d, 3)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_w, sc.lookup(py, d, 4)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_opt_borrowed(sc.lookup(py, d, 5)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 7)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 8)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 9)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 10)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
                 if !mix_f64_attr(py, item, k_sx, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_sy, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_ex, &mut h1, &mut h2)? { return Ok(None); }
@@ -1224,12 +1523,39 @@ fn fast_copper_geom_digest(
             let n = pyo3::ffi::PyList_Size(lp);
             n_vias = n as usize;
             mix128(&mut h1, &mut h2, n as u64);
+            let via_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(),
+                    [k_x, k_y, k_sz, k_dr, k_nid, k_vt, k_ls],
+                )?
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
                 mix128(&mut h1, &mut h2, item as usize as u64);
+                if let Some(ref sc) = via_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        if !mix_f64_borrowed(py, item, k_x, sc.lookup(py, d, 0)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_y, sc.lookup(py, d, 1)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_sz, sc.lookup(py, d, 2)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_dr, sc.lookup(py, d, 3)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_opt_borrowed(sc.lookup(py, d, 4)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 5)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0x7400_0001, &mut h1, &mut h2)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
                 if !mix_f64_attr(py, item, k_x, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_y, &mut h1, &mut h2)? { return Ok(None); }
                 if !mix_f64_attr(py, item, k_sz, &mut h1, &mut h2)? { return Ok(None); }
@@ -1278,41 +1604,53 @@ fn fast_domain_copper_digest(
     vias: &Bound<'_, PyAny>,
     net_ids: &Bound<'_, PyAny>,
 ) -> PyResult<Option<(u64, u64, usize, usize)>> {
-    let mut nset: rustc_hash::FxHashSet<i64> = rustc_hash::FxHashSet::default();
-    let mut max_pos: i64 = -1;
-    let mut all_small_pos = true;
+    let mut bitset = [0u64; 64];
+    let mut overflow_nset: Option<rustc_hash::FxHashSet<i64>> = None;
     for nid_res in net_ids.try_iter()? {
         let nid_obj = nid_res?;
         let nid: i64 = match nid_obj.extract::<i64>() {
             Ok(v) => v,
             Err(_) => return Ok(None),
         };
-        if nid < 0 || nid >= 4096 {
-            all_small_pos = false;
-        } else if nid > max_pos {
-            max_pos = nid;
+        if (0..4096).contains(&nid) {
+            let u = nid as usize;
+            bitset[u >> 6] |= 1u64 << (u & 63);
+        } else {
+            overflow_nset
+                .get_or_insert_with(rustc_hash::FxHashSet::default)
+                .insert(nid);
         }
-        nset.insert(nid);
     }
-    let dense: Option<Vec<u8>> = if all_small_pos && max_pos >= 0 {
-        let mut d = vec![0u8; (max_pos as usize) + 1];
-        for &nid in &nset {
-            d[nid as usize] = 1;
-        }
-        Some(d)
-    } else {
-        None
-    };
 
     #[inline]
-    fn contains_nid(dense: &Option<Vec<u8>>, nset: &rustc_hash::FxHashSet<i64>, nid: i64) -> bool {
-        if let Some(d) = dense {
-            if nid >= 0 && (nid as usize) < d.len() {
-                return d[nid as usize] != 0;
-            }
-            return false;
+    fn contains_nid(
+        bitset: &[u64; 64],
+        overflow_nset: &Option<rustc_hash::FxHashSet<i64>>,
+        nid: i64,
+    ) -> bool {
+        if (0..4096).contains(&nid) {
+            let u = nid as usize;
+            return ((bitset[u >> 6] >> (u & 63)) & 1) != 0;
         }
-        nset.contains(&nid)
+        match overflow_nset {
+            Some(s) => s.contains(&nid),
+            None => false,
+        }
+    }
+
+    #[inline]
+    unsafe fn extract_exact_i64_borrowed(v: *mut pyo3::ffi::PyObject) -> Option<i64> {
+        if v.is_null() || pyo3::ffi::PyLong_CheckExact(v) == 0 {
+            return None;
+        }
+        let mut overflow: std::os::raw::c_int = 0;
+        let val = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut overflow);
+        if overflow != 0 || (val == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            pyo3::ffi::PyErr_Clear();
+            None
+        } else {
+            Some(val as i64)
+        }
     }
 
     #[inline]
@@ -1329,18 +1667,7 @@ fn fast_domain_copper_digest(
             }
             return Err(PyErr::fetch(py));
         }
-        let out = if pyo3::ffi::PyLong_CheckExact(v) != 0 {
-            let mut overflow: std::os::raw::c_int = 0;
-            let val = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut overflow);
-            if overflow != 0 || (val == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
-                pyo3::ffi::PyErr_Clear();
-                None
-            } else {
-                Some(val as i64)
-            }
-        } else {
-            None
-        };
+        let out = extract_exact_i64_borrowed(v);
         pyo3::ffi::Py_DECREF(v);
         Ok(out)
     }
@@ -1365,15 +1692,45 @@ fn fast_domain_copper_digest(
         let lp = seg_list.as_ptr();
         unsafe {
             let n = pyo3::ffi::PyList_Size(lp);
+            let seg_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(), [k_nid, k_sx, k_sy, k_ex, k_ey, k_w, k_l],
+                )?
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
+                if let Some(ref sc) = seg_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        let Some(nid) = extract_exact_i64_borrowed(sc.lookup(py, d, 0)?) else {
+                            return Ok(None);
+                        };
+                        if !contains_nid(&bitset, &overflow_nset, nid) {
+                            continue;
+                        }
+                        n_segs += 1;
+                        mix128(&mut h1, &mut h2, nid as u64);
+                        if !mix_f64_borrowed(py, item, k_sx, sc.lookup(py, d, 1)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_sy, sc.lookup(py, d, 2)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ex, sc.lookup(py, d, 3)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_ey, sc.lookup(py, d, 4)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_w, sc.lookup(py, d, 5)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2) { return Ok(None); }
+                        continue;
+                    }
+                }
                 let Some(nid) = get_exact_i64_attr(py, item, k_nid)? else {
                     return Ok(None);
                 };
-                if !contains_nid(&dense, &nset, nid) {
+                if !contains_nid(&bitset, &overflow_nset, nid) {
                     continue;
                 }
                 n_segs += 1;
@@ -1393,7 +1750,7 @@ fn fast_domain_copper_digest(
                 let Some(nid) = get_exact_i64_attr(py, p, k_nid)? else {
                     return Ok(None);
                 };
-                if !contains_nid(&dense, &nset, nid) {
+                if !contains_nid(&bitset, &overflow_nset, nid) {
                     continue;
                 }
                 n_segs += 1;
@@ -1416,15 +1773,42 @@ fn fast_domain_copper_digest(
         let lp = via_list.as_ptr();
         unsafe {
             let n = pyo3::ffi::PyList_Size(lp);
+            let via_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(), [k_nid, k_x, k_y, k_sz],
+                )?
+            } else {
+                None
+            };
             for i in 0..n {
                 let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
+                if let Some(ref sc) = via_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        let Some(nid) = extract_exact_i64_borrowed(sc.lookup(py, d, 0)?) else {
+                            return Ok(None);
+                        };
+                        if !contains_nid(&bitset, &overflow_nset, nid) {
+                            continue;
+                        }
+                        n_vias += 1;
+                        mix128(&mut h1, &mut h2, nid as u64);
+                        if !mix_f64_borrowed(py, item, k_x, sc.lookup(py, d, 1)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_y, sc.lookup(py, d, 2)?, &mut h1, &mut h2)? { return Ok(None); }
+                        if !mix_f64_borrowed(py, item, k_sz, sc.lookup(py, d, 3)?, &mut h1, &mut h2)? { return Ok(None); }
+                        continue;
+                    }
+                }
                 let Some(nid) = get_exact_i64_attr(py, item, k_nid)? else {
                     return Ok(None);
                 };
-                if !contains_nid(&dense, &nset, nid) {
+                if !contains_nid(&bitset, &overflow_nset, nid) {
                     continue;
                 }
                 n_vias += 1;
@@ -1441,7 +1825,7 @@ fn fast_domain_copper_digest(
                 let Some(nid) = get_exact_i64_attr(py, p, k_nid)? else {
                     return Ok(None);
                 };
-                if !contains_nid(&dense, &nset, nid) {
+                if !contains_nid(&bitset, &overflow_nset, nid) {
                     continue;
                 }
                 n_vias += 1;

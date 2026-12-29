@@ -1059,6 +1059,7 @@ def _close_soft_joints_body(results, pcb_data, scope_net_ids, config, dangles,
             pcb_data.segments.append(c)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         bump_copper_epoch(pcb_data)
         # Tagged so accounting/summary code can tell this cleanup copper from a
         # net's routed result (it has no net-level identity of its own).
@@ -1529,6 +1530,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
             pcb_data.segments.append(c)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         bump_copper_epoch(pcb_data)
         # Tagged like close_soft_joints' bridges: cleanup copper, not a route.
         results.append({'new_segments': new_conns, 'new_vias': [],
@@ -4466,6 +4468,7 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
         pcb_data.segments = new_pcb_segs
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         bump_copper_epoch(pcb_data)
     return necked
 
@@ -5941,6 +5944,7 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
     if removed_routed_ids or original_to_remove or added_all or dropped_via_ids_all:
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if hasattr(pcb_data, '_foreign_via_arr_cache'):
             pcb_data._foreign_via_arr_cache = None
         bump_copper_epoch(pcb_data)
@@ -6215,6 +6219,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
                 _fs_cache.clear()
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
 
             def try_weld(keepxy, movexy):
                 movers = [(s, end) for (s, end) in touch.get(movexy, []) if s is not s1 and s is not s2]
@@ -6231,6 +6236,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
                     _fs_cache.clear()          # coordinates moved in place
                     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                         pcb_data._foreign_seg_arr_cache = None
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     if all(clears(s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer, net_id)
                            for (s, _) in movers):
                         kept_snap = True
@@ -6272,6 +6278,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
             _fs_cache.clear()
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             bump_copper_epoch(pcb_data)
             before = None
             welded += 1
@@ -6799,15 +6806,18 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                     # to the nudges if connectivity would worsen.
                     _old_w = s.width
                     s.width = round(max(floor, allowed), 4)
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     _kept_now = [x for i, x in enumerate(net_segs)
                                  if i not in dropped_idx]
                     if worse(before, check_net_connectivity(
                             net_id, _kept_now, net_vias, net_pads, net_zones,
                             pcb_data=pcb_data)):
                         s.width = _old_w  # neck would break a contact: defer
+                        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                         continue
                     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                         pcb_data._foreign_seg_arr_cache = None
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     bump_copper_epoch(pcb_data)
                     continue  # necked clear; keep the coincident bridge
                 if allowed >= s.width - 1e-9:
@@ -6849,6 +6859,7 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                              if id(s) not in removed_routed_ids and id(s) not in orig_ids]
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         bump_copper_epoch(pcb_data)
 
     return len(removed_routed_ids) + len(original_to_remove), nets_pruned, original_to_remove
@@ -7208,6 +7219,7 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
                                          if id(s) not in _chain_ids] + new
                     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                         pcb_data._foreign_seg_arr_cache = None
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     bump_copper_epoch(pcb_data)
                     net_segs = trial
                     net_changed = True
@@ -7227,6 +7239,7 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
     # here but the caller mutated segments between calls.
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
 
     return (len(removed_ids) + len(original_to_remove) + len(added_segments),
             nets_changed, original_to_remove, added_segments)
@@ -7323,6 +7336,7 @@ def _enter_trust_foreign_caches(pcb_data):
     prev_pad = getattr(pcb_data, '_foreign_pad_arr_trust', False)
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if hasattr(pcb_data, '_foreign_via_arr_cache'):
         pcb_data._foreign_via_arr_cache = None
     if hasattr(pcb_data, '_gopn_cache'):
@@ -7338,6 +7352,7 @@ def _enter_trust_foreign_caches(pcb_data):
             if _pcache is None or not isinstance(_pcache, tuple) or _pcache[0] != _meta[0]:
                 pcb_data._foreign_pad_arr_cache = (_meta[0], {})
             enable_pad_trust = True
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     pcb_data._foreign_seg_arr_trust = True
     if enable_pad_trust:
         pcb_data._foreign_pad_arr_trust = True
@@ -7348,10 +7363,12 @@ def _enter_trust_foreign_caches(pcb_data):
 def _exit_trust_foreign_caches(pcb_data, tok):
     prev_seg, prev_pad, pad_trusted_here = tok
     pcb_data._foreign_seg_arr_trust = prev_seg
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if pad_trusted_here:
         pcb_data._foreign_pad_arr_trust = prev_pad
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if hasattr(pcb_data, '_foreign_via_arr_cache'):
         pcb_data._foreign_via_arr_cache = None
     if hasattr(pcb_data, '_gopn_cache'):
@@ -8830,6 +8847,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             _loc_copper_idx[0] = None
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if hasattr(pcb_data, '_foreign_via_arr_cache'):
                 pcb_data._foreign_via_arr_cache = None
             bump_copper_epoch(pcb_data)
@@ -9964,6 +9982,7 @@ def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
                 pcb_data.segments.extend(net_new_segs)
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 bump_copper_epoch(pcb_data)
 
         # Sync writable results write-lists (R3-2: never dump into is_existing_route or drop added_all)
@@ -10450,6 +10469,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                 # Invalidate foreign-segment cache immediately after each net!
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 bump_copper_epoch(pcb_data)
 
         # Sync writable results write-lists for split routed segments & added input replacements (R3-2)
@@ -11632,8 +11652,10 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             segs = r.get('new_segments')
             if segs:
                 r['new_segments'] = [s for s in segs if id(s) not in removed_ids]
-    if not dry_run and hasattr(pcb_data, '_foreign_seg_arr_cache'):
-        pcb_data._foreign_seg_arr_cache = None
+    if not dry_run:
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if not dry_run and (removed_ids or original_to_remove):
         # Added copper carves pours the cached fill models don't know about;
         # a stale model OVER-credits fill for every later consumer (zone
@@ -11973,8 +11995,10 @@ def merge_collinear_segments(results, pcb_data: PCBData, scope_net_ids=None,
             segs = r.get('new_segments')
             if segs:
                 r['new_segments'] = [s for s in segs if id(s) not in removed_ids]
-    if not dry_run and hasattr(pcb_data, '_foreign_seg_arr_cache'):
-        pcb_data._foreign_seg_arr_cache = None
+    if not dry_run:
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     # NO fill-model invalidation, unlike the shape passes: the copper polygon is
     # unchanged, so every cached pour model stays exactly as valid as it was.
     return (stats['segs_removed'] - stats['segs_added'], nets_changed,
@@ -12656,6 +12680,7 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                                          if id(g) not in _old_ids] + new
                     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                         pcb_data._foreign_seg_arr_cache = None
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     bump_copper_epoch(pcb_data)
                     _live_net_ids -= _old_ids
                     for _ng in new:
@@ -12686,6 +12711,7 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
     # flush only.
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
 
     return (len(removed_ids) + len(original_to_remove) + len(added_segments),
             nets_changed, original_to_remove, added_segments)
@@ -13422,6 +13448,7 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
             _vn_committed = False
             try:
                 v.x, v.y = nx, ny
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 after = check_net_connectivity(v.net_id, net_segs, net_vias, net_pads,
                                                net_zones, pcb_data=pcb_data)
                 if not worse(before, after):
@@ -13429,6 +13456,7 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
             finally:
                 if not _vn_committed:
                     v.x, v.y = old_x, old_y
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if not _vn_committed:
                 continue
             # Atomically update copper (via_grid) and drill (hole_grid/hole_list) indexes!
@@ -13455,6 +13483,7 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
             moves.append((v.net_id, old_x, old_y, nx, ny))
             # position changed: drop the numpy caches + bump copper epoch
             pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             pcb_data._foreign_via_arr_cache = None
             bump_copper_epoch(pcb_data)
             break
@@ -13945,6 +13974,7 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                 pcb_data.segments[:] = [ps for ps in pcb_data.segments if id(ps) not in deg_pcb_ids]
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if hasattr(pcb_data, '_foreign_via_arr_cache'):
                 pcb_data._foreign_via_arr_cache = None
             bump_copper_epoch(pcb_data)
@@ -14235,7 +14265,7 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_wt4_ref_dyn_poured_cache',
         '_wt4_ref_dyn_sig_pf_cache',
         '_wt4_ref_dyn_poured_pf_cache',
-        '_pfm_copper_grid_cache', '_moat_domain_grids',
+        '_pfm_copper_grid_cache', '_moat_domain_grids', '_domain_sig_trust_cache',
         '_tap_bi_elem_memo',
     ):
         if hasattr(pcb_data, _attr):
@@ -14243,6 +14273,8 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
                 delattr(pcb_data, _attr)
             except Exception:
                 setattr(pcb_data, _attr, None)
+    if '_copper_trust_gen' in getattr(pcb_data, '__dict__', ()):
+        pcb_data._copper_trust_gen = pcb_data._copper_trust_gen + 1
     bump_copper_epoch(pcb_data)
 
 

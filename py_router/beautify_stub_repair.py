@@ -1425,8 +1425,10 @@ def beautify_stub_repair(pcb_data,
         if _inc_seg_cache is not None:
             _inc_seg_cache.apply_splice(rem_list, add_list)
             _np_ok = True
-        elif hasattr(pcb_data, '_foreign_seg_arr_cache'):
-            pcb_data._foreign_seg_arr_cache = None
+        else:
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list, numpy_synced=_np_ok)
         rset = {id(s) for s in rem_list}
@@ -1487,6 +1489,8 @@ def beautify_stub_repair(pcb_data,
       pcb_data.segments = cur_segs
       if hasattr(pcb_data, '_foreign_seg_arr_cache'):
           pcb_data._foreign_seg_arr_cache = None
+      pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
+      pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
       pcb_data._foreign_seg_arr_trust = True
       _inc_seg_cache = IncrementalForeignSegCache(pcb_data)
 
@@ -3835,8 +3839,10 @@ def beautify_stub_repair(pcb_data,
         pcb_data.segments = saved_segs
         _bsr_bump_ep_fin(pcb_data)
         pcb_data._foreign_seg_arr_trust = _trust_prev
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if not _owned_adapter and spatial_adapter is not None:
             if _aborted:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
@@ -4633,8 +4639,10 @@ def beautify_t_junction_split(pcb_data,
         if _inc_seg_cache is not None:
             _inc_seg_cache.apply_splice(rem_list, add_list)
             _np_ok = True
-        elif hasattr(pcb_data, '_foreign_seg_arr_cache'):
-            pcb_data._foreign_seg_arr_cache = None
+        else:
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list, numpy_synced=_np_ok)
 
@@ -4742,6 +4750,8 @@ def beautify_t_junction_split(pcb_data,
         pcb_data.segments = cur_segs
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         pcb_data._foreign_seg_arr_trust = True
         _inc_seg_cache = IncrementalForeignSegCache(pcb_data)
 
@@ -4951,8 +4961,10 @@ def beautify_t_junction_split(pcb_data,
             from pcb_modification import bump_copper_epoch as _tj_bump_ep_fin
             _tj_bump_ep_fin(pcb_data)
         pcb_data._foreign_seg_arr_trust = _trust_prev
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if not _tj_timed_out and _tj_deadline is not None and _tj_time.monotonic() >= _tj_deadline:
             _tj_timed_out = True
             _aborted_tj = True

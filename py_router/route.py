@@ -998,6 +998,7 @@ def _late_post_collapse_polish(pcb_data, output_file, return_results,
     def _invalidate_fill_cache(_b):
         if hasattr(_b, '_foreign_seg_arr_cache'):
             _b._foreign_seg_arr_cache = None
+        _b._copper_trust_gen = getattr(_b, '_copper_trust_gen', 0) + 1
         try:
             delattr(_b, '_plane_fill_models')
         except AttributeError:
@@ -5180,6 +5181,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                 _br['new_vias'] = [v for v in (_br.get('new_vias') or []) if id(v) not in _cv_ids]
                             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                                 pcb_data._foreign_seg_arr_cache = None
+                            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                             _pe_bump(pcb_data)
                             _pe_refresh(state.working_obstacles, state.net_obstacles_cache,
                                         pcb_data, config, [_b])

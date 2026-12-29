@@ -1907,9 +1907,16 @@ def _pin_pfm_copper_grid(pcb_data):
             _d.pop('_pfm_digest_pin', None)
 
 
+try:
+    from grid_router import fast_copper_geom_digest as _PFM_FAST_COPPER_GEOM_DIGEST
+except Exception:
+    _PFM_FAST_COPPER_GEOM_DIGEST = None
+
+
 def _get_pfm_copper_grid(pcb_data):
     """Cached 4mm spatial grid over pcb_data.segments (by layer) and pcb_data.vias,
-    always validated with exact geometry digest on top-level calls."""
+    validated with exact geometry digest on top-level calls and reused O(1) inside
+    synchronized `_foreign_seg_arr_trust` scopes via `_copper_trust_gen`."""
     segs = pcb_data.segments
     vias = pcb_data.vias
     stail = segs[-1] if segs else None
@@ -1927,10 +1934,13 @@ def _get_pfm_copper_grid(pcb_data):
     if pin is not None and pin[0] is not None and pin[0][0] == base_sig:
         return pin[0][1]
     cached = getattr(pcb_data, '_pfm_copper_grid_cache', None)
-    try:
-        from grid_router import fast_copper_geom_digest as _fcgd
-    except Exception:
-        _fcgd = None
+    _tgen = _pd.get('_copper_trust_gen') if _pd is not None else None
+    _trust = bool(getattr(pcb_data, '_foreign_seg_arr_trust', False)) and (_tgen is not None)
+    if _trust and cached is not None and len(cached) >= 4 and cached[0] == base_sig and cached[3] == _tgen:
+        if pin is not None:
+            pin[0] = (base_sig, cached[1])
+        return cached[1]
+    _fcgd = _PFM_FAST_COPPER_GEOM_DIGEST
     if _fcgd is not None:
         _cd = _fcgd(segs, vias)
         full_sig = base_sig + (_cd,) if _cd is not None else None
@@ -1940,6 +1950,11 @@ def _get_pfm_copper_grid(pcb_data):
             tuple((v.net_id, v.x, v.y, v.size, getattr(v, 'drill', 0.0)) for v in vias),
         )
     if full_sig is not None and cached is not None and cached[2] == full_sig:
+        if _trust:
+            try:
+                pcb_data._pfm_copper_grid_cache = (base_sig, cached[1], full_sig, _tgen)
+            except Exception:
+                pass
         if pin is not None:
             pin[0] = (base_sig, cached[1])
         return cached[1]
@@ -1974,7 +1989,7 @@ def _get_pfm_copper_grid(pcb_data):
                 via_grid.setdefault((cx, cy), []).append(rec)
     res = (seg_grid, via_grid, max_sr, max_vr)
     try:
-        pcb_data._pfm_copper_grid_cache = (base_sig, res, full_sig)
+        pcb_data._pfm_copper_grid_cache = (base_sig, res, full_sig, _tgen if full_sig is not None else None)
     except Exception:
         pass
     if pin is not None:

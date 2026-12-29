@@ -4918,6 +4918,7 @@ def _invalidate_pcb_copper_caches(pcb_data):
     """Clear derived foreign-copper array caches after copper list mutation."""
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if hasattr(pcb_data, '_foreign_via_arr_cache'):
         pcb_data._foreign_via_arr_cache = None
     if hasattr(pcb_data, '_nr_copper_buckets'):

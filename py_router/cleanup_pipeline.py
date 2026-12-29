@@ -1019,6 +1019,7 @@ def _run_post_route_cleanup_impl(results, pcb_data, scope_net_ids, config, *,
                 _ensure_target().setdefault('new_segments', []).extend(step_add)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             _bump_ep_b(pcb_data)
             if _beautify_spatial is not None and _beautify_spatial.available:
                 _beautify_spatial.apply_splice(step_rem, step_add)
@@ -1335,6 +1336,7 @@ def _run_post_route_cleanup_impl(results, pcb_data, scope_net_ids, config, *,
             if _rv_placed > 0:
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 try:
                     delattr(pcb_data, '_plane_fill_models')
                 except AttributeError:

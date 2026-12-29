@@ -1224,6 +1224,7 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     try:
         if layers and not _prev_trust:
             _foreign_seg_arrays(pcb_data, layers[0])
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             pcb_data._foreign_seg_arr_trust = True
         if layers and not _prev_pad_trust:
             _foreign_pad_arrays(pcb_data, layers[0])
@@ -1273,6 +1274,7 @@ def _unblock_via_refit(pcb_data, net_id, x, y, rec, config):
     finally:
         if not _prev_trust:
             pcb_data._foreign_seg_arr_trust = False
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if not _prev_pad_trust:
             pcb_data._foreign_pad_arr_trust = False
 
@@ -1402,6 +1404,7 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
     try:
         if not _prev_trust:
             _foreign_seg_arrays(pcb_data, touching[0].layer)
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             pcb_data._foreign_seg_arr_trust = True
         if not _prev_pad_trust:
             _foreign_pad_arrays(pcb_data, touching[0].layer)
@@ -1483,14 +1486,17 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
                         continue
                     note_narrowing(net_id, 'track_width', s.width, new_w, 'terminal neck')
                     s.width = round(new_w, 4)
+                    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                     necked += 1
     finally:
         if not _prev_trust:
             pcb_data._foreign_seg_arr_trust = False
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if not _prev_pad_trust:
             pcb_data._foreign_pad_arr_trust = False
         if necked > 0:
             pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             pcb_data._gopn_cache = None
     return necked, hard
 
@@ -8763,6 +8769,7 @@ def _path_to_segments_vias(
         if _p2s_has_trust:
             if not _prev_fsa_trust:
                 _foreign_seg_arrays(pcb_data, layer_names[path_start[2]])
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 pcb_data._foreign_seg_arr_trust = True
             if not _prev_fpa_trust:
                 _foreign_pad_arrays(pcb_data, layer_names[path_start[2]])
@@ -8921,6 +8928,7 @@ def _path_to_segments_vias(
     finally:
         if _p2s_has_trust:
             pcb_data._foreign_seg_arr_trust = _prev_fsa_trust
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             pcb_data._foreign_pad_arr_trust = _prev_fpa_trust
 
     return segments, vias

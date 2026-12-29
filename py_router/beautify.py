@@ -359,6 +359,7 @@ def _sync_adapter_and_caches(pcb_data, spatial_adapter):
     stale fallback caches on entry (Codex R2 P1 #1)."""
     if hasattr(pcb_data, '_foreign_seg_arr_cache'):
         pcb_data._foreign_seg_arr_cache = None
+    pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
     if spatial_adapter is not None:
         spatial_adapter.sync_from_pcb(pcb_data)
 
@@ -1534,6 +1535,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
                 _bpe_bump_ep(pcb_data)
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 if spatial_adapter is not None and spatial_adapter.available:
                     spatial_adapter.apply_splice(r_segs, a_segs)
                 else:
@@ -1549,6 +1551,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             _bpe_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if spatial_adapter is not None:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
         try:
@@ -1939,6 +1942,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         _cc_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list)
         else:
@@ -2327,6 +2331,7 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
             _cc_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if spatial_adapter is not None and not _local_cc_adapter:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
 

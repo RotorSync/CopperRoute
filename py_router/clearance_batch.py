@@ -606,6 +606,7 @@ class IncrementalForeignSegCache:
             per_layer[(layer, 'bbox')] = bbox
             per_layer[(layer, 'giftrows')] = gift
         self.pcb_data._foreign_seg_arr_cache = (sig, per_layer)
+        self.pcb_data._copper_trust_gen = getattr(self.pcb_data, '_copper_trust_gen', 0) + 1
 
     def ensure_layer_cached(self, layer):
         self._check_external_change()
@@ -843,6 +844,7 @@ class SpatialClearanceAdapter:
         # Ensure _foreign_seg_arr_cache is not None before calling _cached_own_pad_nets
         if getattr(pcb_data, '_foreign_seg_arr_cache', None) is None:
             pcb_data._foreign_seg_arr_cache = (_compute_trusted_seg_sig(pcb_data), {})
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         own_pad_nets = _cached_own_pad_nets(pcb_data)
         for s in pcb_data.segments:
             li = self._layer_to_int.get(s.layer)
@@ -1073,6 +1075,7 @@ class SpatialClearanceAdapter:
         if not self.available or self._idx is None:
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if hasattr(pcb_data, '_foreign_via_arr_cache'):
                 pcb_data._foreign_via_arr_cache = None
             if hasattr(pcb_data, '_gopn_cache'):
@@ -1170,6 +1173,7 @@ class SpatialClearanceAdapter:
                 or self._graphic_ties_dirty or self._pending_numpy_invalidation):
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if via_changed and hasattr(pcb_data, '_foreign_via_arr_cache'):
                 pcb_data._foreign_via_arr_cache = None
             if (graphic_changed or self._graphic_ties_dirty) and hasattr(pcb_data, '_gopn_cache'):
@@ -1439,6 +1443,7 @@ class SpatialClearanceAdapter:
             if self._pending_numpy_invalidation or self._graphic_ties_dirty:
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 if hasattr(pcb_data, '_gopn_cache'):
                     pcb_data._gopn_cache = None
                 self._exact_fallback_cache.clear()

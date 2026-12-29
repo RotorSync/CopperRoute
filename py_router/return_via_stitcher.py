@@ -1936,6 +1936,7 @@ def stitch_return_vias(
         for _target in ((norm_pcb, pcb_data) if norm_pcb is not pcb_data else (norm_pcb,)):
             if hasattr(_target, "_foreign_seg_arr_cache"):
                 _target._foreign_seg_arr_cache = None
+            _target._copper_trust_gen = getattr(_target, '_copper_trust_gen', 0) + 1
             if hasattr(_target, "_foreign_via_arr_cache"):
                 _target._foreign_via_arr_cache = None
             if hasattr(_target, "_gopn_cache"):
@@ -1952,6 +1953,7 @@ def stitch_return_vias(
                 if _rv_pcache is None or not isinstance(_rv_pcache, tuple) or _rv_pcache[0] != _rv_pmeta[0]:
                     norm_pcb._foreign_pad_arr_cache = (_rv_pmeta[0], {})
                 _enable_rv_pad = True
+        norm_pcb._copper_trust_gen = getattr(norm_pcb, '_copper_trust_gen', 0) + 1
         norm_pcb._foreign_seg_arr_trust = True
         if _enable_rv_pad:
             norm_pcb._foreign_pad_arr_trust = True
@@ -2260,6 +2262,7 @@ def stitch_return_vias(
 
     finally:
         norm_pcb._foreign_seg_arr_trust = _prev_seg_trust
+        norm_pcb._copper_trust_gen = getattr(norm_pcb, '_copper_trust_gen', 0) + 1
         norm_pcb._foreign_pad_arr_trust = _prev_pad_trust
         _rv_flush_transient_caches()
 

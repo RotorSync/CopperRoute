@@ -1385,16 +1385,53 @@ def _rasterize_domain_halo(
     return _extract_cells_from_masks(t_masks, v_mask, gx0, gy0, tracks=tracks, vias=vias)
 
 
+try:
+    from grid_router import (
+        fast_domain_copper_digest as _PW_FAST_DOMAIN_COPPER_DIGEST,
+        fast_domain_pad_digest as _PW_FAST_DOMAIN_PAD_DIGEST,
+    )
+except Exception:
+    _PW_FAST_DOMAIN_COPPER_DIGEST = None
+    _PW_FAST_DOMAIN_PAD_DIGEST = None
+
+
 def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
     """Exact domain-scoped copper + pad + zone signature for `other_nids` only
     (does NOT depend on global `_copper_epoch`, so routing unrelated nets never
-    invalidates another domain's isolation-moat cache)."""
+    invalidates another domain's isolation-moat cache). Reused O(1) inside
+    synchronized `_foreign_seg_arr_trust` + `_foreign_pad_arr_trust` scopes via
+    `_copper_trust_gen`."""
     segs = getattr(pcb_data, 'segments', None) or ()
     vias = getattr(pcb_data, 'vias', None) or ()
-    try:
-        from grid_router import fast_domain_copper_digest as _fdcd
-    except Exception:
-        _fdcd = None
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    zones = getattr(pcb_data, 'zones', None) or ()
+    _pd_dict = getattr(pcb_data, '__dict__', None)
+    _tgen = _pd_dict.get('_copper_trust_gen') if _pd_dict is not None else None
+    _trust_seg = bool(getattr(pcb_data, '_foreign_seg_arr_trust', False)) and (_tgen is not None)
+    _trust_pad = _trust_seg and bool(getattr(pcb_data, '_foreign_pad_arr_trust', False))
+    # Compute cheap zone_sig fresh (typically 0-6 zones) so in-place zone polygon edits
+    # can NEVER return a stale cached signature (M5).
+    zone_sig = tuple(
+        _zone_geom_sig(z)
+        for z in zones
+        if getattr(z, 'net_id', None) in other_nids
+    )
+    _tkey = None
+    if _trust_pad:
+        _pmeta = getattr(pcb_data, '_board_pad_bounds_meta', None)
+        _pmeta_sig = _pmeta[0] if isinstance(_pmeta, tuple) and _pmeta else None
+        _tkey = (
+            id(segs), len(segs), id(vias), len(vias),
+            id(pads_by_net), len(pads_by_net), _pmeta_sig,
+            getattr(pcb_data, '_copper_epoch', 0),
+            _tgen,
+        )
+        _tc = getattr(pcb_data, '_domain_sig_trust_cache', None)
+        if _tc is not None and _tc[0] == _tkey:
+            _hit = _tc[1].get(other_nids)
+            if _hit is not None:
+                return (_hit[0], _hit[1], zone_sig)
+    _fdcd = _PW_FAST_DOMAIN_COPPER_DIGEST
     _d = _fdcd(segs, vias, other_nids) if _fdcd is not None else None
     if _d is not None:
         copper_sig = _d
@@ -1410,11 +1447,7 @@ def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
             if v.net_id in other_nids
         )
         copper_sig = (seg_sig, via_sig)
-    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
-    try:
-        from grid_router import fast_domain_pad_digest as _fdpd
-    except Exception:
-        _fdpd = None
+    _fdpd = _PW_FAST_DOMAIN_PAD_DIGEST
     _pd = _fdpd(pads_by_net, other_nids) if _fdpd is not None else None
     if _pd is not None:
         pad_sig = _pd
@@ -1426,12 +1459,19 @@ def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
             for nid in sorted(other_nids)
             if pads_by_net.get(nid)
         )
-    zone_sig = tuple(
-        _zone_geom_sig(z)
-        for z in (getattr(pcb_data, 'zones', None) or ())
-        if getattr(z, 'net_id', None) in other_nids
-    )
-    return (copper_sig, pad_sig, zone_sig)
+    res = (copper_sig, pad_sig, zone_sig)
+    if _trust_pad:
+        _tc = getattr(pcb_data, '_domain_sig_trust_cache', None)
+        if _tc is None or _tc[0] != _tkey:
+            _tc = (_tkey, {})
+            try:
+                pcb_data._domain_sig_trust_cache = _tc
+            except Exception:
+                return res
+        if len(_tc[1]) >= 64:
+            _tc[1].clear()
+        _tc[1][other_nids] = (copper_sig, pad_sig)
+    return res
 
 
 def _pw_slice_spans_to_clip(c_spans: np.ndarray, v_spans: np.ndarray, clip, step: float):
@@ -1588,33 +1628,37 @@ def _spans_for(pcb_data, net_ids: Iterable[int], config,
             # on own cache or unmodified parent board (same grid_step & geometry),
             # skipping both _rasterize_domain_masks and mask2d_to_vertical_spans_rs.
             _pw_parent = _local_parent_unmodified(pcb_data)
-            _p_sig_sp = None
             _sp_prefix = ('single', other_nids, req_clr, active_layers, tuple(layers),
                           config.grid_step, config.track_width, config.via_size,
                           round(extra_clearance, 5), tracks, vias)
-            _search_s = [(scache, sig)]
-            if _pw_parent is not None:
+            _sh_map = scache.get('_shelled_keys')
+            for k_ex, val_ex in scache.items():
+                if (isinstance(k_ex, tuple) and len(k_ex) == 13
+                        and k_ex[:11] == _sp_prefix
+                        and k_ex[12] == sig
+                        and _pw_clip_encloses(k_ex[11], clip)):
+                    if _sh_map and k_ex in _sh_map:
+                        continue
+                    hit = _pw_slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
+                    scache[key] = hit
+                    break
+            if hit is None and _pw_parent is not None:
                 _psc = _pw_parent.__dict__.get('_pairwise_clearance_spans')
                 if _psc:
-                    _p_sig_sp = _domain_copper_sig(_pw_parent, other_nids)
-                    _search_s.append((_psc, _p_sig_sp))
-            for _sc_d, _want_sig in _search_s:
-                _sh_map = _sc_d.get('_shelled_keys')
-                for k_ex, val_ex in _sc_d.items():
-                    if (isinstance(k_ex, tuple) and len(k_ex) == 13
-                            and k_ex[:11] == _sp_prefix
-                            and k_ex[12] == _want_sig
-                            and _pw_clip_encloses(k_ex[11], clip)):
-                        # H1: do NOT slice spans that had shell_wall=5 applied
-                        # (hollow interior would under-block interior local windows);
-                        # fall through to _crop_masks_to_clip on the solid 2D mask instead.
-                        if _sh_map and k_ex in _sh_map:
-                            continue
-                        hit = _pw_slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
-                        scache[key] = hit
-                        break
-                if hit is not None:
-                    break
+                    _p_sig_sp = None
+                    _sh_map_p = _psc.get('_shelled_keys')
+                    for k_ex, val_ex in _psc.items():
+                        if (isinstance(k_ex, tuple) and len(k_ex) == 13
+                                and k_ex[:11] == _sp_prefix
+                                and _pw_clip_encloses(k_ex[11], clip)):
+                            if _sh_map_p and k_ex in _sh_map_p:
+                                continue
+                            if _p_sig_sp is None:
+                                _p_sig_sp = _domain_copper_sig(_pw_parent, other_nids)
+                            if k_ex[12] == _p_sig_sp:
+                                hit = _pw_slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
+                                scache[key] = hit
+                                break
         if hit is None:
             for k in [k for k in scache if isinstance(k, tuple) and k[0] == 'single' and k[1] == other_nids and k[2] == req_clr and k[-1] != sig]:
                 scache.pop(k, None); (scache.get('_shelled_keys') or set()).discard(k)

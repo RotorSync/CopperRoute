@@ -9896,7 +9896,7 @@ LIVE_COPPER_MEMOS = (
     '_pairwise_static_geom', '_pairwise_mask_span_memo', '_pairwise_baked_masks',
     '_pairwise_clearance_cells', '_pairwise_max_clip_area',
     '_wt4_ref_plane_meta', '_wt4_ref_static_voids',
-    '_pfm_copper_grid_cache', '_moat_domain_grids', '_tap_bi_elem_memo')
+    '_pfm_copper_grid_cache', '_moat_domain_grids', '_domain_sig_trust_cache', '_copper_trust_gen', '_tap_bi_elem_memo')
 
 
 def _pcbnew_paste_setup(board, board_info, to_mm) -> None:

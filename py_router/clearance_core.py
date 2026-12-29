@@ -121,7 +121,7 @@ def _get_moat_rules_index(pcb_data, moats):
                 for onid in ga:
                     if onid != nid and clr > d.get(onid, 0.0):
                         d[onid] = clr
-    packed = {k: (d, max(d.values())) for k, d in by_net_layer.items() if d}
+    packed = {k: (d, max(d.values()), frozenset(d.keys())) for k, d in by_net_layer.items() if d}
     res = (packed, frozenset(all_nids), frozenset(all_layers))
     try:
         pcb_data._moat_rules_cache = (sig, res)
@@ -284,10 +284,16 @@ def _get_moat_pad_grid(pcb_data, all_nids, all_layers):
 
 
 
+try:
+    from grid_router import fast_domain_copper_digest as _CC_FAST_DOMAIN_COPPER_DIGEST
+except Exception:
+    _CC_FAST_DOMAIN_COPPER_DIGEST = None
+
+
 def _get_domain_moat_copper_grid(pcb_data, other_nids, all_layers):
     """Per-domain 4mm spatial grid over ONLY `other_nids` segments/vias,
-    validated via Rust `fast_domain_copper_digest` so smoothing/nudging
-    unrelated primary nets never invalidates an isolated domain's grid."""
+    validated via Rust `fast_domain_copper_digest` and reused O(1) inside
+    synchronized `_foreign_seg_arr_trust` scopes via `_copper_trust_gen`."""
     segs = getattr(pcb_data, 'segments', None) or ()
     vias = getattr(pcb_data, 'vias', None) or ()
     dkey = (other_nids, all_layers)
@@ -298,10 +304,18 @@ def _get_domain_moat_copper_grid(pcb_data, other_nids, all_layers):
             pcb_data._moat_domain_grids = dcache
         except Exception:
             pass
-    try:
-        from grid_router import fast_domain_copper_digest as _fdcd
-    except Exception:
-        _fdcd = None
+    hit = dcache.get(dkey)
+    _pd = getattr(pcb_data, '__dict__', None)
+    _tgen = _pd.get('_copper_trust_gen') if _pd is not None else None
+    _trust = bool(getattr(pcb_data, '_foreign_seg_arr_trust', False)) and (_tgen is not None)
+    _tkey = (
+        id(segs), len(segs), id(vias), len(vias),
+        getattr(pcb_data, '_copper_epoch', 0),
+        _tgen,
+    ) if _trust else None
+    if _trust and hit is not None and len(hit) >= 3 and hit[2] == _tkey:
+        return hit[1]
+    _fdcd = _CC_FAST_DOMAIN_COPPER_DIGEST
     _cd = _fdcd(segs, vias, other_nids) if _fdcd is not None else None
     if _cd is not None:
         sig = _cd
@@ -311,8 +325,9 @@ def _get_domain_moat_copper_grid(pcb_data, other_nids, all_layers):
                   for s in segs if s.net_id in other_nids and s.layer in all_layers),
             tuple((v.net_id, v.x, v.y, v.size) for v in vias if v.net_id in other_nids),
         )
-    hit = dcache.get(dkey)
     if hit is not None and hit[0] == sig:
+        if _trust:
+            dcache[dkey] = (sig, hit[1], _tkey)
         return hit[1]
 
     inv = 1.0 / _MOAT_GRID_CELL
@@ -363,7 +378,7 @@ def _get_domain_moat_copper_grid(pcb_data, other_nids, all_layers):
     val = (seg_grid, via_grid)
     if len(dcache) >= 32:
         dcache.clear()
-    dcache[dkey] = (sig, val)
+    dcache[dkey] = (sig, val, _tkey)
     return val
 
 
@@ -388,7 +403,7 @@ def segment_violates_pairwise_moats(
     entry = by_net_layer.get((net_id, layer))
     if entry is None:
         return False
-    req_by_other, max_clr = entry
+    req_by_other, max_clr, other_nids_f = entry
 
     from geometry_utils import point_to_segment_distance, segment_to_segment_distance
     from check_drc import segment_pad_gap
@@ -405,7 +420,6 @@ def segment_violates_pairwise_moats(
     qcy1 = _m.floor((by1 + reach) * inv)
     multi_cell = (qcx1 > qcx0) or (qcy1 > qcy0)
 
-    other_nids_f = frozenset(req_by_other.keys())
     seg_grid, via_grid = _get_domain_moat_copper_grid(pcb_data, other_nids_f, all_layers)
     if seg_grid:
         seen_s = set() if multi_cell else None

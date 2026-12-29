@@ -1545,6 +1545,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         _bj_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         _ec_memo.clear()
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_list, add_list)
@@ -2772,6 +2773,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _bj_bump_ep(pcb_data)
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                     pcb_data._foreign_seg_arr_cache = None
+                pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
                 if spatial_adapter is not None and not _local_bj_adapter:
                     spatial_adapter.sync_from_pcb(pcb_data, force=True)
         finally:
@@ -3547,6 +3549,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
         _rd_bump_ep(pcb_data)
         if hasattr(pcb_data, '_foreign_seg_arr_cache'):
             pcb_data._foreign_seg_arr_cache = None
+        pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
         if spatial_adapter is not None and spatial_adapter.available:
             spatial_adapter.apply_splice(rem_segs, net_added)
         else:
@@ -3563,6 +3566,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             _rd_bump_ep(pcb_data)
             if hasattr(pcb_data, '_foreign_seg_arr_cache'):
                 pcb_data._foreign_seg_arr_cache = None
+            pcb_data._copper_trust_gen = getattr(pcb_data, '_copper_trust_gen', 0) + 1
             if spatial_adapter is not None:
                 spatial_adapter.sync_from_pcb(pcb_data, force=True)
         try:
