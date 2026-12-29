@@ -1145,7 +1145,8 @@ def repair_planes(
     # and tap/join copper would route blind to the board's layer rules. Same
     # reasoning as the reconciliation sub-run's forwarded map.
     from kicad_dru import install_layer_clearances, install_track_clearances
-    install_layer_clearances(config, layer_clearances, input_file, pcb_data)
+    install_layer_clearances(config, layer_clearances, input_file, pcb_data,
+                             net_keepouts=True)
     # #1135: and the track-to-track rules, as route.py installs them -- a
     # region join or a pad tap is a track like any other, and a board's
     # `A.Type == 'track' && B.Type == 'track'` rule binds it too (raise-only

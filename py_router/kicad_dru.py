@@ -76,6 +76,7 @@ _ONLAYER = re.compile(r"[AB]\s*\.\s*onLayer\s*\(\s*['\"]([^'\"]+)['\"]\s*\)")
 # The TRACK-scoped clearance subset (#735): A.Type=='track' && B.Type=='track' plus
 # exactly one X.NetClass=='C' term (optionally the mirror Y.NetClass!='C').
 _TRACK_TYPE = re.compile(r"([AB])\s*\.\s*Type\s*==\s*['\"]track['\"]", re.IGNORECASE)
+_COPPER_ROUTE_TYPE = re.compile(r"([AB])\s*\.\s*Type\s*==\s*['\"](?:track|via)['\"]", re.IGNORECASE)
 _NC_TERM = re.compile(r"([AB])\s*\.\s*NetClass\s*([!=]=)\s*['\"]([^'\"]+)['\"]")
 # KiCad's "keep pairs apart" term (#1295): the rule binds every pair except a
 # diff pair's P against its own N.
@@ -266,9 +267,9 @@ def _rule_layers(rule, copper_layers, notes) -> Optional[List[str]]:
             if not residue and found:
                 cond_set = [l for l in found if l in copper_layers]
             else:
-                t_stripped = _TRACK_TYPE.sub("", _ONLAYER.sub("", expr))
+                t_stripped = _COPPER_ROUTE_TYPE.sub("", _ONLAYER.sub("", expr))
                 t_stripped = re.sub(r"[()|&\s]+", "", t_stripped)
-                has_track = bool(_TRACK_TYPE.search(expr))
+                has_track = bool(_COPPER_ROUTE_TYPE.search(expr))
                 if has_track and not t_stripped and (found or clause_set is not None):
                     if found:
                         cond_set = [l for l in found if l in copper_layers]
@@ -780,6 +781,25 @@ def install_layer_clearances(config, layer_clearances, input_file, pcb_data=None
         config.layer_clearances = dict(layer_clearances)
         _install_rules_quietly(config, input_file, pcb_data, net_keepouts)
         _record_board_copper(config, pcb_data)
+        _src_path = input_file or getattr(pcb_data, 'source_path', "") or ""
+        if _src_path and not getattr(config, '_dru_skipped_rules', None):
+            try:
+                _, _notes_exp, _ = _read_layer_map(_src_path, pcb_data, config.layers)
+                _pw_h_exp = {
+                    m.get('rule') for m in (getattr(getattr(config, 'rules', None),
+                                                    'pairwise_clearances', None) or ())
+                    if isinstance(m, dict) and m.get('rule')
+                }
+                _sk_exp = []
+                for _n_exp in _notes_exp:
+                    _mr = re.match(r"rule '([^']+)':", _n_exp)
+                    if _mr and "skipped, KiCad will still enforce it" in _n_exp:
+                        _rn = _mr.group(1)
+                        if _rn not in _pw_h_exp and _rn not in _sk_exp:
+                            _sk_exp.append(_rn)
+                config._dru_skipped_rules = tuple(_sk_exp)
+            except Exception:
+                pass
         return
     if not input_file:
         # Engines whose signatures carry no input path (planes, fanout, oracle

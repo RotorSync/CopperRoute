@@ -228,12 +228,35 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
     for key in EFFORT_KEYS:
         merged[key] = sum(s.get(key, 0) for s in summaries)
 
+    # Sum actual main-loop time across passes (falling back to total_time only for
+    # legacy summaries without main_loop_time_s) so main_loop_time_s never double-counts
+    # wall_time_s (GitHub #20).
+    _ml_vals = [
+        float(s['main_loop_time_s']) if s.get('main_loop_time_s') is not None
+        else float(s.get('total_time', 0) or 0)
+        for s in summaries
+    ]
+    merged['main_loop_time_s'] = round(sum(_ml_vals), 2)
+
     # Preserve wall_time_s (prefer outermost / largest measured wall clock so
     # reconcile sub-runs do not overwrite the full run's elapsed wall time)
-    # and phase_times_s (GitHub #4).
+    # and keep total_time synced with wall_time_s (GitHub #13/#20).
     _wt_vals = [float(s['wall_time_s']) for s in summaries if s.get('wall_time_s') is not None]
     if _wt_vals:
         merged['wall_time_s'] = round(max(_wt_vals), 2)
+        merged['total_time'] = merged['wall_time_s']
+
+    # Union design_rules.unsupported_rules across all passes so a reconciliation
+    # sub-run does not erase skipped .kicad_dru rules from the main pass (GitHub #12).
+    _unsup_union = []
+    for _s_dr in summaries:
+        _dr_d = _s_dr.get('design_rules')
+        if isinstance(_dr_d, dict):
+            for _rn in (_dr_d.get('unsupported_rules') or ()):
+                if _rn not in _unsup_union:
+                    _unsup_union.append(_rn)
+    if _unsup_union and isinstance(merged.get('design_rules'), dict):
+        merged['design_rules'] = dict(merged['design_rules'], unsupported_rules=_unsup_union)
     _pt_first = next((s.get('phase_times_s') for s in summaries if isinstance(s.get('phase_times_s'), dict)), None)
     if _pt_first is not None:
         merged['phase_times_s'] = dict(_pt_first)
@@ -770,7 +793,7 @@ def summary_min(merged: Dict, name_cap: int = 20) -> Dict:
         # call it `total_time` among thirty other keys; a one-line verdict an
         # agent reads INSTEAD of those cannot call it `duration_s` without
         # asserting the run took that long.
-        'main_loop_time_s': merged.get('total_time'),
+        'main_loop_time_s': (merged.get('main_loop_time_s') if merged.get('main_loop_time_s') is not None else merged.get('total_time')),
     }
     if merged.get('wall_time_s') is not None:
         out['wall_time_s'] = merged.get('wall_time_s')

@@ -36,7 +36,7 @@ import urllib.error
 import urllib.request
 
 
-GITHUB_REPO = "drandyhaas/KiCadRoutingTools"
+GITHUB_REPO = "RotorSync/CopperRoute"
 
 
 def _make_ssl_context():

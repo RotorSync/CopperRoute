@@ -2839,7 +2839,9 @@ def route_disconnected_regions(
             # GitHub #17: on power nets whose class/power width exceeds config.track_width,
             # try the net's power width (and intermediate widths) before ever dropping to
             # a thin signal hairline.
-            _net_pw17 = (config.get_net_track_width(net_id)
+            _pl_layer18 = (routing_layers[plane_layer_idx]
+                           if 0 <= plane_layer_idx < len(routing_layers) else '')
+            _net_pw17 = (config.get_net_track_width(net_id, _pl_layer18)
                          if hasattr(config, 'get_net_track_width') else config.track_width)
             _narrow_max = max(config.track_width, min(min_track_width, _net_pw17))
             if narrow_obstacles is None:
