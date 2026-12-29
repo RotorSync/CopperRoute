@@ -41,9 +41,27 @@ impl PackedOpenEntry {
     }
 }
 
-/// 4-ary min-heap on packed `(f_score, counter)` u64 keys. Halves tree depth
-/// and uses one integer compare per sift step while popping in the exact same
-/// deterministic order as `BinaryHeap<OpenEntry>`.
+const HEAP_ROOT: usize = 3;
+const DUMMY_OPEN_ENTRY: PackedOpenEntry = PackedOpenEntry { key: 0, g_score: 0, node_idx: 0 };
+/// Aggregate per-thread heap-pool capacity cap: 1,048,576 entries * 16B = 16 MiB total
+/// across up to 4 retained vectors per thread.
+const HEAP_POOL_MAX_TOTAL_CAP: usize = 1_048_576;
+
+std::thread_local! {
+    static HEAP_VEC_POOL: std::cell::RefCell<Vec<Vec<PackedOpenEntry>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Wave 39A+39B: 4-ary min-heap with 4-slot-aligned child groups relative to
+/// the `Vec` allocation base, Floyd's bottom-up sift-down, and thread-local
+/// buffer recycling.
+///
+/// Storing 3 dummy slots at `[0..3]` places the root at index `3` so every
+/// 4-child group `[c0..c0+4]` starts at `c0 = (idx - 2) << 2` (a multiple of
+/// 4 * 16B = 64 bytes relative to the backing buffer base, minimizing line
+/// splits when the allocator returns 64B-aligned slabs; no soundness assumption
+/// is made on allocation alignment), and `parent(idx) = (idx >> 2) + 2`.
+/// Pop order matches the prior 4-ary heap (including duplicate packed keys).
 pub(crate) struct QuaternaryHeap {
     data: Vec<PackedOpenEntry>,
 }
@@ -51,17 +69,28 @@ pub(crate) struct QuaternaryHeap {
 impl QuaternaryHeap {
     #[inline]
     pub(crate) fn new() -> Self {
-        Self { data: Vec::new() }
+        let mut data = HEAP_VEC_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Vec::with_capacity(2048));
+        data.clear();
+        data.resize(HEAP_ROOT, DUMMY_OPEN_ENTRY);
+        Self { data }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.data.len()
+        self.data.len().saturating_sub(HEAP_ROOT)
     }
 
     #[inline]
     pub(crate) fn peek(&self) -> Option<OpenEntry> {
-        self.data.first().map(|e| e.to_open())
+        if self.data.len() > HEAP_ROOT {
+            Some(unsafe { *self.data.get_unchecked(HEAP_ROOT) }.to_open())
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -69,63 +98,104 @@ impl QuaternaryHeap {
         let packed = PackedOpenEntry::from_open(item);
         let mut idx = self.data.len();
         self.data.push(packed);
-        while idx > 0 {
-            let parent = (idx - 1) >> 2;
-            if packed.key < self.data[parent].key {
-                self.data[idx] = self.data[parent];
+        let ptr = self.data.as_mut_ptr();
+        while idx > HEAP_ROOT {
+            let parent = (idx >> 2) + 2;
+            let p_entry = unsafe { *ptr.add(parent) };
+            if packed.key < p_entry.key {
+                unsafe { *ptr.add(idx) = p_entry; }
                 idx = parent;
             } else {
                 break;
             }
         }
-        self.data[idx] = packed;
+        unsafe { *ptr.add(idx) = packed; }
     }
 
     #[inline]
     pub(crate) fn pop(&mut self) -> Option<OpenEntry> {
         let n = self.data.len();
-        if n == 0 {
+        if n <= HEAP_ROOT {
             return None;
         }
-        let top = self.data[0];
+        let top = unsafe { *self.data.get_unchecked(HEAP_ROOT) };
         let last = self.data.pop().unwrap();
         let rem = n - 1;
-        if rem > 0 {
-            let mut idx = 0usize;
+        if rem > HEAP_ROOT {
+            let mut idx = HEAP_ROOT;
+            let ptr = self.data.as_mut_ptr();
+            // Phase 1 (Floyd bottom-up): unconditionally promote the strict
+            // leftmost minimum child along a root-to-leaf path (zero `last.key`
+            // compare per internal level; 4-child groups start at 4-entry offsets).
             loop {
-                let c0 = (idx << 2) + 1;
-                if c0 >= rem {
-                    break;
-                }
-                // Strict comparisons keep the leftmost child on equal keys.
-                let children = &self.data[c0..];
-                let best = if let Some(c) = children.get(..4) {
-                    let k0 = c[0].key;
-                    let k1 = c[1].key;
-                    let k2 = c[2].key;
-                    let k3 = c[3].key;
-                    let (a, ka) = if k1 < k0 { (1, k1) } else { (0, k0) };
-                    let (b, kb) = if k3 < k2 { (3, k3) } else { (2, k2) };
-                    c0 + if kb < ka { b } else { a }
-                } else {
-                    let mut best = 0;
-                    for i in 1..children.len() {
-                        if children[i].key < children[best].key {
-                            best = i;
-                        }
+                let c0 = (idx - 2) << 2;
+                if c0 + 3 < rem {
+                    unsafe {
+                        let k0 = (*ptr.add(c0)).key;
+                        let k1 = (*ptr.add(c0 + 1)).key;
+                        let k2 = (*ptr.add(c0 + 2)).key;
+                        let k3 = (*ptr.add(c0 + 3)).key;
+                        let (a, ka) = if k1 < k0 { (1usize, k1) } else { (0usize, k0) };
+                        let (b, kb) = if k3 < k2 { (3usize, k3) } else { (2usize, k2) };
+                        let best = c0 + if kb < ka { b } else { a };
+                        *ptr.add(idx) = *ptr.add(best);
+                        idx = best;
                     }
-                    c0 + best
-                };
-                if self.data[best].key < last.key {
-                    self.data[idx] = self.data[best];
-                    idx = best;
+                } else if c0 < rem {
+                    unsafe {
+                        let mut best = c0;
+                        let mut best_k = (*ptr.add(c0)).key;
+                        let mut ci = c0 + 1;
+                        while ci < rem {
+                            let ck = (*ptr.add(ci)).key;
+                            if ck < best_k {
+                                best_k = ck;
+                                best = ci;
+                            }
+                            ci += 1;
+                        }
+                        *ptr.add(idx) = *ptr.add(best);
+                        idx = best;
+                    }
+                    break;
                 } else {
                     break;
                 }
             }
-            self.data[idx] = last;
+            // Phase 2: sift `last` up from leaf `idx` (avg ~0.33 steps on 4-ary heap).
+            // Use `<=` (not `<`) so identical packed keys place `last` above equal-key
+            // children, matching the prior top-down 4-ary heap's exact tie behavior.
+            while idx > HEAP_ROOT {
+                let parent = (idx >> 2) + 2;
+                let p_entry = unsafe { *ptr.add(parent) };
+                if last.key <= p_entry.key {
+                    unsafe { *ptr.add(idx) = p_entry; }
+                    idx = parent;
+                } else {
+                    break;
+                }
+            }
+            unsafe { *ptr.add(idx) = last; }
         }
         Some(top.to_open())
+    }
+}
+
+impl Drop for QuaternaryHeap {
+    fn drop(&mut self) {
+        let cap = self.data.capacity();
+        if cap > 0 && cap <= HEAP_POOL_MAX_TOTAL_CAP {
+            let mut v = std::mem::take(&mut self.data);
+            v.clear();
+            let _ = HEAP_VEC_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    let total_cap: usize = p.iter().map(Vec::capacity).sum();
+                    if p.len() < 4 && total_cap.saturating_add(cap) <= HEAP_POOL_MAX_TOTAL_CAP {
+                        p.push(v);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -205,11 +275,109 @@ pub(crate) struct NodeStore {
     col_tiles: [u32; 8],
 }
 
-impl NodeStore {
-    fn new(track_last_via: bool) -> Self {
+const TILE_SLOTS_POOL_MAX: usize = 256; // 256 * 48KB = 12 MB max per thread
+const TILE_LV_POOL_MAX: usize = 128;    // 128 * 32KB = 4 MB max per thread
+const TILE_VEC_POOL_MAX_CAP: usize = 2048;
+const TILE_INDEX_POOL_MAX_CAP: usize = 4096;
+
+struct NodeScratchPool {
+    slots: Vec<Box<[NodeSlot]>>,
+    last_via: Vec<Box<[(i32, i32)]>>,
+    tiles_vecs: Vec<Vec<Tile>>,
+    index_maps: Vec<FxHashMap<u64, u32>>,
+}
+
+impl NodeScratchPool {
+    const fn new() -> Self {
         Self {
-            tiles: Vec::new(),
-            index: FxHashMap::default(),
+            slots: Vec::new(),
+            last_via: Vec::new(),
+            tiles_vecs: Vec::new(),
+            index_maps: Vec::new(),
+        }
+    }
+}
+
+std::thread_local! {
+    static NODE_SCRATCH_POOL: std::cell::RefCell<NodeScratchPool> =
+        const { std::cell::RefCell::new(NodeScratchPool::new()) };
+}
+
+impl Drop for NodeStore {
+    fn drop(&mut self) {
+        let mut tiles = std::mem::take(&mut self.tiles);
+        let mut index = std::mem::take(&mut self.index);
+        let _ = NODE_SCRATCH_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                for t in tiles.drain(..) {
+                    if t.slots.len() == TILE_CELLS as usize && p.slots.len() < TILE_SLOTS_POOL_MAX {
+                        p.slots.push(t.slots);
+                    }
+                    if t.last_via.len() == TILE_CELLS as usize && p.last_via.len() < TILE_LV_POOL_MAX {
+                        p.last_via.push(t.last_via);
+                    }
+                }
+                if tiles.capacity() > 0 && tiles.capacity() <= TILE_VEC_POOL_MAX_CAP && p.tiles_vecs.len() < 4 {
+                    p.tiles_vecs.push(tiles);
+                }
+                if index.capacity() > 0 && index.capacity() <= TILE_INDEX_POOL_MAX_CAP && p.index_maps.len() < 4 {
+                    index.clear();
+                    p.index_maps.push(index);
+                }
+            }
+        });
+    }
+}
+
+impl NodeStore {
+    fn alloc_slots() -> Box<[NodeSlot]> {
+        let reused = NODE_SCRATCH_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.slots.pop()))
+            .ok()
+            .flatten();
+        match reused {
+            Some(mut b) => {
+                b.fill(EMPTY_SLOT);
+                b
+            }
+            None => vec![EMPTY_SLOT; TILE_CELLS as usize].into_boxed_slice(),
+        }
+    }
+
+    fn alloc_last_via(track_last_via: bool) -> Box<[(i32, i32)]> {
+        if !track_last_via {
+            return Vec::new().into_boxed_slice();
+        }
+        let reused = NODE_SCRATCH_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.last_via.pop()))
+            .ok()
+            .flatten();
+        match reused {
+            Some(mut b) => {
+                b.fill(NO_LAST_VIA);
+                b
+            }
+            None => vec![NO_LAST_VIA; TILE_CELLS as usize].into_boxed_slice(),
+        }
+    }
+
+    fn new(track_last_via: bool) -> Self {
+        let (tiles, index) = NODE_SCRATCH_POOL
+            .try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut() {
+                    let mut tv = p.tiles_vecs.pop().unwrap_or_default();
+                    tv.clear();
+                    let mut im = p.index_maps.pop().unwrap_or_default();
+                    im.clear();
+                    (tv, im)
+                } else {
+                    (Vec::new(), FxHashMap::default())
+                }
+            })
+            .unwrap_or_else(|_| (Vec::new(), FxHashMap::default()));
+        Self {
+            tiles,
+            index,
             closed_count: 0,
             track_last_via,
             last_key: u64::MAX,
@@ -296,17 +464,12 @@ impl NodeStore {
                 Some(&t) => t,
                 None => {
                     let t = self.tiles.len() as u32;
-                    let last_via = if self.track_last_via {
-                        vec![NO_LAST_VIA; TILE_CELLS as usize].into_boxed_slice()
-                    } else {
-                        Vec::new().into_boxed_slice()
-                    };
                     self.tiles.push(Tile {
                         base_x: tx << TILE_BITS,
                         base_y: ty << TILE_BITS,
                         layer,
-                        slots: vec![EMPTY_SLOT; TILE_CELLS as usize].into_boxed_slice(),
-                        last_via,
+                        slots: Self::alloc_slots(),
+                        last_via: Self::alloc_last_via(self.track_last_via),
                     });
                     self.index.insert(key, t);
                     if (layer as usize) < 8 && tx == self.col_tx && ty == self.col_ty {
@@ -1059,9 +1222,13 @@ impl MultiBoxTargetHint {
         let mut min_h = i64::MAX;
         let gx = state.gx as i64;
         let gy = state.gy as i64;
-        let prox_h = proximity_heuristic_cost as i64;
-        let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
-        let mut d_s_ready = false;
+        let prox_h = if proximity_heuristic_cost > 0 {
+            proximity_heuristic_cost as i64
+        } else {
+            0i64
+        };
+        let u_diag_p = unit_diag.saturating_add(prox_h);
+        let u_orth_p = unit_orth.saturating_add(prox_h);
 
         // Pass 1: same-layer boxes directly via layer_spans so `min_h` is tight
         // before scanning cross-layer spans.
@@ -1071,18 +1238,25 @@ impl MultiBoxTargetHint {
             }
             let init_g = same_init_g;
             for b in &self.boxes[sp.start as usize..sp.end as usize] {
-                let cx = gx.clamp(b.min_x as i64, b.max_x as i64);
-                let cy = gy.clamp(b.min_y as i64, b.max_y as i64);
-                let dx = (gx - cx).abs();
-                let dy = (gy - cy).abs();
-                let diag = dx.min(dy);
-                let orth = (dx - dy).abs();
-                let mut h = init_g
-                    .saturating_add(diag.saturating_mul(unit_diag))
-                    .saturating_add(orth.saturating_mul(unit_orth));
-                if prox_h > 0 {
-                    h = h.saturating_add((diag.saturating_add(orth)).saturating_mul(prox_h));
-                }
+                let dx = if gx < b.min_x as i64 {
+                    b.min_x as i64 - gx
+                } else if gx > b.max_x as i64 {
+                    gx - b.max_x as i64
+                } else {
+                    0
+                };
+                let dy = if gy < b.min_y as i64 {
+                    b.min_y as i64 - gy
+                } else if gy > b.max_y as i64 {
+                    gy - b.max_y as i64
+                } else {
+                    0
+                };
+                let (diag, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+                let orth = max_d - diag;
+                let h = init_g
+                    .saturating_add(diag.saturating_mul(u_diag_p))
+                    .saturating_add(orth.saturating_mul(u_orth_p));
                 if h < min_h {
                     min_h = h;
                 }
@@ -1090,7 +1264,76 @@ impl MultiBoxTargetHint {
             break;
         }
 
-        // Pass 2: cross-layer spans with O(1) whole-layer bbox pruning + per-box pruning.
+        // Fast Pass 2 when ActiveExact free-via detour table is NOT active (99%+
+        // of calls): avoids zero-initializing d_s_cache[MAX_EXACT_FREE_VIAS] on
+        // the stack and fuses prox_h into (u_diag_p, u_orth_p).
+        if free_via_hint.mode != FreeViaMode::ActiveExact {
+            for (i, sp) in self.layer_spans.iter().enumerate() {
+                if sp.layer == state.layer {
+                    continue;
+                }
+                let (init_g, bounds) = bounds_for(i, sp.layer);
+                let vh = match free_via_hint.mode {
+                    FreeViaMode::Inactive => bounds.paid,
+                    FreeViaMode::ActiveEmpty => bounds.free,
+                    FreeViaMode::ActiveExact => unreachable!(),
+                };
+                let base_off = init_g.saturating_add(vh);
+                let ldx = if gx < sp.min_x as i64 {
+                    sp.min_x as i64 - gx
+                } else if gx > sp.max_x as i64 {
+                    gx - sp.max_x as i64
+                } else {
+                    0
+                };
+                let ldy = if gy < sp.min_y as i64 {
+                    sp.min_y as i64 - gy
+                } else if gy > sp.max_y as i64 {
+                    gy - sp.max_y as i64
+                } else {
+                    0
+                };
+                let (ldiag, lmax) = if ldx < ldy { (ldx, ldy) } else { (ldy, ldx) };
+                let lorth = lmax - ldiag;
+                if base_off
+                    .saturating_add(ldiag.saturating_mul(u_diag_p))
+                    .saturating_add(lorth.saturating_mul(u_orth_p))
+                    >= min_h
+                {
+                    continue;
+                }
+                for b in &self.boxes[sp.start as usize..sp.end as usize] {
+                    let dx = if gx < b.min_x as i64 {
+                        b.min_x as i64 - gx
+                    } else if gx > b.max_x as i64 {
+                        gx - b.max_x as i64
+                    } else {
+                        0
+                    };
+                    let dy = if gy < b.min_y as i64 {
+                        b.min_y as i64 - gy
+                    } else if gy > b.max_y as i64 {
+                        gy - b.max_y as i64
+                    } else {
+                        0
+                    };
+                    let (diag, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+                    let orth = max_d - diag;
+                    let h = base_off
+                        .saturating_add(diag.saturating_mul(u_diag_p))
+                        .saturating_add(orth.saturating_mul(u_orth_p));
+                    if h < min_h {
+                        min_h = h;
+                    }
+                }
+            }
+            return if min_h == i64::MAX { 0 } else { min_h.clamp(0, i32::MAX as i64) as i32 };
+        }
+
+        let mut d_s_cache = [0i64; MAX_EXACT_FREE_VIAS];
+        let mut d_s_ready = false;
+
+        // Pass 2 (ActiveExact): cross-layer spans with O(1) whole-layer bbox pruning + per-box pruning.
         for (i, sp) in self.layer_spans.iter().enumerate() {
             if sp.layer == state.layer {
                 continue;
@@ -6681,6 +6924,134 @@ mod tests {
             assert_eq!(qh.pop(), Some(b));
         }
         assert_eq!(qh.pop(), None);
+    }
+
+    #[test]
+    fn wave39_quaternary_heap_duplicate_keys_and_boundaries() {
+        // F1 regression: exact duplicate packed keys (identical f_score + counter, distinct payload)
+        // must match the prior top-down 4-ary heap order: A, C, B.
+        let mut h = QuaternaryHeap::new();
+        let a = OpenEntry { f_score: 100, g_score: 10, node_idx: 0, counter: 7 };
+        let b = OpenEntry { f_score: 100, g_score: 20, node_idx: 1, counter: 7 };
+        let c = OpenEntry { f_score: 100, g_score: 30, node_idx: 2, counter: 7 };
+        h.push(a);
+        h.push(b);
+        h.push(c);
+        assert_eq!(h.pop().map(|e| e.node_idx), Some(0));
+        assert_eq!(h.pop().map(|e| e.node_idx), Some(2));
+        assert_eq!(h.pop().map(|e| e.node_idx), Some(1));
+        assert_eq!(h.pop(), None);
+
+        // Boundary sizes 0..=6, 16, 17, 21, 22 including u32::MAX counter
+        for &sz in &[0usize, 1, 2, 3, 4, 5, 6, 16, 17, 21, 22] {
+            let mut q = QuaternaryHeap::new();
+            let mut expected = Vec::with_capacity(sz);
+            for i in 0..sz {
+                let ctr = if i == sz.saturating_sub(1) { u32::MAX } else { i as u32 };
+                let f = ((sz - i) as i32) * 3 - 20;
+                let e = OpenEntry { f_score: f, g_score: i as i32, node_idx: i as u32, counter: ctr };
+                q.push(e);
+                expected.push(e);
+            }
+            expected.sort_by_key(|e| PackedOpenEntry::from_open(*e).key);
+            let mut got = Vec::with_capacity(sz);
+            while let Some(e) = q.pop() {
+                got.push(e);
+            }
+            assert_eq!(got, expected, "mismatch at heap size {}", sz);
+            assert_eq!(q.len(), 0);
+            assert_eq!(q.data.len(), HEAP_ROOT);
+        }
+
+        // Drop non-empty heap and verify recycled heap starts empty with 3 dummy slots
+        {
+            let mut dirty = QuaternaryHeap::new();
+            for i in 0..10u32 {
+                dirty.push(OpenEntry { f_score: i as i32, g_score: 0, node_idx: i, counter: i });
+            }
+        }
+        let fresh = QuaternaryHeap::new();
+        assert_eq!(fresh.len(), 0);
+        assert_eq!(fresh.data.len(), HEAP_ROOT);
+        assert_eq!(fresh.peek(), None);
+        for slot in &fresh.data[..HEAP_ROOT] {
+            assert_eq!(slot.key, DUMMY_OPEN_ENTRY.key);
+            assert_eq!(slot.g_score, DUMMY_OPEN_ENTRY.g_score);
+            assert_eq!(slot.node_idx, DUMMY_OPEN_ENTRY.node_idx);
+        }
+    }
+
+    #[test]
+    fn wave39_pool_cap_poison_unwind_and_reentrant_borrow() {
+        // Run inside a dedicated worker thread to get an isolated TLS pool AND exercise thread teardown.
+        let handle = std::thread::spawn(|| {
+            // 1. Aggregate 16 MiB cap on HEAP_VEC_POOL across 4 simultaneously live heaps
+            let mut heaps = Vec::new();
+            for _ in 0..4 {
+                let mut h = QuaternaryHeap::new();
+                h.data.reserve(600_000); // > 0.5 * HEAP_POOL_MAX_TOTAL_CAP each
+                heaps.push(h);
+            }
+            drop(heaps);
+            HEAP_VEC_POOL.with(|pool| {
+                let p = pool.borrow();
+                let total_cap: usize = p.iter().map(Vec::capacity).sum();
+                assert!(
+                    total_cap <= HEAP_POOL_MAX_TOTAL_CAP,
+                    "aggregate heap pool cap exceeded: {} > {}",
+                    total_cap,
+                    HEAP_POOL_MAX_TOTAL_CAP
+                );
+                assert!(p.len() <= 1, "at most 1 vec of >=600k cap fits in 1M aggregate cap");
+            });
+
+            // 2. Poison every NodeSlot + last_via field, drop, and verify recycled NodeStore is spotless
+            {
+                let mut ns = NodeStore::new(true);
+                let idx = ns.relax(5, 7, 1, 123, NO_PARENT32, 9);
+                ns.set_closed(idx);
+                ns.set_last_via(idx, (42, -99));
+                assert_eq!(ns.last_via_of(idx), (42, -99));
+                assert!(ns.is_closed(idx));
+            }
+            {
+                let mut ns2 = NodeStore::new(true);
+                assert_eq!(ns2.closed_count, 0);
+                assert_eq!(ns2.g_closed_at(5, 7, 1), (i32::MAX, false));
+                let idx2 = ns2.relax(5, 7, 1, 50, NO_PARENT32, 1);
+                assert!(!ns2.is_closed(idx2));
+                assert_eq!(ns2.last_via_of(idx2), NO_LAST_VIA);
+            }
+
+            // 3. Re-entrant RefCell borrow during drop must never panic
+            HEAP_VEC_POOL.with(|pool| {
+                let _guard = pool.borrow_mut();
+                let mut h = QuaternaryHeap::new();
+                h.push(OpenEntry { f_score: 1, g_score: 1, node_idx: 1, counter: 1 });
+                drop(h);
+            });
+            NODE_SCRATCH_POOL.with(|pool| {
+                let _guard = pool.borrow_mut();
+                let mut ns = NodeStore::new(true);
+                ns.relax(1, 2, 0, 10, NO_PARENT32, 0);
+                drop(ns);
+            });
+
+            // 4. Panic / unwind safety with populated heap and NodeStore
+            let res = std::panic::catch_unwind(|| {
+                let mut h = QuaternaryHeap::new();
+                h.push(OpenEntry { f_score: 5, g_score: 2, node_idx: 3, counter: 1 });
+                let mut ns = NodeStore::new(true);
+                ns.relax(3, 4, 0, 20, NO_PARENT32, 1);
+                panic!("simulated unwind");
+            });
+            assert!(res.is_err());
+            let mut h_after = QuaternaryHeap::new();
+            assert_eq!(h_after.len(), 0);
+            h_after.push(OpenEntry { f_score: 9, g_score: 9, node_idx: 9, counter: 0 });
+            assert_eq!(h_after.pop().map(|e| e.node_idx), Some(9));
+        });
+        handle.join().expect("worker thread panicked");
     }
 
     #[test]
