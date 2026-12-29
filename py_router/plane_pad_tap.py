@@ -23,7 +23,8 @@ import heapq
 import math
 import os
 from collections import OrderedDict
-from dataclasses import dataclass, replace, field
+from dataclasses import dataclass, field
+from routing_config import fast_replace_config as replace
 from typing import List, Dict, Optional, Tuple, Set
 
 from kicad_parser import PCBData, Pad, Via, Segment, pad_is_plated_through

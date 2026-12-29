@@ -69,7 +69,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from terminal_colors import YELLOW, GREEN, RESET
 from routing_defaults import PAD_ENTRY_NECK_MM
 
-from dataclasses import replace
+from routing_config import fast_replace_config as replace
 from kicad_parser import PCBData, Segment, Via, pad_is_plated_through
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import build_layer_map, pad_rect_halfspan

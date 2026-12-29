@@ -3,6 +3,8 @@ Configuration classes and coordinate utilities for PCB routing.
 """
 from __future__ import annotations
 
+import copy
+import dataclasses
 import math
 from typing import List, Optional, Tuple, Dict, FrozenSet
 from dataclasses import dataclass, field
@@ -1068,6 +1070,27 @@ class GridRouteConfig:
             estimated_cost = total_weight * self.proximity_heuristic_factor
             return self.cell_cost(estimated_cost)
         return 0
+
+
+_GRID_ROUTE_CONFIG_FIELD_NAMES = frozenset(f.name for f in dataclasses.fields(GridRouteConfig))
+
+
+def fast_replace_config(cfg, /, **changes):
+    """Bit-exact fast twin of ``dataclasses.replace(cfg, **changes)`` for
+    plain ``GridRouteConfig`` instances (avoids ~70 per-call ``getattr`` lookups
+    and full kwargs dict construction). Falls back to ``dataclasses.replace``
+    for subclasses, unknown keys, missing fields, or instances carrying extra
+    dynamic attributes.
+    """
+    if (type(cfg) is GridRouteConfig
+            and cfg.__dict__.keys() == _GRID_ROUTE_CONFIG_FIELD_NAMES):
+        for k in changes:
+            if k not in _GRID_ROUTE_CONFIG_FIELD_NAMES:
+                return dataclasses.replace(cfg, **changes)
+        c = copy.copy(cfg)
+        c.__dict__.update(changes)
+        return c
+    return dataclasses.replace(cfg, **changes)
 
 
 class GridCoord:

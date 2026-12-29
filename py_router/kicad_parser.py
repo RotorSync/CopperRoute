@@ -2405,6 +2405,9 @@ except Exception:
     _rust_find_matching_paren_ascii_bytes = None
 
 
+_FMP_OUTSIDE_CACHE = (None, False)
+
+
 def find_matching_paren(content: str, open_idx: int) -> int:
     """Return the index just past the ``)`` matching the ``(`` at ``open_idx``.
 
@@ -2418,19 +2421,33 @@ def find_matching_paren(content: str, open_idx: int) -> int:
     # Zero-copy Rust ASCII fast path: cache content.encode("ascii") ONCE per
     # string id inside _PARSE_MEMO (PyO3 abi3 &str copies the whole 2MB+ buffer
     # per call, whereas PyBytes::as_bytes is zero-copy).
-    if _rust_find_matching_paren_ascii_bytes is not None and _PARSE_MEMO is not None:
-        _ab = _PARSE_MEMO.setdefault("ascii_bytes", {})
-        _cid = id(content)
-        _raw = _ab.get(_cid)
-        if _raw is None:
-            if content.isascii():
-                _raw = content.encode("ascii")
-                _PARSE_MEMO["live"][_cid] = content
-            else:
-                _raw = False
-            _ab[_cid] = _raw
-        if _raw is not False:
-            return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
+    if _rust_find_matching_paren_ascii_bytes is not None:
+        if _PARSE_MEMO is not None:
+            _ab = _PARSE_MEMO.setdefault("ascii_bytes", {})
+            _cid = id(content)
+            _raw = _ab.get(_cid)
+            if _raw is None:
+                if content.isascii():
+                    _raw = content.encode("ascii")
+                    _PARSE_MEMO["live"][_cid] = content
+                else:
+                    _raw = False
+                _ab[_cid] = _raw
+            if _raw is not False:
+                return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
+        elif (type(content) is str and type(open_idx) is int
+              and 0 <= open_idx <= len(content)):
+            # Wave 49: atomic single-slot identity-checked cache for callers outside
+            # _PARSE_MEMO (e.g. _block_end during board writeout). Exact `is` match
+            # prevents id() reuse hazards; exact str/int/bounds guard preserves full
+            # Python fallback parity on subclasses, bytes, __index__, and OOB indices.
+            global _FMP_OUTSIDE_CACHE
+            _cs, _raw = _FMP_OUTSIDE_CACHE
+            if _cs is not content:
+                _raw = content.encode("ascii") if content.isascii() else False
+                _FMP_OUTSIDE_CACHE = (content, _raw)
+            if _raw is not False:
+                return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
     depth = 0
     i = open_idx
     n = len(content)

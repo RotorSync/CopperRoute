@@ -33,6 +33,7 @@ that need them, because both import this one.
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 from dataclasses import dataclass, field
@@ -168,6 +169,10 @@ def resolve_paste_margin(pad, fp, board_info) -> Tuple[float, float]:
     return mx, my
 
 
+_PAD_CLS = None
+_PAD_FIELD_NAMES = None
+
+
 def _inflated_pad(pad, mx: float, my: float):
     """A COPY of `pad` whose copper IS the paste opening.
 
@@ -184,6 +189,24 @@ def _inflated_pad(pad, mx: float, my: float):
       un-shrunk, which is a superset (a via can only be flagged more, never
       less), and the caller discloses it.
     """
+    # Wave 49: fast exact shallow-copy twin of dataclasses.replace for plain Pad
+    _pad_cls = _PAD_CLS
+    _pad_fnames = _PAD_FIELD_NAMES
+    if _pad_cls is None:
+        from kicad_parser import Pad as _pc
+        _pad_cls = _pc
+        _pad_fnames = frozenset(f.name for f in dataclasses.fields(_pc))
+        globals()['_PAD_CLS'] = _pad_cls
+        globals()['_PAD_FIELD_NAMES'] = _pad_fnames
+
+    def _fast_pad_replace(p, ch):
+        if type(p) is _pad_cls and p.__dict__.keys() == _pad_fnames:
+            c = copy.copy(p)
+            if ch:
+                c.__dict__.update(ch)
+            return c
+        return dataclasses.replace(p, **ch)
+
     if getattr(pad, 'shape', '') == 'custom':
         polys = getattr(pad, 'polygons', None)
         changes = {}
@@ -192,7 +215,7 @@ def _inflated_pad(pad, mx: float, my: float):
             changes['polygons'] = [_offset_polygon_outward(list(p), mx) for p in polys]
         elif not polys and mx > 0:
             changes = {'size_x': pad.size_x + 2.0 * mx, 'size_y': pad.size_y + 2.0 * mx}
-        return dataclasses.replace(pad, **changes)
+        return _fast_pad_replace(pad, changes)
     sx = pad.size_x + 2.0 * mx
     sy = pad.size_y + 2.0 * my
     if getattr(pad, 'shape', '') == 'circle':
@@ -202,7 +225,7 @@ def _inflated_pad(pad, mx: float, my: float):
         r0 = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
         r1 = max(0.0, r0 + min(mx, my))
         changes['roundrect_rratio'] = (r1 / min(sx, sy)) if min(sx, sy) > 0 else 0.0
-    return dataclasses.replace(pad, **changes)
+    return _fast_pad_replace(pad, changes)
 
 
 # -- construction ---------------------------------------------------------------

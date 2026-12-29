@@ -2178,6 +2178,49 @@ def _rk3(x, y):
     return (round(x, 3), round(y, 3))
 
 
+def _soft_joint_pairs_from_dangles(dangles):
+    """Pair up unanchored same-layer degree-1 dangles into canonical soft-joint frozensets."""
+    from collections import defaultdict
+    from routing_constants import SOFT_JOINT_MIN_GAP
+    pairs = set()
+    for _layer, ends in dangles.items():
+        n_ends = len(ends)
+        if n_ends < 2:
+            continue
+        if n_ends <= 24:
+            for i in range(n_ends):
+                ki, xi, yi, wi, gi, oi = ends[i]
+                for j in range(i + 1, n_ends):
+                    kj, xj, yj, wj, gj, oj = ends[j]
+                    if oi == oj or (gi and gj):
+                        continue
+                    gap = math.hypot(xi - xj, yi - yj)
+                    if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
+                        pairs.add(frozenset((ki, kj)))
+        else:
+            # Spatial bucket over dangles (R3-3): O(D) instead of O(D^2)
+            max_w = max((e[3] or 0.0) for e in ends)
+            ecell = max(max_w, 0.5)
+            ebuckets = defaultdict(list)
+            for idx, e in enumerate(ends):
+                ebuckets[(int(e[1] // ecell), int(e[2] // ecell))].append(idx)
+            for i in range(n_ends):
+                ki, xi, yi, wi, gi, oi = ends[i]
+                bx, by = int(xi // ecell), int(yi // ecell)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        for j in ebuckets.get((bx + dx, by + dy), ()):
+                            if j <= i:
+                                continue
+                            kj, xj, yj, wj, gj, oj = ends[j]
+                            if oi == oj or (gi and gj):
+                                continue
+                            gap = math.hypot(xi - xj, yi - yj)
+                            if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
+                                pairs.add(frozenset((ki, kj)))
+    return pairs
+
+
 def _soft_joint_pairs(segs, vias, pads):
     """Canonical set of SOFT-JOINT pairs among ``segs``: same-layer degree-1
     free ends (not anchored on a same-net via/pad) whose round end caps overlap
@@ -2185,20 +2228,42 @@ def _soft_joint_pairs(segs, vias, pads):
     (layer, rounded-point) keys, so pair sets from different segment subsets of
     the same net are directly comparable."""
     from collections import defaultdict
-    from routing_constants import SOFT_JOINT_MIN_GAP
-    from check_drc import point_to_pad_distance
-
     from net_queries import expand_pad_layers as _sjp_expand_pl
     from connectivity import COINCIDENCE_TOL as _SJP_TOL
     from kicad_parser import pad_is_plated_through
 
+    # Wave 49: single-pass endpoint rounding + early exit when no layer has >= 2
+    # degree-1 endpoints (avoids building pad/via spatial grids on clean nets).
+    if not isinstance(segs, (list, tuple)):
+        # Preserve original two-pass exhaustion semantics for one-shot iterators.
+        for _s in segs:
+            _ = (_s.layer, _rk3(_s.start_x, _s.start_y), _rk3(_s.end_x, _s.end_y))
+        return set()
     deg = defaultdict(int)
-    _seg_layers = set()
+    seg_keys = []
+    _round = round
     for s in segs:
-        _seg_layers.add(s.layer)
-        deg[(s.layer, _rk3(s.start_x, s.start_y))] += 1
-        deg[(s.layer, _rk3(s.end_x, s.end_y))] += 1
-    _seg_layers_list = list(_seg_layers)
+        lyr = s.layer
+        sx, sy = s.start_x, s.start_y
+        ex, ey = s.end_x, s.end_y
+        r_sx, r_sy = _round(sx, 3), _round(sy, 3)
+        r_ex, r_ey = _round(ex, 3), _round(ey, 3)
+        ka = (lyr, (r_sx, r_sy))
+        kb = (lyr, (r_ex, r_ey))
+        deg[ka] += 1
+        deg[kb] += 1
+        # Only cache finite keys (NaN != NaN causes pass-2 key miss in baseline)
+        _ka_ok = (r_sx == r_sx and r_sy == r_sy)
+        _kb_ok = (r_ex == r_ex and r_ey == r_ey)
+        seg_keys.append((s, lyr, ka if _ka_ok else None, sx, sy, kb if _kb_ok else None, ex, ey))
+    deg1_by_layer = defaultdict(int)
+    for (lyr, _pt), cnt in deg.items():
+        if cnt == 1:
+            deg1_by_layer[lyr] += 1
+    active_layers = [lyr for lyr, cnt in deg1_by_layer.items() if cnt >= 2]
+    if not active_layers:
+        return set()
+    active_layer_set = set(active_layers)
 
     # Pre-index vias and pads with exact copper bboxes + expanded layers so
     # anchored() avoids calling endpoint_reaches_pad / expand_pad_layers on
@@ -2210,9 +2275,9 @@ def _soft_joint_pairs(segs, vias, pads):
         if getattr(p, 'pad_type', '') == 'np_thru_hole':
             continue
         if pad_is_plated_through(p):
-            _pl = frozenset(_seg_layers_list)
+            _pl = frozenset(active_layers)
         else:
-            _pl = frozenset(_sjp_expand_pl(list(getattr(p, 'layers', None) or ()), _seg_layers_list))
+            _pl = frozenset(_sjp_expand_pl(list(getattr(p, 'layers', None) or ()), active_layers))
         if not _pl:
             continue
         _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(p)
@@ -2236,10 +2301,6 @@ def _soft_joint_pairs(segs, vias, pads):
                     _pgrid[(_gx, _gy)].append(_pe)
 
     def anchored(x, y, layer, width):
-        """Does this end's own COPPER reach a same-net via barrel or pad?
-
-        Shared predicate (connectivity.endpoint_reaches_*).
-        """
         r = (width or 0.0) / 2.0
         _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
         if not _use_ap_grid:
@@ -2275,53 +2336,22 @@ def _soft_joint_pairs(segs, vias, pads):
                                 return True
         return False
 
-    dangles = defaultdict(list)  # layer -> [(key, x, y, width, is_graphic)]
+    dangles = defaultdict(list)  # layer -> [(key, x, y, width, is_graphic, seg_id)]
     seen = set()
-    for s in segs:
-        for (x, y) in ((s.start_x, s.start_y), (s.end_x, s.end_y)):
-            key = (s.layer, _rk3(x, y))
-            if deg[key] != 1 or key in seen:
-                continue
-            if anchored(x, y, s.layer, s.width):
-                continue
-            seen.add(key)
-            dangles[s.layer].append((key, x, y, s.width,
-                                     getattr(s, 'graphic', False), id(s)))
-    pairs = set()
-    for layer, ends in dangles.items():
-        if len(ends) < 2:
+    for s, lyr, ka, sx, sy, kb, ex, ey in seg_keys:
+        if lyr not in active_layer_set:
             continue
-        if len(ends) <= 24:
-            for i in range(len(ends)):
-                ki, xi, yi, wi, gi, oi = ends[i]
-                for j in range(i + 1, len(ends)):
-                    kj, xj, yj, wj, gj, oj = ends[j]
-                    if oi == oj or (gi and gj):
-                        continue
-                    gap = math.hypot(xi - xj, yi - yj)
-                    if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
-                        pairs.add(frozenset((ki, kj)))
-        else:
-            # Spatial bucket over dangles (R3-3): O(D) instead of O(D^2)
-            max_w = max((e[3] or 0.0) for e in ends)
-            ecell = max(max_w, 0.5)
-            ebuckets = defaultdict(list)
-            for idx, e in enumerate(ends):
-                ebuckets[(int(e[1] // ecell), int(e[2] // ecell))].append(idx)
-            for i, (ki, xi, yi, wi, gi, oi) in enumerate(ends):
-                cx, cy = int(xi // ecell), int(yi // ecell)
-                for dx in (-1, 0, 1):
-                    for dy in (-1, 0, 1):
-                        for j in ebuckets.get((cx + dx, cy + dy), ()):
-                            if j <= i:
-                                continue
-                            kj, xj, yj, wj, gj, oj = ends[j]
-                            if oi == oj or (gi and gj):
-                                continue
-                            gap = math.hypot(xi - xj, yi - yj)
-                            if SOFT_JOINT_MIN_GAP < gap < (wi + wj) / 2.0 - 1e-6:
-                                pairs.add(frozenset((ki, kj)))
-    return pairs
+        if ka is not None and deg[ka] == 1 and ka not in seen:
+            if not anchored(sx, sy, lyr, s.width):
+                seen.add(ka)
+                dangles[lyr].append((ka, sx, sy, s.width,
+                                     getattr(s, 'graphic', False), id(s)))
+        if kb is not None and deg[kb] == 1 and kb not in seen:
+            if not anchored(ex, ey, lyr, s.width):
+                seen.add(kb)
+                dangles[lyr].append((kb, ex, ey, s.width,
+                                     getattr(s, 'graphic', False), id(s)))
+    return _soft_joint_pairs_from_dangles(dangles)
 
 
 def _restore_soft_joint_bridges(kept, removed, vias, pads):
@@ -3047,22 +3077,51 @@ class StrictRemovalModel:
             self._via_by_layer.append(dict(by_layer))
 
         # --- endpoint nodes: degree, dangle guard, unit chaining --------------
-        self._len = [math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-                     for s in self.segs]
+        self._len = []
+        self._seg_tie = []
         self._node_ends = defaultdict(list)   # node -> [segment index, ...]
         self._seg_nodes = []
-        for i, s in enumerate(self.segs):
-            a = _rk_node(s.layer, s.start_x, s.start_y)
-            b = _rk_node(s.layer, s.end_x, s.end_y)
-            self._node_ends[a].append(i)
-            self._node_ends[b].append(i)
+        _sj_layers_set = set()
+        self._sj_base_deg = defaultdict(int)
+        self._sj_seg_ends = []
+        self._sj_node_segs = defaultdict(list)
+        _round = round
+        _hypot = math.hypot
+        for _si, _s in enumerate(self.segs):
+            _lyr = _s.layer
+            _sx, _sy = _s.start_x, _s.start_y
+            _ex, _ey = _s.end_x, _s.end_y
+            _sj_layers_set.add(_lyr)
+            self._len.append(_hypot(_ex - _sx, _ey - _sy))
+            _pa = (_sx, _sy)
+            _pb = (_ex, _ey)
+            self._seg_tie.append((_lyr, min(_pa, _pb), max(_pa, _pb)))
+            _r3sx, _r3sy = _round(_sx, 3), _round(_sy, 3)
+            _r3ex, _r3ey = _round(_ex, 3), _round(_ey, 3)
+            a = (_lyr, _r3sx, _r3sy)
+            b = (_lyr, _r3ex, _r3ey)
+            self._node_ends[a].append(_si)
+            self._node_ends[b].append(_si)
             self._seg_nodes.append((a, b))
-        self._soft_base = _soft_joint_pairs(self.segs, self.vias, self.pads)
-        # Pre-index pads, vias, and base degree-1 state once for incremental
-        # soft-joint checking in trial() (bit-exact to _soft_joint_pairs(kept) - _soft_base).
+            _ka = (_lyr, (_r3sx, _r3sy))
+            _kb = (_lyr, (_r3ex, _r3ey))
+            self._sj_base_deg[_ka] += 1
+            self._sj_base_deg[_kb] += 1
+            _ig = getattr(_s, 'graphic', False)
+            _oid = id(_s)
+            _ea = (_ka, _sx, _sy, _lyr, _s.width, _ig, _oid)
+            _eb = (_kb, _ex, _ey, _lyr, _s.width, _ig, _oid)
+            self._sj_seg_ends.append((_ea, _eb))
+            self._sj_node_segs[_ka].append((_si, _ea))
+            self._sj_node_segs[_kb].append((_si, _eb))
+
+        # Wave 49: Pre-index pads, vias, and base degree-1 state ONCE, and
+        # derive self._soft_base directly from _sj_base_unanchored_by_layer
+        # (eliminates redundant _soft_joint_pairs + duplicate pad/via indexing).
         from net_queries import expand_pad_layers as _sj_expand_pl
         from kicad_parser import pad_is_plated_through
-        _sj_layers = list({s.layer for s in self.segs})
+        _sj_layers = list(_sj_layers_set)
+        self._sj_layers_subset_cu = _sj_layers_set.issubset(self.copper_layers)
         self._sj_pmeta = []
         for _p in (self.pads or ()):
             if getattr(_p, 'pad_type', '') == 'np_thru_hole':
@@ -3088,25 +3147,11 @@ class StrictRemovalModel:
             for j, v in enumerate(self.vias)
         ]
         self._sj_pad_anchor_cache = {}
-        self._sj_base_deg = defaultdict(int)
-        self._sj_seg_ends = []
-        self._sj_node_segs = defaultdict(list)
-        for _si, _s in enumerate(self.segs):
-            _ka = (_s.layer, _rk3(_s.start_x, _s.start_y))
-            _kb = (_s.layer, _rk3(_s.end_x, _s.end_y))
-            self._sj_base_deg[_ka] += 1
-            self._sj_base_deg[_kb] += 1
-            _ig = getattr(_s, 'graphic', False)
-            _oid = id(_s)
-            _ea = (_ka, _s.start_x, _s.start_y, _s.layer, _s.width, _ig, _oid)
-            _eb = (_kb, _s.end_x, _s.end_y, _s.layer, _s.width, _ig, _oid)
-            self._sj_seg_ends.append((_ea, _eb))
-            self._sj_node_segs[_ka].append((_si, _ea))
-            self._sj_node_segs[_kb].append((_si, _eb))
         # Base degree-1 endpoints (for fast check of via-unanchored deg-1 nodes when D != empty)
         self._sj_base_deg1_by_via = defaultdict(list)
         self._sj_base_unanchored_keys = set()
         self._sj_base_unanchored_by_layer = defaultdict(list)
+        _soft_base_dangles = defaultdict(list)
         _seen_b = set()
         for _si, (_ea, _eb) in enumerate(self._sj_seg_ends):
             for _e in (_ea, _eb):
@@ -3123,6 +3168,8 @@ class StrictRemovalModel:
                 else:
                     self._sj_base_unanchored_keys.add(_k)
                     self._sj_base_unanchored_by_layer[_e[3]].append((_si, _e))
+                    _soft_base_dangles[_e[3]].append((_k, _e[1], _e[2], _e[4], _e[5], _e[6]))
+        self._soft_base = _soft_joint_pairs_from_dangles(_soft_base_dangles) if _soft_base_dangles else set()
         self._web_floor = float(web_floor or 0.0)
         self.valid = True
 
@@ -3134,15 +3181,34 @@ class StrictRemovalModel:
                 sup.add(L)
         return len(sup)
 
-    def _worsened_vias(self, E, prev_E):
+    def _worsened_vias(self, E, prev_E, _delta=None):
         """Vias whose check_weird grade (joins >= 2 layers / dangling /
         floating) removing E makes WORSE than removing prev_E did. Returns
         (the droppable ones, whether a non-droppable one worsened)."""
+        seg_vias = self._seg_vias
+        if not seg_vias:
+            return set(), False
+        touched = None
+        if _delta is not None:
+            for i in _delta:
+                vs = seg_vias.get(i)
+                if vs:
+                    if touched is None:
+                        touched = set(vs)
+                    else:
+                        touched |= vs
+        else:
+            for i in E:
+                if i not in prev_E:
+                    vs = seg_vias.get(i)
+                    if vs:
+                        if touched is None:
+                            touched = set(vs)
+                        else:
+                            touched |= vs
+        if not touched:
+            return set(), False
         worse, blocked = set(), False
-        touched = set()
-        for i in E:
-            if i not in prev_E:
-                touched |= self._seg_vias.get(i, set())
         for j in touched:
             if len(self._via_span[j]) < 2:
                 continue
@@ -3302,24 +3368,12 @@ class StrictRemovalModel:
         return True
 
     # ---- the predicate ------------------------------------------------------
-    def trial(self, prev_E, prev_D, unit_segs, unit_vias=()):
-        """Grade removing ``unit_segs`` (and the pass-through ``unit_vias``) on
-        top of an already-accepted state (prev_E segments, prev_D vias).
-        Returns (ok, E, D): the removed-segment and dropped-via index sets
-        after the removal (the previous ones when refused)."""
-        prev_E, prev_D = frozenset(prev_E), frozenset(prev_D)
-        if any(i not in self._cand_set for i in unit_segs):
-            return False, prev_E, prev_D
-        if any(j not in self._droppable for j in unit_vias):
-            return False, prev_E, prev_D
-        E = prev_E | frozenset(unit_segs)
-        worse, blocked = self._worsened_vias(E, prev_E)
-        if blocked:
-            return False, prev_E, prev_D
-        D = prev_D | frozenset(worse) | frozenset(unit_vias)
+    def _trial_checked(self, prev_E, prev_D, E, D):
         t = self._analyze(self._g, E, D)
-        if (t['num_components'] > self._base_strict_comps
-                or (set(t['disconnected_pads']) - self._base_strict_disc)):
+        if t['num_components'] > self._base_strict_comps:
+            return False, prev_E, prev_D
+        _td = t['disconnected_pads']
+        if _td and (not self._base_strict_disc or not self._base_strict_disc.issuperset(_td)):
             return False, prev_E, prev_D
         if t.get('num_copper_components', 1) > self._base_copper:
             return False, prev_E, prev_D
@@ -3333,14 +3387,50 @@ class StrictRemovalModel:
             return False, prev_E, prev_D
         return True, E, D
 
+    def trial(self, prev_E, prev_D, unit_segs, unit_vias=()):
+        """Grade removing ``unit_segs`` (and the pass-through ``unit_vias``) on
+        top of an already-accepted state (prev_E segments, prev_D vias).
+        Returns (ok, E, D): the removed-segment and dropped-via index sets
+        after the removal (the previous ones when refused)."""
+        if type(prev_E) is not frozenset:
+            prev_E = frozenset(prev_E)
+        if type(prev_D) is not frozenset:
+            prev_D = frozenset(prev_D)
+        cand_set = self._cand_set
+        _ts = type(unit_segs)
+        if (_ts is tuple or _ts is list) and len(unit_segs) == 1:
+            if unit_segs[0] not in cand_set:
+                return False, prev_E, prev_D
+        else:
+            for i in unit_segs:
+                if i not in cand_set:
+                    return False, prev_E, prev_D
+        _tv = type(unit_vias)
+        _empty_vias = (_tv is tuple or _tv is list) and len(unit_vias) == 0
+        if not _empty_vias:
+            dropp = self._droppable
+            for j in unit_vias:
+                if j not in dropp:
+                    return False, prev_E, prev_D
+        E = prev_E | frozenset(unit_segs) if prev_E else frozenset(unit_segs)
+        delta = (unit_segs if (_ts is tuple or _ts is list)
+                 and (not prev_E or prev_E.isdisjoint(unit_segs)) else None)
+        worse, blocked = self._worsened_vias(E, prev_E, _delta=delta)
+        if blocked:
+            return False, prev_E, prev_D
+        if worse or not _empty_vias:
+            D = prev_D | frozenset(worse) | frozenset(unit_vias)
+        else:
+            D = prev_D
+        return self._trial_checked(prev_E, prev_D, E, D)
+
     def _sj_pad_anchored(self, x, y, layer, width):
         ck = (x, y, layer, width)
         res = self._sj_pad_anchor_cache.get(ck)
         if res is not None:
             return res
-        from connectivity import COINCIDENCE_TOL as _SJP_TOL
         r = (width or 0.0) / 2.0
-        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        _m = (r if r > COINCIDENCE_TOL else COINCIDENCE_TOL) + 1e-4
         res = False
         if self._sj_pgrid is None:
             for p, bx0, by0, bx1, by1, pl in self._sj_pmeta:
@@ -3366,9 +3456,8 @@ class StrictRemovalModel:
         return res
 
     def _sj_covering_vias(self, x, y, layer, width):
-        from connectivity import COINCIDENCE_TOL as _SJP_TOL
         r = (width or 0.0) / 2.0
-        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        _m = (r if r > COINCIDENCE_TOL else COINCIDENCE_TOL) + 1e-4
         out = []
         for j, v, vx, vy, vr in self._sj_vmeta:
             _rv = vr + _m
@@ -3378,9 +3467,8 @@ class StrictRemovalModel:
         return out
 
     def _sj_via_anchored(self, x, y, layer, width, D):
-        from connectivity import COINCIDENCE_TOL as _SJP_TOL
         r = (width or 0.0) / 2.0
-        _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        _m = (r if r > COINCIDENCE_TOL else COINCIDENCE_TOL) + 1e-4
         for j, v, vx, vy, vr in self._sj_vmeta:
             if j in D:
                 continue
@@ -3492,21 +3580,26 @@ class StrictRemovalModel:
         from net_queries import expand_pad_layers
         from connectivity import COINCIDENCE_TOL as _U_TOL
         from kicad_parser import pad_is_plated_through
-        _cu = self.copper_layers
         _pads_by_layer = defaultdict(list)
-        for _p in self.pads:
-            if getattr(_p, 'pad_type', '') == 'np_thru_hole':
-                continue
-            _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
-            _pl = (list(_cu) if pad_is_plated_through(_p)
-                   else expand_pad_layers(list(getattr(_p, 'layers', None) or ()), _cu))
-            _ent = (_bx0, _by0, _bx1, _by1, _p)
-            for _l in _pl:
-                _pads_by_layer[_l].append(_ent)
+        if self._sj_layers_subset_cu:
+            for _p, _bx0, _by0, _bx1, _by1, _pl in self._sj_pmeta:
+                _ent = (_bx0, _by0, _bx1, _by1, _p)
+                for _l in _pl:
+                    _pads_by_layer[_l].append(_ent)
+        else:
+            _cu = self.copper_layers
+            for _p in self.pads:
+                if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
+                _pl = (list(_cu) if pad_is_plated_through(_p)
+                       else expand_pad_layers(list(getattr(_p, 'layers', None) or ()), _cu))
+                _ent = (_bx0, _by0, _bx1, _by1, _p)
+                for _l in _pl:
+                    _pads_by_layer[_l].append(_ent)
         _vias_by_layer = defaultdict(list)
-        for _j, _v in enumerate(self.vias):
-            _vr = (getattr(_v, 'size', 0.6) or 0.6) * 0.5
-            _vent = (_v.x, _v.y, _vr)
+        for _j, _v, _vx, _vy, _vr in self._sj_vmeta:
+            _vent = (_vx, _vy, _vr)
             for _l in self._via_span[_j]:
                 _vias_by_layer[_l].append(_vent)
 
@@ -3574,11 +3667,12 @@ class StrictRemovalModel:
         return out
 
     def _tie(self, segs):
+        st = self._seg_tie
+        if (type(segs) is tuple or type(segs) is list) and len(segs) == 1:
+            return st[segs[0]]
         best = None
         for i in segs:
-            s = self.segs[i]
-            a, b = (s.start_x, s.start_y), (s.end_x, s.end_y)
-            k = (s.layer, min(a, b), max(a, b))
+            k = st[i]
             if best is None or k < best:
                 best = k
         return best
@@ -3593,27 +3687,75 @@ class StrictRemovalModel:
         fronts. Returns (removed segment indices, dropped via indices)."""
         E, D = frozenset(), frozenset()
         units = self.units()
+        seg_lens = self._len
+        seg_tie = self._seg_tie
+        cand_set = self._cand_set
+        dropp = self._droppable
         for _ in range(self.MAX_ROUNDS):
             pending = []
+            round_E = E
             for u in units:
-                segs = tuple(i for i in u.segs if i not in E)
-                if not segs:
-                    continue
-                vias = tuple(j for j in u.vias if j not in D)
-                worse, blocked = self._worsened_vias(E | frozenset(segs), E)
+                u_segs = u.segs
+                if not E or E.isdisjoint(u_segs):
+                    segs = u_segs
+                else:
+                    segs = tuple(i for i in u_segs if i not in E)
+                    if not segs:
+                        continue
+                u_vias = u.vias
+                if not u_vias or not D or D.isdisjoint(u_vias):
+                    vias = u_vias
+                else:
+                    vias = tuple(j for j in u_vias if j not in D)
+                E_cand = E | frozenset(segs) if E else frozenset(segs)
+                worse, blocked = self._worsened_vias(E_cand, E, _delta=segs)
                 if blocked:
                     continue
-                pending.append(((-len(worse | set(vias)),
-                                 -sum(self._len[i] for i in segs),
-                                 self._tie(segs)), segs, vias))
+                if worse and vias:
+                    n_freed = len(worse | set(vias))
+                elif worse:
+                    n_freed = len(worse)
+                elif vias:
+                    n_freed = len(vias)
+                else:
+                    n_freed = 0
+                if len(segs) == 1:
+                    si0 = segs[0]
+                    neg_len = -seg_lens[si0]
+                    tie_k = seg_tie[si0]
+                else:
+                    # Keep Python's exact sum() (Neumaier compensated on 3.12+)
+                    neg_len = -sum(seg_lens[si] for si in segs)
+                    tie_k = seg_tie[segs[0]]
+                    for si in segs[1:]:
+                        tk = seg_tie[si]
+                        if tk < tie_k:
+                            tie_k = tk
+                pending.append(((-n_freed, neg_len, tie_k), segs, vias, worse, E_cand))
             pending.sort(key=lambda t: t[0])
             progress = False
-            for _key, segs, vias in pending:
-                segs = tuple(i for i in segs if i not in E)
-                if not segs:
-                    continue
-                vias = tuple(j for j in vias if j not in D)
-                ok, E2, D2 = self.trial(E, D, segs, vias)
+            for _key, segs, vias, pre_worse, pre_E_cand in pending:
+                if E is round_E:
+                    # All units in `pending` already passed `_worsened_vias` against
+                    # `round_E` with `blocked=False`; verify cand/droppable and check
+                    # connectivity directly without recomputing `_worsened_vias`.
+                    if len(segs) == 1:
+                        if segs[0] not in cand_set:
+                            continue
+                    elif any(i not in cand_set for i in segs):
+                        continue
+                    if vias and any(j not in dropp for j in vias):
+                        continue
+                    D_cand = (D | frozenset(pre_worse) | frozenset(vias)) if (pre_worse or vias) else D
+                    ok, E2, D2 = self._trial_checked(E, D, pre_E_cand, D_cand)
+                else:
+                    if not E.isdisjoint(segs):
+                        segs = tuple(i for i in segs if i not in E)
+                        if not segs:
+                            continue
+                    if vias and D and not D.isdisjoint(vias):
+                        vias = tuple(j for j in vias if j not in D)
+                    ok, E2, D2 = self.trial(E, D, segs, vias)
                 if not ok:
                     continue
                 if debug_name:

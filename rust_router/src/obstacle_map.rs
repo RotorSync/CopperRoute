@@ -6048,6 +6048,7 @@ impl GridObstacleMap {
             }
         }
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let mut via_cache = TileColCache::new();
         for (ox, oy, sp) in &groups {
             let arr = sp.as_array();
             if arr.nrows() == 0 {
@@ -6056,7 +6057,8 @@ impl GridObstacleMap {
             if let Some(sl) = arr.as_slice() {
                 for c in sl.chunks_exact(3) {
                     if c[2] >= c[1] {
-                        self.blocked_vias.add_span(
+                        self.blocked_vias.add_span_cached(
+                            &mut via_cache,
                             ((*ox as i64) + (c[0] as i64)) as i32,
                             ((*oy as i64) + (c[1] as i64)) as i32,
                             ((*oy as i64) + (c[2] as i64)) as i32,
@@ -6066,7 +6068,8 @@ impl GridObstacleMap {
             } else {
                 for row in arr.rows() {
                     if row[2] >= row[1] {
-                        self.blocked_vias.add_span(
+                        self.blocked_vias.add_span_cached(
+                            &mut via_cache,
                             ((*ox as i64) + (row[0] as i64)) as i32,
                             ((*oy as i64) + (row[1] as i64)) as i32,
                             ((*oy as i64) + (row[2] as i64)) as i32,
@@ -9538,6 +9541,13 @@ impl GridObstacleMap {
             let mut cache = cell.borrow_mut();
             let has_dense = bm_w > 0 && bm_h > 0;
             let mut clipped: Vec<[i32; 3]> = Vec::new();
+            // Wave 49: share TileColCache across all segments in the batch (per layer + via).
+            let mut layer_caches: Vec<TileColCache> = if !remove && !via_only {
+                (0..num_layers).map(|_| TileColCache::new()).collect()
+            } else {
+                Vec::new()
+            };
+            let mut via_cache = TileColCache::new();
             for w in &work {
                 if !via_only && w.li >= 0 {
                     let li = w.li as usize;
@@ -9583,16 +9593,20 @@ impl GridObstacleMap {
                                 }
                             }
                         } else {
-                            bc.add_spans_triples_notify(active_spans, |gx, gy| {
-                                let dx = gx.wrapping_sub(bm_min_x) as u32;
-                                let dy = gy.wrapping_sub(bm_min_y) as u32;
-                                if has_dense && dx < bm_w && dy < bm_h {
-                                    let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
-                                    bm.bits[idx] |= 1u64 << (dx & 63);
-                                } else {
-                                    bm.set_fast(gx, gy, li);
-                                }
-                            });
+                            bc.add_spans_triples_notify_cached(
+                                &mut layer_caches[li],
+                                active_spans,
+                                |gx, gy| {
+                                    let dx = gx.wrapping_sub(bm_min_x) as u32;
+                                    let dy = gy.wrapping_sub(bm_min_y) as u32;
+                                    if has_dense && dx < bm_w && dy < bm_h {
+                                        let idx = layer_base + (dy as usize) * bm_rw + ((dx as usize) >> 6);
+                                        bm.bits[idx] |= 1u64 << (dx & 63);
+                                    } else {
+                                        bm.set_fast(gx, gy, li);
+                                    }
+                                },
+                            );
                         }
                     }
                 }
@@ -9622,7 +9636,7 @@ impl GridObstacleMap {
                                 self.blocked_vias.remove_span(gx, lo, hi);
                             }
                         } else {
-                            self.blocked_vias.add_spans_triples(active_vspans);
+                            self.blocked_vias.add_spans_triples_cached(&mut via_cache, active_vspans);
                         }
                     } else {
                         let idx = via_rung - 1;
@@ -9636,7 +9650,7 @@ impl GridObstacleMap {
                             while self.blocked_vias_rungs.len() <= idx {
                                 self.blocked_vias_rungs.push(TiledRefCount::new());
                             }
-                            self.blocked_vias_rungs[idx].add_spans_triples(active_vspans);
+                            self.blocked_vias_rungs[idx].add_spans_triples_cached(&mut via_cache, active_vspans);
                         }
                     }
                 }
