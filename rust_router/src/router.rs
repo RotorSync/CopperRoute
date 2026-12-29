@@ -1288,6 +1288,7 @@ impl SearchHeuristic {
 enum PlanarMode {
     Plain,
     Proximity,
+    ProxAttr,
     General,
 }
 
@@ -1309,6 +1310,11 @@ pub(crate) struct GridSearch {
     pub(crate) max_iterations: u32,
     /// Single-target fast path (`u64::MAX` when targets.len() != 1).
     single_target_key: u64,
+    /// Bounding box of all target coordinates for O(1) is_target & end_dir guards.
+    target_min_x: i32,
+    target_max_x: i32,
+    target_min_y: i32,
+    target_max_y: i32,
     heuristic: SearchHeuristic,
     source_coords: Vec<(i32, i32, u8)>,
     target_coords: Vec<(i32, i32, u8)>,
@@ -1403,6 +1409,14 @@ impl GridSearch {
         } else {
             (None, u64::MAX)
         };
+        let (mut target_min_x, mut target_max_x, mut target_min_y, mut target_max_y) =
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for st in &target_states {
+            if st.gx < target_min_x { target_min_x = st.gx; }
+            if st.gx > target_max_x { target_max_x = st.gx; }
+            if st.gy < target_min_y { target_min_y = st.gy; }
+            if st.gy > target_max_y { target_max_y = st.gy; }
+        }
         let mut target_hint = TargetHint::from_states(&target_states);
         // Small sets use exact point boxes. Group before building the free-via
         // table so each detour row stays paired with its sorted target.
@@ -1468,10 +1482,16 @@ impl GridSearch {
         let mut via_destinations = Vec::with_capacity(layers);
         let mut paid_via_trans = Vec::with_capacity(layers);
         let mut free_via_trans = Vec::with_capacity(layers);
-        let general = opts.collinear_vias || opts.via_exclusion_radius > 0
-            || opts.norm_start_dir.is_some() || opts.norm_end_dir.is_some()
-            || has_vert_attr || !router.attraction_path.is_empty()
-            || router.attraction_potential > 0 || !router.lane_path.is_empty();
+        // Wave 36: Unlock `expand_interior` for real-board routes!
+        // `collinear_vias`, `norm_start_dir`, and `norm_end_dir` only apply to a tiny
+        // fraction of popped nodes (guarded dynamically per popped node), and
+        // `has_vert_attr` with prebuilt `attraction_field` & `!has_bga` runs inside
+        // `PlanarMode::ProxAttr`.
+        let general = opts.via_exclusion_radius > 0
+            || !router.attraction_path.is_empty()
+            || router.attraction_potential > 0
+            || !router.lane_path.is_empty()
+            || (has_vert_attr && (!has_attr_field || has_bga));
         for l in 0..layers {
             let lc = router.layer_cost_or_default(l) as i64;
             let pref = router.layer_direction_preferences.get(l).copied().unwrap_or(255);
@@ -1488,6 +1508,8 @@ impl GridSearch {
             }));
             planar_mode.push(if general || opts.track_margin.at(l) > 0.0 || l >= obstacles.num_layers {
                 PlanarMode::General
+            } else if has_vert_attr {
+                PlanarMode::ProxAttr
             } else if has_stub_prox || obstacles.has_layer_proximity(l) {
                 PlanarMode::Proximity
             } else {
@@ -1572,6 +1594,10 @@ impl GridSearch {
             iterations: 0,
             max_iterations,
             single_target_key,
+            target_min_x,
+            target_max_x,
+            target_min_y,
+            target_max_y,
             heuristic,
             source_coords,
             target_coords,
@@ -1889,11 +1915,15 @@ impl GridSearch {
             self.best_h = h_now;
         }
 
-        // Check if reached target (zero-hash fast path for single-target searches)
+        // Check if reached target (zero-hash fast path for single-target & out-of-bbox)
         let is_target = if self.single_target_key != u64::MAX {
             current_key == self.single_target_key
         } else {
-            self.target_set.contains(&current_key)
+            current.gx >= self.target_min_x
+                && current.gx <= self.target_max_x
+                && current.gy >= self.target_min_y
+                && current.gy <= self.target_max_y
+                && self.target_set.contains(&current_key)
         };
         if is_target {
             // In soft-direction mode (direction_soft_penalty > 0), arrival is
@@ -2144,8 +2174,22 @@ impl GridSearch {
                 (stub_raw, proximity_cost, same_ptile, p_slot)
             };
 
+            let end_dir_near_cur = self.opts.norm_end_dir.is_some()
+                && self.target_min_x <= self.target_max_x
+                && (current.gx as i64) >= (self.target_min_x as i64) - 1
+                && (current.gx as i64) <= (self.target_max_x as i64) + 1
+                && (current.gy as i64) >= (self.target_min_y as i64) - 1
+                && (current.gy as i64) <= (self.target_max_y as i64) + 1;
+            let start_dir_active = self.opts.norm_start_dir.is_some()
+                && current_steps < self.opts.direction_steps;
             let mode = self.planar_mode[cur_layer_u];
-            if all_in_node_tile && mode != PlanarMode::General {
+            if all_in_node_tile
+                && mode != PlanarMode::General
+                && required_direction.is_none()
+                && allowed_45deg_from.is_none()
+                && !start_dir_active
+                && !end_dir_near_cur
+            {
                 if let Some(mask) = hoisted_mask3x3 {
                     // Resolve exemptions once. Report blocks in the neighbor loop
                     // only after checking closed, just like the general path.
@@ -2160,12 +2204,32 @@ impl GridSearch {
                             }
                         }
                     }
-                    if mode == PlanarMode::Plain {
-                        self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
-                                             blocked_dirs, |_, _| 0);
-                    } else {
-                        self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
-                                             blocked_dirs, |x, y| proximity_at(x, y).1);
+                    match mode {
+                        PlanarMode::Plain => {
+                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                                                 blocked_dirs, |_, _| 0);
+                        }
+                        PlanarMode::Proximity => {
+                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                                                 blocked_dirs, |x, y| proximity_at(x, y).1);
+                        }
+                        PlanarMode::ProxAttr => {
+                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                                                 blocked_dirs, |x, y| {
+                                let (stub_raw, prox, same_ptile, p_slot) = proximity_at(x, y);
+                                let attr = if stub_raw > 0 {
+                                    0i64
+                                } else if same_ptile {
+                                    cur_attr_tile.map_or(0, |t| t[p_slot]) as i64
+                                } else if cur_layer_u < obstacles.attraction_field.len() {
+                                    obstacles.attraction_field[cur_layer_u].get(x, y) as i64
+                                } else {
+                                    0i64
+                                };
+                                prox - attr
+                            });
+                        }
+                        PlanarMode::General => unreachable!(),
                     }
                     break 'planar;
                 }
@@ -2241,7 +2305,8 @@ impl GridSearch {
                 // Fix Codex #4.1 directional-goal poisoning: validate arrival
                 // direction BEFORE relaxing a target slot so a cheap illegal
                 // approach never writes `g` into the target and blocks legal paths!
-                if let Some((end_dx, end_dy)) = self.opts.norm_end_dir {
+                if end_dir_near_cur {
+                  if let Some((end_dx, end_dy)) = self.opts.norm_end_dir {
                     let nb_is_target = if self.single_target_key != u64::MAX {
                         neighbor_key == self.single_target_key
                     } else {
@@ -2260,6 +2325,7 @@ impl GridSearch {
                             continue;
                         }
                     }
+                  }
                 }
 
                 // Two-zone endpoint-only necking: use neck_margin near anchors,
@@ -3751,6 +3817,22 @@ impl GridRouter {
             .map(|&(gx, gy, l)| GridState::new(gx, gy, l))
             .collect();
         let target_set: FxHashSet<u64> = target_states.iter().map(|s| s.as_key()).collect();
+        let (mut bi_tgt_min_x, mut bi_tgt_max_x, mut bi_tgt_min_y, mut bi_tgt_max_y) =
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for st in &target_states {
+            if st.gx < bi_tgt_min_x { bi_tgt_min_x = st.gx; }
+            if st.gx > bi_tgt_max_x { bi_tgt_max_x = st.gx; }
+            if st.gy < bi_tgt_min_y { bi_tgt_min_y = st.gy; }
+            if st.gy > bi_tgt_max_y { bi_tgt_max_y = st.gy; }
+        }
+        let (mut bi_src_min_x, mut bi_src_max_x, mut bi_src_min_y, mut bi_src_max_y) =
+            (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+        for st in &source_states {
+            if st.gx < bi_src_min_x { bi_src_min_x = st.gx; }
+            if st.gx > bi_src_max_x { bi_src_max_x = st.gx; }
+            if st.gy < bi_src_min_y { bi_src_min_y = st.gy; }
+            if st.gy > bi_src_max_y { bi_src_max_y = st.gy; }
+        }
 
         let fwd_target_hint = TargetHint::from_states(&target_states);
         let bwd_target_hint = TargetHint::from_states(&source_states);
@@ -4306,7 +4388,12 @@ impl GridRouter {
                 }
                 // Never expand past a target cell in forward search (prevents routing
                 // through the target and doubling back to satisfy end_direction, Codex R2-P1).
-                if target_set.contains(&GridState::new(cgx, cgy, clayer).as_key()) {
+                if cgx >= bi_tgt_min_x
+                    && cgx <= bi_tgt_max_x
+                    && cgy >= bi_tgt_min_y
+                    && cgy <= bi_tgt_max_y
+                    && target_set.contains(&GridState::new(cgx, cgy, clayer).as_key())
+                {
                     continue;
                 }
 
@@ -4403,8 +4490,28 @@ impl GridRouter {
                     let cur_phi = if has_attr_pot {
                         self.path_attraction_potential(cgx, cgy, clayer) as i64
                     } else { 0 };
+                    let bi_end_dir_near = opts.norm_end_dir.is_some()
+                        && bi_tgt_min_x <= bi_tgt_max_x
+                        && (cgx as i64) >= (bi_tgt_min_x as i64) - 1
+                        && (cgx as i64) <= (bi_tgt_max_x as i64) + 1
+                        && (cgy as i64) >= (bi_tgt_min_y as i64) - 1
+                        && (cgy as i64) <= (bi_tgt_max_y as i64) + 1;
+                    let bi_neck_near = neck_zone.active
+                        && (cgx as i64) >= (neck_zone.min_x as i64) - 1
+                        && (cgx as i64) <= (neck_zone.max_x as i64) + 1
+                        && (cgy as i64) >= (neck_zone.min_y as i64) - 1
+                        && (cgy as i64) <= (neck_zone.max_y as i64) + 1;
+                    let bi_mask3x3: Option<u16> = if has_valid_layer
+                        && !has_bga
+                        && (!(layer_margin > 0.0) || (bi_neck_near && !(opts.neck_margin > 0.0)))
+                    {
+                        obstacles.hoist_blocked_3x3(cgx, cgy, cur_layer_u)
+                    } else {
+                        None
+                    };
 
-                    for (dx, dy) in DIRECTIONS {
+                    const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
+                    for (dir_idx, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
                         let mut dir_pen = 0i64;
                         if let Some((sdx, sdy)) = opts.norm_start_dir {
                             if cur_steps < opts.direction_steps
@@ -4432,32 +4539,42 @@ impl GridRouter {
 
                         // Validate end_direction BEFORE relaxing a target cell in forward search
                         // (prevents illegal arrival from poisoning target slot, Codex R2-P1).
-                        if let Some((end_dx, end_dy)) = opts.norm_end_dir {
-                            if target_set.contains(&GridState::new(ngx, ngy, clayer).as_key()) {
-                                let alen = (dx as f64).hypot(dy as f64);
-                                let dot = (dx as f64 / alen) * end_dx + (dy as f64 / alen) * end_dy;
-                                if soft_dir_pen > 0 {
-                                    if dot < -0.5 {
-                                        dir_pen += soft_dir_pen;
-                                    } else if dot < 0.707 {
-                                        dir_pen += soft_dir_pen / 2;
+                        if bi_end_dir_near {
+                            if let Some((end_dx, end_dy)) = opts.norm_end_dir {
+                                if target_set.contains(&GridState::new(ngx, ngy, clayer).as_key()) {
+                                    let alen = (dx as f64).hypot(dy as f64);
+                                    let dot = (dx as f64 / alen) * end_dx + (dy as f64 / alen) * end_dy;
+                                    if soft_dir_pen > 0 {
+                                        if dot < -0.5 {
+                                            dir_pen += soft_dir_pen;
+                                        } else if dot < 0.707 {
+                                            dir_pen += soft_dir_pen / 2;
+                                        }
+                                    } else if dot < -0.5 {
+                                        continue;
                                     }
-                                } else if dot < -0.5 {
-                                    continue;
                                 }
                             }
                         }
 
-                        let eff_margin = if neck_zone.contains_either(cgx, cgy, ngx, ngy) {
+                        let eff_margin = if bi_neck_near && neck_zone.contains_either(cgx, cgy, ngx, ngy) {
                             layer_margin.min(opts.neck_margin)
                         } else {
                             layer_margin
                         };
                         let seg_blocked = if !(eff_margin > 0.0) {
-                            if has_valid_layer {
-                                obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, has_bga, has_st_here)
-                            } else {
+                            if !has_valid_layer {
                                 true
+                            } else if let Some(m3) = bi_mask3x3 {
+                                if ((m3 >> DIR_MASK3X3_BIT[dir_idx]) & 1) != 0 {
+                                    !(has_st_here
+                                        && obstacles.source_target_cells[cur_layer_u]
+                                            .contains(&pack_xy(ngx, ngy)))
+                                } else {
+                                    false
+                                }
+                            } else {
+                                obstacles.is_blocked_hoisted(ngx, ngy, cur_layer_u, has_bga, has_st_here)
                             }
                         } else {
                             obs_view
@@ -4466,6 +4583,9 @@ impl GridRouter {
                         };
                         if seg_blocked {
                             fwd_sink.on_blocked(ngx, ngy, clayer);
+                            continue;
+                        }
+                        if existing_g <= g {
                             continue;
                         }
 
@@ -4730,6 +4850,10 @@ impl GridRouter {
                     consider_meet(&fwd_store, &bwd_store, fidx, fg, cur_idx, g, &mut best_mu, &mut best_path);
                 }
                 if opts.norm_start_dir.is_none()
+                    && cgx >= bi_src_min_x
+                    && cgx <= bi_src_max_x
+                    && cgy >= bi_src_min_y
+                    && cgy <= bi_src_max_y
                     && source_exact.contains(&(cgx, cgy, clayer))
                 {
                     continue;
