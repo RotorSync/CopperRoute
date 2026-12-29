@@ -1614,6 +1614,109 @@ def npth_floor_ok(x, y, pcb_data, track_half: float, config=None) -> bool:
     return True
 
 
+def _get_prc_pad_grid(pcb_data):
+    """Wave 41A: Cached 4mm spatial grid over all pads in `pcb_data.pads_by_net`.
+
+    Each pad is stamped across every grid cell covering its exact conservative
+    geometry bbox (rotated copper extent, drill capsule / offset hole, and any
+    custom/trapezoid copper polygons), so callers query by clearance margin alone
+    with zero max-pad-size bloat. Validated structurally via Rust
+    `fast_pads_by_net_geom_digest`, and reused O(1) inside `_pin_pfm_copper_grid`.
+    Returns `(pad_grid, max_plocal, all_pad_nids)`.
+    """
+    from plane_fill_model import _PFM_GRID_CELL
+    pbn = getattr(pcb_data, 'pads_by_net', None) or {}
+    if not pbn:
+        return {}, 0.0, frozenset()
+    _pd = getattr(pcb_data, '__dict__', None)
+    _pin = _pd.get('_pfm_digest_pin') if _pd is not None else None
+    _pbn_sig = (
+        id(pbn), len(pbn),
+        getattr(pcb_data, '_copper_epoch', 0),
+        _pd.get('_copper_trust_gen') if _pd is not None else None,
+    )
+    if _pin is not None and len(_pin) >= 3 and _pin[2] is not None and _pin[2][0] == _pbn_sig:
+        return _pin[2][1]
+    try:
+        import grid_router as _gr_mod
+        _fpd = (
+            getattr(_gr_mod, 'fast_pads_by_net_geom_digest', None)
+            if getattr(_gr_mod, 'PADS_DIGEST_V2', False)
+            else None
+        )
+    except Exception:
+        _fpd = None
+    _dig = _fpd(pbn) if _fpd is not None else None
+    if _dig is not None and _pd is not None:
+        _cached = _pd.get('_prc_pad_grid_cache')
+        if _cached is not None and _cached[0] == _dig:
+            if _pin is not None and len(_pin) >= 3:
+                _pin[2] = (_pbn_sig, _cached[1])
+            return _cached[1]
+    from kicad_parser import pad_copper_polygons as _pcp, pad_drill_capsule as _pdc
+    inv = 1.0 / _PFM_GRID_CELL
+    _floor = math.floor
+    pad_grid = {}
+    max_plocal = 0.0
+    all_pad_nids = set(pbn.keys())
+    idx = 0
+    for pnid, pads in pbn.items():
+        for p in pads:
+            _p_nid = getattr(p, 'net_id', pnid)
+            all_pad_nids.add(_p_nid)
+            px = p.global_x
+            py = p.global_y
+            cext = math.hypot(p.size_x, p.size_y) * 0.5
+            bx0 = px - cext
+            bx1 = px + cext
+            by0 = py - cext
+            by1 = py + cext
+            if p.drill and p.drill > 0:
+                dp1, dp2, dr = _pdc(p)
+                if dr > 0:
+                    dx0 = min(dp1[0], dp2[0]) - dr
+                    dx1 = max(dp1[0], dp2[0]) + dr
+                    dy0 = min(dp1[1], dp2[1]) - dr
+                    dy1 = max(dp1[1], dp2[1]) + dr
+                    if dx0 < bx0:
+                        bx0 = dx0
+                    if dx1 > bx1:
+                        bx1 = dx1
+                    if dy0 < by0:
+                        by0 = dy0
+                    if dy1 > by1:
+                        by1 = dy1
+            polys = _pcp(p)
+            if polys:
+                for poly in polys:
+                    for vx, vy in poly:
+                        if vx < bx0:
+                            bx0 = vx
+                        if vx > bx1:
+                            bx1 = vx
+                        if vy < by0:
+                            by0 = vy
+                        if vy > by1:
+                            by1 = vy
+            ploc = getattr(p, 'local_clearance', 0.0) or 0.0
+            if ploc > max_plocal:
+                max_plocal = ploc
+            rec = (idx, p, pnid, p.net_id)
+            idx += 1
+            for cx in range(_floor(bx0 * inv), _floor(bx1 * inv) + 1):
+                for cy in range(_floor(by0 * inv), _floor(by1 * inv) + 1):
+                    pad_grid.setdefault((cx, cy), []).append(rec)
+    res = (pad_grid, max_plocal, frozenset(all_pad_nids))
+    if _dig is not None and _pd is not None:
+        try:
+            _pd['_prc_pad_grid_cache'] = (_dig, res)
+        except Exception:
+            pass
+        if _pin is not None and len(_pin) >= 3:
+            _pin[2] = (_pbn_sig, res)
+    return res
+
+
 def _real_fill_point(pt, net_id, pcb_data, zone_polys, plane_layer,
                      margin: float, npth_track_half: float = 0.0) -> bool:
     """True when a disc of radius `margin` around pt provably sits in REAL
@@ -1658,27 +1761,143 @@ def _real_fill_point(pt, net_id, pcb_data, zone_polys, plane_layer,
                for poly in zone_polys):
         return False
     m2 = margin
+    from check_drc import point_to_pad_distance
+    # Wave 41A: Use O(1)-validated 4mm spatial grids whenever pinned or trusted;
+    # for standalone unpinned single-point calls, use bbox-rejected direct loops
+    # to avoid paying full-board digest validation (~0.9ms) for one point check.
+    _pd = getattr(pcb_data, '__dict__', None)
+    _use_grids = (
+        _pd is not None and (
+            _pd.get('_pfm_digest_pin') is not None
+            or (bool(_pd.get('_foreign_seg_arr_trust', False))
+                and _pd.get('_copper_trust_gen') is not None)
+        )
+    )
+    if _use_grids:
+        from plane_fill_model import _get_pfm_copper_grid, _PFM_GRID_CELL
+        try:
+            seg_grid, via_grid, max_sr, max_vr = _get_pfm_copper_grid(pcb_data)
+            pad_grid, _, _ = _get_prc_pad_grid(pcb_data)
+            _inv = 1.0 / _PFM_GRID_CELL
+            _floor = math.floor
+            _vr = m2 + max_vr
+            _vx0 = _floor((x - _vr) * _inv)
+            _vx1 = _floor((x + _vr) * _inv)
+            _vy0 = _floor((y - _vr) * _inv)
+            _vy1 = _floor((y + _vr) * _inv)
+            _sr = m2 + max_sr
+            _sx0 = _floor((x - _sr) * _inv)
+            _sx1 = _floor((x + _sr) * _inv)
+            _sy0 = _floor((y - _sr) * _inv)
+            _sy1 = _floor((y + _sr) * _inv)
+            _px0 = _floor((x - m2) * _inv)
+            _px1 = _floor((x + m2) * _inv)
+            _py0 = _floor((y - m2) * _inv)
+            _py1 = _floor((y + m2) * _inv)
+        except (ValueError, OverflowError):
+            _use_grids = False
+    if _use_grids:
+
+        if via_grid:
+            _seen_v = set() if (_vx1 > _vx0 or _vy1 > _vy0) else None
+            for _cx in range(_vx0, _vx1 + 1):
+                for _cy in range(_vy0, _vy1 + 1):
+                    _vb = via_grid.get((_cx, _cy))
+                    if not _vb:
+                        continue
+                    for _idx, v, _vnid, _vx, _vy, _vr0 in _vb:
+                        if _vnid == net_id:
+                            continue
+                        if _seen_v is not None:
+                            if _idx in _seen_v:
+                                continue
+                            _seen_v.add(_idx)
+                        if math.hypot(x - _vx, y - _vy) < v.size / 2 + m2:
+                            return False
+
+        if seg_grid:
+            _seen_s = set() if (_sx1 > _sx0 or _sy1 > _sy0) else None
+            for _cx in range(_sx0, _sx1 + 1):
+                for _cy in range(_sy0, _sy1 + 1):
+                    _sb = seg_grid.get((plane_layer, _cx, _cy))
+                    if not _sb:
+                        continue
+                    for _idx, s, _snid, _bx0, _bx1, _by0, _by1, _sr0 in _sb:
+                        if _snid == net_id:
+                            continue
+                        if _seen_s is not None:
+                            if _idx in _seen_s:
+                                continue
+                            _seen_s.add(_idx)
+                        _rm = s.width / 2 + m2
+                        _beps = max(1e-9, abs(_rm) * 1e-12)
+                        if x < _bx0 - _rm - _beps or x > _bx1 + _rm + _beps or y < _by0 - _rm - _beps or y > _by1 + _rm + _beps:
+                            continue
+                        dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
+                        L2 = dx * dx + dy * dy
+                        t = max(0.0, min(1.0, ((x - s.start_x) * dx + (y - s.start_y) * dy) / L2)) if L2 else 0.0
+                        if math.hypot(x - (s.start_x + t * dx), y - (s.start_y + t * dy)) < _rm:
+                            return False
+
+        if pad_grid:
+            _seen_p = set() if (_px1 > _px0 or _py1 > _py0) else None
+            for _cx in range(_px0, _px1 + 1):
+                for _cy in range(_py0, _py1 + 1):
+                    _pb = pad_grid.get((_cx, _cy))
+                    if not _pb:
+                        continue
+                    for _idx, p, _pnid, _p_net_id in _pb:
+                        if _p_net_id == net_id:
+                            continue
+                        if _seen_p is not None:
+                            if _idx in _seen_p:
+                                continue
+                            _seen_p.add(_idx)
+                        if p.drill <= 0 and plane_layer not in p.layers and '*.Cu' not in p.layers:
+                            continue
+                        if point_to_pad_distance(x, y, p) < m2:
+                            return False
+        return True
+
     for v in pcb_data.vias:
-        if v.net_id != net_id and \
-                math.hypot(x - v.x, y - v.y) < v.size / 2 + m2:
-            return False
+        if v.net_id != net_id:
+            _vr = v.size / 2 + m2
+            if abs(x - v.x) < _vr and abs(y - v.y) < _vr and math.hypot(x - v.x, y - v.y) < _vr:
+                return False
     for s in pcb_data.segments:
         if s.net_id == net_id or s.layer != plane_layer:
             continue
-        dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
+        _rm = s.width / 2 + m2
+        _beps = max(1e-9, abs(_rm) * 1e-12)
+        sx1, sy1, sx2, sy2 = s.start_x, s.start_y, s.end_x, s.end_y
+        if sx1 <= sx2:
+            if x < sx1 - _rm - _beps or x > sx2 + _rm + _beps:
+                continue
+        else:
+            if x < sx2 - _rm - _beps or x > sx1 + _rm + _beps:
+                continue
+        if sy1 <= sy2:
+            if y < sy1 - _rm - _beps or y > sy2 + _rm + _beps:
+                continue
+        else:
+            if y < sy2 - _rm - _beps or y > sy1 + _rm + _beps:
+                continue
+        dx, dy = sx2 - sx1, sy2 - sy1
         L2 = dx * dx + dy * dy
-        t = max(0.0, min(1.0, ((x - s.start_x) * dx + (y - s.start_y) * dy) / L2)) if L2 else 0.0
-        if math.hypot(x - (s.start_x + t * dx), y - (s.start_y + t * dy)) < s.width / 2 + m2:
+        t = max(0.0, min(1.0, ((x - sx1) * dx + (y - sy1) * dy) / L2)) if L2 else 0.0
+        if math.hypot(x - (sx1 + t * dx), y - (sy1 + t * dy)) < _rm:
             return False
-    from check_drc import point_to_pad_distance
     for pads in pcb_data.pads_by_net.values():
         for p in pads:
             if p.net_id == net_id:
                 continue
             if p.drill <= 0 and plane_layer not in p.layers and '*.Cu' not in p.layers:
                 continue
-            # Exact outline distance: the radial max-dim/2 test over-rejects
-            # near rectangular pads and starved thin lobes of pseudo-anchors.
+            if not (getattr(p, 'polygons', None) or getattr(p, 'trapezoid_layer_specs', None)
+                    or getattr(p, 'trapezoid_polygons', None)):
+                _pr = (p.size_x + p.size_y) * 0.5 + m2
+                if abs(x - p.global_x) >= _pr or abs(y - p.global_y) >= _pr:
+                    continue
             if point_to_pad_distance(x, y, p) < m2:
                 return False
     return True
@@ -2078,108 +2297,112 @@ def _try_route_between_regions(
     else:
         lo_src, hi_tgt = anchors_j, anchors_i
 
+    from contextlib import nullcontext as _nullctx
+    from plane_fill_model import _pin_pfm_copper_grid as _pin_pfm_cg
+
     def _step1_clear(cand):
         if cand is None or pcb_data is None or net_id is None:
             return True
         return wide_route_clear(cand[0], min_track_width, pcb_data, net_id, config)
 
-    # Step 1: Try minimum width first (both directions) with full budget
-    result, base_iterations = _try_route(
-        lo_src, hi_tgt, 0, max_iterations, f"w={min_track_width:.2f}mm few->many")
-    if result is not None and not _step1_clear(result):
-        result = None
-
-    if result is None:
+    with (_pin_pfm_cg(pcb_data) if pcb_data is not None else _nullctx()):
+        # Step 1: Try minimum width first (both directions) with full budget
         result, base_iterations = _try_route(
-            hi_tgt, lo_src, 0, max_iterations, f"w={min_track_width:.2f}mm many->few")
+            lo_src, hi_tgt, 0, max_iterations, f"w={min_track_width:.2f}mm few->many")
         if result is not None and not _step1_clear(result):
             result = None
 
-    if result is None:
-        # Can't route even at min width - try open-space fallback
-        _t0 = _time.time()
-        open_i = find_open_space_point(anchors_i, base_obstacles, plane_layer_idx, coord,
-                                       bounds=bounds, validity=open_ok_i)
-        open_j = find_open_space_point(anchors_j, base_obstacles, plane_layer_idx, coord,
-                                       bounds=bounds, validity=open_ok_j)
-        _dt_open = _time.time() - _t0
-        _attempt_details.append(f"open-search {_dt_open:.2f}s")
-        _total_route_time += _dt_open
-
-        open_attempts = []
-        if open_i:
-            open_attempts.append((anchors_i + [open_i], anchors_j, open_i))
-        if open_j:
-            open_attempts.append((anchors_i, anchors_j + [open_j], open_j))
-        if open_i and open_j:
-            open_attempts.append((anchors_i + [open_i], anchors_j + [open_j], open_i))
-
-        for src, tgt, via_candidate in open_attempts:
-            result, base_iterations = _try_route(src, tgt, 0, max_iterations, "open")
+        if result is None:
+            result, base_iterations = _try_route(
+                hi_tgt, lo_src, 0, max_iterations, f"w={min_track_width:.2f}mm many->few")
             if result is not None and not _step1_clear(result):
                 result = None
-            if result:
-                route_pts = result[0]
-                for pt in route_pts:
-                    if abs(pt[0] - via_candidate[0]) < 0.01 and abs(pt[1] - via_candidate[1]) < 0.01:
-                        open_space_via = via_candidate
-                        break
-                break
 
-    # Step 2: If we found a route at min width, try wider widths with bounded budget
-    if result is not None and len(track_widths_narrow_first) > 1:
-        narrow_result = result
-        # Wider width is an OPTIONAL upgrade over the already-successful narrow
-        # route, so cap its budget at the standard max_iterations: a widening that
-        # can't fit the corridor then fails fast instead of exhausting up to 3x a
-        # large base. On daisho base_iterations reached ~200k, so the old 3x gave
-        # ~600k-iteration FAILING searches per edge (2-8s each, x every edge that
-        # routed narrow) -- a dominant slice of the multi-minute region-connect
-        # phase (#263). Never below base_iterations, so a legitimate widening
-        # through the same corridor (needs ~base) still succeeds; only the trace
-        # WIDTH is affected on a miss, never whether the regions connect.
-        iter_budget = min(max(base_iterations * 3, 1000), max_iterations)
+        if result is None:
+            # Can't route even at min width - try open-space fallback
+            _t0 = _time.time()
+            open_i = find_open_space_point(anchors_i, base_obstacles, plane_layer_idx, coord,
+                                           bounds=bounds, validity=open_ok_i)
+            open_j = find_open_space_point(anchors_j, base_obstacles, plane_layer_idx, coord,
+                                           bounds=bounds, validity=open_ok_j)
+            _dt_open = _time.time() - _t0
+            _attempt_details.append(f"open-search {_dt_open:.2f}s")
+            _total_route_time += _dt_open
 
-        # Try wider widths (skip min_track_width which we already did)
-        for try_width in track_widths_narrow_first[1:]:
-            # +1.0 cell quantization guard (issue #268): the obstacle stamp
-            # blocks cell CENTERS strictly inside the keep-out radius, so the
-            # outermost blocked cell sits up to ~one cell inside it; a bare
-            # margin measured from that shell lets a widened trunk land tens of
-            # um inside the NPTH/copper floor. #156 made the base margin the
-            # exact FRACTIONAL extra half-width (no ceil); one full extra cell
-            # on top is provably sufficient for any obstacle phase, and a
-            # widened plane join is upgrade-only copper in open space, so the
-            # cushion costs nothing that matters here. Replacing this with the
-            # #505 lattice snap was tried and REVERTED: wide_route_clear below
-            # is the real gate, so the bigger margin only refused good
-            # corridors (sechzig: identical DRC, 2.0mm trunks 9 -> 4).
-            track_margin = 1.0 + _track_margin_for_width(
-                try_width, min_track_width, config.grid_step)
+            open_attempts = []
+            if open_i:
+                open_attempts.append((anchors_i + [open_i], anchors_j, open_i))
+            if open_j:
+                open_attempts.append((anchors_i, anchors_j + [open_j], open_j))
+            if open_i and open_j:
+                open_attempts.append((anchors_i + [open_i], anchors_j + [open_j], open_i))
 
-            wider, _ = _try_route(
-                lo_src, hi_tgt, track_margin, iter_budget,
-                f"w={try_width:.2f}mm few->many")
-
-            if wider is None:
-                wider, _ = _try_route(
-                    hi_tgt, lo_src, track_margin, iter_budget,
-                    f"w={try_width:.2f}mm many->few")
-
-            if wider is not None:
-                # Seed cells are exemption-cleared (clone_fresh), so the
-                # width margin cannot protect upgraded copper anchored on
-                # them -- verify the wide route's real geometry (foreign
-                # copper, board edge, NPTH) and stop upgrading on conflict
-                # (crkbd: 22 repair straps 0.05mm inside the edge band).
-                if pcb_data is not None and net_id is not None and \
-                        not wide_route_clear(wider[0], try_width, pcb_data,
-                                             net_id, config):
+            for src, tgt, via_candidate in open_attempts:
+                result, base_iterations = _try_route(src, tgt, 0, max_iterations, "open")
+                if result is not None and not _step1_clear(result):
+                    result = None
+                if result:
+                    route_pts = result[0]
+                    for pt in route_pts:
+                        if abs(pt[0] - via_candidate[0]) < 0.01 and abs(pt[1] - via_candidate[1]) < 0.01:
+                            open_space_via = via_candidate
+                            break
                     break
-                result = wider
-                track_width = try_width
-            else:
-                break  # If this width fails, wider ones will too
+
+        # Step 2: If we found a route at min width, try wider widths with bounded budget
+        if result is not None and len(track_widths_narrow_first) > 1:
+            narrow_result = result
+            # Wider width is an OPTIONAL upgrade over the already-successful narrow
+            # route, so cap its budget at the standard max_iterations: a widening that
+            # can't fit the corridor then fails fast instead of exhausting up to 3x a
+            # large base. On daisho base_iterations reached ~200k, so the old 3x gave
+            # ~600k-iteration FAILING searches per edge (2-8s each, x every edge that
+            # routed narrow) -- a dominant slice of the multi-minute region-connect
+            # phase (#263). Never below base_iterations, so a legitimate widening
+            # through the same corridor (needs ~base) still succeeds; only the trace
+            # WIDTH is affected on a miss, never whether the regions connect.
+            iter_budget = min(max(base_iterations * 3, 1000), max_iterations)
+
+            # Try wider widths (skip min_track_width which we already did)
+            for try_width in track_widths_narrow_first[1:]:
+                # +1.0 cell quantization guard (issue #268): the obstacle stamp
+                # blocks cell CENTERS strictly inside the keep-out radius, so the
+                # outermost blocked cell sits up to ~one cell inside it; a bare
+                # margin measured from that shell lets a widened trunk land tens of
+                # um inside the NPTH/copper floor. #156 made the base margin the
+                # exact FRACTIONAL extra half-width (no ceil); one full extra cell
+                # on top is provably sufficient for any obstacle phase, and a
+                # widened plane join is upgrade-only copper in open space, so the
+                # cushion costs nothing that matters here. Replacing this with the
+                # #505 lattice snap was tried and REVERTED: wide_route_clear below
+                # is the real gate, so the bigger margin only refused good
+                # corridors (sechzig: identical DRC, 2.0mm trunks 9 -> 4).
+                track_margin = 1.0 + _track_margin_for_width(
+                    try_width, min_track_width, config.grid_step)
+
+                wider, _ = _try_route(
+                    lo_src, hi_tgt, track_margin, iter_budget,
+                    f"w={try_width:.2f}mm few->many")
+
+                if wider is None:
+                    wider, _ = _try_route(
+                        hi_tgt, lo_src, track_margin, iter_budget,
+                        f"w={try_width:.2f}mm many->few")
+
+                if wider is not None:
+                    # Seed cells are exemption-cleared (clone_fresh), so the
+                    # width margin cannot protect upgraded copper anchored on
+                    # them -- verify the wide route's real geometry (foreign
+                    # copper, board edge, NPTH) and stop upgrading on conflict
+                    # (crkbd: 22 repair straps 0.05mm inside the edge band).
+                    if pcb_data is not None and net_id is not None and \
+                            not wide_route_clear(wider[0], try_width, pcb_data,
+                                                 net_id, config):
+                        break
+                    result = wider
+                    track_width = try_width
+                else:
+                    break  # If this width fails, wider ones will too
 
     if verbose:
         print(f"({_attempt_count} attempts, {_total_route_time:.1f}s: {'; '.join(_attempt_details)}) ", end="", flush=True)
@@ -2734,8 +2957,10 @@ def route_disconnected_regions(
                 pts.extend(p for p in got if p not in pts)
             return pts
 
-        cells_i = _cells_for(root_i, point_i)
-        cells_j = _cells_for(root_j, point_j)
+        from plane_fill_model import _pin_pfm_copper_grid as _pin_pfm_cg2
+        with _pin_pfm_cg2(pcb_data):
+            cells_i = _cells_for(root_i, point_i)
+            cells_j = _cells_for(root_j, point_j)
         seed_i = _cap_near(seed_i + [p for p in cells_i if p not in seed_i],
                            point_i, 48)
         seed_j = _cap_near(seed_j + [p for p in cells_j if p not in seed_j],
@@ -3306,79 +3531,95 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
     if edge_clr is None:
         edge_clr = getattr(config, 'board_edge_clearance', 0.0) or 0.0
 
-    # #546: conservative numpy bbox PREFILTERS over the board's vias/segments/
-    # pads, so each leg's exact scalar checks below run over a handful of
-    # nearby items instead of every item on the board (the old loops made
-    # this the second-hottest Python frame of the crkbd repair profile).
-    # The filters use an upper bound of every per-item `req` (max net-class
-    # clearance + max item half-size), so they pass a SUPERSET of what the
-    # exact per-item bbox tests accept -- the scalar bodies are unchanged and
-    # every survivor still runs the original bbox + distance math, keeping
-    # the predicate's decisions bit-identical.
-    _vias_l = [v for v in pcb_data.vias if v.net_id != net_id]
-    _segs_l = [s for s in pcb_data.segments if s.net_id != net_id]
-    _pads_l = [p for pnid, pads in pcb_data.pads_by_net.items()
-               if pnid != net_id for p in pads]
-    _vx = np.array([v.x for v in _vias_l])
-    _vy = np.array([v.y for v in _vias_l])
-    _vhalf = np.array([v.size / 2.0 for v in _vias_l])
-    _sxlo = np.array([min(s.start_x, s.end_x) for s in _segs_l])
-    _sxhi = np.array([max(s.start_x, s.end_x) for s in _segs_l])
-    _sylo = np.array([min(s.start_y, s.end_y) for s in _segs_l])
-    _syhi = np.array([max(s.start_y, s.end_y) for s in _segs_l])
-    _shalf = np.array([s.width / 2.0 for s in _segs_l])
-    _slay = np.array([hash(s.layer) for s in _segs_l], dtype=np.int64)
-    _px = np.array([p.global_x for p in _pads_l])
-    _py = np.array([p.global_y for p in _pads_l])
-    # Pad reach bound: copper extent, plus the FULL drill dimension -- an NPTH
-    # slot's circles can extend past the copper (and their req adds hdia/2),
-    # so the drill term keeps the gate a strict superset of every check the
-    # body can fire. Overshoot only adds candidates.
-    _pext = np.array([max(p.size_x, p.size_y) / 2.0 for p in _pads_l])
-    _pdrill = np.array([p.drill if (p.drill and p.drill > 0) else 0.0
-                        for p in _pads_l])
-    _plocal = np.array([getattr(p, 'local_clearance', 0.0) or 0.0
-                        for p in _pads_l])
-
-    _has_pw = bool(getattr(pcb_data, '_pairwise_clearances', None))
-    if _has_pw:
-        from pairwise_clearances import pair_min_clearance as _pw_clr
-    else:
-        _pw_clr = None
+    # Wave 41A: Reuse digest-validated 4mm copper & pad spatial grids instead of
+    # allocating 13 full-board NumPy arrays on every single-leg wide_route_clear call.
+    from plane_fill_model import _get_pfm_copper_grid, _PFM_GRID_CELL
+    seg_grid, via_grid, max_sr, max_vr = _get_pfm_copper_grid(pcb_data)
+    pad_grid, max_plocal, all_pad_nids = _get_prc_pad_grid(pcb_data)
+    _inv = 1.0 / _PFM_GRID_CELL
+    _floor = math.floor
 
     from clearance_core import (
         effective_pair_clearance as _cc_pair_clr,
         segment_violates_rule_area_keepouts as _cc_seg_ko_bad,
     )
 
+    _pclr_memo = {}
     def _pair_clr(other_nid, layer, kind='layer'):
-        return _cc_pair_clr(config, pcb_data, net_id, other_nid, layer=layer, kind=kind)
+        _k = (other_nid, layer, kind)
+        _v = _pclr_memo.get(_k)
+        if _v is None:
+            _v = _cc_pair_clr(config, pcb_data, net_id, other_nid, layer=layer, kind=kind)
+            _pclr_memo[_k] = _v
+        return _v
+
+    # Collect all net IDs that could carry a non-default clearance rule (O(nets),
+    # not O(24k segments/vias/pads)); net 0 covers all default-class nets.
+    _cand_clr_nids = {0}
+    _nets_d = getattr(pcb_data, 'nets', None)
+    if _nets_d:
+        _cand_clr_nids.update(_nets_d.keys())
+    if all_pad_nids:
+        _cand_clr_nids.update(all_pad_nids)
+    _nc_d = getattr(config, 'net_clearances', None)
+    if _nc_d:
+        _cand_clr_nids.update(_nc_d.keys())
+    _pw_d = getattr(pcb_data, '_pairwise_clearances', None)
+    if _pw_d:
+        for _pk in _pw_d:
+            if isinstance(_pk, dict):
+                _ga = _pk.get('group_a')
+                if _ga:
+                    _cand_clr_nids.update(_ga)
+                _gb = _pk.get('group_b')
+                if _gb:
+                    _cand_clr_nids.update(_gb)
+            elif isinstance(_pk, (tuple, frozenset, set)):
+                _cand_clr_nids.update(_pk)
+            else:
+                _cand_clr_nids.add(_pk)
+    for _pair_attr in ('coupled_pair_clearances', 'track_partner_clearances'):
+        _pd_map = getattr(config, _pair_attr, None)
+        if _pd_map:
+            for _pk in _pd_map:
+                if isinstance(_pk, (tuple, frozenset, set)):
+                    _cand_clr_nids.update(_pk)
+                else:
+                    _cand_clr_nids.add(_pk)
+    _cand_clr_nids.discard(net_id)
 
     def _max_layer_clearance(layer):
-        """Upper bound of pair clearance over every foreign net present."""
-        nids = {v.net_id for v in _vias_l} | {s.net_id for s in _segs_l} \
-            | {p.net_id for p in _pads_l if hasattr(p, 'net_id')} \
-            | {pnid for pnid in pcb_data.pads_by_net if pnid != net_id}
-        best = 0.0
-        for nid in nids:
-            best = max(best, _pair_clr(nid, layer))
+        """Upper bound of pair clearance over every foreign net class/rule."""
+        best = _pair_clr(0, layer)
+        for nid in _cand_clr_nids:
+            c = _pair_clr(nid, layer)
+            if c > best:
+                best = c
         return best
 
     _clr_max_by_layer = {}
-    # the widest #735 track rule: the segment prefilter must reach it (#1135)
     _trk = getattr(config, 'track_clearances', None) or {}
     _trk_max = max(_trk.values()) if _trk else 0.0
-    # #617: the board's own copper-to-hole floor, resolved once per call
-    # (cached per board path inside the helper). Raise-only, so a board that
-    # declares nothing keeps this predicate's decisions bit-identical.
+    _tpc = getattr(config, 'track_partner_clearances', None) or {}
+    if _tpc:
+        _trk_max = max(_trk_max, max(_tpc.values()))
+    _cpc = getattr(config, 'coupled_pair_clearances', None) or {}
+    if _cpc:
+        for _cpv in _cpc.values():
+            if isinstance(_cpv, dict):
+                _tmap = _cpv.get('track')
+                if isinstance(_tmap, dict) and _tmap:
+                    _trk_max = max(_trk_max, max(_tmap.values()))
+    _rules = getattr(config, 'rules', None)
+    _board_min_clr = (
+        (_rules.board_min.get('min_clearance', 0.0) or 0.0)
+        if _rules is not None and getattr(_rules, 'board_min', None)
+        else 0.0
+    )
     _hole_clr = resolve_hole_clearance(pcb_data, config)
-    # #1279: the net's own protected sense branches are foreign copper off
-    # their join pad. The map stamps them (build_base_obstacles), but a width
-    # upgrade anchored on an exemption-cleared seed, or one widened past the
-    # join pad's cut-out, can still bulge into them -- so measure them here
-    # with the Phase-1 terminal gate's own measure (terminal_sense_dist).
     from sense_branch import protected_branches, terminal_sense_dist
     _sense_live = bool(protected_branches(pcb_data, net_id))
+    _npth_bound = max(config.clearance, defaults.NPTH_TO_TRACK_CLEARANCE, _hole_clr)
 
     for (x1, y1, x2, y2, layer) in legs:
         if _cc_seg_ko_bad(pcb_data, config, net_id, x1, y1, x2, y2, layer, width, eps=EPS):
@@ -3392,58 +3633,90 @@ def wide_route_clear(route_points, width, pcb_data, net_id, config,
         if clr_max is None:
             clr_max = _max_layer_clearance(layer)
             _clr_max_by_layer[layer] = clr_max
-        vreq = half + _vhalf + clr_max
-        for vi in np.nonzero((bb[0] - vreq <= _vx) & (_vx <= bb[2] + vreq)
-                             & (bb[1] - vreq <= _vy)
-                             & (_vy <= bb[3] + vreq))[0]:
-            v = _vias_l[vi]
-            req = half + v.size / 2.0 + _pair_clr(v.net_id, layer)
-            if not (bb[0] - req <= v.x <= bb[2] + req
-                    and bb[1] - req <= v.y <= bb[3] + req):
-                continue
-            if _seg_pt(x1, y1, x2, y2, v.x, v.y) < req - EPS:
-                return False
-        sreq = half + _shalf + max(clr_max, _trk_max)
-        _lh = hash(layer)
-        for si in np.nonzero((_slay == _lh)
-                             & (bb[0] - sreq <= _sxhi)
-                             & (_sxlo <= bb[2] + sreq)
-                             & (bb[1] - sreq <= _syhi)
-                             & (_sylo <= bb[3] + sreq))[0]:
-            s = _segs_l[si]
-            if s.layer != layer:
-                continue
-            # #498 layer rule, then the #735 track rule (#1135): the leg is a
-            # track, and so is this foreign segment
-            req = half + s.width / 2.0 + _pair_clr(s.net_id, layer, kind='track')
-            if not (bb[0] - req <= max(s.start_x, s.end_x)
-                    and min(s.start_x, s.end_x) <= bb[2] + req
-                    and bb[1] - req <= max(s.start_y, s.end_y)
-                    and min(s.start_y, s.end_y) <= bb[3] + req):
-                continue
-            if _seg_seg(x1, y1, x2, y2, s.start_x, s.start_y,
-                        s.end_x, s.end_y) < req - EPS:
-                return False
-        # Pads: the copper check bbox-gates below exactly as before; the NPTH
-        # drill check had NO gate (every through pad paid per-drill distance
-        # math per leg), so both share this superset gate. NPTH's req is
-        # half + hdia/2 + npth_clr with the drill inside the pad body, so
-        # pext + max(local, clr_max, config.clearance, NPTH floor) bounds it.
-        _npth_bound = max(config.clearance, defaults.NPTH_TO_TRACK_CLEARANCE,
-                          _hole_clr)
-        preq = half + _pext + _pdrill + np.maximum(_plocal,
-                                                   max(clr_max, _npth_bound))
-        for pi in np.nonzero((bb[0] - preq <= _px) & (_px <= bb[2] + preq)
-                             & (bb[1] - preq <= _py)
-                             & (_py <= bb[3] + preq))[0]:
-            p = _pads_l[pi]
-            pnid = p.net_id
+
+        if via_grid:
+            _vrad = half + max_vr + clr_max
+            _vx0 = _floor((bb[0] - _vrad) * _inv)
+            _vx1 = _floor((bb[2] + _vrad) * _inv)
+            _vy0 = _floor((bb[1] - _vrad) * _inv)
+            _vy1 = _floor((bb[3] + _vrad) * _inv)
+            _seen_v = set() if (_vx1 > _vx0 or _vy1 > _vy0) else None
+            for _cx in range(_vx0, _vx1 + 1):
+                for _cy in range(_vy0, _vy1 + 1):
+                    _vb = via_grid.get((_cx, _cy))
+                    if not _vb:
+                        continue
+                    for _idx, v, _vnid, _vx, _vy, _vr0 in _vb:
+                        if _vnid == net_id:
+                            continue
+                        if _seen_v is not None:
+                            if _idx in _seen_v:
+                                continue
+                            _seen_v.add(_idx)
+                        req = half + v.size / 2.0 + _pair_clr(_vnid, layer)
+                        if not (bb[0] - req <= _vx <= bb[2] + req
+                                and bb[1] - req <= _vy <= bb[3] + req):
+                            continue
+                        if _seg_pt(x1, y1, x2, y2, _vx, _vy) < req - EPS:
+                            return False
+
+        if seg_grid:
+            _srad = half + max_sr + max(clr_max, _trk_max)
+            _sx0 = _floor((bb[0] - _srad) * _inv)
+            _sx1 = _floor((bb[2] + _srad) * _inv)
+            _sy0 = _floor((bb[1] - _srad) * _inv)
+            _sy1 = _floor((bb[3] + _srad) * _inv)
+            _seen_s = set() if (_sx1 > _sx0 or _sy1 > _sy0) else None
+            for _cx in range(_sx0, _sx1 + 1):
+                for _cy in range(_sy0, _sy1 + 1):
+                    _sb = seg_grid.get((layer, _cx, _cy))
+                    if not _sb:
+                        continue
+                    for _idx, s, _snid, _bx0, _bx1, _by0, _by1, _sr0 in _sb:
+                        if _snid == net_id:
+                            continue
+                        if _seen_s is not None:
+                            if _idx in _seen_s:
+                                continue
+                            _seen_s.add(_idx)
+                        req = half + s.width / 2.0 + _pair_clr(_snid, layer, kind='track')
+                        if not (bb[0] - req <= _bx1 and _bx0 <= bb[2] + req
+                                and bb[1] - req <= _by1 and _by0 <= bb[3] + req):
+                            continue
+                        if _seg_seg(x1, y1, x2, y2, s.start_x, s.start_y,
+                                    s.end_x, s.end_y) < req - EPS:
+                            return False
+
+        if pad_grid:
+            _prad = half + max(max_plocal, _board_min_clr, clr_max, _npth_bound)
+            _px0 = _floor((bb[0] - _prad) * _inv)
+            _px1 = _floor((bb[2] + _prad) * _inv)
+            _py0 = _floor((bb[1] - _prad) * _inv)
+            _py1 = _floor((bb[3] + _prad) * _inv)
+            _seen_p = set() if (_px1 > _px0 or _py1 > _py0) else None
+            _p_cands = []
+            for _cx in range(_px0, _px1 + 1):
+                for _cy in range(_py0, _py1 + 1):
+                    _pb = pad_grid.get((_cx, _cy))
+                    if not _pb:
+                        continue
+                    for _idx, p, _pnid, _p_net_id in _pb:
+                        if _pnid == net_id:
+                            continue
+                        if _seen_p is not None:
+                            if _idx in _seen_p:
+                                continue
+                            _seen_p.add(_idx)
+                        _p_cands.append((p, _p_net_id))
+        else:
+            _p_cands = ()
+        for p, _p_net_id in _p_cands:
             if True:
                 on_layer = ('*.Cu' in p.layers or layer in p.layers)
                 is_th = bool(p.drill and p.drill > 0)
                 if p.pad_type != 'np_thru_hole' and (on_layer or is_th):
                     clr = config.pad_override_clearance(
-                        _pair_clr(pnid, layer),
+                        _pair_clr(_p_net_id, layer),
                         p)
                     pext = max(p.size_x, p.size_y) / 2.0
                     req = half + pext + clr

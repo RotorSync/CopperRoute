@@ -418,6 +418,19 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Pre-validate every capsule in a batch before mutating any obstacle map state
+/// so a malformed entry mid-batch cannot leave partial refcounts (Wave 41 F3).
+pub(crate) fn validate_capsule_batch(
+    segs_xyr: &[(f64, f64, f64, f64, f64)],
+    grid_step: f64,
+    tie_eps: f64,
+) -> PyResult<()> {
+    for &(x1, y1, x2, y2, margin) in segs_xyr {
+        let _ = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
     x1: f64,
     y1: f64,

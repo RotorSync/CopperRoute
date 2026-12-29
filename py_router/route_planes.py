@@ -978,16 +978,49 @@ def build_plane_base_obstacles(
     # paths are not copper (they are the spines the layer's split between its
     # nets grows round), and the zone fill that follows is not a track, so
     # #735's track-to-track rule does not apply.
-    for seg in pcb_data.segments:
-        if seg.net_id == net_id:
-            continue
-        if seg.layer != plane_layer:
-            continue
-        seg_expansion_mm = (config.track_width / 2 + seg.width / 2
-                            + config.pair_clearance(net_id, seg.net_id,
-                                                    plane_layer))
-        _add_segment_routing_obstacle(obstacles, seg, coord, layer_idx,
-                                      seg_expansion_mm)
+    _rp_direct_done = False
+    if hasattr(obstacles, 'stamp_plane_seg_capsules_layer_direct'):
+        from routing_utils import GRID_TIE_EPS as _RP_TIE_EPS, _is_f64_capsule_args
+        _isfin = math.isfinite
+        _step = coord.grid_step
+        _rp_ok = _is_f64_capsule_args(_step) and _isfin(_step) and _step > 0.0
+        _rp_clr_cache = {}
+        _rp_xyr = []
+        _rp_tw_half = config.track_width / 2
+        if _rp_ok:
+            for seg in pcb_data.segments:
+                if seg.net_id == net_id or seg.layer != plane_layer:
+                    continue
+                _sn = seg.net_id
+                _pc = _rp_clr_cache.get(_sn)
+                if _pc is None:
+                    _pc = config.pair_clearance(net_id, _sn, plane_layer)
+                    _rp_clr_cache[_sn] = _pc
+                _exp = _rp_tw_half + seg.width / 2 + _pc
+                sx1, sy1, sx2, sy2 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
+                if not (_is_f64_capsule_args(sx1, sy1, sx2, sy2, _exp)
+                        and _isfin(sx1) and _isfin(sy1) and _isfin(sx2) and _isfin(sy2)
+                        and _isfin(_exp)):
+                    _rp_ok = False
+                    break
+                _rp_xyr.append((sx1, sy1, sx2, sy2, _exp))
+        if _rp_ok:
+            if _rp_xyr:
+                obstacles.stamp_plane_seg_capsules_layer_direct(
+                    _rp_xyr, _step, _RP_TIE_EPS, layer_idx
+                )
+            _rp_direct_done = True
+    if not _rp_direct_done:
+        for seg in pcb_data.segments:
+            if seg.net_id == net_id:
+                continue
+            if seg.layer != plane_layer:
+                continue
+            seg_expansion_mm = (config.track_width / 2 + seg.width / 2
+                                + config.pair_clearance(net_id, seg.net_id,
+                                                        plane_layer))
+            _add_segment_routing_obstacle(obstacles, seg, coord, layer_idx,
+                                          seg_expansion_mm)
 
     # Block previous routes from other nets, each at its pair with this net
     # (#1131), as above. This stamp does take GRID CELLS: a disc template

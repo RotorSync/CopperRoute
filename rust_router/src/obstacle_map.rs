@@ -4590,10 +4590,12 @@ impl GridObstacleMap {
         tie_eps: f64,
         clip_box: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<()> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
             return Ok(());
         }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         for (x1, y1, x2, y2, margin) in segs_xyr {
             crate::geometry_kernels::for_each_capsule_span_clipped(
                 x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
@@ -4618,10 +4620,12 @@ impl GridObstacleMap {
         layer: usize,
         clip_box: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<()> {
-        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if layer >= self.num_layers || segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
             return Ok(());
         }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
         let mut spans: Vec<(i32, i32, i32)> = Vec::with_capacity(segs_xyr.len() * 8);
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
@@ -4649,6 +4653,138 @@ impl GridObstacleMap {
                     bm.set_fast(gx, gy, layer);
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Wave 41B: Symmetric Rust span-based removal twin of `stamp_plane_seg_capsules_via_direct`.
+    #[pyo3(signature = (segs_xyr, grid_step, tie_eps, clip_box=None))]
+    pub fn remove_plane_seg_capsules_via_direct(
+        &mut self,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+        clip_box: Option<(i32, i32, i32, i32)>,
+    ) -> PyResult<()> {
+        if segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
+        }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        self.blocked_vias.remove_span(gx, lo, hi);
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Wave 41B: Symmetric Rust span-based removal twin of `stamp_plane_seg_capsules_layer_direct`.
+    #[pyo3(signature = (segs_xyr, grid_step, tie_eps, layer, clip_box=None))]
+    pub fn remove_plane_seg_capsules_layer_direct(
+        &mut self,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+        layer: usize,
+        clip_box: Option<(i32, i32, i32, i32)>,
+    ) -> PyResult<()> {
+        if layer >= self.num_layers || segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
+        }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let bm = &mut self.blocked_bitmap;
+        let rc = &mut self.blocked_cells[layer];
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        rc.remove_span_notify(gx, lo, hi, |gy| {
+                            bm.clear(gx, gy, layer);
+                        });
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Wave 41B: Direct Rust span-based capsule stamper into a via rung (0 = blocked_vias, 1 = small via).
+    #[pyo3(signature = (rung, segs_xyr, grid_step, tie_eps, clip_box=None))]
+    pub fn stamp_plane_seg_capsules_via_rung_direct(
+        &mut self,
+        rung: usize,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+        clip_box: Option<(i32, i32, i32, i32)>,
+    ) -> PyResult<()> {
+        if segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
+        }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let target: &mut TiledRefCount = if rung == 0 {
+            &mut self.blocked_vias
+        } else {
+            self.rung_map_mut(rung)
+        };
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        target.add_span(gx, lo, hi);
+                    }
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Wave 41B: Symmetric Rust span-based removal twin of `stamp_plane_seg_capsules_via_rung_direct`.
+    #[pyo3(signature = (rung, segs_xyr, grid_step, tie_eps, clip_box=None))]
+    pub fn remove_plane_seg_capsules_via_rung_direct(
+        &mut self,
+        rung: usize,
+        segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
+        grid_step: f64,
+        tie_eps: f64,
+        clip_box: Option<(i32, i32, i32, i32)>,
+    ) -> PyResult<()> {
+        if segs_xyr.is_empty() {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
+        }
+        crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let target: &mut TiledRefCount = if rung == 0 {
+            &mut self.blocked_vias
+        } else {
+            if rung > self.blocked_vias_rungs.len() {
+                return Ok(());
+            }
+            &mut self.blocked_vias_rungs[rung - 1]
+        };
+        for (x1, y1, x2, y2, margin) in segs_xyr {
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                |gx, lo, hi| {
+                    if hi >= lo {
+                        target.remove_span(gx, lo, hi);
+                    }
+                },
+            )?;
         }
         Ok(())
     }

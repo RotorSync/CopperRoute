@@ -2033,7 +2033,7 @@ fn build_pfm_copper_grid_rs<'py>(
                 if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite() && wv.is_finite()) {
                     return Ok(None);
                 }
-                let sr = wv * 0.5;
+                let sr = (wv * 0.5).max(0.0);
                 if sr > max_sr { max_sr = sr; }
                 let (sx0, sx1, p_sx0, p_sx1) = if x1 <= x2 { (x1, x2, o_x1, o_x2) } else { (x2, x1, o_x2, o_x1) };
                 let (sy0, sy1, p_sy0, p_sy1) = if y1 <= y2 { (y1, y2, o_y1, o_y2) } else { (y2, y1, o_y2, o_y1) };
@@ -2186,7 +2186,7 @@ fn build_pfm_copper_grid_rs<'py>(
                 if !(vx.is_finite() && vy.is_finite() && vs.is_finite() && vd.is_finite()) {
                     return Ok(None);
                 }
-                let vr = vs.max(vd) * 0.5;
+                let vr = vs.max(vd).max(0.0) * 0.5;
                 if vr > max_vr { max_vr = vr; }
                 let cx0_f = ((vx - vr) * inv).floor();
                 let cx1_f = ((vx + vr) * inv).floor();
@@ -2608,7 +2608,24 @@ fn fast_pads_by_net_geom_digest(
     py: Python<'_>,
     pads_by_net: &Bound<'_, PyAny>,
 ) -> PyResult<Option<(u64, u64, usize)>> {
-    let pdict = pads_by_net.downcast::<PyDict>()?;
+    let pdict_ptr = pads_by_net.as_ptr();
+    let is_exact_dict = unsafe { pyo3::ffi::PyDict_CheckExact(pdict_ptr) != 0 };
+    let is_exact_defaultdict = if is_exact_dict {
+        false
+    } else {
+        match py.import("collections").and_then(|c| c.getattr("defaultdict")) {
+            Ok(dd_cls) => unsafe {
+                pyo3::ffi::Py_TYPE(pdict_ptr) as *mut pyo3::ffi::PyObject == dd_cls.as_ptr()
+            },
+            Err(_) => false,
+        }
+    };
+    if !is_exact_dict && !is_exact_defaultdict {
+        return Ok(None);
+    }
+    let Ok(pdict) = pads_by_net.downcast::<PyDict>() else {
+        return Ok(None);
+    };
     let k_gx = pyo3::intern!(py, "global_x").as_ptr();
     let k_gy = pyo3::intern!(py, "global_y").as_ptr();
     let k_sx = pyo3::intern!(py, "size_x").as_ptr();
@@ -2621,6 +2638,15 @@ fn fast_pads_by_net_geom_digest(
     let k_rrr = pyo3::intern!(py, "roundrect_rratio").as_ptr();
     let k_lc = pyo3::intern!(py, "local_clearance").as_ptr();
     let k_polys = pyo3::intern!(py, "polygons").as_ptr();
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_ptype = pyo3::intern!(py, "pad_type").as_ptr();
+    let k_dw = pyo3::intern!(py, "drill_w").as_ptr();
+    let k_dh = pyo3::intern!(py, "drill_h").as_ptr();
+    let k_hx = pyo3::intern!(py, "hole_x").as_ptr();
+    let k_hy = pyo3::intern!(py, "hole_y").as_ptr();
+    let k_tls = pyo3::intern!(py, "trapezoid_layer_specs").as_ptr();
+    let k_tpolys = pyo3::intern!(py, "trapezoid_polygons").as_ptr();
+    let k_tub = pyo3::intern!(py, "_trapezoid_unrot_bbox").as_ptr();
 
     let mut h1: u64 = 0x3C6E_F372_FE94_F82B;
     let mut h2: u64 = 0xA54F_F53A_5F1D_36F1;
@@ -2641,6 +2667,15 @@ fn fast_pads_by_net_geom_digest(
                 || !mix_opt_exact_attr(py, p, k_rrr, h1, h2)?
                 || !mix_opt_exact_attr(py, p, k_lc, h1, h2)?
                 || !mix_opt_exact_attr(py, p, k_polys, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_nid, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_ptype, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_dw, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_dh, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_hx, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_hy, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_tls, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_tpolys, h1, h2)?
+                || !mix_opt_exact_attr(py, p, k_tub, h1, h2)?
             {
                 return Ok(false);
             }
@@ -2654,14 +2689,14 @@ fn fast_pads_by_net_geom_digest(
                 return Ok(None);
             }
         }
-        if let Ok(plist) = pads_obj.downcast::<PyList>() {
-            let lp = plist.as_ptr();
+        let pobj_ptr = pads_obj.as_ptr();
+        if unsafe { pyo3::ffi::PyList_CheckExact(pobj_ptr) != 0 } {
             unsafe {
-                let n = pyo3::ffi::PyList_Size(lp);
+                let n = pyo3::ffi::PyList_Size(pobj_ptr);
                 n_pads += n as usize;
                 mix128(&mut h1, &mut h2, n as u64);
                 for i in 0..n {
-                    let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                    let Some(item_ref) = OwnedPyRef::borrow_from_list(pobj_ptr, i) else {
                         return Err(PyErr::fetch(py));
                     };
                     if !mix_one(item_ref.as_ptr(), &mut h1, &mut h2)? {
@@ -2669,17 +2704,24 @@ fn fast_pads_by_net_geom_digest(
                     }
                 }
             }
-        } else {
-            let mut cnt = 0u64;
-            for pad_res in pads_obj.try_iter()? {
-                let pad = pad_res?;
-                n_pads += 1;
-                cnt += 1;
-                if !mix_one(pad.as_ptr(), &mut h1, &mut h2)? {
-                    return Ok(None);
+        } else if unsafe { pyo3::ffi::PyTuple_CheckExact(pobj_ptr) != 0 } {
+            unsafe {
+                let n = pyo3::ffi::PyTuple_Size(pobj_ptr);
+                n_pads += n as usize;
+                mix128(&mut h1, &mut h2, n as u64);
+                for i in 0..n {
+                    let item_ptr = pyo3::ffi::PyTuple_GetItem(pobj_ptr, i);
+                    if item_ptr.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    if !mix_one(item_ptr, &mut h1, &mut h2)? {
+                        return Ok(None);
+                    }
                 }
             }
-            mix128(&mut h1, &mut h2, cnt);
+        } else {
+            // Custom sequence/list subclass (may override __iter__): refuse digest caching.
+            return Ok(None);
         }
     }
     Ok(Some((h1, h2, n_pads)))
@@ -6242,6 +6284,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_pfm_copper_grid_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest_parts, m)?)?;
     m.add_function(wrap_pyfunction!(fast_pads_by_net_geom_digest, m)?)?;
+    m.add("PADS_DIGEST_V2", true)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_foreign_copper_digest, m)?)?;

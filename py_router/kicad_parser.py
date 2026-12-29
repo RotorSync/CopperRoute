@@ -9917,6 +9917,7 @@ LIVE_COPPER_MEMOS = (
     '_wt4_ref_dyn_poured_cache', '_wt4_ref_dyn_sig_pf_cache',
     '_wt4_ref_dyn_poured_pf_cache',
     '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
+    '_prc_pad_grid_cache',
     '_net_keepout_spans', '_pairwise_clearance_spans',
     '_pairwise_static_masks', '_pairwise_dyn_masks',
     '_pairwise_static_geom', '_pairwise_mask_span_memo', '_pairwise_baked_masks',

@@ -14293,6 +14293,7 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_wt4_ref_dyn_poured_pf_cache',
         '_wt4_ref_dyn_sig_bcache',
         '_wt4_ref_dyn_poured_bcache',
+        '_prc_pad_grid_cache',
         '_pfm_copper_grid_cache', '_moat_domain_grids', '_domain_sig_trust_cache',
         '_tap_bi_elem_memo',
     ):

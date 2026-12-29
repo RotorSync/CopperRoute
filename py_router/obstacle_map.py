@@ -5422,44 +5422,92 @@ def add_net_stubs_as_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
     obs_clearance = config.obstacle_clearance(net_id)
 
     # Add segments - use actual segment width and the routing-side reserve width (#156)
-    # FFI batching (2026-08-14): accumulate + stamp once per layer, byte-identical.
+    # Wave 41B: direct Rust capsule-span stamping (zero capsule_cells / NumPy allocs);
+    # falls back to batch arrays for _RungViaSink or older binaries.
     _via_only = isinstance(obstacles, _RungViaSink)   # #1226 rung re-run: vias only
-    _nb_cells: Dict[int, list] = {}
-    _nb_vias: list = []
-    for seg in pcb_data.segments:
-        if seg.net_id != net_id:
-            continue
-        layer_idx = layer_map.get(seg.layer)
-        if layer_idx is None:
-            continue
-        reserve_width = config.route_reserve_width(seg.layer)
-        seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
-        # #498: a .kicad_dru layer rule REPLACES the pair clearance on seg.layer.
-        seg_clearance = config.layer_clearance(seg.layer, obs_clearance)
-        # A track-scoped DRU rule RAISES the seg-vs-seg requirement only (#735).
-        trk_clearance = config.track_obstacle_clearance(seg.net_id, seg_clearance)
-        expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
-        via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance + extra_clearance
-        if not _via_only:
-            _c = segment_blocked_cells_array(seg.start_x, seg.start_y,
+    _use_direct_caps = (
+        not _via_only
+        and hasattr(obstacles, 'stamp_plane_seg_capsules_layer_direct')
+        and hasattr(obstacles, 'stamp_plane_seg_capsules_via_direct')
+    )
+    _direct_caps_done = False
+    if _use_direct_caps:
+        from routing_utils import _is_f64_capsule_args
+        _isfin = math.isfinite
+        _step = coord.grid_step
+        _direct_ok = _is_f64_capsule_args(_step) and _isfin(_step) and _step > 0.0
+        _nb_cells_xyr: Dict[int, list] = {}
+        _nb_vias_xyr: list = []
+        if _direct_ok:
+            for seg in pcb_data.segments:
+                if seg.net_id != net_id:
+                    continue
+                layer_idx = layer_map.get(seg.layer)
+                if layer_idx is None:
+                    continue
+                reserve_width = config.route_reserve_width(seg.layer)
+                seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+                seg_clearance = config.layer_clearance(seg.layer, obs_clearance)
+                trk_clearance = config.track_obstacle_clearance(seg.net_id, seg_clearance)
+                expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+                via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance + extra_clearance
+                sx1, sy1, sx2, sy2 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
+                if not (_is_f64_capsule_args(sx1, sy1, sx2, sy2, expansion_mm, via_block_mm)
+                        and _isfin(sx1) and _isfin(sy1) and _isfin(sx2) and _isfin(sy2)
+                        and _isfin(expansion_mm) and _isfin(via_block_mm)):
+                    _direct_ok = False
+                    break
+                _nb_cells_xyr.setdefault(layer_idx, []).append(
+                    (sx1, sy1, sx2, sy2, expansion_mm)
+                )
+                _nb_vias_xyr.append(
+                    (sx1, sy1, sx2, sy2, via_block_mm)
+                )
+        if _direct_ok:
+            for _li, _xyrs in sorted(_nb_cells_xyr.items()):
+                obstacles.stamp_plane_seg_capsules_layer_direct(
+                    _xyrs, _step, GRID_TIE_EPS, _li
+                )
+            if _nb_vias_xyr:
+                obstacles.stamp_plane_seg_capsules_via_direct(
+                    _nb_vias_xyr, _step, GRID_TIE_EPS
+                )
+            _direct_caps_done = True
+    if not _direct_caps_done:
+        _nb_cells: Dict[int, list] = {}
+        _nb_vias: list = []
+        for seg in pcb_data.segments:
+            if seg.net_id != net_id:
+                continue
+            layer_idx = layer_map.get(seg.layer)
+            if layer_idx is None:
+                continue
+            reserve_width = config.route_reserve_width(seg.layer)
+            seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+            seg_clearance = config.layer_clearance(seg.layer, obs_clearance)
+            trk_clearance = config.track_obstacle_clearance(seg.net_id, seg_clearance)
+            expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+            via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance + extra_clearance
+            if not _via_only:
+                _c = segment_blocked_cells_array(seg.start_x, seg.start_y,
+                                                 seg.end_x, seg.end_y,
+                                                 expansion_mm, coord.grid_step)
+                if len(_c):
+                    _nb_cells.setdefault(layer_idx, []).append(_c)
+            _v = segment_blocked_cells_array(seg.start_x, seg.start_y,
                                              seg.end_x, seg.end_y,
-                                             expansion_mm, coord.grid_step)
-            if len(_c):
-                _nb_cells.setdefault(layer_idx, []).append(_c)
-        _v = segment_blocked_cells_array(seg.start_x, seg.start_y,
-                                         seg.end_x, seg.end_y,
-                                         via_block_mm, coord.grid_step)
-        if len(_v):
-            _nb_vias.append(_v)
-    for _li, _arrs in sorted(_nb_cells.items()):
-        _call = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
-        _rows = np.empty((len(_call), 3), dtype=np.int32)
-        _rows[:, :2] = _call
-        _rows[:, 2] = _li
-        obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
-    if _nb_vias:
-        _vall = np.concatenate(_nb_vias) if len(_nb_vias) > 1 else _nb_vias[0]
-        obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vall.astype(np.int32)))
+                                             via_block_mm, coord.grid_step)
+            if len(_v):
+                _nb_vias.append(_v)
+        for _li, _arrs in sorted(_nb_cells.items()):
+            _call = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
+            _rows = np.empty((len(_call), 3), dtype=np.int32)
+            _rows[:, :2] = _call
+            _rows[:, 2] = _li
+            obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
+        if _nb_vias:
+            _vall = np.concatenate(_nb_vias) if len(_nb_vias) > 1 else _nb_vias[0]
+            obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vall.astype(np.int32)))
     # #1181: a net-tagged filled graphic of this net is copper inside too.
     if _shapes is None:
         from check_drc import filled_graphic_shapes
@@ -6082,47 +6130,97 @@ def add_segments_list_as_obstacles(obstacles: GridObstacleMap, segments: list,
     _cells_by_layer: Dict[int, list] = {}
     _via_arrs: list = []
     _small_arrs: list = []
-    for seg in segments:
-        layer_idx = layer_map.get(seg.layer)
-        if layer_idx is not None:
-            # Routing-side reserve width for the future track (#156)
-            reserve_width = config.route_reserve_width(seg.layer)
-            seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
-            seg_clearance = config.layer_clearance(  # #498: layer rule replaces
-            seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
-            # The track rule raises the seg-vs-seg capsule; identical line in
-            # the REMOVE twin below (ref-count symmetry).
-            trk_clearance = config.track_obstacle_clearance(
-                getattr(seg, 'net_id', 0), seg_clearance)
-            expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
-            via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
-            if not _via_only:
-                _c = segment_blocked_cells_array(seg.start_x, seg.start_y,
+    _use_direct_add = (
+        not _via_only
+        and hasattr(obstacles, 'stamp_plane_seg_capsules_layer_direct')
+        and hasattr(obstacles, 'stamp_plane_seg_capsules_via_direct')
+        and hasattr(obstacles, 'stamp_plane_seg_capsules_via_rung_direct')
+    )
+    _direct_add_done = False
+    if _use_direct_add:
+        from routing_utils import _is_f64_capsule_args
+        _isfin = math.isfinite
+        _step = coord.grid_step
+        _direct_ok = _is_f64_capsule_args(_step) and _isfin(_step) and _step > 0.0
+        _cells_xyr: Dict[int, list] = {}
+        _vias_xyr: list = []
+        _small_armed = _rung_small_armed()
+        if _direct_ok:
+            for seg in segments:
+                layer_idx = layer_map.get(seg.layer)
+                if layer_idx is not None:
+                    reserve_width = config.route_reserve_width(seg.layer)
+                    seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+                    seg_clearance = config.layer_clearance(
+                        seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
+                    trk_clearance = config.track_obstacle_clearance(
+                        getattr(seg, 'net_id', 0), seg_clearance)
+                    expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+                    via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
+                    sx1, sy1, sx2, sy2 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
+                    if not (_is_f64_capsule_args(sx1, sy1, sx2, sy2, expansion_mm, via_block_mm)
+                            and _isfin(sx1) and _isfin(sy1) and _isfin(sx2) and _isfin(sy2)
+                            and _isfin(expansion_mm) and _isfin(via_block_mm)):
+                        _direct_ok = False
+                        break
+                    _cells_xyr.setdefault(layer_idx, []).append(
+                        (sx1, sy1, sx2, sy2, expansion_mm)
+                    )
+                    _vias_xyr.append(
+                        (sx1, sy1, sx2, sy2, via_block_mm)
+                    )
+        if _direct_ok:
+            for _li, _xyrs in sorted(_cells_xyr.items()):
+                obstacles.stamp_plane_seg_capsules_layer_direct(
+                    _xyrs, _step, GRID_TIE_EPS, _li
+                )
+            if _vias_xyr:
+                obstacles.stamp_plane_seg_capsules_via_direct(
+                    _vias_xyr, _step, GRID_TIE_EPS
+                )
+                if _small_armed:
+                    obstacles.stamp_plane_seg_capsules_via_rung_direct(
+                        1, _vias_xyr, _step, GRID_TIE_EPS
+                    )
+            _direct_add_done = True
+    if not _direct_add_done:
+        for seg in segments:
+            layer_idx = layer_map.get(seg.layer)
+            if layer_idx is not None:
+                reserve_width = config.route_reserve_width(seg.layer)
+                seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+                seg_clearance = config.layer_clearance(
+                    seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
+                trk_clearance = config.track_obstacle_clearance(
+                    getattr(seg, 'net_id', 0), seg_clearance)
+                expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+                via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
+                if not _via_only:
+                    _c = segment_blocked_cells_array(seg.start_x, seg.start_y,
+                                                     seg.end_x, seg.end_y,
+                                                     expansion_mm, coord.grid_step)
+                    if len(_c):
+                        _cells_by_layer.setdefault(layer_idx, []).append(_c)
+                _v = segment_blocked_cells_array(seg.start_x, seg.start_y,
                                                  seg.end_x, seg.end_y,
-                                                 expansion_mm, coord.grid_step)
-                if len(_c):
-                    _cells_by_layer.setdefault(layer_idx, []).append(_c)
-            _v = segment_blocked_cells_array(seg.start_x, seg.start_y,
-                                             seg.end_x, seg.end_y,
-                                             via_block_mm, coord.grid_step)
-            if len(_v):
-                _via_arrs.append(_v)
-            # #568 small-map mirror (see _rung_small_armed): same via capsule.
-            if len(_v) and _rung_small_armed():
-                _small_arrs.append(_v)
-    for _li, _arrs in sorted(_cells_by_layer.items()):
-        _call = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
-        _rows = np.empty((len(_call), 3), dtype=np.int32)
-        _rows[:, :2] = _call
-        _rows[:, 2] = _li
-        obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
-    if _via_arrs:
-        _vall = np.concatenate(_via_arrs) if len(_via_arrs) > 1 else _via_arrs[0]
-        obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vall.astype(np.int32)))
-    if _small_arrs:
-        _sall = (np.concatenate(_small_arrs) if len(_small_arrs) > 1
-                 else _small_arrs[0])
-        obstacles.add_blocked_vias_small_batch(np.asarray(_sall, dtype=np.int32))
+                                                 via_block_mm, coord.grid_step)
+                if len(_v):
+                    _via_arrs.append(_v)
+                if len(_v) and _rung_small_armed():
+                    _small_arrs.append(_v)
+        for _li, _arrs in sorted(_cells_by_layer.items()):
+            _call = np.concatenate(_arrs) if len(_arrs) > 1 else _arrs[0]
+            _rows = np.empty((len(_call), 3), dtype=np.int32)
+            _rows[:, :2] = _call
+            _rows[:, 2] = _li
+            obstacles.add_blocked_cells_batch(np.ascontiguousarray(_rows))
+        if _via_arrs:
+            _vall = np.concatenate(_via_arrs) if len(_via_arrs) > 1 else _via_arrs[0]
+            obstacles.add_blocked_vias_batch(np.ascontiguousarray(_vall.astype(np.int32)))
+        if _small_arrs:
+            _sall = (np.concatenate(_small_arrs) if len(_small_arrs) > 1
+                     else _small_arrs[0])
+            obstacles.add_blocked_vias_small_batch(np.asarray(_sall, dtype=np.int32))
     # #530 per-net rungs, at each rung's OWN via (#1226; see add_vias_list).
     if segments:
         _stamp_rungs_at_own_via(obstacles, config, lambda s, c: add_segments_list_as_obstacles(
@@ -6153,46 +6251,91 @@ def remove_segments_list_from_obstacles(obstacles: GridObstacleMap, segments: li
     vias_to_remove = []   # (gx, gy) tuples
 
     # Remove segments - use actual segment width and layer-specific track width (same as add function)
-    for seg in segments:
-        layer_idx = layer_map.get(seg.layer)
-        if layer_idx is None:
-            continue
+    _use_direct_rm = (
+        hasattr(obstacles, 'remove_plane_seg_capsules_layer_direct')
+        and hasattr(obstacles, 'remove_plane_seg_capsules_via_direct')
+        and hasattr(obstacles, 'remove_plane_seg_capsules_via_rung_direct')
+    )
+    _direct_rm_done = False
+    if _use_direct_rm:
+        from routing_utils import _is_f64_capsule_args
+        _isfin = math.isfinite
+        _step = coord.grid_step
+        _direct_ok = _is_f64_capsule_args(_step) and _isfin(_step) and _step > 0.0
+        _rm_cells_xyr: Dict[int, list] = {}
+        _rm_vias_xyr: list = []
+        _small_armed_rm = _rung_small_armed()
+        if _direct_ok:
+            for seg in segments:
+                layer_idx = layer_map.get(seg.layer)
+                if layer_idx is None:
+                    continue
+                reserve_width = config.route_reserve_width(seg.layer)
+                seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+                seg_clearance = config.layer_clearance(
+                    seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
+                trk_clearance = config.track_obstacle_clearance(
+                    getattr(seg, 'net_id', 0), seg_clearance)
+                expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+                via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
+                sx1, sy1, sx2, sy2 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
+                if not (_is_f64_capsule_args(sx1, sy1, sx2, sy2, expansion_mm, via_block_mm)
+                        and _isfin(sx1) and _isfin(sy1) and _isfin(sx2) and _isfin(sy2)
+                        and _isfin(expansion_mm) and _isfin(via_block_mm)):
+                    _direct_ok = False
+                    break
+                _rm_cells_xyr.setdefault(layer_idx, []).append(
+                    (sx1, sy1, sx2, sy2, expansion_mm)
+                )
+                _rm_vias_xyr.append(
+                    (sx1, sy1, sx2, sy2, via_block_mm)
+                )
+        if _direct_ok:
+            for _li, _xyrs in sorted(_rm_cells_xyr.items()):
+                obstacles.remove_plane_seg_capsules_layer_direct(
+                    _xyrs, _step, GRID_TIE_EPS, _li
+                )
+            if _rm_vias_xyr:
+                obstacles.remove_plane_seg_capsules_via_direct(
+                    _rm_vias_xyr, _step, GRID_TIE_EPS
+                )
+                if _small_armed_rm:
+                    obstacles.remove_plane_seg_capsules_via_rung_direct(
+                        1, _rm_vias_xyr, _step, GRID_TIE_EPS
+                    )
+            _direct_rm_done = True
+    if not _direct_rm_done:
+        for seg in segments:
+            layer_idx = layer_map.get(seg.layer)
+            if layer_idx is None:
+                continue
+            reserve_width = config.route_reserve_width(seg.layer)
+            seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
+            seg_clearance = config.layer_clearance(
+                seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
+            trk_clearance = config.track_obstacle_clearance(
+                getattr(seg, 'net_id', 0), seg_clearance)
+            expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
+            via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
 
-        # Must match the ADD shape exactly (same capsule from the true float
-        # segment, same per-net cross-class clearance, same #156 reserve width)
-        # or the Rust ref-counts desync on rip-up.
-        reserve_width = config.route_reserve_width(seg.layer)
-        seg_width = seg.width if hasattr(seg, 'width') and seg.width > 0 else config.get_track_width(seg.layer)
-        seg_clearance = config.layer_clearance(  # #498: layer rule replaces
-            seg.layer, config.obstacle_clearance(getattr(seg, 'net_id', 0)))
-        # Identical track-rule raise to the ADD twin, or ref-counts desync.
-        trk_clearance = config.track_obstacle_clearance(
-            getattr(seg, 'net_id', 0), seg_clearance)
-        expansion_mm = reserve_width / 2 + seg_width / 2 + trk_clearance + extra_clearance
-        via_block_mm = config.via_size / 2 + seg_width / 2 + seg_clearance
+            cell_arr = segment_blocked_cells_array(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y, expansion_mm, coord.grid_step)
+            if len(cell_arr):
+                cells_to_remove.append(np.column_stack(
+                    [cell_arr.astype(np.int32),
+                     np.full(len(cell_arr), layer_idx, dtype=np.int32)]))
+            via_arr = segment_blocked_cells_array(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y, via_block_mm, coord.grid_step)
+            if len(via_arr):
+                vias_to_remove.append(via_arr.astype(np.int32))
 
-        # Sweep item 2 (#625 follow-up): the arrays already exist -- stack a
-        # layer column instead of per-row int() tuple appends (this runs on
-        # EVERY rip/restore; the batch rows are the identical multiset).
-        cell_arr = segment_blocked_cells_array(
-            seg.start_x, seg.start_y, seg.end_x, seg.end_y, expansion_mm, coord.grid_step)
-        if len(cell_arr):
-            cells_to_remove.append(np.column_stack(
-                [cell_arr.astype(np.int32),
-                 np.full(len(cell_arr), layer_idx, dtype=np.int32)]))
-        via_arr = segment_blocked_cells_array(
-            seg.start_x, seg.start_y, seg.end_x, seg.end_y, via_block_mm, coord.grid_step)
-        if len(via_arr):
-            vias_to_remove.append(via_arr.astype(np.int32))
-
-    # Batch remove cells and vias
-    if cells_to_remove:
-        obstacles.remove_blocked_cells_batch(np.concatenate(cells_to_remove))
-    if vias_to_remove:
-        vias_array = np.concatenate(vias_to_remove)
-        obstacles.remove_blocked_vias_batch(vias_array)
-        if _rung_small_armed():  # #568: mirror of the add-side small stamp
-            obstacles.remove_blocked_vias_small_batch(vias_array)
+        if cells_to_remove:
+            obstacles.remove_blocked_cells_batch(np.concatenate(cells_to_remove))
+        if vias_to_remove:
+            vias_array = np.concatenate(vias_to_remove)
+            obstacles.remove_blocked_vias_batch(vias_array)
+            if _rung_small_armed():
+                obstacles.remove_blocked_vias_small_batch(vias_array)
     # #530 per-net rungs: the rows the ADD twin stamped at each rung's own via
     # (#1226), derived from the add itself so both sides agree by construction.
     if segments:

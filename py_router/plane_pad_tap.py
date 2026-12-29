@@ -914,6 +914,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_cache', '_wt4_ref_dyn_poured_cache',
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
+                   '_prc_pad_grid_cache',
                    '_si_net_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
@@ -1793,6 +1794,7 @@ def _same_net_copper_targets(pad, pad_layer, net_id, local, pcb_data, config,
                   and (plane_oracle is None or plane_oracle.zone_on_plane(z))]
     if zone_polys:
         from plane_region_connector import _real_fill_point
+        from plane_fill_model import _pin_pfm_copper_grid
         track_half = config.track_width / 2
         pad_reach = max(pad.size_x, pad.size_y) / 2
         step = max(config.grid_step, 0.1)
@@ -1800,18 +1802,19 @@ def _same_net_copper_targets(pad, pad_layer, net_id, local, pcb_data, config,
                   if hasattr(config, 'pair_clearance')
                   else config.layer_clearance(pad_layer, config.clearance))
         r = pad_reach + _t_clr + track_half
-        while r <= radius:
-            ring = []
-            for k in range(16):
-                ang = 2 * math.pi * k / 16
-                tx, ty = px + r * math.cos(ang), py + r * math.sin(ang)
-                if _real_fill_point((tx, ty), net_id, pcb_data, zone_polys,
-                                    pad_layer, track_half, npth_track_half=track_half):
-                    ring.append((math.hypot(tx - px, ty - py), (tx, ty)))
-            if ring:                       # nearest fill ring found -- stop here
-                targets.extend(ring)
-                break
-            r += step
+        with _pin_pfm_copper_grid(pcb_data):
+            while r <= radius:
+                ring = []
+                for k in range(16):
+                    ang = 2 * math.pi * k / 16
+                    tx, ty = px + r * math.cos(ang), py + r * math.sin(ang)
+                    if _real_fill_point((tx, ty), net_id, pcb_data, zone_polys,
+                                        pad_layer, track_half, npth_track_half=track_half):
+                        ring.append((math.hypot(tx - px, ty - py), (tx, ty)))
+                if ring:                       # nearest fill ring found -- stop here
+                    targets.extend(ring)
+                    break
+                r += step
 
     targets.sort(key=lambda t: t[0])
     return [pos for _d, pos in targets[:24]]

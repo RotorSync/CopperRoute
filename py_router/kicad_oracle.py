@@ -1543,45 +1543,47 @@ def widen_link_legs(route_points, used_width, pcb_data, net_id, config,
     into ``_WIDEN_PIECE_MM`` pieces and each is judged with its own end caps.
     Both tiers emit through it."""
     from plane_region_connector import wide_route_clear
+    from plane_fill_model import _pin_pfm_copper_grid
     from single_ended_routing import _WIDEN_PIECE_MM
     piece = piece_mm or _WIDEN_PIECE_MM
     bec = getattr(config, 'board_edge_clearance', 0.0)
     out = []
-    for k in range(len(route_points) - 1):
-        x1, y1, l1 = route_points[k]
-        x2, y2, l2 = route_points[k + 1]
-        if l1 != l2 or (abs(x1 - x2) < 1e-9 and abs(y1 - y2) < 1e-9):
-            continue
-        try:
-            want = float(config.get_net_track_width(net_id, l1))
-        except Exception:                                   # noqa: BLE001
-            want = used_width
-        if want <= used_width + 1e-9:
-            out.append((x1, y1, x2, y2, l1, used_width))
-            continue
+    with _pin_pfm_copper_grid(pcb_data):
+        for k in range(len(route_points) - 1):
+            x1, y1, l1 = route_points[k]
+            x2, y2, l2 = route_points[k + 1]
+            if l1 != l2 or (abs(x1 - x2) < 1e-9 and abs(y1 - y2) < 1e-9):
+                continue
+            try:
+                want = float(config.get_net_track_width(net_id, l1))
+            except Exception:                                   # noqa: BLE001
+                want = used_width
+            if want <= used_width + 1e-9:
+                out.append((x1, y1, x2, y2, l1, used_width))
+                continue
 
-        def _ok(a, b, _l=l1, _w=want):
-            return wide_route_clear([(a[0], a[1], _l), (b[0], b[1], _l)], _w,
-                                    pcb_data, net_id, config,
-                                    board_edge_clearance=bec)
-        if _ok((x1, y1), (x2, y2)):
-            out.append((x1, y1, x2, y2, l1, want))
-            continue
-        n = int(math.ceil(math.hypot(x2 - x1, y2 - y1) / piece))
-        if n <= 1:
-            out.append((x1, y1, x2, y2, l1, used_width))
-            continue
-        pts = [(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n) for i in range(n)]
-        pts.append((x2, y2))
-        flags = [_ok(pts[i], pts[i + 1]) for i in range(n)]
-        i = 0
-        while i < n:
-            j = i
-            while j < n and flags[j] == flags[i]:
-                j += 1
-            out.append((pts[i][0], pts[i][1], pts[j][0], pts[j][1], l1,
-                        want if flags[i] else used_width))
-            i = j
+            def _ok(a, b, _l=l1, _w=want):
+                return wide_route_clear([(a[0], a[1], _l), (b[0], b[1], _l)], _w,
+                                        pcb_data, net_id, config,
+                                        board_edge_clearance=bec)
+            if _ok((x1, y1), (x2, y2)):
+                out.append((x1, y1, x2, y2, l1, want))
+                continue
+            n = int(math.ceil(math.hypot(x2 - x1, y2 - y1) / piece))
+            if n <= 1:
+                out.append((x1, y1, x2, y2, l1, used_width))
+                continue
+            pts = [(x1 + (x2 - x1) * i / n, y1 + (y2 - y1) * i / n) for i in range(n)]
+            pts.append((x2, y2))
+            flags = [_ok(pts[i], pts[i + 1]) for i in range(n)]
+            i = 0
+            while i < n:
+                j = i
+                while j < n and flags[j] == flags[i]:
+                    j += 1
+                out.append((pts[i][0], pts[i][1], pts[j][0], pts[j][1], l1,
+                            want if flags[i] else used_width))
+                i = j
     return out
 
 
@@ -1595,15 +1597,17 @@ def emitted_copper_clear(route_points, extra_conn, width, pcb_data, net_id,
     the NOMINAL width, where there is no lower rung left to fall back to.
     """
     from plane_region_connector import wide_route_clear
+    from plane_fill_model import _pin_pfm_copper_grid
     bec = getattr(config, 'board_edge_clearance', 0.0)
-    if not wide_route_clear(route_points, width, pcb_data, net_id, config,
-                            board_edge_clearance=bec):
-        return False
-    for (p1, p2, layer) in (extra_conn or []):
-        if not wide_route_clear([(p1[0], p1[1], layer), (p2[0], p2[1], layer)],
-                                width, pcb_data, net_id, config,
+    with _pin_pfm_copper_grid(pcb_data):
+        if not wide_route_clear(route_points, width, pcb_data, net_id, config,
                                 board_edge_clearance=bec):
             return False
+        for (p1, p2, layer) in (extra_conn or []):
+            if not wide_route_clear([(p1[0], p1[1], layer), (p2[0], p2[1], layer)],
+                                    width, pcb_data, net_id, config,
+                                    board_edge_clearance=bec):
+                return False
     return True
 
 

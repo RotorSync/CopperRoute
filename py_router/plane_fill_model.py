@@ -1898,7 +1898,7 @@ def _pin_pfm_copper_grid(pcb_data):
     if _d is None or _d.get('_pfm_digest_pin') is not None:
         yield
         return
-    token = [None, None]  # [0]=(base_sig, grid_res), [1]=(base_sig, copper_digest)
+    token = [None, None, None]  # [0]=(base_sig, grid_res), [1]=(base_sig, copper_digest), [2]=(pbn_sig, pad_grid_res)
     _d['_pfm_digest_pin'] = token
     try:
         yield
@@ -2024,7 +2024,7 @@ def _get_pfm_copper_grid(pcb_data):
         max_sr = 0.0
         max_vr = 0.0
         for idx, s in enumerate(segs):
-            sr = (s.width or 0.0) * 0.5
+            sr = max(0.0, (s.width or 0.0) * 0.5)
             if sr > max_sr:
                 max_sr = sr
             x1, x2 = s.start_x, s.end_x
@@ -2037,7 +2037,7 @@ def _get_pfm_copper_grid(pcb_data):
                 for cy in range(_floor((sy0 - sr) * inv), _floor((sy1 + sr) * inv) + 1):
                     seg_grid.setdefault((sl, cx, cy), []).append(rec)
         for idx, v in enumerate(vias):
-            vr = max(v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5
+            vr = max(0.0, v.size or 0.0, getattr(v, 'drill', 0.0) or 0.0) * 0.5
             if vr > max_vr:
                 max_vr = vr
             vx, vy = v.x, v.y
