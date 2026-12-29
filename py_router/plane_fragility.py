@@ -406,6 +406,7 @@ class FragilityField:
             if wx1 > ux1: ux1 = wx1
             if wy1 > uy1: uy1 = wy1
         dirty_nets = set()
+        dirty_net_layers = set()
         if targets:
             marg = self.carve_r_mm + 1.0
             umx0, umx1 = ux0 - marg, ux1 + marg
@@ -433,18 +434,41 @@ class FragilityField:
                                                  wi0 - ci0:wi1 - ci0]
                 self._regen_rows(st)
                 dirty_nets.add(st.net_id)
+                dirty_net_layers.add((st.net_id, st.layer))
         if dirty_nets:
-            self.publish(dirty_nets=dirty_nets)
+            self.publish(dirty_nets=dirty_nets, dirty_net_layers=dirty_net_layers)
             self.refreshes += 1
         self.refresh_s += _time.perf_counter() - t0
 
-    def publish(self, dirty_nets=None):
-        by_net: Dict[int, list] = {}
+    def publish(self, dirty_nets=None, dirty_net_layers=None):
+        layer_cache = getattr(self, '_layer_dedup_cache', None)
+        if layer_cache is None:
+            layer_cache = self._layer_dedup_cache = {}
+        by_net_layer: Dict[tuple, list] = {}
         for st in self.states:
             if st.rows is not None:
-                by_net.setdefault(st.net_id, []).append(st.rows)
-        self._published = _publish_by_net(self.cache, by_net, self._published,
-                                          dirty_nets=dirty_nets)
+                by_net_layer.setdefault((st.net_id, st.layer), []).append(st.rows)
+        for lk in list(layer_cache.keys()):
+            if lk not in by_net_layer:
+                layer_cache.pop(lk, None)
+        by_net_parts: Dict[int, list] = {}
+        for (nid, lyr), rlist in by_net_layer.items():
+            if (dirty_net_layers is None or (nid, lyr) in dirty_net_layers
+                    or (nid, lyr) not in layer_cache):
+                if len(rlist) == 1:
+                    layer_cache[(nid, lyr)] = rlist[0]
+                else:
+                    layer_cache[(nid, lyr)] = _dedup_max(np.vstack(rlist))
+            by_net_parts.setdefault(nid, []).append(layer_cache[(nid, lyr)])
+        keys = set()
+        for nid, parts in by_net_parts.items():
+            key = fragility_cache_key(nid)
+            if dirty_nets is None or nid in dirty_nets or key not in self.cache:
+                self.cache[key] = parts[0] if len(parts) == 1 else np.vstack(parts)
+            keys.add(key)
+        for key in set(self._published) - keys:
+            self.cache.pop(key, None)
+        self._published = keys
 
 
 def carve_in_memory_copper(config, pcb_data) -> None:

@@ -419,7 +419,7 @@ def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
     pad_sig = tuple(
         (nid, tuple(
             (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
-             getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
+             getattr(pad, 'drill', 0.0), getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
             for pad in pads_by_net.get(nid, ())
         ))
         for nid in sorted(other_nids)
@@ -779,7 +779,7 @@ def _rasterize_domain_masks(
     w_pad_sig = tuple(
         (nid, tuple(
             (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
-             getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
+             getattr(pad, 'drill', 0.0), getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
             for pad in pads_by_net_w.get(nid, ())
         ))
         for nid in sorted(other_nids)
@@ -1234,23 +1234,34 @@ def _rasterize_domain_halo(
 
 
 def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
-    """Exact, collision-free copper + pad signature for `other_nids` (covers
-    segment endpoints, layer, width, net_id, via position/size, pad geometry,
-    and `_copper_epoch`)."""
-    seg_sig = tuple(
-        (s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
-        for s in (getattr(pcb_data, 'segments', None) or ())
-        if s.net_id in other_nids
-    )
-    via_sig = tuple(
-        (v.net_id, v.x, v.y, v.size)
-        for v in (getattr(pcb_data, 'vias', None) or ())
-        if v.net_id in other_nids
-    )
+    """Exact domain-scoped copper + pad + zone signature for `other_nids` only
+    (does NOT depend on global `_copper_epoch`, so routing unrelated nets never
+    invalidates another domain's isolation-moat cache)."""
+    segs = getattr(pcb_data, 'segments', None) or ()
+    vias = getattr(pcb_data, 'vias', None) or ()
+    try:
+        from grid_router import fast_domain_copper_digest as _fdcd
+    except Exception:
+        _fdcd = None
+    _d = _fdcd(segs, vias, other_nids) if _fdcd is not None else None
+    if _d is not None:
+        copper_sig = _d
+    else:
+        seg_sig = tuple(
+            (s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+            for s in segs
+            if s.net_id in other_nids
+        )
+        via_sig = tuple(
+            (v.net_id, v.x, v.y, v.size)
+            for v in vias
+            if v.net_id in other_nids
+        )
+        copper_sig = (seg_sig, via_sig)
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
     pad_sig = tuple(
         (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y,
-                     getattr(p, 'pad_type', ''), tuple(p.layers or ()))
+                     getattr(p, 'drill', 0.0), getattr(p, 'pad_type', ''), tuple(p.layers or ()))
                     for p in pads_by_net[nid]))
         for nid in sorted(other_nids)
         if pads_by_net.get(nid)
@@ -1260,7 +1271,71 @@ def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
         for z in (getattr(pcb_data, 'zones', None) or ())
         if getattr(z, 'net_id', None) in other_nids
     )
-    return (getattr(pcb_data, '_copper_epoch', 0), seg_sig, via_sig, pad_sig, zone_sig)
+    return (copper_sig, pad_sig, zone_sig)
+
+
+def _pw_slice_spans_to_clip(c_spans: np.ndarray, v_spans: np.ndarray, clip, step: float):
+    from routing_config import GridCoord
+    coord = GridCoord(step)
+    gx_lo, gy_lo = coord.to_grid(clip[0], clip[1])
+    gx_hi, gy_hi = coord.to_grid(clip[2], clip[3])
+    if len(c_spans):
+        mx = (c_spans[:, 0] >= gx_lo) & (c_spans[:, 0] <= gx_hi)
+        sub = c_spans[mx]
+        if len(sub):
+            lo = np.maximum(sub[:, 1], gy_lo)
+            hi = np.minimum(sub[:, 2], gy_hi)
+            ok = lo <= hi
+            if ok.any():
+                c_out = sub[ok].copy()
+                c_out[:, 1] = lo[ok]
+                c_out[:, 2] = hi[ok]
+            else:
+                c_out = np.empty((0, 4), dtype=np.int32)
+        else:
+            c_out = np.empty((0, 4), dtype=np.int32)
+    else:
+        c_out = c_spans
+    if len(v_spans):
+        mx = (v_spans[:, 0] >= gx_lo) & (v_spans[:, 0] <= gx_hi)
+        sub = v_spans[mx]
+        if len(sub):
+            lo = np.maximum(sub[:, 1], gy_lo)
+            hi = np.minimum(sub[:, 2], gy_hi)
+            ok = lo <= hi
+            if ok.any():
+                v_out = sub[ok].copy()
+                v_out[:, 1] = lo[ok]
+                v_out[:, 2] = hi[ok]
+            else:
+                v_out = np.empty((0, 3), dtype=np.int32)
+        else:
+            v_out = np.empty((0, 3), dtype=np.int32)
+    else:
+        v_out = v_spans
+    return c_out, v_out
+
+
+def _local_parent_unmodified(pcb_data):
+    parent = getattr(pcb_data, '_parent_pcb_data', None)
+    if parent is None:
+        return None
+    if getattr(parent, '_pairwise_clearances', None) is not getattr(pcb_data, '_pairwise_clearances', None):
+        return None
+    loc_segs = getattr(pcb_data, 'segments', None)
+    loc_vias = getattr(pcb_data, 'vias', None)
+    if (id(loc_segs) == getattr(pcb_data, '_window_seg_list_id', None)
+            and id(loc_vias) == getattr(pcb_data, '_window_via_list_id', None)
+            and len(loc_segs or ()) == getattr(pcb_data, '_window_orig_seg_len', -1)
+            and len(loc_vias or ()) == getattr(pcb_data, '_window_orig_via_len', -1)
+            and tuple(id(s) for s in (loc_segs or ())) == getattr(pcb_data, '_window_seg_ids', None)
+            and tuple(id(v) for v in (loc_vias or ())) == getattr(pcb_data, '_window_via_ids', None)
+            and id(getattr(pcb_data, 'pads_by_net', None)) == getattr(pcb_data, '_window_pads_net_id', None)
+            and id(getattr(pcb_data, 'zones', None)) == getattr(pcb_data, '_window_zones_id', None)
+            and getattr(pcb_data, '_window_parent_epoch', None) == getattr(parent, '_copper_epoch', 0)
+            and getattr(pcb_data, '_copper_epoch', 0) == getattr(parent, '_copper_epoch', 0)):
+        return parent
+    return None
 
 
 def _cells_for(pcb_data, net_ids: Iterable[int], config,
@@ -1348,9 +1423,41 @@ def _spans_for(pcb_data, net_ids: Iterable[int], config,
                config.grid_step, config.track_width, config.via_size,
                round(extra_clearance, 5), tracks, vias, clip, sig)
         hit = scache.get(key)
+        if hit is None and clip is not None:
+            # Fast path: slice spans directly from an enclosing cached span entry
+            # on own cache or unmodified parent board (same grid_step & geometry),
+            # skipping both _rasterize_domain_masks and mask2d_to_vertical_spans_rs.
+            _pw_parent = _local_parent_unmodified(pcb_data)
+            _p_sig_sp = None
+            _sp_prefix = ('single', other_nids, req_clr, active_layers, tuple(layers),
+                          config.grid_step, config.track_width, config.via_size,
+                          round(extra_clearance, 5), tracks, vias)
+            _search_s = [(scache, sig)]
+            if _pw_parent is not None:
+                _psc = _pw_parent.__dict__.get('_pairwise_clearance_spans')
+                if _psc:
+                    _p_sig_sp = _domain_copper_sig(_pw_parent, other_nids)
+                    _search_s.append((_psc, _p_sig_sp))
+            for _sc_d, _want_sig in _search_s:
+                _sh_map = _sc_d.get('_shelled_keys')
+                for k_ex, val_ex in _sc_d.items():
+                    if (isinstance(k_ex, tuple) and len(k_ex) == 13
+                            and k_ex[:11] == _sp_prefix
+                            and k_ex[12] == _want_sig
+                            and _pw_clip_encloses(k_ex[11], clip)):
+                        # H1: do NOT slice spans that had shell_wall=5 applied
+                        # (hollow interior would under-block interior local windows);
+                        # fall through to _crop_masks_to_clip on the solid 2D mask instead.
+                        if _sh_map and k_ex in _sh_map:
+                            continue
+                        hit = _pw_slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
+                        scache[key] = hit
+                        break
+                if hit is not None:
+                    break
         if hit is None:
-            for k in [k for k in scache if k[0] == 'single' and k[1] == other_nids and k[2] == req_clr and k[-1] != sig]:
-                scache.pop(k, None)
+            for k in [k for k in scache if isinstance(k, tuple) and k[0] == 'single' and k[1] == other_nids and k[2] == req_clr and k[-1] != sig]:
+                scache.pop(k, None); (scache.get('_shelled_keys') or set()).discard(k)
             gx0, gy0, t_masks, v_mask = _rasterize_domain_masks(
                 pcb_data, other_nids, req_clr, active_layers, config, layers,
                 tracks=tracks, vias=vias, extra_clearance=extra_clearance, sig=sig)
@@ -1359,6 +1466,9 @@ def _spans_for(pcb_data, net_ids: Iterable[int], config,
             else:
                 span_memo = pcb_data.__dict__.setdefault('_pairwise_mask_span_memo', {})
                 hit = _extract_spans_from_masks(t_masks, v_mask, gx0, gy0, tracks=tracks, vias=vias, span_memo=span_memo)
+                _any_shelled = tracks and any(int(m.sum()) > 40_000 for m in t_masks.values())
+                if _any_shelled:
+                    scache.setdefault('_shelled_keys', set()).add(key)
             scache[key] = hit
         if len(hit[0]):
             t_all.append(hit[0])
@@ -1368,8 +1478,8 @@ def _spans_for(pcb_data, net_ids: Iterable[int], config,
     t_out = np.vstack(t_all) if len(t_all) > 1 else (t_all[0] if t_all else np.empty((0, 4), dtype=np.int32))
     v_out = np.vstack(v_all) if len(v_all) > 1 else (v_all[0] if v_all else np.empty((0, 3), dtype=np.int32))
     if len(scache) > 64:
-        for k in [k for k in scache if k[0] == 'merged']:
-            scache.pop(k, None)
+        for k in [k for k in scache if isinstance(k, tuple) and k[0] == 'merged']:
+            scache.pop(k, None); (scache.get('_shelled_keys') or set()).discard(k)
     scache[merged_key] = (t_out, v_out)
     return t_out, v_out
 

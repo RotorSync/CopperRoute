@@ -137,6 +137,7 @@ def find_route_blocker_from_frontier(
 
     # Count how many blocked cells each net is responsible for (including protected)
     net_block_count: Dict[int, int] = {}
+    net_first_rank: Dict[int, tuple] = {}
 
     # Check segments
     # expansion = existing_track_half + clearance + routing_track_half. Size the
@@ -144,73 +145,100 @@ def find_route_blocker_from_frontier(
     # is responsible for more blocked cells than the default width implies), so
     # the rip-up heuristic attributes blockage to the right net. Mirrors #172.
     routing_half = config.track_width / 2
+    step = config.grid_step
+    from plane_fill_model import _get_pfm_copper_grid, _PFM_GRID_CELL
+    import math as _pbd_math
+    seg_grid, via_grid, max_sr, max_vr = _get_pfm_copper_grid(pcb_data)
+    _inv_cell = 1.0 / _PFM_GRID_CELL
+    _floor = _pbd_math.floor
+    _max_seg_pad = max(max_sr, routing_half) + config.clearance + routing_half + 2.0 * step
+    _max_via_pad = max(max_vr, config.via_size * 0.5) + config.clearance + routing_half + 2.0 * step
+    _fx0 = bb_min_x * step
+    _fx1 = bb_max_x * step
+    _fy0 = bb_min_y * step
+    _fy1 = bb_max_y * step
 
-    for seg in pcb_data.segments:
-        if seg.net_id == exclude_net_id:
-            continue
+    if seg_grid:
+        _all_seg_layers = {k[0] for k in seg_grid.keys()}
+        _sx0_c = _floor((_fx0 - _max_seg_pad) * _inv_cell)
+        _sx1_c = _floor((_fx1 + _max_seg_pad) * _inv_cell)
+        _sy0_c = _floor((_fy0 - _max_seg_pad) * _inv_cell)
+        _sy1_c = _floor((_fy1 + _max_seg_pad) * _inv_cell)
+        _seen_seg_idx = set()
+        for _sl in _all_seg_layers:
+            for _cx in range(_sx0_c, _sx1_c + 1):
+                for _cy in range(_sy0_c, _sy1_c + 1):
+                    _bucket = seg_grid.get((_sl, _cx, _cy))
+                    if not _bucket:
+                        continue
+                    for _sidx, seg, snid, _sbx0, _sbx1, _sby0, _sby1, _sr0 in _bucket:
+                        if snid == exclude_net_id or _sidx in _seen_seg_idx:
+                            continue
+                        _seen_seg_idx.add(_sidx)
+                        layer_idx = 0
+                        seg_half = (seg.width if getattr(seg, 'width', 0) and seg.width > 0
+                                    else config.track_width) / 2
+                        expansion_grid = max(1, coord.to_grid_dist(seg_half + config.clearance + routing_half))
+                        gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
+                        gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
+                        if (max(gx1, gx2) + expansion_grid < bb_min_x or
+                                min(gx1, gx2) - expansion_grid > bb_max_x or
+                                max(gy1, gy2) + expansion_grid < bb_min_y or
+                                min(gy1, gy2) - expansion_grid > bb_max_y):
+                            continue
+                        count = 0
+                        for gx, gy in walk_line(gx1, gy1, gx2, gy2):
+                            for ex in range(-expansion_grid, expansion_grid + 1):
+                                for ey in range(-expansion_grid, expansion_grid + 1):
+                                    if (gx + ex, gy + ey, layer_idx) in blocked_set:
+                                        count += 1
+                        if count > 0:
+                            net_block_count[snid] = net_block_count.get(snid, 0) + count
+                            _rk = (0, _sidx)
+                            _prev_rk = net_first_rank.get(snid)
+                            if _prev_rk is None or _rk < _prev_rk:
+                                net_first_rank[snid] = _rk
 
-        # Get layer index (assume single layer routing, layer 0)
-        layer_idx = 0
-
-        seg_half = (seg.width if getattr(seg, 'width', 0) and seg.width > 0
-                    else config.track_width) / 2
-        expansion_grid = max(1, coord.to_grid_dist(seg_half + config.clearance + routing_half))
-
-        # Trace along segment and check for blocked cells
-        gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
-        gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-
-        # Skip segments whose expanded window can't reach the frontier bbox.
-        if (max(gx1, gx2) + expansion_grid < bb_min_x or
-                min(gx1, gx2) - expansion_grid > bb_max_x or
-                max(gy1, gy2) + expansion_grid < bb_min_y or
-                min(gy1, gy2) - expansion_grid > bb_max_y):
-            continue
-
-        count = 0
-        for gx, gy in walk_line(gx1, gy1, gx2, gy2):
-            # Check expansion around this point
-            for ex in range(-expansion_grid, expansion_grid + 1):
-                for ey in range(-expansion_grid, expansion_grid + 1):
-                    cell = (gx + ex, gy + ey, layer_idx)
-                    if cell in blocked_set:
-                        count += 1
-
-        if count > 0:
-            net_block_count[seg.net_id] = net_block_count.get(seg.net_id, 0) + count
-
-    # Check vias - size the keep-out from each via's ACTUAL size (a fanout
-    # via-in-pad is larger than config.via_size), same rationale as the segments.
-    for via in pcb_data.vias:
-        if via.net_id == exclude_net_id:
-            continue
-
-        via_r = (via.size if getattr(via, 'size', 0) and via.size > 0
-                 else config.via_size) / 2
-        via_expansion_grid = max(1, coord.to_grid_dist(via_r + config.track_width / 2 + config.clearance))
-
-        gx, gy = coord.to_grid(via.x, via.y)
-        # Skip vias whose expanded window can't reach the frontier bbox.
-        if (gx + via_expansion_grid < bb_min_x or gx - via_expansion_grid > bb_max_x or
-                gy + via_expansion_grid < bb_min_y or gy - via_expansion_grid > bb_max_y):
-            continue
-        count = 0
-        for ex in range(-via_expansion_grid, via_expansion_grid + 1):
-            for ey in range(-via_expansion_grid, via_expansion_grid + 1):
-                if ex * ex + ey * ey <= via_expansion_grid * via_expansion_grid:
-                    # Vias block all layers, but for single-layer routing check layer 0
-                    cell = (gx + ex, gy + ey, 0)
-                    if cell in blocked_set:
-                        count += 1
-
-        if count > 0:
-            net_block_count[via.net_id] = net_block_count.get(via.net_id, 0) + count
+    if via_grid:
+        _vx0_c = _floor((_fx0 - _max_via_pad) * _inv_cell)
+        _vx1_c = _floor((_fx1 + _max_via_pad) * _inv_cell)
+        _vy0_c = _floor((_fy0 - _max_via_pad) * _inv_cell)
+        _vy1_c = _floor((_fy1 + _max_via_pad) * _inv_cell)
+        _seen_via_idx = set()
+        for _cx in range(_vx0_c, _vx1_c + 1):
+            for _cy in range(_vy0_c, _vy1_c + 1):
+                _bucket = via_grid.get((_cx, _cy))
+                if not _bucket:
+                    continue
+                for _vidx, via, vnid, _vx, _vy, _vr0 in _bucket:
+                    if vnid == exclude_net_id or _vidx in _seen_via_idx:
+                        continue
+                    _seen_via_idx.add(_vidx)
+                    via_r = (via.size if getattr(via, 'size', 0) and via.size > 0
+                             else config.via_size) / 2
+                    via_expansion_grid = max(1, coord.to_grid_dist(via_r + config.track_width / 2 + config.clearance))
+                    gx, gy = coord.to_grid(via.x, via.y)
+                    if (gx + via_expansion_grid < bb_min_x or gx - via_expansion_grid > bb_max_x or
+                            gy + via_expansion_grid < bb_min_y or gy - via_expansion_grid > bb_max_y):
+                        continue
+                    count = 0
+                    for ex in range(-via_expansion_grid, via_expansion_grid + 1):
+                        for ey in range(-via_expansion_grid, via_expansion_grid + 1):
+                            if ex * ex + ey * ey <= via_expansion_grid * via_expansion_grid:
+                                if (gx + ex, gy + ey, 0) in blocked_set:
+                                    count += 1
+                    if count > 0:
+                        net_block_count[vnid] = net_block_count.get(vnid, 0) + count
+                        _rk = (1, _vidx)
+                        _prev_rk = net_first_rank.get(vnid)
+                        if _prev_rk is None or _rk < _prev_rk:
+                            net_first_rank[vnid] = _rk
 
     if not net_block_count:
         return None
 
     # Find top blocker overall (for diagnostics) and top non-protected blocker (for ripping)
-    top_blocker = max(net_block_count.keys(), key=lambda k: net_block_count[k])
+    top_blocker = max(net_block_count.keys(), key=lambda k: (net_block_count[k], -net_first_rank[k][0], -net_first_rank[k][1]))
 
     # Check if top blocker is protected
     if top_blocker in protected:
@@ -221,7 +249,7 @@ def find_route_blocker_from_frontier(
         # Find top non-protected blocker
         non_protected = {k: v for k, v in net_block_count.items() if k not in protected}
         if non_protected:
-            return max(non_protected.keys(), key=lambda k: non_protected[k])
+            return max(non_protected.keys(), key=lambda k: (non_protected[k], -net_first_rank[k][0], -net_first_rank[k][1]))
         return None
 
     return top_blocker

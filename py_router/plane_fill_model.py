@@ -1864,9 +1864,32 @@ def set_board_net_clearances(pcb_data, net_clearances):
 _PFM_GRID_CELL = 4.0
 
 
+import contextlib as _pfm_contextlib
+
+
+@_pfm_contextlib.contextmanager
+def _pin_pfm_copper_grid(pcb_data):
+    """Re-entrant read-only pin for `_get_pfm_copper_grid`: runs a fresh
+    `fast_copper_geom_digest` on the FIRST lookup inside the outermost read-only
+    call (`get_fill_models` / `get_zone_model` / `lookup_zone_model`) and reuses
+    that verified grid for all nested zone/dependency lookups while list identity,
+    lengths, tail, and `_copper_epoch` stay unchanged."""
+    _d = getattr(pcb_data, '__dict__', None)
+    if _d is None or _d.get('_pfm_digest_pin') is not None:
+        yield
+        return
+    token = [None]
+    _d['_pfm_digest_pin'] = token
+    try:
+        yield
+    finally:
+        if _d.get('_pfm_digest_pin') is token:
+            _d.pop('_pfm_digest_pin', None)
+
+
 def _get_pfm_copper_grid(pcb_data):
     """Cached 4mm spatial grid over pcb_data.segments (by layer) and pcb_data.vias,
-    keyed with exact geometry digest when untrusted (mirrors clearance_core)."""
+    always validated with exact geometry digest on top-level calls."""
     segs = pcb_data.segments
     vias = pcb_data.vias
     stail = segs[-1] if segs else None
@@ -1879,6 +1902,10 @@ def _get_pfm_copper_grid(pcb_data):
         (vtail.x, vtail.y, vtail.size, getattr(vtail, 'drill', 0.0),
          vtail.net_id) if vtail is not None else None,
     )
+    _pd = getattr(pcb_data, '__dict__', None)
+    pin = _pd.get('_pfm_digest_pin') if _pd is not None else None
+    if pin is not None and pin[0] is not None and pin[0][0] == base_sig:
+        return pin[0][1]
     cached = getattr(pcb_data, '_pfm_copper_grid_cache', None)
     try:
         from grid_router import fast_copper_geom_digest as _fcgd
@@ -1893,6 +1920,8 @@ def _get_pfm_copper_grid(pcb_data):
             tuple((v.net_id, v.x, v.y, v.size, getattr(v, 'drill', 0.0)) for v in vias),
         )
     if full_sig is not None and cached is not None and cached[2] == full_sig:
+        if pin is not None:
+            pin[0] = (base_sig, cached[1])
         return cached[1]
 
     inv = 1.0 / _PFM_GRID_CELL
@@ -1928,6 +1957,8 @@ def _get_pfm_copper_grid(pcb_data):
         pcb_data._pfm_copper_grid_cache = (base_sig, res, full_sig)
     except Exception:
         pass
+    if pin is not None:
+        pin[0] = (base_sig, res)
     return res
 
 
@@ -2183,10 +2214,11 @@ def get_fill_models(pcb_data, net_id):
     out = {}
     zones = [z for z in (getattr(pcb_data, 'zones', None) or [])
              if z.net_id == net_id and z.polygon]
-    for z in zones:
-        m = _cached_model(pcb_data, z)
-        if m.ok:
-            out.setdefault(z.layer, []).append(m)
+    with _pin_pfm_copper_grid(pcb_data):
+        for z in zones:
+            m = _cached_model(pcb_data, z)
+            if m.ok:
+                out.setdefault(z.layer, []).append(m)
     return out
 
 
@@ -2238,8 +2270,9 @@ def _register_model(pcb_data, zone, model):
 
 def get_zone_model(pcb_data, zone):
     """Cached ZoneFillModel for ONE zone object (see get_fill_models)."""
-    m = _cached_model(pcb_data, zone)
-    _register_model(pcb_data, zone, m)
+    with _pin_pfm_copper_grid(pcb_data):
+        m = _cached_model(pcb_data, zone)
+        _register_model(pcb_data, zone, m)
     return m if m.ok else None
 
 
@@ -2302,5 +2335,6 @@ def lookup_zone_model(zone):
     _MODELS_BY_ZONE_ID.move_to_end(id(zone))
     board = board_ref() if isinstance(board_ref, weakref.ReferenceType) else board_ref
     if board is not None:
-        model = _cached_model(board, zone)
+        with _pin_pfm_copper_grid(board):
+            model = _cached_model(board, zone)
     return model if model.ok else None
