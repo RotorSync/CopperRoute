@@ -680,6 +680,9 @@ class Zone:
     island_area_min: float = 0.0  # mm^2 floor for mode 2 (KiCad file units are mm^2)
     clearance: float = None  # zone fill clearance (connect_pads (clearance X)); None = unknown
     min_thickness: float = None  # minimum fill width; None = unknown
+    connect_pads: str = "thermal"  # thermal | solid | none | thru_hole_only (Issue #30)
+    thermal_gap: float = None  # (thermal_gap X) mm; None = KiCad default (0.5 mm)
+    thermal_bridge_width: float = None  # (thermal_bridge_width X) mm; None = KiCad default
     in_footprint: bool = False  # #478: zone is owned by a footprint (nested in its
     # (footprint ...) block). Points are still BOARD coordinates. Consumers treat it
     # as normal copper/keep-out; plane creation must not replace or abort on it.
@@ -7415,6 +7418,25 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
         zone_clearance_val = float(zcl_match.group(1)) if zcl_match else None
         mth_match = re.search(r'\(min_thickness\s+([\d.]+)\)', zone_header)
         zone_min_th = float(mth_match.group(1)) if mth_match else None
+        # Issue #30: parse thermal-relief pad connection mode and thermal gap/bridge width
+        _cp_match = re.search(
+            r'\(connect_pads(?:\s+([A-Za-z_]+))?[\s()]',
+            zone_header,
+        )
+        _cp_tok = (_cp_match.group(1) or '').lower() if _cp_match else ''
+        if _cp_tok in ('yes', 'solid'):
+            zone_connect_pads = 'solid'
+        elif _cp_tok in ('no', 'none'):
+            zone_connect_pads = 'none'
+        elif _cp_tok in ('thru_hole_only', 'thru_hole_thermals'):
+            zone_connect_pads = 'thru_hole_only'
+        else:
+            zone_connect_pads = 'thermal'
+        _NUM_RE = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
+        _tg_match = re.search(r'\(thermal_gap\s+(' + _NUM_RE + r')\)', zone_header)
+        zone_thermal_gap = float(_tg_match.group(1)) if _tg_match else None
+        _tb_match = re.search(r'\(thermal_bridge_width\s+(' + _NUM_RE + r')\)', zone_header)
+        zone_thermal_bridge = float(_tb_match.group(1)) if _tb_match else None
         # #1164: a teardrop area is (attr (teardrop (type padvia|track_end)))
         # in the header. A pad's own `(teardrops ...)` settings never reach a
         # zone block.
@@ -7477,6 +7499,9 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
                 island_area_min=island_area_min,
                 clearance=zone_clearance_val,
                 min_thickness=zone_min_th,
+                connect_pads=zone_connect_pads,
+                thermal_gap=zone_thermal_gap,
+                thermal_bridge_width=zone_thermal_bridge,
                 in_footprint=in_footprint,
                 teardrop=is_teardrop,
                 holes=holes,
@@ -10412,6 +10437,33 @@ def _extract_zones_from_pcbnew(board, to_mm, get_layer_name):
                 _mth = to_mm(zone.GetMinThickness())
             except Exception:
                 _mth = None
+            try:
+                import pcbnew as _pcbnew_z
+                _zconn = zone.GetPadConnection()
+                if _zconn == getattr(_pcbnew_z, 'ZONE_CONNECTION_FULL', 2):
+                    _z_connect_pads = 'solid'
+                elif _zconn == getattr(_pcbnew_z, 'ZONE_CONNECTION_NONE', 0):
+                    _z_connect_pads = 'none'
+                elif _zconn == getattr(_pcbnew_z, 'ZONE_CONNECTION_THT_THERMAL', 3):
+                    _z_connect_pads = 'thru_hole_only'
+                elif _zconn == getattr(_pcbnew_z, 'ZONE_CONNECTION_INHERITED', -1):
+                    _z_connect_pads = 'thermal'
+                else:
+                    _z_connect_pads = 'thermal'
+            except Exception:
+                _z_connect_pads = 'thermal'
+            try:
+                _z_tgap = to_mm(zone.GetThermalReliefGap())
+            except Exception:
+                _z_tgap = None
+            _z_tbr = None
+            for _tb_meth in ('GetThermalReliefSpokeWidth', 'GetThermalReliefCopperBridge'):
+                if hasattr(zone, _tb_meth):
+                    try:
+                        _z_tbr = to_mm(getattr(zone, _tb_meth)())
+                        break
+                    except Exception:
+                        pass
             # #1164: the text parser's (attr (teardrop ...)); pcbnew 8+.
             try:
                 _td = bool(zone.IsTeardropArea())
@@ -10437,6 +10489,9 @@ def _extract_zones_from_pcbnew(board, to_mm, get_layer_name):
                     island_area_min=island_area_min,
                     clearance=_zcl,
                     min_thickness=_mth,
+                    connect_pads=_z_connect_pads,
+                    thermal_gap=_z_tgap,
+                    thermal_bridge_width=_z_tbr,
                     in_footprint=_in_fp,
                     teardrop=_td,
                     holes=holes,

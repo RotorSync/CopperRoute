@@ -362,7 +362,7 @@ class FragilityField:
     _disc_cache: Dict[int, np.ndarray] = {}
 
     def __init__(self, states, coord, depth, cell_cost, carve_r_mm, cache,
-                 num_layers: int = None):
+                 num_layers: int = None, static_rows_by_net: Dict[int, np.ndarray] = None):
         self.states = states
         self.coord = coord
         self.depth = depth
@@ -371,8 +371,22 @@ class FragilityField:
         self.cache = cache
         self.refreshes = 0
         self.refresh_s = 0.0
-        self._published = {fragility_cache_key(st.net_id) for st in states}
+        self._static_rows_by_net = {}
+        self._static_fields_by_net = {}
+        if static_rows_by_net:
+            for _snid, _sarr in static_rows_by_net.items():
+                if _sarr is not None and len(_sarr) > 0:
+                    _ca = np.ascontiguousarray(_sarr, dtype=np.int32)
+                    _ca.flags.writeable = False
+                    self._static_rows_by_net[_snid] = _ca
+        self._published = (
+            {fragility_cache_key(st.net_id) for st in states}
+            | {fragility_cache_key(nid) for nid in self._static_rows_by_net}
+        )
         max_li = max((int(st.li) for st in states), default=-1)
+        for _sarr in self._static_rows_by_net.values():
+            if len(_sarr):
+                max_li = max(max_li, int(_sarr[:, 0].max()))
         self._num_layers = max(int(num_layers) if num_layers is not None else 0, max_li + 1)
         self._use_rust_fields = (
             _PF_ProximityField is not None
@@ -389,9 +403,9 @@ class FragilityField:
         )
         self._field_ver = 0
         self._state_fields = None
-        if self._use_rust_fields and states:
+        if self._use_rust_fields and (states or self._static_rows_by_net):
             self._init_rust_fields()
-        elif states:
+        elif states or self._static_rows_by_net:
             self.publish()
 
     def _init_rust_fields(self):
@@ -412,6 +426,11 @@ class FragilityField:
                 )
             st.rows = None
             self._state_fields[id(st)] = f
+        for _snid, _sarr in self._static_rows_by_net.items():
+            sf = _PF_ProximityField(self._num_layers)
+            sf.add_rows_batch(_sarr)
+            if not sf.is_empty():
+                self._static_fields_by_net[_snid] = sf
         self.publish()
 
     @classmethod
@@ -662,6 +681,8 @@ class FragilityField:
                 f = self._state_fields.get(id(st))
                 if f is not None and not f.is_empty():
                     by_net_fields.setdefault(st.net_id, []).append(f)
+            for _snid, _sf in self._static_fields_by_net.items():
+                by_net_fields.setdefault(_snid, []).append(_sf)
             keys = set()
             for nid, flist in by_net_fields.items():
                 key = fragility_cache_key(nid)
@@ -700,11 +721,13 @@ class FragilityField:
                 else:
                     layer_cache[(nid, lyr)] = _dedup_max(np.vstack(rlist))
             by_net_parts.setdefault(nid, []).append(layer_cache[(nid, lyr)])
+        for _snid, _sarr in self._static_rows_by_net.items():
+            by_net_parts.setdefault(_snid, []).append(_sarr)
         keys = set()
         for nid, parts in by_net_parts.items():
             key = fragility_cache_key(nid)
             if dirty_nets is None or nid in dirty_nets or key not in self.cache:
-                arr = parts[0] if len(parts) == 1 else np.vstack(parts)
+                arr = parts[0] if len(parts) == 1 else _dedup_max(np.vstack(parts))
                 if arr.flags.writeable:
                     arr = arr.copy()
                     arr.flags.writeable = False
@@ -1003,6 +1026,221 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
     return _dedup_max(np.vstack(rows)), states, geometry, rows_by_net
 
 
+def compute_thermal_spoke_guard_rows(
+    pcb_data: PCBData,
+    config: GridRouteConfig,
+    cost_mm: float = None,
+) -> Dict[int, np.ndarray]:
+    """Build static per-pour-net thermal-spoke protection collars around plated
+    through-hole pads belonging to thermal-relieved inner copper pours (Issue #30).
+
+    Uses exact rotated pad-copper SDF (circle / oval / roundrect / rect), honors
+    pad -> footprint -> zone connection overrides, clips collar cells to the zone
+    polygon minus its cutout holes, and respects per-layer clearance rules.
+    Own-net copper is automatically exempted via `without_own_fragility`.
+    Controlled by `KICAD_THERMAL_SPOKE_GUARD` (default '1') and
+    `KICAD_THERMAL_SPOKE_GUARD_PEAK` (default '1.0')."""
+    if os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') == '0':
+        return {}
+    if cost_mm is None:
+        cost_mm = fragility_cost_mm()
+    if cost_mm <= 0:
+        return {}
+    try:
+        peak_mult = float(os.environ.get('KICAD_THERMAL_SPOKE_GUARD_PEAK', '1.0') or 1.0)
+    except ValueError:
+        peak_mult = 1.0
+    if peak_mult <= 0.0:
+        return {}
+
+    from kicad_parser import pad_is_plated_through, pour_zones
+    from obstacle_map import point_in_polygon
+    try:
+        from grid_router import points_in_polygon_mask_rs as _pip_mask_rs
+    except ImportError:
+        _pip_mask_rs = None
+
+    pours = pour_zones(getattr(pcb_data, 'zones', None))
+    if not pours:
+        return {}
+    layers = list(getattr(config, 'layers', None) or ())
+    layer_idx = {l: i for i, l in enumerate(layers)}
+    inner_layers = {l for l in layers if l not in ('F.Cu', 'B.Cu')}
+    if not inner_layers:
+        return {}
+
+    coord = GridCoord(config.grid_step)
+    step = float(config.grid_step)
+    if step <= 0:
+        return {}
+
+    # Optional pad/footprint `(zone_connect N)` metadata (from power_drop, cached on pcb_data)
+    fp_modes = {}
+    pad_modes_occ = {}
+    pad_modes_uuid = {}
+    pad_occ = {}
+    try:
+        from power_drop import _zone_connection_metadata, _pad_occurrence_index
+        _, fp_modes, pad_modes_occ, pad_modes_uuid = _zone_connection_metadata(pcb_data)
+        if pad_modes_occ:
+            pad_occ = _pad_occurrence_index(pcb_data)
+    except Exception:
+        pass
+
+    def _mask_in_poly(xs_arr, ys_arr, poly_pts):
+        if _pip_mask_rs is not None:
+            try:
+                pts_a = np.ascontiguousarray(np.column_stack([xs_arr, ys_arr]), dtype=np.float64)
+                poly_a = np.ascontiguousarray(poly_pts, dtype=np.float64)
+                return np.asarray(_pip_mask_rs(pts_a, poly_a), dtype=bool)
+            except Exception:
+                pass
+        return np.array([point_in_polygon(float(x), float(y), poly_pts)
+                         for x, y in zip(xs_arr, ys_arr)], dtype=bool)
+
+    by_net_chunks: Dict[int, list] = {}
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    nets_map = getattr(pcb_data, 'nets', None) or {}
+
+    for z in pours:
+        zlayer = getattr(z, 'layer', None)
+        if zlayer not in inner_layers or zlayer not in layer_idx:
+            continue
+        z_cp = getattr(z, 'connect_pads', 'thermal') or 'thermal'
+        znet = getattr(z, 'net_id', None)
+        if znet is None or znet <= 0:
+            continue
+        poly = getattr(z, 'polygon', None)
+        if not poly or len(poly) < 3:
+            continue
+        zname = getattr(nets_map.get(znet), 'name', None)
+        lscale = fragility_layer_scale(zlayer, zname)
+        if lscale <= 0:
+            continue
+        pads = pads_by_net.get(znet)
+        if not pads:
+            continue
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        px0, px1 = min(xs), max(xs)
+        py0, py1 = min(ys), max(ys)
+        holes = getattr(z, 'holes', None) or ()
+        li = layer_idx[zlayer]
+        t_gap = float(z.thermal_gap) if getattr(z, 'thermal_gap', None) is not None else 0.50
+        z_clr = float(z.clearance) if getattr(z, 'clearance', None) is not None else float(config.clearance)
+        lay_clr = (
+            float(config.layer_clearance(zlayer, config.clearance))
+            if hasattr(config, 'layer_clearance') else float(config.clearance)
+        )
+        clr_eff = max(z_clr, lay_clr, float(config.clearance))
+        peak_cost = config.cell_cost(cost_mm) * lscale * peak_mult
+        if peak_cost < 1.0:
+            continue
+        collar_outer = t_gap + clr_eff + float(config.track_width) * 0.5 + 0.35
+        ramp = max(step, collar_outer - t_gap)
+
+        for pad in pads:
+            if not pad_is_plated_through(pad):
+                continue
+            # Resolve KiCad pad -> footprint -> zone connection mode precedence (#30 HIGH #2)
+            p_uuid = getattr(pad, 'uuid', '') or ''
+            occ_key = pad_occ.get(id(pad)) if pad_occ else None
+            fp_key = occ_key[0] if occ_key else getattr(pad, 'component_ref', '')
+            pad_zc = (
+                getattr(pad, 'zone_connection', None)
+                or (pad_modes_uuid.get(p_uuid) if p_uuid else None)
+                or (pad_modes_occ.get(occ_key) if occ_key else None)
+                or fp_modes.get(fp_key)
+            )
+            eff_mode = pad_zc or z_cp
+            if eff_mode not in ('thermal', 'thru_hole_only'):
+                continue
+
+            gx_mm = float(pad.global_x)
+            gy_mm = float(pad.global_y)
+            if not (px0 <= gx_mm <= px1 and py0 <= gy_mm <= py1):
+                continue
+            if not point_in_polygon(gx_mm, gy_mm, poly):
+                continue
+            if any(point_in_polygon(gx_mm, gy_mm, h) for h in holes):
+                continue
+
+            hw = float(pad.size_x) * 0.5
+            hh = float(pad.size_y) * 0.5
+            rot_deg = float(getattr(pad, 'rotation', 0.0) or 0.0)
+            shape = getattr(pad, 'shape', 'circle') or 'circle'
+            if shape in ('circle', 'oval'):
+                cr = min(hw, hh)
+            elif shape == 'roundrect':
+                rr = float(getattr(pad, 'roundrect_rratio', 0.25) or 0.0)
+                cr = min(hw, hh, rr * min(float(pad.size_x), float(pad.size_y)))
+            else:
+                cr = 0.0
+            rad_mm = math.hypot(hw, hh) + collar_outer
+            rad_cells = int(math.ceil(rad_mm / step))
+            if rad_cells <= 0:
+                continue
+
+            cx, cy = coord.to_grid(gx_mm, gy_mm)
+            ax = np.arange(-rad_cells, rad_cells + 1, dtype=np.int32)
+            dx_mm = (cx + ax).astype(np.float64) * step - gx_mm
+            dy_mm = (cy + ax).astype(np.float64) * step - gy_mm
+            dx_g = dx_mm[None, :]
+            dy_g = dy_mm[:, None]
+            if abs(rot_deg) > 1e-9 and abs(abs(rot_deg) - 180.0) > 1e-9:
+                rad = math.radians(rot_deg)
+                rc, rs = math.cos(rad), math.sin(rad)
+                lx = dx_g * rc + dy_g * rs
+                ly = -dx_g * rs + dy_g * rc
+            else:
+                lx = dx_g
+                ly = dy_g
+            # Exact Euclidean distance to pad copper boundary (0 inside pad, >0 outside)
+            qx = np.maximum(np.abs(lx) - max(0.0, hw - cr), 0.0)
+            qy = np.maximum(np.abs(ly) - max(0.0, hh - cr), 0.0)
+            d_edge = np.hypot(qx, qy) - cr
+            in_collar = (d_edge > 0.0) & (d_edge <= collar_outer)
+            if not in_collar.any():
+                continue
+
+            jj, ii = np.nonzero(in_collar)
+            c_gx = (cx + ax[ii]).astype(np.int32)
+            c_gy = (cy + ax[jj]).astype(np.int32)
+            c_x = c_gx.astype(np.float64) * step
+            c_y = c_gy.astype(np.float64) * step
+            # Clip collar cells to zone polygon and exclude cutout holes (#30 MEDIUM #6)
+            keep = _mask_in_poly(c_x, c_y, poly)
+            if holes and keep.any():
+                for h in holes:
+                    if not keep.any():
+                        break
+                    in_h = _mask_in_poly(c_x[keep], c_y[keep], h)
+                    if in_h.any():
+                        k_idx = np.nonzero(keep)[0]
+                        keep[k_idx[in_h]] = False
+            if not keep.any():
+                continue
+
+            d_sel = d_edge[jj[keep], ii[keep]]
+            factor = np.clip((collar_outer - d_sel) / ramp, 0.0, 1.0)
+            costs = np.maximum(1, np.round(factor * peak_cost).astype(np.int32))
+            chunk = np.column_stack([
+                np.full(len(d_sel), li, dtype=np.int32),
+                c_gx[keep],
+                c_gy[keep],
+                costs,
+            ])
+            by_net_chunks.setdefault(znet, []).append(chunk)
+
+    out: Dict[int, np.ndarray] = {}
+    for nid, chunks in by_net_chunks.items():
+        merged = chunks[0] if len(chunks) == 1 else _dedup_max(np.vstack(chunks))
+        merged = np.ascontiguousarray(merged, dtype=np.int32)
+        merged.flags.writeable = False
+        out[nid] = merged
+    return out
+
+
 def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
                              track_proximity_cache: Dict,
                              dynamic: bool = None) -> None:
@@ -1024,12 +1262,14 @@ def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
         dynamic = os.environ.get('KICAD_PLANE_FRAGILITY_DYNAMIC', '1') != '0'
     cells, states, geometry, rows_by_net = _compute_cells_and_states(
         pcb_data, config, want_states=dynamic)
+    thermal_guard_by_net = compute_thermal_spoke_guard_rows(pcb_data, config)
     config._plane_fragility_geometry = geometry
-    if not len(cells):
+    if not len(cells) and not thermal_guard_by_net:
         return
     n_zones = len({(z.layer, z.net_id) for z in pcb_data.zones})
+    n_tguard = sum(len(a) for a in thermal_guard_by_net.values())
     mode = 'static'
-    if dynamic and states:
+    if dynamic and (states or thermal_guard_by_net):
         try:
             width_mm = float(os.environ.get('KICAD_PLANE_FRAGILITY_WIDTH',
                                             '2.0') or 2.0)
@@ -1040,10 +1280,18 @@ def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
         config._fragility_field = FragilityField(
             states, coord, depth, config.cell_cost(fragility_cost_mm()),
             carve_r_mm=config.clearance, cache=track_proximity_cache,
-            num_layers=len(config.layers))
+            num_layers=len(config.layers),
+            static_rows_by_net=thermal_guard_by_net)
         mode = 'DYNAMIC #466 (=0 via KICAD_PLANE_FRAGILITY_DYNAMIC reverts)'
     else:
-        _publish_by_net(track_proximity_cache, rows_by_net)
+        if thermal_guard_by_net:
+            merged_by_net = {k: list(v) for k, v in rows_by_net.items()}
+            for _tnid, _tarr in thermal_guard_by_net.items():
+                merged_by_net.setdefault(_tnid, []).append(_tarr)
+            _publish_by_net(track_proximity_cache, merged_by_net)
+        else:
+            _publish_by_net(track_proximity_cache, rows_by_net)
+    _tg_note = f" + {n_tguard} TH thermal-spoke guard cells (#30)" if n_tguard else ""
     print(f"Plane fragility field: {len(cells)} cells near the edges of "
-          f"{n_zones} pour(s) (KICAD_PLANE_FRAGILITY_COST="
+          f"{n_zones} pour(s){_tg_note} (KICAD_PLANE_FRAGILITY_COST="
           f"{fragility_cost_mm()}mm-equiv, {mode})")
