@@ -758,6 +758,118 @@ impl RefTile {
 /// Spatial tiled refcount table replacing `FxHashMap<u64, u32>` for blocked_cells /
 /// blocked_vias. Eliminates per-cell hashing on adjacent capsule/pad cells while
 /// keeping exact u64 overflow safety via a cold side table for counts > 65,535.
+/// Reusable per-`tx` L1 tile-index cache shared across objects in a batch stamp.
+pub struct TileColCache {
+    pub tx: i32,
+    pub ty_base: i32,
+    pub valid: bool,
+    pub slots: [u32; 128],
+}
+
+impl TileColCache {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            tx: 0,
+            ty_base: 0,
+            valid: false,
+            slots: [u32::MAX; 128],
+        }
+    }
+}
+
+/// Bounded thread-local span arena with safe batch-start eviction so arena slice
+/// indices collected during a batch can never be invalidated mid-batch.
+struct PlaneSpanArena<K: Eq + std::hash::Hash + Copy> {
+    map: FxHashMap<K, (u32, u32, i32, i32, i32, i32)>,
+    arena: Vec<[i32; 3]>,
+    scratch: Vec<[i32; 3]>,
+}
+
+const PLANE_ARENA_MAX_SINGLE: usize = 8192;
+const PLANE_ARENA_SOFT_SPANS: usize = 3_500_000;
+const PLANE_ARENA_HARD_SPANS: usize = 4_000_000;
+const PLANE_ARENA_SOFT_KEYS: usize = 480_000;
+const PLANE_ARENA_HARD_KEYS: usize = 524_288;
+
+impl<K: Eq + std::hash::Hash + Copy> PlaneSpanArena<K> {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            arena: Vec::with_capacity(65536),
+            scratch: Vec::with_capacity(256),
+        }
+    }
+
+    #[inline]
+    fn maybe_evict_before_batch(&mut self) {
+        if self.arena.len() >= PLANE_ARENA_SOFT_SPANS
+            || self.arena.capacity() > 8_000_000
+            || self.map.len() >= PLANE_ARENA_SOFT_KEYS
+        {
+            self.map = FxHashMap::default();
+            self.arena = Vec::with_capacity(65536);
+        }
+        self.trim_scratch();
+    }
+
+    #[inline]
+    fn trim_scratch(&mut self) {
+        if self.scratch.capacity() > 16384 {
+            self.scratch = Vec::with_capacity(256);
+        }
+    }
+
+    /// Look up `key`, or compute spans via `fill(&mut scratch)`.
+    /// Returns `Some((start, end, min_x, min_y, max_x, max_y))` when stored in `self.arena`,
+    /// or `None` when the spans were too large or arena hit hard cap during this batch
+    /// (in which case the caller reads them immediately from `self.scratch`).
+    #[inline]
+    fn get_or_fill<F>(
+        &mut self,
+        key: K,
+        fill: F,
+    ) -> PyResult<Option<(u32, u32, i32, i32, i32, i32)>>
+    where
+        F: FnOnce(&mut Vec<[i32; 3]>) -> PyResult<()>,
+    {
+        if let Some(&entry) = self.map.get(&key) {
+            return Ok(Some(entry));
+        }
+        self.scratch.clear();
+        fill(&mut self.scratch)?;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &[gx, lo, hi] in &self.scratch {
+            if gx < min_x { min_x = gx; }
+            if gx > max_x { max_x = gx; }
+            if lo < min_y { min_y = lo; }
+            if hi > max_y { max_y = hi; }
+        }
+        if self.scratch.len() > PLANE_ARENA_MAX_SINGLE
+            || self.arena.len().saturating_add(self.scratch.len()) >= PLANE_ARENA_HARD_SPANS
+            || self.map.len() >= PLANE_ARENA_HARD_KEYS
+        {
+            return Ok(None);
+        }
+        let start = self.arena.len() as u32;
+        self.arena.extend_from_slice(&self.scratch);
+        let end = self.arena.len() as u32;
+        let entry = (start, end, min_x, min_y, max_x, max_y);
+        self.map.insert(key, entry);
+        Ok(Some(entry))
+    }
+}
+
+thread_local! {
+    static PLANE_CAPSULE_ARENA: std::cell::RefCell<PlaneSpanArena<[u64; 7]>> =
+        std::cell::RefCell::new(PlaneSpanArena::new());
+    static PLANE_PAD_ARENA: std::cell::RefCell<PlaneSpanArena<[u64; 10]>> =
+        std::cell::RefCell::new(PlaneSpanArena::new());
+}
+
 #[derive(Clone)]
 pub struct TiledRefCount {
     tiles: Vec<RefTile>,
@@ -1440,6 +1552,70 @@ impl TiledRefCount {
                     let ly = new_bits.trailing_zeros() as i32;
                     new_bits &= new_bits - 1;
                     on_zero_to_one(base_y | ly);
+                }
+            }
+        }
+    }
+
+    /// Increment vertical column span `(gx, lo..=hi)` using a caller-held L1 tile cache.
+    #[inline]
+    pub fn add_span_cached(&mut self, tc: &mut TileColCache, gx: i32, lo: i32, hi: i32) {
+        if hi < lo {
+            return;
+        }
+        let tx = gx >> REF_TILE_BITS;
+        let lx = (gx & REF_TILE_MASK) as usize;
+        let ty_lo = lo >> REF_TILE_BITS;
+        let ty_hi = hi >> REF_TILE_BITS;
+        for ty in ty_lo..=ty_hi {
+            let t = self.ensure_tile_with_cache(
+                &mut tc.tx, &mut tc.ty_base, &mut tc.valid, &mut tc.slots, tx, ty, ty_lo,
+            );
+            let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
+            let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+            let _ = self.add_tile_col_mask(t, gx, ty, lx, y0, y1);
+        }
+    }
+
+    /// Increment a slice of `[gx, lo, hi]` triples using a caller-held L1 tile cache.
+    #[inline]
+    pub fn add_spans_triples_cached(&mut self, tc: &mut TileColCache, spans: &[[i32; 3]]) {
+        for &[gx, lo, hi] in spans {
+            self.add_span_cached(tc, gx, lo, hi);
+        }
+    }
+
+    /// Increment a slice of `[gx, lo, hi]` triples using a caller-held L1 tile cache,
+    /// calling `on_zero_to_one(gx, gy)` ONLY for cells transitioning 0 -> 1.
+    #[inline]
+    pub fn add_spans_triples_notify_cached<F: FnMut(i32, i32)>(
+        &mut self,
+        tc: &mut TileColCache,
+        spans: &[[i32; 3]],
+        mut on_zero_to_one: F,
+    ) {
+        for &[gx, lo, hi] in spans {
+            if hi < lo {
+                continue;
+            }
+            let tx = gx >> REF_TILE_BITS;
+            let lx = (gx & REF_TILE_MASK) as usize;
+            let ty_lo = lo >> REF_TILE_BITS;
+            let ty_hi = hi >> REF_TILE_BITS;
+            for ty in ty_lo..=ty_hi {
+                let t = self.ensure_tile_with_cache(
+                    &mut tc.tx, &mut tc.ty_base, &mut tc.valid, &mut tc.slots, tx, ty, ty_lo,
+                );
+                let y0 = if ty == ty_lo { (lo & REF_TILE_MASK) as usize } else { 0 };
+                let y1 = if ty == ty_hi { (hi & REF_TILE_MASK) as usize } else { 15 };
+                let mut new_bits = self.add_tile_col_mask(t, gx, ty, lx, y0, y1);
+                if new_bits != 0 {
+                    let base_y = ty << REF_TILE_BITS;
+                    while new_bits != 0 {
+                        let ly = new_bits.trailing_zeros() as i32;
+                        new_bits &= new_bits - 1;
+                        on_zero_to_one(gx, base_y | ly);
+                    }
                 }
             }
         }
@@ -4523,7 +4699,8 @@ impl GridObstacleMap {
             }
         }
         let inv_step = 1.0 / grid_step;
-        let mut cell_spans: Vec<(i32, i32, i32)> = Vec::new();
+        let mut cell_spans: Vec<[i32; 3]> = Vec::new();
+        let mut tcache = TileColCache::new();
         let mut min_x = i32::MAX;
         let mut min_y = i32::MAX;
         let mut max_x = i32::MIN;
@@ -4564,13 +4741,13 @@ impl GridObstacleMap {
                 }
                 if y_lo <= y_hi {
                     if layer.is_none() {
-                        self.blocked_vias.add_span(gx, y_lo, y_hi);
+                        self.blocked_vias.add_span_cached(&mut tcache, gx, y_lo, y_hi);
                     } else {
                         if gx < min_x { min_x = gx; }
                         if gx > max_x { max_x = gx; }
                         if y_lo < min_y { min_y = y_lo; }
                         if y_hi > max_y { max_y = y_hi; }
-                        cell_spans.push((gx, y_lo, y_hi));
+                        cell_spans.push([gx, y_lo, y_hi]);
                     }
                 }
             }
@@ -4579,11 +4756,9 @@ impl GridObstacleMap {
             if min_x <= max_x {
                 self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
                 let bm = &mut self.blocked_bitmap;
-                for (gx, lo, hi) in cell_spans {
-                    self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
-                        bm.set_fast(gx, gy, li);
-                    });
-                }
+                self.blocked_cells[li].add_spans_triples_notify_cached(&mut tcache, &cell_spans, |gx, gy| {
+                    bm.set_fast(gx, gy, li);
+                });
             }
         }
     }
@@ -4605,15 +4780,51 @@ impl GridObstacleMap {
         }
         crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        for (x1, y1, x2, y2, margin) in segs_xyr {
-            crate::geometry_kernels::for_each_capsule_span_clipped(
-                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
-                |gx, lo, hi| {
-                    if hi >= lo {
-                        self.blocked_vias.add_span(gx, lo, hi);
+        let mut tcache = TileColCache::new();
+        if clip_box.is_none() {
+            let gs_bits = grid_step.to_bits();
+            let te_bits = tie_eps.to_bits();
+            let bv = &mut self.blocked_vias;
+            PLANE_CAPSULE_ARENA.with(|cell| -> PyResult<()> {
+                let mut arena = cell.borrow_mut();
+                arena.maybe_evict_before_batch();
+                for (x1, y1, x2, y2, margin) in segs_xyr {
+                    let key = [
+                        x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
+                        margin.to_bits(), gs_bits, te_bits,
+                    ];
+                    match arena.get_or_fill(key, |out| {
+                        crate::geometry_kernels::for_each_capsule_span_clipped(
+                            x1, y1, x2, y2, margin, grid_step, tie_eps, None,
+                            |gx, lo, hi| {
+                                if hi >= lo {
+                                    out.push([gx, lo, hi]);
+                                }
+                            },
+                        )
+                    })? {
+                        Some((s, e, _, _, _, _)) => {
+                            bv.add_spans_triples_cached(&mut tcache, &arena.arena[s as usize..e as usize]);
+                        }
+                        None => {
+                            bv.add_spans_triples_cached(&mut tcache, &arena.scratch);
+                            arena.trim_scratch();
+                        }
                     }
-                },
-            )?;
+                }
+                Ok(())
+            })?;
+        } else {
+            for (x1, y1, x2, y2, margin) in segs_xyr {
+                crate::geometry_kernels::for_each_capsule_span_clipped(
+                    x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                    |gx, lo, hi| {
+                        if hi >= lo {
+                            self.blocked_vias.add_span_cached(&mut tcache, gx, lo, hi);
+                        }
+                    },
+                )?;
+            }
         }
         Ok(())
     }
@@ -4635,32 +4846,104 @@ impl GridObstacleMap {
         }
         crate::geometry_kernels::validate_capsule_batch(&segs_xyr, grid_step, tie_eps)?;
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
-        let mut spans: Vec<(i32, i32, i32)> = Vec::with_capacity(segs_xyr.len() * 8);
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-        for (x1, y1, x2, y2, margin) in segs_xyr {
-            crate::geometry_kernels::for_each_capsule_span_clipped(
-                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
-                |gx, lo, hi| {
-                    if hi >= lo {
-                        if gx < min_x { min_x = gx; }
-                        if gx > max_x { max_x = gx; }
-                        if lo < min_y { min_y = lo; }
-                        if hi > max_y { max_y = hi; }
-                        spans.push((gx, lo, hi));
-                    }
-                },
-            )?;
-        }
-        if min_x <= max_x {
-            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+        let mut tcache = TileColCache::new();
+        if clip_box.is_none() {
+            let gs_bits = grid_step.to_bits();
+            let te_bits = tie_eps.to_bits();
             let bm = &mut self.blocked_bitmap;
-            for (gx, lo, hi) in spans {
-                self.blocked_cells[layer].add_span_notify(gx, lo, hi, |gy| {
-                    bm.set_fast(gx, gy, layer);
-                });
+            let bc = &mut self.blocked_cells[layer];
+            PLANE_CAPSULE_ARENA.with(|cell| -> PyResult<()> {
+                let mut arena = cell.borrow_mut();
+                arena.maybe_evict_before_batch();
+                let mut slices: Vec<(u32, u32)> = Vec::with_capacity(segs_xyr.len());
+                let mut overflow: Vec<[i32; 3]> = Vec::new();
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                for (x1, y1, x2, y2, margin) in segs_xyr {
+                    let key = [
+                        x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
+                        margin.to_bits(), gs_bits, te_bits,
+                    ];
+                    match arena.get_or_fill(key, |out| {
+                        crate::geometry_kernels::for_each_capsule_span_clipped(
+                            x1, y1, x2, y2, margin, grid_step, tie_eps, None,
+                            |gx, lo, hi| {
+                                if hi >= lo {
+                                    out.push([gx, lo, hi]);
+                                }
+                            },
+                        )
+                    })? {
+                        Some((s, e, x0, y0, x1b, y1b)) => {
+                            if x0 <= x1b {
+                                if x0 < min_x { min_x = x0; }
+                                if x1b > max_x { max_x = x1b; }
+                                if y0 < min_y { min_y = y0; }
+                                if y1b > max_y { max_y = y1b; }
+                                slices.push((s, e));
+                            }
+                        }
+                        None => {
+                            for &[gx, lo, hi] in &arena.scratch {
+                                if gx < min_x { min_x = gx; }
+                                if gx > max_x { max_x = gx; }
+                                if lo < min_y { min_y = lo; }
+                                if hi > max_y { max_y = hi; }
+                                overflow.push([gx, lo, hi]);
+                            }
+                            arena.trim_scratch();
+                        }
+                    }
+                }
+                if min_x <= max_x {
+                    bm.ensure_bounds(min_x, min_y, max_x, max_y);
+                    for (s, e) in slices {
+                        bc.add_spans_triples_notify_cached(
+                            &mut tcache,
+                            &arena.arena[s as usize..e as usize],
+                            |gx, gy| { bm.set_fast(gx, gy, layer); },
+                        );
+                    }
+                    if !overflow.is_empty() {
+                        bc.add_spans_triples_notify_cached(
+                            &mut tcache,
+                            &overflow,
+                            |gx, gy| { bm.set_fast(gx, gy, layer); },
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut spans: Vec<[i32; 3]> = Vec::with_capacity(segs_xyr.len() * 8);
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for (x1, y1, x2, y2, margin) in segs_xyr {
+                crate::geometry_kernels::for_each_capsule_span_clipped(
+                    x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
+                    |gx, lo, hi| {
+                        if hi >= lo {
+                            if gx < min_x { min_x = gx; }
+                            if gx > max_x { max_x = gx; }
+                            if lo < min_y { min_y = lo; }
+                            if hi > max_y { max_y = hi; }
+                            spans.push([gx, lo, hi]);
+                        }
+                    },
+                )?;
+            }
+            if min_x <= max_x {
+                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+                let bm = &mut self.blocked_bitmap;
+                self.blocked_cells[layer].add_spans_triples_notify_cached(
+                    &mut tcache,
+                    &spans,
+                    |gx, gy| { bm.set_fast(gx, gy, layer); },
+                );
             }
         }
         Ok(())
@@ -4818,16 +5101,22 @@ impl GridObstacleMap {
                 return;
             }
         }
-        let corner_buffer = grid_step * 0.5;
-        let mut cell_spans: Vec<(i32, i32, i32)> = Vec::new();
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
-
-        for (pad_gx, pad_gy, half_w, half_h, margin, corner_radius, raw_ox, raw_oy, rot_deg) in pads {
-            let off_x = raw_ox;
-            let off_y = raw_oy;
+        #[inline]
+        #[allow(clippy::too_many_arguments)]
+        fn fill_pad_spans(
+            out: &mut Vec<[i32; 3]>,
+            pad_gx: i32,
+            pad_gy: i32,
+            half_w: f64,
+            half_h: f64,
+            margin: f64,
+            corner_radius: f64,
+            off_x: f64,
+            off_y: f64,
+            rot_deg: f64,
+            grid_step: f64,
+        ) {
+            let corner_buffer = grid_step * 0.5;
             let rotated = rot_deg.abs() > 1e-9 && (rot_deg.abs() - 180.0).abs() > 1e-9;
             let (rc, rs, gext_x, gext_y) = if rotated {
                 let rad = rot_deg.to_radians();
@@ -4847,8 +5136,6 @@ impl GridObstacleMap {
             let cr_inner_w = half_w - corner_radius;
             let cr_inner_h = half_h - corner_radius;
 
-            // Wave 37A: Analytical O(expand_x) interval solver for axis-aligned pads
-            // with exact float boundary verification (bit-exact with scalar loop).
             let can_fast_axis = !rotated
                 && half_w >= 0.0
                 && half_h >= 0.0
@@ -4910,8 +5197,6 @@ impl GridObstacleMap {
                         continue;
                     }
                     if ax < inner_x_lim {
-                        // Inside inner_x_lim, every |cy0| <= half_h has dist_sq < margin_sq <= eff_sq,
-                        // and for |cy0| > half_h both dist_sq and eff_sq are monotonic -> single interval!
                         let eff_m = if ax > inner_half_w {
                             margin + corner_buffer
                         } else {
@@ -4932,7 +5217,6 @@ impl GridObstacleMap {
                         let mut hi_ey = (((off_y + max_ay) * inv_step).floor() as i32)
                             .clamp(-expand_y - 1, expand_y);
                         if lo_ey > hi_ey {
-                            // Ensure we don't miss a 1-cell interval around off_y/grid_step
                             let mid = ((off_y * inv_step).round() as i32).clamp(-expand_y, expand_y);
                             if axis_cell_blocked(
                                 cx0, ax, (mid as f64) * grid_step - off_y,
@@ -4981,17 +5265,7 @@ impl GridObstacleMap {
                                 hi_ey -= 1;
                             }
                             if lo_ey <= hi_ey {
-                                let lo = pad_gy + lo_ey;
-                                let hi = pad_gy + hi_ey;
-                                if layer.is_none() {
-                                    self.blocked_vias.add_span(gx, lo, hi);
-                                } else {
-                                    if gx < min_x { min_x = gx; }
-                                    if gx > max_x { max_x = gx; }
-                                    if lo < min_y { min_y = lo; }
-                                    if hi > max_y { max_y = hi; }
-                                    cell_spans.push((gx, lo, hi));
-                                }
+                                out.push([gx, pad_gy + lo_ey, pad_gy + hi_ey]);
                             }
                         }
                         continue;
@@ -5030,45 +5304,127 @@ impl GridObstacleMap {
                             run_lo = Some(gy);
                         }
                     } else if let Some(lo) = run_lo.take() {
-                        let hi = gy - 1;
-                        if layer.is_none() {
-                            self.blocked_vias.add_span(gx, lo, hi);
-                        } else {
-                            if gx < min_x { min_x = gx; }
-                            if gx > max_x { max_x = gx; }
-                            if lo < min_y { min_y = lo; }
-                            if hi > max_y { max_y = hi; }
-                            cell_spans.push((gx, lo, hi));
-                        }
+                        out.push([gx, lo, gy - 1]);
                     }
                 }
                 if let Some(lo) = run_lo {
-                    let hi = pad_gy + expand_y;
-                    if layer.is_none() {
-                        self.blocked_vias.add_span(gx, lo, hi);
-                    } else {
-                        if gx < min_x { min_x = gx; }
-                        if gx > max_x { max_x = gx; }
-                        if lo < min_y { min_y = lo; }
-                        if hi > max_y { max_y = hi; }
-                        cell_spans.push((gx, lo, hi));
+                    out.push([gx, lo, pad_gy + expand_y]);
+                }
+            }
+        }
+
+        let gs_bits = grid_step.to_bits();
+        let mut tcache = TileColCache::new();
+        if let Some(li) = layer {
+            let bm = &mut self.blocked_bitmap;
+            let bc = &mut self.blocked_cells[li];
+            PLANE_PAD_ARENA.with(|cell| {
+                let mut arena = cell.borrow_mut();
+                arena.maybe_evict_before_batch();
+                let mut slices: Vec<(u32, u32)> = Vec::with_capacity(pads.len());
+                let mut overflow: Vec<[i32; 3]> = Vec::new();
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                for (pad_gx, pad_gy, half_w, half_h, margin, corner_radius, off_x, off_y, rot_deg) in pads {
+                    let key = [
+                        pad_gx as u32 as u64,
+                        pad_gy as u32 as u64,
+                        half_w.to_bits(),
+                        half_h.to_bits(),
+                        margin.to_bits(),
+                        corner_radius.to_bits(),
+                        off_x.to_bits(),
+                        off_y.to_bits(),
+                        rot_deg.to_bits(),
+                        gs_bits,
+                    ];
+                    let entry = arena.get_or_fill(key, |out| {
+                        fill_pad_spans(
+                            out, pad_gx, pad_gy, half_w, half_h, margin,
+                            corner_radius, off_x, off_y, rot_deg, grid_step,
+                        );
+                        Ok(())
+                    }).unwrap();
+                    match entry {
+                        Some((s, e, x0, y0, x1b, y1b)) => {
+                            if x0 <= x1b {
+                                if x0 < min_x { min_x = x0; }
+                                if x1b > max_x { max_x = x1b; }
+                                if y0 < min_y { min_y = y0; }
+                                if y1b > max_y { max_y = y1b; }
+                                slices.push((s, e));
+                            }
+                        }
+                        None => {
+                            for &[gx, lo, hi] in &arena.scratch {
+                                if gx < min_x { min_x = gx; }
+                                if gx > max_x { max_x = gx; }
+                                if lo < min_y { min_y = lo; }
+                                if hi > max_y { max_y = hi; }
+                                overflow.push([gx, lo, hi]);
+                            }
+                            arena.trim_scratch();
+                        }
                     }
                 }
-            }
-        }
-        if let Some(li) = layer {
-            if min_x <= max_x {
-                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
-                let bm = &mut self.blocked_bitmap;
-                for (gx, lo, hi) in cell_spans {
-                    self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
-                        bm.set_fast(gx, gy, li);
-                    });
+                if min_x <= max_x {
+                    bm.ensure_bounds(min_x, min_y, max_x, max_y);
+                    for (s, e) in slices {
+                        bc.add_spans_triples_notify_cached(
+                            &mut tcache,
+                            &arena.arena[s as usize..e as usize],
+                            |gx, gy| { bm.set_fast(gx, gy, li); },
+                        );
+                    }
+                    if !overflow.is_empty() {
+                        bc.add_spans_triples_notify_cached(
+                            &mut tcache,
+                            &overflow,
+                            |gx, gy| { bm.set_fast(gx, gy, li); },
+                        );
+                    }
                 }
-            }
+            });
+        } else {
+            let bv = &mut self.blocked_vias;
+            PLANE_PAD_ARENA.with(|cell| {
+                let mut arena = cell.borrow_mut();
+                arena.maybe_evict_before_batch();
+                for (pad_gx, pad_gy, half_w, half_h, margin, corner_radius, off_x, off_y, rot_deg) in pads {
+                    let key = [
+                        pad_gx as u32 as u64,
+                        pad_gy as u32 as u64,
+                        half_w.to_bits(),
+                        half_h.to_bits(),
+                        margin.to_bits(),
+                        corner_radius.to_bits(),
+                        off_x.to_bits(),
+                        off_y.to_bits(),
+                        rot_deg.to_bits(),
+                        gs_bits,
+                    ];
+                    let entry = arena.get_or_fill(key, |out| {
+                        fill_pad_spans(
+                            out, pad_gx, pad_gy, half_w, half_h, margin,
+                            corner_radius, off_x, off_y, rot_deg, grid_step,
+                        );
+                        Ok(())
+                    }).unwrap();
+                    match entry {
+                        Some((s, e, _, _, _, _)) => {
+                            bv.add_spans_triples_cached(&mut tcache, &arena.arena[s as usize..e as usize]);
+                        }
+                        None => {
+                            bv.add_spans_triples_cached(&mut tcache, &arena.scratch);
+                            arena.trim_scratch();
+                        }
+                    }
+                }
+            });
         }
     }
-
     /// Bulk Rust stamper for `pcb_modification._local_single_layer_route`:
     /// stamps border fence + clipped segments/vias/pads into layer 0 in ONE call,
     /// replacing hundreds of thousands of per-segment PyO3 `capsule_spans` calls.
@@ -14899,5 +15255,42 @@ mod wave12_tests {
             }
         });
         assert_eq!(extra, ref_extra);
+    }
+
+    #[test]
+    fn wave47_plane_arenas_and_tile_cache_exact_parity() {
+        let mut m1 = GridObstacleMap::new(2);
+        let mut m2 = GridObstacleMap::new(2);
+        let segs = vec![
+            (0.0, 0.0, 5.0, 0.0, 0.45),
+            (1.2, 0.3, 4.7, 3.8, 0.55),
+            (2.5, 1.0, 2.5, 6.0, 0.35),
+        ];
+        // Cold call vs hot cached call must produce identical blocked counts & digests
+        m1.stamp_plane_seg_capsules_via_direct(segs.clone(), 0.1, 1e-6, None).unwrap();
+        m2.stamp_plane_seg_capsules_via_direct(segs.clone(), 0.1, 1e-6, None).unwrap();
+        assert_eq!(m1.blocked_vias.len(), m2.blocked_vias.len());
+        assert_eq!(m1.content_digest(), m2.content_digest());
+
+        m1.stamp_plane_seg_capsules_layer_direct(segs.clone(), 0.1, 1e-6, 0, None).unwrap();
+        m2.stamp_plane_seg_capsules_layer_direct(segs.clone(), 0.1, 1e-6, 0, None).unwrap();
+        assert_eq!(m1.blocked_cells[0].len(), m2.blocked_cells[0].len());
+        assert_eq!(m1.content_digest(), m2.content_digest());
+
+        let pads = vec![
+            (10, 20, 0.5, 0.3, 0.4, 0.0, 0.01, -0.02, 0.0),
+            (15, 25, 0.6, 0.4, 0.4, 0.1, 0.0, 0.0, 30.0),
+            (22, 18, 0.4, 0.4, 0.35, 0.4, 0.02, 0.03, 0.0),
+        ];
+        m1.stamp_plane_pads_exact(pads.clone(), 0.1, None);
+        m2.stamp_plane_pads_exact(pads.clone(), 0.1, None);
+        assert_eq!(m1.blocked_vias.len(), m2.blocked_vias.len());
+        assert_eq!(m1.content_digest(), m2.content_digest());
+
+        m1.stamp_plane_pads_exact(pads.clone(), 0.1, Some(1));
+        m2.stamp_plane_pads_exact(pads.clone(), 0.1, Some(1));
+        assert_eq!(m1.blocked_cells[1].len(), m2.blocked_cells[1].len());
+        assert_eq!(m1.content_digest(), m2.content_digest());
+        assert!(m1.is_blocked(10, 20, 1));
     }
 }

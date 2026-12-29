@@ -486,12 +486,14 @@ def _foreign_filled_graphic_interiors(pcb_data: PCBData, coord: GridCoord,
     return out
 
 
+from clearance_core import effective_pair_clearance as _effective_pair_clearance
+
+
 def _pair_or_obs_clr(config: GridRouteConfig, exclude_net_id: Optional[int],
                      other_net_id: int, layer: Optional[str] = None,
                      kind: str = 'layer', pcb_data: Optional[PCBData] = None) -> float:
     """Resolve foreign-item clearance via unified clearance_core."""
-    from clearance_core import effective_pair_clearance
-    return effective_pair_clearance(
+    return _effective_pair_clearance(
         config, pcb_data, exclude_net_id, other_net_id, layer=layer, kind=kind,
     )
 
@@ -567,9 +569,23 @@ def build_via_obstacle_map(
     # grid_step/sqrt(2) - grid_step/2. Mirrors precompute_via_placement_obstacles
     # cell-for-cell so SharedViaMaps reference counting stays exact.
     # Wave 37D: Per-call memo for _pair_or_obs_clr (eliminates repeated net/layer clearance lookups).
+    _has_lc = bool(getattr(config, "layer_clearances", None))
+    _has_nc = bool(getattr(config, "net_clearances", None))
+    _has_pw = bool(getattr(pcb_data, "_pairwise_clearances", None))
+    _has_cp = bool(getattr(config, "coupled_pair_clearances", None))
+    _has_tc = bool(getattr(config, "track_clearances", None))
+    _ncf = getattr(config, "net_clearance_floor", None)
+    _base_c = max(_ncf, config.clearance) if _ncf is not None else config.clearance
+    _is_plain_cfg = (
+        type(config) is GridRouteConfig
+        and not _has_lc and not _has_nc and not _has_pw
+        and not _has_cp and not _has_tc
+    )
+    _plain_clr = float(_base_c) if _is_plain_cfg else None
+
     _via_stack_clr_cache = {}
     _seg_layer_clr_cache = {}
-    _same_net_stack_clr = config.stack_clearance(config.clearance)
+    _same_net_stack_clr = float(config.clearance) if _is_plain_cfg else config.stack_clearance(config.clearance)
 
     def _cached_stack_clr(obs_nid: int) -> float:
         c = _via_stack_clr_cache.get(obs_nid)
@@ -588,14 +604,24 @@ def build_via_obstacle_map(
 
     if hasattr(obstacles, "stamp_plane_vias_exact"):
         _half_cfg_via = config.via_size / 2
-        _v_xyr = [
-            (via.x, via.y,
-             via.size / 2 + _half_cfg_via + (
-                 _same_net_stack_clr if via.net_id == exclude_net_id
-                 else _cached_stack_clr(via.net_id)
-             ) + grid_cushion)
-            for via in pcb_data.vias
-        ]
+        if _is_plain_cfg:
+            _v_xyr = [
+                (via.x, via.y,
+                 via.size / 2 + _half_cfg_via + (
+                     _same_net_stack_clr if via.net_id == exclude_net_id
+                     else _plain_clr
+                 ) + grid_cushion)
+                for via in pcb_data.vias
+            ]
+        else:
+            _v_xyr = [
+                (via.x, via.y,
+                 via.size / 2 + _half_cfg_via + (
+                     _same_net_stack_clr if via.net_id == exclude_net_id
+                     else _cached_stack_clr(via.net_id)
+                 ) + grid_cushion)
+                for via in pcb_data.vias
+            ]
         if _v_xyr:
             obstacles.stamp_plane_vias_exact(_v_xyr, config.grid_step, GRID_TIE_EPS)
     else:
@@ -627,13 +653,6 @@ def build_via_obstacle_map(
     t0 = time.time()
     seg_count = 0
     if hasattr(obstacles, "stamp_plane_seg_capsules_via_direct"):
-        _obs_clr = config.obstacle_clearance
-        _lay_clr = config.layer_clearance
-        _has_lc = bool(getattr(config, "layer_clearances", None))
-        _has_nc = bool(getattr(config, "net_clearances", None))
-        _has_pw = bool(getattr(pcb_data, "_pairwise_clearances", None))
-        _ncf = getattr(config, "net_clearance_floor", None)
-        _base_c = max(_ncf, config.clearance) if _ncf is not None else config.clearance
         _v_half = config.via_size / 2
         if not _has_lc and not _has_nc and not _has_pw:
             _s_xyr = [
@@ -687,51 +706,66 @@ def build_via_obstacle_map(
     pad_count = 0
     if hasattr(obstacles, "stamp_plane_pads_exact"):
         _rust_pads = []
+        _rp_append = _rust_pads.append
         _gstep = config.grid_step
+        _inv_gs = coord.inv_step
         _v_half_p = config.via_size / 2
         _half_gs = _gstep / 2
-        _has_lc_p = bool(getattr(config, "layer_clearances", None))
-        _to_grid = coord.to_grid
+        _round = round
         for net_id, pads in pcb_data.pads_by_net.items():
             is_target_net = (net_id == exclude_net_id)
             if is_target_net and same_net_pad_clearance < 0:
                 continue
             pad_clearance = same_net_pad_clearance if is_target_net else None
-            _base_net_clr = (pad_clearance if pad_clearance is not None
-                             else _pair_or_obs_clr(config, exclude_net_id, net_id))
-            _net_stack_clr = None
-            _has_pw_p = bool(getattr(pcb_data, "_pairwise_clearances", None))
+            if pad_clearance is not None:
+                _base_net_clr = pad_clearance
+            elif _is_plain_cfg:
+                _base_net_clr = _plain_clr
+            else:
+                _base_net_clr = _pair_or_obs_clr(config, exclude_net_id, net_id, pcb_data=pcb_data)
+            _net_stack_clr = _plain_clr if _is_plain_cfg else None
             for pad in pads:
                 pad_count += 1
                 clr = _base_net_clr
                 if pad_clearance is None:
-                    _pl_raw = pad.layers or ()
-                    _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
-                    if "*.Cu" in _pl_raw or not _pls:
-                        if _net_stack_clr is None:
-                            _net_stack_clr = _cached_stack_clr(net_id)
-                        clr = _net_stack_clr
-                    elif _has_lc_p or _has_pw_p:
-                        clr = max(_cached_layer_clr(net_id, l) for l in _pls)
+                    if not _is_plain_cfg:
+                        _pl_raw = pad.layers or ()
+                        if _has_lc or _has_pw:
+                            _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
+                            if "*.Cu" in _pl_raw or not _pls:
+                                if _net_stack_clr is None:
+                                    _net_stack_clr = _cached_stack_clr(net_id)
+                                clr = _net_stack_clr
+                            else:
+                                clr = max(_cached_layer_clr(net_id, l) for l in _pls)
+                        elif "*.Cu" in _pl_raw or not any(l.endswith(".Cu") for l in _pl_raw):
+                            if _net_stack_clr is None:
+                                _net_stack_clr = _cached_stack_clr(net_id)
+                            clr = _net_stack_clr
                     if getattr(pad, 'local_clearance', 0.0):
                         clr = config.pad_override_clearance(clr, pad)
                 margin = _v_half_p + clr + _half_gs
                 if getattr(pad, "polygons", None):
                     _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode=True)
                     continue
-                gx, gy = _to_grid(pad.global_x, pad.global_y)
-                hw = pad.size_x / 2
-                hh = pad.size_y / 2
+                px = pad.global_x
+                py = pad.global_y
+                gx = _round(px * _inv_gs)
+                gy = _round(py * _inv_gs)
+                sx = pad.size_x
+                sy = pad.size_y
+                hw = sx * 0.5
+                hh = sy * 0.5
                 sh = pad.shape
                 if sh == "circle" or sh == "oval":
                     cr = hw if hw < hh else hh
                 elif sh == "roundrect":
-                    cr = (pad.roundrect_rratio or 0.0) * (pad.size_x if pad.size_x < pad.size_y else pad.size_y)
+                    cr = (pad.roundrect_rratio or 0.0) * (sx if sx < sy else sy)
                 else:
                     cr = 0.0
-                _rust_pads.append((
+                _rp_append((
                     gx, gy, hw, hh, margin, cr,
-                    round(pad.global_x - gx * _gstep, 9), round(pad.global_y - gy * _gstep, 9),
+                    _round(px - gx * _gstep, 9), _round(py - gy * _gstep, 9),
                     (pad.rect_rotation or 0.0),
                 ))
         if _rust_pads:
@@ -1736,9 +1770,27 @@ def build_routing_obstacle_map(
     # concatenation preserves the exact row multiset, and the batch insert
     # refcounts a given cell the same number of times whether the rows arrive
     # split or joined.
+    _rt_has_lc = bool(getattr(config, "layer_clearances", None))
+    _rt_has_nc = bool(getattr(config, "net_clearances", None))
+    _rt_has_pw = bool(getattr(pcb_data, "_pairwise_clearances", None))
+    _rt_has_cp = bool(getattr(config, "coupled_pair_clearances", None))
+    _rt_has_tc = bool(getattr(config, "track_clearances", None))
+    _rt_ncf = getattr(config, "net_clearance_floor", None)
+    _rt_base_c = max(_rt_ncf, config.clearance) if _rt_ncf is not None else config.clearance
+    _rt_is_plain_cfg = (
+        type(config) is GridRouteConfig
+        and not _rt_has_lc and not _rt_has_nc and not _rt_has_pw
+        and not _rt_has_cp and not _rt_has_tc
+    )
+    _rt_plain_clr = float(_rt_base_c) if _rt_is_plain_cfg else None
+
     _pad_cell_arrs = []
+    _pca_append = _pad_cell_arrs.append
+    _has_rust_pads = hasattr(obstacles, "stamp_plane_pads_exact")
     _rt_layer_clr_cache = {}
     def _cached_rt_layer_clr(obs_nid: int) -> float:
+        if _rt_is_plain_cfg:
+            return _rt_plain_clr
         c = _rt_layer_clr_cache.get(obs_nid)
         if c is None:
             c = _pair_or_obs_clr(config, exclude_net_id, obs_nid, layer=route_layer, kind='layer', pcb_data=pcb_data)
@@ -1746,64 +1798,80 @@ def build_routing_obstacle_map(
         return c
 
     if not skip_pad_blocking:
+        _gstep_rt = config.grid_step
+        _inv_gs_rt = coord.inv_step
+        _half_rtw_p = route_track_w / 2
+        _half_gs_rt = _gstep_rt / 2
+        _round = round
+        _is_fb_rt = route_layer in ('F.Cu', 'B.Cu')
+        _route_is_cu = route_layer.endswith('.Cu')
         for net_id, pads in pcb_data.pads_by_net.items():
             if net_id == exclude_net_id:
                 continue
-            _net_lay_clr = None
+            _net_lay_clr = _rt_plain_clr if _rt_is_plain_cfg else None
             for pad in pads:
-                # Check if pad is on the route layer
-                if route_layer in _expand_pad_layers(pad.layers, [route_layer]):
-                    gx, gy = coord.to_grid(pad.global_x, pad.global_y)
-                    half_width = pad.size_x / 2
-                    half_height = pad.size_y / 2
-                    if _net_lay_clr is None:
-                        _net_lay_clr = _cached_rt_layer_clr(net_id)
-                    pad_clr = (config.pad_override_clearance(_net_lay_clr, pad)
-                               if getattr(pad, 'local_clearance', 0.0) else _net_lay_clr)
-                    # Half-grid discretization cushion, matching this file's own
-                    # VIA stamps and build_base_obstacles (#173) -- the segment
-                    # capsule below deliberately carries NO cushion, same as the
-                    # main builder's (see PR #532: adding one there costs grid/2
-                    # of tap routability for a um-scale chord-dip class): cells
-                    # are blocked by CENTER distance, so without the cushion a
-                    # tap trace through a barely-free cell can sit up to
-                    # ~grid/2 inside the pad's clearance ring (orangecrab
-                    # step11: GND jog 1.5um under the U9 custom pad's ring --
-                    # a real KiCad clearance violation).
-                    margin = route_track_w / 2 + pad_clr + config.grid_step / 2
-                    if getattr(pad, 'polygons', None):
-                        _block_custom_pad_polys(obstacles, pad, coord, margin,
-                                                via_mode=False, layer_idx=layer_idx)
-                        pad_count += 1
-                        continue
-                    # Corner radius based on pad shape
-                    if pad.shape in ('circle', 'oval'):
-                        corner_radius = min(half_width, half_height)
-                    elif pad.shape == 'roundrect':
-                        corner_radius = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
-                    else:
-                        corner_radius = 0
-                    # Vectorized (bit-identical twin + batch), mirroring route.py's
-                    # obstacle builder; the plane routing map had kept the scalar
-                    # per-cell loop (#225).
-                    if hasattr(obstacles, "stamp_plane_pads_exact"):
-                        _pad_cell_arrs.append((
-                            gx, gy, half_width, half_height, margin, corner_radius,
-                            round(pad.global_x - gx * coord.grid_step, 9),
-                            round(pad.global_y - gy * coord.grid_step, 9),
-                            (pad.rect_rotation or 0.0),
-                        ))
-                    else:
-                        cells = pad_blocked_cells_array(gx, gy, half_width, half_height, margin,
-                                                        config.grid_step, corner_radius,
-                                                        off_x=pad.global_x - gx * coord.grid_step,
-                                                        off_y=pad.global_y - gy * coord.grid_step,
-                                                        rotation_deg=pad.rect_rotation)
-                        if len(cells):
-                            _pad_cell_arrs.append(cells)
+                # Fast exact single-layer membership check matching _expand_pad_layers(pad.layers, [route_layer])
+                _pls_p = pad.layers
+                if type(_pls_p) is list or type(_pls_p) is tuple:
+                    _on_rl = False
+                    for _ly in _pls_p:
+                        if type(_ly) is not str:
+                            _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
+                            break
+                        if _ly == '*.Cu':
+                            _on_rl = True
+                        elif _ly == 'F&B.Cu' or _ly == 'F&B':
+                            if _is_fb_rt:
+                                _on_rl = True
+                        elif _route_is_cu and _ly == route_layer:
+                            _on_rl = True
+                else:
+                    _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
+                if not _on_rl:
+                    continue
+                px = pad.global_x
+                py = pad.global_y
+                gx = _round(px * _inv_gs_rt)
+                gy = _round(py * _inv_gs_rt)
+                sx = pad.size_x
+                sy = pad.size_y
+                half_width = sx * 0.5
+                half_height = sy * 0.5
+                if _net_lay_clr is None:
+                    _net_lay_clr = _cached_rt_layer_clr(net_id)
+                pad_clr = (config.pad_override_clearance(_net_lay_clr, pad)
+                           if getattr(pad, 'local_clearance', 0.0) else _net_lay_clr)
+                margin = _half_rtw_p + pad_clr + _half_gs_rt
+                if getattr(pad, 'polygons', None):
+                    _block_custom_pad_polys(obstacles, pad, coord, margin,
+                                            via_mode=False, layer_idx=layer_idx)
                     pad_count += 1
+                    continue
+                sh = pad.shape
+                if sh == 'circle' or sh == 'oval':
+                    corner_radius = half_height if half_height < half_width else half_width
+                elif sh == 'roundrect':
+                    corner_radius = pad.roundrect_rratio * (sy if sy < sx else sx)
+                else:
+                    corner_radius = 0
+                if _has_rust_pads:
+                    _pca_append((
+                        gx, gy, half_width, half_height, margin, corner_radius,
+                        _round(px - gx * _gstep_rt, 9),
+                        _round(py - gy * _gstep_rt, 9),
+                        (pad.rect_rotation or 0.0),
+                    ))
+                else:
+                    cells = pad_blocked_cells_array(gx, gy, half_width, half_height, margin,
+                                                    _gstep_rt, corner_radius,
+                                                    off_x=px - gx * _gstep_rt,
+                                                    off_y=py - gy * _gstep_rt,
+                                                    rotation_deg=pad.rect_rotation)
+                    if len(cells):
+                        _pca_append(cells)
+                pad_count += 1
     if _pad_cell_arrs:
-        if hasattr(obstacles, "stamp_plane_pads_exact"):
+        if _has_rust_pads:
             obstacles.stamp_plane_pads_exact(_pad_cell_arrs, config.grid_step, layer_idx)
         else:
             _pall = (np.concatenate(_pad_cell_arrs) if len(_pad_cell_arrs) > 1
@@ -1821,20 +1889,28 @@ def build_routing_obstacle_map(
     seg_count = 0
     if hasattr(obstacles, "stamp_plane_seg_capsules_layer_direct"):
         _tw_half = route_track_w / 2
-        _rt_seg_clr_cache = {}
-        def _cached_rt_track_clr(obs_nid: int) -> float:
-            c = _rt_seg_clr_cache.get(obs_nid)
-            if c is None:
-                c = _pair_or_obs_clr(
-                    config, exclude_net_id, obs_nid, layer=route_layer, kind='track', pcb_data=pcb_data)
-                _rt_seg_clr_cache[obs_nid] = c
-            return c
-        _s_xyr = [
-            (s.start_x, s.start_y, s.end_x, s.end_y,
-             _tw_half + s.width / 2 + _cached_rt_track_clr(s.net_id))
-            for s in pcb_data.segments
-            if s.net_id != exclude_net_id and s.layer == route_layer
-        ]
+        if _rt_is_plain_cfg:
+            _s_xyr = [
+                (s.start_x, s.start_y, s.end_x, s.end_y,
+                 _tw_half + s.width / 2 + _rt_plain_clr)
+                for s in pcb_data.segments
+                if s.net_id != exclude_net_id and s.layer == route_layer
+            ]
+        else:
+            _rt_seg_clr_cache = {}
+            def _cached_rt_track_clr(obs_nid: int) -> float:
+                c = _rt_seg_clr_cache.get(obs_nid)
+                if c is None:
+                    c = _pair_or_obs_clr(
+                        config, exclude_net_id, obs_nid, layer=route_layer, kind='track', pcb_data=pcb_data)
+                    _rt_seg_clr_cache[obs_nid] = c
+                return c
+            _s_xyr = [
+                (s.start_x, s.start_y, s.end_x, s.end_y,
+                 _tw_half + s.width / 2 + _cached_rt_track_clr(s.net_id))
+                for s in pcb_data.segments
+                if s.net_id != exclude_net_id and s.layer == route_layer
+            ]
         seg_count = len(_s_xyr)
         if _s_xyr:
             obstacles.stamp_plane_seg_capsules_layer_direct(
