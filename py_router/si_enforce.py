@@ -612,18 +612,320 @@ def compute_victim_si_field(pcb_data,
     return _filter_own_pad_exempt(arr, pcb_data, config, net_id)
 
 
+_SI_NET_PF_CACHE_MAX = 2048
+_SI_UNION_PF_CACHE_MAX = 16
+_SI_LAST_FULL_CACHE_MAX = 8
+_SI_PF_CELLS_MAX = 4_000_000
+
+
+def _evict_si_pf_lru(cache, max_entries: int, max_cells: int, get_len) -> None:
+    total = sum(get_len(v) for v in cache.values())
+    while len(cache) > max_entries or (len(cache) > 1 and total > max_cells):
+        _, evicted = cache.popitem(last=False)
+        total -= get_len(evicted)
+
+
+def _compute_victim_si_pf(pcb_data, config, net_id: int, classes=None):
+    """Wave 35B: Build/retrieve cached Rust ProximityField for a VICTIM or AGGRESSOR net.
+
+    Maintains per-src_nid Rust ProximityFields (rasterized directly in Rust via
+    `rasterize_slot_field`, zero Python `walk_line`, zero NumPy `np.unique`)
+    plus a bounded union/bus-excluded ProximityField cache keyed strictly on
+    monotonic Rust `state_token`s. Bit-exact with `_compute_victim_si_field_raw`.
+    """
+    if (not env_knobs.SI_ENFORCE
+            or _RustProximityField is None
+            or not hasattr(_RustProximityField, 'rasterize_slot_field')):
+        return None
+    if classes is None:
+        classes = _classes_for(pcb_data)
+    info = classes.get(net_id)
+    if info is None:
+        return None
+    net_cls = info['class']
+    if net_cls == 'VICTIM':
+        opp_role = 'AGGRESSOR'
+    elif net_cls == 'AGGRESSOR':
+        opp_role = 'VICTIM'
+    else:
+        return None
+
+    gs = config.grid_step or 0.1
+    radius_mm = _radius_mm()
+    cost_mm = _cost_mm()
+    radius_grid = max(1, int(round(radius_mm / gs)))
+    cost_grid = config.cell_cost(cost_mm)
+    if cost_grid <= 0:
+        return None
+    sample_every = max(1, int(round(0.5 / gs)))
+    layers_t = tuple(config.layers)
+    n_layers = len(layers_t)
+    if n_layers <= 0:
+        return None
+    role_nids = {
+        nid for nid, inf in classes.items()
+        if nid != -1 and inf['class'] == opp_role
+    }
+    if not role_nids:
+        return None
+
+    segs_by_nid: Dict[int, List] = {}
+    for s in pcb_data.segments:
+        nid = s.net_id
+        if nid in role_nids:
+            lst = segs_by_nid.get(nid)
+            if lst is None:
+                segs_by_nid[nid] = [s]
+            else:
+                lst.append(s)
+    if not segs_by_nid:
+        return None
+
+    net_name = info['name'] or ''
+    exclude_nids = {net_id}
+    for src_nid in segs_by_nid:
+        if src_nid == net_id:
+            continue
+        _sinf = classes.get(src_nid)
+        if _sinf is not None and _same_interface(net_name, _sinf.get('name') or ''):
+            exclude_nids.add(src_nid)
+
+    included_nids = sorted(nid for nid in segs_by_nid if nid not in exclude_nids)
+    if not included_nids:
+        return None
+
+    # L2: Defer board_info/zones access until after empty-role/empty-segs early-outs.
+    layer_costs = _layer_cost_tuple(config)
+    layer_map = {name: i for i, name in enumerate(layers_t)}
+    copper_layers = tuple(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', ()) or ())
+    shield_by_layer = _shield_nets_by_layer(pcb_data)
+    shield_key = tuple(sorted((k, tuple(sorted(v))) for k, v in shield_by_layer.items()))
+
+    # Precompute destination routing layer indices + scaled cost per source copper layer
+    dest_by_src: Dict[str, List[Tuple[int, int]]] = {}
+    cu_index = {name: idx for idx, name in enumerate(copper_layers)}
+    all_src_layers = set()
+    for nid in included_nids:
+        for s in segs_by_nid[nid]:
+            all_src_layers.add(s.layer)
+    for alayer in all_src_layers:
+        d_lidxs = []
+        if alayer in layer_map:
+            d_lidxs.append(layer_map[alayer])
+        ai = cu_index.get(alayer)
+        if ai is not None:
+            for adj in (ai - 1, ai + 1):
+                if 0 <= adj < len(copper_layers):
+                    vlayer = copper_layers[adj]
+                    if vlayer in layer_map and not _layer_is_shielded(
+                        alayer, vlayer, copper_layers, shield_by_layer
+                    ):
+                        d_lidxs.append(layer_map[vlayer])
+        targets = []
+        for lidx in d_lidxs:
+            if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
+                continue
+            lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
+            lcg = int(round(cost_grid * max(1.0, min(lc, 6.0))))
+            if lcg > 0:
+                targets.append((lidx, lcg))
+        if targets:
+            dest_by_src[alayer] = targets
+
+    params_key = (
+        opp_role, radius_grid, cost_grid, sample_every,
+        round(gs, 6), layers_t, layer_costs, shield_key, copper_layers,
+    )
+
+    from collections import OrderedDict
+    use_cache = bool(env_knobs.CACHE_BY_NET)
+    if use_cache:
+        net_cache = getattr(pcb_data, '_si_net_pf_cache', None)
+        if not isinstance(net_cache, OrderedDict):
+            net_cache = OrderedDict()
+            try:
+                pcb_data._si_net_pf_cache = net_cache
+            except Exception:
+                pass
+    else:
+        net_cache = None
+
+    from routing_config import GridCoord
+    coord = GridCoord(gs)
+    inv_step = coord.inv_step
+    _round = round
+    _int = int
+
+    included_pfs = []
+    for src_nid in included_nids:
+        segs = segs_by_nid[src_nid]
+        # Exact quantized geometry tuple for this single net (order-preserving, 100% rip/restore safe)
+        q_segs = []
+        for s in segs:
+            if s.layer not in dest_by_src:
+                continue
+            gx1 = _round(s.start_x * inv_step)
+            gy1 = _round(s.start_y * inv_step)
+            gx2 = _round(s.end_x * inv_step)
+            gy2 = _round(s.end_y * inv_step)
+            hw_g = _int(((s.width or 0.0) / 2.0) * inv_step)
+            q_segs.append((s.layer, gx1, gy1, gx2, gy2, hw_g))
+        if not q_segs:
+            continue
+        seg_fp = tuple(q_segs)
+        ck = (params_key, src_nid)
+        hit = net_cache.get(ck) if net_cache is not None else None
+        if hit is not None and hit[0] == seg_fp:
+            net_cache.move_to_end(ck)
+            net_pf = hit[1]
+        else:
+            net_pf = _RustProximityField(n_layers)
+            per_lidx: Dict[int, Tuple[list, dict, list]] = {}
+            for alayer, gx1, gy1, gx2, gy2, hw_g in q_segs:
+                for lidx, lcg in dest_by_src[alayer]:
+                    st = per_lidx.get(lidx)
+                    if st is None:
+                        st = ([], {}, [])
+                        per_lidx[lidx] = st
+                    offs_list, bmap, r_segs = st
+                    bk = (hw_g, lcg)
+                    bi = bmap.get(bk)
+                    if bi is None:
+                        offs = _get_proximity_offsets_tuples(radius_grid, lcg, hw_g)
+                        if offs:
+                            bi = len(offs_list)
+                            offs_list.append(offs)
+                        else:
+                            bi = -1
+                        bmap[bk] = bi
+                    if bi >= 0:
+                        r_segs.append((gx1, gy1, gx2, gy2, bi))
+            for lidx in sorted(per_lidx):
+                offs_list, _, r_segs = per_lidx[lidx]
+                if r_segs:
+                    net_pf.rasterize_slot_field(int(lidx), r_segs, offs_list, int(sample_every))
+            if net_cache is not None:
+                net_cache[ck] = (seg_fp, net_pf)
+                net_cache.move_to_end(ck)
+                _evict_si_pf_lru(net_cache, _SI_NET_PF_CACHE_MAX, _SI_PF_CELLS_MAX, lambda v: v[1].len())
+        if not net_pf.is_empty():
+            included_pfs.append((src_nid, net_pf))
+
+    if not included_pfs:
+        return None
+    if len(included_pfs) == 1:
+        return included_pfs[0][1]
+
+    if not use_cache:
+        merged = _RustProximityField(n_layers)
+        for _, npf in included_pfs:
+            merged.merge_from(npf)
+        return merged
+
+    union_cache = getattr(pcb_data, '_si_union_pf_cache', None)
+    if not isinstance(union_cache, OrderedDict):
+        union_cache = OrderedDict()
+        try:
+            pcb_data._si_union_pf_cache = union_cache
+        except Exception:
+            pass
+
+    tok_tuple = tuple((nid, pf.state_token) for nid, pf in included_pfs)
+    ukey = (params_key, tok_tuple)
+    uhit = union_cache.get(ukey)
+    if uhit is not None:
+        union_cache.move_to_end(ukey)
+        return uhit
+
+    # Pure-append incremental merge for the full role union (or matching subset)
+    last_full = getattr(pcb_data, '_si_last_full_union_pf', None)
+    if not isinstance(last_full, OrderedDict):
+        last_full = OrderedDict()
+        try:
+            pcb_data._si_last_full_union_pf = last_full
+        except Exception:
+            pass
+
+    merged = None
+    is_full_union = (len(exclude_nids) == 1)
+    if is_full_union:
+        prev = last_full.get(params_key)
+        if prev is not None:
+            prev_ukey, prev_map, prev_pf = prev
+            if len(included_pfs) > len(prev_map):
+                cur_map = dict(tok_tuple)
+                if all(cur_map.get(k) == v for k, v in prev_map.items()):
+                    # Clone O(1) Arc and merge only newly added net PFs
+                    union_cache.pop(prev_ukey, None)
+                    last_full.pop(params_key, None)
+                    merged = prev_pf.clone_field()
+                    del prev, prev_pf
+                    for nid, npf in included_pfs:
+                        if nid not in prev_map:
+                            merged.merge_from(npf)
+
+    if merged is None:
+        merged = _RustProximityField(n_layers)
+        for _, npf in included_pfs:
+            merged.merge_from(npf)
+
+    union_cache[ukey] = merged
+    union_cache.move_to_end(ukey)
+    _evict_si_pf_lru(union_cache, _SI_UNION_PF_CACHE_MAX, _SI_PF_CELLS_MAX, lambda v: v.len())
+    if is_full_union:
+        last_full[params_key] = (ukey, dict(tok_tuple), merged)
+        last_full.move_to_end(params_key)
+        while len(last_full) > _SI_LAST_FULL_CACHE_MAX:
+            last_full.popitem(last=False)
+    return merged
+
+
 def stamp_victim_si_field(obstacles,
                           pcb_data,
                           config,
                           net_id: int,
                           classes=None) -> int:
-    """Stamp symmetric SI enforcement + reference-plane void/split avoidance costs."""
+    """Stamp symmetric SI enforcement + reference-plane void/split avoidance costs.
+
+    Wave 35: Uses zero-copy `attach_exempt_proximity_fields` (O(1) Arc attach +
+    tiny per-net sparse tile bitmask for own-pad exemptions) and per-net cached
+    Rust ProximityFields for victim/aggressor SI.
+    """
     orig_classes = classes
     if classes is None:
         try:
             classes = _classes_for(pcb_data)
         except Exception:
             classes = None
+
+    if (_RustProximityField is not None
+            and hasattr(obstacles, 'attach_exempt_proximity_fields')
+            and getattr(obstacles, 'num_layers', None) == len(config.layers)):
+        entries = []
+        si_pf = _compute_victim_si_pf(pcb_data, config, net_id, classes=classes)
+        if si_pf is not None and not si_pf.is_empty():
+            entries.append((si_pf, None))
+        req = _prepare_ref_plane_request(pcb_data, config, net_id, classes=orig_classes)
+        if req is not None:
+            is_signal, want_poured, eff_cost_mm = req
+            static_pf = _static_ref_void_pf(pcb_data, config, eff_cost_mm) if is_signal else None
+            sig_pf, poured_pf, skip_poured = _dynamic_ref_slot_field_pfs(
+                pcb_data, config, eff_cost_mm,
+                want_signal_layers=is_signal,
+                want_poured_layers=want_poured,
+                net_id=net_id,
+            )
+            if static_pf is not None and not static_pf.is_empty():
+                entries.append((static_pf, None))
+            if sig_pf is not None and not sig_pf.is_empty():
+                entries.append((sig_pf, None))
+            if poured_pf is not None and not poured_pf.is_empty():
+                entries.append((poured_pf, skip_poured))
+        if not entries:
+            return 0
+        exempt_pairs = _own_pad_exempt_pairs(pcb_data, config, net_id)
+        return obstacles.attach_exempt_proximity_fields(entries, exempt_pairs)
+
     total = 0
     exempt_pairs = None
     raw_arr = _compute_victim_si_field_raw(pcb_data, config, net_id, classes=classes)
@@ -2572,6 +2874,15 @@ def stamp_reference_plane_field(obstacles, pcb_data, config, net_id: int,
             return 0
         if _exempt_pairs is None:
             _exempt_pairs = _own_pad_exempt_pairs(pcb_data, config, net_id)
+        if hasattr(obstacles, "attach_exempt_proximity_fields"):
+            entries = []
+            if has_static:
+                entries.append((static_pf, None))
+            if has_sig:
+                entries.append((sig_pf, None))
+            if has_poured:
+                entries.append((poured_pf, skip_poured))
+            return obstacles.attach_exempt_proximity_fields(entries, _exempt_pairs)
         total = 0
         if has_static:
             total += obstacles.merge_layer_proximity_field_exempt(static_pf, _exempt_pairs)

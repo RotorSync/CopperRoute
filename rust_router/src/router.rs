@@ -2019,6 +2019,44 @@ impl GridSearch {
                 None
             };
             let bga_exempt_net = obstacles.bga_ball_exempt_net;
+            // M5: Keep Option<...> None when exempt_proximity_entries is empty (zero array init).
+            let cur_ex_hoist: Option<([(&[i32; 256], Option<&[u64; 4]>); 12], u8, bool)> =
+                if has_lprox && !obstacles.exempt_proximity_entries.is_empty() {
+                    let ptkey = pack_xy(p_tx, p_ty);
+                    let mut tiles: [(&[i32; 256], Option<&[u64; 4]>); 12] =
+                        [(&crate::obstacle_map::EMPTY_PROX_TILE, None); 12];
+                    let mut n: u8 = 0;
+                    let mut overflow = false;
+                    for entry in &obstacles.exempt_proximity_entries {
+                        if entry.skips_layer(cur_layer_u) {
+                            continue;
+                        }
+                        if let Some(tile) = entry
+                            .layers
+                            .get(cur_layer_u)
+                            .and_then(|m| m.tile_slice(p_tx, p_ty))
+                        {
+                            if (n as usize) < 12 {
+                                let ex_m = entry
+                                    .exempt_tiles
+                                    .get(cur_layer_u)
+                                    .and_then(|em| em.get(&ptkey));
+                                tiles[n as usize] = (tile, ex_m);
+                                n += 1;
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                        }
+                    }
+                    if n > 0 || overflow {
+                        Some((tiles, n, overflow))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
             let has_lane_price = !router.lane_path.is_empty();
             let cur_attr_tile = if self.has_vert_attr && self.has_attr_field && !self.has_bga
                 && cur_layer_u < obstacles.attraction_field.len()
@@ -2071,6 +2109,25 @@ impl GridSearch {
                     let mut lp = cur_lprox_tile
                         .map_or(0, |t| t[p_slot])
                         .max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
+                    if let Some((ref tiles, n, overflow)) = cur_ex_hoist {
+                        if overflow {
+                            lp = lp.max(obstacles.get_exempt_layer_proximity_cost(ngx, ngy, cur_layer_u));
+                        } else {
+                            for idx in 0..(n as usize) {
+                                let (et, ex_m) = tiles[idx];
+                                let v = et[p_slot];
+                                if v > lp {
+                                    let is_ex = match ex_m {
+                                        Some(m) => ((m[p_slot >> 6] >> (p_slot & 63)) & 1) != 0,
+                                        None => false,
+                                    };
+                                    if !is_ex {
+                                        lp = v;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if let Some(bt) = cur_bga_col_tile {
                         let bc = bt[p_slot];
                         if bc.has_overflow != 0 {
@@ -4302,6 +4359,43 @@ impl GridRouter {
                         obstacles.bga_ball_column_tile(p_tx, p_ty)
                     } else { None };
                     let bga_exempt_net = obstacles.bga_ball_exempt_net;
+                    let cur_ex_hoist: Option<([(&[i32; 256], Option<&[u64; 4]>); 12], u8, bool)> =
+                        if has_lprox && !obstacles.exempt_proximity_entries.is_empty() {
+                            let ptkey = pack_xy(p_tx, p_ty);
+                            let mut tiles: [(&[i32; 256], Option<&[u64; 4]>); 12] =
+                                [(&crate::obstacle_map::EMPTY_PROX_TILE, None); 12];
+                            let mut n: u8 = 0;
+                            let mut overflow = false;
+                            for entry in &obstacles.exempt_proximity_entries {
+                                if entry.skips_layer(cur_layer_u) {
+                                    continue;
+                                }
+                                if let Some(tile) = entry
+                                    .layers
+                                    .get(cur_layer_u)
+                                    .and_then(|m| m.tile_slice(p_tx, p_ty))
+                                {
+                                    if (n as usize) < 12 {
+                                        let ex_m = entry
+                                            .exempt_tiles
+                                            .get(cur_layer_u)
+                                            .and_then(|em| em.get(&ptkey));
+                                        tiles[n as usize] = (tile, ex_m);
+                                        n += 1;
+                                    } else {
+                                        overflow = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if n > 0 || overflow {
+                                Some((tiles, n, overflow))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                     let cur_attr_tile = if has_vert_attr && has_attr_field && !has_bga && cur_layer_u < obstacles.attraction_field.len() {
                         obstacles.attraction_field[cur_layer_u].tile_slice(p_tx, p_ty)
                     } else { None };
@@ -4402,6 +4496,25 @@ impl GridRouter {
                             0
                         } else if same_ptile {
                             let mut lp = cur_lprox_tile.map_or(0, |t| t[p_slot]).max(cur_base_lprox_tile.map_or(0, |t| t[p_slot]));
+                            if let Some((ref tiles, n, overflow)) = cur_ex_hoist {
+                                if overflow {
+                                    lp = lp.max(obstacles.get_exempt_layer_proximity_cost(ngx, ngy, cur_layer_u));
+                                } else {
+                                    for idx in 0..(n as usize) {
+                                        let (et, ex_m) = tiles[idx];
+                                        let v = et[p_slot];
+                                        if v > lp {
+                                            let is_ex = match ex_m {
+                                                Some(m) => ((m[p_slot >> 6] >> (p_slot & 63)) & 1) != 0,
+                                                None => false,
+                                            };
+                                            if !is_ex {
+                                                lp = v;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(bt) = cur_bga_col_tile {
                                 let bc = bt[p_slot];
                                 if bc.has_overflow != 0 {

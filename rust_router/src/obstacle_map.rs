@@ -2353,6 +2353,188 @@ fn is_cell_exempt(ex_layers: &[LayerExempt], l: i32, x: i32, y: i32) -> bool {
 /// Persistent Arc-backed per-layer proximity field for zero-copy attachment
 /// onto `GridObstacleMap` (eliminates re-inserting 500k-1M unchanged static/
 /// fragility/track proximity rows on every net prepare).
+/// Zero-filled 16x16 proximity tile for stack-array initialization in `router.rs`.
+pub(crate) static EMPTY_PROX_TILE: [i32; PROX_TILE_CELLS] = [0; PROX_TILE_CELLS];
+
+/// Per-layer sparse 16x16 tile bitmasks (`[u64; 4]` = 256 bits) for own-pad
+/// exempt cells. Typically holds only 2-10 tiles per net across the entire board.
+pub(crate) type LayerExemptTiles = Vec<FxHashMap<u64, [u64; 4]>>;
+
+/// Wave 35A: Zero-copy Arc-shared `ProximityField` attached to a `GridObstacleMap`
+/// with a shared sparse tile-bitmask of own-pad exempt cells and optional skip layers.
+#[derive(Clone)]
+pub(crate) struct ExemptProximityEntry {
+    pub(crate) layers: Arc<Vec<TiledI32Map>>,
+    pub(crate) skip_mask: u64,
+    pub(crate) skip_extra: Vec<usize>,
+    pub(crate) exempt_tiles: Arc<LayerExemptTiles>,
+}
+
+impl ExemptProximityEntry {
+    #[inline]
+    pub(crate) fn skips_layer(&self, layer: usize) -> bool {
+        if layer < 64 {
+            ((self.skip_mask >> layer) & 1) != 0
+        } else {
+            self.skip_extra.contains(&layer)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_exempt(&self, gx: i32, gy: i32, layer: usize) -> bool {
+        if let Some(lmap) = self.exempt_tiles.get(layer) {
+            let tkey = pack_xy(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS);
+            if let Some(mask) = lmap.get(&tkey) {
+                let slot = TiledI32Map::slot_of(gx, gy);
+                return ((mask[slot >> 6] >> (slot & 63)) & 1) != 0;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn get_cost(&self, gx: i32, gy: i32, layer: usize) -> i32 {
+        if self.skips_layer(layer) {
+            return 0;
+        }
+        let Some(lm) = self.layers.get(layer) else {
+            return 0;
+        };
+        let v = lm.get(gx, gy);
+        if v <= 0 || self.is_exempt(gx, gy, layer) {
+            0
+        } else {
+            v
+        }
+    }
+}
+
+impl ExemptProximityEntry {
+    /// M4: Clip both field layers and sparse exempt tile masks to `w` for `clone_window`.
+    fn clone_window(&self, w: Window16) -> Option<Self> {
+        let mut clipped_layers: Vec<TiledI32Map> = Vec::with_capacity(self.layers.len());
+        let mut any_nonempty = false;
+        let mut skip_mask = self.skip_mask;
+        let mut skip_extra = self.skip_extra.clone();
+        let mut clipped_ex: LayerExemptTiles =
+            Vec::with_capacity(self.exempt_tiles.len());
+        for (l, em) in self.exempt_tiles.iter().enumerate() {
+            let mut m = FxHashMap::default();
+            if !self.skips_layer(l) && !em.is_empty() {
+                for (&tkey, &bits) in em.iter() {
+                    let (tx, ty) = unpack_xy(tkey);
+                    if w.contains(tx, ty) {
+                        m.insert(tkey, bits);
+                    }
+                }
+            }
+            clipped_ex.push(m);
+        }
+        for (l, lm) in self.layers.iter().enumerate() {
+            if self.skips_layer(l) || lm.is_empty() {
+                clipped_layers.push(TiledI32Map::new());
+                continue;
+            }
+            let cl = lm.clone_window(w);
+            let ex_hit = clipped_ex
+                .get(l)
+                .map_or(0, |em| count_exempt_hits_in_layer(&cl, em));
+            let eff = cl.len().saturating_sub(ex_hit);
+            if eff == 0 {
+                if l < 64 {
+                    skip_mask |= 1u64 << l;
+                } else if !skip_extra.contains(&l) {
+                    skip_extra.push(l);
+                }
+                clipped_layers.push(TiledI32Map::new());
+            } else {
+                any_nonempty = true;
+                clipped_layers.push(cl);
+            }
+        }
+        if !any_nonempty {
+            return None;
+        }
+        Some(Self {
+            layers: Arc::new(clipped_layers),
+            skip_mask,
+            skip_extra,
+            exempt_tiles: Arc::new(clipped_ex),
+        })
+    }
+}
+
+/// M3: Count positive cells in `lm` whose coordinates are set in sparse `exempt_lmap`
+/// in O(|exempt_lmap|) time (typically 2-10 tiles per net).
+#[inline]
+fn count_exempt_hits_in_layer(lm: &TiledI32Map, exempt_lmap: &FxHashMap<u64, [u64; 4]>) -> usize {
+    if lm.is_empty() || exempt_lmap.is_empty() {
+        return 0;
+    }
+    let mut hits = 0usize;
+    for (&tkey, mask) in exempt_lmap.iter() {
+        let (tx, ty) = unpack_xy(tkey);
+        let Some(tile) = lm.tile_slice(tx, ty) else {
+            continue;
+        };
+        for (wi, &word) in mask.iter().enumerate() {
+            let mut w = word;
+            let base = wi << 6;
+            while w != 0 {
+                let b = w.trailing_zeros() as usize;
+                if tile[base + b] > 0 {
+                    hits += 1;
+                }
+                w &= w - 1;
+            }
+        }
+    }
+    hits
+}
+
+fn build_exempt_tile_masks(
+    num_layers: usize,
+    exempt_by_layer: &[(i32, PyReadonlyArray2<i32>)],
+) -> PyResult<LayerExemptTiles> {
+    let mut by_layer: LayerExemptTiles = (0..num_layers).map(|_| FxHashMap::default()).collect();
+    for (lidx, pts) in exempt_by_layer {
+        let arr = pts.as_array();
+        // L1: Skip empty arrays BEFORE shape check (matches legacy build_layer_exempt).
+        if arr.nrows() == 0 {
+            continue;
+        }
+        if arr.ncols() != 2 {
+            return Err(PyValueError::new_err(
+                "exempt_by_layer arrays must have shape (M, 2)",
+            ));
+        }
+        if *lidx < 0 || (*lidx as usize) >= num_layers {
+            continue;
+        }
+        let lmap = &mut by_layer[*lidx as usize];
+        if let Some(sl) = arr.as_slice() {
+            for c in sl.chunks_exact(2) {
+                let gx = c[0];
+                let gy = c[1];
+                let tkey = pack_xy(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS);
+                let slot = TiledI32Map::slot_of(gx, gy);
+                let entry = lmap.entry(tkey).or_insert([0u64; 4]);
+                entry[slot >> 6] |= 1u64 << (slot & 63);
+            }
+        } else {
+            for row in arr.rows() {
+                let gx = row[0];
+                let gy = row[1];
+                let tkey = pack_xy(gx >> PROX_TILE_BITS, gy >> PROX_TILE_BITS);
+                let slot = TiledI32Map::slot_of(gx, gy);
+                let entry = lmap.entry(tkey).or_insert([0u64; 4]);
+                entry[slot >> 6] |= 1u64 << (slot & 63);
+            }
+        }
+    }
+    Ok(by_layer)
+}
+
 static NEXT_PROX_FIELD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -2982,6 +3164,8 @@ pub struct GridObstacleMap {
     pub layer_proximity_costs: Vec<TiledI32Map>,
     /// Persistent Arc-shared base layer proximity field (O(1) attach/clone; effective cost = max(base, overlay))
     pub base_layer_proximity: Option<Arc<Vec<TiledI32Map>>>,
+    /// Wave 35A: Per-net zero-copy Arc-shared exempt proximity fields (cleared by clear_layer_proximity_overlay)
+    pub(crate) exempt_proximity_entries: Vec<ExemptProximityEntry>,
     /// Optional Arc-shared BGA ball via-column soft penalty map (None on non-BGA boards = 0 overhead)
     pub(crate) bga_ball_columns: Option<Arc<TiledBgaColMap>>,
     /// Active net exempted from its own BGA ball column penalties (0 = none)
@@ -3036,6 +3220,7 @@ impl GridObstacleMap {
             stub_proximity: TiledI32Map::new(),
             layer_proximity_costs: (0..num_layers).map(|_| TiledI32Map::new()).collect(),
             base_layer_proximity: None,
+            exempt_proximity_entries: Vec::new(),
             bga_ball_columns: None,
             bga_ball_exempt_net: 0,
             num_layers,
@@ -3140,6 +3325,7 @@ impl GridObstacleMap {
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            exempt_proximity_entries: self.exempt_proximity_entries.clone(),
             bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
             bga_ball_exempt_net: self.bga_ball_exempt_net,
             num_layers: self.num_layers,
@@ -3173,6 +3359,7 @@ impl GridObstacleMap {
             stub_proximity: self.stub_proximity.clone(),
             layer_proximity_costs: self.layer_proximity_costs.clone(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            exempt_proximity_entries: self.exempt_proximity_entries.clone(),
             bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
             bga_ball_exempt_net: 0,
             num_layers: self.num_layers,
@@ -3232,6 +3419,11 @@ impl GridObstacleMap {
                 .map(|m| m.clone_window(w))
                 .collect(),
             base_layer_proximity: self.base_layer_proximity.as_ref().map(Arc::clone),
+            exempt_proximity_entries: self
+                .exempt_proximity_entries
+                .iter()
+                .filter_map(|e| e.clone_window(w))
+                .collect(),
             bga_ball_columns: self.bga_ball_columns.as_ref().map(Arc::clone),
             bga_ball_exempt_net: 0,
             num_layers: self.num_layers,
@@ -3261,7 +3453,29 @@ impl GridObstacleMap {
         let blocked_vias_small_count: usize =
             self.blocked_vias_rungs.iter().map(|m| m.len()).sum();
         let stub_proximity_count = self.stub_proximity.len();
-        let layer_proximity_count: usize = if let Some(ref base) = self.base_layer_proximity {
+        let layer_proximity_count: usize = if !self.exempt_proximity_entries.is_empty() {
+            let mut total = 0usize;
+            for l in 0..self.num_layers {
+                let mut merged = self.layer_proximity_costs[l].clone();
+                if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(l)) {
+                    merged.merge_max_from(bm);
+                }
+                for entry in &self.exempt_proximity_entries {
+                    if entry.skips_layer(l) {
+                        continue;
+                    }
+                    if let Some(lm) = entry.layers.get(l) {
+                        lm.for_each_nonzero(|gx, gy, v| {
+                            if !entry.is_exempt(gx, gy, l) {
+                                merged.set_max(gx, gy, v);
+                            }
+                        });
+                    }
+                }
+                total += merged.len();
+            }
+            total
+        } else if let Some(ref base) = self.base_layer_proximity {
             let mut total = 0usize;
             for l in 0..self.num_layers {
                 let ov = &self.layer_proximity_costs[l];
@@ -3378,6 +3592,7 @@ impl GridObstacleMap {
         for layer_map in &mut self.layer_proximity_costs {
             layer_map.shrink_to_fit();
         }
+        self.exempt_proximity_entries.shrink_to_fit();
         self.allowed_cells.shrink_to_fit();
         for layer_set in &mut self.source_target_cells {
             layer_set.shrink_to_fit();
@@ -6214,7 +6429,27 @@ impl GridObstacleMap {
         for layer in 0..self.num_layers {
             let ltag = 10 + (layer as u64) * 16;
             let ov = &self.layer_proximity_costs[layer];
-            if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
+            if !self.exempt_proximity_entries.is_empty() {
+                let mut merged = ov.clone();
+                if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
+                    merged.merge_max_from(bm);
+                }
+                for entry in &self.exempt_proximity_entries {
+                    if entry.skips_layer(layer) {
+                        continue;
+                    }
+                    if let Some(lm) = entry.layers.get(layer) {
+                        lm.for_each_nonzero(|gx, gy, v| {
+                            if !entry.is_exempt(gx, gy, layer) {
+                                merged.set_max(gx, gy, v);
+                            }
+                        });
+                    }
+                }
+                merged.for_each_nonzero(|gx, gy, v| {
+                    h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
+                });
+            } else if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
                 bm.for_each_nonzero(|gx, gy, bv| {
                     let v = bv.max(ov.get(gx, gy));
                     h = h.wrapping_add(item(ltag, pack_xy(gx, gy), v as u32 as u64));
@@ -7182,10 +7417,102 @@ impl GridObstacleMap {
             .map_err(PyValueError::new_err)
     }
 
-    /// Clear ONLY the per-net overlay layer proximity costs, keeping any
-    /// attached persistent base `ProximityField` intact.
+    /// Wave 35A: Attach one or more `ProximityField`s zero-copy (O(1) Arc clone)
+    /// with a shared sparse tile-bitmask of own-pad exempt cells and optional per-field
+    /// `skip_layers`. Cleared automatically by `clear_layer_proximity_overlay` /
+    /// `clear_layer_proximity`. Bit-exact with `merge_layer_proximity_field_exempt`.
+    pub fn attach_exempt_proximity_fields(
+        &mut self,
+        fields: Vec<(PyRef<'_, ProximityField>, Option<Vec<usize>>)>,
+        exempt_by_layer: Vec<(i32, PyReadonlyArray2<i32>)>,
+    ) -> PyResult<usize> {
+        if fields.is_empty() {
+            return Ok(0);
+        }
+        // Validate all fields first (exception safety: zero mutation on error).
+        for (field, _) in &fields {
+            if field.num_layers > self.num_layers {
+                return Err(PyValueError::new_err(
+                    "ProximityField num_layers must be <= GridObstacleMap num_layers",
+                ));
+            }
+        }
+        let exempt_tiles = Arc::new(build_exempt_tile_masks(self.num_layers, &exempt_by_layer)?);
+        let mut prepared: Vec<(Arc<Vec<TiledI32Map>>, u64, Vec<usize>)> =
+            Vec::with_capacity(fields.len());
+        let mut total_cells = 0usize;
+        for (field, skip_layers) in &fields {
+            if field.is_empty() {
+                continue;
+            }
+            let mut skip_mask = 0u64;
+            let mut skip_extra = Vec::new();
+            if let Some(sk) = skip_layers {
+                for &l in sk {
+                    if l < 64 {
+                        skip_mask |= 1u64 << l;
+                    } else if !skip_extra.contains(&l) {
+                        skip_extra.push(l);
+                    }
+                }
+            }
+            let mut active_cells = 0usize;
+            for l in 0..field.num_layers {
+                let skipped = if l < 64 {
+                    ((skip_mask >> l) & 1) != 0
+                } else {
+                    skip_extra.contains(&l)
+                };
+                if skipped {
+                    continue;
+                }
+                let raw_n = field.layers[l].len();
+                if raw_n == 0 {
+                    continue;
+                }
+                // M3: Subtract exempt cells in O(|exempt|) so all-exempt layers are
+                // auto-skipped (matching eager merge on has_layer_proximity, return
+                // count, and mutation_rev!).
+                let ex_hits = exempt_tiles
+                    .get(l)
+                    .map_or(0, |em| count_exempt_hits_in_layer(&field.layers[l], em));
+                let eff_n = raw_n.saturating_sub(ex_hits);
+                if eff_n == 0 {
+                    if l < 64 {
+                        skip_mask |= 1u64 << l;
+                    } else if !skip_extra.contains(&l) {
+                        skip_extra.push(l);
+                    }
+                } else {
+                    active_cells += eff_n;
+                }
+            }
+            if active_cells == 0 {
+                continue;
+            }
+            total_cells += active_cells;
+            prepared.push((Arc::clone(&field.layers), skip_mask, skip_extra));
+        }
+        if prepared.is_empty() {
+            return Ok(0);
+        }
+        for (layers, skip_mask, skip_extra) in prepared {
+            self.exempt_proximity_entries.push(ExemptProximityEntry {
+                layers,
+                skip_mask,
+                skip_extra,
+                exempt_tiles: Arc::clone(&exempt_tiles),
+            });
+        }
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        Ok(total_cells)
+    }
+
+    /// Clear ONLY the per-net overlay layer proximity costs (and zero-copy exempt
+    /// overlay fields), keeping any attached persistent base `ProximityField` intact.
     pub fn clear_layer_proximity_overlay(&mut self) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        self.exempt_proximity_entries.clear();
         for layer_map in &mut self.layer_proximity_costs {
             layer_map.clear();
         }
@@ -7297,16 +7624,20 @@ impl GridObstacleMap {
         if let Some(bm) = self.base_layer_proximity.as_ref().and_then(|b| b.get(layer)) {
             res = res.max(bm.get(gx, gy));
         }
+        if !self.exempt_proximity_entries.is_empty() {
+            res = res.max(self.get_exempt_layer_proximity_cost(gx, gy, layer));
+        }
         if let Some(ref bga_cols) = self.bga_ball_columns {
             res = res.max(bga_cols.get_cost(gx, gy, self.bga_ball_exempt_net, layer));
         }
         res
     }
 
-    /// Clear ALL layer-specific proximity costs (both persistent base and overlay)
+    /// Clear ALL layer-specific proximity costs (persistent base, exempt overlays, and overlay)
     pub fn clear_layer_proximity(&mut self) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         self.base_layer_proximity = None;
+        self.exempt_proximity_entries.clear();
         for layer_map in &mut self.layer_proximity_costs {
             layer_map.clear();
         }
@@ -8654,10 +8985,33 @@ impl GridObstacleMap {
         if has_ov {
             return true;
         }
-        self.base_layer_proximity
+        if self.base_layer_proximity
             .as_ref()
             .and_then(|b| b.get(layer))
             .map_or(false, |m| !m.is_empty())
+        {
+            return true;
+        }
+        for entry in &self.exempt_proximity_entries {
+            if !entry.skips_layer(layer)
+                && entry.layers.get(layer).map_or(false, |m| !m.is_empty())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    pub(crate) fn get_exempt_layer_proximity_cost(&self, gx: i32, gy: i32, layer: usize) -> i32 {
+        let mut res = 0i32;
+        for entry in &self.exempt_proximity_entries {
+            let c = entry.get_cost(gx, gy, layer);
+            if c > res {
+                res = c;
+            }
+        }
+        res
     }
 
     #[inline]
