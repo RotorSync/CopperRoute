@@ -1882,16 +1882,6 @@ def get_stub_endpoints(pcb_data: PCBData, net_ids: List[int]) -> List[Tuple[floa
     # only built when more than one net is queried -- a single-net call (stub
     # layer switching, single-ended loop) pays the same O(all-segments) as the
     # historical scan, so the dict build would be pure overhead there.
-    import env_knobs as _ek
-    if _ek.CACHE_BY_NET and len(net_ids) > 1:
-        _seg_by = {}
-        for _s in pcb_data.segments:
-            _seg_by.setdefault(_s.net_id, []).append(_s)
-        _via_by = {}
-        for _v in pcb_data.vias:
-            _via_by.setdefault(_v.net_id, []).append(_v)
-    else:
-        _seg_by = _via_by = None
     stubs = []
     # One pass over the board's copper, not one per net: a builder asks for
     # every unrouted net on every prepare.
@@ -1904,21 +1894,45 @@ def get_stub_endpoints(pcb_data: PCBData, net_ids: List[int]) -> List[Tuple[floa
     for v in pcb_data.vias:
         if v.net_id in wanted:
             vias_by_net.setdefault(v.net_id, []).append(v)
+    memo = getattr(pcb_data, '_stub_free_ends_memo', None)
+    if memo is None:
+        memo = {}
+        try:
+            pcb_data._stub_free_ends_memo = memo
+        except Exception:
+            pass
+    elif len(memo) > 4096:
+        memo.clear()
     for net_id in net_ids:
         net_segments = segs_by_net.get(net_id, [])
         if len(net_segments) < 2:
             continue
         net_vias = vias_by_net.get(net_id, [])
+        net_pads = pcb_data.pads_by_net.get(net_id, ())
+        sig = (
+            tuple((s.start_x, s.start_y, s.end_x, s.end_y, s.layer) for s in net_segments),
+            tuple((v.x, v.y) for v in net_vias),
+            tuple((p.global_x, p.global_y) for p in net_pads),
+        )
+        cached = memo.get(net_id)
+        if cached is not None and cached[0] == sig:
+            if cached[1]:
+                stubs.extend(cached[1])
+            continue
         groups = find_connected_groups(net_segments, vias=net_vias)
         if len(groups) < 2:
+            memo[net_id] = (sig, ())
             continue
-        net_pads = pcb_data.pads_by_net.get(net_id, [])
+        net_stubs = []
         for group in groups:
             free_ends = find_stub_free_ends(group, net_pads)
             if free_ends:
-                # Include all free ends with their layers (for same-layer filtering)
                 for fe_x, fe_y, fe_layer in free_ends:
-                    stubs.append((fe_x, fe_y, fe_layer))
+                    net_stubs.append((fe_x, fe_y, fe_layer))
+        res_t = tuple(net_stubs)
+        memo[net_id] = (sig, res_t)
+        if res_t:
+            stubs.extend(res_t)
     return stubs
 
 

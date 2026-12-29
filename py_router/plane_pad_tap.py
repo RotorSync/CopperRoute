@@ -877,8 +877,11 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_net_tie_lift', '_attach_pts_memo', '_tap_map_cache',
                    # the keep-outs' cells: the window's are clipped to it, so
                    # kept on the board they stayed there after the window
-                   '_net_keepout_cells', '_net_keepout_unions',
-                   '_pairwise_clearance_cells'):
+                   '_net_keepout_cells', '_net_keepout_spans', '_net_keepout_unions',
+                   '_pairwise_clearance_cells', '_pairwise_clearance_spans',
+                   '_pairwise_static_geom', '_pairwise_static_masks',
+                   '_pairwise_dyn_masks', '_pairwise_baked_masks',
+                   '_pairwise_mask_span_memo', '_pairwise_max_clip_area'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 

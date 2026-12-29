@@ -128,15 +128,17 @@ def _dedup_max(out: np.ndarray) -> np.ndarray:
     return out[keep]
 
 
-def _publish_by_net(cache, rows_by_net, published=()):
+def _publish_by_net(cache, rows_by_net, published=(), dirty_nets=None):
     """Write each pour net's deduped rows under its own key, and drop the
     keys in `published` that this publish no longer carries. Returns the
-    keys written."""
+    keys written. When `dirty_nets` is provided, only recompute `_dedup_max`
+    for nets in `dirty_nets` (or missing from `cache`)."""
     keys = set()
     for net_id, rows in rows_by_net.items():
         if rows:
             key = fragility_cache_key(net_id)
-            cache[key] = _dedup_max(np.vstack(rows))
+            if dirty_nets is None or net_id in dirty_nets or key not in cache:
+                cache[key] = _dedup_max(np.vstack(rows))
             keys.add(key)
     for key in set(published) - keys:
         cache.pop(key, None)
@@ -285,7 +287,8 @@ class FragilityField:
         d = self._disc(r)
         m[j0:j1, i0:i1] &= ~d[j0 - (j - r):j1 - (j - r), i0 - (i - r):i1 - (i - r)]
 
-    def _carve_window(self, st, pcb_data, wj0, wj1, wi0, wi1):
+    def _carve_window(self, st, pcb_data, wj0, wj1, wi0, wi1,
+                      layer_segs=None, cand_vias=None):
         """Rebuild st.mask in the window from orig minus ALL foreign copper
         (segments on the pour's layer + via barrels) intersecting it.
         Idempotent: pre-existing copper is already a hole in orig."""
@@ -295,31 +298,38 @@ class FragilityField:
         wx0, wy0 = self.coord.to_float(st.gx0 + wi0, st.gy0 + wj0)
         wx1, wy1 = self.coord.to_float(st.gx0 + wi1, st.gy0 + wj1)
         marg = self.carve_r_mm + 1.0
-        for s in pcb_data.segments:
-            if s.net_id == st.net_id or s.layer != st.layer:
+        mx0, mx1 = wx0 - marg, wx1 + marg
+        my0, my1 = wy0 - marg, wy1 + marg
+        st_nid = st.net_id
+        st_layer = st.layer
+        gx_off = st.gx0 + wi0
+        gy_off = st.gy0 + wj0
+        segs_iter = pcb_data.segments if layer_segs is None else layer_segs
+        for s in segs_iter:
+            if s.net_id == st_nid or (layer_segs is None and s.layer != st_layer):
                 continue
-            if max(s.start_x, s.end_x) < wx0 - marg or \
-               min(s.start_x, s.end_x) > wx1 + marg or \
-               max(s.start_y, s.end_y) < wy0 - marg or \
-               min(s.start_y, s.end_y) > wy1 + marg:
+            sx0, sx1 = (s.start_x, s.end_x) if s.start_x <= s.end_x else (s.end_x, s.start_x)
+            if sx1 < mx0 or sx0 > mx1:
+                continue
+            sy0, sy1 = (s.start_y, s.end_y) if s.start_y <= s.end_y else (s.end_y, s.start_y)
+            if sy1 < my0 or sy0 > my1:
                 continue
             r = max(1, int(round((s.width / 2.0 + self.carve_r_mm) / step)))
-            n = max(1, int(math.hypot(s.end_x - s.start_x,
-                                      s.end_y - s.start_y) / step))
+            dx = s.end_x - s.start_x
+            dy = s.end_y - s.start_y
+            n = max(1, int(math.hypot(dx, dy) / step))
             for t in range(n + 1):
-                x = s.start_x + (s.end_x - s.start_x) * t / n
-                y = s.start_y + (s.end_y - s.start_y) * t / n
-                gi, gj = self.coord.to_grid(x, y)
-                self._stamp_disc(win, gj - st.gy0 - wj0, gi - st.gx0 - wi0, r)
-        for v in pcb_data.vias:
-            if v.net_id == st.net_id:
+                gi, gj = self.coord.to_grid(s.start_x + dx * t / n, s.start_y + dy * t / n)
+                self._stamp_disc(win, gj - gy_off, gi - gx_off, r)
+        vias_iter = pcb_data.vias if cand_vias is None else cand_vias
+        for v in vias_iter:
+            if v.net_id == st_nid:
                 continue
-            if not (wx0 - marg <= v.x <= wx1 + marg and
-                    wy0 - marg <= v.y <= wy1 + marg):
+            if not (mx0 <= v.x <= mx1 and my0 <= v.y <= my1):
                 continue
             r = max(1, int(round((v.size / 2.0 + self.carve_r_mm) / step)))
             gi, gj = self.coord.to_grid(v.x, v.y)
-            self._stamp_disc(win, gj - st.gy0 - wj0, gi - st.gx0 - wi0, r)
+            self._stamp_disc(win, gj - gy_off, gi - gx_off, r)
         st.mask[wj0:wj1, wi0:wi1] = win
 
     def _regen_rows(self, st):
@@ -363,7 +373,11 @@ class FragilityField:
         if not boxes and not allv:
             return
         pad_mm = self.carve_r_mm + self.depth * self.coord.grid_step
-        changed = False
+        # Pre-compute overlapping (st, wi0, wi1, wj0, wj1, ci0, ci1, cj0, cj1)
+        # so we index segments by layer and pre-filter vias ONCE per refresh.
+        targets = []
+        needed_layers = set()
+        ux0, uy0, ux1, uy1 = np.inf, np.inf, -np.inf, -np.inf
         for st in self.states:
             bb = [np.inf, np.inf, -np.inf, -np.inf]
             if st.li in boxes:
@@ -377,31 +391,60 @@ class FragilityField:
                 continue
             gi0, gj0 = self.coord.to_grid(bb[0] - pad_mm, bb[1] - pad_mm)
             gi1, gj1 = self.coord.to_grid(bb[2] + pad_mm, bb[3] + pad_mm)
-            # inner write window (state-local), compute window adds one more
-            # depth margin so erosion distances at the write edge are exact
             wi0 = max(0, gi0 - st.gx0); wi1 = min(st.W, gi1 - st.gx0 + 1)
             wj0 = max(0, gj0 - st.gy0); wj1 = min(st.H, gj1 - st.gy0 + 1)
             if wi0 >= wi1 or wj0 >= wj1:
                 continue
             ci0 = max(0, wi0 - self.depth); ci1 = min(st.W, wi1 + self.depth)
             cj0 = max(0, wj0 - self.depth); cj1 = min(st.H, wj1 + self.depth)
-            self._carve_window(st, pcb_data, cj0, cj1, ci0, ci1)
-            dist = _erode_depth(st.mask[cj0:cj1, ci0:ci1], self.depth)
-            st.dist[wj0:wj1, wi0:wi1] = dist[wj0 - cj0:wj1 - cj0,
-                                             wi0 - ci0:wi1 - ci0]
-            self._regen_rows(st)
-            changed = True
-        if changed:
-            self.publish()
+            targets.append((st, wi0, wi1, wj0, wj1, ci0, ci1, cj0, cj1))
+            needed_layers.add(st.layer)
+            wx0, wy0 = self.coord.to_float(st.gx0 + ci0, st.gy0 + cj0)
+            wx1, wy1 = self.coord.to_float(st.gx0 + ci1, st.gy0 + cj1)
+            if wx0 < ux0: ux0 = wx0
+            if wy0 < uy0: uy0 = wy0
+            if wx1 > ux1: ux1 = wx1
+            if wy1 > uy1: uy1 = wy1
+        dirty_nets = set()
+        if targets:
+            marg = self.carve_r_mm + 1.0
+            umx0, umx1 = ux0 - marg, ux1 + marg
+            umy0, umy1 = uy0 - marg, uy1 + marg
+            segs_by_layer: Dict[str, list] = {ly: [] for ly in needed_layers}
+            for s in pcb_data.segments:
+                bucket = segs_by_layer.get(s.layer)
+                if bucket is None:
+                    continue
+                sx0, sx1 = (s.start_x, s.end_x) if s.start_x <= s.end_x else (s.end_x, s.start_x)
+                if sx1 < umx0 or sx0 > umx1:
+                    continue
+                sy0, sy1 = (s.start_y, s.end_y) if s.start_y <= s.end_y else (s.end_y, s.start_y)
+                if sy1 < umy0 or sy0 > umy1:
+                    continue
+                bucket.append(s)
+            cand_vias = [v for v in pcb_data.vias
+                         if umx0 <= v.x <= umx1 and umy0 <= v.y <= umy1]
+            for st, wi0, wi1, wj0, wj1, ci0, ci1, cj0, cj1 in targets:
+                self._carve_window(st, pcb_data, cj0, cj1, ci0, ci1,
+                                   layer_segs=segs_by_layer[st.layer],
+                                   cand_vias=cand_vias)
+                dist = _erode_depth(st.mask[cj0:cj1, ci0:ci1], self.depth)
+                st.dist[wj0:wj1, wi0:wi1] = dist[wj0 - cj0:wj1 - cj0,
+                                                 wi0 - ci0:wi1 - ci0]
+                self._regen_rows(st)
+                dirty_nets.add(st.net_id)
+        if dirty_nets:
+            self.publish(dirty_nets=dirty_nets)
             self.refreshes += 1
         self.refresh_s += _time.perf_counter() - t0
 
-    def publish(self):
+    def publish(self, dirty_nets=None):
         by_net: Dict[int, list] = {}
         for st in self.states:
             if st.rows is not None:
                 by_net.setdefault(st.net_id, []).append(st.rows)
-        self._published = _publish_by_net(self.cache, by_net, self._published)
+        self._published = _publish_by_net(self.cache, by_net, self._published,
+                                          dirty_nets=dirty_nets)
 
 
 def carve_in_memory_copper(config, pcb_data) -> None:

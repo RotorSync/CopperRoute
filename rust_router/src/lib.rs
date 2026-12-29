@@ -2403,6 +2403,10 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<cleanup_kernels::ConnGraphFast>()?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::concat_dedup_i32_rows_rs, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::paint_domain_halo_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::paint_domain_halo_or_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::cells_to_vertical_spans_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::concat_cells_to_vertical_spans_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::mask2d_to_vertical_spans_rs, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::segment_hits_keepout_rings, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::seg_pad_edge_dist_analytic, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_components_rs, m)?)?;

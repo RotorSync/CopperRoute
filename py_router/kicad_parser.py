@@ -9886,7 +9886,14 @@ LIVE_COPPER_MEMOS = (
     '_foreign_via_arr_cache', '_gopn_cache', '_net_graph_cache',
     '_pourable_anchor_cache', '_tap_spatial_index_cache', '_attach_pts_memo', '_chip_active_pads_memo',
     '_blockid_geom_memo', '_via_place_fail_memo',
-    '_moat_copper_grid_cache', '_moat_pad_grid_cache', '_moat_rules_cache')
+    '_moat_copper_grid_cache', '_moat_pad_grid_cache', '_moat_rules_cache',
+    '_stub_free_ends_memo', '_wt4_ref_pours_meta', '_wt4_ref_seg_runs_cache',
+    '_wt4_ref_dyn_sig_cache', '_wt4_ref_dyn_poured_cache',
+    '_net_keepout_spans', '_pairwise_clearance_spans',
+    '_pairwise_static_masks', '_pairwise_dyn_masks',
+    '_pairwise_static_geom', '_pairwise_mask_span_memo', '_pairwise_baked_masks',
+    '_pairwise_clearance_cells', '_pairwise_max_clip_area',
+    '_wt4_ref_plane_meta', '_wt4_ref_static_voids')
 
 
 def _pcbnew_paste_setup(board, board_info, to_mm) -> None:

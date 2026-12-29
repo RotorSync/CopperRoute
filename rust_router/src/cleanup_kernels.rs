@@ -1033,7 +1033,8 @@ fn py_round_i32(v: f64) -> i32 {
     }
 }
 
-fn paint_domain_halo_impl(
+fn paint_domain_halo_into(
+    mask: &mut [bool],
     ny: usize,
     nx: usize,
     gx0: i32,
@@ -1045,10 +1046,9 @@ fn paint_domain_halo_impl(
     step: f64,
     circles: &[(f64, f64, f64)],
     capsules: &[(f64, f64, f64, f64, f64)],
-) -> Vec<bool> {
-    let mut mask = vec![false; ny * nx];
-    if ny == 0 || nx == 0 || step <= 0.0 {
-        return mask;
+) {
+    if ny == 0 || nx == 0 || step <= 0.0 || mask.len() < ny * nx {
+        return;
     }
     let inv_step = 1.0 / step;
     let gx1 = gx0 + (nx as i32) - 1;
@@ -1147,7 +1147,405 @@ fn paint_domain_halo_impl(
         }
     }
 
+}
+
+fn paint_domain_halo_impl(
+    ny: usize,
+    nx: usize,
+    gx0: i32,
+    gy0: i32,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
+    step: f64,
+    circles: &[(f64, f64, f64)],
+    capsules: &[(f64, f64, f64, f64, f64)],
+) -> Vec<bool> {
+    let mut mask = vec![false; ny * nx];
+    paint_domain_halo_into(&mut mask, ny, nx, gx0, gy0, bx0, by0, bx1, by1, step, circles, capsules);
     mask
+}
+
+/// Clone `base_mask` and OR-paint additional circles and capsules directly into it.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn paint_domain_halo_or_rs<'py>(
+    py: Python<'py>,
+    base_mask: PyReadonlyArray2<'py, bool>,
+    gx0: i32,
+    gy0: i32,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
+    step: f64,
+    circles: Vec<(f64, f64, f64)>,
+    capsules: Vec<(f64, f64, f64, f64, f64)>,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    let v = base_mask.as_array();
+    let ny = v.nrows();
+    let nx = v.ncols();
+    let mut flat = if let Some(sl) = v.as_slice() {
+        sl.to_vec()
+    } else {
+        let mut buf = Vec::with_capacity(ny * nx);
+        for r in 0..ny {
+            for c in 0..nx {
+                buf.push(v[(r, c)]);
+            }
+        }
+        buf
+    };
+    paint_domain_halo_into(&mut flat, ny, nx, gx0, gy0, bx0, by0, bx1, by1, step, &circles, &capsules);
+    let out = numpy::ndarray::Array2::from_shape_vec((ny, nx), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py))
+}
+
+/// Concatenate a list of (N_i, cols) int32 arrays (cols=2 or 3), sort+dedup once,
+/// and emit vertical spans (M, cols+1) directly (skips intermediate concat+dedup copy).
+#[pyfunction]
+pub fn concat_cells_to_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    arrays: Vec<PyReadonlyArray2<'py, i32>>,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    if cols != 2 && cols != 3 {
+        return Err(PyValueError::new_err("concat_cells_to_vertical_spans_rs: expected cols 2 or 3"));
+    }
+    let total_rows: usize = arrays.iter().map(|a| a.as_array().nrows()).sum();
+    if total_rows == 0 {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, cols + 1));
+        return Ok(empty.into_pyarray(py));
+    }
+    if cols == 3 {
+        let mut pts: Vec<(i32, i32, i32)> = Vec::with_capacity(total_rows);
+        for arr in &arrays {
+            let v = arr.as_array();
+            if v.ncols() != 3 {
+                return Err(PyValueError::new_err("expected array with 3 columns"));
+            }
+            if let Some(sl) = v.as_slice() {
+                for ch in sl.chunks_exact(3) {
+                    pts.push((ch[2], ch[0], ch[1]));
+                }
+            } else {
+                for r in 0..v.nrows() {
+                    pts.push((v[(r, 2)], v[(r, 0)], v[(r, 1)]));
+                }
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let mut flat: Vec<i32> = Vec::with_capacity(pts.len().min(65536) * 4);
+        let mut i = 0usize;
+        while i < pts.len() {
+            let (layer, gx, lo) = pts[i];
+            let mut hi = lo;
+            i += 1;
+            while i < pts.len() && pts[i].0 == layer && pts[i].1 == gx && hi.checked_add(1) == Some(pts[i].2) {
+                hi = pts[i].2;
+                i += 1;
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+            flat.push(layer);
+        }
+        let m = flat.len() / 4;
+        let out = numpy::ndarray::Array2::from_shape_vec((m, 4), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(out.into_pyarray(py))
+    } else {
+        let mut pts: Vec<(i32, i32)> = Vec::with_capacity(total_rows);
+        for arr in &arrays {
+            let v = arr.as_array();
+            if v.ncols() != 2 {
+                return Err(PyValueError::new_err("expected array with 2 columns"));
+            }
+            if let Some(sl) = v.as_slice() {
+                for ch in sl.chunks_exact(2) {
+                    pts.push((ch[0], ch[1]));
+                }
+            } else {
+                for r in 0..v.nrows() {
+                    pts.push((v[(r, 0)], v[(r, 1)]));
+                }
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let mut flat: Vec<i32> = Vec::with_capacity(pts.len().min(65536) * 3);
+        let mut i = 0usize;
+        while i < pts.len() {
+            let (gx, lo) = pts[i];
+            let mut hi = lo;
+            i += 1;
+            while i < pts.len() && pts[i].0 == gx && hi.checked_add(1) == Some(pts[i].1) {
+                hi = pts[i].1;
+                i += 1;
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+        }
+        let m = flat.len() / 3;
+        let out = numpy::ndarray::Array2::from_shape_vec((m, 3), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(out.into_pyarray(py))
+    }
+}
+
+/// Convert deduplicated or arbitrary (N, 3) [gx, gy, layer] -> (M, 4) [gx, y_lo, y_hi, layer]
+/// or (N, 2) [gx, gy] -> (M, 3) [gx, y_lo, y_hi] vertical spans for GridObstacleMap span batch APIs.
+#[pyfunction]
+pub fn cells_to_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    cells: PyReadonlyArray2<'py, i32>,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let v = cells.as_array();
+    let n = v.nrows();
+    let cols = v.ncols();
+    if cols != 2 && cols != 3 {
+        return Err(PyValueError::new_err("cells_to_vertical_spans_rs: expected 2 or 3 columns"));
+    }
+    if n == 0 {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, cols + 1));
+        return Ok(empty.into_pyarray(py));
+    }
+    if cols == 3 {
+        let mut pts: Vec<(i32, i32, i32)> = Vec::with_capacity(n);
+        if let Some(sl) = v.as_slice() {
+            for ch in sl.chunks_exact(3) {
+                pts.push((ch[2], ch[0], ch[1]));
+            }
+        } else {
+            for r in 0..n {
+                pts.push((v[(r, 2)], v[(r, 0)], v[(r, 1)]));
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let mut flat: Vec<i32> = Vec::with_capacity(pts.len().min(65536) * 4);
+        let mut i = 0usize;
+        while i < pts.len() {
+            let (layer, gx, lo) = pts[i];
+            let mut hi = lo;
+            i += 1;
+            while i < pts.len() && pts[i].0 == layer && pts[i].1 == gx && hi.checked_add(1) == Some(pts[i].2) {
+                hi = pts[i].2;
+                i += 1;
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+            flat.push(layer);
+        }
+        let m = flat.len() / 4;
+        let out = numpy::ndarray::Array2::from_shape_vec((m, 4), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(out.into_pyarray(py))
+    } else {
+        let mut pts: Vec<(i32, i32)> = Vec::with_capacity(n);
+        if let Some(sl) = v.as_slice() {
+            for ch in sl.chunks_exact(2) {
+                pts.push((ch[0], ch[1]));
+            }
+        } else {
+            for r in 0..n {
+                pts.push((v[(r, 0)], v[(r, 1)]));
+            }
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        let mut flat: Vec<i32> = Vec::with_capacity(pts.len().min(65536) * 3);
+        let mut i = 0usize;
+        while i < pts.len() {
+            let (gx, lo) = pts[i];
+            let mut hi = lo;
+            i += 1;
+            while i < pts.len() && pts[i].0 == gx && hi.checked_add(1) == Some(pts[i].1) {
+                hi = pts[i].1;
+                i += 1;
+            }
+            flat.push(gx);
+            flat.push(lo);
+            flat.push(hi);
+        }
+        let m = flat.len() / 3;
+        let out = numpy::ndarray::Array2::from_shape_vec((m, 3), flat)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(out.into_pyarray(py))
+    }
+}
+
+fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec<bool> {
+    if shell_wall <= 0 || ny <= (2 * shell_wall as usize) || nx <= (2 * shell_wall as usize) {
+        return src.to_vec();
+    }
+    let mut eroded = src.to_vec();
+    let mut h = vec![false; ny * nx];
+    let mut v = vec![false; ny * nx];
+    for _ in 0..shell_wall {
+        h.fill(false);
+        for r in 0..ny {
+            let row = r * nx;
+            for c in 1..(nx - 1) {
+                h[row + c] = eroded[row + c - 1] && eroded[row + c] && eroded[row + c + 1];
+            }
+        }
+        v.fill(false);
+        let mut any_true = false;
+        for r in 1..(ny - 1) {
+            let rm1 = (r - 1) * nx;
+            let r0 = r * nx;
+            let rp1 = (r + 1) * nx;
+            for c in 0..nx {
+                let b = h[rm1 + c] && h[r0 + c] && h[rp1 + c];
+                v[r0 + c] = b;
+                any_true |= b;
+            }
+        }
+        std::mem::swap(&mut eroded, &mut v);
+        if !any_true {
+            return src.to_vec();
+        }
+    }
+    let mut out = vec![false; ny * nx];
+    for i in 0..(ny * nx) {
+        out[i] = src[i] && !eroded[i];
+    }
+    out
+}
+
+/// Extract vertical spans directly from a (ny, nx) boolean mask, optionally
+/// applying an exact `shell_wall`-pass 3x3 erosion shell (`_shell_of_mask`).
+/// When `layer >= 0`, emits (M, 4) [gx, y_lo, y_hi, layer]; when `layer < 0`,
+/// emits (M, 3) [gx, y_lo, y_hi].
+#[pyfunction]
+pub fn mask2d_to_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    mask: PyReadonlyArray2<'py, bool>,
+    gx0: i32,
+    gy0: i32,
+    layer: i32,
+    shell_wall: i32,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let v = mask.as_array();
+    let ny = v.nrows();
+    let nx = v.ncols();
+    let out_cols = if layer >= 0 { 4 } else { 3 };
+    if ny == 0 || nx == 0 {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, out_cols));
+        return Ok(empty.into_pyarray(py));
+    }
+    let owned_src: Vec<bool>;
+    let src_slice: &[bool] = if let Some(sl) = v.as_slice() {
+        sl
+    } else {
+        let mut buf = Vec::with_capacity(ny * nx);
+        for r in 0..ny {
+            for c in 0..nx {
+                buf.push(v[(r, c)]);
+            }
+        }
+        owned_src = buf;
+        &owned_src
+    };
+    // Find active bounding box of true cells in one fast pass (skips empty
+    // masks in microseconds and shrinks erosion on localized domains 10x-100x).
+    let mut r_min = ny;
+    let mut r_max = 0usize;
+    let mut c_min = nx;
+    let mut c_max = 0usize;
+    let mut true_count = 0usize;
+    for r in 0..ny {
+        let row = &src_slice[r * nx..(r + 1) * nx];
+        if let Some(first_c) = row.iter().position(|&b| b) {
+            if r < r_min { r_min = r; }
+            r_max = r;
+            if first_c < c_min { c_min = first_c; }
+            let last_c = row.iter().rposition(|&b| b).unwrap();
+            if last_c > c_max { c_max = last_c; }
+            if shell_wall > 0 && true_count <= 40_000 {
+                true_count += row[first_c..=last_c].iter().filter(|&&b| b).count();
+            }
+        }
+    }
+    if r_min >= ny {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, out_cols));
+        return Ok(empty.into_pyarray(py));
+    }
+
+    // Pad by 1 cell inside [0..ny, 0..nx] so every cell outside [r_min..=r_max,
+    // c_min..=c_max] is false; eroding the sub-rectangle is bit-for-bit identical
+    // to eroding the full (ny, nx) array (including border semantics).
+    let sr0 = r_min.saturating_sub(1);
+    let sr1 = (r_max + 1).min(ny - 1);
+    let sc0 = c_min.saturating_sub(1);
+    let sc1 = (c_max + 1).min(nx - 1);
+    let sny = sr1 - sr0 + 1;
+    let snx = sc1 - sc0 + 1;
+
+    let mut flat: Vec<i32> = Vec::new();
+    if shell_wall > 0 && true_count > 40_000 {
+        let mut sub = vec![false; sny * snx];
+        for r in 0..sny {
+            let src_off = (sr0 + r) * nx + sc0;
+            sub[r * snx..(r + 1) * snx].copy_from_slice(&src_slice[src_off..src_off + snx]);
+        }
+        let active = mask2d_shell_impl(&sub, sny, snx, shell_wall);
+        for x in 0..snx {
+            let gx = gx0 + ((sc0 + x) as i32);
+            let mut y = 0usize;
+            while y < sny {
+                if active[y * snx + x] {
+                    let y_lo = y;
+                    y += 1;
+                    while y < sny && active[y * snx + x] {
+                        y += 1;
+                    }
+                    let y_hi = y - 1;
+                    flat.push(gx);
+                    flat.push(gy0 + ((sr0 + y_lo) as i32));
+                    flat.push(gy0 + ((sr0 + y_hi) as i32));
+                    if layer >= 0 {
+                        flat.push(layer);
+                    }
+                } else {
+                    y += 1;
+                }
+            }
+        }
+    } else {
+        for x in c_min..=c_max {
+            let gx = gx0 + (x as i32);
+            let mut y = r_min;
+            while y <= r_max {
+                if src_slice[y * nx + x] {
+                    let y_lo = y;
+                    y += 1;
+                    while y <= r_max && src_slice[y * nx + x] {
+                        y += 1;
+                    }
+                    let y_hi = y - 1;
+                    flat.push(gx);
+                    flat.push(gy0 + (y_lo as i32));
+                    flat.push(gy0 + (y_hi as i32));
+                    if layer >= 0 {
+                        flat.push(layer);
+                    }
+                } else {
+                    y += 1;
+                }
+            }
+        }
+    }
+    let m = flat.len() / out_cols;
+    let out = numpy::ndarray::Array2::from_shape_vec((m, out_cols), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py))
 }
 
 /// Rasterize circles and capsules onto a (ny, nx) boolean grid matching
@@ -1251,5 +1649,17 @@ mod tests {
         assert!(m[5 * 11 + 5]);
         assert!(m[1 * 11 + 5]);
         assert!(!m[10 * 11 + 10]);
+    }
+
+    #[test]
+    fn mask2d_shell_erodes_interior() {
+        let ny = 15;
+        let nx = 15;
+        let src = vec![true; ny * nx];
+        let sh = mask2d_shell_impl(&src, ny, nx, 5);
+        assert!(!sh[7 * nx + 7]);
+        assert!(sh[0 * nx + 7]);
+        assert!(sh[4 * nx + 7]);
+        assert!(!sh[5 * nx + 5]);
     }
 }

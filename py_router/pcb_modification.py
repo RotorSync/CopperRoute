@@ -14216,6 +14216,21 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_moat_copper_grid_cache',
         '_pfm_static_sig_cache',
         '_pfm_init_pk_cache',
+        '_stub_free_ends_memo',
+        '_pairwise_static_masks',
+        '_pairwise_dyn_masks',
+        '_pairwise_clearance_spans',
+        '_pairwise_static_geom',
+        '_pairwise_mask_span_memo',
+        '_pairwise_baked_masks',
+        '_pairwise_clearance_cells',
+        '_pairwise_max_clip_area',
+        '_wt4_ref_plane_meta',
+        '_wt4_ref_static_voids',
+        '_wt4_ref_pours_meta',
+        '_wt4_ref_seg_runs_cache',
+        '_wt4_ref_dyn_sig_cache',
+        '_wt4_ref_dyn_poured_cache',
     ):
         if hasattr(pcb_data, _attr):
             try:

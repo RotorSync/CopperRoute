@@ -1537,68 +1537,42 @@ def _dynamic_ref_slot_field(pcb_data, config, cost_mm: float,
     poured_layers = {rl for rls in refs.values() for rl in rls}
     sig_layers = {sl for sl, rls in refs.items() if rls}
 
+    rev = _ref_plane_revision(pcb_data)
+    gs_key = round(gs, 6)
+    base_key = (rev, gs_key, tuple(config.layers), layer_costs, cost_grid)
+
     segs_by_layer: Dict[str, List] = defaultdict(list)
-    fp_parts = []
+    poured_fp_parts = []
+    sig_fp_parts = []
     for s in pcb_data.segments:
         if getattr(s, "graphic", False):
             continue
-        if s.layer in poured_layers or s.layer in sig_layers:
-            segs_by_layer[s.layer].append(s)
-            gx1, gy1 = coord.to_grid(s.start_x, s.start_y)
-            gx2, gy2 = coord.to_grid(s.end_x, s.end_y)
-            hw_g = coord.to_grid_dist((s.width or 0.0) / 2.0)
-            fp_parts.append((s.layer, s.net_id, gx1, gy1, gx2, gy2, hw_g))
+        sl = s.layer
+        in_poured = sl in poured_layers
+        in_sig = sl in sig_layers
+        if not (in_poured or in_sig):
+            continue
+        segs_by_layer[sl].append(s)
+        if in_poured or (in_sig and s.net_id in sig_ids):
+            rec = (sl, s.net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+            if in_poured:
+                poured_fp_parts.append(rec)
+            if in_sig and s.net_id in sig_ids:
+                sig_fp_parts.append(rec)
 
-    if not fp_parts:
+    if not poured_fp_parts and not sig_fp_parts:
         return np.empty((0, 4), dtype=np.int32)
-    fp = hash(tuple(fp_parts))
 
-    cache_key = (_ref_plane_revision(pcb_data), fp, round(gs, 6), tuple(config.layers), layer_costs, cost_grid)
-    cache = getattr(pcb_data, "_wt4_ref_dyn_cache", None)
-    if cache is not None and cache[0] == cache_key:
-        sig_layer_arr, poured_layer_arr = cache[1]
-    else:
-        def _rasterize_layer_sources(dest_sources: Dict[int, List[Tuple[object, float, float]]]) -> np.ndarray:
-            if _rust_rasterize_slot_field is not None:
-                parts = []
-                for lidx in sorted(dest_sources):
-                    if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
-                        continue
-                    lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
-                    scale = max(1.0, min(lc, 6.0))
-                    by_bucket: Dict[Tuple[int, int, int], List] = defaultdict(list)
-                    for seg, rad_mm, mult in dest_sources[lidx]:
-                        hw_g = coord.to_grid_dist((seg.width or 0.0) / 2.0)
-                        r_g = max(1, int(math.ceil(rad_mm / gs)))
-                        c_g = int(round(cost_grid * mult * scale))
-                        if c_g > 0:
-                            by_bucket[(hw_g, r_g, c_g)].append(seg)
-                    offsets_list = []
-                    r_segs = []
-                    for (hw_g, r_g, c_g), slist in by_bucket.items():
-                        offsets_np = _get_proximity_offsets_np(r_g, c_g, hw_g)
-                        if len(offsets_np) == 0:
-                            continue
-                        bi = len(offsets_list)
-                        offsets_list.append([(int(r[0]), int(r[1]), int(r[2])) for r in offsets_np.tolist()])
-                        for seg in slist:
-                            gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
-                            gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-                            r_segs.append((gx1, gy1, gx2, gy2, bi))
-                    if r_segs:
-                        part = _rust_rasterize_slot_field(int(lidx), r_segs, offsets_list, int(sample_every))
-                        if len(part):
-                            parts.append(part)
-                if not parts:
-                    return np.empty((0, 4), dtype=np.int32)
-                return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
-            out_l, out_c, out_v = [], [], []
+    def _rasterize_layer_sources(dest_sources: Dict[int, List[Tuple[object, float, float]]]) -> np.ndarray:
+        if not dest_sources:
+            return np.empty((0, 4), dtype=np.int32)
+        if _rust_rasterize_slot_field is not None:
+            parts = []
             for lidx in sorted(dest_sources):
                 if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
                     continue
                 lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
                 scale = max(1.0, min(lc, 6.0))
-                l_cells, l_costs = [], []
                 by_bucket: Dict[Tuple[int, int, int], List] = defaultdict(list)
                 for seg, rad_mm, mult in dest_sources[lidx]:
                     hw_g = coord.to_grid_dist((seg.width or 0.0) / 2.0)
@@ -1606,125 +1580,233 @@ def _dynamic_ref_slot_field(pcb_data, config, cost_mm: float,
                     c_g = int(round(cost_grid * mult * scale))
                     if c_g > 0:
                         by_bucket[(hw_g, r_g, c_g)].append(seg)
+                offsets_list = []
+                r_segs = []
                 for (hw_g, r_g, c_g), slist in by_bucket.items():
                     offsets_np = _get_proximity_offsets_np(r_g, c_g, hw_g)
                     if len(offsets_np) == 0:
                         continue
-                    off_xy = offsets_np[:, :2].astype(np.int64)
-                    off_v = offsets_np[:, 2].astype(np.int64)
+                    bi = len(offsets_list)
+                    offsets_list.append([(int(r[0]), int(r[1]), int(r[2])) for r in offsets_np.tolist()])
                     for seg in slist:
                         gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
                         gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-                        pts = list(walk_line(gx1, gy1, gx2, gy2))[::sample_every]
-                        if not pts:
-                            continue
-                        pts_arr = np.asarray(pts, dtype=np.int64)
-                        cells = (pts_arr[:, None, :] + off_xy[None, :, :]).reshape(-1, 2)
-                        costs = np.broadcast_to(off_v[None, :], (len(pts_arr), len(off_v))).reshape(-1)
-                        l_cells.append(cells)
-                        l_costs.append(costs)
-                if not l_cells:
-                    continue
-                all_c = np.concatenate(l_cells, axis=0)
-                all_v = np.concatenate(l_costs, axis=0)
-                keyed = _pack_xy_np(all_c)
-                uniq, inv = np.unique(keyed, return_inverse=True)
-                max_v = np.zeros(len(uniq), dtype=np.int64)
-                np.maximum.at(max_v, inv, all_v)
-                gx, gy = _unpack_xy_np(uniq)
-                out_l.append(np.full(len(uniq), lidx, dtype=np.int32))
-                out_c.append(np.stack([gx, gy], axis=1))
-                out_v.append(max_v.astype(np.int32))
-            if not out_l:
+                        r_segs.append((gx1, gy1, gx2, gy2, bi))
+                if r_segs:
+                    part = _rust_rasterize_slot_field(int(lidx), r_segs, offsets_list, int(sample_every))
+                    if len(part):
+                        parts.append(part)
+            if not parts:
                 return np.empty((0, 4), dtype=np.int32)
-            return np.concatenate([
-                np.concatenate(out_l)[:, None],
-                np.concatenate(out_c),
-                np.concatenate(out_v)[:, None],
-            ], axis=1).astype(np.int32)
-
-        from kicad_parser import pour_zones as _pz_dyn
-        from check_connected import point_in_polygon as _pip_dyn
-        _pours_by_rl = defaultdict(list)
-        for _z in _pz_dyn(getattr(pcb_data, "zones", None)):
-            if len(getattr(_z, "polygon", None) or ()) >= 3:
-                _pours_by_rl[_z.layer].append(_z)
-        for _rl_k in _pours_by_rl:
-            _pours_by_rl[_rl_k].sort(key=lambda z: getattr(z, "priority", 0), reverse=True)
-
-        def _owner_at_rl(rl_pours_sorted, qx: float, qy: float):
-            for _z in rl_pours_sorted:
-                if _pip_dyn(qx, qy, _z.polygon) and not any(
-                    _pip_dyn(qx, qy, _h) for _h in (getattr(_z, "holes", None) or ()) if len(_h) >= 3
-                ):
-                    return _z.net_id
-            return None
-
-        sig_dest: Dict[int, List] = defaultdict(list)
-        for sl, rls in refs.items():
-            if not rls or sl not in layer_map:
+            return np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        out_l, out_c, out_v = [], [], []
+        for lidx in sorted(dest_sources):
+            if 0 <= lidx < len(layer_costs) and layer_costs[lidx] < 0:
                 continue
-            mult = 1.0 if len(rls) == 1 else 0.55
-            for rl in rls:
-                pnids = pour_nets_by_layer.get(rl, set())
-                zclr = zone_clr_by_layer.get(rl, 0.25)
-                rad = max(0.35, zclr + 0.15)
-                rl_pours = _pours_by_rl.get(rl, ())
-                multi_pour = len(pnids) > 1
-                for s in segs_by_layer.get(rl, ()):
-                    if s.net_id not in pnids:
-                        sig_dest[layer_map[sl]].append((s, rad, mult))
-                    elif multi_pour:
-                        # Split/overlapping pour layer: clip segment into sub-runs
-                        # whose highest-priority pour owner != s.net_id so even partial
-                        # crossings (e.g. GND track crossing into a power island) stamp!
-                        seg_len = math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
-                        n_sub = max(2, int(math.ceil(seg_len / max(0.15, min(0.25, gs)))))
-                        run_start = None
-                        for k_i in range(n_sub + 1):
-                            t = k_i / n_sub
-                            qx = s.start_x + t * (s.end_x - s.start_x)
-                            qy = s.start_y + t * (s.end_y - s.start_y)
-                            cuts = (_owner_at_rl(rl_pours, qx, qy) != s.net_id)
-                            if cuts and run_start is None:
-                                run_start = (qx, qy)
-                            elif not cuts and run_start is not None:
-                                t_prev = max(0.0, (k_i - 1) / n_sub)
-                                ex = s.start_x + t_prev * (s.end_x - s.start_x)
-                                ey = s.start_y + t_prev * (s.end_y - s.start_y)
-                                sub_s = type("_SubSeg", (), {
-                                    "start_x": run_start[0], "start_y": run_start[1],
-                                    "end_x": ex, "end_y": ey, "width": s.width, "net_id": s.net_id
-                                })()
-                                sig_dest[layer_map[sl]].append((sub_s, rad, mult))
-                                run_start = None
-                        if run_start is not None:
-                            sub_s = type("_SubSeg", (), {
-                                "start_x": run_start[0], "start_y": run_start[1],
-                                "end_x": s.end_x, "end_y": s.end_y, "width": s.width, "net_id": s.net_id
-                            })()
-                            sig_dest[layer_map[sl]].append((sub_s, rad, mult))
-
-        poured_dest: Dict[int, List] = defaultdict(list)
-        for sl, rls in refs.items():
-            if not rls:
-                continue
-            mult = 0.85 if len(rls) == 1 else 0.45
-            for rl in rls:
-                if rl not in layer_map:
+            lc = layer_costs[lidx] if (0 <= lidx < len(layer_costs) and layer_costs[lidx] > 0) else 1.0
+            scale = max(1.0, min(lc, 6.0))
+            by_bucket = defaultdict(list)
+            for seg, rad_mm, mult in dest_sources[lidx]:
+                hw_g = coord.to_grid_dist((seg.width or 0.0) / 2.0)
+                r_g = max(1, int(math.ceil(rad_mm / gs)))
+                c_g = int(round(cost_grid * mult * scale))
+                if c_g > 0:
+                    by_bucket[(hw_g, r_g, c_g)].append(seg)
+            l_cells, l_costs = [], []
+            for (hw_g, r_g, c_g), slist in by_bucket.items():
+                offsets_np = _get_proximity_offsets_np(r_g, c_g, hw_g)
+                if len(offsets_np) == 0:
                     continue
-                zclr = zone_clr_by_layer.get(rl, 0.25)
-                rad = max(0.35, zclr + 0.10)
-                for s in segs_by_layer.get(sl, ()):
-                    if s.net_id in sig_ids:
-                        poured_dest[layer_map[rl]].append((s, rad, mult))
+                off_xy = offsets_np[:, :2].astype(np.int64)
+                off_v = offsets_np[:, 2].astype(np.int64)
+                for seg in slist:
+                    gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
+                    gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
+                    pts = list(walk_line(gx1, gy1, gx2, gy2))[::sample_every]
+                    if not pts:
+                        continue
+                    pts_arr = np.asarray(pts, dtype=np.int64)
+                    cells = (pts_arr[:, None, :] + off_xy[None, :, :]).reshape(-1, 2)
+                    costs = np.broadcast_to(off_v[None, :], (len(pts_arr), len(off_v))).reshape(-1)
+                    l_cells.append(cells)
+                    l_costs.append(costs)
+            if not l_cells:
+                continue
+            all_c = np.concatenate(l_cells, axis=0)
+            all_v = np.concatenate(l_costs, axis=0)
+            keyed = _pack_xy_np(all_c)
+            uniq, inv = np.unique(keyed, return_inverse=True)
+            max_v = np.zeros(len(uniq), dtype=np.int64)
+            np.maximum.at(max_v, inv, all_v)
+            gx, gy = _unpack_xy_np(uniq)
+            out_l.append(np.full(len(uniq), lidx, dtype=np.int32))
+            out_c.append(np.stack([gx, gy], axis=1))
+            out_v.append(max_v.astype(np.int32))
+        if not out_l:
+            return np.empty((0, 4), dtype=np.int32)
+        return np.concatenate([
+            np.concatenate(out_l)[:, None],
+            np.concatenate(out_c),
+            np.concatenate(out_v)[:, None],
+        ], axis=1).astype(np.int32)
 
-        sig_layer_arr = _rasterize_layer_sources(sig_dest)
-        poured_layer_arr = _rasterize_layer_sources(poured_dest)
-        try:
-            pcb_data._wt4_ref_dyn_cache = (cache_key, (sig_layer_arr, poured_layer_arr))
-        except Exception:
-            pass
+    # 1) Signal-layer slot penalties (depend ONLY on segments on poured_layers)
+    sig_layer_arr = np.empty((0, 4), dtype=np.int32)
+    if want_signal_layers and poured_fp_parts:
+        sig_cache_key = (base_key, tuple(poured_fp_parts))
+        sig_cache = getattr(pcb_data, "_wt4_ref_dyn_sig_cache", None)
+        if sig_cache is not None and sig_cache[0] == sig_cache_key:
+            sig_layer_arr = sig_cache[1]
+        else:
+            from kicad_parser import pour_zones as _pz_dyn
+            from check_connected import point_in_polygon as _pip_dyn
+            pours_meta_cache = getattr(pcb_data, "_wt4_ref_pours_meta", None)
+            if pours_meta_cache is None or pours_meta_cache[0] != rev:
+                _pours_by_rl = defaultdict(list)
+                for _z in _pz_dyn(getattr(pcb_data, "zones", None)):
+                    poly = getattr(_z, "polygon", None) or ()
+                    if len(poly) >= 3:
+                        xs = [pt[0] for pt in poly]
+                        ys = [pt[1] for pt in poly]
+                        holes_meta = []
+                        for _h in (getattr(_z, "holes", None) or ()):
+                            if len(_h) >= 3:
+                                hxs = [pt[0] for pt in _h]
+                                hys = [pt[1] for pt in _h]
+                                holes_meta.append((_h, min(hxs), min(hys), max(hxs), max(hys)))
+                        _pours_by_rl[_z.layer].append((
+                            getattr(_z, "priority", 0),
+                            _z.net_id,
+                            poly,
+                            min(xs), min(ys), max(xs), max(ys),
+                            tuple(holes_meta),
+                        ))
+                for _rl_k in _pours_by_rl:
+                    _pours_by_rl[_rl_k].sort(key=lambda item: item[0], reverse=True)
+                pours_meta = dict(_pours_by_rl)
+                try:
+                    pcb_data._wt4_ref_pours_meta = (rev, pours_meta)
+                except Exception:
+                    pass
+            else:
+                pours_meta = pours_meta_cache[1]
+
+            def _owner_at_rl(rl_pours_sorted, qx: float, qy: float):
+                for _, znid, poly, x0, y0, x1, y1, holes_meta in rl_pours_sorted:
+                    if qx < x0 or qx > x1 or qy < y0 or qy > y1:
+                        continue
+                    if not _pip_dyn(qx, qy, poly):
+                        continue
+                    in_hole = False
+                    for hpoly, hx0, hy0, hx1, hy1 in holes_meta:
+                        if hx0 <= qx <= hx1 and hy0 <= qy <= hy1 and _pip_dyn(qx, qy, hpoly):
+                            in_hole = True
+                            break
+                    if not in_hole:
+                        return znid
+                return None
+
+            runs_cache_wrap = getattr(pcb_data, "_wt4_ref_seg_runs_cache", None)
+            if runs_cache_wrap is None or runs_cache_wrap[0] != (rev, gs_key):
+                runs_cache: Dict = {}
+                try:
+                    pcb_data._wt4_ref_seg_runs_cache = ((rev, gs_key), runs_cache)
+                except Exception:
+                    pass
+            else:
+                runs_cache = runs_cache_wrap[1]
+                if len(runs_cache) > 65536:
+                    runs_cache.clear()
+
+            class _SubSeg:
+                __slots__ = ("start_x", "start_y", "end_x", "end_y", "width", "net_id")
+                def __init__(self, sx, sy, ex, ey, w, nid):
+                    self.start_x = sx; self.start_y = sy
+                    self.end_x = ex; self.end_y = ey
+                    self.width = w; self.net_id = nid
+
+            step_div = max(0.15, min(0.25, gs))
+            sig_dest: Dict[int, List] = defaultdict(list)
+            for sl, rls in refs.items():
+                if not rls or sl not in layer_map:
+                    continue
+                mult = 1.0 if len(rls) == 1 else 0.55
+                sl_idx = layer_map[sl]
+                for rl in rls:
+                    pnids = pour_nets_by_layer.get(rl, set())
+                    zclr = zone_clr_by_layer.get(rl, 0.25)
+                    rad = max(0.35, zclr + 0.15)
+                    rl_pours = pours_meta.get(rl, ())
+                    multi_pour = len(pnids) > 1
+                    for s in segs_by_layer.get(rl, ()):
+                        if s.net_id not in pnids:
+                            sig_dest[sl_idx].append((s, rad, mult))
+                        elif multi_pour:
+                            rkey = (rl, s.net_id, s.start_x, s.start_y, s.end_x, s.end_y)
+                            sub_runs = runs_cache.get(rkey)
+                            if sub_runs is None:
+                                seg_len = math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                                n_sub = max(2, int(math.ceil(seg_len / step_div)))
+                                dx = s.end_x - s.start_x
+                                dy = s.end_y - s.start_y
+                                sx0 = s.start_x
+                                sy0 = s.start_y
+                                snid = s.net_id
+                                run_start = None
+                                acc = []
+                                for k_i in range(n_sub + 1):
+                                    t = k_i / n_sub
+                                    qx = sx0 + t * dx
+                                    qy = sy0 + t * dy
+                                    cuts = (_owner_at_rl(rl_pours, qx, qy) != snid)
+                                    if cuts and run_start is None:
+                                        run_start = (qx, qy)
+                                    elif not cuts and run_start is not None:
+                                        t_prev = max(0.0, (k_i - 1) / n_sub)
+                                        acc.append((run_start[0], run_start[1], sx0 + t_prev * dx, sy0 + t_prev * dy))
+                                        run_start = None
+                                if run_start is not None:
+                                    acc.append((run_start[0], run_start[1], s.end_x, s.end_y))
+                                sub_runs = tuple(acc)
+                                runs_cache[rkey] = sub_runs
+                            for rx0, ry0, rx1, ry1 in sub_runs:
+                                sig_dest[sl_idx].append((_SubSeg(rx0, ry0, rx1, ry1, s.width, s.net_id), rad, mult))
+
+            sig_layer_arr = _rasterize_layer_sources(sig_dest)
+            try:
+                pcb_data._wt4_ref_dyn_sig_cache = (sig_cache_key, sig_layer_arr)
+            except Exception:
+                pass
+
+    # 2) Poured-layer slot penalties (depend ONLY on signal-net segments on sig_layers)
+    poured_layer_arr = np.empty((0, 4), dtype=np.int32)
+    if want_poured_layers and sig_fp_parts:
+        poured_cache_key = (base_key, tuple(sig_fp_parts))
+        poured_cache = getattr(pcb_data, "_wt4_ref_dyn_poured_cache", None)
+        if poured_cache is not None and poured_cache[0] == poured_cache_key:
+            poured_layer_arr = poured_cache[1]
+        else:
+            poured_dest: Dict[int, List] = defaultdict(list)
+            for sl, rls in refs.items():
+                if not rls:
+                    continue
+                mult = 0.85 if len(rls) == 1 else 0.45
+                sl_segs = [s for s in segs_by_layer.get(sl, ()) if s.net_id in sig_ids]
+                if not sl_segs:
+                    continue
+                for rl in rls:
+                    if rl not in layer_map:
+                        continue
+                    zclr = zone_clr_by_layer.get(rl, 0.25)
+                    rad = max(0.35, zclr + 0.10)
+                    rl_idx = layer_map[rl]
+                    for s in sl_segs:
+                        poured_dest[rl_idx].append((s, rad, mult))
+            poured_layer_arr = _rasterize_layer_sources(poured_dest)
+            try:
+                pcb_data._wt4_ref_dyn_poured_cache = (poured_cache_key, poured_layer_arr)
+            except Exception:
+                pass
 
     parts = []
     if want_signal_layers and len(sig_layer_arr):

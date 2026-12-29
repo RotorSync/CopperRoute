@@ -190,6 +190,12 @@ def attach(pcb_data, moats: Optional[List[dict]]) -> None:
         return
     pcb_data._pairwise_clearances = list(moats) if moats else []
     pcb_data._pairwise_clearance_cells = {}
+    pcb_data._pairwise_clearance_spans = {}
+    pcb_data._pairwise_static_masks = {}
+    pcb_data._pairwise_dyn_masks = {}
+    pcb_data._pairwise_static_geom = {}
+    pcb_data._pairwise_mask_span_memo = {}
+    pcb_data._pairwise_baked_masks = {}
 
 
 def pair_min_clearance(pcb_data, nid_a: int, nid_b: int,
@@ -284,40 +290,143 @@ def _shell_of_mask(mask2d: np.ndarray, wall_cells: int = 4) -> np.ndarray:
     return mask2d & (~eroded)
 
 
-def _rasterize_domain_halo(
-    pcb_data, other_nids: FrozenSet[int], req_clr: float,
-    active_layers: FrozenSet[str], config,
-    all_layers: List[str],
-    *, tracks: bool = True, vias: bool = True,
-    extra_clearance: float = 0.0,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Compute (track_cells (N,3), via_cells (M,2)) to block around all copper
-    (pads, zones, segments, vias) of `other_nids` at clearance `req_clr`.
+def _pw_clip_encloses(outer, inner) -> bool:
+    if outer is None:
+        return True
+    if inner is None:
+        return False
+    return (outer[0] <= inner[0] and outer[1] <= inner[1]
+            and outer[2] >= inner[2] and outer[3] >= inner[3])
 
-    Uses a 2D boolean board-grid canvas (zero np.unique overhead) and extracts a
-    sealed multi-cell boundary shell on huge masks so per-net stamp/unstamp stays
-    sub-millisecond even for 6mm galvanic isolation moats.
-    """
-    from routing_config import GridCoord
-    from routing_utils import build_layer_map
-    from obstacle_map import _rasterize_polygon_box, _box_masked_cells, GRID_TIE_EPS
+
+def _extract_spans_from_masks(t_masks, v_mask, gx0: int, gy0: int, *,
+                              tracks: bool, vias: bool,
+                              span_memo: Optional[Dict] = None):
+    """Convert (t_masks, v_mask) into vertical span arrays (t_spans (N,4), v_spans (M,3))
+    using Rust `mask2d_to_vertical_spans_rs`, memoizing per unchanged mask object id so
+    when a segment lands on one layer, the other layers reuse their spans in O(1)."""
+    try:
+        from grid_router import mask2d_to_vertical_spans_rs as _m2s
+    except Exception:
+        return None, None
+    t_parts = []
+    if tracks:
+        for li, m2d in t_masks.items():
+            if m2d is None:
+                continue
+            sp = None
+            if span_memo is not None:
+                mk = ('t', id(m2d), gx0, gy0, li)
+                hit = span_memo.get(mk)
+                if hit is not None and hit[0] is m2d:
+                    sp = hit[1]
+            if sp is None:
+                sp = _m2s(np.ascontiguousarray(m2d, dtype=bool), int(gx0), int(gy0), int(li), 5)
+                if span_memo is not None:
+                    if len(span_memo) > 256:
+                        span_memo.clear()
+                    span_memo[('t', id(m2d), gx0, gy0, li)] = (m2d, sp)
+            if len(sp):
+                t_parts.append(sp)
+    t_sp = (np.vstack(t_parts) if len(t_parts) > 1
+            else (t_parts[0] if t_parts else np.empty((0, 4), dtype=np.int32)))
+    if vias and v_mask is not None:
+        v_sp = None
+        if span_memo is not None:
+            mk = ('v', id(v_mask), gx0, gy0)
+            hit = span_memo.get(mk)
+            if hit is not None and hit[0] is v_mask:
+                v_sp = hit[1]
+        if v_sp is None:
+            v_sp = _m2s(np.ascontiguousarray(v_mask, dtype=bool), int(gx0), int(gy0), -1, 0)
+            if span_memo is not None:
+                if len(span_memo) > 256:
+                    span_memo.clear()
+                span_memo[('v', id(v_mask), gx0, gy0)] = (v_mask, v_sp)
+    else:
+        v_sp = np.empty((0, 3), dtype=np.int32)
+    return t_sp, v_sp
+
+
+def _extract_cells_from_masks(t_masks, v_mask, gx0: int, gy0: int, *,
+                              tracks: bool, vias: bool):
+    t_parts = []
+    if tracks:
+        for li, m2d in t_masks.items():
+            if m2d is None or not m2d.any():
+                continue
+            sh = _shell_of_mask(m2d, wall_cells=5)
+            ry, rx = np.nonzero(sh)
+            pts = np.empty((len(rx), 3), dtype=np.int32)
+            pts[:, 0] = rx.astype(np.int32) + gx0
+            pts[:, 1] = ry.astype(np.int32) + gy0
+            pts[:, 2] = li
+            t_parts.append(pts)
+    t_arr = np.vstack(t_parts) if t_parts else np.empty((0, 3), dtype=np.int32)
+    if vias and v_mask is not None and v_mask.any():
+        ry, rx = np.nonzero(v_mask)
+        v_arr = np.empty((len(rx), 2), dtype=np.int32)
+        v_arr[:, 0] = rx.astype(np.int32) + gx0
+        v_arr[:, 1] = ry.astype(np.int32) + gy0
+    else:
+        v_arr = np.empty((0, 2), dtype=np.int32)
+    return t_arr, v_arr
+
+
+def _crop_masks_to_clip(gx0: int, gy0: int, nx: int, ny: int,
+                        t_masks: Dict[int, np.ndarray], v_mask: Optional[np.ndarray],
+                        clip, coord):
+    """Crop cached whole-board 2D masks to a rescue sub-window `clip`."""
+    cgx0, cgy0 = coord.to_grid(clip[0], clip[1])
+    cgx1, cgy1 = coord.to_grid(clip[2], clip[3])
+    ix0 = max(gx0, cgx0)
+    iy0 = max(gy0, cgy0)
+    ix1 = min(gx0 + nx - 1, cgx1)
+    iy1 = min(gy0 + ny - 1, cgy1)
+    if ix0 > ix1 or iy0 > iy1:
+        return ix0, iy0, {}, None
+    lx0 = ix0 - gx0; lx1 = ix1 - gx0 + 1
+    ly0 = iy0 - gy0; ly1 = iy1 - gy0 + 1
+    sub_t = {li: m2d[ly0:ly1, lx0:lx1] for li, m2d in t_masks.items()}
+    sub_v = v_mask[ly0:ly1, lx0:lx1] if v_mask is not None else None
+    return ix0, iy0, sub_t, sub_v
+
+
+def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
+                            active_layers: FrozenSet[str],
+                            all_layers: Tuple[str, ...],
+                            layer_map: Dict[str, int],
+                            active_idxs: List[int],
+                            vias: bool):
+    """Precompute static (pads_with_bbox, zones_with_bbox) once per domain on pcb_data
+    so local rescue windows can bbox-filter in microseconds without rescanning all pads/zones."""
     from kicad_parser import pad_is_plated_through
-
-    coord = GridCoord(config.grid_step)
-    step = config.grid_step
-    layer_map = build_layer_map(all_layers)
-    active_idxs = [layer_map[l] for l in all_layers if l in active_layers]
-    if not active_idxs:
-        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
-
-    clip = getattr(pcb_data.board_info, 'board_bounds', None)
-    t_half = config.track_width / 2.0 + extra_clearance
-    v_half = config.via_size / 2.0 + extra_clearance
-    t_clear = req_clr + t_half
-    v_clear = req_clr + v_half
-
-    # Gather geometry of other_nids first so we size the 2D canvas tightly!
+    zones_all = getattr(pcb_data, 'zones', None) or ()
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    # Exact pad + zone geometry signature so shallow-copied local windows or
+    # relocated/edited pads never collide with parent static geometry caches.
+    pad_sig = tuple(
+        (nid, tuple(
+            (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+             getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
+            for pad in pads_by_net.get(nid, ())
+        ))
+        for nid in sorted(other_nids)
+        if pads_by_net.get(nid)
+    )
+    zone_sig = tuple(
+        (getattr(z, 'net_id', None), getattr(z, 'layer', ''),
+         tuple(getattr(z, 'layers', None) or ()),
+         len(getattr(z, 'polygon', None) or ()),
+         (z.polygon[0] if getattr(z, 'polygon', None) else None))
+        for z in zones_all
+        if getattr(z, 'net_id', None) in other_nids
+    )
+    gcache: Dict = pcb_data.__dict__.setdefault('_pairwise_static_geom', {})
+    gkey = (other_nids, active_layers, all_layers, vias, id(pads_by_net), pad_sig, zone_sig)
+    hit = gcache.get(gkey)
+    if hit is not None:
+        return hit
     o_pads = []
     for nid in other_nids:
         for pad in pads_by_net.get(nid, ()):
@@ -326,17 +435,16 @@ def _rasterize_domain_halo(
             pr = max(pad.size_x or 0.0, pad.size_y or 0.0) * 0.5
             is_th = pad_is_plated_through(pad)
             if is_th:
-                p_idxs = active_idxs
+                p_idxs = tuple(active_idxs)
             else:
-                p_idxs = [layer_map[l] for l in (pad.layers or ())
-                          if l in layer_map and l in active_layers]
+                p_idxs = tuple(layer_map[l] for l in (pad.layers or ())
+                               if l in layer_map and l in active_layers)
                 if not p_idxs and any(l == '*.Cu' for l in (pad.layers or ())):
-                    p_idxs = active_idxs
+                    p_idxs = tuple(active_idxs)
             if p_idxs or is_th:
                 o_pads.append((pad.global_x, pad.global_y, pr, p_idxs, is_th))
-
     o_zones = []
-    for z in (getattr(pcb_data, 'zones', None) or ()):
+    for z in zones_all:
         if getattr(z, 'net_id', None) not in other_nids:
             continue
         poly = getattr(z, 'polygon', None) or ()
@@ -345,10 +453,191 @@ def _rasterize_domain_halo(
         zlayer = getattr(z, 'layer', '')
         z_layers = [zlayer] if zlayer else list(getattr(z, 'layers', None) or ())
         z_on_rule = any(zl in active_layers or zl == '*.Cu' for zl in z_layers)
-        z_track_idxs = [layer_map[zl] for zl in z_layers if zl in layer_map and zl in active_layers]
+        z_track_idxs = tuple(layer_map[zl] for zl in z_layers if zl in layer_map and zl in active_layers)
         if z_track_idxs or (vias and z_on_rule):
-            o_zones.append((poly, z_track_idxs, z_on_rule))
+            pxs = [pt[0] for pt in poly]
+            pys = [pt[1] for pt in poly]
+            o_zones.append((poly, z_track_idxs, z_on_rule, min(pxs), min(pys), max(pxs), max(pys)))
+    res = (tuple(o_pads), tuple(o_zones))
+    if len(gcache) >= 32:
+        gcache.clear()
+    gcache[gkey] = res
+    return res
 
+
+def _is_full_board_clip(pcb_data, clip) -> bool:
+    if clip is None:
+        return True
+    # Record the largest clip area ever seen on this pcb_data as the full board;
+    # small local rescue windows (< 50% of max area) never pollute whole-board caches.
+    area = max(0.0, (clip[2] - clip[0])) * max(0.0, (clip[3] - clip[1]))
+    best = getattr(pcb_data, '_pairwise_max_clip_area', 0.0)
+    if area >= best * 0.5:
+        if area > best:
+            try:
+                pcb_data._pairwise_max_clip_area = area
+            except Exception:
+                pass
+        return True
+    return False
+
+
+def _rasterize_domain_masks(
+    pcb_data, other_nids: FrozenSet[int], req_clr: float,
+    active_layers: FrozenSet[str], config,
+    all_layers: List[str],
+    *, tracks: bool = True, vias: bool = True,
+    extra_clearance: float = 0.0,
+    sig=None,
+):
+    from routing_config import GridCoord
+    from routing_utils import build_layer_map
+    from obstacle_map import _rasterize_polygon_box, _box_masked_cells, GRID_TIE_EPS
+
+    coord = GridCoord(config.grid_step)
+    step = config.grid_step
+    layer_map = build_layer_map(all_layers)
+    active_idxs = [layer_map[l] for l in all_layers if l in active_layers]
+    if not active_idxs:
+        return 0, 0, {}, None
+
+    clip = getattr(pcb_data.board_info, 'board_bounds', None)
+    t_half = config.track_width / 2.0 + extra_clearance
+    v_half = config.via_size / 2.0 + extra_clearance
+    t_clear = req_clr + t_half
+    v_clear = req_clr + v_half
+    max_r = max(t_clear, v_clear) + step
+
+    all_layers_t = tuple(all_layers)
+    geom_base = (other_nids, round(req_clr, 5), active_layers, all_layers_t,
+                 config.grid_step, config.track_width, config.via_size,
+                 round(extra_clearance, 5), tracks, vias)
+    dyn_cache: Dict = pcb_data.__dict__.setdefault('_pairwise_dyn_masks', {})
+
+    # Fast path 1: sub-window crop from an already-computed wider dynamic mask
+    if clip is not None and sig is not None:
+        _gb_n = len(geom_base)
+        for dk, dv in dyn_cache.items():
+            if dk[:_gb_n] == geom_base and dv[0] == sig and _pw_clip_encloses(dk[_gb_n], clip):
+                _, d_gx0, d_gy0, d_nx, d_ny, _, _, _, _, d_tm, d_vm, _, _ = dv
+                return _crop_masks_to_clip(d_gx0, d_gy0, d_nx, d_ny, d_tm, d_vm, clip, coord)
+
+    is_wide = _is_full_board_clip(pcb_data, clip)
+
+    # Local rescue window fast path: bbox-filter ALL geometry to clip + max_r
+    # BEFORE touching static_cache or dyn_cache (never evicts whole-board caches!).
+    if not is_wide and clip is not None:
+        cx0, cy0, cx1, cy1 = clip
+        all_pads, all_zones = _get_domain_static_geom(
+            pcb_data, other_nids, active_layers, all_layers_t, layer_map, active_idxs, vias)
+        o_pads = [p for p in all_pads
+                  if (p[0] + p[2] + max_r >= cx0 and p[0] - p[2] - max_r <= cx1
+                      and p[1] + p[2] + max_r >= cy0 and p[1] - p[2] - max_r <= cy1)]
+        o_zones = [(z[0], z[1], z[2]) for z in all_zones
+                   if (z[5] + max_r >= cx0 and z[3] - max_r <= cx1
+                       and z[6] + max_r >= cy0 and z[4] - max_r <= cy1)]
+        o_segs = []
+        for s in (getattr(pcb_data, 'segments', None) or ()):
+            if s.net_id not in other_nids or s.layer not in active_layers:
+                continue
+            sw = (s.width or 0.0) * 0.5
+            rm = sw + max_r
+            sx0, sx1 = (s.start_x, s.end_x) if s.start_x <= s.end_x else (s.end_x, s.start_x)
+            if sx1 + rm < cx0 or sx0 - rm > cx1:
+                continue
+            sy0, sy1 = (s.start_y, s.end_y) if s.start_y <= s.end_y else (s.end_y, s.start_y)
+            if sy1 + rm < cy0 or sy0 - rm > cy1:
+                continue
+            o_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sw, layer_map.get(s.layer)))
+        o_vias = []
+        for v in (getattr(pcb_data, 'vias', None) or ()):
+            if v.net_id not in other_nids:
+                continue
+            vr = (v.size or 0.0) * 0.5
+            rm = vr + max_r
+            if v.x + rm < cx0 or v.x - rm > cx1 or v.y + rm < cy0 or v.y - rm > cy1:
+                continue
+            o_vias.append((v.x, v.y, vr))
+        if not (o_pads or o_zones or o_segs or o_vias):
+            return 0, 0, {}, None
+        gx0, gy0 = coord.to_grid(cx0, cy0)
+        gx1, gy1 = coord.to_grid(cx1, cy1)
+        nx = gx1 - gx0 + 1
+        ny = gy1 - gy0 + 1
+        if nx <= 0 or ny <= 0:
+            return 0, 0, {}, None
+        try:
+            from grid_router import paint_domain_halo_rs as _paint_halo_rs
+        except Exception:
+            _paint_halo_rs = None
+        bx0, by0, bx1, by1 = float(cx0), float(cy0), float(cx1), float(cy1)
+        if _paint_halo_rs is not None:
+            t_circles = {li: [] for li in active_idxs} if tracks else {}
+            t_capsules = {li: [] for li in active_idxs} if tracks else {}
+            v_circles = []
+            v_capsules = []
+            for px, py, pr, p_idxs, is_th in o_pads:
+                if tracks and p_idxs:
+                    tr = pr + t_clear
+                    for li in p_idxs:
+                        t_circles[li].append((px, py, tr))
+                if vias and (is_th or p_idxs):
+                    v_circles.append((px, py, pr + v_clear))
+            for x1, y1, x2, y2, sw, li in o_segs:
+                if tracks and li is not None:
+                    t_capsules[li].append((x1, y1, x2, y2, sw + t_clear))
+                if vias:
+                    v_capsules.append((x1, y1, x2, y2, sw + v_clear))
+            for vx, vy, vr in o_vias:
+                if tracks:
+                    tr = vr + t_clear
+                    for li in active_idxs:
+                        t_circles[li].append((vx, vy, tr))
+                if vias:
+                    v_circles.append((vx, vy, vr + v_clear))
+            t_masks = {}
+            if tracks:
+                for li in active_idxs:
+                    if t_circles[li] or t_capsules[li]:
+                        t_masks[li] = _paint_halo_rs(
+                            ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                            t_circles[li], t_capsules[li])
+                    else:
+                        t_masks[li] = np.zeros((ny, nx), dtype=bool)
+            if vias:
+                if v_circles or v_capsules:
+                    v_mask = _paint_halo_rs(
+                        ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                        v_circles, v_capsules)
+                else:
+                    v_mask = np.zeros((ny, nx), dtype=bool)
+            else:
+                v_mask = None
+            for poly, z_track_idxs, z_on_rule in o_zones:
+                margin = max(t_clear, v_clear) + step
+                zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
+                    poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
+                if z_in is None:
+                    continue
+                if tracks and z_track_idxs:
+                    zm_t = z_in | (z_ed < t_clear - GRID_TIE_EPS)
+                    if zm_t.any():
+                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_t)
+                        lx = zx - gx0; ly = zy - gy0
+                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
+                        lx, ly = lx[sel], ly[sel]
+                        for li in z_track_idxs:
+                            t_masks[li][ly, lx] = True
+                if vias and z_on_rule:
+                    zm_v = z_in | (z_ed < v_clear - GRID_TIE_EPS)
+                    if zm_v.any():
+                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_v)
+                        lx = zx - gx0; ly = zy - gy0
+                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
+                        v_mask[ly[sel], lx[sel]] = True
+            return gx0, gy0, t_masks, v_mask
+
+    # Whole-board incremental path
     o_segs = []
     for s in (getattr(pcb_data, 'segments', None) or ()):
         if s.net_id not in other_nids or s.layer not in active_layers:
@@ -362,20 +651,292 @@ def _rasterize_domain_halo(
             continue
         o_vias.append((v.x, v.y, (v.size or 0.0) * 0.5))
 
-    if not (o_pads or o_zones or o_segs or o_vias):
-        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+    try:
+        from grid_router import (
+            paint_domain_halo_rs as _paint_halo_rs,
+            paint_domain_halo_or_rs as _paint_halo_or_rs,
+        )
+    except Exception:
+        _paint_halo_rs = None
+        _paint_halo_or_rs = None
 
-    # Tight bounding box around all geometry of other_nids + max halo radius
-    max_r = max(t_clear, v_clear) + step
+    fixed_canvas = None
+    if clip is not None:
+        cgx0, cgy0 = coord.to_grid(clip[0], clip[1])
+        cgx1, cgy1 = coord.to_grid(clip[2], clip[3])
+        cnx = cgx1 - cgx0 + 1
+        cny = cgy1 - cgy0 + 1
+        if cnx > 0 and cny > 0 and (cnx * cny) <= 4_000_000:
+            fixed_canvas = (cgx0, cgy0, cnx, cny, float(clip[0]), float(clip[1]), float(clip[2]), float(clip[3]))
+
+    pads_by_net_w = getattr(pcb_data, 'pads_by_net', None) or {}
+    zones_all_w = getattr(pcb_data, 'zones', None) or ()
+    w_pad_sig = tuple(
+        (nid, tuple(
+            (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+             getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
+            for pad in pads_by_net_w.get(nid, ())
+        ))
+        for nid in sorted(other_nids)
+        if pads_by_net_w.get(nid)
+    )
+    w_zone_sig = tuple(
+        (getattr(z, 'net_id', None), getattr(z, 'layer', ''),
+         tuple(getattr(z, 'layers', None) or ()),
+         len(getattr(z, 'polygon', None) or ()),
+         (z.polygon[0] if getattr(z, 'polygon', None) else None))
+        for z in zones_all_w
+        if getattr(z, 'net_id', None) in other_nids
+    )
+    dyn_key = geom_base + (clip, w_pad_sig, w_zone_sig)
+    prev_dyn = dyn_cache.get(dyn_key)
+    cur_segs_set = None
+    cur_vias_set = None
+    if (fixed_canvas is not None and prev_dyn is not None and _paint_halo_or_rs is not None):
+        (_, p_gx0, p_gy0, p_nx, p_ny, p_bx0, p_by0, p_bx1, p_by1,
+         p_tm, p_vm, p_segs, p_vias) = prev_dyn
+        # Fast path A: pure tail append (O(N) list slice)
+        delta_segs = delta_vias = None
+        if (len(o_segs) >= len(p_segs) and len(o_vias) >= len(p_vias)
+                and o_segs[:len(p_segs)] == p_segs
+                and o_vias[:len(p_vias)] == p_vias):
+            delta_segs = o_segs[len(p_segs):]
+            delta_vias = o_vias[len(p_vias):]
+        else:
+            # Fast path B: order-independent superset check (survives segment reorders / swaps!)
+            cur_segs_set = frozenset(o_segs)
+            cur_vias_set = frozenset(o_vias)
+            if cur_segs_set.issuperset(p_segs) and cur_vias_set.issuperset(p_vias):
+                p_ss = frozenset(p_segs)
+                p_vs = frozenset(p_vias)
+                delta_segs = [x for x in o_segs if x not in p_ss]
+                delta_vias = [x for x in o_vias if x not in p_vs]
+        if delta_segs is not None:
+            if not delta_segs and not delta_vias:
+                if sig is not None and prev_dyn[0] != sig:
+                    dyn_cache[dyn_key] = (sig,) + prev_dyn[1:]
+                return p_gx0, p_gy0, p_tm, p_vm
+            dt_circles = {li: [] for li in active_idxs} if tracks else {}
+            dt_capsules = {li: [] for li in active_idxs} if tracks else {}
+            dv_circles = []
+            dv_capsules = []
+            for x1, y1, x2, y2, sw, li in delta_segs:
+                if tracks and li is not None:
+                    dt_capsules[li].append((x1, y1, x2, y2, sw + t_clear))
+                if vias:
+                    dv_capsules.append((x1, y1, x2, y2, sw + v_clear))
+            for vx, vy, vr in delta_vias:
+                if tracks:
+                    tr = vr + t_clear
+                    for li in active_idxs:
+                        dt_circles[li].append((vx, vy, tr))
+                if vias:
+                    dv_circles.append((vx, vy, vr + v_clear))
+            new_tm = {}
+            if tracks:
+                for li in active_idxs:
+                    if dt_circles[li] or dt_capsules[li]:
+                        new_tm[li] = _paint_halo_or_rs(
+                            p_tm[li], p_gx0, p_gy0, p_bx0, p_by0, p_bx1, p_by1, step,
+                            dt_circles[li], dt_capsules[li])
+                    else:
+                        new_tm[li] = p_tm[li]
+            if vias:
+                if dv_circles or dv_capsules:
+                    new_vm = _paint_halo_or_rs(
+                        p_vm, p_gx0, p_gy0, p_bx0, p_by0, p_bx1, p_by1, step,
+                        dv_circles, dv_capsules)
+                else:
+                    new_vm = p_vm
+            else:
+                new_vm = None
+            dyn_cache[dyn_key] = (
+                sig, p_gx0, p_gy0, p_nx, p_ny, p_bx0, p_by0, p_bx1, p_by1,
+                new_tm, new_vm, list(o_segs), list(o_vias),
+            )
+            return p_gx0, p_gy0, new_tm, new_vm
+
+    if fixed_canvas is not None and _paint_halo_rs is not None and _paint_halo_or_rs is not None:
+        gx0, gy0, nx, ny, bx0, by0, bx1, by1 = fixed_canvas
+        static_cache: Dict = pcb_data.__dict__.setdefault('_pairwise_static_masks', {})
+        s_key = geom_base + (clip, w_pad_sig, w_zone_sig)
+        s_hit = static_cache.get(s_key)
+        if s_hit is None:
+            all_pads, all_zones = _get_domain_static_geom(
+                pcb_data, other_nids, active_layers, all_layers_t, layer_map, active_idxs, vias)
+            st_circles = {li: [] for li in active_idxs} if tracks else {}
+            sv_circles = []
+            for px, py, pr, p_idxs, is_th in all_pads:
+                if tracks and p_idxs:
+                    tr = pr + t_clear
+                    for li in p_idxs:
+                        st_circles[li].append((px, py, tr))
+                if vias and (is_th or p_idxs):
+                    sv_circles.append((px, py, pr + v_clear))
+            s_tm = {}
+            if tracks:
+                for li in active_idxs:
+                    if st_circles[li]:
+                        s_tm[li] = _paint_halo_rs(
+                            ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                            st_circles[li], [])
+                    else:
+                        s_tm[li] = np.zeros((ny, nx), dtype=bool)
+            if vias:
+                if sv_circles:
+                    s_vm = _paint_halo_rs(
+                        ny, nx, gx0, gy0, bx0, by0, bx1, by1, step,
+                        sv_circles, [])
+                else:
+                    s_vm = np.zeros((ny, nx), dtype=bool)
+            else:
+                s_vm = None
+            for poly, z_track_idxs, z_on_rule, _, _, _, _ in all_zones:
+                margin = max(t_clear, v_clear) + step
+                zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
+                    poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
+                if z_in is None:
+                    continue
+                if tracks and z_track_idxs:
+                    zm_t = z_in | (z_ed < t_clear - GRID_TIE_EPS)
+                    if zm_t.any():
+                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_t)
+                        lx = zx - gx0; ly = zy - gy0
+                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
+                        lx, ly = lx[sel], ly[sel]
+                        for li in z_track_idxs:
+                            s_tm[li][ly, lx] = True
+                if vias and z_on_rule:
+                    zm_v = z_in | (z_ed < v_clear - GRID_TIE_EPS)
+                    if zm_v.any():
+                        zx, zy = _box_masked_cells(zgx, zgy, znx, zm_v)
+                        lx = zx - gx0; ly = zy - gy0
+                        sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
+                        s_vm[ly[sel], lx[sel]] = True
+            if len(static_cache) >= 32:
+                static_cache.clear()
+            s_hit = (s_tm, s_vm)
+            static_cache[s_key] = s_hit
+
+        s_tm, s_vm = s_hit
+        # Stable-copper sub-base: cache a baked mask of segments/vias that stay
+        # present across rips (re-baked ONLY when a previously-baked item is ripped,
+        # which happens just a handful of times per run). Subsequent rips of active
+        # nets then paint only the small volatile delta (~50 segs) instead of ~3,500!
+        if cur_segs_set is None:
+            cur_segs_set = frozenset(o_segs)
+            cur_vias_set = frozenset(o_vias)
+        bake_cache: Dict = pcb_data.__dict__.setdefault('_pairwise_baked_masks', {})
+        b_hit = bake_cache.get(s_key)
+        base_tm, base_vm = s_tm, s_vm
+        paint_segs = o_segs
+        paint_vias = o_vias
+        if b_hit is not None:
+            b_segs_set, b_vias_set, b_tm, b_vm = b_hit
+            if cur_segs_set.issuperset(b_segs_set) and cur_vias_set.issuperset(b_vias_set):
+                base_tm, base_vm = b_tm, b_vm
+                paint_segs = [x for x in o_segs if x not in b_segs_set]
+                paint_vias = [x for x in o_vias if x not in b_vias_set]
+            else:
+                # Re-bake the surviving intersection once so future rips hit immediately
+                surv_s = b_segs_set & cur_segs_set
+                surv_v = b_vias_set & cur_vias_set
+                if len(surv_s) >= 200:
+                    bt_c = {li: [] for li in active_idxs} if tracks else {}
+                    bt_p = {li: [] for li in active_idxs} if tracks else {}
+                    bv_c, bv_p = [], []
+                    for x1, y1, x2, y2, sw, li in surv_s:
+                        if tracks and li is not None:
+                            bt_p[li].append((x1, y1, x2, y2, sw + t_clear))
+                        if vias:
+                            bv_p.append((x1, y1, x2, y2, sw + v_clear))
+                    for vx, vy, vr in surv_v:
+                        if tracks:
+                            tr = vr + t_clear
+                            for li in active_idxs:
+                                bt_c[li].append((vx, vy, tr))
+                        if vias:
+                            bv_c.append((vx, vy, vr + v_clear))
+                    nb_tm = {}
+                    if tracks:
+                        for li in active_idxs:
+                            nb_tm[li] = (_paint_halo_or_rs(s_tm[li], gx0, gy0, bx0, by0, bx1, by1, step, bt_c[li], bt_p[li])
+                                         if (bt_c[li] or bt_p[li]) else s_tm[li])
+                    nb_vm = None
+                    if vias:
+                        nb_vm = (_paint_halo_or_rs(s_vm, gx0, gy0, bx0, by0, bx1, by1, step, bv_c, bv_p)
+                                 if (bv_c or bv_p) else s_vm)
+                    bake_cache[s_key] = (surv_s, surv_v, nb_tm, nb_vm)
+                    base_tm, base_vm = nb_tm, nb_vm
+                    paint_segs = [x for x in o_segs if x not in surv_s]
+                    paint_vias = [x for x in o_vias if x not in surv_v]
+                else:
+                    bake_cache.pop(s_key, None)
+
+        dt_circles = {li: [] for li in active_idxs} if tracks else {}
+        dt_capsules = {li: [] for li in active_idxs} if tracks else {}
+        dv_circles = []
+        dv_capsules = []
+        for x1, y1, x2, y2, sw, li in paint_segs:
+            if tracks and li is not None:
+                dt_capsules[li].append((x1, y1, x2, y2, sw + t_clear))
+            if vias:
+                dv_capsules.append((x1, y1, x2, y2, sw + v_clear))
+        for vx, vy, vr in paint_vias:
+            if tracks:
+                tr = vr + t_clear
+                for li in active_idxs:
+                    dt_circles[li].append((vx, vy, tr))
+            if vias:
+                dv_circles.append((vx, vy, vr + v_clear))
+
+        t_masks = {}
+        if tracks:
+            for li in active_idxs:
+                if dt_circles[li] or dt_capsules[li]:
+                    t_masks[li] = _paint_halo_or_rs(
+                        base_tm[li], gx0, gy0, bx0, by0, bx1, by1, step,
+                        dt_circles[li], dt_capsules[li])
+                else:
+                    t_masks[li] = base_tm[li]
+        if vias:
+            if dv_circles or dv_capsules:
+                v_mask = _paint_halo_or_rs(
+                    base_vm, gx0, gy0, bx0, by0, bx1, by1, step,
+                    dv_circles, dv_capsules)
+            else:
+                v_mask = base_vm
+        else:
+            v_mask = None
+        # Seed stable-copper bake on first full paint when copper is large
+        if b_hit is None and len(cur_segs_set) >= 200:
+            if len(bake_cache) >= 16:
+                bake_cache.clear()
+            bake_cache[s_key] = (cur_segs_set, cur_vias_set, t_masks, v_mask)
+
+        if len(dyn_cache) >= 32:
+            dyn_cache.clear()
+        dyn_cache[dyn_key] = (
+            sig, gx0, gy0, nx, ny, bx0, by0, bx1, by1,
+            t_masks, v_mask, list(o_segs), list(o_vias),
+        )
+        return gx0, gy0, t_masks, v_mask
+
+    # Fallback path (no clip, giant >4M cell canvas, or no Rust kernel)
+    all_pads, all_zones = _get_domain_static_geom(
+        pcb_data, other_nids, active_layers, all_layers_t, layer_map, active_idxs, vias)
+    o_pads = list(all_pads)
+    o_zones = [(z[0], z[1], z[2]) for z in all_zones]
+    if not (o_pads or o_zones or o_segs or o_vias):
+        return 0, 0, {}, None
+
     xs_b, ys_b = [], []
     for x, y, pr, _, _ in o_pads:
         xs_b.extend((x - pr - max_r, x + pr + max_r))
         ys_b.extend((y - pr - max_r, y + pr + max_r))
-    for poly, _, _ in o_zones:
-        pxs = [pt[0] for pt in poly]
-        pys = [pt[1] for pt in poly]
-        xs_b.extend((min(pxs) - max_r, max(pxs) + max_r))
-        ys_b.extend((min(pys) - max_r, max(pys) + max_r))
+    for _, _, _, zx0, zy0, zx1, zy1 in all_zones:
+        xs_b.extend((zx0 - max_r, zx1 + max_r))
+        ys_b.extend((zy0 - max_r, zy1 + max_r))
     for x1, y1, x2, y2, sw, _ in o_segs:
         xs_b.extend((min(x1, x2) - sw - max_r, max(x1, x2) + sw + max_r))
         ys_b.extend((min(y1, y2) - sw - max_r, max(y1, y2) + sw + max_r))
@@ -389,26 +950,20 @@ def _rasterize_domain_halo(
         bx0 = max(bx0, clip[0]); bx1 = min(bx1, clip[2])
         by0 = max(by0, clip[1]); by1 = min(by1, clip[3])
     if bx0 > bx1 or by0 > by1:
-        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+        return 0, 0, {}, None
 
     gx0, gy0 = coord.to_grid(bx0, by0)
     gx1, gy1 = coord.to_grid(bx1, by1)
     nx = gx1 - gx0 + 1
     ny = gy1 - gy0 + 1
     if nx <= 0 or ny <= 0:
-        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
-
-    try:
-        from grid_router import paint_domain_halo_rs as _paint_halo_rs
-    except Exception:
-        _paint_halo_rs = None
+        return 0, 0, {}, None
 
     if _paint_halo_rs is not None:
         t_circles: Dict[int, list] = {li: [] for li in active_idxs} if tracks else {}
         t_capsules: Dict[int, list] = {li: [] for li in active_idxs} if tracks else {}
         v_circles: list = []
         v_capsules: list = []
-
         for px, py, pr, p_idxs, is_th in o_pads:
             if tracks and p_idxs:
                 tr = pr + t_clear
@@ -416,13 +971,11 @@ def _rasterize_domain_halo(
                     t_circles[li].append((px, py, tr))
             if vias and (is_th or p_idxs):
                 v_circles.append((px, py, pr + v_clear))
-
         for x1, y1, x2, y2, sw, li in o_segs:
             if tracks and li is not None:
                 t_capsules[li].append((x1, y1, x2, y2, sw + t_clear))
             if vias:
                 v_capsules.append((x1, y1, x2, y2, sw + v_clear))
-
         for vx, vy, vr in o_vias:
             if tracks:
                 tr = vr + t_clear
@@ -430,7 +983,6 @@ def _rasterize_domain_halo(
                     t_circles[li].append((vx, vy, tr))
             if vias:
                 v_circles.append((vx, vy, vr + v_clear))
-
         t_masks = {}
         if tracks:
             for li in active_idxs:
@@ -454,20 +1006,24 @@ def _rasterize_domain_halo(
         v_mask = np.zeros((ny, nx), dtype=bool) if vias else None
         disk_cache: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 
-        def _get_disk(r_cells: int):
-            hit = disk_cache.get(r_cells)
-            if hit is None:
-                hit = disk_cache[r_cells] = _disk_offsets(r_cells)
-            return hit
+        def _disk(r_cells: int):
+            d = disk_cache.get(r_cells)
+            if d is None:
+                rng = np.arange(-r_cells, r_cells + 1, dtype=np.int32)
+                xx, yy = np.meshgrid(rng, rng, indexing='xy')
+                m = (xx * xx + yy * yy) <= (r_cells * r_cells)
+                d = (xx[m], yy[m])
+                disk_cache[r_cells] = d
+            return d
 
         def _paint_circle(cx: float, cy: float, r_mm: float, layer_ids: List[int], for_via: bool):
             gx, gy = coord.to_grid(cx, cy)
-            rc = int(np.ceil(r_mm / step))
+            rc = int(math.ceil(r_mm / step))
             if gx + rc < gx0 or gx - rc > gx1 or gy + rc < gy0 or gy - rc > gy1:
                 return
-            dx, dy = _get_disk(rc)
-            lx = (gx - gx0) + dx
-            ly = (gy - gy0) + dy
+            dx, dy = _disk(rc)
+            lx = gx + dx - gx0
+            ly = gy + dy - gy0
             sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
             if not sel.any():
                 return
@@ -478,8 +1034,7 @@ def _rasterize_domain_halo(
                 for li in layer_ids:
                     t_masks[li][ly, lx] = True
 
-        def _paint_capsule(x1: float, y1: float, x2: float, y2: float, r_mm: float,
-                           layer_ids: List[int], for_via: bool):
+        def _paint_capsule(x1: float, y1: float, x2: float, y2: float, r_mm: float, layer_ids: List[int], for_via: bool):
             sx0 = max(bx0, min(x1, x2) - r_mm)
             sx1 = min(bx1, max(x1, x2) + r_mm)
             sy0 = max(by0, min(y1, y2) - r_mm)
@@ -521,13 +1076,11 @@ def _rasterize_domain_halo(
                 _paint_circle(px, py, pr + t_clear, p_idxs, False)
             if vias and (is_th or p_idxs):
                 _paint_circle(px, py, pr + v_clear, [], True)
-
         for x1, y1, x2, y2, sw, li in o_segs:
             if tracks and li is not None:
                 _paint_capsule(x1, y1, x2, y2, sw + t_clear, [li], False)
             if vias:
                 _paint_capsule(x1, y1, x2, y2, sw + v_clear, [], True)
-
         for vx, vy, vr in o_vias:
             if tracks:
                 _paint_circle(vx, vy, vr + t_clear, active_idxs, False)
@@ -557,37 +1110,48 @@ def _rasterize_domain_halo(
                 sel = (lx >= 0) & (lx < nx) & (ly >= 0) & (ly < ny)
                 v_mask[ly[sel], lx[sel]] = True
 
-    # Extract sealed boundary shell (O(perimeter) cells on large moats, full on small)
-    t_parts = []
-    for li, m2d in t_masks.items():
-        if not m2d.any():
-            continue
-        sh = _shell_of_mask(m2d, wall_cells=5)
-        ry, rx = np.nonzero(sh)
-        pts = np.empty((len(rx), 3), dtype=np.int32)
-        pts[:, 0] = rx.astype(np.int32) + gx0
-        pts[:, 1] = ry.astype(np.int32) + gy0
-        pts[:, 2] = li
-        t_parts.append(pts)
-    t_arr = np.vstack(t_parts) if t_parts else np.empty((0, 3), dtype=np.int32)
-
-    if v_mask is not None and v_mask.any():
-        # For vias, block the FULL mask (not just shell), or wait: an A* path
-        # starting outside cannot reach inside the track shell anyway, and full
-        # via mask guarantees no via drop / teleport can ever land inside a moat!
-        ry, rx = np.nonzero(v_mask)
-        v_arr = np.empty((len(rx), 2), dtype=np.int32)
-        v_arr[:, 0] = rx.astype(np.int32) + gx0
-        v_arr[:, 1] = ry.astype(np.int32) + gy0
-    else:
-        v_arr = np.empty((0, 2), dtype=np.int32)
-    return t_arr, v_arr
+    return gx0, gy0, t_masks, v_mask
 
 
-def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]) -> Tuple[int, int]:
-    ns = sum(1 for s in (getattr(pcb_data, 'segments', None) or ()) if s.net_id in other_nids)
-    nv = sum(1 for v in (getattr(pcb_data, 'vias', None) or ()) if v.net_id in other_nids)
-    return (ns, nv)
+def _rasterize_domain_halo(
+    pcb_data, other_nids: FrozenSet[int], req_clr: float,
+    active_layers: FrozenSet[str], config,
+    all_layers: List[str],
+    *, tracks: bool = True, vias: bool = True,
+    extra_clearance: float = 0.0,
+    sig=None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Compute (track_cells (N,3), via_cells (M,2)) to block around all copper
+    (pads, zones, segments, vias) of `other_nids` at clearance `req_clr`."""
+    gx0, gy0, t_masks, v_mask = _rasterize_domain_masks(
+        pcb_data, other_nids, req_clr, active_layers, config, all_layers,
+        tracks=tracks, vias=vias, extra_clearance=extra_clearance, sig=sig)
+    if not t_masks and v_mask is None:
+        return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
+    return _extract_cells_from_masks(t_masks, v_mask, gx0, gy0, tracks=tracks, vias=vias)
+
+
+def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
+    """Exact, collision-free copper + pad signature for `other_nids` (covers
+    segment endpoints, layer, width, net_id, via position/size, pad geometry,
+    and `_copper_epoch`)."""
+    seg_sig = tuple(
+        (s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+        for s in (getattr(pcb_data, 'segments', None) or ())
+        if s.net_id in other_nids
+    )
+    via_sig = tuple(
+        (v.net_id, v.x, v.y, v.size)
+        for v in (getattr(pcb_data, 'vias', None) or ())
+        if v.net_id in other_nids
+    )
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    pad_sig = tuple(
+        (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y) for p in pads_by_net[nid]))
+        for nid in sorted(other_nids)
+        if pads_by_net.get(nid)
+    )
+    return (getattr(pcb_data, '_copper_epoch', 0), seg_sig, via_sig, pad_sig)
 
 
 def _cells_for(pcb_data, net_ids: Iterable[int], config,
@@ -601,10 +1165,8 @@ def _cells_for(pcb_data, net_ids: Iterable[int], config,
     reqs = _other_requirements(pcb_data, net_ids, config.clearance, set(layers) | set(cu_layers))
     if not reqs:
         return np.empty((0, 3), dtype=np.int32), np.empty((0, 2), dtype=np.int32)
-
     cache: Dict = pcb_data.__dict__.setdefault('_pairwise_clearance_cells', {})
     clip = getattr(pcb_data.board_info, 'board_bounds', None)
-    # Cache key for the MERGED requirement set (shared across all primary nets!)
     req_sigs = tuple(sorted(
         (other_nids, round(req_clr, 5), active_layers, _domain_copper_sig(pcb_data, other_nids))
         for other_nids, req_clr, active_layers in reqs
@@ -626,22 +1188,80 @@ def _cells_for(pcb_data, net_ids: Iterable[int], config,
                 cache.pop(k, None)
             hit = _rasterize_domain_halo(
                 pcb_data, other_nids, req_clr, active_layers, config, layers,
-                tracks=tracks, vias=vias, extra_clearance=extra_clearance)
+                tracks=tracks, vias=vias, extra_clearance=extra_clearance, sig=sig)
             cache[key] = hit
         if len(hit[0]):
             t_all.append(hit[0])
         if len(hit[1]):
             v_all.append(hit[1])
 
-    # Avoid slow np.unique on huge merged arrays: Rust GridObstacleMap uses refcounts,
-    # so stamping/unstamping the exact same concatenated array balances identically!
     t_out = np.vstack(t_all) if len(t_all) > 1 else (t_all[0] if t_all else np.empty((0, 3), dtype=np.int32))
     v_out = np.vstack(v_all) if len(v_all) > 1 else (v_all[0] if v_all else np.empty((0, 2), dtype=np.int32))
-    # Evict stale merged entries so cache stays bounded
     if len(cache) > 64:
         for k in [k for k in cache if k[0] == 'merged']:
             cache.pop(k, None)
     cache[merged_key] = (t_out, v_out)
+    return t_out, v_out
+
+
+def _spans_for(pcb_data, net_ids: Iterable[int], config,
+               all_layers: Optional[List[str]] = None,
+               *, tracks: bool = True, vias: bool = True,
+               extra_clearance: float = 0.0):
+    """Return cached vertical spans `(t_spans (N,4), v_spans (M,3))` for pairwise
+    moat stamping, or `(None, None)` if the Rust span kernel is unavailable."""
+    try:
+        from grid_router import mask2d_to_vertical_spans_rs as _m2s_check  # noqa: F401
+    except Exception:
+        return None, None
+    if not getattr(pcb_data, '_pairwise_clearances', None):
+        return np.empty((0, 4), dtype=np.int32), np.empty((0, 3), dtype=np.int32)
+    layers = list(all_layers) if all_layers is not None else list(config.layers)
+    cu_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or layers)
+    reqs = _other_requirements(pcb_data, net_ids, config.clearance, set(layers) | set(cu_layers))
+    if not reqs:
+        return np.empty((0, 4), dtype=np.int32), np.empty((0, 3), dtype=np.int32)
+    scache: Dict = pcb_data.__dict__.setdefault('_pairwise_clearance_spans', {})
+    clip = getattr(pcb_data.board_info, 'board_bounds', None)
+    req_sigs = tuple(sorted(
+        (other_nids, round(req_clr, 5), active_layers, _domain_copper_sig(pcb_data, other_nids))
+        for other_nids, req_clr, active_layers in reqs
+    ))
+    merged_key = ('merged', req_sigs, tuple(layers), config.grid_step, config.track_width,
+                  config.via_size, round(extra_clearance, 5), tracks, vias, clip)
+    merged_hit = scache.get(merged_key)
+    if merged_hit is not None:
+        return merged_hit
+
+    t_all, v_all = [], []
+    for other_nids, req_clr, active_layers, sig in req_sigs:
+        key = ('single', other_nids, req_clr, active_layers, tuple(layers),
+               config.grid_step, config.track_width, config.via_size,
+               round(extra_clearance, 5), tracks, vias, clip, sig)
+        hit = scache.get(key)
+        if hit is None:
+            for k in [k for k in scache if k[0] == 'single' and k[1] == other_nids and k[2] == req_clr and k[-1] != sig]:
+                scache.pop(k, None)
+            gx0, gy0, t_masks, v_mask = _rasterize_domain_masks(
+                pcb_data, other_nids, req_clr, active_layers, config, layers,
+                tracks=tracks, vias=vias, extra_clearance=extra_clearance, sig=sig)
+            if not t_masks and v_mask is None:
+                hit = (np.empty((0, 4), dtype=np.int32), np.empty((0, 3), dtype=np.int32))
+            else:
+                span_memo = pcb_data.__dict__.setdefault('_pairwise_mask_span_memo', {})
+                hit = _extract_spans_from_masks(t_masks, v_mask, gx0, gy0, tracks=tracks, vias=vias, span_memo=span_memo)
+            scache[key] = hit
+        if len(hit[0]):
+            t_all.append(hit[0])
+        if len(hit[1]):
+            v_all.append(hit[1])
+
+    t_out = np.vstack(t_all) if len(t_all) > 1 else (t_all[0] if t_all else np.empty((0, 4), dtype=np.int32))
+    v_out = np.vstack(v_all) if len(v_all) > 1 else (v_all[0] if v_all else np.empty((0, 3), dtype=np.int32))
+    if len(scache) > 64:
+        for k in [k for k in scache if k[0] == 'merged']:
+            scache.pop(k, None)
+    scache[merged_key] = (t_out, v_out)
     return t_out, v_out
 
 
@@ -653,13 +1273,49 @@ def stamp(obstacles, pcb_data, net_ids: Iterable[int], config,
     if obstacles is None or not getattr(pcb_data, '_pairwise_clearances', None):
         yield
         return
+    from obstacle_map import _rung_small_armed
+    small = _rung_small_armed() and hasattr(obstacles, 'add_blocked_vias_small_batch')
+    use_spans = (
+        hasattr(obstacles, 'add_blocked_cell_spans_batch')
+        and hasattr(obstacles, 'remove_blocked_cell_spans_batch')
+        and hasattr(obstacles, 'add_blocked_via_spans_batch')
+        and hasattr(obstacles, 'remove_blocked_via_spans_batch')
+        and (not small or (
+            hasattr(obstacles, 'add_blocked_via_spans_rung_batch')
+            and hasattr(obstacles, 'remove_blocked_via_spans_rung_batch')
+        ))
+    )
+    if use_spans:
+        c_spans, v_spans = _spans_for(pcb_data, net_ids, config,
+                                      extra_clearance=extra_clearance)
+        if c_spans is None:
+            use_spans = False
+        elif not len(c_spans) and not len(v_spans):
+            yield
+            return
+    if use_spans:
+        if len(c_spans):
+            obstacles.add_blocked_cell_spans_batch(c_spans)
+        if len(v_spans):
+            obstacles.add_blocked_via_spans_batch(v_spans)
+            if small:
+                obstacles.add_blocked_via_spans_rung_batch(1, v_spans)
+        try:
+            yield
+        finally:
+            if len(c_spans):
+                obstacles.remove_blocked_cell_spans_batch(c_spans)
+            if len(v_spans):
+                obstacles.remove_blocked_via_spans_batch(v_spans)
+                if small:
+                    obstacles.remove_blocked_via_spans_rung_batch(1, v_spans)
+        return
+
     cells, vias = _cells_for(pcb_data, net_ids, config,
                              extra_clearance=extra_clearance)
     if not len(cells) and not len(vias):
         yield
         return
-    from obstacle_map import _rung_small_armed
-    small = _rung_small_armed() and hasattr(obstacles, 'add_blocked_vias_small_batch')
     if len(cells):
         obstacles.add_blocked_cells_batch(cells)
     if len(vias):
@@ -688,6 +1344,19 @@ def stamp_plane_obstacles(obstacles, pcb_data, config, net_id: int,
     cfg = config
     if track_width is not None and track_width != getattr(config, 'track_width', None):
         cfg = replace(config, track_width=track_width)
+    use_spans = (
+        hasattr(obstacles, 'add_blocked_cell_spans_batch')
+        and hasattr(obstacles, 'add_blocked_via_spans_batch')
+    )
+    if use_spans:
+        c_spans, v_spans = _spans_for(pcb_data, (net_id,), cfg, all_layers=list(layers),
+                                      tracks=tracks, vias=vias)
+        if c_spans is not None:
+            if len(c_spans):
+                obstacles.add_blocked_cell_spans_batch(c_spans)
+            if len(v_spans):
+                obstacles.add_blocked_via_spans_batch(v_spans)
+            return
     cells, vias_arr = _cells_for(pcb_data, (net_id,), cfg, all_layers=list(layers),
                                  tracks=tracks, vias=vias)
     if len(cells):
