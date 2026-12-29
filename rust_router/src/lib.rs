@@ -3110,6 +3110,410 @@ fn fast_domain_pad_digest(
     Ok(Some((h1, h2, total_pads)))
 }
 
+/// Recursive 128-bit structural digest for `plane_pad_tap._window_value` cache keys
+/// (`_tap_window_key`, `_memo_window_build`, and `obstacle_map` custom-pad fallback).
+///
+/// Mirrors `_window_value` semantics:
+/// - Scalars (`None`, `bool`, exact `int` within i64, `float`, `str`, `bytes`)
+/// - Sequences (`tuple`, `list`, and `namedtuple` subclasses)
+/// - `dict` (insertion-order `(k, v)` pairs, matching `_window_value`)
+/// - `set` and `frozenset` (order-independent commutative 128-bit accumulator)
+/// - `__dict__`-backed Python instances (non-callable): hashes `Py_TYPE` + all
+///   public keys (skipping `_`-prefixed keys EXCEPT `_trapezoid_unrot_bbox`,
+///   order-independent across attribute insertion order).
+/// Returns `Ok(None)` on callables, big ints, custom non-`__dict__` types, or
+/// depth > 24 so Python falls back cleanly to `_window_value`.
+unsafe fn is_immutable_scalar_ring(v: *mut pyo3::ffi::PyObject) -> bool {
+    if v == pyo3::ffi::Py_None() {
+        return true;
+    }
+    if pyo3::ffi::PyTuple_CheckExact(v) == 0 {
+        return false;
+    }
+    let n = pyo3::ffi::PyTuple_Size(v);
+    if n < 0 {
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    for i in 0..n {
+        let el = pyo3::ffi::PyTuple_GetItem(v, i);
+        if el.is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        if pyo3::ffi::PyFloat_CheckExact(el) != 0
+            || pyo3::ffi::PyLong_CheckExact(el) != 0
+            || pyo3::ffi::PyUnicode_CheckExact(el) != 0
+            || pyo3::ffi::PyBool_Check(el) != 0
+            || el == pyo3::ffi::Py_None()
+        {
+            continue;
+        }
+        if pyo3::ffi::PyTuple_CheckExact(el) != 0 {
+            let m = pyo3::ffi::PyTuple_Size(el);
+            if m < 0 {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            }
+            for j in 0..m {
+                let sub = pyo3::ffi::PyTuple_GetItem(el, j);
+                if sub.is_null()
+                    || (pyo3::ffi::PyFloat_CheckExact(sub) == 0
+                        && pyo3::ffi::PyLong_CheckExact(sub) == 0)
+                {
+                    return false;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Safe recursive structural digest for `plane_pad_tap._window_key`:
+/// - Holds owned references (OwnedPyRef) across all recursive calls on tuple/dict/instance
+///   entries so reentrant callbacks can never cause use-after-free (H1).
+/// - Exact tuples only; tuple/list/dict/set subclasses fall back to Python (M2).
+/// - Generic `__dict__` objects: verifies non-mutated exact dict, hashes public fields in
+///   exact `PyDict_Next` insertion order, appends `_trapezoid_unrot_bbox` LAST (M1),
+///   special-cases `graphic_ring` (M3), and collects encountered type objects into
+///   `pinned_types` so dynamic classes stay alive for the cache entry lifetime (M6).
+unsafe fn mix_window_value_obj(
+    v: *mut pyo3::ffi::PyObject,
+    h1: &mut u64,
+    h2: &mut u64,
+    depth: u8,
+    k_dict: *mut pyo3::ffi::PyObject,
+    k_trap: *mut pyo3::ffi::PyObject,
+    k_gring: *mut pyo3::ffi::PyObject,
+    pinned_types: &mut Vec<OwnedPyRef>,
+) -> bool {
+    if v.is_null() || depth > 24 {
+        return false;
+    }
+    if v == pyo3::ffi::Py_None() {
+        mix128(h1, h2, 0x8101_0001);
+        return true;
+    }
+    if pyo3::ffi::PyBool_Check(v) != 0 {
+        mix128(h1, h2, 0x8101_0002);
+        mix128(h1, h2, (v == pyo3::ffi::Py_True()) as u64);
+        return true;
+    }
+    if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+        let f = pyo3::ffi::PyFloat_AsDouble(v);
+        if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        if f.is_nan() {
+            return false;
+        }
+        mix128(h1, h2, 0x8101_0003);
+        mix128(h1, h2, canon_f64_bits(f));
+        return true;
+    }
+    if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+        let mut overflow: std::os::raw::c_int = 0;
+        let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut overflow);
+        if overflow == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            mix128(h1, h2, 0x8101_0004);
+            mix128(h1, h2, iv as u64);
+            return true;
+        }
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    if pyo3::ffi::PyUnicode_CheckExact(v) != 0 {
+        mix128(h1, h2, 0x8101_0005);
+        return mix_exact_unicode_bytes(v, h1, h2);
+    }
+    if pyo3::ffi::PyBytes_CheckExact(v) != 0 {
+        mix128(h1, h2, 0x8101_0006);
+        return mix_exact_bytes(v, h1, h2);
+    }
+    if pyo3::ffi::PyTuple_CheckExact(v) != 0 {
+        let n = pyo3::ffi::PyTuple_Size(v);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        mix128(h1, h2, 0x8101_0007);
+        mix128(h1, h2, n as u64);
+        for i in 0..n {
+            let el = pyo3::ffi::PyTuple_GetItem(v, i);
+            if el.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            }
+            // Hold owned reference across recursive call (H1)
+            pyo3::ffi::Py_INCREF(el);
+            let el_ref = OwnedPyRef(el);
+            if !mix_window_value_obj(el_ref.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if pyo3::ffi::PyList_CheckExact(v) != 0 {
+        let n = pyo3::ffi::PyList_Size(v);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        mix128(h1, h2, 0x8101_0007);
+        mix128(h1, h2, n as u64);
+        for i in 0..n {
+            let Some(el) = OwnedPyRef::borrow_from_list(v, i) else {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            };
+            if !mix_window_value_obj(el.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+                return false;
+            }
+        }
+        if pyo3::ffi::PyList_Size(v) != n {
+            return false;
+        }
+        return true;
+    }
+    if pyo3::ffi::PyDict_CheckExact(v) != 0 {
+        let n = pyo3::ffi::PyDict_Size(v);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        mix128(h1, h2, 0x8101_000A);
+        mix128(h1, h2, n as u64);
+        // Snapshot owned (k, val) pairs before recursing so reentrant callbacks
+        // can never invalidate borrowed PyDict_Next pointers (H1).
+        let mut entries: Vec<(OwnedPyRef, OwnedPyRef)> = Vec::with_capacity(n as usize);
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut k: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut val: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(v, &mut pos, &mut k, &mut val) != 0 {
+            pyo3::ffi::Py_INCREF(k);
+            pyo3::ffi::Py_INCREF(val);
+            entries.push((OwnedPyRef(k), OwnedPyRef(val)));
+        }
+        for (kr, vr) in &entries {
+            if !mix_window_value_obj(kr.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+                return false;
+            }
+            if !mix_window_value_obj(vr.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+                return false;
+            }
+        }
+        if pyo3::ffi::PyDict_Size(v) != n {
+            return false;
+        }
+        return true;
+    }
+    if pyo3::ffi::PyAnySet_CheckExact(v) != 0 {
+        let n = pyo3::ffi::PySet_Size(v);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        mix128(h1, h2, 0x8101_000B);
+        mix128(h1, h2, n as u64);
+        let iter = pyo3::ffi::PyObject_GetIter(v);
+        if iter.is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        let mut items: Vec<OwnedPyRef> = Vec::with_capacity(n as usize);
+        let mut ok = true;
+        loop {
+            let item = pyo3::ffi::PyIter_Next(iter);
+            if item.is_null() {
+                if !pyo3::ffi::PyErr_Occurred().is_null() {
+                    pyo3::ffi::PyErr_Clear();
+                    ok = false;
+                }
+                break;
+            }
+            items.push(OwnedPyRef(item));
+        }
+        pyo3::ffi::Py_DECREF(iter);
+        if !ok {
+            return false;
+        }
+        let mut acc_xor: u64 = 0;
+        let mut acc_sum1: u64 = 0;
+        let mut acc_sum2: u64 = 0;
+        for ir in &items {
+            let mut eh1: u64 = 0x243F_6A88_85A3_08D3;
+            let mut eh2: u64 = 0x1319_8A2E_0370_7344;
+            if !mix_window_value_obj(ir.as_ptr(), &mut eh1, &mut eh2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+                return false;
+            }
+            acc_xor ^= eh1;
+            acc_sum1 = acc_sum1.wrapping_add(eh2);
+            acc_sum2 = acc_sum2.wrapping_add(eh1.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ eh2.rotate_left(17));
+        }
+        mix128(h1, h2, acc_xor);
+        mix128(h1, h2, acc_sum1);
+        mix128(h1, h2, acc_sum2);
+        return true;
+    }
+    // Callables, scalar subclasses, and ALL container subclasses (including tuple/namedtuple,
+    // OrderedDict, defaultdict, Counter, UserList) fall back cleanly to Python _window_value (M2).
+    if pyo3::ffi::PyCallable_Check(v) != 0
+        || pyo3::ffi::PyLong_Check(v) != 0
+        || pyo3::ffi::PyFloat_Check(v) != 0
+        || pyo3::ffi::PyUnicode_Check(v) != 0
+        || pyo3::ffi::PyBytes_Check(v) != 0
+        || pyo3::ffi::PyTuple_Check(v) != 0
+        || pyo3::ffi::PyDict_Check(v) != 0
+        || pyo3::ffi::PyList_Check(v) != 0
+        || pyo3::ffi::PyAnySet_Check(v) != 0
+    {
+        return false;
+    }
+    // Generic __dict__-backed Python instance: hold an owned ref to v while fetching
+    // __dict__ and snapshot owned (k, val) entries before recursing (H1).
+    pyo3::ffi::Py_INCREF(v);
+    let _v_guard = OwnedPyRef(v);
+    let dict_ptr = pyo3::ffi::PyObject_GetAttr(v, k_dict);
+    if dict_ptr.is_null() {
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    let dict_ref = OwnedPyRef(dict_ptr);
+    if pyo3::ffi::PyDict_CheckExact(dict_ref.as_ptr()) == 0 {
+        if !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+        }
+        return false;
+    }
+    let ty_ptr = pyo3::ffi::Py_TYPE(v) as *mut pyo3::ffi::PyObject;
+    if !pinned_types.iter().any(|p| p.as_ptr() == ty_ptr) {
+        pyo3::ffi::Py_INCREF(ty_ptr);
+        pinned_types.push(OwnedPyRef(ty_ptr));
+    }
+    mix128(h1, h2, 0x8101_000C);
+    mix128(h1, h2, ty_ptr as usize as u64);
+
+    let d_len = pyo3::ffi::PyDict_Size(dict_ref.as_ptr());
+    if d_len < 0 {
+        pyo3::ffi::PyErr_Clear();
+        return false;
+    }
+    let mut pub_entries: Vec<(OwnedPyRef, OwnedPyRef, bool)> = Vec::with_capacity(d_len as usize);
+    let mut trap_entry: Option<OwnedPyRef> = None;
+    let mut pos: pyo3::ffi::Py_ssize_t = 0;
+    let mut k: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    let mut val: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    while pyo3::ffi::PyDict_Next(dict_ref.as_ptr(), &mut pos, &mut k, &mut val) != 0 {
+        if pyo3::ffi::PyUnicode_CheckExact(k) == 0 {
+            return false;
+        }
+        let klen = pyo3::ffi::PyUnicode_GetLength(k);
+        if klen < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return false;
+        }
+        if klen > 0 {
+            let ch0 = pyo3::ffi::PyUnicode_ReadChar(k, 0);
+            if ch0 == u32::MAX && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            }
+            if ch0 == ('_' as u32) {
+                let is_trap = if k == k_trap {
+                    true
+                } else {
+                    let eq = pyo3::ffi::PyObject_RichCompareBool(k, k_trap, pyo3::ffi::Py_EQ);
+                    if eq < 0 {
+                        pyo3::ffi::PyErr_Clear();
+                        return false;
+                    }
+                    eq == 1
+                };
+                if is_trap {
+                    pyo3::ffi::Py_INCREF(val);
+                    trap_entry = Some(OwnedPyRef(val));
+                }
+                continue;
+            }
+        }
+        // Check graphic_ring special case (M3)
+        let is_gring = if k == k_gring {
+            true
+        } else if klen == 12 {
+            let eq = pyo3::ffi::PyObject_RichCompareBool(k, k_gring, pyo3::ffi::Py_EQ);
+            if eq < 0 {
+                pyo3::ffi::PyErr_Clear();
+                return false;
+            }
+            eq == 1
+        } else {
+            false
+        };
+        pyo3::ffi::Py_INCREF(k);
+        pyo3::ffi::Py_INCREF(val);
+        pub_entries.push((OwnedPyRef(k), OwnedPyRef(val), is_gring));
+    }
+
+    // Hash public fields in exact insertion order (M1)
+    let total_fields = pub_entries.len() as u64 + if trap_entry.is_some() { 1 } else { 0 };
+    mix128(h1, h2, total_fields);
+    for (kr, vr, is_gring) in &pub_entries {
+        if *is_gring && !is_immutable_scalar_ring(vr.as_ptr()) {
+            return false;
+        }
+        if !mix_exact_unicode_bytes(kr.as_ptr(), h1, h2) {
+            return false;
+        }
+        if !mix_window_value_obj(vr.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+            return false;
+        }
+    }
+    // Append _trapezoid_unrot_bbox LAST, matching _window_value exactly (M1)
+    if let Some(tr) = &trap_entry {
+        if !mix_exact_unicode_bytes(k_trap, h1, h2) {
+            return false;
+        }
+        if !mix_window_value_obj(tr.as_ptr(), h1, h2, depth + 1, k_dict, k_trap, k_gring, pinned_types) {
+            return false;
+        }
+    }
+    if pyo3::ffi::PyDict_Size(dict_ref.as_ptr()) != d_len {
+        return false;
+    }
+    true
+}
+
+#[pyfunction]
+fn fast_window_value_digest(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Option<((u64, u64), Vec<Py<PyAny>>)>> {
+    let mut h1: u64 = 0x6A09_E667_F3BC_C908;
+    let mut h2: u64 = 0xBB67_AE85_84CA_A73B;
+    let k_dict = pyo3::intern!(py, "__dict__").as_ptr();
+    let k_trap = pyo3::intern!(py, "_trapezoid_unrot_bbox").as_ptr();
+    let k_gring = pyo3::intern!(py, "graphic_ring").as_ptr();
+    let mut pinned_refs: Vec<OwnedPyRef> = Vec::with_capacity(8);
+    let ok = unsafe {
+        mix_window_value_obj(
+            obj.as_ptr(), &mut h1, &mut h2, 0, k_dict, k_trap, k_gring, &mut pinned_refs,
+        )
+    };
+    if ok {
+        let mut pinned_py: Vec<Py<PyAny>> = Vec::with_capacity(pinned_refs.len());
+        for r in &pinned_refs {
+            unsafe {
+                let ptr = r.as_ptr();
+                pyo3::ffi::Py_INCREF(ptr);
+                pinned_py.push(Py::<PyAny>::from_owned_ptr(py, ptr));
+            }
+        }
+        Ok(Some(((h1, h2), pinned_py)))
+    } else {
+        Ok(None)
+    }
+}
+
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -3129,6 +3533,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_domain_pad_digest, m)?)?;
     m.add_function(wrap_pyfunction!(find_route_blocker_from_frontier_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_window_value_digest, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::cleanup_cyclomatic, m)?)?;

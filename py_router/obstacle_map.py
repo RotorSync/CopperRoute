@@ -38,6 +38,7 @@ try:
     from grid_router import fast_copper_geom_digest as _rust_copper_geom_digest
     from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    from grid_router import fast_window_value_digest as _rust_window_value_digest
     from grid_router import drill_via_spans as _rust_drill_via_spans
     from grid_router import points_to_vertical_spans as _rust_points_to_vertical_spans
     try:
@@ -49,9 +50,13 @@ except ImportError:
     _rust_copper_geom_digest = None
     _rust_tap_spatial_digest = None
     _rust_tap_window_items_digest = None
+    _rust_window_value_digest = None
     _rust_drill_via_spans = None
     _rust_points_to_vertical_spans = None
     _RUST_WIN_DIGEST_HAS_NESTED = False
+
+_OM_WVD_FAST_TAG = object()
+_OM_WVD_PY_TAG = object()
 
 
 def _safe_dict_sig(d):
@@ -717,9 +722,14 @@ def _build_or_clone_single_net_template(
             if _d is None:
                 # Exact structural fallback for custom/trapezoid pad nets so
                 # boards with custom pads (e.g. USB-C shields) still hit template cache.
-                if _win_val_fn is None:
-                    from plane_pad_tap import _window_value as _win_val_fn
-                _d = tuple(_win_val_fn(_p) for _p in _ps)
+                if _rust_window_value_digest is not None:
+                    _wvd = _rust_window_value_digest(_ps)
+                    if _wvd is not None:
+                        _d = (_OM_WVD_FAST_TAG, _wvd[0], tuple(_wvd[1]))
+                if _d is None:
+                    if _win_val_fn is None:
+                        from plane_pad_tap import _window_value as _win_val_fn
+                    _d = (_OM_WVD_PY_TAG, tuple(_win_val_fn(_p) for _p in _ps))
             _ps_parts.append((_nid, _d))
     pads_sig = tuple(_ps_parts)
     bga_zones_sig = tuple(tuple(z[:4]) for z in (config.bga_exclusion_zones or ()))

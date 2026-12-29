@@ -1574,46 +1574,60 @@ fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec
     if ny < w || nx < w {
         return src.to_vec();
     }
-    // Exact O(1)-per-pixel 2-pass separable box erosion:
-    // k iterations of 3x3 AND-erosion (with out-of-bounds = false) is mathematically
-    // identical to one (2k+1)x(2k+1) box AND-erosion = horizontal w-run AND vertical w-run.
-    let mut h_ok = vec![false; ny * nx];
+    // Exact O(1)-per-pixel single-pass row-major streaming box erosion:
+    // Eliminates two full-mask allocations (h_ok, eroded) and all column-strided
+    // cache misses by keeping an L1-sized v_run[nx] vector across sequential rows.
+    let mut out = src.to_vec();
+    let mut v_run = vec![0u32; nx];
+    let w_u32 = w as u32;
+    let c_start = w - 1;
     for r in 0..ny {
-        let row = r * nx;
-        let mut run = 0usize;
-        for c in 0..nx {
-            if src[row + c] {
-                run += 1;
-                if run >= w {
-                    h_ok[row + c - k] = true;
-                }
+        let row_src = &src[r * nx..(r + 1) * nx];
+        let mut hrun = 0usize;
+        // First w-1 columns only build up horizontal run; c >= w-1 emits center cc = c - k
+        for c in 0..c_start {
+            if row_src[c] {
+                hrun += 1;
             } else {
-                run = 0;
+                hrun = 0;
             }
         }
-    }
-    let mut eroded = vec![false; ny * nx];
-    let mut any_eroded = false;
-    for c in k..(nx - k) {
-        let mut run = 0usize;
-        for r in 0..ny {
-            if h_ok[r * nx + c] {
-                run += 1;
-                if run >= w {
-                    eroded[(r - k) * nx + c] = true;
-                    any_eroded = true;
+        if r >= k {
+            let out_row = &mut out[(r - k) * nx..(r - k + 1) * nx];
+            for c in c_start..nx {
+                let cc = c - k;
+                if row_src[c] {
+                    hrun += 1;
+                    if hrun >= w {
+                        let vr = v_run[cc] + 1;
+                        v_run[cc] = vr;
+                        if vr >= w_u32 {
+                            out_row[cc] = false;
+                        }
+                    } else {
+                        v_run[cc] = 0;
+                    }
+                } else {
+                    hrun = 0;
+                    v_run[cc] = 0;
                 }
-            } else {
-                run = 0;
+            }
+        } else {
+            for c in c_start..nx {
+                let cc = c - k;
+                if row_src[c] {
+                    hrun += 1;
+                    if hrun >= w {
+                        v_run[cc] += 1;
+                    } else {
+                        v_run[cc] = 0;
+                    }
+                } else {
+                    hrun = 0;
+                    v_run[cc] = 0;
+                }
             }
         }
-    }
-    if !any_eroded {
-        return src.to_vec();
-    }
-    let mut out = vec![false; ny * nx];
-    for i in 0..(ny * nx) {
-        out[i] = src[i] && !eroded[i];
     }
     out
 }
@@ -1736,6 +1750,98 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
         return Ok(arr.into_pyarray(py));
     }
+    // Cache-line strip-mined row-major vertical-span extractor:
+    // Reads 64 contiguous bytes (1 L1 cache line) per row and uses 8-byte u64 XOR
+    // to skip unchanged columns in a single cycle while emitting exact column-major
+    // sorted [gx, y_lo, y_hi (, layer)] spans.
+    fn extract_spans_strip_mined(
+        buf: &[bool],
+        stride: usize,
+        r_lo: usize,
+        r_hi: usize,
+        c_lo: usize,
+        c_hi: usize,
+        gx_base: i32,
+        gy_base: i32,
+        layer: i32,
+        flat: &mut Vec<i32>,
+    ) {
+        const STRIP: usize = 64;
+        let mut col_runs: Vec<Vec<(i32, i32)>> = (0..STRIP).map(|_| Vec::new()).collect();
+        let mut open_lo: [i32; STRIP] = [-1; STRIP];
+        let mut prev_bytes: [u8; STRIP] = [0u8; STRIP];
+        let mut cur_bytes: [u8; STRIP] = [0u8; STRIP];
+
+        let mut x0 = c_lo;
+        while x0 <= c_hi {
+            let strip_len = (c_hi - x0 + 1).min(STRIP);
+            for j in 0..strip_len {
+                open_lo[j] = -1;
+                prev_bytes[j] = 0;
+                col_runs[j].clear();
+            }
+            let full_words = strip_len >> 3;
+            let rem_start = full_words << 3;
+            for r in r_lo..=r_hi {
+                let row_off = r * stride + x0;
+                let row_sl = &buf[row_off..row_off + strip_len];
+                // Copy bool slice into aligned 64-byte stack buffer for fast u64 XOR
+                for j in 0..strip_len {
+                    cur_bytes[j] = row_sl[j] as u8;
+                }
+                let y_i32 = r as i32;
+                for w in 0..full_words {
+                    let bo = w << 3;
+                    let pw = u64::from_le_bytes(prev_bytes[bo..bo + 8].try_into().unwrap());
+                    let cw = u64::from_le_bytes(cur_bytes[bo..bo + 8].try_into().unwrap());
+                    let mut diff = pw ^ cw;
+                    if diff != 0 {
+                        prev_bytes[bo..bo + 8].copy_from_slice(&cur_bytes[bo..bo + 8]);
+                        while diff != 0 {
+                            let lane = (diff.trailing_zeros() >> 3) as usize;
+                            diff &= !(0xFFu64 << (lane << 3));
+                            let j = bo + lane;
+                            if cur_bytes[j] != 0 {
+                                open_lo[j] = y_i32;
+                            } else {
+                                col_runs[j].push((open_lo[j], y_i32 - 1));
+                                open_lo[j] = -1;
+                            }
+                        }
+                    }
+                }
+                for j in rem_start..strip_len {
+                    let cb = cur_bytes[j];
+                    if cb != prev_bytes[j] {
+                        prev_bytes[j] = cb;
+                        if cb != 0 {
+                            open_lo[j] = y_i32;
+                        } else {
+                            col_runs[j].push((open_lo[j], y_i32 - 1));
+                            open_lo[j] = -1;
+                        }
+                    }
+                }
+            }
+            let y_end = r_hi as i32;
+            for j in 0..strip_len {
+                if open_lo[j] >= 0 {
+                    col_runs[j].push((open_lo[j], y_end));
+                }
+                let gx = gx_base + ((x0 + j) as i32);
+                for &(ylo, yhi) in &col_runs[j] {
+                    flat.push(gx);
+                    flat.push(gy_base + ylo);
+                    flat.push(gy_base + yhi);
+                    if layer >= 0 {
+                        flat.push(layer);
+                    }
+                }
+            }
+            x0 += STRIP;
+        }
+    }
+
     if shell_wall > 0 && true_count > 40_000 {
         let mut sub = vec![false; sny * snx];
         for r in 0..sny {
@@ -1743,51 +1849,15 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
             sub[r * snx..(r + 1) * snx].copy_from_slice(&src_slice[src_off..src_off + snx]);
         }
         let active = mask2d_shell_impl(&sub, sny, snx, shell_wall);
-        for x in 0..snx {
-            let gx = gx0 + ((sc0 + x) as i32);
-            let mut y = 0usize;
-            while y < sny {
-                if active[y * snx + x] {
-                    let y_lo = y;
-                    y += 1;
-                    while y < sny && active[y * snx + x] {
-                        y += 1;
-                    }
-                    let y_hi = y - 1;
-                    flat.push(gx);
-                    flat.push(gy0 + ((sr0 + y_lo) as i32));
-                    flat.push(gy0 + ((sr0 + y_hi) as i32));
-                    if layer >= 0 {
-                        flat.push(layer);
-                    }
-                } else {
-                    y += 1;
-                }
-            }
-        }
+        extract_spans_strip_mined(
+            &active, snx, 0, sny - 1, 0, snx - 1,
+            gx0 + (sc0 as i32), gy0 + (sr0 as i32), layer, &mut flat,
+        );
     } else {
-        for x in c_min..=c_max {
-            let gx = gx0 + (x as i32);
-            let mut y = r_min;
-            while y <= r_max {
-                if src_slice[y * nx + x] {
-                    let y_lo = y;
-                    y += 1;
-                    while y <= r_max && src_slice[y * nx + x] {
-                        y += 1;
-                    }
-                    let y_hi = y - 1;
-                    flat.push(gx);
-                    flat.push(gy0 + (y_lo as i32));
-                    flat.push(gy0 + (y_hi as i32));
-                    if layer >= 0 {
-                        flat.push(layer);
-                    }
-                } else {
-                    y += 1;
-                }
-            }
-        }
+        extract_spans_strip_mined(
+            src_slice, nx, r_min, r_max, c_min, c_max,
+            gx0, gy0, layer, &mut flat,
+        );
     }
     let m = flat.len() / out_cols;
     let out = numpy::ndarray::Array2::from_shape_vec((m, out_cols), flat)

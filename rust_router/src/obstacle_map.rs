@@ -11171,63 +11171,325 @@ pub fn rasterize_polygon_clear_masks_rs<'py>(
     let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
     let max_thr = (if need_t { t_thr } else { 0.0 }).max(if need_v { v_thr } else { 0.0 }).max(0.0);
 
-    let mut t_vec = if need_t { vec![false; total] } else { Vec::new() };
-    let mut v_vec = if need_v { vec![false; total] } else { Vec::new() };
-    let mut x_cross = Vec::with_capacity(16);
-    let mut row_edges = Vec::with_capacity(n);
+    let box_x0 = (gx_lo as f64) * grid_step;
+    let box_x1 = (gx_hi as f64) * grid_step;
+    let box_y0 = (gy_lo as f64) * grid_step;
+    let box_y1 = (gy_hi as f64) * grid_step;
 
-    for row in 0..ny {
-        let gy = gy_lo + row as i32;
-        let py = (gy as f64) * grid_step;
-        x_cross.clear();
-        row_edges.clear();
-        for (ei, e) in edges.iter().enumerate() {
-            if (e.y1 > py) != (e.y2 > py) {
-                x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+    let all_finite = box_x0.is_finite()
+        && box_x1.is_finite()
+        && box_y0.is_finite()
+        && box_y1.is_finite()
+        && max_thr.is_finite()
+        && inv_step.is_finite()
+        && poly.iter().all(|&(x, y)| x.is_finite() && y.is_finite());
+
+    let mut t_vec;
+    let mut v_vec;
+    if !all_finite {
+        // Exact original naive scanline fallback for NaN / Inf / malformed geometry (M5).
+        t_vec = if need_t { vec![false; total] } else { Vec::new() };
+        v_vec = if need_v { vec![false; total] } else { Vec::new() };
+        let mut x_cross = Vec::with_capacity(16);
+        let mut row_edges = Vec::with_capacity(n);
+        for row in 0..ny {
+            let gy = gy_lo + row as i32;
+            let py = (gy as f64) * grid_step;
+            x_cross.clear();
+            row_edges.clear();
+            for (ei, e) in edges.iter().enumerate() {
+                if (e.y1 > py) != (e.y2 > py) {
+                    x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                }
+                if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                    row_edges.push(ei);
+                }
             }
-            if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
-                row_edges.push(ei);
+            x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+            let n_cross = x_cross.len();
+            let row_off = row * nx;
+            let mut cidx = 0usize;
+            for col in 0..nx {
+                let px = ((gx_lo + col as i32) as f64) * grid_step;
+                while cidx < n_cross && x_cross[cidx] <= px {
+                    cidx += 1;
+                }
+                let inside = ((n_cross - cidx) & 1) == 1;
+                if inside {
+                    if need_t { t_vec[row_off + col] = true; }
+                    if need_v { v_vec[row_off + col] = true; }
+                } else if !row_edges.is_empty() {
+                    let mut min_d2 = f64::INFINITY;
+                    for &ei in &row_edges {
+                        let e = &edges[ei];
+                        if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                            continue;
+                        }
+                        let d2 = if e.len_sq < 1e-10 {
+                            let rx = px - e.x1;
+                            let ry = py - e.y1;
+                            rx * rx + ry * ry
+                        } else {
+                            let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+                            let rx = px - (e.x1 + t * e.dx);
+                            let ry = py - (e.y1 + t * e.dy);
+                            rx * rx + ry * ry
+                        };
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                        }
+                    }
+                    if need_t && min_d2 < t_thr_sq {
+                        t_vec[row_off + col] = true;
+                    }
+                    if need_v && min_d2 < v_thr_sq {
+                        v_vec[row_off + col] = true;
+                    }
+                }
             }
         }
-        x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
-        let n_cross = x_cross.len();
-        let row_off = row * nx;
-        let mut cidx = 0usize;
-        for col in 0..nx {
-            let px = ((gx_lo + col as i32) as f64) * grid_step;
-            while cidx < n_cross && x_cross[cidx] <= px {
-                cidx += 1;
+    } else {
+        // Pass 0 (exact constant-region fast path): if no edge bbox overlaps the
+        // clearance-expanded grid box AND every edge crossing [box_y0, box_y1] has
+        // monotonically verified interpolated crossings strictly > box_x1 (right) or
+        // <= box_x0 (left) — guarding against floating-point cancellation (M4) —
+        // every pixel has identical inside parity and zero edge-distance hits.
+        let mut is_const_region = true;
+        let mut const_right_crossings: usize = 0;
+        for e in &edges {
+            let overlaps_x = e.max_x >= box_x0 - max_thr && e.min_x <= box_x1 + max_thr;
+            let overlaps_y = e.max_y >= box_y0 - max_thr && e.min_y <= box_y1 + max_thr;
+            if overlaps_x && overlaps_y {
+                is_const_region = false;
+                break;
             }
-            let inside = ((n_cross - cidx) & 1) == 1;
-            if inside {
-                if need_t { t_vec[row_off + col] = true; }
-                if need_v { v_vec[row_off + col] = true; }
-            } else if !row_edges.is_empty() {
-                let mut min_d2 = f64::INFINITY;
-                for &ei in &row_edges {
-                    let e = &edges[ei];
-                    if px < e.min_x - max_thr || px > e.max_x + max_thr {
+            let y1_above = e.y1 > box_y1;
+            let y2_above = e.y2 > box_y1;
+            let y1_below = e.y1 <= box_y0;
+            let y2_below = e.y2 <= box_y0;
+            if (y1_above && y2_above) || (y1_below && y2_below) {
+                continue;
+            }
+            if e.min_x > box_x1 + max_thr {
+                if (y1_above && y2_below) || (y2_above && y1_below) {
+                    // Verify actual interpolated crossings at both y extremes stay > box_x1
+                    let xc0 = e.x1 + (box_y0 - e.y1) * e.dx / e.dy;
+                    let xc1 = e.x1 + (box_y1 - e.y1) * e.dx / e.dy;
+                    let scale = e.x1.abs().max(e.dx.abs()).max(box_x1.abs()).max(1.0);
+                    let safe_eps = 16.0 * f64::EPSILON * scale;
+                    if xc0.is_finite() && xc1.is_finite()
+                        && xc0 > box_x1 + safe_eps && xc1 > box_x1 + safe_eps
+                    {
+                        const_right_crossings += 1;
                         continue;
                     }
-                    let d2 = if e.len_sq < 1e-10 {
-                        let rx = px - e.x1;
-                        let ry = py - e.y1;
-                        rx * rx + ry * ry
-                    } else {
-                        let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
-                        let rx = px - (e.x1 + t * e.dx);
-                        let ry = py - (e.y1 + t * e.dy);
-                        rx * rx + ry * ry
-                    };
-                    if d2 < min_d2 {
-                        min_d2 = d2;
+                }
+                is_const_region = false;
+                break;
+            }
+            // Left-of-box edge overlapping [box_y0, box_y1]: verify interpolated crossing <= box_x0
+            if e.max_x < box_x0 - max_thr {
+                let xc0 = e.x1 + (box_y0 - e.y1) * e.dx / e.dy;
+                let xc1 = e.x1 + (box_y1 - e.y1) * e.dx / e.dy;
+                let scale = e.x1.abs().max(e.dx.abs()).max(box_x0.abs()).max(1.0);
+                let safe_eps = 16.0 * f64::EPSILON * scale;
+                if !(xc0.is_finite() && xc1.is_finite()
+                    && xc0 <= box_x0 - safe_eps && xc1 <= box_x0 - safe_eps)
+                {
+                    is_const_region = false;
+                    break;
+                }
+            }
+        }
+
+        if is_const_region {
+            let inside0 = (const_right_crossings & 1) == 1;
+            t_vec = if need_t { vec![inside0; total] } else { Vec::new() };
+            v_vec = if need_v { vec![inside0; total] } else { Vec::new() };
+        } else {
+            t_vec = if need_t { vec![false; total] } else { Vec::new() };
+            v_vec = if need_v { vec![false; total] } else { Vec::new() };
+            let mut x_cross = Vec::with_capacity(16);
+
+            // Pass 1 (scanline interior span fill): overflow-safe f64 clamping before i64 cast (M5).
+            #[inline]
+            fn first_col_ge(
+                x: f64,
+                gx_lo: i32,
+                nx: usize,
+                grid_step: f64,
+                inv_step: f64,
+                box_x0: f64,
+                box_x1: f64,
+            ) -> usize {
+                if !x.is_finite() {
+                    return if x.is_sign_negative() { 0 } else { nx };
+                }
+                if x <= box_x0 {
+                    return 0;
+                }
+                if x > box_x1 {
+                    return nx;
+                }
+                let scaled = (x * inv_step).floor();
+                let lo_f = gx_lo as f64;
+                let hi_f = lo_f + (nx as f64);
+                let mut col = if !scaled.is_finite() || scaled <= lo_f {
+                    0usize
+                } else if scaled >= hi_f {
+                    nx
+                } else {
+                    (scaled - lo_f) as usize
+                };
+                while col > 0 && (((gx_lo + (col - 1) as i32) as f64) * grid_step) >= x {
+                    col -= 1;
+                }
+                while col < nx && (((gx_lo + col as i32) as f64) * grid_step) < x {
+                    col += 1;
+                }
+                col
+            }
+
+            #[inline]
+            fn clamp_f64_to_idx(val_scaled: f64, base: i32, limit: usize) -> usize {
+                let base_f = base as f64;
+                let lim_f = base_f + (limit as f64);
+                if !val_scaled.is_finite() {
+                    return if val_scaled.is_sign_negative() { 0 } else { limit };
+                }
+                if val_scaled <= base_f {
+                    0
+                } else if val_scaled >= lim_f {
+                    limit
+                } else {
+                    (val_scaled - base_f) as usize
+                }
+            }
+
+            for row in 0..ny {
+                let gy = gy_lo + row as i32;
+                let py = (gy as f64) * grid_step;
+                x_cross.clear();
+                let mut has_nan = false;
+                for e in &edges {
+                    if (e.y1 > py) != (e.y2 > py) {
+                        let xc = e.x1 + (py - e.y1) * e.dx / e.dy;
+                        if xc.is_nan() {
+                            has_nan = true;
+                        }
+                        x_cross.push(xc);
                     }
                 }
-                if need_t && min_d2 < t_thr_sq {
-                    t_vec[row_off + col] = true;
+                let n_cross = x_cross.len();
+                if n_cross == 0 {
+                    continue;
                 }
-                if need_v && min_d2 < v_thr_sq {
-                    v_vec[row_off + col] = true;
+                x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+                let row_off = row * nx;
+                if has_nan {
+                    // Exact fallback for NaN crossings produced by 0/0 / inf-inf (M5)
+                    let mut cidx = 0usize;
+                    for col in 0..nx {
+                        let px = ((gx_lo + col as i32) as f64) * grid_step;
+                        while cidx < n_cross && x_cross[cidx] <= px {
+                            cidx += 1;
+                        }
+                        if ((n_cross - cidx) & 1) == 1 {
+                            if need_t { t_vec[row_off + col] = true; }
+                            if need_v { v_vec[row_off + col] = true; }
+                        }
+                    }
+                    continue;
+                }
+                if (n_cross & 1) == 1 {
+                    let c_end = first_col_ge(x_cross[0], gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+                    if c_end > 0 {
+                        if need_t { t_vec[row_off..row_off + c_end].fill(true); }
+                        if need_v { v_vec[row_off..row_off + c_end].fill(true); }
+                    }
+                    let mut k = 1usize;
+                    while k + 1 < n_cross {
+                        let lo_x = x_cross[k];
+                        let hi_x = x_cross[k + 1];
+                        if hi_x >= box_x0 && lo_x <= box_x1 {
+                            let c0 = first_col_ge(lo_x, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+                            let c1 = first_col_ge(hi_x, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+                            if c0 < c1 {
+                                if need_t { t_vec[row_off + c0..row_off + c1].fill(true); }
+                                if need_v { v_vec[row_off + c0..row_off + c1].fill(true); }
+                            }
+                        }
+                        k += 2;
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while k + 1 < n_cross {
+                        let lo_x = x_cross[k];
+                        let hi_x = x_cross[k + 1];
+                        if hi_x >= box_x0 && lo_x <= box_x1 {
+                            let c0 = first_col_ge(lo_x, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+                            let c1 = first_col_ge(hi_x, gx_lo, nx, grid_step, inv_step, box_x0, box_x1);
+                            if c0 < c1 {
+                                if need_t { t_vec[row_off + c0..row_off + c1].fill(true); }
+                                if need_v { v_vec[row_off + c0..row_off + c1].fill(true); }
+                            }
+                        }
+                        k += 2;
+                    }
+                }
+            }
+
+            // Pass 2 (per-edge thin bounding-box halo): overflow-safe f64 bounds (M5).
+            if max_thr > 0.0 {
+                let max_r = max_thr;
+                for e in &edges {
+                    if e.max_x + max_r < box_x0 || e.min_x - max_r > box_x1
+                        || e.max_y + max_r < box_y0 || e.min_y - max_r > box_y1
+                    {
+                        continue;
+                    }
+                    let r_lo = clamp_f64_to_idx(((e.min_y - max_r) * inv_step).floor() - 1.0, gy_lo, ny);
+                    let r_hi_excl = clamp_f64_to_idx(((e.max_y + max_r) * inv_step).ceil() + 2.0, gy_lo, ny);
+                    let c_lo = clamp_f64_to_idx(((e.min_x - max_r) * inv_step).floor() - 1.0, gx_lo, nx);
+                    let c_hi_excl = clamp_f64_to_idx(((e.max_x + max_r) * inv_step).ceil() + 2.0, gx_lo, nx);
+                    if r_lo >= r_hi_excl || c_lo >= c_hi_excl {
+                        continue;
+                    }
+                    for row in r_lo..r_hi_excl {
+                        let py = ((gy_lo + row as i32) as f64) * grid_step;
+                        if py < e.min_y - max_r || py > e.max_y + max_r {
+                            continue;
+                        }
+                        let row_off = row * nx;
+                        for col in c_lo..c_hi_excl {
+                            let idx = row_off + col;
+                            let want_t = need_t && !t_vec[idx];
+                            let want_v = need_v && !v_vec[idx];
+                            if !want_t && !want_v {
+                                continue;
+                            }
+                            let px = ((gx_lo + col as i32) as f64) * grid_step;
+                            if px < e.min_x - max_r || px > e.max_x + max_r {
+                                continue;
+                            }
+                            let d2 = if e.len_sq < 1e-10 {
+                                let rx = px - e.x1;
+                                let ry = py - e.y1;
+                                rx * rx + ry * ry
+                            } else {
+                                let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+                                let rx = px - (e.x1 + t * e.dx);
+                                let ry = py - (e.y1 + t * e.dy);
+                                rx * rx + ry * ry
+                            };
+                            if want_t && d2 < t_thr_sq {
+                                t_vec[idx] = true;
+                            }
+                            if want_v && d2 < v_thr_sq {
+                                v_vec[idx] = true;
+                            }
+                        }
+                    }
                 }
             }
         }

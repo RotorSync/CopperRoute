@@ -650,6 +650,7 @@ try:
     from grid_router import fast_tap_spatial_digest as _rust_tap_spatial_digest
     from grid_router import fast_tap_spatial_digest_parts as _rust_tap_spatial_digest_parts
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
+    from grid_router import fast_window_value_digest as _rust_window_value_digest
     try:
         _rust_tap_window_items_digest([], Pad, 2, True)
         _RUST_WIN_DIGEST_HAS_NESTED = True
@@ -659,6 +660,7 @@ except ImportError:
     _rust_tap_spatial_digest = None
     _rust_tap_spatial_digest_parts = None
     _rust_tap_window_items_digest = None
+    _rust_window_value_digest = None
     _RUST_WIN_DIGEST_HAS_NESTED = False
 
 
@@ -1093,6 +1095,22 @@ def _window_value(value):
     return value
 
 
+_WVD_FAST_TAG = object()
+_WVD_PY_TAG = object()
+
+
+def _window_key(value):
+    """Fast hashable structural cache key equivalent to `_window_value(value)`.
+    Uses private module sentinel tags so fast digests and Python fallbacks live
+    in disjoint unforgeable namespaces (no forged-container collision possible),
+    and pins encountered class objects in the key for GC safety."""
+    if _rust_window_value_digest is not None:
+        d = _rust_window_value_digest(value)
+        if d is not None:
+            return (_WVD_FAST_TAG, d[0], tuple(d[1]))
+    return (_WVD_PY_TAG, _window_value(value))
+
+
 def _tap_window_key(local: PCBData, parent: PCBData):
     """Capture copper membership and values before either builder runs.
 
@@ -1111,12 +1129,12 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                 d = _fast_items(items, exp_type, kind)
             if d is not None:
                 return d
-        return tuple((id(item), _window_value(item)) for item in items)
+        return tuple((id(item), _window_key(item)) for item in items)
 
     owners = {s.owner_ref for s in local.segments if getattr(s, 'owner_ref', None)}
     footprints = getattr(local, 'footprints', None) or {}
     owned = tuple((ref, copper(footprints[ref].pads, Pad, 2),
-                   _window_value(getattr(footprints[ref], 'net_tie_groups', None)))
+                   _window_key(getattr(footprints[ref], 'net_tie_groups', None)))
                   for ref in sorted(owners) if ref in footprints)
     pads = tuple((net, copper(items, Pad, 2)) for net, items in local.pads_by_net.items())
     # Fast path for board_info: make_local_window copies parent.board_info and
@@ -1155,7 +1173,7 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                 '_rust_poly_cache', '_bbox_cache',
             }
             extras = tuple(
-                (ek2, _window_value(elem[ek2]))
+                (ek2, _window_key(elem[ek2]))
                 for ek2 in sorted(elem.keys())
                 if ek2 not in known_keys
             )
@@ -1196,11 +1214,11 @@ def _tap_window_key(local: PCBData, parent: PCBData):
                     if eh is not None and eh[0] is elem:
                         out.append(eh[1])
                     else:
-                        ev = _window_value(elem)
+                        ev = _window_key(elem)
                         _bi_memo[ek] = (elem, ev)
                         out.append(ev)
                 return tuple(out)
-        return _window_value(v)
+        return _window_key(v)
 
     _lbi = local.board_info
     _lbi_fields = tuple(
@@ -1210,8 +1228,8 @@ def _tap_window_key(local: PCBData, parent: PCBData):
     )
     _lbi_snap = (type(_lbi), _lbi_fields)
     key = (copper(local.segments, Segment, 0), copper(local.vias, Via, 1), pads, owned,
-           _lbi_snap, _window_value(getattr(local, 'keepout_zones', None)),
-           _window_value(getattr(local, 'sense_branches', None)))
+           _lbi_snap, _window_key(getattr(local, 'keepout_zones', None)),
+           _window_key(getattr(local, 'sense_branches', None)))
     return key, refs
 
 
@@ -1234,8 +1252,8 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
         if clearance is None or clearance < 0:
             clearance = getattr(config, 'same_net_pad_clearance', None)
         if clearance is not None and clearance > 0:
-            paste = _window_value(paste_keepout_apertures(local, net_id))
-    key = (builder, wkey[0], _window_value(config), net_id, args,
+            paste = _window_key(paste_keepout_apertures(local, net_id))
+    key = (builder, wkey[0], _window_key(config), net_id, args,
            tuple(sorted(kwargs.items())), paste, resolve_hole_clearance(local, config),
            defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN)
     hit = cache.get(key)
