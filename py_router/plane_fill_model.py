@@ -1910,9 +1910,11 @@ def _pin_pfm_copper_grid(pcb_data):
 try:
     from grid_router import fast_copper_geom_digest as _PFM_FAST_COPPER_GEOM_DIGEST
     from grid_router import build_pfm_copper_grid_rs as _PFM_BUILD_COPPER_GRID_RS
+    from grid_router import fast_pads_by_net_geom_digest as _PFM_FAST_PADS_DIGEST
 except Exception:
     _PFM_FAST_COPPER_GEOM_DIGEST = None
     _PFM_BUILD_COPPER_GRID_RS = None
+    _PFM_FAST_PADS_DIGEST = None
 
 
 def _get_pfm_copper_grid(pcb_data):
@@ -2089,10 +2091,13 @@ def _static_sig(pcb_data, zone):
     _hc = kicad_fill_hole_clearance(pcb_data)
     _pbn = pcb_data.pads_by_net
     _n_pads = sum(len(pl) for pl in _pbn.values())
-    _skey = (id(bi), id(_pbn), _n_pads, _eg, _hc, env_knobs.NO_FILL_NETCLASS, _nc_items,
-             len(getattr(bi, 'keepouts', None) or ()))
+    _pdig = (_PFM_FAST_PADS_DIGEST(_pbn) if _PFM_FAST_PADS_DIGEST is not None else None)
+    _bb_skey = getattr(bi, 'board_bounds', None)
+    _ko_len = len(getattr(bi, 'keepouts', None) or ())
+    _skey = (id(bi), id(_pbn), _n_pads, _pdig, _bb_skey, _eg, _hc,
+             env_knobs.NO_FILL_NETCLASS, _nc_items, _ko_len) if _pdig is not None else None
     _scache = getattr(pcb_data, '_pfm_static_sig_cache', None)
-    if _scache is not None and _scache[0] == _skey:
+    if _skey is not None and _scache is not None and _scache[0] == _skey:
         _base_static = _scache[1]
     else:
         pads = tuple(
@@ -2175,6 +2180,16 @@ def _cached_model(pcb_data, zone, resolved=None):
     deps = tuple((_zone_sig(o), None if getattr(o, 'teardrop', False)
                   else getattr(resolved[id(o)][0], '_kept_version', None))
                  for o in higher)
+    key = (zone.net_id, zone.layer, id(zone))
+    model = cache.get(key)
+    _ssig = _static_sig(pcb_data, zone)
+    _fast_sig = None
+    if _PFM_FAST_COPPER_GEOM_DIGEST is not None:
+        _cd = _PFM_FAST_COPPER_GEOM_DIGEST(pcb_data.segments, pcb_data.vias)
+        if _cd is not None:
+            _fast_sig = (_ssig, _cd, deps)
+            if model is not None and getattr(model, '_fast_board_sig', None) == _fast_sig:
+                return model
     _zfb = _zone_foreign_bounds(pcb_data, zone)
     if _zfb is not None:
         _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer,
@@ -2182,9 +2197,10 @@ def _cached_model(pcb_data, zone, resolved=None):
     else:
         _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer)
     foreign = tuple(_copper_geo(it) for items in _fc_items for it in items)
-    sig = (_static_sig(pcb_data, zone), foreign, deps)
-    key = (zone.net_id, zone.layer, id(zone))
-    model = cache.get(key)
+    sig = (_ssig, foreign, deps)
+    if model is not None and getattr(model, '_signature', None) == sig:
+        if _fast_sig is not None:
+            model._fast_board_sig = _fast_sig
     if model is None or getattr(model, '_signature', None) != sig:
         # Read-only signature-verified read-through across CopperView._base:
         # reuses the immutable labels grid via an isolated shallow wrapper so
@@ -2206,10 +2222,14 @@ def _cached_model(pcb_data, zone, resolved=None):
             _cur = getattr(_cur, '_base', None)
         if _reused is not None:
             model = _reused
+            if _fast_sig is not None:
+                model._fast_board_sig = _fast_sig
             cache[key] = model
         else:
             model = ZoneFillModel(pcb_data, zone, _higher_models=resolved)
             model._signature = sig
+            if _fast_sig is not None:
+                model._fast_board_sig = _fast_sig
             model._zone = zone  # keep the registry's identity key valid
             cache[key] = model
             if id(zone) in _MODELS_BY_ZONE_ID:

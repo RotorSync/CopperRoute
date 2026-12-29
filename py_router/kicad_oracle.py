@@ -279,9 +279,228 @@ _UNCONNECTED_MEMO: Dict[Tuple, Optional[List[Tuple]]] = {}
 _UNCONNECTED_MEMO_CAP = 8
 
 
+def _strip_non_target_nets_for_drc(board_text: str, target_nets: set) -> str:
+    """String-aware, nesting-aware S-expression rewriter that clears non-target
+    `(net ...)` declarations inside top-level footprint/segment/via/arc/gr_*
+    blocks while preserving ALL `(zone ...)` (including nested footprint zones!)
+    and `(filled_polygon ...)` blocks verbatim. Used by Issue #28 focused DRC
+    recovery when `kicad-cli pcb drc` hits KiCad's 499-item global JSON cap."""
+    from kicad_parser import _unescape_kicad_string as _unesc
+
+    n = len(board_text)
+
+    def _find_close(pos: int) -> int:
+        depth = 0
+        in_str = False
+        esc = False
+        i = pos
+        while i < n:
+            ch = board_text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+            i += 1
+        return n
+
+    def _read_tag(pos: int) -> Tuple[str, int]:
+        # pos points at '('
+        i = pos + 1
+        while i < n and board_text[i] in ' \t\r\n':
+            i += 1
+        j = i
+        while j < n and board_text[j] not in ' \t\r\n()"':
+            j += 1
+        return board_text[i:j], j
+
+    def _read_atoms(start: int, end: int) -> List[Tuple[str, bool]]:
+        # Parse atoms inside `(net ...)` body (between tag end and closing ')')
+        atoms: List[Tuple[str, bool]] = []
+        i = start
+        while i < end:
+            ch = board_text[i]
+            if ch in ' \t\r\n':
+                i += 1
+            elif ch == '"':
+                j = i + 1
+                esc = False
+                while j < end:
+                    c = board_text[j]
+                    if esc:
+                        esc = False
+                    elif c == '\\':
+                        esc = True
+                    elif c == '"':
+                        break
+                    j += 1
+                atoms.append((board_text[i + 1:j], True))
+                i = j + 1
+            elif ch in '()':
+                return []
+            else:
+                j = i
+                while j < end and board_text[j] not in ' \t\r\n()"':
+                    j += 1
+                atoms.append((board_text[i:j], False))
+                i = j
+        return atoms
+
+    # Pass 1: find direct children of top-level `(kicad_pcb ...)` and collect net table
+    root_pos = board_text.find('(')
+    if root_pos < 0:
+        return board_text
+    _, scan = _read_tag(root_pos)
+    root_end = _find_close(root_pos) - 1
+
+    top_children: List[Tuple[str, int, int]] = []
+    id_to_name: Dict[int, str] = {}
+    i = scan
+    in_str = False
+    esc = False
+    while i < root_end:
+        ch = board_text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+        elif ch == '"':
+            in_str = True
+            i += 1
+        elif ch == '(':
+            tag, tag_end = _read_tag(i)
+            blk_end = _find_close(i)
+            top_children.append((tag, i, blk_end))
+            if tag == 'net':
+                atoms = _read_atoms(tag_end, blk_end - 1)
+                if len(atoms) >= 2 and not atoms[0][1] and atoms[0][0].isdigit():
+                    nid = int(atoms[0][0])
+                    nm = _unesc(atoms[1][0]) if atoms[1][1] else atoms[1][0]
+                    id_to_name[nid] = nm
+            i = blk_end
+        else:
+            i += 1
+
+    target_ids = {nid for nid, nm in id_to_name.items() if nm in target_nets}
+    _STRIP_TOP_TAGS = frozenset({
+        'footprint', 'module', 'segment', 'via', 'arc',
+        'gr_line', 'gr_arc', 'gr_rect', 'gr_poly', 'gr_circle',
+    })
+
+    def _rewrite_net_node(node_start: int, node_end: int, tag_end: int) -> Optional[str]:
+        atoms = _read_atoms(tag_end, node_end - 1)
+        if not atoms:
+            return None
+        if len(atoms) == 1:
+            val, is_q = atoms[0]
+            if not is_q and val.isdigit():
+                nid = int(val)
+                if nid == 0 or nid in target_ids:
+                    return None
+                return '(net 0)'
+            nm = _unesc(val) if is_q else val
+            if not nm or nm in target_nets:
+                return None
+            return '(net "")' if is_q else '(net "")'
+        # Two-atom form: `(net N "name")` or `(net N bare_name)`
+        v0, q0 = atoms[0]
+        v1, q1 = atoms[1]
+        if not q0 and v0.isdigit():
+            nid = int(v0)
+            nm = _unesc(v1) if q1 else v1
+            if nid == 0 or nid in target_ids or (nm and nm in target_nets):
+                return None
+            return '(net 0 "")'
+        return None
+
+    def _rewrite_block(b_start: int, b_end: int) -> str:
+        # Walk direct and nested S-expr children inside [b_start, b_end),
+        # skipping quoted strings AND skipping any nested `(zone ...)` verbatim!
+        parts: List[str] = []
+        last = b_start
+        # Advance past outer '(' + tag
+        _, j = _read_tag(b_start)
+        limit = b_end - 1
+        in_s = False
+        es = False
+        while j < limit:
+            c = board_text[j]
+            if in_s:
+                if es:
+                    es = False
+                elif c == '\\':
+                    es = True
+                elif c == '"':
+                    in_s = False
+                j += 1
+            elif c == '"':
+                in_s = True
+                j += 1
+            elif c == '(':
+                ctag, ctag_end = _read_tag(j)
+                cend = _find_close(j)
+                if ctag == 'zone':
+                    # Preserve nested footprint zones verbatim (H5)
+                    j = cend
+                elif ctag == 'net':
+                    repl = _rewrite_net_node(j, cend, ctag_end)
+                    if repl is not None:
+                        parts.append(board_text[last:j])
+                        parts.append(repl)
+                        last = cend
+                    j = cend
+                elif ctag in ('pad', 'fp_line', 'fp_arc', 'fp_rect', 'fp_poly', 'fp_circle'):
+                    # Descend into pad / footprint graphic children to rewrite their `(net ...)`
+                    sub = _rewrite_block(j, cend)
+                    if sub != board_text[j:cend]:
+                        parts.append(board_text[last:j])
+                        parts.append(sub)
+                        last = cend
+                    j = cend
+                else:
+                    j = cend
+            else:
+                j += 1
+        if last == b_start:
+            return board_text[b_start:b_end]
+        parts.append(board_text[last:b_end])
+        return ''.join(parts)
+
+    out: List[str] = []
+    pos = 0
+    for tag, b_start, b_end in top_children:
+        if tag not in _STRIP_TOP_TAGS:
+            continue
+        rewritten = _rewrite_block(b_start, b_end)
+        if rewritten != board_text[b_start:b_end]:
+            out.append(board_text[pos:b_start])
+            out.append(rewritten)
+            pos = b_end
+    if pos == 0:
+        return board_text
+    out.append(board_text[pos:])
+    return ''.join(out)
+
+
 def kicad_unconnected(board_file: str, kicad_cli: str,
                       timeout: int = ORACLE_DRC_TIMEOUT,
-                      timed_out: Optional[set] = None) -> Optional[List[Tuple]]:
+                      timed_out: Optional[set] = None,
+                      target_nets=None) -> Optional[List[Tuple]]:
     """[(net, (x,y,layer|None), (x,y,layer|None)), ...] per kicad-cli DRC
     unconnected item, after a zone refill. None on tool failure.
 
@@ -315,9 +534,10 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         return None
     _memo_key = None
     try:
+        _tkey = tuple(sorted(set(target_nets))) if target_nets else None
         with open(board_file, 'rb') as _bf:
             _memo_key = (hashlib.sha1(_bf.read()).hexdigest(),
-                         kicad_cli, timeout)
+                         kicad_cli, timeout, _tkey)
         if _memo_key in _UNCONNECTED_MEMO:
             return _UNCONNECTED_MEMO[_memo_key]
     except OSError:
@@ -374,6 +594,73 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
             return None
         with open(out) as f:
             data = json.load(f)
+        _raw_u = data.get('unconnected_items', [])
+        _focused_degraded = False
+        if len(_raw_u) >= 499:
+            print(f"  KiCad-oracle recheck: WARNING kicad-cli returned {len(_raw_u)} "
+                  f"unconnected_items (KiCad's 499-item DRC cap; #28)")
+            if target_nets and tmpdir and os.path.isfile(staged):
+                _focused_degraded = True
+                try:
+                    _base_pcb = os.path.basename(staged)
+                    _base_stem = os.path.splitext(_base_pcb)[0]
+                    def _copy_staged_siblings(dst_dir: str):
+                        os.makedirs(dst_dir, exist_ok=True)
+                        from copy_board import SIBLING_EXTS as _SIBLING_EXTS
+                        for _ext in _SIBLING_EXTS:
+                            _sp = os.path.join(tmpdir, _base_stem + _ext)
+                            if os.path.isfile(_sp):
+                                shutil.copyfile(_sp, os.path.join(dst_dir, _base_stem + _ext))
+
+                    # Re-fill in a same-stem subdir so KiCad loads the staged .kicad_pro/.kicad_dru (H2)
+                    _src_focus = staged
+                    _refill_ok = True
+                    if _cli_has_refill_zones(kicad_cli):
+                        _rf_dir = os.path.join(tmpdir, '_focus_refill')
+                        _copy_staged_siblings(_rf_dir)
+                        _refilled_copy = os.path.join(_rf_dir, _base_pcb)
+                        shutil.copyfile(staged, _refilled_copy)
+                        _rf_cmd = [kicad_cli, 'pcb', 'drc', _refilled_copy, '--format', 'json',
+                                   '-o', out, '--severity-all', '--refill-zones', '--save-board']
+                        _rfs = subprocess.run(_rf_cmd, capture_output=True, text=True, timeout=timeout)
+                        if _rfs.returncode in (0, 5) and os.path.isfile(_refilled_copy):
+                            _src_focus = _refilled_copy
+                        else:
+                            _refill_ok = False
+
+                    if _refill_ok:
+                        with open(_src_focus, 'r', encoding='utf-8') as _sfh:
+                            _focused_txt = _strip_non_target_nets_for_drc(_sfh.read(), set(target_nets))
+                        _foc_dir = os.path.join(tmpdir, '_focus_drc')
+                        _copy_staged_siblings(_foc_dir)
+                        _focused_pcb = os.path.join(_foc_dir, _base_pcb)
+                        with open(_focused_pcb, 'w', encoding='utf-8') as _dfh:
+                            _dfh.write(_focused_txt)
+                        _foc_cmd = [kicad_cli, 'pcb', 'drc', _focused_pcb, '--format', 'json',
+                                    '-o', out, '--severity-all']
+                        _rfoc = subprocess.run(_foc_cmd, capture_output=True, text=True, timeout=timeout)
+                        if _rfoc.returncode in (0, 5) and os.path.isfile(out):
+                            with open(out) as _f2:
+                                _d2 = json.load(_f2)
+                            _u2_raw = _d2.get('unconnected_items', [])
+                            _tset = set(target_nets)
+                            def _u_net(u_obj):
+                                _its = u_obj.get('items') or ()
+                                if len(_its) < 2:
+                                    return None
+                                _pa = _parse_item(_its[0])
+                                _pb = _parse_item(_its[1])
+                                if _pa and _pb and _pa[0] == _pb[0]:
+                                    return _pa[0]
+                                return _pa[0] if _pa else (_pb[0] if _pb else None)
+                            _u2 = [u for u in _u2_raw if _u_net(u) in _tset]
+                            _kept = [u for u in _raw_u if _u_net(u) not in _tset]
+                            data = {'unconnected_items': _kept + _u2}
+                            _focused_degraded = False
+                            print(f"  KiCad-oracle recheck: focused target-net DRC recovered "
+                                  f"{len(_u2)} uncapped unconnected item(s) across {len(_tset)} net(s)")
+                except Exception as _fe:
+                    print(f"  KiCad-oracle recheck: focused DRC fallback skipped ({_fe})")
     except subprocess.TimeoutExpired:
         dt = time.monotonic() - t0
         if timed_out is not None:
@@ -405,7 +692,7 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         if a and b and a[0] == b[0]:
             links.append((a[0], (a[1], a[2], a[3], a[4]),
                           (b[1], b[2], b[3], b[4])))
-    if _memo_key is not None:
+    if _memo_key is not None and not _focused_degraded:
         if len(_UNCONNECTED_MEMO) >= _UNCONNECTED_MEMO_CAP:
             _UNCONNECTED_MEMO.clear()   # bounded; a chain re-derives cheaply
         _UNCONNECTED_MEMO[_memo_key] = links
@@ -433,6 +720,17 @@ def _net_track_components(pcb_data, net_id):
     vias = [v for v in pcb_data.vias if v.net_id == net_id]
     if not segs:
         return [None] * len(segs), [None] * len(vias), segs, vias, {}
+    _ntc_cache = getattr(pcb_data, '_oracle_ntc_cache', None)
+    _ntc_key = None
+    try:
+        from grid_router import fast_copper_geom_digest as _fcgd_ntc
+        _dig = _fcgd_ntc(segs, vias)
+        if _dig is not None:
+            _ntc_key = (net_id, _dig)
+            if _ntc_cache is not None and _ntc_key in _ntc_cache:
+                return _ntc_cache[_ntc_key]
+    except Exception:
+        pass
     r = check_net_connectivity(net_id, segs, vias, [], [], return_graph=True)
     graph = r.get('graph')
     if not graph:
@@ -451,7 +749,19 @@ def _net_track_components(pcb_data, net_id):
     for i, s in enumerate(segs):
         comp_len[comp_of_seg[i]] += math.hypot(s.end_x - s.start_x,
                                                s.end_y - s.start_y)
-    return comp_of_seg, comp_of_via, segs, vias, comp_len
+    _res = (comp_of_seg, comp_of_via, segs, vias, comp_len)
+    if _ntc_key is not None:
+        if _ntc_cache is None:
+            _ntc_cache = {}
+            try:
+                pcb_data._oracle_ntc_cache = _ntc_cache
+            except (AttributeError, TypeError):
+                _ntc_cache = None
+        if _ntc_cache is not None:
+            if len(_ntc_cache) > 64:
+                _ntc_cache.clear()
+            _ntc_cache[_ntc_key] = _res
+    return _res
 
 
 def _component_points(segs, vias, comp_of_seg, comp_of_via, root,
@@ -2103,7 +2413,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     import concurrent.futures as _cf_ko
                     with _cf_ko.ThreadPoolExecutor(max_workers=2) as _ex_ko:
                         _f_ex = _ex_ko.submit(exact_unconnected, board_file, names, project_from=project_from)
-                        _f_cl = _ex_ko.submit(kicad_unconnected, board_file, kicad_cli, timed_out=_timed_out)
+                        _f_cl = _ex_ko.submit(kicad_unconnected, board_file, kicad_cli, timed_out=_timed_out, target_nets=names)
                         links = _f_ex.result()
                         _cli648_pre = _f_cl.result()
                 else:
@@ -2137,7 +2447,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                 and env_knobs.ORACLE_UNION:
             _cli648 = (_cli648_pre if _cli648_pre is not None
                        else kicad_unconnected(board_file, kicad_cli,
-                                              timed_out=_timed_out))
+                                              timed_out=_timed_out,
+                                              target_nets=names))
             if _cli648 is not None:
                 # Out-of-scope links from BOTH sources (#659 audit). The
                 # exact source's foreign links were already kept here, but
@@ -2202,7 +2513,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                 links = _out648
         if links is None and kicad_cli:
             links = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+                                       timed_out=_timed_out,
+                                       target_nets=names)
         if links is None and env_knobs.RASTER_ORACLE:
             # THIRD BRANCH (#648): our own fill-aware model, no KiCad at all.
             # OPT-IN, and deliberately not a silent fallback: making the leg
@@ -3470,7 +3782,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                 links = None
         if links is None:
             links = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out)
+                                       timed_out=_timed_out,
+                                       target_nets=names)
         if links is not None:
             remaining = len([l for l in links if l[0] in names])
         else:

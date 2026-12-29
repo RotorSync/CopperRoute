@@ -63,6 +63,16 @@ def point_in_polygon(x: float, y: float, polygon: List[Tuple[float, float]]) -> 
     return inside
 
 
+try:
+    from grid_router import (
+        points_in_polygon_mask_rs as _RUST_PIPM,
+        query_zone_components_batch_rs as _RUST_QUERY_ZONE_COMPS,
+    )
+except Exception:
+    _RUST_PIPM = None
+    _RUST_QUERY_ZONE_COMPS = None
+
+
 def points_in_polygon_mask(xs, ys, polygon):
     """Vectorized point_in_polygon over coordinate arrays -- the same even-odd
     ray cast, comparison for comparison (pure compares and one division, no
@@ -70,12 +80,14 @@ def points_in_polygon_mask(xs, ys, polygon):
     (#625 follow-up): the zone-credit scan ran the scalar per net point per
     zone per connectivity check."""
     import numpy as np
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
+    xs = np.ascontiguousarray(xs, dtype=np.float64)
+    ys = np.ascontiguousarray(ys, dtype=np.float64)
     n = len(polygon)
     if n < 3 or not len(xs):
         return np.zeros(xs.shape, dtype=bool)
-    P = np.asarray(polygon, dtype=np.float64)
+    P = np.ascontiguousarray(polygon, dtype=np.float64)
+    if _RUST_PIPM is not None and xs.ndim == 1 and ys.ndim == 1 and P.ndim == 2 and P.shape[1] >= 2:
+        return _RUST_PIPM(xs, ys, P)
     xi, yi = P[:, 0], P[:, 1]
     xj, yj = np.roll(P[:, 0], 1), np.roll(P[:, 1], 1)
     inside = np.zeros(xs.shape, dtype=bool)
@@ -1340,26 +1352,65 @@ def _check_net_connectivity_rust(
             points_on_layer = pts_by_layer.get(zone_layer, ())
             points_in_zone = []
             points_by_comp = {}
-            _pxs = [p[0] for p in points_on_layer]
-            _pys = [p[1] for p in points_on_layer]
-            _mask = points_in_polygon_mask(_pxs, _pys, zone.polygon)
-            for _hole in (getattr(zone, 'holes', None) or ()):
-                if _mask.any():
-                    _mask &= ~points_in_polygon_mask(_pxs, _pys, _hole)
-            for _in_poly, (x, y, pid, size) in zip(_mask, points_on_layer):
-                if _in_poly:
-                    if zone_credit_validator is not None and \
-                            not zone_credit_validator(x, y, zone.layer):
-                        continue
-                    _c = _zm.query_component(x, y, size=size) if _zm is not None else None
-                    if _c is None:
-                        if strict_fragments and _zm is not None:
+            import numpy as _np_z
+            _n_pts_l = len(points_on_layer)
+            if _n_pts_l:
+                _pxs_a = _np_z.fromiter((p[0] for p in points_on_layer), dtype=_np_z.float64, count=_n_pts_l)
+                _pys_a = _np_z.fromiter((p[1] for p in points_on_layer), dtype=_np_z.float64, count=_n_pts_l)
+                _mask = points_in_polygon_mask(_pxs_a, _pys_a, zone.polygon)
+                for _hole in (getattr(zone, 'holes', None) or ()):
+                    if _mask.any():
+                        _mask &= ~points_in_polygon_mask(_pxs_a, _pys_a, _hole)
+                _in_idxs = _np_z.flatnonzero(_mask)
+            else:
+                _in_idxs = ()
+            if len(_in_idxs):
+                _use_rust_qc = (
+                    _RUST_QUERY_ZONE_COMPS is not None
+                    and _zm is not None
+                    and getattr(_zm, 'ok', False)
+                    and getattr(_zm, 'labels', None) is not None
+                    and _zm.labels.shape == (getattr(_zm, 'nx', None), getattr(_zm, 'ny', None))
+                    and type(getattr(_zm, 'query_component', None)).__name__ == 'method'
+                    and _zm.query_component.__func__.__qualname__ == 'ZoneFillModel.query_component'
+                )
+                if _use_rust_qc:
+                    _lbl = _zm.labels
+                    if _lbl.dtype != _np_z.int32 or not _lbl.flags.c_contiguous:
+                        _lbl = _np_z.ascontiguousarray(_lbl, dtype=_np_z.int32)
+                    _pszs_a = _np_z.fromiter((p[3] for p in points_on_layer), dtype=_np_z.float64, count=_n_pts_l)
+                    _comps_a = _RUST_QUERY_ZONE_COMPS(
+                        _lbl, float(_zm.x0), float(_zm.y0), float(_zm.cell),
+                        bool(getattr(_zm, 'conservative', False)),
+                        _pxs_a, _pys_a, _pszs_a, _mask,
+                    )
+                    for _idx in _in_idxs.tolist():
+                        x, y, pid, size = points_on_layer[_idx]
+                        if zone_credit_validator is not None and \
+                                not zone_credit_validator(x, y, zone.layer):
                             continue
-                        if strict_fragments:
-                            _zone_blob_fallback = True
-                        points_in_zone.append(pid)
-                    elif _c > 0:
-                        points_by_comp.setdefault(_c, []).append(pid)
+                        _ci = int(_comps_a[_idx])
+                        if _ci < 0:
+                            if strict_fragments:
+                                continue
+                            points_in_zone.append(pid)
+                        elif _ci > 0:
+                            points_by_comp.setdefault(_ci, []).append(pid)
+                else:
+                    for _idx in _in_idxs.tolist():
+                        x, y, pid, size = points_on_layer[_idx]
+                        if zone_credit_validator is not None and \
+                                not zone_credit_validator(x, y, zone.layer):
+                            continue
+                        _c = _zm.query_component(x, y, size=size) if _zm is not None else None
+                        if _c is None:
+                            if strict_fragments and _zm is not None:
+                                continue
+                            if strict_fragments:
+                                _zone_blob_fallback = True
+                            points_in_zone.append(pid)
+                        elif _c > 0:
+                            points_by_comp.setdefault(_c, []).append(pid)
             for _pids in points_by_comp.values():
                 for pid in _pids[1:]:
                     extra_edges.append((_pids[0], pid))

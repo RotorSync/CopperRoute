@@ -2364,6 +2364,214 @@ pub fn carve_fragility_window_rs<'py>(
     Ok(arr.into_pyarray(py))
 }
 
+
+/// Wave 32A-1: Bit-exact Rust even-odd point-in-polygon mask matching
+/// `check_connected.points_in_polygon_mask`.
+#[pyfunction]
+pub fn points_in_polygon_mask_rs<'py>(
+    py: Python<'py>,
+    xs: numpy::PyReadonlyArray1<'py, f64>,
+    ys: numpy::PyReadonlyArray1<'py, f64>,
+    poly: numpy::PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, numpy::PyArray1<bool>>> {
+    let x_sl = xs.as_slice()?;
+    let y_sl = ys.as_slice()?;
+    let n_pts = x_sl.len().min(y_sl.len());
+    let p_arr = poly.as_array();
+    let n_poly = p_arr.nrows();
+    let mut out = vec![false; n_pts];
+    if n_poly < 3 || n_pts == 0 || p_arr.ncols() < 2 {
+        return Ok(numpy::PyArray1::from_vec(py, out));
+    }
+    let mut px_v = Vec::with_capacity(n_poly);
+    let mut py_v = Vec::with_capacity(n_poly);
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut all_finite = true;
+    for i in 0..n_poly {
+        let vx = p_arr[[i, 0]];
+        let vy = p_arr[[i, 1]];
+        px_v.push(vx);
+        py_v.push(vy);
+        if vx.is_finite() && vy.is_finite() {
+            if vx < min_x { min_x = vx; }
+            if vx > max_x { max_x = vx; }
+            if vy < min_y { min_y = vy; }
+            if vy > max_y { max_y = vy; }
+        } else {
+            all_finite = false;
+        }
+    }
+    // Precompute rolled predecessor arrays (xj, yj) matching np.roll(P, 1)
+    let mut xj_v = Vec::with_capacity(n_poly);
+    let mut yj_v = Vec::with_capacity(n_poly);
+    xj_v.push(px_v[n_poly - 1]);
+    yj_v.push(py_v[n_poly - 1]);
+    for i in 1..n_poly {
+        xj_v.push(px_v[i - 1]);
+        yj_v.push(py_v[i - 1]);
+    }
+    for k in 0..n_pts {
+        let px = x_sl[k];
+        let py_c = y_sl[k];
+        if all_finite && px.is_finite() && py_c.is_finite()
+            && (px < min_x || px > max_x || py_c < min_y || py_c > max_y)
+        {
+            continue;
+        }
+        let mut inside = false;
+        for i in 0..n_poly {
+            let yi = py_v[i];
+            let yj = yj_v[i];
+            if (yi > py_c) != (yj > py_c) {
+                let xi = px_v[i];
+                let xj = xj_v[i];
+                let xint = (xj - xi) * (py_c - yi) / (yj - yi) + xi;
+                if px < xint {
+                    inside = !inside;
+                }
+            }
+        }
+        out[k] = inside;
+    }
+    Ok(numpy::PyArray1::from_vec(py, out))
+}
+
+/// Wave 32A-2: Batch Rust implementation of `ZoneFillModel.query_component`.
+///
+/// Returns `i32` array of length `xs.len()`:
+///   - `-1`: masked out OR outside model coverage (maps to Python `None`)
+///   - `0`:  in coverage, no fill component at/within probe radius
+///   - `>0`: component label of nearest nonzero cell (ties to smallest label)
+#[pyfunction]
+#[pyo3(signature = (labels, x0, y0, cell, conservative, xs, ys, sizes, mask=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn query_zone_components_batch_rs<'py>(
+    py: Python<'py>,
+    labels: numpy::PyReadonlyArray2<'py, i32>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    conservative: bool,
+    xs: numpy::PyReadonlyArray1<'py, f64>,
+    ys: numpy::PyReadonlyArray1<'py, f64>,
+    sizes: numpy::PyReadonlyArray1<'py, f64>,
+    mask: Option<numpy::PyReadonlyArray1<'py, bool>>,
+) -> PyResult<Bound<'py, numpy::PyArray1<i32>>> {
+    let x_sl = xs.as_slice()?;
+    let y_sl = ys.as_slice()?;
+    let sz_sl = sizes.as_slice()?;
+    let n = x_sl.len().min(y_sl.len()).min(sz_sl.len());
+    let mut out = vec![-1i32; n];
+    let lbl = labels.as_array();
+    let nx = lbl.nrows() as isize;
+    let ny = lbl.ncols() as isize;
+    if n == 0 || nx <= 0 || ny <= 0 || !cell.is_finite() || cell <= 0.0
+        || !x0.is_finite() || !y0.is_finite()
+    {
+        return Ok(numpy::PyArray1::from_vec(py, out));
+    }
+    let mask_sl = match mask.as_ref() {
+        Some(m) => Some(m.as_slice()?),
+        None => None,
+    };
+    let lbl_contig = lbl.as_slice();
+    let ny_u = ny as usize;
+
+    for k in 0..n {
+        if let Some(ms) = mask_sl {
+            if k >= ms.len() || !ms[k] {
+                continue;
+            }
+        }
+        let fi = (x_sl[k] - x0) / cell;
+        let fj = (y_sl[k] - y0) / cell;
+        // Match Python `int((x - x0) / cell)` (truncation toward zero):
+        // -0.99 -> 0 (in bounds), -1.0 -> -1 (out of bounds).
+        if !fi.is_finite() || !fj.is_finite()
+            || fi <= -1.0 || fj <= -1.0
+            || fi >= (nx as f64) || fj >= (ny as f64)
+        {
+            continue;
+        }
+        let i = fi as isize;
+        let j = fj as isize;
+        if i < 0 || i >= nx || j < 0 || j >= ny {
+            continue;
+        }
+        let own = if let Some(sl) = lbl_contig {
+            sl[(i as usize) * ny_u + (j as usize)]
+        } else {
+            lbl[[i as usize, j as usize]]
+        };
+        let sz = if conservative { 0.0 } else { sz_sl[k] };
+        let r: isize = if sz > 0.0 && sz.is_finite() {
+            let rf = ((sz / 2.0) / cell).ceil();
+            if rf >= (nx.max(ny) as f64) {
+                nx.max(ny)
+            } else {
+                (rf as isize) + 1
+            }
+        } else {
+            0
+        };
+        if r == 0 || own != 0 {
+            out[k] = own;
+            continue;
+        }
+        let i0 = (i - r).max(0);
+        let i1 = (i + r + 1).min(nx);
+        let j0 = (j - r).max(0);
+        let j1 = (j + r + 1).min(ny);
+        let mut best_d2: i64 = i64::MAX;
+        let mut best_lbl: i32 = 0;
+        if let Some(sl) = lbl_contig {
+            for ii in i0..i1 {
+                let di = (ii - i) as i64;
+                let di2 = di * di;
+                if di2 > best_d2 {
+                    continue;
+                }
+                let row = &sl[(ii as usize) * ny_u..];
+                for jj in j0..j1 {
+                    let v = row[jj as usize];
+                    if v != 0 {
+                        let dj = (jj - j) as i64;
+                        let d2 = di2 + dj * dj;
+                        if d2 < best_d2 || (d2 == best_d2 && v < best_lbl) {
+                            best_d2 = d2;
+                            best_lbl = v;
+                        }
+                    }
+                }
+            }
+        } else {
+            for ii in i0..i1 {
+                let di = (ii - i) as i64;
+                let di2 = di * di;
+                if di2 > best_d2 {
+                    continue;
+                }
+                for jj in j0..j1 {
+                    let v = lbl[[ii as usize, jj as usize]];
+                    if v != 0 {
+                        let dj = (jj - j) as i64;
+                        let d2 = di2 + dj * dj;
+                        if d2 < best_d2 || (d2 == best_d2 && v < best_lbl) {
+                            best_d2 = d2;
+                            best_lbl = v;
+                        }
+                    }
+                }
+            }
+        }
+        out[k] = best_lbl;
+    }
+    Ok(numpy::PyArray1::from_vec(py, out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2655,6 +2655,8 @@ fn fast_copper_geom_digest(
     let k_g = pyo3::intern!(py, "graphic").as_ptr();
     let k_gf = pyo3::intern!(py, "graphic_filled").as_ptr();
     let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+    let k_gk = pyo3::intern!(py, "graphic_kind").as_ptr();
+    let k_gc = pyo3::intern!(py, "graphic_circle").as_ptr();
     let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
     let k_x = pyo3::intern!(py, "x").as_ptr();
     let k_y = pyo3::intern!(py, "y").as_ptr();
@@ -2680,7 +2682,7 @@ fn fast_copper_geom_digest(
                 };
                 VerifiedDictSchema::try_for_item(
                     py, first_ref.as_ptr(),
-                    [k_sx, k_sy, k_ex, k_ey, k_w, k_nid, k_l, k_g, k_gf, k_gr, k_or],
+                    [k_sx, k_sy, k_ex, k_ey, k_w, k_nid, k_l, k_g, k_gf, k_gr, k_gk, k_gc, k_or],
                 )?
             } else {
                 None
@@ -2705,6 +2707,8 @@ fn fast_copper_geom_digest(
                             || !mix_opt_borrowed(sc.lookup(py, d, 8)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                             || !mix_opt_borrowed(sc.lookup(py, d, 9)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                             || !mix_opt_borrowed(sc.lookup(py, d, 10)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 11)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 12)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                         {
                             return Ok(None);
                         }
@@ -2721,6 +2725,8 @@ fn fast_copper_geom_digest(
                     || !mix_opt_exact_attr(py, item, k_g, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_gf, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_gr, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gk, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gc, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, item, k_or, &mut h1, &mut h2)?
                 {
                     return Ok(None);
@@ -5949,6 +5955,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_near_resample_dilate_and_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::erode_depth_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::points_in_polygon_mask_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::query_zone_components_batch_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::carve_fragility_window_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_spread_labels, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_label_components, m)?)?;
