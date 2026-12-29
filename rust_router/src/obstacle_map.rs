@@ -1977,6 +1977,10 @@ impl BlockedBitmap {
     /// Hot-path test: is the cell's blocked bit set?
     #[inline]
     fn test(&self, gx: i32, gy: i32, layer: usize) -> bool {
+        if self.width == 0 {
+            let ov = &self.overflow[layer];
+            return !ov.is_empty() && ov.contains(&pack_xy(gx, gy));
+        }
         match self.word_and_bit(gx, gy) {
             Some((w_off, bit)) => {
                 let w = self.bits[layer * self.words_per_layer + w_off];
@@ -1987,6 +1991,11 @@ impl BlockedBitmap {
                 !ov.is_empty() && ov.contains(&pack_xy(gx, gy))
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_completely_empty(&self) -> bool {
+        self.width == 0 && self.overflow.iter().all(|o| o.is_empty())
     }
 
     /// Word range covering the row segment [x0..=x1] on row y for `layer`.
@@ -8488,7 +8497,7 @@ impl GridObstacleMap {
     /// Check if position is a free via (zero-cost layer change)
     #[inline]
     pub fn is_free_via(&self, gx: i32, gy: i32) -> bool {
-        self.free_via_positions.contains(&pack_xy(gx, gy))
+        !self.free_via_positions.is_empty() && self.free_via_positions.contains(&pack_xy(gx, gy))
     }
 
     /// Clear all free via positions
@@ -9876,12 +9885,56 @@ pub(crate) struct CellBlockProbe {
     xy_key: u64,
     dyn_wb: Option<(usize, u32)>,
     sta_wb: Option<(usize, u32)>,
+    has_static: bool,
     bga_blocked: bool,
 }
 
 impl CellBlockProbe {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_blocked_at(&self, obs: &GridObstacleMap, layer: usize, has_st: bool) -> bool {
+        if let Some((w_off, bit)) = self.dyn_wb {
+            let hit = (obs.blocked_bitmap.bits[layer * obs.blocked_bitmap.words_per_layer + w_off]
+                >> bit)
+                & 1
+                != 0;
+            if hit {
+                return if !has_st {
+                    true
+                } else {
+                    self.check_st_exempt(obs, layer)
+                };
+            }
+            if !self.has_static {
+                return self.bga_blocked;
+            }
+            if let Some((sw_off, sbit)) = self.sta_wb {
+                let shit = (obs.static_blocked_bitmap.bits
+                    [layer * obs.static_blocked_bitmap.words_per_layer + sw_off]
+                    >> sbit)
+                    & 1
+                    != 0;
+                if shit {
+                    return if !has_st {
+                        true
+                    } else {
+                        self.check_st_exempt(obs, layer)
+                    };
+                }
+                return self.bga_blocked;
+            }
+        }
+        self.is_blocked_at_slow(obs, layer, has_st)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_st_exempt(&self, obs: &GridObstacleMap, layer: usize) -> bool {
+        !obs.source_target_cells[layer].contains(&self.xy_key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn is_blocked_at_slow(&self, obs: &GridObstacleMap, layer: usize, has_st: bool) -> bool {
         let dyn_hit = match self.dyn_wb {
             Some((w_off, bit)) => {
                 (obs.blocked_bitmap.bits[layer * obs.blocked_bitmap.words_per_layer + w_off] >> bit) & 1 != 0
@@ -9893,6 +9946,8 @@ impl CellBlockProbe {
         };
         let sta_hit = if dyn_hit {
             true
+        } else if !self.has_static {
+            false
         } else {
             match self.sta_wb {
                 Some((w_off, bit)) => {
@@ -9912,13 +9967,38 @@ impl CellBlockProbe {
 }
 
 impl GridObstacleMap {
+    #[inline]
+    pub(crate) fn has_static_blocked(&self) -> bool {
+        !self.static_blocked_bitmap.is_completely_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_free_vias(&self) -> bool {
+        !self.free_via_positions.is_empty()
+    }
+
     /// Precompute position-only blocking coordinates once for multi-layer via
     /// fan-out at `(gx, gy)` (eliminates 7x repeated word_and_bit + BGA scans on 8L).
     #[inline]
     pub(crate) fn cell_block_probe(&self, gx: i32, gy: i32, has_bga: bool) -> CellBlockProbe {
+        self.cell_block_probe_fast(gx, gy, has_bga, self.has_static_blocked())
+    }
+
+    #[inline]
+    pub(crate) fn cell_block_probe_fast(
+        &self,
+        gx: i32,
+        gy: i32,
+        has_bga: bool,
+        has_static: bool,
+    ) -> CellBlockProbe {
         let xy_key = pack_xy(gx, gy);
         let dyn_wb = self.blocked_bitmap.word_and_bit(gx, gy);
-        let sta_wb = self.static_blocked_bitmap.word_and_bit(gx, gy);
+        let sta_wb = if has_static {
+            self.static_blocked_bitmap.word_and_bit(gx, gy)
+        } else {
+            None
+        };
         let bga_blocked = if !has_bga {
             false
         } else {
@@ -9927,7 +10007,7 @@ impl GridObstacleMap {
             });
             in_bga && !self.allowed_cells.contains(&xy_key)
         };
-        CellBlockProbe { xy_key, dyn_wb, sta_wb, bga_blocked }
+        CellBlockProbe { xy_key, dyn_wb, sta_wb, has_static, bga_blocked }
     }
 }
 
