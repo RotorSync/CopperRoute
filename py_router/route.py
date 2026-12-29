@@ -405,6 +405,14 @@ def _emit_summary_min(gate_report: Optional[dict] = None,
         if pour_cuts:
             # #1260: the out-of-scope pours the shipped copper cut apart.
             _min['pour_cuts'] = sorted({c['net'] for c in pour_cuts})
+        try:
+            from kicad_exact_fill import get_exact_fill_fallbacks as _get_ef_fb_min
+            _ef_fbs_min = _get_ef_fb_min()
+            if _ef_fbs_min:
+                _min['exact_fill'] = 'fallback'
+                _min['exact_fill_fallbacks'] = len(_ef_fbs_min)
+        except Exception:
+            pass
         print("JSON_SUMMARY_MIN: " + json.dumps(_min, sort_keys=True))
     except Exception as _e:                                     # noqa: BLE001
         print(f"  WARNING: could not emit JSON_SUMMARY_MIN: {_e}")
@@ -7180,6 +7188,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         summary['env_knobs'] = _ek653.active_env_knobs()   # dirty baseline
     except Exception:          # without re-reading logs
         pass
+    try:
+        from kicad_exact_fill import get_exact_fill_fallbacks as _get_ef_fb
+        _ef_fbs = _get_ef_fb()
+        summary['exact_fill'] = 'fallback' if _ef_fbs else 'ok'
+        if _ef_fbs:
+            summary['exact_fill_fallbacks'] = _ef_fbs
+    except Exception:
+        pass
     print(f"JSON_SUMMARY: {json.dumps(summary)}")
     from route_summary import sink_summary
     sink_summary(summary)          # the sink and its printed-floor record
@@ -10424,6 +10440,18 @@ For differential pair routing, use route_diff.py:
                              "net classes are preserved.")
     parser.add_argument("--stats", action="store_true",
                         help="Collect and print A* search statistics for debugging heuristic efficiency")
+    parser.add_argument("--parallel", dest="parallel", action="store_true", default=None,
+                        help="Enable parallel dual-frontier A* (default: enabled, up to 2 Rust threads; "
+                             "overrides KICAD_PARALLEL_FRONTIERS)")
+    parser.add_argument("--no-parallel", dest="parallel", action="store_false",
+                        help="Disable parallel dual-frontier A* and run single-threaded "
+                             "(equivalent to --workers 1 or KICAD_PARALLEL_FRONTIERS=0)")
+    parser.add_argument("--workers", type=int, default=None, metavar="N",
+                        help="Worker threads for parallel dual-frontier A* (default: 2; "
+                             "1 disables parallel frontiers; values > 2 currently cap at 2)")
+    parser.add_argument("--strict-exact-fill", action="store_true", default=False,
+                        help="Abort instead of falling back to zone outlines if KiCad's exact "
+                             "zone refill still crashes or fails after retries (GitHub #23)")
     # Pairwise keep-away between net groups (#1146)
 
     from fab_tiers import (add_fab_tier_args, fab_tier_from_args, set_default_fab_tier,
@@ -10448,6 +10476,28 @@ For differential pair routing, use route_diff.py:
     # negative rail (-12V, -5V) is read as an unknown option and argparse exits
     # 2 before this line's result is ever used.
     args = __import__("cli_nets").pin_dash_digit_values(parser).parse_args()
+    # Issue #22: resolve and disclose parallel dual-frontier A* mode cleanly.
+    from single_ended_routing import (
+        resolve_parallel_frontiers as _resolve_par,
+        parallel_frontiers_status_line as _par_status_line,
+        set_parallel_frontiers_override as _set_par_override,
+    )
+    try:
+        _par_en, _, _, _ = _resolve_par(args.parallel, args.workers)
+    except ValueError as _par_err:
+        parser.error(str(_par_err))
+    if args.parallel is not None or args.workers is not None:
+        _set_par_override(_par_en)
+    else:
+        _set_par_override(None)
+    print(_par_status_line(args.parallel, args.workers), flush=True)
+    # Issue #23: reset run-scoped exact-fill fallback ledger & configure strict mode.
+    from kicad_exact_fill import (
+        reset_exact_fill_fallbacks as _reset_ef_fb,
+        set_strict_exact_fill as _set_strict_ef,
+    )
+    _reset_ef_fb()
+    _set_strict_ef(bool(args.strict_exact_fill))
     # Was --track-width given explicitly? The fine-pitch track ceiling must
     # not override a user decision (see the ceiling block below).
     args._track_width_explicit = args.track_width is not None

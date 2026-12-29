@@ -162,6 +162,20 @@ Run any script with `--help` for its full flag list, or see **[docs/configuratio
 | `py_tools/fill_for_delivery.py` | Populate zone fills into a routed `.kicad_pcb` for delivery |
 | `py_tools/render_placement.py` | Render placement deltas and zoomed block views to PNG |
 
+### Parallelism & Exact-Fill Reliability
+
+CopperRoute enables **parallel dual-frontier A\*** by default (`up to 2 Rust threads`, releasing the Python GIL while advancing forward and backward A\* frontiers concurrently during bidirectional search phases):
+
+| Flag / Environment Variable | Default | Description |
+|-----------------------------|---------|-------------|
+| `--parallel` / `--no-parallel` | enabled | Explicitly enable or disable parallel dual-frontier A\* (overrides `KICAD_PARALLEL_FRONTIERS`) |
+| `--workers N` | `2` | Thread limit for parallel dual-frontier A\* (`1` runs single-threaded; values `> 2` currently cap at `2`) |
+| `KICAD_PARALLEL_FRONTIERS` | `1` (on) | Set `0` to run dual-frontier A\* single-threaded |
+| `KICAD_INTERLEAVE_FRONTIERS` | `1` (on) | Set `0` to disable geometric checkpoint interleaving between forward/backward frontiers |
+| `--strict-exact-fill` | off | Abort instead of falling back to zone outlines if KiCad's headless zone refill still fails after retries (`KICAD_EXACT_FILL_RETRIES`, default `2` retries = 3 attempts) |
+
+`route.py` prints the resolved threading mode at startup (e.g. `Parallel dual-frontier A*: enabled (default; up to 2 threads)`). Note that parallelism currently covers the two opposite frontiers of a single bidirectional A\* search (up to 2 cores); broader multi-net parallel routing is future work, while single-core Rust/cache optimizations drive the main wall-time reductions on dense boards.
+
 ### Net Pattern Syntax
 
 All `--nets` flags accept `fnmatch` wildcards and `!` exclusions (evaluated in order; `unconnected-*` nets are automatically skipped):

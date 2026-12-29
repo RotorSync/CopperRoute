@@ -6,6 +6,60 @@ Routes individual nets using A* pathfinding on a grid obstacle map.
 from __future__ import annotations
 
 import env_knobs
+
+# Runtime CLI override for parallel dual-frontier A* (GitHub #22).
+# None = defer to KICAD_PARALLEL_FRONTIERS env var (default enabled).
+_PARALLEL_FRONTIERS_OVERRIDE = None
+
+
+def set_parallel_frontiers_override(enabled):
+    """Set CLI override for parallel dual-frontier A* (True/False/None)."""
+    global _PARALLEL_FRONTIERS_OVERRIDE
+    _PARALLEL_FRONTIERS_OVERRIDE = None if enabled is None else bool(enabled)
+
+
+def _parallel_frontiers_enabled() -> bool:
+    if _PARALLEL_FRONTIERS_OVERRIDE is not None:
+        return bool(_PARALLEL_FRONTIERS_OVERRIDE)
+    return os.environ.get('KICAD_PARALLEL_FRONTIERS', '1') != '0'
+
+
+def resolve_parallel_frontiers(parallel_flag=None, workers_flag=None):
+    """Resolve (enabled: bool, source: str, max_threads: int, note: str) from
+    CLI flags (--parallel/--no-parallel/--workers) and KICAD_PARALLEL_FRONTIERS."""
+    if workers_flag is not None and workers_flag < 1:
+        raise ValueError("--workers must be >= 1")
+    if parallel_flag is False and workers_flag is not None and workers_flag >= 2:
+        raise ValueError("--no-parallel conflicts with --workers >= 2")
+    if parallel_flag is True and workers_flag == 1:
+        raise ValueError("--parallel conflicts with --workers 1")
+
+    if parallel_flag is False:
+        return False, "--no-parallel", 1, ""
+    if workers_flag == 1:
+        return False, "--workers 1", 1, ""
+    if parallel_flag is True:
+        note = ""
+        if workers_flag is not None and workers_flag > 2:
+            note = f"; --workers {workers_flag} capped at 2 for dual-frontier search"
+        return True, "--parallel", 2, note
+    if workers_flag is not None:
+        note = f"; capped at 2 for dual-frontier search" if workers_flag > 2 else ""
+        return True, f"--workers {workers_flag}", 2, note
+
+    raw = os.environ.get('KICAD_PARALLEL_FRONTIERS')
+    if raw == '0':
+        return False, "KICAD_PARALLEL_FRONTIERS=0", 1, ""
+    if raw is not None and raw != '':
+        return True, f"KICAD_PARALLEL_FRONTIERS={raw}", 2, ""
+    return True, "default", 2, ""
+
+
+def parallel_frontiers_status_line(parallel_flag=None, workers_flag=None) -> str:
+    enabled, source, max_threads, note = resolve_parallel_frontiers(parallel_flag, workers_flag)
+    if enabled:
+        return f"Parallel dual-frontier A*: enabled ({source}; up to {max_threads} threads{note})"
+    return f"Parallel dual-frontier A*: disabled ({source})"
 import math
 import time
 import numpy as np
@@ -3374,7 +3428,7 @@ def _probe_route_with_frontier_once(
     _has_pours = bool(getattr(pcb_data, 'zones', None))
     _parallel_pair_fn = None
     _can_parallel = False
-    if (os.environ.get('KICAD_PARALLEL_FRONTIERS', '1') != '0'
+    if (_parallel_frontiers_enabled()
             and _fwd_handle is not None and _bwd_handle is not None):
         try:
             from grid_router import (

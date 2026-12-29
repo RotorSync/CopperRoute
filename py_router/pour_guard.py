@@ -120,12 +120,22 @@ def fill_islands(pcb_data, wanted: Dict[Tuple[str, str], list]):
     src = getattr(pcb_data, 'source_path', None)
     if src and os.path.isfile(src):
         try:
-            from kicad_exact_fill import refill_islands_ex
+            from kicad_exact_fill import refill_islands_ex, record_exact_fill_fallback
             fills, st = refill_islands_ex(src)
             if st.ok and fills is not None:
                 return ({k: fills.get(k, []) for k in wanted},
                         'kicad_refill', '')
             why = st.why()
+            if st.reason in ('refill_failed', 'timeout', 'error', 'memoised_failure'):
+                print(f"WARNING: exact-fill fallback to zone outlines "
+                      f"(stage=pour_guard, reason={st.reason}); "
+                      f"blocking zone outlines may change routed geometry "
+                      f"(pass --strict-exact-fill to abort instead)")
+                record_exact_fill_fallback('pour_guard', st)
+        except RuntimeError as e:
+            if '--strict-exact-fill' in str(e):
+                raise
+            why = f'{type(e).__name__}: {e}'
         except Exception as e:                       # noqa: BLE001
             why = f'{type(e).__name__}: {e}'
     elif not why:

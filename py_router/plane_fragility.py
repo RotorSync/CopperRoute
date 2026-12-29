@@ -633,6 +633,13 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
                 # the wrong repair, and it is the whole of the item.
                 print(f"Plane fragility: exact fill unavailable ({_st.why()}); "
                       f"using zone outlines")
+                if _st.reason in ('refill_failed', 'timeout', 'error', 'memoised_failure'):
+                    print(f"WARNING: exact-fill fallback to zone outlines "
+                          f"(stage=plane_fragility, reason={_st.reason}); "
+                          f"obstacle geometry may differ from exact KiCad fill "
+                          f"(pass --strict-exact-fill to abort instead)")
+                    from kicad_exact_fill import record_exact_fill_fallback as _rec_ef_fb
+                    _rec_ef_fb('plane_fragility', _st)
                 fills = {}
             elif not fills:
                 # The refill RAN and poured nothing. Distinct from every
@@ -647,6 +654,14 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
                                      refill_status=_st.reason, why=_st.why())
                 print(f"Plane fragility: exact-fill geometry "
                       f"({len(polys)} filled island(s) from KiCad refill)")
+        except RuntimeError as e:
+            if '--strict-exact-fill' in str(e):
+                raise
+            print(f"Plane fragility: exact refill unavailable ({e}); "
+                  f"using zone outlines")
+            polys = []
+            geometry = _geometry('zone_outlines', refill_status='error',
+                                 why=f'{type(e).__name__}: {e}')
         except Exception as e:
             print(f"Plane fragility: exact refill unavailable ({e}); "
                   f"using zone outlines")

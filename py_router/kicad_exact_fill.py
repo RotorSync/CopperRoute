@@ -384,6 +384,204 @@ _REFILL_MEMO_CAP = 8
 # Keys whose refill FAILED (audit finding): remember the "no" so N consumers
 # do not each pay a pcbnew subprocess to rediscover it.
 _REFILL_FAILED: set = set()
+_REFILL_FAILED: set = set()
+
+# GitHub #23: run-scoped exact-fill fallback ledger & --strict-exact-fill gate.
+_EXACT_FILL_FALLBACKS: List[dict] = []
+_STRICT_EXACT_FILL: bool = False
+
+
+def reset_exact_fill_fallbacks() -> None:
+    _EXACT_FILL_FALLBACKS.clear()
+
+
+def get_exact_fill_fallbacks() -> List[dict]:
+    return [dict(item) for item in _EXACT_FILL_FALLBACKS]
+
+
+def set_strict_exact_fill(strict: bool) -> None:
+    global _STRICT_EXACT_FILL
+    _STRICT_EXACT_FILL = bool(strict)
+
+
+def is_strict_exact_fill() -> bool:
+    return bool(_STRICT_EXACT_FILL)
+
+
+def record_exact_fill_fallback(stage: str, status: 'RefillStatus') -> None:
+    """Record an exact-fill fallback to zone outlines (GitHub #23) and raise
+    if --strict-exact-fill is enabled and the failure was an actual KiCad
+    refill error/crash/timeout (not merely absent KiCad install when optional,
+    or actually any unavailability when strict mode is requested)."""
+    entry = {
+        'stage': stage,
+        'reason': getattr(status, 'reason', str(status)),
+        'detail': getattr(status, 'detail', ''),
+    }
+    _EXACT_FILL_FALLBACKS.append(entry)
+    if _STRICT_EXACT_FILL:
+        why = status.why() if hasattr(status, 'why') else str(status)
+        raise RuntimeError(
+            f"--strict-exact-fill: KiCad exact zone refill failed at {stage}: {why}"
+        )
+
+
+def _strip_filled_polygons(text: str) -> str:
+    """Strip pre-existing `(filled_polygon ...)` blocks before retrying a
+    headless pcbnew SIGSEGV (KiCad 9 can crash on stale input fills; #10)."""
+    out_parts = []
+    pos = 0
+    n_t = len(text)
+    needle = '(filled_polygon'
+    while True:
+        idx = text.find(needle, pos)
+        if idx < 0:
+            out_parts.append(text[pos:])
+            break
+        out_parts.append(text[pos:idx])
+        depth = 0
+        j = idx
+        in_q = False
+        esc = False
+        while j < n_t:
+            ch = text[j]
+            if esc:
+                esc = False
+            elif ch == '\\' and in_q:
+                esc = True
+            elif ch == '"':
+                in_q = not in_q
+            elif not in_q:
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
+                    depth -= 1
+                    if depth == 0:
+                        j += 1
+                        break
+            j += 1
+        pos = j
+    return ''.join(out_parts)
+
+
+def _valid_filled_board(path: str) -> bool:
+    if not os.path.isfile(path) or os.path.getsize(path) < 64:
+        return False
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as _vf:
+            _head = _vf.read(256)
+        return '(kicad_pcb' in _head
+    except OSError:
+        return False
+
+
+def _signal_retry_limit() -> int:
+    raw = os.environ.get('KICAD_EXACT_FILL_RETRIES')
+    if raw is not None and raw.strip() != '':
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            pass
+    return 2  # 3 total attempts (1 initial + 2 retries on rc < 0; GitHub #23)
+
+
+def _run_refill_with_retries(
+    kpy: str,
+    script: str,
+    staged: str,
+    filled: str,
+    py_dir: str,
+    tmpdir: str,
+    stem: str,
+    timeout: int,
+    t0: float,
+    verbose: bool = False,
+):
+    """Run headless pcbnew ZONE_FILLER subprocess with resilient retry on
+    transient signal crashes (rc < 0, e.g. rc=-11 SIGSEGV at STAGE:fill),
+    even when the input has no `(filled_polygon ...)` blocks (GitHub #23).
+    Returns `(ok: bool, last_proc, attempts: int)`."""
+    r = subprocess.run([kpy, script, staged, filled, py_dir],
+                       capture_output=True, text=True, timeout=timeout)
+    _ok = ('REFILL_OK' in (r.stdout or '') and os.path.isfile(filled))
+    # Issue #10: if pcbnew crashed with a signal AFTER SaveBoard wrote a valid
+    # file, accept the written file.
+    if not _ok and r.returncode < 0 and _valid_filled_board(filled):
+        _ok = True
+    if _ok or r.returncode >= 0:
+        return _ok, r, 1
+
+    max_retries = _signal_retry_limit()
+    backoffs = (0.25, 0.75, 1.5)
+    attempts = 1
+    first_rc = r.returncode
+    # Prepare stripped copy once if stale (filled_polygon ...) blocks exist (#10)
+    stripped_staged = None
+    try:
+        with open(staged, 'r', encoding='utf-8', errors='replace') as _sf:
+            _raw_st = _sf.read()
+        if '(filled_polygon' in _raw_st:
+            _stripped = _strip_filled_polygons(_raw_st)
+            _cand = os.path.join(tmpdir, stem + '_nofill.kicad_pcb')
+            with open(_cand, 'w', encoding='utf-8') as _sf2:
+                _sf2.write(_stripped)
+            from copy_board import SIBLING_EXTS as _SIB_EXTS_RF
+            for _sext in _SIB_EXTS_RF:
+                if _sext != '.kicad_pro' and _sext != '.kicad_dru':
+                    continue
+                _s_src = os.path.join(tmpdir, stem + _sext)
+                if os.path.isfile(_s_src):
+                    shutil.copyfile(_s_src, os.path.join(tmpdir, stem + '_nofill' + _sext))
+            stripped_staged = _cand
+    except Exception:
+        stripped_staged = None
+
+    for retry_idx in range(max_retries):
+        if r.returncode >= 0:
+            break
+        remaining = timeout - (time.monotonic() - t0)
+        if remaining <= 1.0:
+            break
+        delay = backoffs[retry_idx] if retry_idx < len(backoffs) else backoffs[-1]
+        if delay > 0 and remaining > delay + 1.0:
+            time.sleep(delay)
+        try:
+            if os.path.exists(filled):
+                os.unlink(filled)
+        except OSError:
+            pass
+        # Stage into an isolated retry directory + isolated XDG dirs + OMP_NUM_THREADS=1
+        # to eliminate cross-process KiCad config/cache and OpenMP thread-pool races (#23).
+        rdir = os.path.join(tmpdir, f'retry_{retry_idx + 1}')
+        xdg_cfg = os.path.join(rdir, 'xdg_cfg')
+        xdg_cache = os.path.join(rdir, 'xdg_cache')
+        os.makedirs(xdg_cfg, exist_ok=True)
+        os.makedirs(xdg_cache, exist_ok=True)
+        src_for_retry = stripped_staged if (retry_idx == 0 and stripped_staged) else staged
+        retry_staged = os.path.join(rdir, stem + '.kicad_pcb')
+        shutil.copyfile(src_for_retry, retry_staged)
+        from copy_board import SIBLING_EXTS as _SIB_EXTS_RT
+        for _sext in _SIB_EXTS_RT:
+            if _sext != '.kicad_pro' and _sext != '.kicad_dru':
+                continue
+            _s_src = os.path.join(tmpdir, stem + _sext)
+            if os.path.isfile(_s_src):
+                shutil.copyfile(_s_src, os.path.join(rdir, stem + _sext))
+        env = os.environ.copy()
+        env['XDG_CONFIG_HOME'] = xdg_cfg
+        env['XDG_CACHE_HOME'] = xdg_cache
+        env['OMP_NUM_THREADS'] = '1'
+        rem_timeout = max(1.0, timeout - (time.monotonic() - t0))
+        attempts += 1
+        r2 = subprocess.run([kpy, script, retry_staged, filled, py_dir],
+                            capture_output=True, text=True,
+                            timeout=rem_timeout, env=env)
+        r = r2
+        if ('REFILL_OK' in (r.stdout or '') and os.path.isfile(filled)) or (
+                r.returncode < 0 and _valid_filled_board(filled)):
+            print(f"  (exact-fill retry #{attempts} succeeded after rc={first_rc})")
+            return True, r, attempts
+    return False, r, attempts
 
 
 def _file_content_digest(path: str):
@@ -588,95 +786,15 @@ def refill_islands_ex(board_file: str, timeout: int = EXACT_FILL_TIMEOUT,
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
-        def _valid_filled_board(path: str) -> bool:
-            if not os.path.isfile(path) or os.path.getsize(path) < 64:
-                return False
-            try:
-                with open(path, 'r', encoding='utf-8', errors='replace') as _vf:
-                    _head = _vf.read(256)
-                return '(kicad_pcb' in _head
-            except OSError:
-                return False
-
-        def _strip_filled_polygons(text: str) -> str:
-            # Strip pre-existing (filled_polygon ...) blocks before retrying a
-            # headless pcbnew SIGSEGV (KiCad 9 can crash on stale input fills).
-            out_parts = []
-            pos = 0
-            n_t = len(text)
-            needle = '(filled_polygon'
-            while True:
-                idx = text.find(needle, pos)
-                if idx < 0:
-                    out_parts.append(text[pos:])
-                    break
-                out_parts.append(text[pos:idx])
-                depth = 0
-                j = idx
-                in_q = False
-                esc = False
-                while j < n_t:
-                    ch = text[j]
-                    if esc:
-                        esc = False
-                    elif ch == '\\' and in_q:
-                        esc = True
-                    elif ch == '"':
-                        in_q = not in_q
-                    elif not in_q:
-                        if ch == '(':
-                            depth += 1
-                        elif ch == ')':
-                            depth -= 1
-                            if depth == 0:
-                                j += 1
-                                break
-                    j += 1
-                pos = j
-            return ''.join(out_parts)
-
         py_dir = os.path.dirname(os.path.abspath(__file__))
-        r = subprocess.run([kpy, script, staged, filled, py_dir],
-                           capture_output=True, text=True, timeout=timeout)
-        _ok_out = ('REFILL_OK' in (r.stdout or '') and os.path.isfile(filled))
-        # Issue #10: if pcbnew crashed with a signal (e.g. rc=-11 SIGSEGV) AFTER
-        # SaveBoard wrote a valid file, accept the written file; otherwise retry
-        # once on a copy with stale (filled_polygon ...) blocks stripped.
-        if not _ok_out and r.returncode < 0 and _valid_filled_board(filled):
-            _ok_out = True
-        if not _ok_out and r.returncode < 0:
-            try:
-                with open(staged, 'r', encoding='utf-8', errors='replace') as _sf:
-                    _raw_st = _sf.read()
-                if '(filled_polygon' in _raw_st:
-                    _stripped = _strip_filled_polygons(_raw_st)
-                    _staged2 = os.path.join(tmpdir, stem + '_nofill.kicad_pcb')
-                    with open(_staged2, 'w', encoding='utf-8') as _sf2:
-                        _sf2.write(_stripped)
-                    # Copy sibling .kicad_pro / .kicad_dru beside _staged2
-                    from copy_board import SIBLING_EXTS as _SIB_EXTS_RF
-                    for _sext in _SIB_EXTS_RF:
-                        if _sext != '.kicad_pro' and _sext != '.kicad_dru':
-                            continue
-                        _s_src = os.path.join(tmpdir, stem + _sext)
-                        if os.path.isfile(_s_src):
-                            shutil.copyfile(_s_src, os.path.join(tmpdir, stem + '_nofill' + _sext))
-                    try:
-                        os.unlink(filled)
-                    except OSError:
-                        pass
-                    r2 = subprocess.run([kpy, script, _staged2, filled, py_dir],
-                                        capture_output=True, text=True, timeout=timeout)
-                    if ('REFILL_OK' in (r2.stdout or '') and os.path.isfile(filled)) or (
-                            r2.returncode < 0 and _valid_filled_board(filled)):
-                        r = r2
-                        _ok_out = True
-            except Exception:
-                pass
+        _ok_out, r, _attempts = _run_refill_with_retries(
+            kpy, script, staged, filled, py_dir, tmpdir, stem, timeout, _t0, verbose=verbose,
+        )
         if not _ok_out:
             _stages = [ln.strip() for ln in (r.stdout or '').splitlines() if ln.strip().startswith('STAGE:')]
             _last_st = f' last={_stages[-1]}' if _stages else ''
-            _why = ((r.stderr or '').strip()[-200:] + _last_st).strip()
+            _att_s = f' attempts={_attempts}' if _attempts > 1 else ''
+            _why = ((r.stderr or '').strip()[-200:] + _last_st + _att_s).strip()
             if verbose:
                 print(f"  (exact-fill refill failed: rc={r.returncode} {_why})")
             # Do not permanently memoise signal crashes (rc < 0, e.g. transient
@@ -777,11 +895,15 @@ def write_filled_board(board_file: str, dst_file: str,
         with open(script, 'w') as f:
             f.write(_REFILL_SCRIPT)
         filled = os.path.join(tmpdir, stem + '_filled.kicad_pcb')
-        r = subprocess.run([kpy, script, staged, filled,
-                            os.path.dirname(os.path.abspath(__file__))],
-                           capture_output=True, text=True, timeout=timeout)
-        if 'REFILL_OK' not in (r.stdout or '') or not os.path.isfile(filled):
-            _why = (r.stderr or '').strip()[-200:]
+        _py_dir = os.path.dirname(os.path.abspath(__file__))
+        _ok_wfb, r, _att_wfb = _run_refill_with_retries(
+            kpy, script, staged, filled, _py_dir, tmpdir, stem, timeout, _t0, verbose=verbose,
+        )
+        if not _ok_wfb:
+            _stages = [ln.strip() for ln in (r.stdout or '').splitlines() if ln.strip().startswith('STAGE:')]
+            _last_st = f' last={_stages[-1]}' if _stages else ''
+            _att_s = f' attempts={_att_wfb}' if _att_wfb > 1 else ''
+            _why = ((r.stderr or '').strip()[-200:] + _last_st + _att_s).strip()
             if verbose:
                 print(f"  (fill-for-delivery failed: rc={r.returncode} {_why})")
             return RefillStatus('refill_failed',

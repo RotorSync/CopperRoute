@@ -951,3 +951,17 @@ python py_router/route.py input.kicad_pcb output.kicad_pcb --nets "*" \
     --track-width 0.2 \
     --clearance 0.2
 ```
+
+
+### Parallelism & Exact-Fill Options
+
+| Option / Env Var | Default | Description |
+|------------------|---------|-------------|
+| `--parallel` / `--no-parallel` | enabled | Enable or disable parallel dual-frontier Rust A\* (overrides `KICAD_PARALLEL_FRONTIERS`). |
+| `--workers N` | `2` | Worker thread cap for dual-frontier A\* (`1` disables parallel frontiers; values `> 2` currently cap at `2`). |
+| `KICAD_PARALLEL_FRONTIERS` | `1` | Default-on env knob (`0` disables parallel dual-frontier A\*). |
+| `KICAD_INTERLEAVE_FRONTIERS` | `1` | Default-on env knob (`0` disables geometric checkpoint interleaving between forward/backward frontiers). |
+| `--strict-exact-fill` | off | Abort instead of silently falling back to zone outlines if KiCad's headless `ZONE_FILLER` still crashes/fails after retries. |
+| `KICAD_EXACT_FILL_RETRIES` | `2` | Number of retries (default 2 retries = 3 total attempts) on transient signal crashes (`rc < 0`, e.g. `rc=-11`) in headless KiCad zone refill. |
+
+At startup, `route.py` prints `Parallel dual-frontier A*: enabled (...)` or `disabled (...)`. Currently, concurrency is scoped to the 2 opposite frontiers of bidirectional A\* searches; multi-net parallel routing is not yet implemented.

@@ -257,8 +257,20 @@ def _cap_intent_unreadable(ns, cwd):
 
 
 #: tool -> its argument-judged post-parse checks, in its main's order.
+def _route_parallel_workers(ns, _cwd):
+    w = getattr(ns, 'workers', None)
+    p = getattr(ns, 'parallel', None)
+    if w is not None and w < 1:
+        return "--workers must be >= 1"
+    if p is False and w is not None and w >= 2:
+        return "--no-parallel conflicts with --workers >= 2"
+    if p is True and w == 1:
+        return "--parallel conflicts with --workers 1"
+    return None
+
+
 POST_PARSE = {
-    'route.py': (_fab_overrides_missing, _output_twice, _route_group_empty,
+    'route.py': (_fab_overrides_missing, _output_twice, _route_group_empty, _route_parallel_workers,
                  _route_nets_blank, _keep_away, _route_force_reroute_unscoped,
                  _route_group_sources, _net_clearances_unreadable),
     'route_diff.py': (_keep_away, _fab_overrides_missing, _output_twice,
@@ -316,6 +328,7 @@ REFUSAL_SITES = {
             ('after the run', '--strict-sizes: exit 3 after routing'),
         'if _rc857': ('after the run', '--strict-sizes: exit 3 after routing'),
         'call:load_net_clearances': ('file', '_net_clearances_unreadable'),
+        'except ValueError from _resolve_par': ('argv', '_route_parallel_workers'),
     },
     'route_diff.py': {
         '--keep-away: ': ('argv', '_keep_away'),

@@ -791,6 +791,10 @@ ROUTE_CLI_ONLY = {
     '--overwrite': "CLI file handling (write over the input file)",
     '--no-mask-keepouts': "CLI opt-out for F.Mask/B.Mask artwork copper/via keep-outs (default on; GitHub #3)",
     '--reconcile-budget': "CLI wall-clock budget override for final reconciliation laps (GitHub #7)",
+    '--parallel': "CLI threading switch for parallel dual-frontier A* (default on; GitHub #22)",
+    '--no-parallel': "CLI threading opt-out for parallel dual-frontier A* (GitHub #22)",
+    '--workers': "CLI thread limit for parallel dual-frontier A* (GitHub #22)",
+    '--strict-exact-fill': "CLI abort-on-fallback policy if headless KiCad refill fails after retries (GitHub #23)",
     '--json-out': "writes the JSON_SUMMARY to a file for a harness; the GUI "
                   "consumes results in memory",
     '--strict-sizes': "a harness EXIT-CODE flag (#857); changes no copper",
@@ -1789,6 +1793,7 @@ _POST_PARSE_WITNESSES = (
     ('_output_twice', 'route.py a.kicad_pcb b.kicad_pcb --output b.kicad_pcb',
      None),
     ('_route_group_empty', "route.py a.kicad_pcb --group ' '", 'empty name'),
+    ('_route_parallel_workers', "route.py a.kicad_pcb --workers 0", '--workers'),
     ('_route_nets_blank', "route.py a.kicad_pcb b.kicad_pcb --nets ' '", 'blank strings'),
     ('_route_nets_blank', "route.py a.kicad_pcb b.kicad_pcb --nets X", None),
     ('_keep_away', 'route.py a.kicad_pcb b.kicad_pcb --nets X --keep-away A:B:x',
