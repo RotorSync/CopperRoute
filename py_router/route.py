@@ -8924,6 +8924,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     if not (_lrfail and (_lrok or _granted572)):
                         break
                     if _lap10 + 1 < 3:
+                        _elapsed_now = time.monotonic() - _rec_t0
+                        if (_rec_budget_s > 0 and _elapsed_now >= _rec_budget_s
+                                and _reconcile_lap2_grace_extension(
+                                    _lap10 + 1, _rec_budget_explicit, _rec_budget_s,
+                                    _elapsed_now, _lrok, _lap1_elapsed) <= 0.0):
+                            print(f"  Reconciliation progress-loop: lap "
+                                  f"{_lap10 + 1} recovered {_lrok} with "
+                                  f"{_lrfail} still failed -- stopping "
+                                  f"(reconciliation budget {_rec_budget_s:.0f}s reached)")
+                            break
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with "
                               f"{_lrfail} still failed -- one more lap on "
@@ -8979,6 +8989,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     if not (_lrfail and (_lrok or _granted572)):
                         break
                     if _lap10 + 1 < 3:
+                        _elapsed_now = time.monotonic() - _rec_t0
+                        if (_rec_budget_s > 0 and _elapsed_now >= _rec_budget_s
+                                and _reconcile_lap2_grace_extension(
+                                    _lap10 + 1, _rec_budget_explicit, _rec_budget_s,
+                                    _elapsed_now, _lrok, _lap1_elapsed) <= 0.0):
+                            print(f"  Reconciliation progress-loop: lap "
+                                  f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
+                                  f"still failed -- stopping "
+                                  f"(reconciliation budget {_rec_budget_s:.0f}s reached)")
+                            break
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
                               f"still failed -- one more lap on the updated "

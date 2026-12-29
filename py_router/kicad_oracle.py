@@ -279,6 +279,134 @@ _UNCONNECTED_MEMO: Dict[Tuple, Optional[List[Tuple]]] = {}
 _UNCONNECTED_MEMO_CAP = 8
 
 
+def _board_has_copper_pour_zones(board_path: str) -> bool:
+    """String-aware, nesting-aware S-expression check returning True iff `board_path`
+    contains at least one copper pour `(zone ...)` block (excluding keepout / rule-area
+    zones and ignoring quoted text). Used by Issue #33 to fail closed when KiCad 9
+    pre-fill fails on a zoned board."""
+    try:
+        with open(board_path, "r", encoding="utf-8", errors="replace") as fh:
+            txt = fh.read()
+    except OSError:
+        return False
+    n = len(txt)
+
+    def _find_close(pos: int) -> int:
+        depth = 0
+        in_str = False
+        esc = False
+        i = pos
+        while i < n:
+            ch = txt[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == '\\':
+                    esc = True
+                elif ch == '"':
+                    in_str = False
+            else:
+                if ch == '"':
+                    in_str = True
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+            i += 1
+        return n
+
+    def _read_tag(pos: int):
+        i = pos + 1
+        while i < n and txt[i] in " \t\r\n":
+            i += 1
+        j = i
+        while j < n and txt[j] not in ' \t\r\n()"':
+            j += 1
+        return txt[i:j], j
+
+    def _zone_is_copper_pour(z_start: int, z_end: int) -> bool:
+        # Walk direct S-expr children of `(zone ...)`; ignore quoted text.
+        _, j = _read_tag(z_start)
+        limit = z_end - 1
+        in_s = False
+        es = False
+        has_copper_layer = False
+        has_nonzero_net = False
+        while j < limit:
+            c = txt[j]
+            if in_s:
+                if es:
+                    es = False
+                elif c == '\\':
+                    es = True
+                elif c == '"':
+                    in_s = False
+                j += 1
+            elif c == '"':
+                in_s = True
+                j += 1
+            elif c == "(":
+                ctag, ctag_end = _read_tag(j)
+                cend = _find_close(j)
+                if ctag == "keepout":
+                    return False
+                if ctag in ("layer", "layers"):
+                    # Check unquoted/quoted atoms inside `(layer ...)` / `(layers ...)`
+                    body = txt[ctag_end:cend - 1]
+                    if ".Cu" in body:
+                        has_copper_layer = True
+                elif ctag == "net":
+                    body = txt[ctag_end:cend - 1].strip()
+                    if body.isdigit() and int(body) > 0:
+                        has_nonzero_net = True
+                j = cend
+            else:
+                j += 1
+        return has_copper_layer or has_nonzero_net
+
+    # Scan top-level and footprint children (string-aware, matching _strip_non_target_nets_for_drc)
+    root = txt.find("(")
+    if root < 0:
+        return False
+    _, scan = _read_tag(root)
+    root_end = _find_close(root) - 1
+
+    def _scan_container(start: int, end: int, descend_fp: bool) -> bool:
+        i = start
+        in_s = False
+        es = False
+        while i < end:
+            ch = txt[i]
+            if in_s:
+                if es:
+                    es = False
+                elif ch == '\\':
+                    es = True
+                elif ch == '"':
+                    in_s = False
+                i += 1
+            elif ch == '"':
+                in_s = True
+                i += 1
+            elif ch == "(":
+                tag, tag_end = _read_tag(i)
+                blk_end = _find_close(i)
+                if tag == "zone":
+                    if _zone_is_copper_pour(i, blk_end):
+                        return True
+                elif descend_fp and tag in ("footprint", "module"):
+                    if _scan_container(tag_end, blk_end - 1, False):
+                        return True
+                i = blk_end
+            else:
+                i += 1
+        return False
+
+    return _scan_container(scan, root_end, True)
+
+
 def _strip_non_target_nets_for_drc(board_text: str, target_nets: set) -> str:
     """String-aware, nesting-aware S-expression rewriter that clears non-target
     `(net ...)` declarations inside top-level footprint/segment/via/arc/gr_*
@@ -562,30 +690,57 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
         cache[cli_bin] = ok
         return ok
 
+    _timeout_stage = "kicad-cli DRC"
     try:
         cmd = [kicad_cli, 'pcb', 'drc', staged, '--format', 'json',
                '-o', out, '--severity-all']
+        _has_pours = _board_has_copper_pour_zones(staged)
         if _cli_has_refill_zones(kicad_cli):
             cmd.append('--refill-zones')
         else:
             # KiCad 9 kicad-cli rejects --refill-zones (Issue #10): pre-fill
-            # the staged copy via pcbnew.ZONE_FILLER before running kicad-cli.
+            # the staged copy via pcbnew.ZONE_FILLER with transient signal-crash
+            # retries (Issues #23, #33). Never silently run kicad-cli DRC on an
+            # unfilled or stale zoned board if ZONE_FILLER did not succeed.
+            _timeout_stage = "KiCad 9 pre-fill"
+            _prefill_ok = False
+            _prefill_why = "kicad python unavailable" if tmpdir else "staging tmpdir unavailable"
             try:
-                from kicad_exact_fill import find_kicad_python, _REFILL_SCRIPT
+                from kicad_exact_fill import (
+                    find_kicad_python,
+                    _REFILL_SCRIPT,
+                    _run_refill_with_retries,
+                )
                 kpy = find_kicad_python()
                 if kpy and tmpdir:
                     rf_script = os.path.join(tmpdir, '_oracle_refill.py')
                     with open(rf_script, 'w', encoding='utf-8') as _rfh:
                         _rfh.write(_REFILL_SCRIPT)
-                    rf_dst = os.path.join(tmpdir, os.path.splitext(os.path.basename(staged))[0] + '_rf.kicad_pcb')
-                    _rfr = subprocess.run(
-                        [kpy, rf_script, staged, rf_dst,
-                         os.path.dirname(os.path.abspath(__file__))],
-                        capture_output=True, text=True, timeout=min(timeout, 180))
-                    if os.path.isfile(rf_dst) and os.path.getsize(rf_dst) > 64:
+                    _rf_stem = os.path.splitext(os.path.basename(staged))[0]
+                    rf_dst = os.path.join(tmpdir, _rf_stem + '_rf.kicad_pcb')
+                    _ok_rf, _rfr, _att_rf = _run_refill_with_retries(
+                        kpy, rf_script, staged, rf_dst,
+                        os.path.dirname(os.path.abspath(__file__)),
+                        tmpdir, _rf_stem, min(timeout, 180), t0,
+                    )
+                    if _ok_rf and os.path.isfile(rf_dst) and os.path.getsize(rf_dst) > 64:
                         shutil.copyfile(rf_dst, staged)
-            except Exception:
-                pass
+                        _prefill_ok = True
+                        if _att_rf > 1:
+                            print(f"  KiCad-oracle recheck: KiCad 9 pre-fill retry "
+                                  f"#{_att_rf - 1} succeeded")
+                    else:
+                        _prefill_why = f"rc={getattr(_rfr, 'returncode', None)} after {_att_rf} attempt(s)"
+            except subprocess.TimeoutExpired:
+                raise
+            except Exception as _pfe:
+                _prefill_why = str(_pfe)
+            if _has_pours and not _prefill_ok:
+                print(f"  KiCad-oracle recheck: WARNING KiCad 9 pre-fill failed "
+                      f"({_prefill_why}) on a zoned board; skipping kicad-cli DRC "
+                      f"rather than evaluating unfilled/stale zones (#33)")
+                return None
+            _timeout_stage = "kicad-cli DRC"
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         if r.returncode not in (0, 5):  # 5 = violations exist, still wrote json
             _err_s = (r.stderr or r.stdout or '').strip()[:200]
@@ -615,57 +770,119 @@ def kicad_unconnected(board_file: str, kicad_cli: str,
                     # Re-fill in a same-stem subdir so KiCad loads the staged .kicad_pro/.kicad_dru (H2)
                     _src_focus = staged
                     _refill_ok = True
+                    _refill_fail_why = ""
+                    _focus_deadline = t0 + max(float(timeout) * 2.0, 180.0)
                     if _cli_has_refill_zones(kicad_cli):
                         _rf_dir = os.path.join(tmpdir, '_focus_refill')
                         _copy_staged_siblings(_rf_dir)
                         _refilled_copy = os.path.join(_rf_dir, _base_pcb)
                         shutil.copyfile(staged, _refilled_copy)
+                        _rem_rf = max(15.0, min(float(timeout), _focus_deadline - time.monotonic()))
                         _rf_cmd = [kicad_cli, 'pcb', 'drc', _refilled_copy, '--format', 'json',
                                    '-o', out, '--severity-all', '--refill-zones', '--save-board']
-                        _rfs = subprocess.run(_rf_cmd, capture_output=True, text=True, timeout=timeout)
+                        _rfs = subprocess.run(_rf_cmd, capture_output=True, text=True, timeout=_rem_rf)
                         if _rfs.returncode in (0, 5) and os.path.isfile(_refilled_copy):
-                            _src_focus = _refilled_copy
+                            if _has_pours:
+                                with open(_refilled_copy, 'r', encoding='utf-8', errors='replace') as _chkf:
+                                    _has_saved_fills = '(filled_polygon' in _chkf.read()
+                                if not _has_saved_fills:
+                                    _refill_ok = False
+                                    _refill_fail_why = "--save-board produced no filled_polygon on zoned board"
+                            if _refill_ok:
+                                _src_focus = _refilled_copy
                         else:
                             _refill_ok = False
+                            _refill_fail_why = f"--refill-zones --save-board exited rc={_rfs.returncode}"
 
-                    if _refill_ok:
+                    if not _refill_ok:
+                        print(f"  KiCad-oracle recheck: focused DRC skipped ({_refill_fail_why}); "
+                              f"keeping capped result")
+                    else:
                         with open(_src_focus, 'r', encoding='utf-8') as _sfh:
-                            _focused_txt = _strip_non_target_nets_for_drc(_sfh.read(), set(target_nets))
-                        _foc_dir = os.path.join(tmpdir, '_focus_drc')
-                        _copy_staged_siblings(_foc_dir)
-                        _focused_pcb = os.path.join(_foc_dir, _base_pcb)
-                        with open(_focused_pcb, 'w', encoding='utf-8') as _dfh:
-                            _dfh.write(_focused_txt)
-                        _foc_cmd = [kicad_cli, 'pcb', 'drc', _focused_pcb, '--format', 'json',
-                                    '-o', out, '--severity-all']
-                        _rfoc = subprocess.run(_foc_cmd, capture_output=True, text=True, timeout=timeout)
-                        if _rfoc.returncode in (0, 5) and os.path.isfile(out):
-                            with open(out) as _f2:
+                            _src_focus_txt = _sfh.read()
+
+                        def _u_net(u_obj):
+                            _its = u_obj.get('items') or ()
+                            if len(_its) < 2:
+                                return None
+                            _pa = _parse_item(_its[0])
+                            _pb = _parse_item(_its[1])
+                            if _pa and _pb and _pa[0] == _pb[0]:
+                                return _pa[0]
+                            return _pa[0] if _pa else (_pb[0] if _pb else None)
+
+                        _MAX_FOCUS_CALLS = 16
+                        _focus_calls = [0]
+
+                        def _run_focused_batch(batch_nets: List[str]):
+                            """Run focused DRC on `batch_nets`, recursively bisecting
+                            when a multi-net batch still hits KiCad's 499-item cap (#28).
+                            Enforces hard call budget (_MAX_FOCUS_CALLS) and shared
+                            monotonic deadline. Returns `(items_or_None, still_capped)`."""
+                            if _focus_calls[0] >= _MAX_FOCUS_CALLS:
+                                return None, True
+                            _rem = _focus_deadline - time.monotonic()
+                            if _rem <= 2.0:
+                                return None, True
+                            call_id = _focus_calls[0]
+                            _focus_calls[0] += 1
+                            bset = set(batch_nets)
+                            _ftxt = _strip_non_target_nets_for_drc(_src_focus_txt, bset)
+                            _fdir = os.path.join(tmpdir, f'_focus_drc_{call_id}')
+                            _copy_staged_siblings(_fdir)
+                            _fpcb = os.path.join(_fdir, _base_pcb)
+                            _fout = os.path.join(_fdir, 'drc.json')
+                            with open(_fpcb, 'w', encoding='utf-8') as _dfh:
+                                _dfh.write(_ftxt)
+                            _fcmd = [kicad_cli, 'pcb', 'drc', _fpcb, '--format', 'json',
+                                     '-o', _fout, '--severity-all']
+                            _rfoc = subprocess.run(
+                                _fcmd, capture_output=True, text=True,
+                                timeout=max(5.0, min(float(timeout), _rem)),
+                            )
+                            if _rfoc.returncode not in (0, 5) or not os.path.isfile(_fout):
+                                return None, True
+                            with open(_fout) as _f2:
                                 _d2 = json.load(_f2)
-                            _u2_raw = _d2.get('unconnected_items', [])
-                            _tset = set(target_nets)
-                            def _u_net(u_obj):
-                                _its = u_obj.get('items') or ()
-                                if len(_its) < 2:
-                                    return None
-                                _pa = _parse_item(_its[0])
-                                _pb = _parse_item(_its[1])
-                                if _pa and _pb and _pa[0] == _pb[0]:
-                                    return _pa[0]
-                                return _pa[0] if _pa else (_pb[0] if _pb else None)
-                            _u2 = [u for u in _u2_raw if _u_net(u) in _tset]
+                            _u_raw = _d2.get('unconnected_items', [])
+                            _u_filt = [u for u in _u_raw if _u_net(u) in bset]
+                            if len(_u_raw) >= 499:
+                                # Only bisect when BOTH children fit within hard cap & deadline
+                                if (len(batch_nets) > 1
+                                        and _focus_calls[0] + 2 <= _MAX_FOCUS_CALLS
+                                        and (_focus_deadline - time.monotonic()) > 5.0):
+                                    mid = len(batch_nets) // 2
+                                    left_u, left_cap = _run_focused_batch(batch_nets[:mid])
+                                    if left_u is not None and _focus_calls[0] < _MAX_FOCUS_CALLS:
+                                        right_u, right_cap = _run_focused_batch(batch_nets[mid:])
+                                        if right_u is not None:
+                                            return left_u + right_u, (left_cap or right_cap)
+                                return _u_filt, True
+                            return _u_filt, False
+
+                        _tset = set(target_nets)
+                        _u2, _still_capped = _run_focused_batch(sorted(_tset))
+                        if _u2 is not None:
                             _kept = [u for u in _raw_u if _u_net(u) not in _tset]
                             data = {'unconnected_items': _kept + _u2}
-                            _focused_degraded = False
-                            print(f"  KiCad-oracle recheck: focused target-net DRC recovered "
-                                  f"{len(_u2)} uncapped unconnected item(s) across {len(_tset)} net(s)")
+                            _focused_degraded = _still_capped
+                            if _still_capped:
+                                print(f"  KiCad-oracle recheck: focused target-net DRC recovered "
+                                      f"{len(_u2)} unconnected item(s) across {len(_tset)} net(s) "
+                                      f"(WARNING: still hit KiCad's 499-item cap on >=1 batch; #28)")
+                            else:
+                                print(f"  KiCad-oracle recheck: focused target-net DRC recovered "
+                                      f"{len(_u2)} uncapped unconnected item(s) across {len(_tset)} net(s)")
+                        else:
+                            print("  KiCad-oracle recheck: focused target-net DRC failed/exhausted; "
+                                  "keeping capped result")
                 except Exception as _fe:
                     print(f"  KiCad-oracle recheck: focused DRC fallback skipped ({_fe})")
     except subprocess.TimeoutExpired:
         dt = time.monotonic() - t0
         if timed_out is not None:
             timed_out.add(_fill_cost_key(board_file))
-        print(f"  KiCad-oracle recheck: WARNING kicad-cli DRC timed out after "
+        print(f"  KiCad-oracle recheck: WARNING {_timeout_stage} timed out after "
               f"{dt:.0f}s (>{timeout}s) on {os.path.basename(board_file)}; "
               f"skipping the oracle for this board")
         return None
