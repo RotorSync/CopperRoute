@@ -1874,37 +1874,7 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
     # per-call subsets just index the dict. The vectorized retire test below
     # runs the same float64 ops elementwise, so decisions are bit-identical
     # to the scalar genexpr it replaces.
-    _chip_nids_memo = getattr(pcb_data, '_chip_nids_memo', None)
-    if _chip_nids_memo is None:
-        _chip_nids_memo = pcb_data._chip_nids_memo = {}
-    _chip_nids = _chip_nids_memo.get(_rk)
-    if _chip_nids is None:
-        _chip_nids = _chip_nids_memo[_rk] = frozenset(
-            pad.net_id for ref in chip_refs for pad in pcb_data.footprints[ref].pads if pad.net_id
-        )
     _epoch = getattr(pcb_data, '_copper_epoch', 0)
-    _apm = getattr(pcb_data, '_attach_pts_memo', None)
-    if _apm is None or _apm[0] != _epoch or _apm[2] != _rk:
-        _raw: dict = {}
-        for seg in pcb_data.segments:
-            sn = seg.net_id
-            if sn in _chip_nids:
-                lst = _raw.get(sn)
-                if lst is None:
-                    _raw[sn] = [(seg.start_x, seg.start_y), (seg.end_x, seg.end_y)]
-                else:
-                    lst.append((seg.start_x, seg.start_y))
-                    lst.append((seg.end_x, seg.end_y))
-        for via in pcb_data.vias:
-            vn = via.net_id
-            if vn in _chip_nids:
-                lst = _raw.get(vn)
-                if lst is None:
-                    _raw[vn] = [(via.x, via.y)]
-                else:
-                    lst.append((via.x, via.y))
-        _apm = pcb_data._attach_pts_memo = (_epoch, _raw, _rk)
-    attach_points = _apm[1]
 
     # Pre-cache static per-pad descriptors once per (min_pads, _fine_only).
     _pmeta_memo = getattr(pcb_data, '_chip_pad_meta_memo', None)
@@ -1936,27 +1906,88 @@ def get_chip_pad_positions(pcb_data: PCBData, net_ids: List[int], min_pads: int 
         if not _retire_on:
             _active_pads = [(nid, px, py, plyr) for (nid, px, py, plyr, _rsq) in _pmeta]
         else:
-            _active_pads = []
-            for nid, px, py, plyr, reach_sq in _pmeta:
-                pts = attach_points.get(nid)
-                if pts is not None and len(pts):
-                    if isinstance(pts, list):
-                        if len(pts) >= 32:
-                            pts = _np.array(pts, dtype=_np.float64)
-                            attach_points[nid] = pts
+            _rs_mask = None
+            try:
+                from grid_router import chip_active_pads_rs as _cap_rs
+            except Exception:
+                _cap_rs = None
+            if _cap_rs is not None:
+                try:
+                    # Key on (id(_pmeta), _rk) and pin _pmeta so any rebuild/invalidation of
+                    # _chip_pad_meta_memo (e.g. swap_pad_nets_in_pcb_data) automatically misses (H1).
+                    _pm_rs_memo = getattr(pcb_data, '_chip_pad_meta_rs_memo', None)
+                    if _pm_rs_memo is None:
+                        _pm_rs_memo = pcb_data._chip_pad_meta_rs_memo = {}
+                    _pm_rs_entry = _pm_rs_memo.get(_rk)
+                    if _pm_rs_entry is not None and _pm_rs_entry[0] is _pmeta:
+                        _pm_rs = _pm_rs_entry[1]
+                    else:
+                        _pm_rs = [
+                            (int(nid), float(px), float(py), float(rsq))
+                            for (nid, px, py, _plyr, rsq) in _pmeta
+                        ]
+                        _pm_rs_memo[_rk] = (_pmeta, _pm_rs)
+                    _rs_mask = _cap_rs(pcb_data.segments, pcb_data.vias, _pm_rs)
+                except (TypeError, ValueError, OverflowError):
+                    _rs_mask = None
+            if _rs_mask is not None:
+                _active_pads = [
+                    (nid, px, py, plyr)
+                    for (nid, px, py, plyr, _rsq), _is_act in zip(_pmeta, _rs_mask)
+                    if _is_act
+                ]
+            else:
+                _chip_nids_memo = getattr(pcb_data, '_chip_nids_memo', None)
+                if _chip_nids_memo is None:
+                    _chip_nids_memo = pcb_data._chip_nids_memo = {}
+                _chip_nids = _chip_nids_memo.get(_rk)
+                if _chip_nids is None:
+                    _chip_nids = _chip_nids_memo[_rk] = frozenset(
+                        pad.net_id for ref in chip_refs for pad in pcb_data.footprints[ref].pads if pad.net_id
+                    )
+                _apm = getattr(pcb_data, '_attach_pts_memo', None)
+                if _apm is None or _apm[0] != _epoch or _apm[2] != _rk:
+                    _raw: dict = {}
+                    for seg in pcb_data.segments:
+                        sn = seg.net_id
+                        if sn in _chip_nids:
+                            lst = _raw.get(sn)
+                            if lst is None:
+                                _raw[sn] = [(seg.start_x, seg.start_y), (seg.end_x, seg.end_y)]
+                            else:
+                                lst.append((seg.start_x, seg.start_y))
+                                lst.append((seg.end_x, seg.end_y))
+                    for via in pcb_data.vias:
+                        vn = via.net_id
+                        if vn in _chip_nids:
+                            lst = _raw.get(vn)
+                            if lst is None:
+                                _raw[vn] = [(via.x, via.y)]
+                            else:
+                                lst.append((via.x, via.y))
+                    _apm = pcb_data._attach_pts_memo = (_epoch, _raw, _rk)
+                attach_points = _apm[1]
+                _active_pads = []
+                for nid, px, py, plyr, reach_sq in _pmeta:
+                    pts = attach_points.get(nid)
+                    if pts is not None and len(pts):
+                        if isinstance(pts, list):
+                            if len(pts) >= 32:
+                                pts = _np.array(pts, dtype=_np.float64)
+                                attach_points[nid] = pts
+                                dx = pts[:, 0] - px
+                                dy = pts[:, 1] - py
+                                if bool((dx * dx + dy * dy <= reach_sq).any()):
+                                    continue
+                            else:
+                                if any((ax - px) * (ax - px) + (ay - py) * (ay - py) <= reach_sq for ax, ay in pts):
+                                    continue
+                        else:
                             dx = pts[:, 0] - px
                             dy = pts[:, 1] - py
                             if bool((dx * dx + dy * dy <= reach_sq).any()):
                                 continue
-                        else:
-                            if any((ax - px) * (ax - px) + (ay - py) * (ay - py) <= reach_sq for ax, ay in pts):
-                                continue
-                    else:
-                        dx = pts[:, 0] - px
-                        dy = pts[:, 1] - py
-                        if bool((dx * dx + dy * dy <= reach_sq).any()):
-                            continue
-                _active_pads.append((nid, px, py, plyr))
+                    _active_pads.append((nid, px, py, plyr))
         pcb_data._chip_active_pads_memo = (_act_key, _active_pads)
 
     return [(px, py, plyr) for (nid, px, py, plyr) in _active_pads if nid in net_id_set]

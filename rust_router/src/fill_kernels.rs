@@ -737,6 +737,240 @@ fn dilate_disc_core(src: &[u8], nx: usize, ny: usize, spans: &[(isize, usize)]) 
     out_bool
 }
 
+/// Bit-exact fused Rust kernel for `plane_fill_model.py:near` (Wave 27A):
+/// Resamples `kept` (on `om` grid) onto padded `(n_x + 2*pad, n_y + 2*pad)` bitpacked
+/// rows, dilates by disc `rad`, crops `[pad..pad+n_x, pad..pad+n_y]`, and masks with
+/// `ring_in` in a single pass with zero intermediate bool arrays or NumPy fancy indexing.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn fill_near_resample_dilate_and_rs<'py>(
+    py: Python<'py>,
+    kept: &Bound<'py, PyAny>,
+    om_x0: f64,
+    om_y0: f64,
+    om_cell: f64,
+    xs0: f64,
+    ys0: f64,
+    step: f64,
+    n_x: usize,
+    n_y: usize,
+    rad: f64,
+    ring_in: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    if !om_x0.is_finite()
+        || !om_y0.is_finite()
+        || !om_cell.is_finite()
+        || om_cell <= 0.0
+        || !xs0.is_finite()
+        || !ys0.is_finite()
+        || !step.is_finite()
+        || step <= 0.0
+        || !rad.is_finite()
+        || !(0.0..=128.0).contains(&rad)
+    {
+        return Err(PyValueError::new_err(
+            "fill_near_resample_dilate_and_rs: invalid non-finite or out-of-range scalar",
+        ));
+    }
+    let spans = disc_row_spans(rad)?;
+    let k_typed = kept
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("kept: expected 2D bool NumPy array"))?;
+    if !is_c_readonly_bool_2d(k_typed.as_untyped()) {
+        return Err(PyValueError::new_err("kept: must be C-contiguous 2D bool array"));
+    }
+    let r_typed = ring_in
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("ring_in: expected 2D bool NumPy array"))?;
+    if !is_c_readonly_bool_2d(r_typed.as_untyped()) {
+        return Err(PyValueError::new_err("ring_in: must be C-contiguous 2D bool array"));
+    }
+    let om_nx = k_typed.shape()[0];
+    let om_ny = k_typed.shape()[1];
+    if r_typed.shape()[0] != n_x || r_typed.shape()[1] != n_y {
+        return Err(PyValueError::new_err("ring_in: shape mismatch with (n_x, n_y)"));
+    }
+    let out_len = n_x
+        .checked_mul(n_y)
+        .ok_or_else(|| PyValueError::new_err("output shape overflow"))?;
+    if out_len == 0 || om_nx == 0 || om_ny == 0 {
+        let arr = Array2::from_shape_vec((n_x, n_y), vec![false; out_len])
+            .map_err(|_| PyValueError::new_err("shape error"))?;
+        return Ok(arr.into_pyarray(py));
+    }
+    let k_len = om_nx
+        .checked_mul(om_ny)
+        .ok_or_else(|| PyValueError::new_err("kept shape overflow"))?;
+    let kept_src =
+        unsafe { std::slice::from_raw_parts((*k_typed.as_array_ptr()).data as *const u8, k_len) };
+    let ring_src =
+        unsafe { std::slice::from_raw_parts((*r_typed.as_array_ptr()).data as *const u8, out_len) };
+
+    let pad = (rad.floor() as usize) + 1;
+    let px = n_x
+        .checked_add(2 * pad)
+        .ok_or_else(|| PyValueError::new_err("px overflow"))?;
+    let py_dim = n_y
+        .checked_add(2 * pad)
+        .ok_or_else(|| PyValueError::new_err("py overflow"))?;
+    let pad_isize = pad as isize;
+    let om_nx_i64 = om_nx as i64;
+    let om_ny_i64 = om_ny as i64;
+
+    // Exact same coordinate mapping as Python:
+    // xp = xs0 + step * np.arange(-pad, n_x + pad)
+    // io = np.floor((xp - om_x0) / om_cell).astype(np.int64)
+    let mut io_map: Vec<i32> = Vec::with_capacity(px);
+    let mut any_vi = false;
+    for r in 0..px {
+        let xp = xs0 + step * ((r as isize - pad_isize) as f64);
+        let f = ((xp - om_x0) / om_cell).floor();
+        if f.is_finite() && f >= 0.0 && f < (om_nx_i64 as f64) {
+            io_map.push(f as i32);
+            any_vi = true;
+        } else {
+            io_map.push(-1);
+        }
+    }
+    let mut jo_map: Vec<i32> = Vec::with_capacity(py_dim);
+    let mut any_vj = false;
+    for c in 0..py_dim {
+        let yp = ys0 + step * ((c as isize - pad_isize) as f64);
+        let f = ((yp - om_y0) / om_cell).floor();
+        if f.is_finite() && f >= 0.0 && f < (om_ny_i64 as f64) {
+            jo_map.push(f as i32);
+            any_vj = true;
+        } else {
+            jo_map.push(-1);
+        }
+    }
+    if !any_vi || !any_vj {
+        let arr = Array2::from_shape_vec((n_x, n_y), vec![false; out_len])
+            .map_err(|_| PyValueError::new_err("shape error"))?;
+        return Ok(arr.into_pyarray(py));
+    }
+
+    // Collect valid jo columns once so packing each row skips out-of-bounds columns
+    let valid_cols: Vec<(usize, usize)> = jo_map
+        .iter()
+        .enumerate()
+        .filter_map(|(c, &jv)| if jv >= 0 { Some((c, jv as usize)) } else { None })
+        .collect();
+
+    let n_words = py_dim
+        .checked_add(63)
+        .ok_or_else(|| PyValueError::new_err("n_words overflow"))?
+        >> 6;
+    let rem_bits = py_dim & 63;
+    let tail_mask: u64 = if rem_bits == 0 {
+        u64::MAX
+    } else {
+        (1u64 << rem_bits) - 1
+    };
+    let packed_len = px
+        .checked_mul(n_words)
+        .ok_or_else(|| PyValueError::new_err("packed_len overflow"))?;
+    let mut packed = vec![0u64; packed_len];
+    let mut prev_iv: i32 = -2;
+    let mut prev_r: usize = 0;
+    for r in 0..px {
+        let iv = io_map[r];
+        if iv < 0 {
+            continue;
+        }
+        if iv == prev_iv {
+            // Identical source row (happens 50% of the time on fine core grids!)
+            let (left, right) = packed.split_at_mut(r * n_words);
+            right[..n_words].copy_from_slice(&left[prev_r * n_words..(prev_r + 1) * n_words]);
+            continue;
+        }
+        let src_row = &kept_src[(iv as usize) * om_ny..(iv as usize + 1) * om_ny];
+        let p_row = &mut packed[r * n_words..(r + 1) * n_words];
+        for &(c, jc) in &valid_cols {
+            if src_row[jc] != 0 {
+                p_row[c >> 6] |= 1u64 << (c & 63);
+            }
+        }
+        prev_iv = iv;
+        prev_r = r;
+    }
+
+    // Group disc row spans by half-width (same exact decomposition as dilate_disc_core),
+    // writing ONLY into the cropped [pad .. pad + n_x] output rows!
+    let out_packed_len = n_x
+        .checked_mul(n_words)
+        .ok_or_else(|| PyValueError::new_err("out_packed_len overflow"))?;
+    let mut out_packed = vec![0u64; out_packed_len];
+    // Copy center identity (di = 0, dj = 0) first
+    for i in 0..n_x {
+        let src_r = i + pad;
+        out_packed[i * n_words..(i + 1) * n_words]
+            .copy_from_slice(&packed[src_r * n_words..(src_r + 1) * n_words]);
+    }
+    if !spans.is_empty() {
+        let mut distinct_hws: Vec<(usize, Vec<isize>)> = Vec::new();
+        for &(di, hw) in &spans {
+            if let Some(entry) = distinct_hws.iter_mut().find(|(h, _)| *h == hw) {
+                entry.1.push(di);
+            } else {
+                distinct_hws.push((hw, vec![di]));
+            }
+        }
+        let mut tmp_row = vec![0u64; n_words];
+        for (hw, dis) in &distinct_hws {
+            for r in 0..px {
+                let s_row = &packed[r * n_words..(r + 1) * n_words];
+                // Skip completely empty rows in O(n_words) without smearing
+                if s_row.iter().all(|&w| w == 0) {
+                    continue;
+                }
+                // Check if ANY target row d_r = r - di lands in [pad .. pad + n_x)
+                let mut any_dst = false;
+                for &di in dis {
+                    let d_r = r as isize - di;
+                    if d_r >= pad_isize && (d_r - pad_isize) < (n_x as isize) {
+                        any_dst = true;
+                        break;
+                    }
+                }
+                if !any_dst {
+                    continue;
+                }
+                smear_row_u64(s_row, &mut tmp_row, *hw, tail_mask);
+                for &di in dis {
+                    let d_r = r as isize - di;
+                    if d_r >= pad_isize && (d_r - pad_isize) < (n_x as isize) {
+                        let oi = (d_r - pad_isize) as usize;
+                        let d_row = &mut out_packed[oi * n_words..(oi + 1) * n_words];
+                        for w in 0..n_words {
+                            d_row[w] |= tmp_row[w];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Unpack cropped [pad .. pad + n_y] bits directly masked with ring_in
+    let mut out_bool = vec![false; out_len];
+    for i in 0..n_x {
+        let p_row = &out_packed[i * n_words..(i + 1) * n_words];
+        let r_row = &ring_src[i * n_y..(i + 1) * n_y];
+        let d_row = &mut out_bool[i * n_y..(i + 1) * n_y];
+        for j in 0..n_y {
+            if r_row[j] != 0 {
+                let c = j + pad;
+                if ((p_row[c >> 6] >> (c & 63)) & 1) != 0 {
+                    d_row[j] = true;
+                }
+            }
+        }
+    }
+    let arr = Array2::from_shape_vec((n_x, n_y), out_bool)
+        .map_err(|_| PyValueError::new_err("shape error"))?;
+    Ok(arr.into_pyarray(py))
+}
+
 /// Bit-exact Rust replacement for `plane_fill_model._dilate_disc`.
 #[pyfunction]
 pub fn fill_dilate_disc<'py>(

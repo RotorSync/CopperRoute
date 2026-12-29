@@ -14209,7 +14209,7 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
     for _attr in (
         '_foreign_pad_arr_cache',
         '_board_pad_bounds_meta',
-        '_chip_pad_meta_memo',
+        '_chip_pad_meta_memo', '_chip_pad_meta_rs_memo',
         '_chip_active_pads_memo',
         '_chip_nids_memo',
         '_moat_pad_grid_cache',

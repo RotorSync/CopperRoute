@@ -55,6 +55,7 @@ try:
         fill_carve_segments as _rust_fill_carve_segments,
         fill_and_fine as _rust_fill_and_fine,
         fill_dilate_disc as _rust_fill_dilate_disc,
+        fill_near_resample_dilate_and_rs as _rust_fill_near_resample,
         fill_spread_labels as _rust_fill_spread_labels,
         fill_label_components as _rust_fill_label_components,
         fill_find_round_pinch_bridges as _rust_fill_find_round_pinch_bridges,
@@ -63,6 +64,7 @@ except ImportError:
     _rust_fill_carve_segments = None
     _rust_fill_and_fine = None
     _rust_fill_dilate_disc = None
+    _rust_fill_near_resample = None
     _rust_fill_spread_labels = None
     _rust_fill_label_components = None
     _rust_fill_find_round_pinch_bridges = None
@@ -1372,8 +1374,26 @@ class ZoneFillModel:
                 if kept is None:
                     return ring_in
                 rad = (R + om.cell / 2.0) / step
-                pad = int(math.floor(rad)) + 1
                 n_x, n_y = len(xs_), len(ys_)
+                if (_rust_fill_near_resample is not None
+                        and n_x > 0 and n_y > 0
+                        and math.isfinite(rad) and 0.0 <= rad <= 128.0
+                        and math.isfinite(om.x0) and math.isfinite(om.y0)
+                        and math.isfinite(om.cell) and om.cell > 0.0
+                        and math.isfinite(step) and step > 0.0
+                        and math.isfinite(float(xs_[0])) and math.isfinite(float(ys_[0]))
+                        and getattr(kept, 'ndim', 0) == 2
+                        and kept.shape == (om.nx, om.ny)
+                        and getattr(ring_in, 'ndim', 0) == 2
+                        and ring_in.shape == (n_x, n_y)):
+                    return _rust_fill_near_resample(
+                        np.ascontiguousarray(kept, dtype=np.bool_),
+                        float(om.x0), float(om.y0), float(om.cell),
+                        float(xs_[0]), float(ys_[0]), float(step),
+                        int(n_x), int(n_y), float(rad),
+                        np.ascontiguousarray(ring_in, dtype=np.bool_),
+                    )
+                pad = int(math.floor(rad)) + 1
                 xp = xs_[0] + step * np.arange(-pad, n_x + pad)
                 yp = ys_[0] + step * np.arange(-pad, n_y + pad)
                 io = np.floor((xp - om.x0) / om.cell).astype(np.int64)

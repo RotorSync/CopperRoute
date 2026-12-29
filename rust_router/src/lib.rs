@@ -4034,6 +4034,212 @@ fn filter_copper_in_box_rs(
     Ok(Some((o_seg_idxs, o_via_idxs, own_via_idxs)))
 }
 
+/// Fast single-pass Rust kernel for `net_queries.get_chip_pad_positions` (Wave 27B).
+///
+/// Replaces building `_attach_pts_memo` dicts + NumPy arrays on every `_copper_epoch` bump.
+/// Given `(segs, vias, pads_meta)` where `pads_meta` is `[(net_id, px, py, reach_sq), ...]`,
+/// scans `segs` and `vias` once in C-API (only inspecting items whose net still has an
+/// un-retired chip pad!) and returns a `Vec<bool>` active mask (`true` = pad not yet
+/// escaped/retired), or `None` on non-exact-list / non-numeric attrs for clean fallback.
+#[pyfunction]
+fn chip_active_pads_rs(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+    pads_meta: Vec<(i64, f64, f64, f64)>,
+) -> PyResult<Option<Vec<bool>>> {
+    if unsafe {
+        pyo3::ffi::PyList_CheckExact(segs.as_ptr()) == 0
+            || pyo3::ffi::PyList_CheckExact(vias.as_ptr()) == 0
+    } {
+        return Ok(None);
+    }
+    let n_pads = pads_meta.len();
+    let mut active = vec![true; n_pads];
+    if n_pads == 0 {
+        return Ok(Some(active));
+    }
+    let mut by_net: rustc_hash::FxHashMap<i64, Vec<usize>> = rustc_hash::FxHashMap::default();
+    let mut rem_by_net: rustc_hash::FxHashMap<i64, usize> = rustc_hash::FxHashMap::default();
+    let mut total_rem = 0usize;
+    for (idx, &(nid, px, py, rsq)) in pads_meta.iter().enumerate() {
+        if !px.is_finite() || !py.is_finite() || !rsq.is_finite() {
+            return Ok(None);
+        }
+        if nid == 0 {
+            continue;
+        }
+        by_net.entry(nid).or_default().push(idx);
+        *rem_by_net.entry(nid).or_insert(0) += 1;
+        total_rem += 1;
+    }
+    if total_rem == 0 {
+        return Ok(Some(active));
+    }
+
+    #[inline]
+    unsafe fn get_i64_cap(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<i64>> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let mut ov: std::os::raw::c_int = 0;
+            let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut ov);
+            pyo3::ffi::Py_DECREF(v);
+            if ov == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+                return Ok(Some(iv));
+            }
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        pyo3::ffi::Py_DECREF(v);
+        Ok(None)
+    }
+
+    #[inline]
+    unsafe fn get_f64_cap(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<f64>> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        let res = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::Py_DECREF(v);
+                return Err(PyErr::fetch(py));
+            }
+            if f.is_finite() { Some(f) } else { None }
+        } else if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyLong_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                None
+            } else if f.is_finite() {
+                Some(f)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        pyo3::ffi::Py_DECREF(v);
+        Ok(res)
+    }
+
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+
+    let slp = segs.as_ptr();
+    unsafe {
+        let n = pyo3::ffi::PyList_Size(slp);
+        for i in 0..n {
+            if total_rem == 0 {
+                break;
+            }
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(slp, i) else {
+                if !pyo3::ffi::PyErr_Occurred().is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                return Ok(None);
+            };
+            let p = item_ref.as_ptr();
+            let Some(nid) = get_i64_cap(py, p, k_nid)? else { return Ok(None); };
+            let Some(rem) = rem_by_net.get_mut(&nid) else {
+                continue;
+            };
+            if *rem == 0 {
+                continue;
+            }
+            let Some(sx) = get_f64_cap(py, p, k_sx)? else { return Ok(None); };
+            let Some(sy) = get_f64_cap(py, p, k_sy)? else { return Ok(None); };
+            let Some(ex) = get_f64_cap(py, p, k_ex)? else { return Ok(None); };
+            let Some(ey) = get_f64_cap(py, p, k_ey)? else { return Ok(None); };
+            let pidxs = &by_net[&nid];
+            for &pi in pidxs {
+                if !active[pi] {
+                    continue;
+                }
+                let (_, px, py_c, rsq) = pads_meta[pi];
+                let dx1 = sx - px;
+                let dy1 = sy - py_c;
+                let dx2 = ex - px;
+                let dy2 = ey - py_c;
+                if dx1 * dx1 + dy1 * dy1 <= rsq || dx2 * dx2 + dy2 * dy2 <= rsq {
+                    active[pi] = false;
+                    *rem -= 1;
+                    total_rem -= 1;
+                }
+            }
+        }
+    }
+
+    if total_rem > 0 {
+        let vlp = vias.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(vlp);
+            for i in 0..n {
+                if total_rem == 0 {
+                    break;
+                }
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(vlp, i) else {
+                    if !pyo3::ffi::PyErr_Occurred().is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    return Ok(None);
+                };
+                let p = item_ref.as_ptr();
+                let Some(nid) = get_i64_cap(py, p, k_nid)? else { return Ok(None); };
+                let Some(rem) = rem_by_net.get_mut(&nid) else {
+                    continue;
+                };
+                if *rem == 0 {
+                    continue;
+                }
+                let Some(vx) = get_f64_cap(py, p, k_x)? else { return Ok(None); };
+                let Some(vy) = get_f64_cap(py, p, k_y)? else { return Ok(None); };
+                let pidxs = &by_net[&nid];
+                for &pi in pidxs {
+                    if !active[pi] {
+                        continue;
+                    }
+                    let (_, px, py_c, rsq) = pads_meta[pi];
+                    let dx = vx - px;
+                    let dy = vy - py_c;
+                    if dx * dx + dy * dy <= rsq {
+                        active[pi] = false;
+                        *rem -= 1;
+                        total_rem -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(active))
+}
+
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -4056,6 +4262,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_window_value_digest, m)?)?;
     m.add_function(wrap_pyfunction!(scan_ref_slot_delta_rs, m)?)?;
     m.add_function(wrap_pyfunction!(filter_copper_in_box_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(chip_active_pads_rs, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::cleanup_cyclomatic, m)?)?;
@@ -4107,6 +4314,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fill_kernels::fill_carve_segments, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_and_fine, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_near_resample_dilate_and_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_spread_labels, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_label_components, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_find_round_pinch_bridges, m)?)?;

@@ -896,6 +896,166 @@ def _call(node, a, b, layer, ctx=None):
     raise Unsupported(f"predicate {fn}()")
 
 
+def _compile_condition(node):
+    """Compile a KiCad DRU condition AST into a fast specialized Python closure
+    with 100% exact parity to `_eval` (eliminates recursive AST dispatch and
+    per-call NetClass string building/splitting)."""
+    op = node[0]
+    if op == 'or':
+        f1 = _compile_condition(node[1])
+        f2 = _compile_condition(node[2])
+        return lambda a, b, layer, ctx: f1(a, b, layer, ctx) or f2(a, b, layer, ctx)
+    if op == 'and':
+        f1 = _compile_condition(node[1])
+        f2 = _compile_condition(node[2])
+        return lambda a, b, layer, ctx: f1(a, b, layer, ctx) and f2(a, b, layer, ctx)
+    if op == 'not':
+        f1 = _compile_condition(node[1])
+        return lambda a, b, layer, ctx: not f1(a, b, layer, ctx)
+    if op == 'coupled':
+        return lambda a, b, layer, ctx: _is_coupled(a, b, ctx)
+    if op == 'area':
+        which = node[1]
+        area_name = node[3]
+        if which == 'A':
+            return lambda a, b, layer, ctx: a is not None and area_name in a.areas
+        if which == 'B':
+            return lambda a, b, layer, ctx: b is not None and area_name in b.areas
+        return lambda a, b, layer, ctx: False
+    if op == 'call':
+        _, which, fn, args = node
+        if which in ('A', 'B') and args:
+            arg0 = args[0]
+            if fn == 'hasnetclass':
+                if which == 'A':
+                    return lambda a, b, layer, ctx: a is not None and (arg0 in a.netclasses or arg0 == a.effective_class)
+                return lambda a, b, layer, ctx: b is not None and (arg0 in b.netclasses or arg0 == b.effective_class)
+            if fn == 'hasexactnetclass':
+                if which == 'A':
+                    return lambda a, b, layer, ctx: a is not None and arg0 == a.effective_class
+                return lambda a, b, layer, ctx: b is not None and arg0 == b.effective_class
+            if fn in ('onlayer', 'existsonlayer'):
+                if which == 'A':
+                    return lambda a, b, layer, ctx: a is not None and (arg0 in a.layers or (layer is not None and arg0 == layer and not a.layers))
+                return lambda a, b, layer, ctx: b is not None and (arg0 in b.layers or (layer is not None and arg0 == layer and not b.layers))
+            if fn == 'memberofgroup':
+                if which == 'A':
+                    return lambda a, b, layer, ctx: a is not None and arg0 in a.groups
+                return lambda a, b, layer, ctx: b is not None and arg0 in b.groups
+        if which in ('A', 'B') and fn == 'isplated':
+            if which == 'A':
+                return lambda a, b, layer, ctx: a is not None and bool(a.plated)
+            return lambda a, b, layer, ctx: b is not None and bool(b.plated)
+        if which in ('A', 'B') and fn == 'ismicrovia':
+            if which == 'A':
+                return lambda a, b, layer, ctx: a is not None and a.type == 'via' and a.via_type == 'micro'
+            return lambda a, b, layer, ctx: b is not None and b.type == 'via' and b.via_type == 'micro'
+        if which in ('A', 'B') and fn == 'isblindburiedvia':
+            if which == 'A':
+                return lambda a, b, layer, ctx: a is not None and a.type == 'via' and a.via_type == 'blind_buried'
+            return lambda a, b, layer, ctx: b is not None and b.type == 'via' and b.via_type == 'blind_buried'
+    if op == 'cmp':
+        _, cop, lhs, rhs = node
+        if cop in ('==', '!='):
+            want_eq = (cop == '==')
+            if lhs[0] == 'prop' and rhs[0] == 'lit' and isinstance(rhs[1], str):
+                which, prop = lhs[1], lhs[2]
+                rv = rhs[1]
+                if which in ('A', 'B'):
+                    is_a = (which == 'A')
+                    if prop == 'netclass':
+                        # Exact parity with `_value(netclass)` + `_cmp_strings(netclass)`
+                        # including comma-containing class names and `NetClass == ''` (M1),
+                        # while keeping the zero-allocation fast path for normal names.
+                        _rv_has_comma = (',' in rv)
+                        def _cmp_nc(a, b, layer, ctx, _is_a=is_a, _rv=rv, _eq=want_eq, _rc=_rv_has_comma):
+                            it = a if _is_a else b
+                            if it is None:
+                                return not _eq
+                            ec = it.effective_class
+                            ncs = it.netclasses
+                            if not _rc and _rv:
+                                if ec == _rv or _rv in ncs:
+                                    return _eq
+                                # Fast negative exit when no class name contains a comma
+                                if (not isinstance(ec, str) or ',' not in ec) and all(
+                                    (not isinstance(n, str) or ',' not in n) for n in ncs
+                                ):
+                                    return not _eq
+                            names = [ec] + sorted(ncs - {ec})
+                            lv = ','.join(n for n in names if n)
+                            hit = (lv == _rv or _rv in lv.split(','))
+                            return hit if _eq else not hit
+                        return _cmp_nc
+                    if prop == 'type':
+                        rv_norm = _norm_type(rv)
+                        def _cmp_type(a, b, layer, ctx, _is_a=is_a, _rv=rv, _rn=rv_norm, _eq=want_eq):
+                            it = a if _is_a else b
+                            if it is None:
+                                return not _eq
+                            lv = it.type
+                            hit = (_norm_type(lv) == _rn) if isinstance(lv, str) else (lv == _rv)
+                            return hit if _eq else not hit
+                        return _cmp_type
+                    if prop == 'pad_type':
+                        rv_norm = _norm_type(rv)
+                        def _cmp_ptype(a, b, layer, ctx, _is_a=is_a, _rv=rv, _rn=rv_norm, _eq=want_eq):
+                            it = a if _is_a else b
+                            if it is None:
+                                return not _eq
+                            lv = it.pad_type or ''
+                            hit = (_norm_type(lv) == _rn) if isinstance(lv, str) else (lv == _rv)
+                            return hit if _eq else not hit
+                        return _cmp_ptype
+                    if prop == 'via_type':
+                        rv_norm = _norm_type(rv)
+                        def _cmp_vtype(a, b, layer, ctx, _is_a=is_a, _rv=rv, _rn=rv_norm, _eq=want_eq):
+                            it = a if _is_a else b
+                            if it is None:
+                                return not _eq
+                            lv = it.via_type or ''
+                            hit = (_norm_type(lv) == _rn) if isinstance(lv, str) else (lv == _rv)
+                            return hit if _eq else not hit
+                        return _cmp_vtype
+                    if prop == 'netname':
+                        has_wc = ('*' in rv or '?' in rv)
+                        if has_wc:
+                            def _cmp_nn_wc(a, b, layer, ctx, _is_a=is_a, _rv=rv, _eq=want_eq):
+                                it = a if _is_a else b
+                                if it is None:
+                                    return not _eq
+                                lv = it.net_name
+                                hit = _wx_matches(_rv, lv) if isinstance(lv, str) else (lv == _rv)
+                                return hit if _eq else not hit
+                            return _cmp_nn_wc
+                        else:
+                            if is_a:
+                                return lambda a, b, layer, ctx: (a is not None and a.net_name == rv) if want_eq else not (a is not None and a.net_name == rv)
+                            return lambda a, b, layer, ctx: (b is not None and b.net_name == rv) if want_eq else not (b is not None and b.net_name == rv)
+            if (lhs[0] == 'prop' and rhs[0] == 'prop'
+                    and lhs[2] == 'net' and rhs[2] == 'net'
+                    and lhs[1] in ('A', 'B') and rhs[1] in ('A', 'B')):
+                if lhs[1] == rhs[1]:
+                    return lambda a, b, layer, ctx: want_eq
+                return lambda a, b, layer, ctx: ((a is not None and b is not None and a.net_id == b.net_id) or (a is None and b is None)) if want_eq else not ((a is not None and b is not None and a.net_id == b.net_id) or (a is None and b is None))
+    return lambda a, b, layer, ctx: _eval(node, a, b, layer, ctx)
+
+
+def _get_compiled_cond(rule: Rule):
+    cached = getattr(rule, '_compiled_cond', None)
+    cond = rule.condition
+    if cached is not None and cached[0] is cond:
+        return cached[1]
+    if cond is None:
+        return None
+    fn = _compile_condition(cond)
+    try:
+        object.__setattr__(rule, '_compiled_cond', (cond, fn))
+    except Exception:
+        pass
+    return fn
+
+
 def _rule_matches(rule: Rule, a: RuleItem, b: Optional[RuleItem],
                   layer: Optional[str], copper_layers: Sequence[str],
                   ctx=None) -> bool:
@@ -907,11 +1067,17 @@ def _rule_matches(rule: Rule, a: RuleItem, b: Optional[RuleItem],
             return False
     if rule.condition is None:
         return True
+    fn = _get_compiled_cond(rule)
     # KiCad's DRC_RULE_CONDITION::EvaluateFor: "Conditions are commutative" --
     # a two-item condition that fails as (A, B) is tried again as (B, A).
-    for x, y in ((a, b), (b, a)) if b is not None else ((a, b),):
+    try:
+        if fn(a, b, layer, ctx):
+            return True
+    except Unsupported:
+        pass
+    if b is not None:
         try:
-            if _eval(rule.condition, x, y, layer, ctx):
+            if fn(b, a, layer, ctx):
                 return True
         except Unsupported:
             pass
@@ -1123,6 +1289,7 @@ class DesignRules:
             self.classes['Default'] = {'priority': _DEFAULT_PRIORITY}
         self.classes['Default'].setdefault('priority', _DEFAULT_PRIORITY)
         self._cache.clear()
+        self._rules_by_kind_cache = None
         self._effective.clear()
 
     # ---------------- net-class aggregate ----------------
@@ -1279,11 +1446,43 @@ class DesignRules:
         min_from_rule = False
         min_rule = None
         ctx = (kind, self._net_name_set())
-        for rule in self.rules:
-            if rule.unsupported or kind not in rule.constraints:
-                continue
-            if not _rule_matches(rule, a, b, layer, self.copper_layers, ctx):
-                continue
+        _rbk = getattr(self, '_rules_by_kind_cache', None)
+        _r_sig = (
+            tuple((id(_r), _r.unsupported, _r.layer_clause, tuple(_r.constraints.keys()), id(_r.condition))
+                  for _r in self.rules),
+            tuple(self.copper_layers),
+        )
+        if _rbk is None or _rbk[0] != _r_sig:
+            _by_k = {}
+            for _r in self.rules:
+                if _r.unsupported:
+                    continue
+                _rlay = _r.layers_for(self.copper_layers)
+                _rfn = _get_compiled_cond(_r) if _r.condition is not None else None
+                for _ck in _r.constraints:
+                    _by_k.setdefault(_ck, []).append((_r, _rlay, _rfn))
+            _rbk = (_r_sig, _by_k)
+            try:
+                self._rules_by_kind_cache = _rbk
+            except Exception:
+                pass
+        for rule, _rlay, _rfn in _rbk[1].get(kind, ()):
+            if _rlay is not None:
+                if layer is None or layer not in _rlay:
+                    continue
+            if _rfn is not None:
+                _matched = False
+                try:
+                    _matched = bool(_rfn(a, b, layer, ctx))
+                except Unsupported:
+                    pass
+                if not _matched and b is not None:
+                    try:
+                        _matched = bool(_rfn(b, a, layer, ctx))
+                    except Unsupported:
+                        pass
+                if not _matched:
+                    continue
             spec = rule.constraints[kind]
             if kind == 'disallow':
                 disallow |= set(spec.get('disallow', ()))
