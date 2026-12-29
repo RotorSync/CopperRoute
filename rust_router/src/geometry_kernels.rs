@@ -459,11 +459,13 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
     } else {
         (b.gx_min, b.gx_max, i32::MIN, i32::MAX)
     };
+    let y_bound_lo = b.gy_min.max(clip_y_lo as i64);
+    let y_bound_hi = b.gy_max.min(clip_y_hi as i64);
+    if y_bound_lo > y_bound_hi {
+        return Ok(());
+    }
     let inv_step = 1.0 / grid_step;
-    // Cover the ACTUAL squared predicate `ddx^2 + ddy^2 < (margin - tie_eps)^2`
-    // even when `tie_eps > margin` (negative m_eff -> positive m_eff_sq).
-    let m_base = margin.abs().max((margin - tie_eps).abs());
-    let m = m_base * (1.0 + 1e-9) + 1e-12;
+    let m_eff_sq = b.m_eff_sq;
     let coord_scale = x1
         .abs()
         .max(y1.abs())
@@ -471,31 +473,183 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
         .max(y2.abs())
         .max(grid_step.abs())
         .max(1.0);
+
+    // Wave 44A Fast Path 1: Horizontal segment or zero-length point (b.dy == 0.0).
+    // Here `t` and `ddx` depend ONLY on `cx`, and `(cy - y1)^2` is provably
+    // unimodal in IEEE-754 `gy`, so each column is a single exact interval with
+    // O(1) prev-column reuse across interior columns (zero sqrt/scan per column).
+    if b.dy == 0.0 {
+        let mut prev_ddx2 = f64::NAN;
+        let mut prev_span: Option<(i32, i32)> = None;
+        let has_len = b.l2 > 0.0;
+        let y_b_lo_f = y_bound_lo as f64;
+        let y_b_hi_f = y_bound_hi as f64;
+        for gx in gx_start..=gx_end {
+            let cx = (gx as f64) * grid_step;
+            let ddx = if has_len {
+                let mut t = ((cx - x1) * b.dx) / b.l2;
+                if t < 0.0 {
+                    t = 0.0;
+                } else if t > 1.0 {
+                    t = 1.0;
+                }
+                cx - (x1 + t * b.dx)
+            } else {
+                cx - x1
+            };
+            let ddx2 = ddx * ddx;
+            if !(ddx2 < m_eff_sq) {
+                continue;
+            }
+            if ddx2 == prev_ddx2 {
+                if let Some((plo, phi)) = prev_span {
+                    emit(gx as i32, plo, phi);
+                }
+                continue;
+            }
+            let h = (m_eff_sq - ddx2).sqrt();
+            let lo_raw = ((y1 - h) * inv_step).floor() - 1.0;
+            let hi_raw = ((y1 + h) * inv_step).ceil() + 1.0;
+            if hi_raw < y_b_lo_f || lo_raw > y_b_hi_f {
+                prev_ddx2 = ddx2;
+                prev_span = None;
+                continue;
+            }
+            let mut lo = lo_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
+            let mut hi = hi_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
+            while lo <= hi {
+                let ddy = (lo as f64) * grid_step - y1;
+                if ddx2 + ddy * ddy < m_eff_sq {
+                    break;
+                }
+                lo += 1;
+            }
+            if lo > hi {
+                prev_ddx2 = ddx2;
+                prev_span = None;
+                continue;
+            }
+            while hi >= lo {
+                let ddy = (hi as f64) * grid_step - y1;
+                if ddx2 + ddy * ddy < m_eff_sq {
+                    break;
+                }
+                hi -= 1;
+            }
+            while lo > y_bound_lo {
+                let ddy = ((lo - 1) as f64) * grid_step - y1;
+                if ddx2 + ddy * ddy < m_eff_sq {
+                    lo -= 1;
+                } else {
+                    break;
+                }
+            }
+            while hi < y_bound_hi {
+                let ddy = ((hi + 1) as f64) * grid_step - y1;
+                if ddx2 + ddy * ddy < m_eff_sq {
+                    hi += 1;
+                } else {
+                    break;
+                }
+            }
+            prev_ddx2 = ddx2;
+            if lo <= hi {
+                prev_span = Some((lo as i32, hi as i32));
+                emit(gx as i32, lo as i32, hi as i32);
+            } else {
+                prev_span = None;
+            }
+        }
+        return Ok(());
+    }
+
+    let grazing_eps = 1e-6 * coord_scale;
+    let grazing_sq = grazing_eps * grazing_eps + 1e-12 * m_eff_sq;
+    let y_b_lo_f = y_bound_lo as f64;
+    let y_b_hi_f = y_bound_hi as f64;
+
+    // Wave 44A Fast Path 2: Exact vertical segment (b.dx == 0.0, b.dy != 0.0).
+    // `ddx = cx - x1` is constant across the column; only sub-ULP grazing columns
+    // (`m_eff_sq - ddx^2 <= grazing_sq`) fall back to a per-cell run scan.
+    if b.dx == 0.0 {
+        let seg_y_lo = y1.min(y2);
+        let seg_y_hi = y1.max(y2);
+        for gx in gx_start..=gx_end {
+            let cx = (gx as f64) * grid_step;
+            let ddx = cx - x1;
+            let ddx2 = ddx * ddx;
+            let rem = m_eff_sq - ddx2;
+            if !(rem > 0.0) {
+                continue;
+            }
+            let h = rem.sqrt();
+            let lo_raw = ((seg_y_lo - h) * inv_step).floor() - 1.0;
+            let hi_raw = ((seg_y_hi + h) * inv_step).ceil() + 1.0;
+            if hi_raw < y_b_lo_f || lo_raw > y_b_hi_f {
+                continue;
+            }
+            let mut lo = lo_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
+            let mut hi = hi_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
+            if rem <= grazing_sq || (hi - lo) <= 4 {
+                let mut cur_lo: Option<i64> = None;
+                for gy in lo..=hi {
+                    if capsule_contains(&b, x1, y1, cx, (gy as f64) * grid_step) {
+                        if cur_lo.is_none() {
+                            cur_lo = Some(gy);
+                        }
+                    } else if let Some(run_lo) = cur_lo.take() {
+                        emit(gx as i32, run_lo as i32, (gy - 1) as i32);
+                    }
+                }
+                if let Some(run_lo) = cur_lo {
+                    emit(gx as i32, run_lo as i32, hi as i32);
+                }
+                continue;
+            }
+            while lo <= hi && !capsule_contains(&b, x1, y1, cx, (lo as f64) * grid_step) {
+                lo += 1;
+            }
+            if lo > hi {
+                continue;
+            }
+            while hi >= lo && !capsule_contains(&b, x1, y1, cx, (hi as f64) * grid_step) {
+                hi -= 1;
+            }
+            while lo > y_bound_lo && capsule_contains(&b, x1, y1, cx, ((lo - 1) as f64) * grid_step) {
+                lo -= 1;
+            }
+            while hi < y_bound_hi && capsule_contains(&b, x1, y1, cx, ((hi + 1) as f64) * grid_step) {
+                hi += 1;
+            }
+            if lo <= hi {
+                emit(gx as i32, lo as i32, hi as i32);
+            }
+        }
+        return Ok(());
+    }
+
+    // General / 45° diagonal segment (b.dx != 0.0 && b.dy != 0.0).
+    // Cover the ACTUAL squared predicate `ddx^2 + ddy^2 < (margin - tie_eps)^2`
+    // even when `tie_eps > margin` (negative m_eff -> positive m_eff_sq).
+    let m_base = margin.abs().max((margin - tie_eps).abs());
+    let m = m_base * (1.0 + 1e-9) + 1e-12;
     let m_eff_abs = (margin - tie_eps).abs();
-    let grazing_eps = 1e-8 * coord_scale;
-    let grazing_sq = grazing_eps * grazing_eps;
     let use_exact_runs_all = m_eff_abs <= 1e-6 * coord_scale;
     let seg_x_lo = x1.min(x2);
     let seg_x_hi = x1.max(x2);
     let m_sq = m * m;
     let abs_dx = b.dx.abs();
     let seg_len = b.l2.sqrt();
-    let use_slope = abs_dx > 1e-9;
-    let slope = if use_slope { b.dy / b.dx } else { 0.0 };
+    let use_slope = abs_dx > 1e-9 && abs_dx >= 1e-6 * coord_scale;
+    let inv_dx = if use_slope { 1.0 / b.dx } else { 0.0 };
+    let slope = if use_slope { b.dy * inv_dx } else { 0.0 };
     let line_half = if use_slope { m * seg_len / abs_dx } else { 0.0 };
     let slope_ok = use_slope && slope.is_finite() && line_half.is_finite();
-    let xmin_seg = x1.min(x2) - m;
-    let xmax_seg = x1.max(x2) + m;
-    let ymin_seg = y1.min(y2) - m;
-    let ymax_seg = y1.max(y2) + m;
+    let xmin_seg = seg_x_lo - m - grazing_eps;
+    let xmax_seg = seg_x_hi + m + grazing_eps;
+    let ymin_seg = y1.min(y2) - m - grazing_eps;
+    let ymax_seg = y1.max(y2) + m + grazing_eps;
 
-    let mut emit_clipped = |gx: i32, lo: i32, hi: i32| {
-        let c_lo = lo.max(clip_y_lo);
-        let c_hi = hi.min(clip_y_hi);
-        if c_lo <= c_hi {
-            emit(gx, c_lo, c_hi);
-        }
-    };
     for gx in gx_start..=gx_end {
         let cx = (gx as f64) * grid_step;
         let mut cy_lo = f64::INFINITY;
@@ -519,7 +673,6 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
         }
         // Segment interior slab contribution
         if slope_ok {
-            let inv_dx = 1.0 / b.dx;
             let ta_raw = (cx - m - x1) * inv_dx;
             let tb_raw = (cx + m - x1) * inv_dx;
             let t0 = ta_raw.min(tb_raw).max(0.0);
@@ -530,7 +683,7 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
                 let slab_lo = ya.min(yb) - m;
                 let slab_hi = ya.max(yb) + m;
                 let cy_mid = y1 + (cx - x1) * slope;
-                let fp_pad = (cy_mid.abs() + line_half.abs() + slab_lo.abs() + slab_hi.abs()) * 1e-9 + 1e-9;
+                let fp_pad = (coord_scale * slope.abs() + cy_mid.abs() + line_half.abs() + slab_lo.abs() + slab_hi.abs()) * 1e-9 + 1e-9;
                 let inter_lo = slab_lo.max(cy_mid - line_half - fp_pad);
                 let inter_hi = slab_hi.min(cy_mid + line_half + fp_pad);
                 if inter_lo <= inter_hi {
@@ -539,8 +692,6 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
                 }
             }
         } else if cx >= xmin_seg && cx <= xmax_seg {
-            // Near-vertical segment (including steep tiny-dx segments passing through cx):
-            // conservatively bracket the full segment Y span.
             cy_lo = cy_lo.min(ymin_seg);
             cy_hi = cy_hi.max(ymax_seg);
         }
@@ -548,10 +699,13 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
         if !(cy_lo <= cy_hi) {
             continue;
         }
-        let lo_f = ((cy_lo * inv_step).floor() - 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
-        let hi_f = ((cy_hi * inv_step).ceil() + 2.0).clamp(b.gy_min as f64, b.gy_max as f64);
-        let mut lo = lo_f as i64;
-        let mut hi = hi_f as i64;
+        let lo_raw = (cy_lo * inv_step).floor() - 2.0;
+        let hi_raw = (cy_hi * inv_step).ceil() + 2.0;
+        if hi_raw < y_b_lo_f || lo_raw > y_b_hi_f {
+            continue;
+        }
+        let mut lo = lo_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
+        let mut hi = hi_raw.clamp(y_b_lo_f, y_b_hi_f) as i64;
         let dx_col = if cx < seg_x_lo {
             seg_x_lo - cx
         } else if cx > seg_x_hi {
@@ -559,13 +713,19 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
         } else {
             0.0
         };
-        let is_grazing_col = use_exact_runs_all
+        let is_grazing_col = !slope_ok
+            || use_exact_runs_all
             || dx_col >= m_eff_abs - grazing_eps
-            || (b.m_eff_sq - dx_col * dx_col) <= grazing_sq
-            || (hi - lo) <= 64;
+            || (m_eff_sq - dx_col * dx_col) <= grazing_sq
+            || (hi - lo) <= 4;
         if is_grazing_col {
-            // Sub-ULP margin: FP rounding in `cx - (x1 + t*dx)` can leave interior
-            // cells false while endpoints pass, so emit exact passing runs directly.
+            // Ill-conditioned or sub-ULP grazing columns must scan the complete clipped Y bounds
+            // so analytical bracket rounding can never drop a valid row (Codex Wave 44 F2).
+            if !slope_ok || use_exact_runs_all {
+                lo = y_bound_lo;
+                hi = y_bound_hi;
+            }
+            // Sub-ULP margin or tiny column: emit exact passing runs directly.
             let mut cur_lo: Option<i64> = None;
             for gy in lo..=hi {
                 if capsule_contains(&b, x1, y1, cx, (gy as f64) * grid_step) {
@@ -573,11 +733,11 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
                         cur_lo = Some(gy);
                     }
                 } else if let Some(run_lo) = cur_lo.take() {
-                    emit_clipped(gx as i32, run_lo as i32, (gy - 1) as i32);
+                    emit(gx as i32, run_lo as i32, (gy - 1) as i32);
                 }
             }
             if let Some(run_lo) = cur_lo {
-                emit_clipped(gx as i32, run_lo as i32, hi as i32);
+                emit(gx as i32, run_lo as i32, hi as i32);
             }
             continue;
         }
@@ -591,14 +751,14 @@ pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
             hi -= 1;
         }
         // Expand outward if float rounding pushed a boundary cell just outside bracket
-        while lo > b.gy_min && capsule_contains(&b, x1, y1, cx, ((lo - 1) as f64) * grid_step) {
+        while lo > y_bound_lo && capsule_contains(&b, x1, y1, cx, ((lo - 1) as f64) * grid_step) {
             lo -= 1;
         }
-        while hi < b.gy_max && capsule_contains(&b, x1, y1, cx, ((hi + 1) as f64) * grid_step) {
+        while hi < y_bound_hi && capsule_contains(&b, x1, y1, cx, ((hi + 1) as f64) * grid_step) {
             hi += 1;
         }
         if lo <= hi {
-            emit_clipped(gx as i32, lo as i32, hi as i32);
+            emit(gx as i32, lo as i32, hi as i32);
         }
     }
     Ok(())
@@ -1860,5 +2020,105 @@ mod wt9_capsule_tests {
         let hole = vec![(3.0, 3.0), (7.0, 3.0), (7.0, 7.0), (3.0, 7.0), (3.0, 3.0)];
         let rh = polylabel_radius_impl(&outer, &[hole], 1e-4);
         let expected_h = 3.0 * (2.0 - std::f64::consts::SQRT_2); assert!((rh - expected_h).abs() <= 2e-4, "holed square r={rh}");
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brute_force_capsule_cells(
+        x1: f64, y1: f64, x2: f64, y2: f64,
+        margin: f64, grid_step: f64, tie_eps: f64,
+        clip_box: Option<(i32, i32, i32, i32)>,
+    ) -> Vec<(i32, i32)> {
+        let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps).unwrap();
+        if b.empty || !(b.m_eff_sq > 0.0) {
+            return Vec::new();
+        }
+        let (xlo, xhi, ylo, yhi) = match clip_box {
+            Some((cx0, cy0, cx1, cy1)) => {
+                if cx0 > cx1 || cy0 > cy1 { return Vec::new(); }
+                (b.gx_min.max(cx0 as i64), b.gx_max.min(cx1 as i64),
+                 b.gy_min.max(cy0 as i64), b.gy_max.min(cy1 as i64))
+            }
+            None => (b.gx_min, b.gx_max, b.gy_min, b.gy_max),
+        };
+        let mut out = Vec::new();
+        for gx in xlo..=xhi {
+            let cx = (gx as f64) * grid_step;
+            for gy in ylo..=yhi {
+                let cy = (gy as f64) * grid_step;
+                if capsule_contains(&b, x1, y1, cx, cy) {
+                    out.push((gx as i32, gy as i32));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn wave44_capsule_spans_fast_vs_bruteforce_parity() {
+        let cases: &[(f64, f64, f64, f64, f64, f64, f64)] = &[
+            // Horizontal (positive, negative, fractional, exact-grid)
+            (10.0, 20.0, 25.0, 20.0, 0.45, 0.05, 1e-6),
+            (-12.345, -4.567, 8.912, -4.567, 0.3125, 0.05, 1e-6),
+            (100.0, -0.0, 108.5, -0.0, 0.50, 0.1, 1e-6),
+            // Vertical (exact, negative, grazing, large)
+            (15.0, 5.0, 15.0, 18.0, 0.45, 0.05, 1e-6),
+            (15.0, 18.0, 15.0, 5.0, 0.45, 0.05, 1e-6),
+            (10.0, -5.0, 10.0, 5.0, 0.25 + 1e-6, 0.05, 1e-6), // exact tie at dx=0.25!
+            (10.0, -5.0, 10.0, 5.0, 0.25 + 1e-6 + 1e-13, 0.05, 1e-6), // sub-ULP vertical grazing!
+            // Zero-length / point
+            (3.123, -7.456, 3.123, -7.456, 0.42, 0.05, 1e-6),
+            (0.0, 0.0, 0.0, 0.0, 0.20, 0.05, 1e-6),
+            // 45-degree and arbitrary diagonal
+            (0.0, 0.0, 8.0, 8.0, 0.48, 0.05, 1e-6),
+            (-3.2, 7.1, 4.9, -2.3, 0.53, 0.05, 1e-6),
+            // Steep near-vertical (dx << dy)
+            (10.0, 0.0, 10.0 + 1e-4, 6.0, 0.40, 0.05, 1e-6),
+            (10.0, 0.0, 10.0 + 1e-10, 6.0, 0.40, 0.05, 1e-6),
+            (10.0, 0.0, 10.0 + 2e-5, 5.0, 0.25 + 1e-6 + 1e-12, 0.05, 1e-6),
+            // Shallow near-horizontal (dy << dx)
+            (0.0, 10.0, 6.0, 10.0 + 1e-5, 0.40, 0.05, 1e-6),
+            // tie_eps > margin (negative m_eff -> positive m_eff_sq)
+            (1.0, 1.0, 4.0, 3.0, 0.0, 0.05, 0.12),
+            // Codex Wave 44 F2: ill-conditioned high-coord steep grazing (normal + tie_eps > margin)
+            (10000000.25, 0.0, 10000000.250000002, 6.0, 0.250000000001, 1.0, 0.0),
+            (10000000.25, 0.0, 10000000.250000002, 8.0, 0.250000000001, 1.0, 0.0),
+            (100.0, 0.0, 100.49, 500.0, 0.2, 0.025, 1e-6),
+            (10000000.25, 0.0, 10000000.250000002, 6.0, 0.0, 1.0, 0.250000000001),
+            (0.25, 0.25, 0.25, 0.25, 0.0, 1.0, 1.0),
+            // Sub-cell tiny margin
+            (1.02, 2.03, 3.07, 2.03, 0.03, 0.05, 1e-6),
+            (1.02, 2.03, 1.02, 4.07, 0.03, 0.05, 1e-6),
+        ];
+        for &(x1, y1, x2, y2, margin, step, teps) in cases {
+            let b = capsule_box(x1, y1, x2, y2, margin, step, teps).unwrap();
+            let mid_x = ((b.gx_min + b.gx_max) / 2) as i32;
+            let mid_y = ((b.gy_min + b.gy_max) / 2) as i32;
+            let clips = [
+                None,
+                Some((mid_x - 3, mid_y - 3, mid_x + 4, mid_y + 4)),
+                Some((mid_x, mid_y, mid_x, mid_y)),
+                Some((mid_x + 2, mid_y - 100, mid_x + 50, mid_y + 1)),
+                Some((b.gx_max as i32 + 5, b.gy_max as i32 + 5, b.gx_max as i32 + 10, b.gy_max as i32 + 10)),
+            ];
+            for clip in clips {
+                let expected = brute_force_capsule_cells(x1, y1, x2, y2, margin, step, teps, clip);
+                let mut got = Vec::new();
+                for_each_capsule_span_clipped(x1, y1, x2, y2, margin, step, teps, clip, |gx, lo, hi| {
+                    assert!(lo <= hi, "inverted span");
+                    for gy in lo..=hi {
+                        got.push((gx, gy));
+                    }
+                }).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "capsule parity mismatch for ({x1},{y1})-({x2},{y2}) m={margin} step={step} teps={teps} clip={clip:?}"
+                );
+            }
+        }
     }
 }

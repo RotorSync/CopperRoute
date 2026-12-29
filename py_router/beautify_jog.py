@@ -7,8 +7,14 @@ try:
                              jog_deviations as _rust_deviations,
                              jog_metrics as _rust_metrics)
 except ImportError:
-    _RustForeignIndex = _rust_poly_dir_dev_check = None
-    _rust_deviations = _rust_metrics = None
+    try:
+        from rust_router.grid_router import (JogForeignIndex as _RustForeignIndex,
+                                             jog_direction as _rust_poly_dir_dev_check,
+                                             jog_deviations as _rust_deviations,
+                                             jog_metrics as _rust_metrics)
+    except ImportError:
+        _RustForeignIndex = _rust_poly_dir_dev_check = None
+        _rust_deviations = _rust_metrics = None
 from collections import defaultdict
 from kicad_parser import Segment
 
