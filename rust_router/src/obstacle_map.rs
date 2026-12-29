@@ -3597,6 +3597,167 @@ impl GridObstacleMap {
         }
     }
 
+    /// Stamp `centers[i] + offsets[j]` directly onto `layer` without allocating an
+    /// intermediate `(N*K, 3)` NumPy broadcast array (`plane_obstacle_builder._batch_block_circles_cell`).
+    pub fn add_blocked_circles_offsets_batch(
+        &mut self,
+        centers: Vec<(i32, i32)>,
+        offsets: PyReadonlyArray2<i32>,
+        layer: usize,
+    ) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if layer >= self.num_layers || centers.is_empty() {
+            return;
+        }
+        let off_arr = offsets.as_array();
+        if off_arr.nrows() == 0 || off_arr.ncols() != 2 {
+            return;
+        }
+        let mut offs: Vec<(i32, i32)> = Vec::with_capacity(off_arr.nrows());
+        let mut min_ox = i32::MAX;
+        let mut max_ox = i32::MIN;
+        let mut min_oy = i32::MAX;
+        let mut max_oy = i32::MIN;
+        for row in off_arr.rows() {
+            let ox = row[0];
+            let oy = row[1];
+            if ox < min_ox { min_ox = ox; }
+            if ox > max_ox { max_ox = ox; }
+            if oy < min_oy { min_oy = oy; }
+            if oy > max_oy { max_oy = oy; }
+            offs.push((ox, oy));
+        }
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cy = i32::MAX;
+        let mut max_cy = i32::MIN;
+        for &(cx, cy) in &centers {
+            if cx < min_cx { min_cx = cx; }
+            if cx > max_cx { max_cx = cx; }
+            if cy < min_cy { min_cy = cy; }
+            if cy > max_cy { max_cy = cy; }
+        }
+        let (min_x, max_x, min_y, max_y) = if let Some((((x0, x1), y0), y1)) = min_cx
+            .checked_add(min_ox)
+            .zip(max_cx.checked_add(max_ox))
+            .zip(min_cy.checked_add(min_oy))
+            .zip(max_cy.checked_add(max_oy))
+        {
+            (x0, x1, y0, y1)
+        } else {
+            // Exact wrapped bounds matching NumPy int32 broadcast + add_blocked_cells_batch (M2)
+            let mut wx0 = i32::MAX;
+            let mut wx1 = i32::MIN;
+            let mut wy0 = i32::MAX;
+            let mut wy1 = i32::MIN;
+            for &(cx, cy) in &centers {
+                for &(ox, oy) in &offs {
+                    let gx = cx.wrapping_add(ox);
+                    let gy = cy.wrapping_add(oy);
+                    if gx < wx0 { wx0 = gx; }
+                    if gx > wx1 { wx1 = gx; }
+                    if gy < wy0 { wy0 = gy; }
+                    if gy > wy1 { wy1 = gy; }
+                }
+            }
+            (wx0, wx1, wy0, wy1)
+        };
+        let in_window = if min_x <= max_x && min_y <= max_y {
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            self.blocked_bitmap.covers_bounds(min_x, min_y, max_x, max_y)
+        } else {
+            false
+        };
+        let bm = &mut self.blocked_bitmap;
+        let rc = &mut self.blocked_cells[layer];
+        let mut last_tx = i32::MIN;
+        let mut last_ty = i32::MIN;
+        let mut last_t = 0usize;
+        if in_window {
+            let bm_min_x = bm.min_x;
+            let bm_min_y = bm.min_y;
+            let bm_rw = bm.row_words;
+            let layer_base = layer * bm.words_per_layer;
+            let bm_bits = &mut bm.bits;
+            for &(cx, cy) in &centers {
+                for &(ox, oy) in &offs {
+                    let gx = cx.wrapping_add(ox);
+                    let gy = cy.wrapping_add(oy);
+                    let tx = gx >> REF_TILE_BITS;
+                    let ty = gy >> REF_TILE_BITS;
+                    let t = if tx == last_tx && ty == last_ty {
+                        last_t
+                    } else {
+                        let ti = rc.ensure_tile(tx, ty);
+                        last_tx = tx;
+                        last_ty = ty;
+                        last_t = ti;
+                        ti
+                    };
+                    let (lx, ly, slot) = TiledRefCount::slot_of(gx, gy);
+                    let tile = &mut rc.tiles[t];
+                    tile.max_est = tile.max_est.saturating_add(1);
+                    let old = tile.counts[slot];
+                    let newly_blocked = if old == 0 {
+                        tile.counts[slot] = 1;
+                        tile.col_mask[lx] |= 1u16 << ly;
+                        rc.count += 1;
+                        true
+                    } else if old < u16::MAX {
+                        tile.counts[slot] = old + 1;
+                        false
+                    } else {
+                        rc.inc_overflow(gx, gy);
+                        false
+                    };
+                    if newly_blocked {
+                        let dx = (gx - bm_min_x) as usize;
+                        let dy = (gy - bm_min_y) as usize;
+                        let w_idx = layer_base + dy * bm_rw + (dx >> 6);
+                        bm_bits[w_idx] |= 1u64 << (dx & 63);
+                    }
+                }
+            }
+        } else {
+            for &(cx, cy) in &centers {
+                for &(ox, oy) in &offs {
+                    let gx = cx.wrapping_add(ox);
+                    let gy = cy.wrapping_add(oy);
+                    if rc.inc(gx, gy) {
+                        bm.set_fast(gx, gy, layer);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stamp `centers[i] + offsets[j]` directly into `blocked_vias` without allocating an
+    /// intermediate `(N*K, 2)` NumPy broadcast array (`plane_obstacle_builder._batch_block_circles_via`).
+    pub fn add_blocked_vias_offsets_batch(
+        &mut self,
+        centers: Vec<(i32, i32)>,
+        offsets: PyReadonlyArray2<i32>,
+    ) {
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if centers.is_empty() {
+            return;
+        }
+        let off_arr = offsets.as_array();
+        if off_arr.nrows() == 0 || off_arr.ncols() != 2 {
+            return;
+        }
+        let mut offs: Vec<(i32, i32)> = Vec::with_capacity(off_arr.nrows());
+        for row in off_arr.rows() {
+            offs.push((row[0], row[1]));
+        }
+        let bv = &mut self.blocked_vias;
+        for &(cx, cy) in &centers {
+            for &(ox, oy) in &offs {
+                bv.inc(cx.wrapping_add(ox), cy.wrapping_add(oy));
+            }
+        }
+    }
+
     /// Single-layer `(N, 2)` form of `add_static_blocked_cells_batch`.
     pub fn add_static_blocked_cells_layer_batch(&mut self, cells_xy: PyReadonlyArray2<i32>, layer: usize) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);

@@ -490,32 +490,51 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
     minx, maxx = min(xs) - margin, max(xs) + margin
     miny, maxy = min(ys) - margin, max(ys) + margin
 
-    def _in_box(lo_x, hi_x, lo_y, hi_y):
-        return not (hi_x < minx or lo_x > maxx or hi_y < miny or lo_y > maxy)
+    try:
+        from grid_router import filter_copper_in_box_rs as _fcib_rs
+    except Exception:
+        _fcib_rs = None
+    _rs_box = (
+        _fcib_rs(
+            pcb_data.segments, pcb_data.vias, own,
+            float(minx), float(maxx), float(miny), float(maxy), bool(h2h > 0),
+        )
+        if _fcib_rs is not None else None
+    )
+    if _rs_box is not None:
+        _oseg_i, _ovia_i, _ownv_i = _rs_box
+        _all_s = pcb_data.segments
+        _all_v = pcb_data.vias
+        o_segs = [_all_s[i] for i in _oseg_i]
+        o_vias = [_all_v[i] for i in _ovia_i]
+        own_board_vias = [_all_v[i] for i in _ownv_i]
+    else:
+        def _in_box(lo_x, hi_x, lo_y, hi_y):
+            return not (hi_x < minx or lo_x > maxx or hi_y < miny or lo_y > maxy)
 
-    o_segs = []
-    for s in pcb_data.segments:
-        if s.net_id in own or s.net_id == 0:
-            continue
-        h = s.width / 2.0
-        if _in_box(min(s.start_x, s.end_x) - h, max(s.start_x, s.end_x) + h,
-                   min(s.start_y, s.end_y) - h, max(s.start_y, s.end_y) + h):
-            o_segs.append(s)
-    o_vias = []
-    own_board_vias = []
-    for v in pcb_data.vias:
-        h = max(v.size / 2.0, (getattr(v, 'drill', 0.0) or 0.0) / 2.0)
-        if not _in_box(v.x - h, v.x + h, v.y - h, v.y + h):
-            continue
-        if v.net_id in own:
-            if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
-                own_board_vias.append(v)
-            continue
-        if v.net_id == 0:
-            if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
-                own_board_vias.append(v)
-            continue
-        o_vias.append(v)
+        o_segs = []
+        for s in pcb_data.segments:
+            if s.net_id in own or s.net_id == 0:
+                continue
+            h = s.width / 2.0
+            if _in_box(min(s.start_x, s.end_x) - h, max(s.start_x, s.end_x) + h,
+                       min(s.start_y, s.end_y) - h, max(s.start_y, s.end_y) + h):
+                o_segs.append(s)
+        o_vias = []
+        own_board_vias = []
+        for v in pcb_data.vias:
+            h = max(v.size / 2.0, (getattr(v, 'drill', 0.0) or 0.0) / 2.0)
+            if not _in_box(v.x - h, v.x + h, v.y - h, v.y + h):
+                continue
+            if v.net_id in own:
+                if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
+                    own_board_vias.append(v)
+                continue
+            if v.net_id == 0:
+                if h2h > 0 and (getattr(v, 'drill', 0.0) or 0.0) > 0:
+                    own_board_vias.append(v)
+                continue
+            o_vias.append(v)
 
     hits = []
     seen = set()

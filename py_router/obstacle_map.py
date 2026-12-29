@@ -6822,6 +6822,12 @@ def _batch_cells_one_layer(obstacles, cells_xy: "np.ndarray", layer_idx: int,
         return
     if sink is not None:
         sink.setdefault(layer_idx, []).append(cells_xy)
+    elif ((type(obstacles) is GridObstacleMap or isinstance(obstacles, _StaticStampProxy))
+          and isinstance(layer_idx, int) and 0 <= layer_idx < 0x7FFF_FFFF
+          and hasattr(obstacles, 'add_blocked_cells_layer_batch')):
+        obstacles.add_blocked_cells_layer_batch(
+            np.ascontiguousarray(cells_xy, dtype=np.int32), int(layer_idx)
+        )
     else:
         rows = np.empty((len(cells_xy), 3), dtype=np.int32)
         rows[:, :2] = cells_xy

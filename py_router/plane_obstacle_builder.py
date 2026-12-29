@@ -51,9 +51,21 @@ def _precompute_circle_offsets(radius_sq: float) -> np.ndarray:
 
 def _batch_block_circles_via(obstacles: GridObstacleMap, centers: List[Tuple[int, int]],
                               circle_offsets: np.ndarray):
-    """Block via positions for multiple centers using batched numpy operations."""
+    """Block via positions for multiple centers using batched operations."""
     if not centers:
         return
+    if (type(obstacles) is GridObstacleMap
+            and isinstance(circle_offsets, np.ndarray)
+            and circle_offsets.ndim == 2 and circle_offsets.shape[1] == 2
+            and circle_offsets.dtype == np.int32 and len(circle_offsets) > 0
+            and hasattr(obstacles, 'add_blocked_vias_offsets_batch')):
+        try:
+            obstacles.add_blocked_vias_offsets_batch(
+                centers, np.ascontiguousarray(circle_offsets)
+            )
+            return
+        except (TypeError, OverflowError):
+            pass
     centers_arr = np.array(centers, dtype=np.int32)  # (N, 2)
     # Broadcast: (N, 1, 2) + (1, K, 2) -> (N, K, 2) -> (N*K, 2)
     all_cells = (centers_arr[:, np.newaxis, :] + circle_offsets[np.newaxis, :, :]).reshape(-1, 2)
@@ -62,9 +74,22 @@ def _batch_block_circles_via(obstacles: GridObstacleMap, centers: List[Tuple[int
 
 def _batch_block_circles_cell(obstacles: GridObstacleMap, centers: List[Tuple[int, int]],
                                circle_offsets: np.ndarray, layer_idx: int):
-    """Block cells for multiple centers using batched numpy operations."""
+    """Block cells for multiple centers using batched operations."""
     if not centers:
         return
+    if (type(obstacles) is GridObstacleMap
+            and isinstance(layer_idx, int) and 0 <= layer_idx < 0x7FFF_FFFF
+            and isinstance(circle_offsets, np.ndarray)
+            and circle_offsets.ndim == 2 and circle_offsets.shape[1] == 2
+            and circle_offsets.dtype == np.int32 and len(circle_offsets) > 0
+            and hasattr(obstacles, 'add_blocked_circles_offsets_batch')):
+        try:
+            obstacles.add_blocked_circles_offsets_batch(
+                centers, np.ascontiguousarray(circle_offsets), layer_idx
+            )
+            return
+        except (TypeError, OverflowError):
+            pass
     centers_arr = np.array(centers, dtype=np.int32)  # (N, 2)
     all_cells = (centers_arr[:, np.newaxis, :] + circle_offsets[np.newaxis, :, :]).reshape(-1, 2)
     layer_col = np.full((all_cells.shape[0], 1), layer_idx, dtype=np.int32)

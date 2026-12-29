@@ -2021,55 +2021,106 @@ def _dynamic_ref_slot_field_pfs(
     gs_key = round(gs, 6)
     base_key = (rev, gs_key, tuple(config.layers), layer_costs, cost_grid)
 
-    poured_fp_parts = []
-    poured_segs = []
-    sig_fp_parts = []
-    sig_segs = []
-    for s in pcb_data.segments:
-        if getattr(s, "graphic", False):
-            continue
-        sl = s.layer
-        in_poured = sl in poured_layers
-        in_sig = sl in sig_layers and s.net_id in sig_ids
-        if not (in_poured or in_sig):
-            continue
-        rec = (sl, s.net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
-        if in_poured:
-            poured_fp_parts.append(rec)
-            poured_segs.append(s)
-        if in_sig:
-            sig_fp_parts.append(rec)
-            sig_segs.append(s)
+    _existing_sig_cache = getattr(pcb_data, "_wt4_ref_dyn_sig_pf_cache", None)
+    _existing_poured_cache = getattr(pcb_data, "_wt4_ref_dyn_poured_pf_cache", None)
+    _sig_entry = _existing_sig_cache.get(base_key) if isinstance(_existing_sig_cache, dict) else None
+    _poured_entry = _existing_poured_cache.get(base_key) if isinstance(_existing_poured_cache, dict) else None
+    _prev_p_len = _sig_entry[0] if (_sig_entry is not None and isinstance(_sig_entry[0], int)) else None
+    _prev_p_dig = _sig_entry[1] if (_sig_entry is not None and isinstance(_sig_entry[0], int)) else None
+    _prev_s_len = _poured_entry[0] if (_poured_entry is not None and isinstance(_poured_entry[0], int)) else None
+    _prev_s_dig = _poured_entry[1] if (_poured_entry is not None and isinstance(_poured_entry[0], int)) else None
 
-    if not poured_fp_parts and not sig_fp_parts:
-        return None, None, None
+    try:
+        from grid_router import scan_ref_slot_delta_rs as _scan_ref_rs
+    except Exception:
+        _scan_ref_rs = None
+
+    _rs_scan = None
+    if (_scan_ref_rs is not None
+            and isinstance(sig_ids, (set, frozenset, list, tuple))):
+        _rs_scan = _scan_ref_rs(
+            pcb_data.segments,
+            list(poured_layers),
+            list(sig_layers),
+            sig_ids,
+            _prev_p_len,
+            _prev_p_dig,
+            _prev_s_len,
+            _prev_s_dig,
+        )
+
+    _use_rs_scan = _rs_scan is not None
+    if _use_rs_scan:
+        (p_count, p_dig, p_prefix_ok, p_idxs,
+         s_count, s_dig, s_prefix_ok, s_idxs) = _rs_scan
+        if p_count == 0 and s_count == 0:
+            return None, None, None
+        poured_fp_parts = None
+        poured_segs = None
+        sig_fp_parts = None
+        sig_segs = None
+    else:
+        poured_fp_parts = []
+        poured_segs = []
+        sig_fp_parts = []
+        sig_segs = []
+        for s in pcb_data.segments:
+            if getattr(s, "graphic", False):
+                continue
+            sl = s.layer
+            in_poured = sl in poured_layers
+            in_sig = sl in sig_layers and s.net_id in sig_ids
+            if not (in_poured or in_sig):
+                continue
+            rec = (sl, s.net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
+            if in_poured:
+                poured_fp_parts.append(rec)
+                poured_segs.append(s)
+            if in_sig:
+                sig_fp_parts.append(rec)
+                sig_segs.append(s)
+        p_count = len(poured_fp_parts)
+        s_count = len(sig_fp_parts)
+        if p_count == 0 and s_count == 0:
+            return None, None, None
 
     sig_pf = None
-    if want_signal_layers and poured_fp_parts:
-        sig_cache = getattr(pcb_data, "_wt4_ref_dyn_sig_pf_cache", None)
+    if want_signal_layers and p_count > 0:
+        sig_cache = _existing_sig_cache
         if not isinstance(sig_cache, dict):
             sig_cache = {}
             try:
                 pcb_data._wt4_ref_dyn_sig_pf_cache = sig_cache
             except Exception:
                 pass
-        entry = sig_cache.get(base_key)
+        entry = _sig_entry
         delta_poured_segs = None
-        if entry is not None:
-            baked_recs, cached_pf = entry
-            bn = len(baked_recs)
-            cur_n = len(poured_fp_parts)
-            if cur_n == bn and poured_fp_parts == baked_recs:
-                sig_pf = cached_pf
-            elif cur_n > bn and poured_fp_parts[:bn] == baked_recs:
-                sig_pf = cached_pf
-                delta_poured_segs = poured_segs[bn:]
+        if _use_rs_scan:
+            if entry is not None and isinstance(entry[0], int) and p_prefix_ok:
+                sig_pf = entry[2]
+                if p_count > entry[0]:
+                    _segs_all = pcb_data.segments
+                    delta_poured_segs = [_segs_all[i] for i in p_idxs]
+            else:
+                sig_pf = _RustProximityField(num_layers)
+                _segs_all = pcb_data.segments
+                delta_poured_segs = [_segs_all[i] for i in p_idxs]
+        else:
+            if entry is not None and not isinstance(entry[0], int):
+                baked_recs, cached_pf = entry
+                bn = len(baked_recs)
+                cur_n = len(poured_fp_parts)
+                if cur_n == bn and poured_fp_parts == baked_recs:
+                    sig_pf = cached_pf
+                elif cur_n > bn and poured_fp_parts[:bn] == baked_recs:
+                    sig_pf = cached_pf
+                    delta_poured_segs = poured_segs[bn:]
+                else:
+                    sig_pf = _RustProximityField(num_layers)
+                    delta_poured_segs = poured_segs
             else:
                 sig_pf = _RustProximityField(num_layers)
                 delta_poured_segs = poured_segs
-        else:
-            sig_pf = _RustProximityField(num_layers)
-            delta_poured_segs = poured_segs
 
         if delta_poured_segs is not None:
             from kicad_parser import pour_zones as _pz_dyn
@@ -2201,35 +2252,49 @@ def _dynamic_ref_slot_field_pfs(
             )
             if len(sig_cache) >= _PF_CACHE_MAX_ENTRIES and base_key not in sig_cache:
                 sig_cache.clear()
-            sig_cache[base_key] = (list(poured_fp_parts), sig_pf)
+            if _use_rs_scan:
+                sig_cache[base_key] = (p_count, p_dig, sig_pf)
+            else:
+                sig_cache[base_key] = (list(poured_fp_parts), sig_pf)
 
     poured_pf = None
     skip_poured_layers = None
-    if want_poured_layers and sig_fp_parts:
-        poured_cache = getattr(pcb_data, "_wt4_ref_dyn_poured_pf_cache", None)
+    if want_poured_layers and s_count > 0:
+        poured_cache = _existing_poured_cache
         if not isinstance(poured_cache, dict):
             poured_cache = {}
             try:
                 pcb_data._wt4_ref_dyn_poured_pf_cache = poured_cache
             except Exception:
                 pass
-        entry = poured_cache.get(base_key)
+        entry = _poured_entry
         delta_sig_segs = None
-        if entry is not None:
-            baked_recs, cached_pf = entry
-            bn = len(baked_recs)
-            cur_n = len(sig_fp_parts)
-            if cur_n == bn and sig_fp_parts == baked_recs:
-                poured_pf = cached_pf
-            elif cur_n > bn and sig_fp_parts[:bn] == baked_recs:
-                poured_pf = cached_pf
-                delta_sig_segs = sig_segs[bn:]
+        if _use_rs_scan:
+            if entry is not None and isinstance(entry[0], int) and s_prefix_ok:
+                poured_pf = entry[2]
+                if s_count > entry[0]:
+                    _segs_all = pcb_data.segments
+                    delta_sig_segs = [_segs_all[i] for i in s_idxs]
+            else:
+                poured_pf = _RustProximityField(num_layers)
+                _segs_all = pcb_data.segments
+                delta_sig_segs = [_segs_all[i] for i in s_idxs]
+        else:
+            if entry is not None and not isinstance(entry[0], int):
+                baked_recs, cached_pf = entry
+                bn = len(baked_recs)
+                cur_n = len(sig_fp_parts)
+                if cur_n == bn and sig_fp_parts == baked_recs:
+                    poured_pf = cached_pf
+                elif cur_n > bn and sig_fp_parts[:bn] == baked_recs:
+                    poured_pf = cached_pf
+                    delta_sig_segs = sig_segs[bn:]
+                else:
+                    poured_pf = _RustProximityField(num_layers)
+                    delta_sig_segs = sig_segs
             else:
                 poured_pf = _RustProximityField(num_layers)
                 delta_sig_segs = sig_segs
-        else:
-            poured_pf = _RustProximityField(num_layers)
-            delta_sig_segs = sig_segs
 
         if delta_sig_segs is not None:
             delta_by_sl: Dict[str, List] = defaultdict(list)
@@ -2256,7 +2321,10 @@ def _dynamic_ref_slot_field_pfs(
             )
             if len(poured_cache) >= _PF_CACHE_MAX_ENTRIES and base_key not in poured_cache:
                 poured_cache.clear()
-            poured_cache[base_key] = (list(sig_fp_parts), poured_pf)
+            if _use_rs_scan:
+                poured_cache[base_key] = (s_count, s_dig, poured_pf)
+            else:
+                poured_cache[base_key] = (list(sig_fp_parts), poured_pf)
 
         if poured_pf is not None and not poured_pf.is_empty():
             p_layers_for_net = sorted(

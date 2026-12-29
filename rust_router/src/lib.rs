@@ -3514,6 +3514,526 @@ fn fast_window_value_digest(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<
     }
 }
 
+/// Fast single-pass Rust scanner for `si_enforce._dynamic_ref_slot_field_pfs` (Wave 26B).
+///
+/// Uses interned Python layer-string pointers for zero-allocation O(1) layer matching,
+/// rejects list subclasses (`PyList_CheckExact`), rejects NaN coords/widths (matching
+/// Python tuple `NaN != NaN` rebuild semantics), and verifies append-only prefixes via
+/// exact 128-bit running digests.
+#[pyfunction]
+#[pyo3(signature = (segs, poured_layers, sig_layers, sig_ids, prev_poured_len=None, prev_poured_digest=None, prev_sig_len=None, prev_sig_digest=None))]
+#[allow(clippy::too_many_arguments)]
+fn scan_ref_slot_delta_rs(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    poured_layers: Vec<String>,
+    sig_layers: Vec<String>,
+    sig_ids: &Bound<'_, PyAny>,
+    prev_poured_len: Option<usize>,
+    prev_poured_digest: Option<(u64, u64)>,
+    prev_sig_len: Option<usize>,
+    prev_sig_digest: Option<(u64, u64)>,
+) -> PyResult<Option<(
+    usize, (u64, u64), bool, Vec<usize>,
+    usize, (u64, u64), bool, Vec<usize>,
+)>> {
+    // Exact built-in list only so list subclasses with custom __iter__ fall back cleanly (L2)
+    if unsafe { pyo3::ffi::PyList_CheckExact(segs.as_ptr()) == 0 } {
+        return Ok(None);
+    }
+    let mut sig_id_set: rustc_hash::FxHashSet<i64> = rustc_hash::FxHashSet::default();
+    for item_res in sig_ids.try_iter()? {
+        let item = item_res?;
+        if unsafe { pyo3::ffi::PyBool_Check(item.as_ptr()) != 0 } {
+            return Ok(None);
+        }
+        let Ok(nid) = item.extract::<i64>() else {
+            return Ok(None);
+        };
+        sig_id_set.insert(nid);
+    }
+
+    // Build small interned table of distinct layer names: (Py<PyString>, lh1, lh2, is_poured, is_sig)
+    #[inline]
+    fn hash_layer_bytes(b: &[u8]) -> (u64, u64) {
+        let mut rh1: u64 = 0x517C_C1B7_2722_0A95;
+        let mut rh2: u64 = 0x9E37_79B9_7F4A_7C15;
+        mix128(&mut rh1, &mut rh2, b.len() as u64);
+        let mut chunks = b.chunks_exact(8);
+        for ch in &mut chunks {
+            mix128(&mut rh1, &mut rh2, u64::from_le_bytes(ch.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            mix128(&mut rh1, &mut rh2, u64::from_le_bytes(tail));
+        }
+        (rh1, rh2)
+    }
+
+    let mut layer_map: rustc_hash::FxHashMap<String, (bool, bool)> = rustc_hash::FxHashMap::default();
+    for s in poured_layers {
+        layer_map.entry(s).and_modify(|e| e.0 = true).or_insert((true, false));
+    }
+    for s in sig_layers {
+        layer_map.entry(s).and_modify(|e| e.1 = true).or_insert((false, true));
+    }
+    struct LayerEntry {
+        _py_obj: Py<pyo3::types::PyString>,
+        ptr: *mut pyo3::ffi::PyObject,
+        lh1: u64,
+        lh2: u64,
+        in_poured: bool,
+        in_sig_layer: bool,
+    }
+    let mut layer_entries: Vec<LayerEntry> = Vec::with_capacity(layer_map.len());
+    for (name, (in_p, in_s)) in layer_map {
+        let (lh1, lh2) = hash_layer_bytes(name.as_bytes());
+        let py_str = pyo3::types::PyString::intern(py, &name).unbind();
+        let ptr = py_str.as_ptr();
+        layer_entries.push(LayerEntry {
+            _py_obj: py_str,
+            ptr,
+            lh1,
+            lh2,
+            in_poured: in_p,
+            in_sig_layer: in_s,
+        });
+    }
+    let _keep_alive = &layer_entries;
+
+    #[inline]
+    unsafe fn mix_f64_non_nan_attr(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+        h1: &mut u64,
+        h2: &mut u64,
+    ) -> PyResult<bool> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(false);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        let ok = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::Py_DECREF(v);
+                return Err(PyErr::fetch(py));
+            }
+            if f.is_nan() {
+                false
+            } else {
+                mix128(h1, h2, 0x7002_0001);
+                mix128(h1, h2, canon_f64_bits(f));
+                true
+            }
+        } else if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let mut ov: std::os::raw::c_int = 0;
+            let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut ov);
+            if ov == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+                mix128(h1, h2, 0x7002_0002);
+                mix128(h1, h2, iv as u64);
+                true
+            } else {
+                pyo3::ffi::PyErr_Clear();
+                false
+            }
+        } else {
+            false
+        };
+        pyo3::ffi::Py_DECREF(v);
+        Ok(ok)
+    }
+
+    let k_graphic = pyo3::intern!(py, "graphic").as_ptr();
+    let k_layer = pyo3::intern!(py, "layer").as_ptr();
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+
+    let mut ph1: u64 = 0x243F_6A88_85A3_08D3;
+    let mut ph2: u64 = 0x1319_8A2E_0370_7344;
+    let mut p_count: usize = 0;
+    let mut p_prefix_ok = prev_poured_len == Some(0) && prev_poured_digest == Some((ph1, ph2));
+    let mut p_all_idxs: Vec<usize> = Vec::new();
+    let mut p_tail_idxs: Vec<usize> = Vec::new();
+    let p_target = prev_poured_len.unwrap_or(usize::MAX);
+
+    let mut sh1: u64 = 0xA409_3822_299F_31D0;
+    let mut sh2: u64 = 0x082E_FA98_EC4E_6C89;
+    let mut s_count: usize = 0;
+    let mut s_prefix_ok = prev_sig_len == Some(0) && prev_sig_digest == Some((sh1, sh2));
+    let mut s_all_idxs: Vec<usize> = Vec::new();
+    let mut s_tail_idxs: Vec<usize> = Vec::new();
+    let s_target = prev_sig_len.unwrap_or(usize::MAX);
+
+    let lp = segs.as_ptr();
+    unsafe {
+        let n = pyo3::ffi::PyList_Size(lp);
+        for i in 0..n {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                return Err(PyErr::fetch(py));
+            };
+            let p = item_ref.as_ptr();
+            // graphic check: getattr(s, "graphic", False)
+            let v_g = pyo3::ffi::PyObject_GetAttr(p, k_graphic);
+            if v_g.is_null() {
+                if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                    pyo3::ffi::PyErr_Clear();
+                } else {
+                    return Err(PyErr::fetch(py));
+                }
+            } else {
+                let truthy = pyo3::ffi::PyObject_IsTrue(v_g);
+                pyo3::ffi::Py_DECREF(v_g);
+                if truthy < 0 {
+                    return Err(PyErr::fetch(py));
+                }
+                if truthy != 0 {
+                    continue;
+                }
+            }
+            // Fast pointer-equality layer match against interned layer_entries (zero allocation!)
+            let v_l = pyo3::ffi::PyObject_GetAttr(p, k_layer);
+            if v_l.is_null() {
+                if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                return Err(PyErr::fetch(py));
+            }
+            if pyo3::ffi::PyUnicode_CheckExact(v_l) == 0 {
+                pyo3::ffi::Py_DECREF(v_l);
+                return Ok(None);
+            }
+            let mut matched_idx: Option<usize> = None;
+            for (li, le) in _keep_alive.iter().enumerate() {
+                if v_l == le.ptr {
+                    matched_idx = Some(li);
+                    break;
+                }
+            }
+            if matched_idx.is_none() {
+                for (li, le) in _keep_alive.iter().enumerate() {
+                    let eq = pyo3::ffi::PyObject_RichCompareBool(v_l, le.ptr, pyo3::ffi::Py_EQ);
+                    if eq < 0 {
+                        pyo3::ffi::PyErr_Clear();
+                        pyo3::ffi::Py_DECREF(v_l);
+                        return Ok(None);
+                    }
+                    if eq == 1 {
+                        matched_idx = Some(li);
+                        break;
+                    }
+                }
+            }
+            pyo3::ffi::Py_DECREF(v_l);
+            let Some(mli) = matched_idx else {
+                continue;
+            };
+            let le = &_keep_alive[mli];
+            let in_poured = le.in_poured;
+            let in_sig_layer = le.in_sig_layer;
+
+            // net_id
+            let v_nid = pyo3::ffi::PyObject_GetAttr(p, k_nid);
+            if v_nid.is_null() {
+                if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                }
+                return Err(PyErr::fetch(py));
+            }
+            if pyo3::ffi::PyLong_CheckExact(v_nid) == 0 {
+                pyo3::ffi::Py_DECREF(v_nid);
+                return Ok(None);
+            }
+            let mut ov: std::os::raw::c_int = 0;
+            let nid = pyo3::ffi::PyLong_AsLongLongAndOverflow(v_nid, &mut ov);
+            pyo3::ffi::Py_DECREF(v_nid);
+            if ov != 0 || (nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            let in_sig = in_sig_layer && sig_id_set.contains(&nid);
+            if !in_poured && !in_sig {
+                continue;
+            }
+            let mut rh1 = le.lh1;
+            let mut rh2 = le.lh2;
+            mix128(&mut rh1, &mut rh2, nid as u64);
+            // Reject NaNs so Python tuple inequality (NaN != NaN) is preserved (M4)
+            if !mix_f64_non_nan_attr(py, p, k_sx, &mut rh1, &mut rh2)? { return Ok(None); }
+            if !mix_f64_non_nan_attr(py, p, k_sy, &mut rh1, &mut rh2)? { return Ok(None); }
+            if !mix_f64_non_nan_attr(py, p, k_ex, &mut rh1, &mut rh2)? { return Ok(None); }
+            if !mix_f64_non_nan_attr(py, p, k_ey, &mut rh1, &mut rh2)? { return Ok(None); }
+            if !mix_f64_non_nan_attr(py, p, k_w, &mut rh1, &mut rh2)? { return Ok(None); }
+
+            let idx_u = i as usize;
+            if in_poured {
+                mix128(&mut ph1, &mut ph2, rh1);
+                mix128(&mut ph1, &mut ph2, rh2);
+                p_count += 1;
+                if p_count == p_target && prev_poured_digest == Some((ph1, ph2)) {
+                    p_prefix_ok = true;
+                } else if p_count > p_target && p_prefix_ok {
+                    p_tail_idxs.push(idx_u);
+                }
+                p_all_idxs.push(idx_u);
+            }
+            if in_sig {
+                mix128(&mut sh1, &mut sh2, rh1);
+                mix128(&mut sh1, &mut sh2, rh2);
+                s_count += 1;
+                if s_count == s_target && prev_sig_digest == Some((sh1, sh2)) {
+                    s_prefix_ok = true;
+                } else if s_count > s_target && s_prefix_ok {
+                    s_tail_idxs.push(idx_u);
+                }
+                s_all_idxs.push(idx_u);
+            }
+        }
+    }
+
+    let p_out_idxs = if p_prefix_ok { p_tail_idxs } else { p_all_idxs };
+    let s_out_idxs = if s_prefix_ok { s_tail_idxs } else { s_all_idxs };
+    Ok(Some((
+        p_count, (ph1, ph2), p_prefix_ok, p_out_idxs,
+        s_count, (sh1, sh2), s_prefix_ok, s_out_idxs,
+    )))
+}
+
+/// Fast C-API bounding-box prefilter for `rip_up_reroute._saved_route_colliders` (Wave 26C).
+///
+/// Exact match to Python `rip_up_reroute.py:497-518`: returns `(o_seg_idxs, o_via_idxs,
+/// own_via_idxs)`, or `None` on non-exact-list inputs / non-numeric attributes / non-finite
+/// bounds so Python falls back cleanly.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn filter_copper_in_box_rs(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+    own_net_ids: &Bound<'_, PyAny>,
+    minx: f64,
+    maxx: f64,
+    miny: f64,
+    maxy: f64,
+    want_own_drilled_vias: bool,
+) -> PyResult<Option<(Vec<usize>, Vec<usize>, Vec<usize>)>> {
+    if !minx.is_finite() || !maxx.is_finite() || !miny.is_finite() || !maxy.is_finite() {
+        return Ok(None);
+    }
+    // Exact built-in lists only so list subclasses with custom __iter__ fall back cleanly (L2)
+    if unsafe {
+        pyo3::ffi::PyList_CheckExact(segs.as_ptr()) == 0
+            || pyo3::ffi::PyList_CheckExact(vias.as_ptr()) == 0
+    } {
+        return Ok(None);
+    }
+    let mut own_set: rustc_hash::FxHashSet<i64> = rustc_hash::FxHashSet::default();
+    for item_res in own_net_ids.try_iter()? {
+        let item = item_res?;
+        if unsafe { pyo3::ffi::PyBool_Check(item.as_ptr()) != 0 } {
+            return Ok(None);
+        }
+        let Ok(nid) = item.extract::<i64>() else {
+            return Ok(None);
+        };
+        own_set.insert(nid);
+    }
+
+    #[inline]
+    unsafe fn get_exact_i64_attr_fcb(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<i64>> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let mut ov: std::os::raw::c_int = 0;
+            let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(v, &mut ov);
+            pyo3::ffi::Py_DECREF(v);
+            if ov == 0 && !(iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+                return Ok(Some(iv));
+            }
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        pyo3::ffi::Py_DECREF(v);
+        Ok(None)
+    }
+
+    #[inline]
+    unsafe fn get_f64_req_fcb(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<f64>> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        let res = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::Py_DECREF(v);
+                return Err(PyErr::fetch(py));
+            }
+            Some(f)
+        } else if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyLong_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                None
+            } else {
+                Some(f)
+            }
+        } else {
+            None
+        };
+        pyo3::ffi::Py_DECREF(v);
+        Ok(res)
+    }
+
+    #[inline]
+    unsafe fn get_opt_drill_fcb(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        attr: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<f64>> {
+        let v = pyo3::ffi::PyObject_GetAttr(obj, attr);
+        if v.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(Some(0.0));
+            }
+            return Err(PyErr::fetch(py));
+        }
+        if v == pyo3::ffi::Py_None() {
+            pyo3::ffi::Py_DECREF(v);
+            return Ok(Some(0.0));
+        }
+        let res = if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::Py_DECREF(v);
+                return Err(PyErr::fetch(py));
+            }
+            Some(f)
+        } else if pyo3::ffi::PyLong_CheckExact(v) != 0 {
+            let f = pyo3::ffi::PyLong_AsDouble(v);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                None
+            } else {
+                Some(f)
+            }
+        } else {
+            None
+        };
+        pyo3::ffi::Py_DECREF(v);
+        Ok(res)
+    }
+
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+    let k_sz = pyo3::intern!(py, "size").as_ptr();
+    let k_dr = pyo3::intern!(py, "drill").as_ptr();
+
+    let mut o_seg_idxs: Vec<usize> = Vec::new();
+    let slp = segs.as_ptr();
+    unsafe {
+        let n = pyo3::ffi::PyList_Size(slp);
+        for i in 0..n {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(slp, i) else {
+                return Err(PyErr::fetch(py));
+            };
+            let p = item_ref.as_ptr();
+            let Some(nid) = get_exact_i64_attr_fcb(py, p, k_nid)? else { return Ok(None); };
+            if nid == 0 || own_set.contains(&nid) {
+                continue;
+            }
+            let Some(sx) = get_f64_req_fcb(py, p, k_sx)? else { return Ok(None); };
+            let Some(sy) = get_f64_req_fcb(py, p, k_sy)? else { return Ok(None); };
+            let Some(ex) = get_f64_req_fcb(py, p, k_ex)? else { return Ok(None); };
+            let Some(ey) = get_f64_req_fcb(py, p, k_ey)? else { return Ok(None); };
+            let Some(w) = get_f64_req_fcb(py, p, k_w)? else { return Ok(None); };
+            if !sx.is_finite() || !sy.is_finite() || !ex.is_finite() || !ey.is_finite() || !w.is_finite() {
+                return Ok(None);
+            }
+            let h = w * 0.5;
+            let lo_x = sx.min(ex) - h;
+            let hi_x = sx.max(ex) + h;
+            let lo_y = sy.min(ey) - h;
+            let hi_y = sy.max(ey) + h;
+            if !(hi_x < minx || lo_x > maxx || hi_y < miny || lo_y > maxy) {
+                o_seg_idxs.push(i as usize);
+            }
+        }
+    }
+
+    let mut o_via_idxs: Vec<usize> = Vec::new();
+    let mut own_via_idxs: Vec<usize> = Vec::new();
+    let vlp = vias.as_ptr();
+    unsafe {
+        let n = pyo3::ffi::PyList_Size(vlp);
+        for i in 0..n {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(vlp, i) else {
+                return Err(PyErr::fetch(py));
+            };
+            let p = item_ref.as_ptr();
+            // Match Python attribute access order: size, drill, x, y, box test, then net_id (L3)
+            let Some(vsz) = get_f64_req_fcb(py, p, k_sz)? else { return Ok(None); };
+            let Some(vdr) = get_opt_drill_fcb(py, p, k_dr)? else { return Ok(None); };
+            let Some(vx) = get_f64_req_fcb(py, p, k_x)? else { return Ok(None); };
+            let Some(vy) = get_f64_req_fcb(py, p, k_y)? else { return Ok(None); };
+            if !vx.is_finite() || !vy.is_finite() || !vsz.is_finite() || !vdr.is_finite() {
+                return Ok(None);
+            }
+            let h = (vsz * 0.5).max(vdr * 0.5);
+            if vx + h < minx || vx - h > maxx || vy + h < miny || vy - h > maxy {
+                continue;
+            }
+            let Some(nid) = get_exact_i64_attr_fcb(py, p, k_nid)? else { return Ok(None); };
+            if nid == 0 || own_set.contains(&nid) {
+                if want_own_drilled_vias && vdr > 0.0 {
+                    own_via_idxs.push(i as usize);
+                }
+                continue;
+            }
+            o_via_idxs.push(i as usize);
+        }
+    }
+
+    Ok(Some((o_seg_idxs, o_via_idxs, own_via_idxs)))
+}
+
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -3534,6 +4054,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(find_route_blocker_from_frontier_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_window_items_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_window_value_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(scan_ref_slot_delta_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_copper_in_box_rs, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::cleanup_cyclomatic, m)?)?;
