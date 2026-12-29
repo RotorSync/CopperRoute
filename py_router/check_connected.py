@@ -1027,6 +1027,10 @@ try:
     from grid_router import fast_net_connectivity as _rust_fast_net_connectivity
 except ImportError:
     _rust_fast_net_connectivity = None
+try:
+    from grid_router import fast_net_connectivity_roots as _rust_fast_net_connectivity_roots
+except ImportError:
+    _rust_fast_net_connectivity_roots = None
 
 
 _MOD_CONN_PAD_PACK_CACHE = {}
@@ -1200,32 +1204,61 @@ def _check_net_connectivity_rust(
     ]
     point_id = base_pid + _rel_pid
 
-    # Check if we need the full edge list back from Rust
-    emit_edges = bool(return_graph or zones or has_any_custom)
-    (
-        rust_pad_roots,
-        edges,
-        pad_pad_cands,
-        custom_pad_via_cands,
-        custom_pad_ep_cands,
-        custom_pad_seg_cands,
-    ) = _rust_fast_net_connectivity(
-        segments,
-        layer_to_idx,
-        vias_data,
-        pads_data,
-        point_id,
-        float(tolerance),
-        bool(strict_fragments),
-        None if via_in_pad_margin is None else float(via_in_pad_margin),
-        float(STRICT_JOINT_OVERLAP),
-        emit_edges,
+    # Check if we need the full edge list back from Rust.
+    # Wave 40D: when return_graph is False on zoned/custom-pad nets, avoid serializing
+    # 30k+ Python edge tuples and use zero-copy Rust `point_roots` instead.
+    use_roots_fast = bool(
+        not return_graph
+        and (zones or has_any_custom)
+        and _rust_fast_net_connectivity_roots is not None
     )
+    emit_edges = bool(return_graph or ((zones or has_any_custom) and not use_roots_fast))
+    point_roots_arr = None
+    if use_roots_fast:
+        (
+            rust_pad_roots,
+            pad_pad_cands,
+            custom_pad_via_cands,
+            custom_pad_ep_cands,
+            custom_pad_seg_cands,
+            point_roots_arr,
+        ) = _rust_fast_net_connectivity_roots(
+            segments,
+            layer_to_idx,
+            vias_data,
+            pads_data,
+            point_id,
+            float(tolerance),
+            bool(strict_fragments),
+            None if via_in_pad_margin is None else float(via_in_pad_margin),
+            float(STRICT_JOINT_OVERLAP),
+        )
+        edges = []
+    else:
+        (
+            rust_pad_roots,
+            edges,
+            pad_pad_cands,
+            custom_pad_via_cands,
+            custom_pad_ep_cands,
+            custom_pad_seg_cands,
+        ) = _rust_fast_net_connectivity(
+            segments,
+            layer_to_idx,
+            vias_data,
+            pads_data,
+            point_id,
+            float(tolerance),
+            bool(strict_fragments),
+            None if via_in_pad_margin is None else float(via_in_pad_margin),
+            float(STRICT_JOINT_OVERLAP),
+            emit_edges,
+        )
 
     _zone_blob_fallback = False
     zone_repr_id = {}
 
-    if not emit_edges:
+    if not emit_edges and not use_roots_fast:
         # Fast path: no zones, no custom pads, no return_graph!
         # Map pad_idx -> rust root, and apply any pad-pad overlaps directly on the small root map.
         root_by_pidx = {}
@@ -1457,6 +1490,19 @@ def _check_net_connectivity_rust(
         root_by_pidx = {}
         for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
             root_by_pidx[pidx] = r
+        pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
+    elif use_roots_fast and point_roots_arr is not None:
+        # Wave 40D: Merge only distinct Rust component roots touched by extra_edges.
+        _pr_list = point_roots_arr.tolist()
+        uf2 = UnionFind()
+        for a, b in extra_edges:
+            ra = _pr_list[a]
+            rb = _pr_list[b]
+            if ra != rb:
+                uf2.union(ra, rb)
+        root_by_pidx = {}
+        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
+            root_by_pidx[pidx] = uf2.find(r)
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
     else:
         # Replay extra_edges via Rust component_labels (or Python UF fallback)

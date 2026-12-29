@@ -6315,6 +6315,125 @@ impl GridObstacleMap {
         }
     }
 
+    /// Wave 40B: Stamp the 4 rectangular board-edge border strips directly via
+    /// `TiledRefCount::add_span` (zero NumPy meshgrid allocation).
+    ///
+    /// Matches `_edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)` with
+    /// mask `(gx < gmin_x + expand) | (gx > gmax_x - expand) | (gy < gmin_y + expand) | (gy > gmax_y - expand)`.
+    /// When `layer` is `None`, stamps `blocked_vias`; when `Some(l)`, stamps `blocked_cells[l]`.
+    #[pyo3(signature = (gmin_x, gmin_y, gmax_x, gmax_y, grid_margin, expand, layer=None))]
+    pub fn add_blocked_border_rect(
+        &mut self,
+        gmin_x: i32,
+        gmin_y: i32,
+        gmax_x: i32,
+        gmax_y: i32,
+        grid_margin: i32,
+        expand: i32,
+        layer: Option<usize>,
+    ) {
+        let x0 = (gmin_x as i64) - (grid_margin as i64);
+        let x1 = (gmax_x as i64) + (grid_margin as i64);
+        let y0 = (gmin_y as i64) - (grid_margin as i64);
+        let y1 = (gmax_y as i64) + (grid_margin as i64);
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        // Clamp to valid i32 range
+        let x0 = x0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let x1 = x1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let y0 = y0.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let y1 = y1.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+
+        // Inner open box (cells strictly NOT in the border mask):
+        // gx in [gmin_x + expand ..= gmax_x - expand] and gy in [gmin_y + expand ..= gmax_y - expand]
+        let ix0_i64 = ((gmin_x as i64) + (expand as i64)).max(x0 as i64);
+        let ix1_i64 = ((gmax_x as i64) - (expand as i64)).min(x1 as i64);
+        let iy0_i64 = ((gmin_y as i64) + (expand as i64)).max(y0 as i64);
+        let iy1_i64 = ((gmax_y as i64) - (expand as i64)).min(y1 as i64);
+
+        let full_box = ix0_i64 > ix1_i64 || iy0_i64 > iy1_i64;
+        let ix0 = ix0_i64 as i32;
+        let ix1 = ix1_i64 as i32;
+        let iy0 = iy0_i64 as i32;
+        let iy1 = iy1_i64 as i32;
+        let has_left = !full_box && x0 < ix0;
+        let has_right = !full_box && ix1 < x1;
+        let has_bot = !full_box && y0 < iy0;
+        let has_top = !full_box && iy1 < y1;
+        if !full_box && !has_left && !has_right && !has_bot && !has_top {
+            return;
+        }
+
+        match layer {
+            None => {
+                let target = &mut self.blocked_vias;
+                if full_box {
+                    for gx in x0..=x1 {
+                        target.add_span(gx, y0, y1);
+                    }
+                } else {
+                    if has_left {
+                        for gx in x0..ix0 {
+                            target.add_span(gx, y0, y1);
+                        }
+                    }
+                    if has_right {
+                        for gx in (ix1 + 1)..=x1 {
+                            target.add_span(gx, y0, y1);
+                        }
+                    }
+                    if has_bot || has_top {
+                        for gx in ix0..=ix1 {
+                            if has_bot {
+                                target.add_span(gx, y0, iy0 - 1);
+                            }
+                            if has_top {
+                                target.add_span(gx, iy1 + 1, y1);
+                            }
+                        }
+                    }
+                }
+            }
+            Some(l) => {
+                if l >= self.num_layers {
+                    self.mutation_rev = self.mutation_rev.wrapping_add(1);
+                    return;
+                }
+                self.blocked_bitmap.ensure_bounds(x0, y0, x1, y1);
+                let bm = &mut self.blocked_bitmap;
+                let target = &mut self.blocked_cells[l];
+                if full_box {
+                    for gx in x0..=x1 {
+                        target.add_span_notify(gx, y0, y1, |gy| bm.set_fast(gx, gy, l));
+                    }
+                } else {
+                    if has_left {
+                        for gx in x0..ix0 {
+                            target.add_span_notify(gx, y0, y1, |gy| bm.set_fast(gx, gy, l));
+                        }
+                    }
+                    if has_right {
+                        for gx in (ix1 + 1)..=x1 {
+                            target.add_span_notify(gx, y0, y1, |gy| bm.set_fast(gx, gy, l));
+                        }
+                    }
+                    if has_bot || has_top {
+                        for gx in ix0..=ix1 {
+                            if has_bot {
+                                target.add_span_notify(gx, y0, iy0 - 1, |gy| bm.set_fast(gx, gy, l));
+                            }
+                            if has_top {
+                                target.add_span_notify(gx, iy1 + 1, y1, |gy| bm.set_fast(gx, gy, l));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+    }
+
     /// #422: Add a single PERMANENT (static) blocked cell (bitmap only, no
     /// refcount entry). Mirrors add_blocked_cell for board geometry.
     pub fn add_static_blocked_cell(&mut self, gx: i32, gy: i32, layer: usize) {

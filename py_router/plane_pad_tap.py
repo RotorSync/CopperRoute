@@ -913,6 +913,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_pours_meta', '_wt4_ref_seg_runs_cache', '_wt4_ref_seg_gruns_cache',
                    '_wt4_ref_dyn_sig_cache', '_wt4_ref_dyn_poured_cache',
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
+                   '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_si_net_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]

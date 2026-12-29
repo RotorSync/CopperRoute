@@ -1275,12 +1275,18 @@ def _add_board_edge_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
             if via_mask.any():
                 obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[via_mask], gy_flat[via_mask]]))
     else:
-        # Rectangular board - simple bounding box band, vectorized.
-        gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
-        mask = ((gx_flat < gmin_x + via_expand) | (gx_flat > gmax_x - via_expand) |
-                (gy_flat < gmin_y + via_expand) | (gy_flat > gmax_y - via_expand))
-        if mask.any():
-            obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[mask], gy_flat[mask]]))
+        # Rectangular board - direct Rust span-fill (Wave 40B; avoids 4M-cell meshgrid).
+        if hasattr(obstacles, 'add_blocked_border_rect'):
+            obstacles.add_blocked_border_rect(
+                int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                int(grid_margin), int(via_expand),
+            )
+        else:
+            gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
+            mask = ((gx_flat < gmin_x + via_expand) | (gx_flat > gmax_x - via_expand) |
+                    (gy_flat < gmin_y + via_expand) | (gy_flat > gmax_y - via_expand))
+            if mask.any():
+                obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[mask], gy_flat[mask]]))
 
     # Block vias inside board cutouts
     for _ci, cutout in enumerate(pcb_data.board_info.board_cutouts):
@@ -1371,11 +1377,17 @@ def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
             cell_mask = cell_mask | fence
         _block_cells_on_layers(obstacles, gx_flat, gy_flat, cell_mask, [layer_idx])
     else:
-        # Rectangular board - simple bounding box band, vectorized.
-        gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
-        mask = ((gx_flat < gmin_x + track_expand) | (gx_flat > gmax_x - track_expand) |
-                (gy_flat < gmin_y + track_expand) | (gy_flat > gmax_y - track_expand))
-        _block_cells_on_layers(obstacles, gx_flat, gy_flat, mask, [layer_idx])
+        # Rectangular board - direct Rust span-fill (Wave 40B; avoids 4M-cell meshgrid).
+        if hasattr(obstacles, 'add_blocked_border_rect') and layer_idx >= 0:
+            obstacles.add_blocked_border_rect(
+                int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                int(grid_margin), int(track_expand), int(layer_idx),
+            )
+        else:
+            gx_flat, gy_flat = _edge_band_grid(gmin_x, gmin_y, gmax_x, gmax_y, grid_margin)
+            mask = ((gx_flat < gmin_x + track_expand) | (gx_flat > gmax_x - track_expand) |
+                    (gy_flat < gmin_y + track_expand) | (gy_flat > gmax_y - track_expand))
+            _block_cells_on_layers(obstacles, gx_flat, gy_flat, mask, [layer_idx])
 
     # Block tracks inside board cutouts
     for _ci, cutout in enumerate(pcb_data.board_info.board_cutouts):

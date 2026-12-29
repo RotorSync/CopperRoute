@@ -2886,6 +2886,311 @@ fn fast_copper_geom_digest(
     Ok(Some((h1, h2, n_segs, n_vias)))
 }
 
+/// Wave 40C: Per-`(zone_net_id, zone_layer)` foreign-copper structural digest.
+///
+/// Mirrors `fast_copper_geom_digest`'s exact field coverage (all 13 segment attrs and
+/// 7 via attrs, zero pointer mixing so identical-geometry CopperViews match `_base`),
+/// while skipping segments not on `zone_layer`, same-net segments (`zone_net_id != 0 &&
+/// seg.net_id == zone_net_id`), and same-net vias (`zone_net_id != 0 && via.net_id ==
+/// zone_net_id`). Returns `None` on any unsupported/custom attribute type so Python
+/// falls back cleanly to exact `_foreign_copper`.
+#[pyfunction]
+fn fast_foreign_copper_digest(
+    py: Python<'_>,
+    segs: &Bound<'_, PyAny>,
+    vias: &Bound<'_, PyAny>,
+    zone_net_id: i64,
+    zone_layer: &Bound<'_, pyo3::types::PyString>,
+) -> PyResult<Option<(u64, u64, usize, usize)>> {
+    let zlayer_ptr = zone_layer.as_ptr();
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_gf = pyo3::intern!(py, "graphic_filled").as_ptr();
+    let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+    let k_gk = pyo3::intern!(py, "graphic_kind").as_ptr();
+    let k_gc = pyo3::intern!(py, "graphic_circle").as_ptr();
+    let k_or = pyo3::intern!(py, "owner_ref").as_ptr();
+    let k_x = pyo3::intern!(py, "x").as_ptr();
+    let k_y = pyo3::intern!(py, "y").as_ptr();
+    let k_sz = pyo3::intern!(py, "size").as_ptr();
+    let k_dr = pyo3::intern!(py, "drill").as_ptr();
+    let k_ls = pyo3::intern!(py, "layers").as_ptr();
+    let k_vt = pyo3::intern!(py, "via_type").as_ptr();
+
+    let mut h1: u64 = 0x5B3F_71C2_4E9A_8021;
+    let mut h2: u64 = 0xC194_20DE_6B77_53F9;
+    let mut n_segs: usize = 0;
+    let mut n_vias: usize = 0;
+
+    #[inline]
+    unsafe fn py_str_eq(obj: *mut pyo3::ffi::PyObject, target_ptr: *mut pyo3::ffi::PyObject) -> Option<bool> {
+        if obj.is_null() || pyo3::ffi::PyUnicode_CheckExact(obj) == 0 {
+            return None;
+        }
+        if obj == target_ptr {
+            return Some(true);
+        }
+        let cmp = pyo3::ffi::PyUnicode_Compare(obj, target_ptr);
+        if cmp == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        Some(cmp == 0)
+    }
+
+    #[inline]
+    unsafe fn py_int_i64(obj: *mut pyo3::ffi::PyObject) -> Option<i64> {
+        if obj.is_null() || pyo3::ffi::PyLong_CheckExact(obj) == 0 {
+            return None;
+        }
+        let mut overflow: std::os::raw::c_int = 0;
+        let v = pyo3::ffi::PyLong_AsLongLongAndOverflow(obj, &mut overflow);
+        if overflow != 0 || (v == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        Some(v)
+    }
+
+    #[inline]
+    unsafe fn py_getattr_or_missing(
+        py: Python<'_>,
+        obj: *mut pyo3::ffi::PyObject,
+        name: *mut pyo3::ffi::PyObject,
+    ) -> PyResult<Option<OwnedPyRef>> {
+        let raw = pyo3::ffi::PyObject_GetAttr(obj, name);
+        if raw.is_null() {
+            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            return Err(PyErr::fetch(py));
+        }
+        Ok(Some(OwnedPyRef(raw)))
+    }
+
+    #[inline]
+    unsafe fn mix_finite_f64_ptr(
+        val: *mut pyo3::ffi::PyObject,
+        h1: &mut u64,
+        h2: &mut u64,
+    ) -> Option<bool> {
+        if val.is_null() {
+            return Some(false);
+        }
+        if pyo3::ffi::PyFloat_CheckExact(val) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(val);
+            if !f.is_finite() {
+                return Some(false);
+            }
+            let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+            mix128(h1, h2, bits);
+            return Some(true);
+        }
+        if pyo3::ffi::PyLong_CheckExact(val) != 0 {
+            let f = pyo3::ffi::PyLong_AsDouble(val);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Some(false);
+            }
+            if !f.is_finite() {
+                return Some(false);
+            }
+            let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+            mix128(h1, h2, bits);
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    #[inline]
+    unsafe fn mix_finite_f64_attr(
+        py: Python<'_>,
+        item: *mut pyo3::ffi::PyObject,
+        name: *mut pyo3::ffi::PyObject,
+        h1: &mut u64,
+        h2: &mut u64,
+    ) -> PyResult<bool> {
+        let Some(vref) = py_getattr_or_missing(py, item, name)? else {
+            return Ok(false);
+        };
+        Ok(mix_finite_f64_ptr(vref.as_ptr(), h1, h2).unwrap_or(false))
+    }
+
+    // C4: Require exact PyList (list subclasses with custom __iter__ fall back cleanly to Python).
+    if unsafe { pyo3::ffi::PyList_CheckExact(segs.as_ptr()) } == 0 {
+        return Ok(None);
+    }
+    if let Ok(seg_list) = segs.downcast::<PyList>() {
+        let lp = seg_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            let seg_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(),
+                    [k_sx, k_sy, k_ex, k_ey, k_w, k_nid, k_l, k_g, k_gf, k_gr, k_gk, k_gc, k_or],
+                )?
+            } else {
+                None
+            };
+            for i in 0..n {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                if let Some(ref sc) = seg_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        // Fast filter: skip off-layer segments first (eliminates ~75% immediately)
+                        let l_ptr = sc.lookup(py, d, 6)?;
+                        let Some(on_layer) = py_str_eq(l_ptr, zlayer_ptr) else { return Ok(None); };
+                        if !on_layer {
+                            continue;
+                        }
+                        let nid_ptr = sc.lookup(py, d, 5)?;
+                        let Some(nid_v) = py_int_i64(nid_ptr) else { return Ok(None); };
+                        if zone_net_id != 0 && nid_v == zone_net_id {
+                            continue;
+                        }
+                        n_segs += 1;
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 0)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 1)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 2)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 3)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 4)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        mix128(&mut h1, &mut h2, nid_v as u64);
+                        if !mix_opt_borrowed(sc.lookup(py, d, 7)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 8)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 9)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 10)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 11)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 12)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+                // Generic fallback path for non-schema objects
+                let Some(l_ref) = py_getattr_or_missing(py, item, k_l)? else { return Ok(None); };
+                let Some(on_layer) = py_str_eq(l_ref.as_ptr(), zlayer_ptr) else { return Ok(None); };
+                if !on_layer {
+                    continue;
+                }
+                let Some(nid_ref) = py_getattr_or_missing(py, item, k_nid)? else { return Ok(None); };
+                let Some(nid_v) = py_int_i64(nid_ref.as_ptr()) else { return Ok(None); };
+                if zone_net_id != 0 && nid_v == zone_net_id {
+                    continue;
+                }
+                n_segs += 1;
+                if !mix_finite_f64_attr(py, item, k_sx, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_sy, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_ex, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_ey, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_w, &mut h1, &mut h2)? { return Ok(None); }
+                mix128(&mut h1, &mut h2, nid_v as u64);
+                if !mix_opt_exact_attr(py, item, k_g, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gf, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gr, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gk, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_gc, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, item, k_or, &mut h1, &mut h2)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+
+    mix128(&mut h1, &mut h2, n_segs as u64);
+    mix128(&mut h1, &mut h2, 0x2468_ACE0_1357_9BDF);
+
+    if unsafe { pyo3::ffi::PyList_CheckExact(vias.as_ptr()) } == 0 {
+        return Ok(None);
+    }
+    if let Ok(via_list) = vias.downcast::<PyList>() {
+        let lp = via_list.as_ptr();
+        unsafe {
+            let n = pyo3::ffi::PyList_Size(lp);
+            let via_schema = if n > 0 {
+                let Some(first_ref) = OwnedPyRef::borrow_from_list(lp, 0) else {
+                    return Err(PyErr::fetch(py));
+                };
+                VerifiedDictSchema::try_for_item(
+                    py, first_ref.as_ptr(),
+                    [k_x, k_y, k_sz, k_dr, k_nid, k_vt, k_ls],
+                )?
+            } else {
+                None
+            };
+            for i in 0..n {
+                let Some(item_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
+                    return Err(PyErr::fetch(py));
+                };
+                let item = item_ref.as_ptr();
+                if let Some(ref sc) = via_schema {
+                    if let Some(d_ref) = sc.get_instance_dict(py, item)? {
+                        let d = d_ref.as_ptr();
+                        let nid_ptr = sc.lookup(py, d, 4)?;
+                        let Some(nid_v) = py_int_i64(nid_ptr) else { return Ok(None); };
+                        if zone_net_id != 0 && nid_v == zone_net_id {
+                            continue;
+                        }
+                        n_vias += 1;
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 0)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 1)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        if !mix_finite_f64_ptr(sc.lookup(py, d, 2)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        let dr_ptr = sc.lookup(py, d, 3)?;
+                        if dr_ptr.is_null() {
+                            return Ok(None);
+                        }
+                        if !mix_finite_f64_ptr(dr_ptr, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        mix128(&mut h1, &mut h2, nid_v as u64);
+                        if !mix_opt_borrowed(sc.lookup(py, d, 5)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0x7400_0001, &mut h1, &mut h2)
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                }
+                let Some(nid_ref) = py_getattr_or_missing(py, item, k_nid)? else { return Ok(None); };
+                let Some(nid_v) = py_int_i64(nid_ref.as_ptr()) else { return Ok(None); };
+                if zone_net_id != 0 && nid_v == zone_net_id {
+                    continue;
+                }
+                n_vias += 1;
+                if !mix_finite_f64_attr(py, item, k_x, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_y, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_sz, &mut h1, &mut h2)? { return Ok(None); }
+                if !mix_finite_f64_attr(py, item, k_dr, &mut h1, &mut h2)? { return Ok(None); }
+                mix128(&mut h1, &mut h2, nid_v as u64);
+                if !mix_opt_exact_attr(py, item, k_vt, &mut h1, &mut h2)?
+                    || !mix_via_layers_attr_exact(py, item, k_ls, &mut h1, &mut h2)?
+                {
+                    return Ok(None);
+                }
+            }
+        }
+    } else {
+        return Ok(None);
+    }
+
+    mix128(&mut h1, &mut h2, n_vias as u64);
+    Ok(Some((h1, h2, n_segs, n_vias)))
+}
+
 /// Fast 128-bit domain-filtered copper digest: reads ONLY `net_id` on every
 /// segment/via and skips non-matching items in ~2ns, hashing geometry fields
 /// (`start_x, start_y, end_x, end_y, width, layer, net_id` / `x, y, size, net_id`)
@@ -5939,6 +6244,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_pads_by_net_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(fast_foreign_copper_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_domain_copper_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_domain_pad_digest, m)?)?;
     m.add_function(wrap_pyfunction!(find_route_blocker_from_frontier_rs, m)?)?;
@@ -5948,6 +6254,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(filter_copper_in_box_rs, m)?)?;
     m.add_function(wrap_pyfunction!(chip_active_pads_rs, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
+    m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity_roots, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::cleanup_cyclomatic, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::fast_net_cycle_rank, m)?)?;

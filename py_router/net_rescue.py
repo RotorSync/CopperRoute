@@ -2284,7 +2284,9 @@ def _copper_savepoint(board):
                     '_nr_copper_buckets',
                     '_wt4_ref_static_voids_pf',
                     '_wt4_ref_dyn_sig_pf_cache',
-                    '_wt4_ref_dyn_poured_pf_cache'):
+                    '_wt4_ref_dyn_poured_pf_cache',
+                    '_wt4_ref_dyn_sig_bcache',
+                    '_wt4_ref_dyn_poured_bcache'):
             vars(board).pop(key, None)
         # Working-map lift records are bound to the outer working_obstacles map;
         # isolate them during speculative builds and restore UNCONDITIONALLY on

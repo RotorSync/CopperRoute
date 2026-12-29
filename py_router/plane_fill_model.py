@@ -1915,6 +1915,10 @@ except Exception:
     _PFM_FAST_COPPER_GEOM_DIGEST = None
     _PFM_BUILD_COPPER_GRID_RS = None
     _PFM_FAST_PADS_DIGEST = None
+try:
+    from grid_router import fast_foreign_copper_digest as _PFM_FAST_FOREIGN_COPPER_DIGEST
+except Exception:
+    _PFM_FAST_FOREIGN_COPPER_DIGEST = None
 
 
 def _pfm_copper_base_sig(pcb_data):
@@ -2238,6 +2242,47 @@ def _cached_model(pcb_data, zone, resolved=None):
             _fast_sig = (_ssig, _cd, deps)
             if model is not None and getattr(model, '_fast_board_sig', None) == _fast_sig:
                 return model
+    # Wave 40C: Per-(zone_net_id, zone_layer) Rust foreign-copper structural digest.
+    # Same-net edits and off-layer segment edits leave this digest invariant, avoiding
+    # _get_pfm_copper_grid + _foreign_copper + tuple(_copper_geo) on both PCBData and CopperView.
+    # C1 guard: only enter for exact Python int net_ids in signed 64-bit range (or None -> 0);
+    # never coerce non-int or >i64 net_ids.
+    _ff_sig = None
+    if _PFM_FAST_FOREIGN_COPPER_DIGEST is not None:
+        _raw_znid = zone.net_id
+        if _raw_znid is None:
+            _znid = 0
+        elif type(_raw_znid) is int and -9223372036854775808 <= _raw_znid <= 9223372036854775807:
+            _znid = _raw_znid
+        else:
+            _znid = None
+        _zlyr = zone.layer
+        if _znid is not None and type(_zlyr) is str:
+            _fcd = _PFM_FAST_FOREIGN_COPPER_DIGEST(pcb_data.segments, pcb_data.vias, _znid, _zlyr)
+            if _fcd is not None:
+                _ff_sig = (_ssig, _fcd, deps)
+                if model is not None and getattr(model, '_foreign_fast_sig', None) == _ff_sig:
+                    if _fast_sig is not None:
+                        model._fast_board_sig = _fast_sig
+                    return model
+                if model is None:
+                    _cur = getattr(pcb_data, '_base', None)
+                    _seen_bases = {id(pcb_data)}
+                    _hops = 0
+                    while _cur is not None and id(_cur) not in _seen_bases and _hops < 8:
+                        _seen_bases.add(id(_cur))
+                        _hops += 1
+                        _bcache = getattr(_cur, _CACHE_ATTR, None)
+                        if _bcache is not None:
+                            _cand = _bcache.get(key)
+                            if _cand is not None and getattr(_cand, '_foreign_fast_sig', None) == _ff_sig:
+                                _reused = _shallow_copy_model(_cand, zone, getattr(_cand, '_signature', None))
+                                _reused._foreign_fast_sig = _ff_sig
+                                if _fast_sig is not None:
+                                    _reused._fast_board_sig = _fast_sig
+                                cache[key] = _reused
+                                return _reused
+                        _cur = getattr(_cur, '_base', None)
     _zfb = _zone_foreign_bounds(pcb_data, zone)
     if _zfb is not None:
         _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer,
@@ -2245,10 +2290,20 @@ def _cached_model(pcb_data, zone, resolved=None):
     else:
         _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer)
     foreign = tuple(_copper_geo(it) for items in _fc_items for it in items)
-    sig = (_ssig, foreign, deps)
+    # C2: Include foreign filled graphic shapes on zone.layer even when their perimeter
+    # segments lie outside the zone's expanded bounding box.
+    from check_drc import filled_graphic_shapes as _fg_shapes
+    _fg_sig = tuple(
+        (sh.net_id, sh.ring, sh.circle, tuple(s.width for s in sh.members))
+        for sh in _fg_shapes(pcb_data)
+        if sh.layer == zone.layer and (not zone.net_id or sh.net_id != zone.net_id)
+    )
+    sig = (_ssig, foreign, deps, _fg_sig)
     if model is not None and getattr(model, '_signature', None) == sig:
         if _fast_sig is not None:
             model._fast_board_sig = _fast_sig
+        if _ff_sig is not None:
+            model._foreign_fast_sig = _ff_sig
     if model is None or getattr(model, '_signature', None) != sig:
         # Read-only signature-verified read-through across CopperView._base:
         # reuses the immutable labels grid via an isolated shallow wrapper so
@@ -2272,12 +2327,16 @@ def _cached_model(pcb_data, zone, resolved=None):
             model = _reused
             if _fast_sig is not None:
                 model._fast_board_sig = _fast_sig
+            if _ff_sig is not None:
+                model._foreign_fast_sig = _ff_sig
             cache[key] = model
         else:
             model = ZoneFillModel(pcb_data, zone, _higher_models=resolved)
             model._signature = sig
             if _fast_sig is not None:
                 model._fast_board_sig = _fast_sig
+            if _ff_sig is not None:
+                model._foreign_fast_sig = _ff_sig
             model._zone = zone  # keep the registry's identity key valid
             cache[key] = model
             if id(zone) in _MODELS_BY_ZONE_ID:

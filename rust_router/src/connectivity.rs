@@ -382,7 +382,7 @@ fn insert_seg_cells(
 
 /// Core pure-Rust connectivity join engine (testable directly via `cargo test`).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn run_connectivity_impl(
+fn run_connectivity_core(
     num_points: usize,
     all_points: &[PtRec],
     segs: &[SegRec],
@@ -394,13 +394,15 @@ fn run_connectivity_impl(
     via_in_pad_margin: Option<f64>,
     strict_joint_overlap: f64,
     emit_edges: bool,
+    return_point_roots: bool,
 ) -> (
-    Vec<u32>,              // pad_roots (one per pad in `pads` order, using repr_id)
-    Vec<(u32, u32)>,       // edges (only populated if emit_edges)
-    Vec<(u32, u32)>,       // pad_pad_cands: (pad_idx_i, pad_idx_j)
-    Vec<(u32, u32, f64)>,  // custom_pad_via_cands: (pad_idx, via_idx, margin)
-    Vec<(u32, u32, f64)>,  // custom_pad_ep_cands: (pad_idx, ep_id, margin)
-    Vec<(u32, u32)>,       // custom_pad_seg_cands: (pad_idx, seg_idx)
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32)>,
+    Vec<u32>,
 ) {
     let mut uf = UnionFind::new(num_points);
     let mut edges: Vec<(u32, u32)> = if emit_edges {
@@ -820,6 +822,16 @@ fn run_connectivity_impl(
         pad_roots.push(uf.find(pad.repr_id));
     }
 
+    let point_roots = if return_point_roots {
+        let mut pr = Vec::with_capacity(num_points);
+        for i in 0..num_points {
+            pr.push(uf.find(i as u32));
+        }
+        pr
+    } else {
+        Vec::new()
+    };
+
     (
         pad_roots,
         edges,
@@ -827,7 +839,47 @@ fn run_connectivity_impl(
         custom_pad_via_cands,
         custom_pad_ep_cands,
         custom_pad_seg_cands,
+        point_roots,
     )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_connectivity_impl(
+    num_points: usize,
+    all_points: &[PtRec],
+    segs: &[SegRec],
+    vias: &[ViaRec],
+    pads: &[PadRec],
+    initial_edges: &[(u32, u32)],
+    tolerance: f64,
+    strict_fragments: bool,
+    via_in_pad_margin: Option<f64>,
+    strict_joint_overlap: f64,
+    emit_edges: bool,
+) -> (
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32)>,
+) {
+    let (pr, edges, pp, cpv, cpe, cps, _) = run_connectivity_core(
+        num_points,
+        all_points,
+        segs,
+        vias,
+        pads,
+        initial_edges,
+        tolerance,
+        strict_fragments,
+        via_in_pad_margin,
+        strict_joint_overlap,
+        emit_edges,
+        false,
+    );
+    (pr, edges, pp, cpv, cpe, cps)
 }
 
 #[inline]
@@ -862,21 +914,8 @@ unsafe fn get_bool_attr_default(obj: *mut ffi::PyObject, name: *mut ffi::PyObjec
 /// combines with pre-resolved `vias_data` and `pads_data`, runs all 8 spatial-index
 /// connectivity stages in native Rust, and returns:
 /// `(pad_roots, edges, pad_pad_cands, custom_pad_via_cands, custom_pad_ep_cands, custom_pad_seg_cands)`.
-#[pyfunction]
-#[pyo3(signature = (
-    segments,
-    layer_to_idx,
-    vias_data,
-    pads_data,
-    num_points,
-    tolerance,
-    strict_fragments,
-    via_in_pad_margin,
-    strict_joint_overlap,
-    emit_edges
-))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-pub fn fast_net_connectivity(
+fn fast_net_connectivity_inner(
     py: Python<'_>,
     segments: &Bound<'_, PyAny>,
     layer_to_idx: &Bound<'_, PyDict>,
@@ -892,6 +931,7 @@ pub fn fast_net_connectivity(
     via_in_pad_margin: Option<f64>,
     strict_joint_overlap: f64,
     emit_edges: bool,
+    return_point_roots: bool,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -899,6 +939,7 @@ pub fn fast_net_connectivity(
     Vec<(u32, u32, f64)>,
     Vec<(u32, u32, f64)>,
     Vec<(u32, u32)>,
+    Vec<u32>,
 )> {
     let seg_list_owned;
     let seg_list: &Bound<'_, PyList> = if let Ok(lst) = segments.downcast::<PyList>() {
@@ -909,6 +950,14 @@ pub fn fast_net_connectivity(
         &seg_list_owned
     };
     let n_segs = seg_list.len();
+    if num_points > u32::MAX as usize {
+        return Err(pyo3::exceptions::PyValueError::new_err("num_points exceeds u32::MAX"));
+    }
+    if n_segs.saturating_mul(2) > num_points {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "num_points is smaller than 2 * len(segments)",
+        ));
+    }
     let mut segs: Vec<SegRec> = Vec::with_capacity(n_segs);
     let mut all_points: Vec<PtRec> = Vec::with_capacity(num_points);
     let mut initial_edges: Vec<(u32, u32)> = Vec::with_capacity(num_points);
@@ -990,6 +1039,11 @@ pub fn fast_net_connectivity(
     // Add via points and intra-via edges
     let mut vias: Vec<ViaRec> = Vec::with_capacity(vias_data.len());
     for (x, y, size, layers, first_pid, via_idx) in vias_data {
+        if (first_pid as usize).saturating_add(layers.len()) > num_points {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "via point IDs exceed num_points",
+            ));
+        }
         let mut mask: u64 = 0;
         let mut pid = first_pid;
         for (k, l) in layers.iter().copied().enumerate() {
@@ -1030,6 +1084,11 @@ pub fn fast_net_connectivity(
         (drill_ax, drill_ay, drill_bx, drill_by, drill_r),
     ) in pads_data
     {
+        if (first_pid as usize).saturating_add(layers.len()) > num_points {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "pad point IDs exceed num_points",
+            ));
+        }
         let mut mask: u64 = 0;
         let mut pid = first_pid;
         for (k, l) in layers.iter().copied().enumerate() {
@@ -1074,7 +1133,7 @@ pub fn fast_net_connectivity(
         }
     }
 
-    Ok(run_connectivity_impl(
+    Ok(run_connectivity_core(
         num_points,
         &all_points,
         &segs,
@@ -1086,7 +1145,120 @@ pub fn fast_net_connectivity(
         via_in_pad_margin,
         strict_joint_overlap,
         emit_edges,
+        return_point_roots,
     ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (
+    segments,
+    layer_to_idx,
+    vias_data,
+    pads_data,
+    num_points,
+    tolerance,
+    strict_fragments,
+    via_in_pad_margin,
+    strict_joint_overlap,
+    emit_edges
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn fast_net_connectivity(
+    py: Python<'_>,
+    segments: &Bound<'_, PyAny>,
+    layer_to_idx: &Bound<'_, PyDict>,
+    vias_data: Vec<(f64, f64, f64, Vec<u8>, u32, u32)>,
+    pads_data: Vec<(
+        (f64, f64, f64, f64, f64, f64, f64),
+        (Vec<u8>, u64, bool, bool, u32, u32),
+        (f64, f64, f64, f64, f64),
+    )>,
+    num_points: usize,
+    tolerance: f64,
+    strict_fragments: bool,
+    via_in_pad_margin: Option<f64>,
+    strict_joint_overlap: f64,
+    emit_edges: bool,
+) -> PyResult<(
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32)>,
+)> {
+    let (pr, edges, pp, cpv, cpe, cps, _) = fast_net_connectivity_inner(
+        py,
+        segments,
+        layer_to_idx,
+        vias_data,
+        pads_data,
+        num_points,
+        tolerance,
+        strict_fragments,
+        via_in_pad_margin,
+        strict_joint_overlap,
+        emit_edges,
+        false,
+    )?;
+    Ok((pr, edges, pp, cpv, cpe, cps))
+}
+
+/// Wave 40D: Companion to `fast_net_connectivity` for zoned/custom-pad nets when
+/// `return_graph=False`: skips emitting tens of thousands of Python `(u, v)` edge
+/// tuples and returns a zero-copy 1D `uint32` NumPy array of `point_roots[0..num_points]`.
+#[pyfunction]
+#[pyo3(signature = (
+    segments,
+    layer_to_idx,
+    vias_data,
+    pads_data,
+    num_points,
+    tolerance,
+    strict_fragments,
+    via_in_pad_margin,
+    strict_joint_overlap
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn fast_net_connectivity_roots<'py>(
+    py: Python<'py>,
+    segments: &Bound<'py, PyAny>,
+    layer_to_idx: &Bound<'py, PyDict>,
+    vias_data: Vec<(f64, f64, f64, Vec<u8>, u32, u32)>,
+    pads_data: Vec<(
+        (f64, f64, f64, f64, f64, f64, f64),
+        (Vec<u8>, u64, bool, bool, u32, u32),
+        (f64, f64, f64, f64, f64),
+    )>,
+    num_points: usize,
+    tolerance: f64,
+    strict_fragments: bool,
+    via_in_pad_margin: Option<f64>,
+    strict_joint_overlap: f64,
+) -> PyResult<(
+    Vec<u32>,
+    Vec<(u32, u32)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32, f64)>,
+    Vec<(u32, u32)>,
+    Bound<'py, numpy::PyArray1<u32>>,
+)> {
+    let (pr, _edges, pp, cpv, cpe, cps, point_roots) = fast_net_connectivity_inner(
+        py,
+        segments,
+        layer_to_idx,
+        vias_data,
+        pads_data,
+        num_points,
+        tolerance,
+        strict_fragments,
+        via_in_pad_margin,
+        strict_joint_overlap,
+        false,
+        true,
+    )?;
+    let pr_arr = numpy::PyArray1::from_vec(py, point_roots);
+    Ok((pr, pp, cpv, cpe, cps, pr_arr))
 }
 
 #[cfg(test)]
