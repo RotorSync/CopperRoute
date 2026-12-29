@@ -239,6 +239,7 @@ def find_via_position(
 
     # Collect all valid via positions, sorted by distance
     valid_positions = []
+    _direct_source_cells = None
 
     # Open via cells within the search radius. The Rust obstacle map returns
     # every non-via-blocked cell nearest-first in one batched FFI call
@@ -268,7 +269,17 @@ def find_via_position(
             4000, _cand_bin if position_filter is None else 0,
         )
         if len(_oc_arr):
-            if position_filter is not None:
+            if (position_filter is None and position_preference is None
+                    and routing_obstacles is not None and config is not None
+                    and _inpad_fallback is None
+                    and -2147483648 <= pad_gx - max_radius_grid
+                    and pad_gx + max_radius_grid <= 2147483647
+                    and -2147483648 <= pad_gy - max_radius_grid
+                    and pad_gy + max_radius_grid <= 2147483647):
+                # Wave 48: _oc_arr is already sorted nearest-first by Rust; build
+                # source_cells directly without astype/_dsq/_fxs/valid_positions/sort.
+                _direct_source_cells = [(gx, gy, 0) for gx, gy in _oc_arr.tolist()]
+            elif position_filter is not None:
                 via_bin = _cand_bin if _raw_n > 4000 else 0
                 seen_bins = set()
                 _step = coord.grid_step
@@ -405,18 +416,14 @@ def find_via_position(
     layer_idx = 0
     pad_gx, pad_gy = coord.to_grid(pad.global_x, pad.global_y)
 
-    source_cells = []
-    src_set = set()
-    n_pref_sources = 0
-    skipped_count = 0
-    # Wave 38B: Both open_via_cells_within_np and the legacy numpy path already
-    # excluded every cell within skip_radius_sq of failed_route_positions, so
-    # re-running an O(N * F) Python `any(...)` loop here is pure redundant work.
-    for cand_i, (_dist_sq, _via_pos, gx, gy) in enumerate(valid_positions):
-        source_cells.append((gx, gy, layer_idx))
-        src_set.add((gx, gy))
-        if cand_i < n_preferred:
-            n_pref_sources += 1
+    if _direct_source_cells is not None:
+        source_cells = _direct_source_cells
+        n_pref_sources = 0
+        skipped_count = 0
+    else:
+        source_cells = [(gx, gy, layer_idx) for _, _, gx, gy in valid_positions]
+        n_pref_sources = min(n_preferred, len(source_cells))
+        skipped_count = 0
 
     if not source_cells:
         if verbose:
@@ -449,9 +456,13 @@ def find_via_position(
 
     path = None
     iterations = 0
+    _add_st_batch = getattr(routing_obstacles, 'add_source_target_cells_batch', None)
     for phase_cells in phases:
-        for gx, gy, _ in phase_cells:
-            routing_obstacles.add_source_target_cell(gx, gy, layer_idx)
+        if _add_st_batch is not None:
+            _add_st_batch(phase_cells)
+        else:
+            for gx, gy, _ in phase_cells:
+                routing_obstacles.add_source_target_cell(gx, gy, layer_idx)
         routing_obstacles.add_source_target_cell(pad_gx, pad_gy, layer_idx)
         # One search, seeded from all candidates; generous budget since it
         # replaces K per-candidate searches.
@@ -471,8 +482,8 @@ def find_via_position(
     if path:
         # The via is the path endpoint that is one of our candidate sources
         # (the other endpoint is the pad target).
-        e0 = (path[0][0], path[0][1])
-        via_cell = e0 if e0 in src_set else (path[-1][0], path[-1][1])
+        e0x, e0y = path[0][0], path[0][1]
+        via_cell = (e0x, e0y) if any(c[0] == e0x and c[1] == e0y for c in source_cells) else (path[-1][0], path[-1][1])
         if verbose and (skipped_count or len(source_cells) > 1):
             print(f"[multi-source {len(source_cells)} cand, {iterations}it]", end=" ")
         return coord.to_float(via_cell[0], via_cell[1])

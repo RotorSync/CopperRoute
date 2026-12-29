@@ -3469,6 +3469,19 @@ impl GridObstacleMap {
         }
     }
 
+    /// Add multiple source/target cells in one batch FFI call (additive twin of add_source_target_cell).
+    pub fn add_source_target_cells_batch(&mut self, cells: Vec<(i32, i32, usize)>) {
+        if cells.is_empty() {
+            return;
+        }
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        for (gx, gy, layer) in cells {
+            if layer < self.num_layers {
+                self.source_target_cells[layer].insert(pack_xy(gx, gy));
+            }
+        }
+    }
+
     /// Replace all source/target cells in one batch FFI call.
     pub fn set_source_target_cells_batch(&mut self, cells: Vec<(i32, i32, usize)>) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
@@ -8126,9 +8139,115 @@ impl GridObstacleMap {
         if w.saturating_mul(h) > 1_000_000 {
             return true;
         }
+        let has_static = !self.static_via_bitmap.is_layer_empty(0);
+        let has_bga = !self.bga_zones.is_empty();
+        if !has_static && !has_bga {
+            if self.blocked_vias.is_empty() {
+                return true;
+            }
+            let tx0 = x0 >> REF_TILE_BITS;
+            let tx1 = x1 >> REF_TILE_BITS;
+            let ty0 = y0 >> REF_TILE_BITS;
+            let ty1 = y1 >> REF_TILE_BITS;
+            for tx in tx0..=tx1 {
+                let lx0 = if tx == tx0 { (x0 & REF_TILE_MASK) as usize } else { 0 };
+                let lx1 = if tx == tx1 { (x1 & REF_TILE_MASK) as usize } else { 15 };
+                for ty in ty0..=ty1 {
+                    let ly0 = if ty == ty0 { (y0 & REF_TILE_MASK) as usize } else { 0 };
+                    let ly1 = if ty == ty1 { (y1 & REF_TILE_MASK) as usize } else { 15 };
+                    let span_mask = (((1u32 << (ly1 - ly0 + 1)) - 1) << ly0) as u16;
+                    match self.blocked_vias.col_mask_at(tx, ty) {
+                        None => return true,
+                        Some(cm) => {
+                            for lx in lx0..=lx1 {
+                                if (cm[lx] & span_mask) != span_mask {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
         for gx in x0..=x1 {
             for gy in y0..=y1 {
                 if !self.is_via_blocked(gx, gy) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Wave 48: Exact boolean equivalent of `!open_via_cells_within_np(cx, cy, radius).is_empty()`
+    /// (and `!open_via_cells_within(cx, cy, radius).is_empty()` for all `radius >= 0`).
+    /// Checks Chebyshev square `[cx - radius..=cx + radius] x [cy - radius..=cy + radius]`
+    /// excluding `(cx, cy)`, returning `true` on the first unblocked cell with zero allocations.
+    pub fn has_unblocked_via_in_rect_excl_center(&self, cx: i32, cy: i32, radius: i32) -> bool {
+        if radius <= 0 {
+            return false;
+        }
+        let x0_i64 = (cx as i64) - (radius as i64);
+        let x1_i64 = (cx as i64) + (radius as i64);
+        let y0_i64 = (cy as i64) - (radius as i64);
+        let y1_i64 = (cy as i64) + (radius as i64);
+        let in_i32_bounds = x0_i64 >= (i32::MIN as i64)
+            && x1_i64 <= (i32::MAX as i64)
+            && y0_i64 >= (i32::MIN as i64)
+            && y1_i64 <= (i32::MAX as i64);
+        let has_static = !self.static_via_bitmap.is_layer_empty(0);
+        let has_bga = !self.bga_zones.is_empty();
+        if in_i32_bounds && !has_static && !has_bga {
+            if self.blocked_vias.is_empty() {
+                return true;
+            }
+            let x0 = x0_i64 as i32;
+            let x1 = x1_i64 as i32;
+            let y0 = y0_i64 as i32;
+            let y1 = y1_i64 as i32;
+            let ctx = cx >> REF_TILE_BITS;
+            let cty = cy >> REF_TILE_BITS;
+            let clx = (cx & REF_TILE_MASK) as usize;
+            let cbit = 1u16 << ((cy & REF_TILE_MASK) as usize);
+            let tx0 = x0 >> REF_TILE_BITS;
+            let tx1 = x1 >> REF_TILE_BITS;
+            let ty0 = y0 >> REF_TILE_BITS;
+            let ty1 = y1 >> REF_TILE_BITS;
+            for tx in tx0..=tx1 {
+                let lx0 = if tx == tx0 { (x0 & REF_TILE_MASK) as usize } else { 0 };
+                let lx1 = if tx == tx1 { (x1 & REF_TILE_MASK) as usize } else { 15 };
+                for ty in ty0..=ty1 {
+                    let ly0 = if ty == ty0 { (y0 & REF_TILE_MASK) as usize } else { 0 };
+                    let ly1 = if ty == ty1 { (y1 & REF_TILE_MASK) as usize } else { 15 };
+                    let span_mask = (((1u32 << (ly1 - ly0 + 1)) - 1) << ly0) as u16;
+                    match self.blocked_vias.col_mask_at(tx, ty) {
+                        None => return true, // at least one cell != (cx, cy) since radius >= 1 (3x3+)
+                        Some(cm) => {
+                            let is_center_tile = tx == ctx && ty == cty;
+                            for lx in lx0..=lx1 {
+                                let req = if is_center_tile && lx == clx {
+                                    span_mask & !cbit
+                                } else {
+                                    span_mask
+                                };
+                                if (cm[lx] & req) != req {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        for dy in -radius..=radius {
+            let gy = cy.wrapping_add(dy);
+            for dx in -radius..=radius {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                if !self.is_via_blocked(cx.wrapping_add(dx), gy) {
                     return true;
                 }
             }
@@ -15292,5 +15411,50 @@ mod wave12_tests {
         assert_eq!(m1.blocked_cells[1].len(), m2.blocked_cells[1].len());
         assert_eq!(m1.content_digest(), m2.content_digest());
         assert!(m1.is_blocked(10, 20, 1));
+    }
+
+    #[test]
+    fn wave48_via_rect_excl_center_and_batch_source_target_parity() {
+        let mut m = GridObstacleMap::new(2);
+        // Empty map: radius=0 -> false, radius>=1 -> true
+        assert!(!m.has_unblocked_via_in_rect_excl_center(10, 10, 0));
+        assert!(m.has_unblocked_via_in_rect_excl_center(10, 10, 1));
+        assert!(m.has_unblocked_via_in_rect(10, 10, 10, 10));
+
+        // Block entire 5x5 around (16, 16) (straddles tile boundary 15/16) EXCEPT center (16, 16)
+        for gx in 14..=18 {
+            for gy in 14..=18 {
+                if gx == 16 && gy == 16 {
+                    continue;
+                }
+                m.blocked_vias.add_span(gx, gy, gy);
+            }
+        }
+        // Center is open -> has_unblocked_via_in_rect is true, but excl_center is false!
+        assert!(m.has_unblocked_via_in_rect(14, 14, 18, 18));
+        assert!(!m.has_unblocked_via_in_rect_excl_center(16, 16, 2));
+        assert!(m.open_via_cells_within(16, 16, 2).is_empty());
+        // Radius 3 reaches outside the 5x5 -> true
+        assert!(m.has_unblocked_via_in_rect_excl_center(16, 16, 3));
+        assert!(!m.open_via_cells_within(16, 16, 3).is_empty());
+
+        // Verify add_source_target_cells_batch is additive
+        m.add_source_target_cell(1, 2, 0);
+        m.add_source_target_cells_batch(vec![(3, 4, 0), (5, 6, 1), (7, 8, 9)]);
+        assert!(m.source_target_cells[0].contains(&pack_xy(1, 2)));
+        assert!(m.source_target_cells[0].contains(&pack_xy(3, 4)));
+        assert!(m.source_target_cells[1].contains(&pack_xy(5, 6)));
+        // Empty batch must NOT bump mutation_rev
+        let rev_before = m.mutation_rev;
+        m.add_source_target_cells_batch(Vec::new());
+        assert_eq!(m.mutation_rev, rev_before);
+        // Large BGA-covered square (>1M cells) must still return exact false
+        let mut m_bga = GridObstacleMap::new(1);
+        m_bga.set_bga_zone(-500, -500, 500, 500);
+        assert!(!m_bga.has_unblocked_via_in_rect_excl_center(0, 0, 500));
+        // i32::MAX wraparound covered by full-domain BGA zone must return exact false
+        let mut m_wrap = GridObstacleMap::new(1);
+        m_wrap.set_bga_zone(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert!(!m_wrap.has_unblocked_via_in_rect_excl_center(i32::MAX, 0, 1));
     }
 }

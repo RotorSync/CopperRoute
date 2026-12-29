@@ -2146,7 +2146,6 @@ def try_tap_pad(
             return corridor_ghosts.via_site_clear(x, y, via_size,
                                                   exclude_net_ids=_gx_ids)
 
-    failed_positions: Set[Tuple[int, int]] = set()
     # Lazy routing_obs gate: avoid building the expensive routing obstacle map
     # when either (a) no unblocked via cell exists anywhere inside the search
     # box, or (b) the pad center itself is an immediate preferred via-in-pad win
@@ -2178,52 +2177,90 @@ def try_tap_pad(
         if _inpad_hit is None:
             _phw_g = max(1, coord.to_grid_dist(_phw))
             _phh_g = max(1, coord.to_grid_dist(_phh))
-            _rot = bool(getattr(pad, 'rect_rotation', 0.0))
-            _found_pref = False
-            for _rr in range(1, max(_phw_g, _phh_g) + 1):
-                for _dx in range(-_rr, _rr + 1):
-                    for _dy in range(-_rr, _rr + 1):
-                        if abs(_dx) != _rr and abs(_dy) != _rr:
-                            continue
-                        if abs(_dx) > _phw_g or abs(_dy) > _phh_g:
-                            continue
-                        _gx, _gy = _pad_gx + _dx, _pad_gy + _dy
-                        if obstacles.is_via_blocked(_gx, _gy):
-                            continue
-                        _bx, _by = coord.to_float(_gx, _gy)
-                        if _rot and not point_in_pad_rect(_bx, _by, pad):
-                            continue
-                        if zone_filter is not None and not zone_filter(_bx, _by):
-                            continue
-                        if ghost_pref is None or ghost_pref(_bx, _by):
-                            _inpad_hit = (_bx, _by)
-                            _found_pref = True
+            # Wave 48: Rust rect pre-check + exact O(R^2) 4-edge ring walk (mirrors
+            # find_via_position, replacing O(R^3) triple loop with 6.7M abs() calls).
+            _has_inpad_open = (
+                _has_rect_fn(_pad_gx - _phw_g, _pad_gy - _phh_g,
+                             _pad_gx + _phw_g, _pad_gy + _phh_g)
+                if _has_rect_fn is not None else True
+            )
+            if _has_inpad_open:
+                _rot = bool(getattr(pad, 'rect_rotation', 0.0))
+                _step_ip = coord.grid_step
+                _max_rr = _phw_g if _phw_g >= _phh_g else _phh_g
+                _found_pref = False
+                for _rr in range(1, _max_rr + 1):
+                    _dx_lo = -_rr if _rr <= _phw_g else -_phw_g
+                    _dx_hi = _rr if _rr <= _phw_g else _phw_g
+                    _dy_lo = -_rr if _rr <= _phh_g else -_phh_g
+                    _dy_hi = _rr if _rr <= _phh_g else _phh_g
+                    _edge_dys = []
+                    if _dy_lo <= -_rr <= _dy_hi:
+                        _edge_dys.append(-_rr)
+                    if _dy_lo <= _rr <= _dy_hi:
+                        _edge_dys.append(_rr)
+                    _full_dys = range(_dy_lo, _dy_hi + 1)
+                    for _dx in range(_dx_lo, _dx_hi + 1):
+                        _dys = _full_dys if (_dx == -_rr or _dx == _rr) else _edge_dys
+                        _gx = _pad_gx + _dx
+                        _bx = _gx * _step_ip
+                        for _dy in _dys:
+                            _gy = _pad_gy + _dy
+                            if obstacles.is_via_blocked(_gx, _gy):
+                                continue
+                            _by = _gy * _step_ip
+                            if _rot and not point_in_pad_rect(_bx, _by, pad):
+                                continue
+                            if zone_filter is not None and not zone_filter(_bx, _by):
+                                continue
+                            if ghost_pref is None or ghost_pref(_bx, _by):
+                                _inpad_hit = (_bx, _by)
+                                _found_pref = True
+                                break
+                            if _inpad_fb is None:
+                                _inpad_fb = (_bx, _by)
+                        if _found_pref:
                             break
-                        if _inpad_fb is None:
-                            _inpad_fb = (_bx, _by)
                     if _found_pref:
                         break
-                if _found_pref:
-                    break
-        if _inpad_hit is None and max_search_radius > 0 and hasattr(obstacles, 'open_via_cells_within'):
-            # If no unblocked external via cell passes zone_filter within the circular
-            # max_search_radius, find_via_position returns _inpad_fb without ever touching
-            # routing_obs. Skip building routing_obs!
+        if _inpad_hit is None and max_search_radius > 0:
+            # If no unblocked external via cell passes zone_filter within max_search_radius,
+            # find_via_position returns _inpad_fb without ever touching routing_obs.
             _mr_g = coord.to_grid_dist(max_search_radius)
-            _open_c = obstacles.open_via_cells_within(_pad_gx, _pad_gy, _mr_g)
-            if not _open_c:
-                _inpad_hit = _inpad_fb
-                _skip_find = True
-            elif zone_filter is not None:
-                _any_z = False
-                _gs_c = coord.grid_step
-                for _ogx, _ogy in _open_c:
-                    if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
-                        _any_z = True
-                        break
-                if not _any_z:
+            if zone_filter is None and hasattr(obstacles, 'has_unblocked_via_in_rect_excl_center'):
+                if not obstacles.has_unblocked_via_in_rect_excl_center(_pad_gx, _pad_gy, _mr_g):
                     _inpad_hit = _inpad_fb
                     _skip_find = True
+            elif zone_filter is not None and hasattr(obstacles, 'open_via_cells_within_np'):
+                _, _oc_np = obstacles.open_via_cells_within_np(_pad_gx, _pad_gy, _mr_g, None, 0, None, 0, 0)
+                if not len(_oc_np):
+                    _inpad_hit = _inpad_fb
+                    _skip_find = True
+                else:
+                    _any_z = False
+                    _gs_c = coord.grid_step
+                    for _ogx, _ogy in _oc_np.tolist():
+                        if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
+                            _any_z = True
+                            break
+                    if not _any_z:
+                        _inpad_hit = _inpad_fb
+                        _skip_find = True
+            elif hasattr(obstacles, 'open_via_cells_within'):
+                _open_c = obstacles.open_via_cells_within(_pad_gx, _pad_gy, _mr_g)
+                if not _open_c:
+                    _inpad_hit = _inpad_fb
+                    _skip_find = True
+                elif zone_filter is not None:
+                    _any_z = False
+                    _gs_c = coord.grid_step
+                    for _ogx, _ogy in _open_c:
+                        if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
+                            _any_z = True
+                            break
+                    if not _any_z:
+                        _inpad_hit = _inpad_fb
+                        _skip_find = True
 
     if _inpad_hit is not None or _skip_find:
         via_pos = _inpad_hit
@@ -2236,7 +2273,7 @@ def try_tap_pad(
             pad_layer=pad_layer,
             net_id=net_id,
             verbose=verbose,
-            failed_route_positions=failed_positions,
+            failed_route_positions=None,
             pending_pads=pending_pads,
             position_filter=zone_filter,
             position_preference=ghost_pref,
