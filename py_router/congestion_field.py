@@ -152,6 +152,7 @@ def register_congestion_field(pcb_data: PCBData, config: GridRouteConfig,
     below is the variant whose demand decays as nets complete.)"""
     cells = compute_congestion_cells(pcb_data, config, len(config.layers))
     if len(cells):
+        cells.flags.writeable = False
         track_proximity_cache[CONGESTION_CACHE_KEY] = cells
 
 

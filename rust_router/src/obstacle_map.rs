@@ -448,6 +448,44 @@ impl TiledI32Map {
         }
     }
 
+    /// Wave 34A: Set exact cell cost (clearing to 0 if `cost <= 0`) without
+    /// allocating a tile when clearing an absent cell. Keeps `self.count` exact.
+    #[inline]
+    pub fn set_exact(&mut self, gx: i32, gy: i32, cost: i32) {
+        let tx = gx >> PROX_TILE_BITS;
+        let ty = gy >> PROX_TILE_BITS;
+        let tkey = pack_xy(tx, ty);
+        if cost <= 0 {
+            if self.count == 0 {
+                return;
+            }
+            let t = if tkey == self.last_key && self.last_idx != u32::MAX {
+                self.last_idx as usize
+            } else {
+                match self.dir.get(tx, ty) {
+                    Some(idx) => {
+                        self.last_key = tkey;
+                        self.last_idx = idx;
+                        idx as usize
+                    }
+                    None => return,
+                }
+            };
+            let slot = &mut self.tiles[t][Self::slot_of(gx, gy)];
+            if *slot != 0 {
+                *slot = 0;
+                self.count -= 1;
+            }
+            return;
+        }
+        let t = self.ensure_tile(tkey, tx, ty);
+        let slot = &mut self.tiles[t][Self::slot_of(gx, gy)];
+        if *slot == 0 {
+            self.count += 1;
+        }
+        *slot = cost;
+    }
+
     /// Wave 31A-2: Batch `set_max` over `(N, 4)` `[layer, gx, gy, cost]` rows for a
     /// `layers: &mut [TiledI32Map]` slice using an 8-slot direct-mapped `(layer, tkey) -> tile_idx`
     /// register/stack cache (eliminates ~90% of `DenseTileDir` lookups on spatially local batches).
@@ -557,6 +595,9 @@ impl TiledI32Map {
             return;
         }
         for (ti, src_tile) in other.tiles.iter().enumerate() {
+            if !src_tile.iter().any(|&v| v > 0) {
+                continue;
+            }
             let (tx, ty) = other.tile_coords[ti];
             let tkey = pack_xy(tx, ty);
             let dst_idx = self.ensure_tile(tkey, tx, ty);
@@ -2312,10 +2353,22 @@ fn is_cell_exempt(ex_layers: &[LayerExempt], l: i32, x: i32, y: i32) -> bool {
 /// Persistent Arc-backed per-layer proximity field for zero-copy attachment
 /// onto `GridObstacleMap` (eliminates re-inserting 500k-1M unchanged static/
 /// fragility/track proximity rows on every net prepare).
+static NEXT_PROX_FIELD_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_prox_field_token() -> u64 {
+    NEXT_PROX_FIELD_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[pyclass]
 pub struct ProximityField {
     #[pyo3(get)]
     pub num_layers: usize,
+    /// Monotonic process-wide state token bumped on every mutation and preserved
+    /// across `clone_field()` (same immutable Arc snapshot). Eliminates `id()`
+    /// recycling and stale in-place mutation cache keys.
+    #[pyo3(get)]
+    pub state_token: u64,
     pub(crate) layers: Arc<Vec<TiledI32Map>>,
 }
 
@@ -2325,6 +2378,7 @@ impl ProximityField {
     pub fn new(num_layers: usize) -> Self {
         Self {
             num_layers,
+            state_token: next_prox_field_token(),
             layers: Arc::new((0..num_layers).map(|_| TiledI32Map::new()).collect()),
         }
     }
@@ -2344,6 +2398,7 @@ impl ProximityField {
         let layers = Arc::make_mut(&mut self.layers);
         if let Some(sl) = arr.as_slice() {
             TiledI32Map::set_max_lxyc_slice(layers, sl);
+            self.state_token = next_prox_field_token();
             return Ok(());
         }
         for row in arr.rows() {
@@ -2353,36 +2408,41 @@ impl ProximityField {
                 layers[layer].set_max(row[1], row[2], cost);
             }
         }
+        self.state_token = next_prox_field_token();
         Ok(())
     }
 
     /// Tile-level max-merge another ProximityField into this one (CoW via Arc::make_mut).
+    /// Accepts `other.num_layers <= self.num_layers` (missing trailing layers treated as empty).
     pub fn merge_from(&mut self, other: &ProximityField) -> PyResult<()> {
-        if self.num_layers != other.num_layers {
+        if other.num_layers > self.num_layers {
             return Err(PyValueError::new_err(
-                "ProximityField.merge_from requires matching num_layers",
+                "ProximityField.merge_from requires other.num_layers <= self.num_layers",
             ));
         }
         if other.is_empty() {
             return Ok(());
         }
         let layers = Arc::make_mut(&mut self.layers);
-        for l in 0..self.num_layers {
+        for l in 0..other.num_layers {
             layers[l].merge_max_from(&other.layers[l]);
         }
+        self.state_token = next_prox_field_token();
         Ok(())
     }
 
-    /// O(1) Arc-shared clone of this ProximityField.
+    /// O(1) Arc-shared clone of this ProximityField (preserves `state_token`).
     pub fn clone_field(&self) -> Self {
         Self {
             num_layers: self.num_layers,
+            state_token: self.state_token,
             layers: Arc::clone(&self.layers),
         }
     }
 
     pub fn clear(&mut self) {
         self.layers = Arc::new((0..self.num_layers).map(|_| TiledI32Map::new()).collect());
+        self.state_token = next_prox_field_token();
     }
 
     #[inline]
@@ -2429,6 +2489,7 @@ impl ProximityField {
                 lmap.set_max(row[0], row[1], cost);
             }
         }
+        self.state_token = next_prox_field_token();
         Ok(())
     }
 
@@ -2496,6 +2557,137 @@ impl ProximityField {
                 idx += 1;
             }
         }
+        self.state_token = next_prox_field_token();
+        Ok(())
+    }
+
+    /// Wave 34A: Incrementally update fragility costs for window `[wj0..wj1, wi0..wi1]`
+    /// directly inside `self.layers[li]` in O(window) time (bit-exact with
+    /// `fragility_rows_from_dist_rs`, zero `(N, 4)` array allocation/realloc/vstack).
+    #[pyo3(signature = (mask, dist, li, gx0, gy0, wj0, wj1, wi0, wi1, depth, scaled_cost, layer_scale=None))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_fragility_window(
+        &mut self,
+        mask: PyReadonlyArray2<bool>,
+        dist: PyReadonlyArray2<i16>,
+        li: usize,
+        gx0: i32,
+        gy0: i32,
+        wj0: usize,
+        wj1: usize,
+        wi0: usize,
+        wi1: usize,
+        depth: i32,
+        scaled_cost: f64,
+        layer_scale: Option<f64>,
+    ) -> PyResult<()> {
+        if li >= self.num_layers {
+            return Err(PyValueError::new_err(
+                "set_fragility_window: layer index out of range",
+            ));
+        }
+        let mv = mask.as_array();
+        let dv = dist.as_array();
+        if mv.shape() != dv.shape() {
+            return Err(PyValueError::new_err(
+                "set_fragility_window: mask and dist shapes must match",
+            ));
+        }
+        let ny = mv.nrows();
+        let nx = mv.ncols();
+        if wj0 >= wj1 || wi0 >= wi1 || wj0 >= ny || wi0 >= nx {
+            return Ok(());
+        }
+        let j_end = wj1.min(ny);
+        let i_end = wi1.min(nx);
+        // L1: Validate coordinate bounds consistently with `fragility_rows_from_dist_rs`.
+        let max_j_off = i32::try_from(j_end - 1).map_err(|_| {
+            PyValueError::new_err("set_fragility_window: y window exceeds i32 range")
+        })?;
+        let max_i_off = i32::try_from(i_end - 1).map_err(|_| {
+            PyValueError::new_err("set_fragility_window: x window exceeds i32 range")
+        })?;
+        if gy0.checked_add(max_j_off).is_none() || gx0.checked_add(max_i_off).is_none() {
+            return Err(PyValueError::new_err(
+                "set_fragility_window: grid coordinate overflow",
+            ));
+        }
+        let layers = Arc::make_mut(&mut self.layers);
+        let lm = &mut layers[li];
+        // M3: depth <= 0 matches fragility_rows_from_dist_rs (emits empty) by clearing the window.
+        if depth <= 0 {
+            for j in wj0..j_end {
+                let gy = gy0 + j as i32;
+                for i in wi0..i_end {
+                    lm.set_exact(gx0 + i as i32, gy, 0);
+                }
+            }
+            self.state_token = next_prox_field_token();
+            return Ok(());
+        }
+        let depth_f = depth as f64;
+        #[inline]
+        fn compute_cost(d: i16, depth_f: f64, scaled_cost: f64, layer_scale: Option<f64>) -> i32 {
+            let frag = 1.0 - ((d as f64) - 1.0) / depth_f;
+            let raw = match layer_scale {
+                Some(sc) => (frag * scaled_cost) * sc,
+                None => frag * scaled_cost,
+            };
+            (raw as i32).max(1)
+        }
+        let lut_len = (depth as usize).min(4096) + 1;
+        let mut cost_lut = vec![0i32; lut_len];
+        for d in 1..lut_len {
+            cost_lut[d] = compute_cost(d as i16, depth_f, scaled_cost, layer_scale);
+        }
+        if let (Some(ms), Some(ds)) = (mv.as_slice(), dv.as_slice()) {
+            for j in wj0..j_end {
+                let gy = gy0 + j as i32;
+                let row_off = j * nx;
+                for i in wi0..i_end {
+                    let idx = row_off + i;
+                    let c = if ms[idx] {
+                        let d = ds[idx];
+                        if d > 0 {
+                            let du = d as usize;
+                            if du < lut_len {
+                                cost_lut[du]
+                            } else {
+                                compute_cost(d, depth_f, scaled_cost, layer_scale)
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    lm.set_exact(gx0 + i as i32, gy, c);
+                }
+            }
+        } else {
+            for j in wj0..j_end {
+                let gy = gy0 + j as i32;
+                for i in wi0..i_end {
+                    let c = if mv[[j, i]] {
+                        let d = dv[[j, i]];
+                        if d > 0 {
+                            let du = d as usize;
+                            if du < lut_len {
+                                cost_lut[du]
+                            } else {
+                                compute_cost(d, depth_f, scaled_cost, layer_scale)
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    lm.set_exact(gx0 + i as i32, gy, c);
+                }
+            }
+        }
+        self.state_token = next_prox_field_token();
         Ok(())
     }
 
@@ -8441,7 +8633,10 @@ impl GridObstacleMap {
                     return Ok(());
                 }
                 let dst = Arc::make_mut(cur);
-                for l in 0..self.num_layers {
+                if dst.len() < field.num_layers {
+                    dst.resize_with(field.num_layers, TiledI32Map::new);
+                }
+                for l in 0..field.num_layers {
                     dst[l].merge_max_from(&field.layers[l]);
                 }
             }
@@ -12359,8 +12554,18 @@ pub fn fragility_rows_from_dist_rs<'py>(
         let empty = numpy::ndarray::Array2::<i32>::zeros((0, 4));
         return Ok(empty.into_pyarray(py));
     }
+    let max_j_off = i32::try_from(ny - 1).map_err(|_| {
+        PyValueError::new_err("fragility_rows_from_dist_rs: y extent exceeds i32 range")
+    })?;
+    let max_i_off = i32::try_from(nx - 1).map_err(|_| {
+        PyValueError::new_err("fragility_rows_from_dist_rs: x extent exceeds i32 range")
+    })?;
+    if gy0.checked_add(max_j_off).is_none() || gx0.checked_add(max_i_off).is_none() {
+        return Err(PyValueError::new_err(
+            "fragility_rows_from_dist_rs: grid coordinate overflow",
+        ));
+    }
     let depth_f = depth as f64;
-    let mut flat: Vec<i32> = Vec::new();
     #[inline]
     fn compute_cost(d: i16, depth_f: f64, scaled_cost: f64, layer_scale: Option<f64>) -> i32 {
         let frag = 1.0 - ((d as f64) - 1.0) / depth_f;
@@ -12370,7 +12575,22 @@ pub fn fragility_rows_from_dist_rs<'py>(
         };
         (raw as i32).max(1)
     }
+    let lut_len = (depth as usize).min(4096) + 1;
+    let mut cost_lut = vec![0i32; lut_len];
+    for d in 1..lut_len {
+        cost_lut[d] = compute_cost(d as i16, depth_f, scaled_cost, layer_scale);
+    }
+    let mut flat: Vec<i32>;
     if let (Some(ms), Some(ds)) = (mv.as_slice(), dv.as_slice()) {
+        // Two-pass exact count -> single allocation (eliminates mimalloc realloc/memcpy/munmap)
+        let mut count = 0usize;
+        let total = ny * nx;
+        for idx in 0..total {
+            if ms[idx] && ds[idx] > 0 {
+                count += 1;
+            }
+        }
+        flat = Vec::with_capacity(count * 4);
         for j in 0..ny {
             let gy = gy0 + j as i32;
             let row_off = j * nx;
@@ -12379,7 +12599,12 @@ pub fn fragility_rows_from_dist_rs<'py>(
                 if ms[idx] {
                     let d = ds[idx];
                     if d > 0 {
-                        let c = compute_cost(d, depth_f, scaled_cost, layer_scale);
+                        let du = d as usize;
+                        let c = if du < lut_len {
+                            cost_lut[du]
+                        } else {
+                            compute_cost(d, depth_f, scaled_cost, layer_scale)
+                        };
                         flat.push(li);
                         flat.push(gx0 + i as i32);
                         flat.push(gy);
@@ -12389,13 +12614,27 @@ pub fn fragility_rows_from_dist_rs<'py>(
             }
         }
     } else {
+        let mut count = 0usize;
+        for j in 0..ny {
+            for i in 0..nx {
+                if mv[[j, i]] && dv[[j, i]] > 0 {
+                    count += 1;
+                }
+            }
+        }
+        flat = Vec::with_capacity(count * 4);
         for j in 0..ny {
             let gy = gy0 + j as i32;
             for i in 0..nx {
                 if mv[[j, i]] {
                     let d = dv[[j, i]];
                     if d > 0 {
-                        let c = compute_cost(d, depth_f, scaled_cost, layer_scale);
+                        let du = d as usize;
+                        let c = if du < lut_len {
+                            cost_lut[du]
+                        } else {
+                            compute_cost(d, depth_f, scaled_cost, layer_scale)
+                        };
                         flat.push(li);
                         flat.push(gx0 + i as i32);
                         flat.push(gy);

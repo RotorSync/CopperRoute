@@ -1669,6 +1669,7 @@ def batch_route_diff_pairs(input_file: str, output_file: str, net_names: List[st
             pcb_data, config.bga_proximity_radius)
     _bga_cells = compute_bga_proximity_cost_cells(config, len(config.layers))
     if len(_bga_cells):
+        _bga_cells.flags.writeable = False
         track_proximity_cache[BGA_PROXIMITY_CACHE_KEY] = _bga_cells
 
     # Congestion-aware soft costs (#424 Phase D): all-layer copper-density

@@ -128,6 +128,90 @@ def _dedup_max(out: np.ndarray) -> np.ndarray:
     return out[keep]
 
 
+try:
+    from grid_router import ProximityField as _PF_ProximityField
+except Exception:
+    _PF_ProximityField = None
+
+
+class _LazyFragilityRows:
+    """Immutable view over a Rust `ProximityField` for one pour net's plane
+    fragility costs (Wave 34B).
+
+    - `obstacle_costs.merge_track_proximity_costs` consumes `_field` directly
+      in Rust with ZERO `(N, 4)` numpy allocation, ZERO `np.vstack`, and ZERO
+      `zlib.crc32`.
+    - Any array consumer (`np.vstack`, indexing, `.tolist()`, tests, SUM mode)
+      materializes the exact deterministic read-only `(N, 4)` int32 array
+      lazily on first access via `_field.to_array()`.
+    """
+    __slots__ = ('_field', '_version_key', '_arr_cache', '_len_cache')
+
+    def __init__(self, field, version_key):
+        self._field = field
+        self._version_key = version_key
+        self._arr_cache = None
+        self._len_cache = None
+
+    def as_array(self) -> np.ndarray:
+        arr = self._arr_cache
+        if arr is None:
+            arr = self._field.to_array()
+            arr.flags.writeable = False
+            self._arr_cache = arr
+        return arr
+
+    def __len__(self) -> int:
+        n = self._len_cache
+        if n is None:
+            n = int(self._field.len())
+            self._len_cache = n
+        return n
+
+    def __array__(self, dtype=None, copy=None):
+        arr = self.as_array()
+        out = arr if dtype is None else np.asarray(arr, dtype=dtype)
+        if copy:
+            return out.copy()
+        return out
+
+    def __getitem__(self, item):
+        return self.as_array()[item]
+
+    def __iter__(self):
+        return iter(self.as_array())
+
+    @property
+    def shape(self):
+        return (len(self), 4)
+
+    @property
+    def dtype(self):
+        return np.dtype(np.int32)
+
+    @property
+    def ndim(self):
+        return 2
+
+    @property
+    def size(self):
+        return len(self) * 4
+
+    @property
+    def nbytes(self):
+        return len(self) * 16
+
+    @property
+    def flags(self):
+        return self.as_array().flags
+
+    def tolist(self):
+        return self.as_array().tolist()
+
+    def copy(self):
+        return self.as_array().copy()
+
+
 def _publish_by_net(cache, rows_by_net, published=(), dirty_nets=None):
     """Write each pour net's deduped rows under its own key, and drop the
     keys in `published` that this publish no longer carries. Returns the
@@ -138,7 +222,9 @@ def _publish_by_net(cache, rows_by_net, published=(), dirty_nets=None):
         if rows:
             key = fragility_cache_key(net_id)
             if dirty_nets is None or net_id in dirty_nets or key not in cache:
-                cache[key] = _dedup_max(np.vstack(rows))
+                arr = _dedup_max(np.vstack(rows))
+                arr.flags.writeable = False
+                cache[key] = arr
             keys.add(key)
     for key in set(published) - keys:
         cache.pop(key, None)
@@ -275,7 +361,8 @@ class FragilityField:
 
     _disc_cache: Dict[int, np.ndarray] = {}
 
-    def __init__(self, states, coord, depth, cell_cost, carve_r_mm, cache):
+    def __init__(self, states, coord, depth, cell_cost, carve_r_mm, cache,
+                 num_layers: int = None):
         self.states = states
         self.coord = coord
         self.depth = depth
@@ -285,6 +372,47 @@ class FragilityField:
         self.refreshes = 0
         self.refresh_s = 0.0
         self._published = {fragility_cache_key(st.net_id) for st in states}
+        max_li = max((int(st.li) for st in states), default=-1)
+        self._num_layers = max(int(num_layers) if num_layers is not None else 0, max_li + 1)
+        self._use_rust_fields = (
+            _PF_ProximityField is not None
+            and hasattr(_PF_ProximityField, 'set_fragility_window')
+            and self._num_layers > 0
+            and 0 < int(depth) <= 0x7FFF_FFFF
+            and all(
+                -0x7000_0000 <= int(st.gx0) <= 0x7000_0000
+                and -0x7000_0000 <= int(st.gy0) <= 0x7000_0000
+                and st.mask.dtype == np.bool_
+                and st.dist.dtype == np.int16
+                for st in states
+            )
+        )
+        self._field_ver = 0
+        self._state_fields = None
+        if self._use_rust_fields and states:
+            self._init_rust_fields()
+        elif states:
+            self.publish()
+
+    def _init_rust_fields(self):
+        self._state_fields = {}
+        for st in self.states:
+            f = _PF_ProximityField(self._num_layers)
+            if st.rows is not None and len(st.rows) > 0:
+                # M2/M7: seed directly from initial st.rows (bit-exact with static
+                # _compute_cells_and_states and avoids rescanning full raster), then
+                # drop st.rows so duplicate (N, 4) arrays are not retained.
+                f.add_rows_batch(np.ascontiguousarray(st.rows, dtype=np.int32))
+            else:
+                _scale = fragility_layer_scale(st.layer, st.net_name)
+                f.set_fragility_window(
+                    st.mask, st.dist, int(st.li), int(st.gx0), int(st.gy0),
+                    0, int(st.H), 0, int(st.W),
+                    int(self.depth), float(self.cell_cost), float(_scale),
+                )
+            st.rows = None
+            self._state_fields[id(st)] = f
+        self.publish()
 
     @classmethod
     def _disc(cls, r: int) -> np.ndarray:
@@ -476,22 +604,83 @@ class FragilityField:
                 bucket.append(s)
             cand_vias = [v for v in pcb_data.vias
                          if umx0 <= v.x <= umx1 and umy0 <= v.y <= umy1]
-            for st, wi0, wi1, wj0, wj1, ci0, ci1, cj0, cj1 in targets:
-                self._carve_window(st, pcb_data, cj0, cj1, ci0, ci1,
-                                   layer_segs=segs_by_layer[st.layer],
-                                   cand_vias=cand_vias)
-                dist = _erode_depth(st.mask[cj0:cj1, ci0:ci1], self.depth)
-                st.dist[wj0:wj1, wi0:wi1] = dist[wj0 - cj0:wj1 - cj0,
-                                                 wi0 - ci0:wi1 - ci0]
-                self._regen_rows(st)
-                dirty_nets.add(st.net_id)
-                dirty_net_layers.add((st.net_id, st.layer))
-        if dirty_nets:
-            self.publish(dirty_nets=dirty_nets, dirty_net_layers=dirty_net_layers)
-            self.refreshes += 1
+            # Drop old published proxy refs for dirty nets before mutating so
+            # Arc::make_mut updates in-place whenever no external snapshot pins
+            # the Arc. Save popped entries so any exception restores them (M1).
+            popped_cache = {}
+            if self._use_rust_fields and self._state_fields is not None:
+                for st, *_ in targets:
+                    ck = fragility_cache_key(st.net_id)
+                    if ck in self.cache and ck not in popped_cache:
+                        popped_cache[ck] = self.cache.pop(ck)
+            try:
+                for st, wi0, wi1, wj0, wj1, ci0, ci1, cj0, cj1 in targets:
+                    self._carve_window(st, pcb_data, cj0, cj1, ci0, ci1,
+                                       layer_segs=segs_by_layer[st.layer],
+                                       cand_vias=cand_vias)
+                    dist = _erode_depth(st.mask[cj0:cj1, ci0:ci1], self.depth)
+                    st.dist[wj0:wj1, wi0:wi1] = dist[wj0 - cj0:wj1 - cj0,
+                                                     wi0 - ci0:wi1 - ci0]
+                    if self._use_rust_fields and self._state_fields is not None:
+                        f = self._state_fields.get(id(st))
+                        if f is not None and st.mask.dtype == np.bool_ and st.dist.dtype == np.int16:
+                            _scale = fragility_layer_scale(st.layer, st.net_name)
+                            # Cover [cj0:cj1, ci0:ci1] (the full region where st.mask
+                            # or st.dist may have changed) for exact parity with _regen_rows.
+                            f.set_fragility_window(
+                                st.mask, st.dist, int(st.li), int(st.gx0), int(st.gy0),
+                                int(cj0), int(cj1), int(ci0), int(ci1),
+                                int(self.depth), float(self.cell_cost), float(_scale),
+                            )
+                            st.rows = None
+                        else:
+                            # L3: keep _state_fields consistent if a state falls back
+                            self._regen_rows(st)
+                            nf = _PF_ProximityField(self._num_layers)
+                            if st.rows is not None and len(st.rows) > 0:
+                                nf.add_rows_batch(np.ascontiguousarray(st.rows, dtype=np.int32))
+                            self._state_fields[id(st)] = nf
+                            st.rows = None
+                    else:
+                        self._regen_rows(st)
+                    dirty_nets.add(st.net_id)
+                    dirty_net_layers.add((st.net_id, st.layer))
+                if dirty_nets:
+                    self.publish(dirty_nets=dirty_nets, dirty_net_layers=dirty_net_layers)
+                    self.refreshes += 1
+            except Exception:
+                for ck, prev_val in popped_cache.items():
+                    if ck not in self.cache:
+                        self.cache[ck] = prev_val
+                raise
         self.refresh_s += _time.perf_counter() - t0
 
     def publish(self, dirty_nets=None, dirty_net_layers=None):
+        if self._use_rust_fields and self._state_fields is not None:
+            by_net_fields: Dict[int, list] = {}
+            for st in self.states:
+                f = self._state_fields.get(id(st))
+                if f is not None and not f.is_empty():
+                    by_net_fields.setdefault(st.net_id, []).append(f)
+            keys = set()
+            for nid, flist in by_net_fields.items():
+                key = fragility_cache_key(nid)
+                if dirty_nets is None or nid in dirty_nets or key not in self.cache:
+                    self._field_ver += 1
+                    if len(flist) == 1:
+                        nf = flist[0].clone_field()
+                    else:
+                        nf = _PF_ProximityField(self._num_layers)
+                        for f in flist:
+                            nf.merge_from(f)
+                    self.cache[key] = _LazyFragilityRows(
+                        nf, (getattr(nf, 'state_token', None), nid, self._field_ver)
+                    )
+                keys.add(key)
+            for key in set(self._published) - keys:
+                self.cache.pop(key, None)
+            self._published = keys
+            return
         layer_cache = getattr(self, '_layer_dedup_cache', None)
         if layer_cache is None:
             layer_cache = self._layer_dedup_cache = {}
@@ -515,7 +704,11 @@ class FragilityField:
         for nid, parts in by_net_parts.items():
             key = fragility_cache_key(nid)
             if dirty_nets is None or nid in dirty_nets or key not in self.cache:
-                self.cache[key] = parts[0] if len(parts) == 1 else np.vstack(parts)
+                arr = parts[0] if len(parts) == 1 else np.vstack(parts)
+                if arr.flags.writeable:
+                    arr = arr.copy()
+                    arr.flags.writeable = False
+                self.cache[key] = arr
             keys.add(key)
         for key in set(self._published) - keys:
             self.cache.pop(key, None)
@@ -834,7 +1027,6 @@ def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
     config._plane_fragility_geometry = geometry
     if not len(cells):
         return
-    _publish_by_net(track_proximity_cache, rows_by_net)
     n_zones = len({(z.layer, z.net_id) for z in pcb_data.zones})
     mode = 'static'
     if dynamic and states:
@@ -847,8 +1039,11 @@ def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
         depth = max(1, int(round(width_mm / config.grid_step)))
         config._fragility_field = FragilityField(
             states, coord, depth, config.cell_cost(fragility_cost_mm()),
-            carve_r_mm=config.clearance, cache=track_proximity_cache)
+            carve_r_mm=config.clearance, cache=track_proximity_cache,
+            num_layers=len(config.layers))
         mode = 'DYNAMIC #466 (=0 via KICAD_PLANE_FRAGILITY_DYNAMIC reverts)'
+    else:
+        _publish_by_net(track_proximity_cache, rows_by_net)
     print(f"Plane fragility field: {len(cells)} cells near the edges of "
           f"{n_zones} pour(s) (KICAD_PLANE_FRAGILITY_COST="
           f"{fragility_cost_mm()}mm-equiv, {mode})")

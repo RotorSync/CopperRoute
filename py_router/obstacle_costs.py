@@ -493,6 +493,7 @@ def compute_track_proximity_for_net(pcb_data: PCBData, net_id: int, config: Grid
         return np.empty((0, 4), dtype=np.int32)
 
     arr = np.array([[layer, gx, gy, cost] for (layer, gx, gy), cost in result.items()], dtype=np.int32)
+    arr.flags.writeable = False
     return arr
 
 
@@ -521,6 +522,17 @@ _BASE_PROX_CACHE_MAX = 8
 _BASE_PROX_CELLS_MAX = 4_000_000
 _LAST_BASE_BY_DICT: "OrderedDict[tuple, tuple]" = OrderedDict()
 _LAST_BASE_BY_DICT_MAX = 8
+_FRAG_PROX_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_FRAG_PROX_CACHE_MAX = 8
+_COMBINED_PROX_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_COMBINED_PROX_CACHE_MAX = 8
+
+
+def _evict_field_cache_budget(cache: OrderedDict, max_entries: int) -> None:
+    total = sum(entry.len() for entry in cache.values())
+    while len(cache) > max_entries or (len(cache) > 1 and total > _BASE_PROX_CELLS_MAX):
+        _, evicted = cache.popitem(last=False)
+        total -= evicted.len()
 
 try:
     from grid_router import ProximityField as _RustProximityField
@@ -683,15 +695,72 @@ def merge_track_proximity_costs(obstacles: GridObstacleMap,
     # persistent ProximityField; small per-net ghost_costs write directly into
     # the overlay without re-inserting 500k-1M unchanged rows or vstacking.
     if use_persistent and not env_knobs.PROXIMITY_SUM:
-        base_items = [(k, arr) for k, arr in per_net_costs.items() if len(arr) > 0]
-        ghost_arrays = ([arr for arr in ghost_costs.values() if len(arr) > 0]
+        n_layers = int(obstacles.num_layers)
+        stable_items = []
+        frag_items = []
+        for k, arr in per_net_costs.items():
+            if len(arr) <= 0:
+                continue
+            lf = getattr(arr, '_field', None)
+            lf_nl = getattr(lf, 'num_layers', None) if lf is not None else None
+            if lf is not None and lf_nl is not None and lf_nl <= n_layers:
+                frag_items.append((k, arr, lf))
+            else:
+                stable_items.append((k, np.asarray(arr) if lf is not None else arr))
+        ghost_arrays = ([np.asarray(arr) if getattr(arr, '_field', None) is not None else arr
+                         for arr in ghost_costs.values() if len(arr) > 0]
                         if ghost_costs else [])
-        if not base_items and not ghost_arrays:
+        if not stable_items and not frag_items and not ghost_arrays:
             return
-        if base_items:
-            base_field = _get_or_build_base_proximity_field(
-                int(obstacles.num_layers), per_net_costs, base_items)
+        base_field = (
+            _get_or_build_base_proximity_field(n_layers, per_net_costs, stable_items)
+            if stable_items else None
+        )
+        frag_field = None
+        if frag_items:
+            if len(frag_items) == 1 and getattr(frag_items[0][2], 'num_layers', None) == n_layers:
+                frag_field = frag_items[0][2]
+            else:
+                f_tokens = tuple(getattr(lf, 'state_token', None) for _, _, lf in frag_items)
+                if all(t is not None for t in f_tokens):
+                    f_sig = (n_layers, tuple((k, tok) for (k, _, _), tok in zip(frag_items, f_tokens)))
+                    f_hit = _FRAG_PROX_CACHE.get(f_sig)
+                    if f_hit is not None:
+                        _FRAG_PROX_CACHE.move_to_end(f_sig)
+                        frag_field = f_hit
+                    else:
+                        nf = _RustProximityField(n_layers)
+                        for _, _, lf in frag_items:
+                            nf.merge_from(lf)
+                        _FRAG_PROX_CACHE[f_sig] = nf
+                        _evict_field_cache_budget(_FRAG_PROX_CACHE, _FRAG_PROX_CACHE_MAX)
+                        frag_field = nf
+                else:
+                    nf = _RustProximityField(n_layers)
+                    for _, _, lf in frag_items:
+                        nf.merge_from(lf)
+                    frag_field = nf
+        if base_field is not None and frag_field is not None:
+            b_tok = getattr(base_field, 'state_token', None)
+            f_tok = getattr(frag_field, 'state_token', None)
+            if b_tok is not None and f_tok is not None:
+                c_key = (n_layers, b_tok, f_tok)
+                comb = _COMBINED_PROX_CACHE.get(c_key)
+                if comb is not None:
+                    _COMBINED_PROX_CACHE.move_to_end(c_key)
+                else:
+                    comb = base_field.clone_field()
+                    comb.merge_from(frag_field)
+                    _COMBINED_PROX_CACHE[c_key] = comb
+                    _evict_field_cache_budget(_COMBINED_PROX_CACHE, _COMBINED_PROX_CACHE_MAX)
+            else:
+                comb = base_field.clone_field()
+                comb.merge_from(frag_field)
+            obstacles.merge_base_proximity_field(comb)
+        elif base_field is not None:
             obstacles.merge_base_proximity_field(base_field)
+        elif frag_field is not None:
+            obstacles.merge_base_proximity_field(frag_field)
         for arr in ghost_arrays:
             obstacles.set_layer_proximity_batch(arr)
         return
