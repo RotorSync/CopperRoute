@@ -2456,14 +2456,27 @@ def analyze_conn_excluding(graph: Dict, excluded_seg_indices=(),
                     'num_copper_components': _n_cu_c,
                 }
             pad_locations = graph['pad_locations']
-            disconnected = []
-            seen_pads = set()
-            for _di in _disc_idxs:
-                loc = pad_locations[_di]
-                pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
-                if pad_key not in seen_pads:
-                    seen_pads.add(pad_key)
-                    disconnected.append(loc)
+            if graph.get('_pad_locs_immutable', False) and type(pad_locations) is list:
+                _pl_keys = graph.get('_pad_loc_keys')
+                if _pl_keys is None or len(_pl_keys) != len(pad_locations):
+                    _pl_keys = [(round(loc[0], 4), round(loc[1], 4), loc[3]) for loc in pad_locations]
+                    graph['_pad_loc_keys'] = _pl_keys
+                disconnected = []
+                seen_pads = set()
+                for _di in _disc_idxs:
+                    pad_key = _pl_keys[_di]
+                    if pad_key not in seen_pads:
+                        seen_pads.add(pad_key)
+                        disconnected.append(pad_locations[_di])
+            else:
+                disconnected = []
+                seen_pads = set()
+                for _di in _disc_idxs:
+                    loc = pad_locations[_di]
+                    pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+                    if pad_key not in seen_pads:
+                        seen_pads.add(pad_key)
+                        disconnected.append(loc)
             return {
                 'connected': _n_pad_c <= 1,
                 'num_components': _n_pad_c,

@@ -2975,7 +2975,7 @@ class StrictRemovalModel:
         import copy as _copy
         from collections import defaultdict
         from check_connected import check_net_connectivity, analyze_conn_excluding
-        from check_weird import via_support_parts
+        from check_weird import via_support_parts_batch
 
         self.net_id = net_id
         self.segs = list(net_segs)
@@ -3016,8 +3016,10 @@ class StrictRemovalModel:
         self._g, self._gp = g, gp
         if isinstance(self._g, dict):
             self._g["_edges_immutable"] = True
+            self._g["_pad_locs_immutable"] = True
         if isinstance(self._gp, dict):
             self._gp["_edges_immutable"] = True
+            self._gp["_pad_locs_immutable"] = True
         self._analyze = analyze_conn_excluding
         self._base_strict_comps = base['num_components']
         self._base_strict_disc = frozenset(base['disconnected_pads'])
@@ -3033,9 +3035,9 @@ class StrictRemovalModel:
         self._via_fixed = []
         self._via_by_layer = []
         self._seg_vias = defaultdict(set)
-        for j, v in enumerate(self.vias):
-            span, fixed, by_seg = via_support_parts(v, self.segs, self.pads, [],
-                                                    self.copper_layers)
+        for j, (span, fixed, by_seg) in enumerate(
+            via_support_parts_batch(self.vias, self.segs, self.pads, [], self.copper_layers)
+        ):
             by_layer = defaultdict(set)
             for i, L in by_seg.items():
                 by_layer[L].add(i)

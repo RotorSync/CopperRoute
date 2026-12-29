@@ -668,21 +668,30 @@ def via_support_parts(v, net_segs, net_pads, net_zones, copper_layers):
     # vias while this check reported none, because every one of them had
     # copper on exactly one end.
     vx, vy = v.x, v.y
+    _v_flt = (type(vx) is float and type(vy) is float and type(r) is float
+              and -1e5 < vx < 1e5 and -1e5 < vy < 1e5 and 0.0 <= r < 1e4)
     by_seg = {}
     for i, s in enumerate(net_segs):
         if s.layer not in span:
             continue
         sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
         _sw = s.width
-        if (type(vx) is float and type(vy) is float and type(sx) is float
-                and type(sy) is float and type(ex) is float and type(ey) is float
+        if (_v_flt and type(sx) is float and type(sy) is float
+                and type(ex) is float and type(ey) is float
                 and type(_sw) in (int, float)):
             lim = r + _sw * 0.5 - 1e-6
-            _lim_bb = lim + 1e-9 + 1e-12 * (abs(vx) + abs(vy) + abs(sx) + abs(sy) + abs(ex) + abs(ey))
-            if (vx < (sx if sx < ex else ex) - _lim_bb or vx > (ex if sx < ex else sx) + _lim_bb
-                    or vy < (sy if sy < ey else ey) - _lim_bb or vy > (ey if sy < ey else sy) + _lim_bb):
-                if not ((sx != ex or sy != ey) and -1e-100 < (ex - sx) < 1e-100 and -1e-100 < (ey - sy) < 1e-100):
-                    continue
+            if -1e5 < sx < 1e5 and -1e5 < sy < 1e5 and -1e5 < ex < 1e5 and -1e5 < ey < 1e5:
+                _lbb = lim + 1e-4
+                _vx0 = vx - _lbb
+                _vx1 = vx + _lbb
+                if (sx < _vx0 and ex < _vx0) or (sx > _vx1 and ex > _vx1):
+                    if not ((sx != ex or sy != ey) and -1e-100 < (ex - sx) < 1e-100 and -1e-100 < (ey - sy) < 1e-100):
+                        continue
+                _vy0 = vy - _lbb
+                _vy1 = vy + _lbb
+                if (sy < _vy0 and ey < _vy0) or (sy > _vy1 and ey > _vy1):
+                    if not ((sx != ex or sy != ey) and -1e-100 < (ex - sx) < 1e-100 and -1e-100 < (ey - sy) < 1e-100):
+                        continue
             if _pt_seg_dist(vx, vy, sx, sy, ex, ey) < lim:
                 by_seg[i] = s.layer
         else:
@@ -739,15 +748,169 @@ def via_support_parts(v, net_segs, net_pads, net_zones, copper_layers):
     return span, fixed, by_seg
 
 
+def via_support_parts_batch(vias, net_segs, net_pads, net_zones, copper_layers):
+    """Wave 46: Batched bit-exact equivalent of `[via_support_parts(v, ...) for v in vias]`.
+
+    Uses single-cell O(1)-per-via 2mm spatial grids for segments and pads when
+    all collections are reusable sequences with `len(vias) >= 4` and
+    `(len(net_segs) >= 16 or len(net_pads) >= 16)`. Pad/zone contact geometry is
+    delegated strictly to `via_support_parts` (preserving #722 single-source
+    pad-contact invariant and exact exception/layer ordering), and `by_seg` keys
+    are emitted in exact ascending segment-index order.
+    """
+    if not (isinstance(vias, (list, tuple))
+            and isinstance(net_segs, (list, tuple))
+            and isinstance(net_pads, (list, tuple))
+            and isinstance(net_zones, (list, tuple))
+            and isinstance(copper_layers, (list, tuple))):
+        return [via_support_parts(v, net_segs, net_pads, net_zones, copper_layers) for v in vias]
+    if len(vias) < 4 or (len(net_segs) < 16 and len(net_pads) < 16):
+        return [via_support_parts(v, net_segs, net_pads, net_zones, copper_layers) for v in vias]
+
+    # Validate vias and collect spans + max radius
+    via_meta = []
+    max_r = 0.0
+    max_pad_margin = COINCIDENCE_TOL
+    for v in vias:
+        vx, vy = v.x, v.y
+        if not (type(vx) is float and type(vy) is float and -1e5 < vx < 1e5 and -1e5 < vy < 1e5):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        r = (getattr(v, 'size', 0.6) or 0.6) / 2.0
+        if not (type(r) is float and 0.0 <= r < 1e4):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        if r > max_r:
+            max_r = r
+        pm = max(r - 1e-6, COINCIDENCE_TOL)
+        if pm > max_pad_margin:
+            max_pad_margin = pm
+        span = _via_span(v, copper_layers)
+        via_meta.append((v, vx, vy, r, pm, span))
+
+    # Build per-layer 2.0mm segment grid (each seg inserted into all cells within max_r + sw/2 + 1e-3)
+    _inv = 0.5
+    _floor = math.floor
+    seg_grid = {}
+    large_segs = {}
+    for i, s in enumerate(net_segs):
+        sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+        sw = s.width
+        if not (type(sx) is float and type(sy) is float and type(ex) is float and type(ey) is float
+                and type(sw) in (int, float)
+                and -1e5 < sx < 1e5 and -1e5 < sy < 1e5 and -1e5 < ex < 1e5 and -1e5 < ey < 1e5
+                and 0.0 <= sw < 1e4):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        if (sx != ex or sy != ey) and -1e-100 < (ex - sx) < 1e-100 and -1e-100 < (ey - sy) < 1e-100:
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        hw = sw * 0.5
+        pad_s = max_r + hw + 1e-3
+        x0 = (sx if sx < ex else ex) - pad_s
+        x1 = (ex if sx < ex else sx) + pad_s
+        y0 = (sy if sy < ey else ey) - pad_s
+        y1 = (ey if sy < ey else sy) + pad_s
+        gx0 = int(_floor(x0 * _inv)); gx1 = int(_floor(x1 * _inv))
+        gy0 = int(_floor(y0 * _inv)); gy1 = int(_floor(y1 * _inv))
+        L = s.layer
+        rec = (i, L, sx, sy, ex, ey, hw)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 24:
+            large_segs.setdefault(L, []).append(rec)
+        else:
+            lg = seg_grid.get(L)
+            if lg is None:
+                lg = {}
+                seg_grid[L] = lg
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    bkt = lg.get((gx, gy))
+                    if bkt is None:
+                        lg[(gx, gy)] = [rec]
+                    else:
+                        bkt.append(rec)
+
+    # Build 2.0mm pad grid without evaluating pad layers/contact geometry here (#722)
+    pad_grid = {}
+    large_pads = []
+    for pi, p in enumerate(net_pads):
+        if getattr(p, 'pad_type', '') == 'np_thru_hole':
+            continue
+        psx, psy = p.size_x, p.size_y
+        pgx, pgy = p.global_x, p.global_y
+        if not (type(p.layers) in (list, tuple, set, frozenset, type(None))
+                and type(psx) in (int, float) and type(psy) in (int, float)
+                and type(pgx) in (int, float) and type(pgy) in (int, float)
+                and -1e5 < pgx < 1e5 and -1e5 < pgy < 1e5
+                and 0.0 <= psx < 1e4 and 0.0 <= psy < 1e4):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        half_max_sz = (psy if psy > psx else psx) * 0.5
+        pad_rad = (half_max_sz + max_pad_margin) * 1.415 + 1e-3
+        gx0 = int(_floor((pgx - pad_rad) * _inv)); gx1 = int(_floor((pgx + pad_rad) * _inv))
+        gy0 = int(_floor((pgy - pad_rad) * _inv)); gy1 = int(_floor((pgy + pad_rad) * _inv))
+        prec = (pi, p)
+        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 24:
+            large_pads.append(prec)
+        else:
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    bkt = pad_grid.get((gx, gy))
+                    if bkt is None:
+                        pad_grid[(gx, gy)] = [prec]
+                    else:
+                        bkt.append(prec)
+
+    out = []
+    for v, vx, vy, r, pm, span in via_meta:
+        cell_key = (int(_floor(vx * _inv)), int(_floor(vy * _inv)))
+        seg_hits = []
+        for L in span:
+            lg = seg_grid.get(L)
+            if lg is not None:
+                bkt = lg.get(cell_key)
+                if bkt:
+                    for i, sL, sx, sy, ex, ey, hw in bkt:
+                        if _pt_seg_dist(vx, vy, sx, sy, ex, ey) < r + hw - 1e-6:
+                            seg_hits.append((i, sL))
+            lbkt = large_segs.get(L)
+            if lbkt:
+                for i, sL, sx, sy, ex, ey, hw in lbkt:
+                    if _pt_seg_dist(vx, vy, sx, sy, ex, ey) < r + hw - 1e-6:
+                        seg_hits.append((i, sL))
+        if len(seg_hits) > 1:
+            seg_hits.sort()
+        by_seg = dict(seg_hits)
+
+        pbkt = pad_grid.get(cell_key)
+        if pbkt or large_pads or net_zones:
+            if pbkt and large_pads:
+                cpads_idx = sorted(pbkt + large_pads)
+                cand_pads = [p for _, p in cpads_idx]
+            elif pbkt:
+                cand_pads = [p for _, p in pbkt]
+            elif large_pads:
+                cand_pads = [p for _, p in large_pads]
+            else:
+                cand_pads = ()
+            _, fixed, _ = via_support_parts(v, (), cand_pads, net_zones, copper_layers)
+        else:
+            fixed = set()
+        out.append((span, fixed, by_seg))
+    return out
+
+
 def _check_unsupported_vias(net_id, name, net_segs, net_vias, net_pads,
                             net_zones, copper_layers, findings):
     """Floating vias: no same-net track copper reaching the barrel, no
     same-net pad whose copper the barrel OVERLAPS, no same-net zone polygon
     around it. The support model is ``via_support_parts``, which the removal
     pass shares (#1063)."""
-    for v in net_vias:
-        span, fixed, by_seg = via_support_parts(v, net_segs, net_pads,
-                                                net_zones, copper_layers)
+    if isinstance(net_vias, (list, tuple)):
+        _vs_iter = zip(
+            net_vias, via_support_parts_batch(net_vias, net_segs, net_pads, net_zones, copper_layers)
+        )
+    else:
+        _vs_iter = (
+            (v, via_support_parts(v, net_segs, net_pads, net_zones, copper_layers))
+            for v in net_vias
+        )
+    for v, (span, fixed, by_seg) in _vs_iter:
         sup = set(fixed) | set(by_seg.values())
         layer_str = ','.join(v.layers) if v.layers else '*.Cu'
         if not sup:

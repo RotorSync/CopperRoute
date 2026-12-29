@@ -1565,6 +1565,181 @@ pub fn cells_to_vertical_spans_rs<'py>(
     }
 }
 
+
+/// Wave 46: Bit-exact channel-centering side-clearance evaluator mirroring
+/// `py_router/beautify.py::_side_clearances_obs` + `_run_asymmetry`.
+#[pyclass]
+pub struct CorridorObsFast {
+    /// Segment records: [ax, ay, dx, dy, inv_l2, hw, x0, y0, x1, y1]
+    segs: Vec<[f64; 10]>,
+    /// Via records: [vx, vy, vr]
+    vias: Vec<[f64; 3]>,
+}
+
+impl CorridorObsFast {
+    #[inline]
+    fn eval_sample_impl(
+        &self,
+        px: f64,
+        py: f64,
+        nx: f64,
+        ny: f64,
+        max_ch_dist: f64,
+        max_ch_dist_sq: f64,
+    ) -> (Option<f64>, Option<f64>) {
+        let mut d_pos: Option<f64> = None;
+        let mut d_neg: Option<f64> = None;
+        let px_lo = px - max_ch_dist;
+        let px_hi = px + max_ch_dist;
+        let py_lo = py - max_ch_dist;
+        let py_hi = py + max_ch_dist;
+
+        for s in &self.segs {
+            if s[8] < px_lo || s[6] > px_hi || s[9] < py_lo || s[7] > py_hi {
+                continue;
+            }
+            let ax = s[0];
+            let ay = s[1];
+            let dx = s[2];
+            let dy = s[3];
+            let inv_l2 = s[4];
+            let (vx, vy) = if inv_l2 == 0.0 {
+                (ax - px, ay - py)
+            } else {
+                let t = ((px - ax) * dx + (py - ay) * dy) * inv_l2;
+                if t <= 0.0 {
+                    (ax - px, ay - py)
+                } else if t >= 1.0 {
+                    (ax + dx - px, ay + dy - py)
+                } else {
+                    (ax + t * dx - px, ay + t * dy - py)
+                }
+            };
+            let d2 = vx * vx + vy * vy;
+            if d2 > max_ch_dist_sq || d2 < 1e-12 {
+                continue;
+            }
+            let proj = vx * nx + vy * ny;
+            if proj * proj < 0.1225 * d2 {
+                continue;
+            }
+            let mut eff_d = d2.sqrt() - s[5];
+            if eff_d < 0.0 {
+                eff_d = 0.0;
+            }
+            if proj > 0.0 {
+                if match d_pos {
+                    None => true,
+                    Some(cur) => eff_d < cur,
+                } {
+                    d_pos = Some(eff_d);
+                }
+            } else if match d_neg {
+                None => true,
+                Some(cur) => eff_d < cur,
+            } {
+                d_neg = Some(eff_d);
+            }
+        }
+
+        for v in &self.vias {
+            let vx = v[0] - px;
+            let vy = v[1] - py;
+            let d2 = vx * vx + vy * vy;
+            if d2 > max_ch_dist_sq || d2 < 1e-12 {
+                continue;
+            }
+            let proj = vx * nx + vy * ny;
+            if proj * proj < 0.1225 * d2 {
+                continue;
+            }
+            let mut eff_d = d2.sqrt() - v[2];
+            if eff_d < 0.0 {
+                eff_d = 0.0;
+            }
+            if proj > 0.0 {
+                if match d_pos {
+                    None => true,
+                    Some(cur) => eff_d < cur,
+                } {
+                    d_pos = Some(eff_d);
+                }
+            } else if match d_neg {
+                None => true,
+                Some(cur) => eff_d < cur,
+            } {
+                d_neg = Some(eff_d);
+            }
+        }
+
+        (d_pos, d_neg)
+    }
+}
+
+#[pymethods]
+impl CorridorObsFast {
+    #[new]
+    fn new(
+        segs: Vec<(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64)>,
+        vias: Vec<(f64, f64, f64)>,
+    ) -> Self {
+        let mut s_out = Vec::with_capacity(segs.len());
+        for (ax, ay, dx, dy, inv_l2, hw, x0, y0, x1, y1) in segs {
+            s_out.push([ax, ay, dx, dy, inv_l2, hw, x0, y0, x1, y1]);
+        }
+        let mut v_out = Vec::with_capacity(vias.len());
+        for (vx, vy, vr) in vias {
+            v_out.push([vx, vy, vr]);
+        }
+        Self {
+            segs: s_out,
+            vias: v_out,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.segs.is_empty() && self.vias.is_empty()
+    }
+
+    fn __bool__(&self) -> bool {
+        !self.is_empty()
+    }
+
+    fn __len__(&self) -> usize {
+        self.segs.len() + self.vias.len()
+    }
+
+    fn eval_run_samples(
+        &self,
+        ax: f64,
+        ay: f64,
+        bx: f64,
+        by: f64,
+        nx: f64,
+        ny: f64,
+        n_s: usize,
+        max_ch_dist: f64,
+    ) -> PyResult<Vec<(Option<f64>, Option<f64>)>> {
+        if n_s > 1_000_000 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "CorridorObsFast.eval_run_samples: n_s exceeds maximum (1_000_000)",
+            ));
+        }
+        let max_ch_dist_sq = max_ch_dist * max_ch_dist;
+        let denom = n_s.saturating_sub(1).max(1) as f64;
+        let dx_ab = bx - ax;
+        let dy_ab = by - ay;
+        let mut out = Vec::with_capacity(n_s);
+        for k in 0..n_s {
+            let t = 0.15 + 0.70 * ((k as f64) / denom);
+            let px = ax + t * dx_ab;
+            let py = ay + t * dy_ab;
+            out.push(self.eval_sample_impl(px, py, nx, ny, max_ch_dist, max_ch_dist_sq));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec<bool> {
     if shell_wall <= 0 {
@@ -2483,5 +2658,33 @@ mod tests {
             extract_shell_spans_bitpacked(&mask, nx, 0, ny, 0, nx, k, 10, -5, 2, &mut got_flat);
             assert_eq!(got_flat, ref_flat, "Mismatch for ny={ny} nx={nx} k={k}");
         }
+    }
+
+    #[test]
+    fn wave46_corridor_obs_fast_exact_parity() {
+        let segs = vec![
+            // Parallel neighbor at y=+1.0, hw=0.125
+            (0.0, 1.0, 10.0, 0.0, 0.01, 0.125, 0.0, 1.0, 10.0, 1.0),
+            // Parallel neighbor at y=-0.8, hw=0.1
+            (0.0, -0.8, 10.0, 0.0, 0.01, 0.1, 0.0, -0.8, 10.0, -0.8),
+            // Degenerate zero-length segment at (5.0, 0.5)
+            (5.0, 0.5, 0.0, 0.0, 0.0, 0.05, 5.0, 0.5, 5.0, 0.5),
+            // Far segment outside max_ch_dist=3.0
+            (0.0, 5.0, 10.0, 0.0, 0.01, 0.1, 0.0, 5.0, 10.0, 5.0),
+        ];
+        let vias = vec![
+            (5.0, -0.4, 0.25),
+            (5.0, 0.0, 0.25), // exact d2==0 skipped (<1e-12)
+        ];
+        let c = CorridorObsFast::new(segs, vias);
+        assert!(!c.is_empty());
+        let res = c.eval_run_samples(0.0, 0.0, 10.0, 0.0, 0.0, 1.0, 5, 3.0).unwrap();
+        assert_eq!(res.len(), 5);
+        // At k=2 (px=5.0, py=0.0): pos hit is deg seg (0.5-0.05=0.45), neg hit is via (0.4-0.25=0.15)
+        assert!((res[2].0.unwrap() - 0.45).abs() < 1e-15);
+        assert!((res[2].1.unwrap() - 0.15).abs() < 1e-15);
+        // At k=0 (px=1.5, py=0.0): pos=1.0-0.125=0.875, neg=0.8-0.1=0.7
+        assert!((res[0].0.unwrap() - 0.875).abs() < 1e-15);
+        assert!((res[0].1.unwrap() - 0.7).abs() < 1e-15);
     }
 }

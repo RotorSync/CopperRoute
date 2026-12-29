@@ -1692,10 +1692,21 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
             for gy in range(gy0, gy1 + 1):
                 g[(gx, gy)].append(item)
 
+    _all_native_f64 = True
     for s in pcb_data.segments:
+        if _all_native_f64 and not (
+            type(s.start_x) is float and type(s.start_y) is float
+            and type(s.end_x) is float and type(s.end_y) is float
+            and type(s.width) in (int, float)
+        ):
+            _all_native_f64 = False
         _grid_add_seg(s)
     for _vi, v in enumerate(pcb_data.vias):
         vr = (getattr(v, 'size', 0.6) or 0.6) * 0.5
+        if _all_native_f64 and not (
+            type(v.x) is float and type(v.y) is float and type(vr) is float
+        ):
+            _all_native_f64 = False
         v_layers = set(via_copper_layers(v, cu_layers)) & layers_present
         gx0 = int(math.floor((v.x - vr) * _inv_ocell))
         gx1 = int(math.floor((v.x + vr) * _inv_ocell))
@@ -1707,6 +1718,16 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
             for gx in range(gx0, gx1 + 1):
                 for gy in range(gy0, gy1 + 1):
                     g[(gx, gy)].append(item)
+
+    try:
+        from routing_utils import _kernels as _get_k_cc
+        _kmod_cc = _get_k_cc()
+        _CorridorObsFast = (
+            getattr(_kmod_cc, 'CorridorObsFast', None)
+            if (_kmod_cc is not None and _all_native_f64) else None
+        )
+    except Exception:
+        _CorridorObsFast = None
 
     def _collect_corridor_obs(ax, ay, bx, by, layer, exclude_ids, pad_r):
         g = layer_obs_grid[layer]
@@ -1720,6 +1741,38 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         gy0 = int(math.floor(y0 * _inv_ocell))
         gy1 = int(math.floor(y1 * _inv_ocell))
         seen_obs = set()
+        if _CorridorObsFast is not None and _all_native_f64:
+            r_segs = []
+            r_vias = []
+            r_segs_append = r_segs.append
+            r_vias_append = r_vias.append
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    bkt = g_get((gx, gy))
+                    if not bkt:
+                        continue
+                    for item in bkt:
+                        if item[0] == 0:
+                            oid = item[6]
+                            if oid in exclude_ids or oid in dead_seg_ids or oid in seen_obs:
+                                continue
+                            seen_obs.add(oid)
+                            if item[10] < x0 or item[8] > x1 or item[11] < y0 or item[9] > y1:
+                                continue
+                            r_segs_append((item[1], item[2], item[3], item[4], item[5],
+                                           item[7], item[8], item[9], item[10], item[11]))
+                        else:
+                            vkey = item[4]
+                            if vkey in seen_obs:
+                                continue
+                            seen_obs.add(vkey)
+                            vx_i, vy_i, vr_i = item[1], item[2], item[3]
+                            if vx_i + vr_i < x0 or vx_i - vr_i > x1 or vy_i + vr_i < y0 or vy_i - vr_i > y1:
+                                continue
+                            r_vias_append((vx_i, vy_i, vr_i))
+            if not r_segs and not r_vias:
+                return ()
+            return _CorridorObsFast(r_segs, r_vias)
         out = []
         out_append = out.append
         for gx in range(gx0, gx1 + 1):
@@ -1818,20 +1871,36 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
         paired_diffs = []
         pos_list = []
         neg_list = []
-        for k in range(n_s):
-            t = 0.15 + 0.70 * (k / max(1, n_s - 1))
-            px = ax + t * (bx - ax)
-            py = ay + t * (by - ay)
-            dp, dn = _side_clearances_obs(px, py, nx, ny, corridor_obs)
-            if dp is not None:
-                pos_list.append(dp)
-            if dn is not None:
-                neg_list.append(dn)
-            if dp is not None and dn is not None:
-                denom = dp + dn
-                if denom >= 1e-6:
-                    paired_asyms.append(abs(dp - dn) / denom)
-                    paired_diffs.append(dp - dn)
+        if (_CorridorObsFast is not None and type(corridor_obs) is _CorridorObsFast
+                and type(ax) is float and type(ay) is float
+                and type(bx) is float and type(by) is float
+                and type(nx) is float and type(ny) is float):
+            samples = corridor_obs.eval_run_samples(ax, ay, bx, by, nx, ny, n_s, _max_ch_dist)
+            for dp, dn in samples:
+                if dp is not None:
+                    pos_list.append(dp)
+                if dn is not None:
+                    neg_list.append(dn)
+                if dp is not None and dn is not None:
+                    denom = dp + dn
+                    if denom >= 1e-6:
+                        paired_asyms.append(abs(dp - dn) / denom)
+                        paired_diffs.append(dp - dn)
+        else:
+            for k in range(n_s):
+                t = 0.15 + 0.70 * (k / max(1, n_s - 1))
+                px = ax + t * (bx - ax)
+                py = ay + t * (by - ay)
+                dp, dn = _side_clearances_obs(px, py, nx, ny, corridor_obs)
+                if dp is not None:
+                    pos_list.append(dp)
+                if dn is not None:
+                    neg_list.append(dn)
+                if dp is not None and dn is not None:
+                    denom = dp + dn
+                    if denom >= 1e-6:
+                        paired_asyms.append(abs(dp - dn) / denom)
+                        paired_diffs.append(dp - dn)
         if paired_asyms:
             mean_asym = sum(paired_asyms) / len(paired_asyms)
             # Use median/mean paired shift direction bounded by min clearance envelope
