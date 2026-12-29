@@ -3812,6 +3812,38 @@ def add_rule_area_keepout_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
             valid_polys = [(p, hs) for p, hs in poly_list if len(p) >= 3]
             if not valid_polys:
                 continue
+            # Direct-attribute check so __getattr__ forwarding proxies
+            # (_StaticStampProxy, _RungPassStampProxy, _RecordingObstacles, etc.)
+            # do not bypass their wrappers and fall back to their wrapped span/mask APIs.
+            _has_direct_ki = (
+                'stamp_keepin_polygon' in getattr(obstacles, '__dict__', ())
+                or any('stamp_keepin_polygon' in c.__dict__ for c in type(obstacles).__mro__)
+            )
+            if _has_direct_ki:
+                _ki_polys = [
+                    (
+                        [(float(pt[0]), float(pt[1])) for pt in p_ring],
+                        [[(float(pt[0]), float(pt[1])) for pt in h] for h in (p_holes or ()) if len(h) >= 3],
+                    )
+                    for p_ring, p_holes in valid_polys
+                ]
+                _clip_t = (float(clip[0]), float(clip[1]), float(clip[2]), float(clip[3])) if clip is not None else None
+                try:
+                    obstacles.stamp_keepin_polygon(
+                        _ki_polys,
+                        float(in_track_clear),
+                        float(in_via_clear),
+                        float(wall),
+                        float(coord.grid_step),
+                        float(GRID_TIE_EPS),
+                        list(layer_idxs),
+                        bool(block_tracks),
+                        bool(block_vias),
+                        _clip_t,
+                    )
+                    continue
+                except ValueError:
+                    pass
             # Union bounding box across allowed polygons expanded by wall
             all_xs = [pt[0] for p, _ in valid_polys for pt in p]
             all_ys = [pt[1] for p, _ in valid_polys for pt in p]

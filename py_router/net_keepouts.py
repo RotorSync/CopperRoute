@@ -348,13 +348,16 @@ class _SpanRecorder:
     the Rust exact scanline polygon stamper and 2D-mask span converter, avoiding
     million-point intermediate cell arrays and sorting on 0.025mm rescue grids."""
 
-    def __init__(self, kp_spans_fn, m2s_fn, cc2s_fn, merge_fn):
+    def __init__(self, kp_spans_fn, m2s_fn, cc2s_fn, merge_fn, ki_spans_fn=None):
         self._kp_spans = kp_spans_fn
+        self._ki_spans = ki_spans_fn
         self._m2s = m2s_fn
         self._cc2s = cc2s_fn
         self._merge = merge_fn
         self.cell_spans: List[np.ndarray] = []
         self.via_spans: List[np.ndarray] = []
+        if ki_spans_fn is not None:
+            self.stamp_keepin_polygon = self._stamp_keepin_polygon
 
     def stamp_keepout_polygon(
         self, outer_poly, holes, track_clear, via_clear,
@@ -362,6 +365,19 @@ class _SpanRecorder:
     ):
         cs, vs = self._kp_spans(
             outer_poly, holes, track_clear, via_clear, grid_step, tie_eps,
+            [int(li) for li in layer_idxs], bool(block_tracks), bool(block_vias), clip,
+        )
+        if len(cs):
+            self.cell_spans.append(cs)
+        if len(vs):
+            self.via_spans.append(vs)
+
+    def _stamp_keepin_polygon(
+        self, polys_with_holes, in_track_clear, in_via_clear, wall,
+        grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None,
+    ):
+        cs, vs = self._ki_spans(
+            polys_with_holes, in_track_clear, in_via_clear, wall, grid_step, tie_eps,
             [int(li) for li in layer_idxs], bool(block_tracks), bool(block_vias), clip,
         )
         if len(cs):
@@ -673,11 +689,13 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
         from grid_router import (
             concat_cells_to_vertical_spans_rs as _cc2s,
             keepout_polygon_vertical_spans_rs as _kp2s,
+            keepin_polygon_vertical_spans_rs as _ki2s,
             mask2d_to_vertical_spans_rs as _m2s,
             merge_vertical_spans_rs as _mvs,
         )
     except Exception:
         _kp2s = None
+        _ki2s = None
         _m2s = None
         _mvs = None
         try:
@@ -709,7 +727,7 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
         else:
             eff_idx = idx
         if _kp2s is not None and _m2s is not None and _mvs is not None:
-            srec = _SpanRecorder(_kp2s, _m2s, _cc2s, _mvs)
+            srec = _SpanRecorder(_kp2s, _m2s, _cc2s, _mvs, ki_spans_fn=_ki2s)
             _stamper(pcb_data, eff_idx)(srec, config)
             res = srec.finish()
         else:

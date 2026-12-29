@@ -2602,6 +2602,10 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cleanup_kernels::mask2d_to_vertical_spans_rs, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::segment_hits_keepout_rings, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::keepout_polygon_vertical_spans_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::keepin_polygon_vertical_spans_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::rasterize_polygon_clear_masks_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(obstacle_map::fragility_rows_from_dist_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(router::run_frontier_pair_parallel, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::merge_vertical_spans_rs, m)?)?;
     m.add_function(wrap_pyfunction!(obstacle_map::seg_pad_edge_dist_analytic, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_components_rs, m)?)?;

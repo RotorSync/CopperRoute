@@ -333,6 +333,18 @@ class FragilityField:
         st.mask[wj0:wj1, wi0:wi1] = win
 
     def _regen_rows(self, st):
+        _scale = fragility_layer_scale(st.layer, st.net_name)
+        try:
+            from grid_router import fragility_rows_from_dist_rs as _fr_rs
+        except ImportError:
+            _fr_rs = None
+        if _fr_rs is not None and st.dist.dtype == np.int16 and st.mask.dtype == np.bool_:
+            rows = _fr_rs(
+                st.mask, st.dist, int(st.li), int(st.gx0), int(st.gy0),
+                int(self.depth), float(self.cell_cost), float(_scale),
+            )
+            st.rows = rows if len(rows) > 0 else None
+            return
         emitted = st.mask & (st.dist > 0)
         if not emitted.any():
             st.rows = None
@@ -340,8 +352,7 @@ class FragilityField:
         jj, ii = np.nonzero(emitted)
         frag = 1.0 - (st.dist[jj, ii].astype(np.float64) - 1) / self.depth
         costs = np.maximum(1, (frag * self.cell_cost
-                                * fragility_layer_scale(
-                                    st.layer, st.net_name)).astype(np.int32))
+                                * _scale).astype(np.int32))
         st.rows = np.column_stack([
             np.full(len(jj), st.li, dtype=np.int32),
             (ii + st.gx0).astype(np.int32),
@@ -702,23 +713,35 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
         # distance-to-boundary in grid steps by iterative 4-neighbour erosion,
         # capped at `depth` (cells deeper than the ramp are never emitted)
         dist = _erode_depth(mask, depth)
-        emitted = mask & (dist > 0)
-        if not emitted.any():
-            continue
-        jj, ii = np.nonzero(emitted)
-        frag = 1.0 - (dist[jj, ii].astype(np.float64) - 1) / depth  # 1 at edge -> ~0 deep
         _zname = getattr(pcb_data.nets.get(znet), 'name', None)
         _lscale = fragility_layer_scale(zlayer, _zname)
         if _lscale <= 0:
             continue  # freely-carvable pour: no fragility rows, no state
         cell_cost = config.cell_cost(cost_mm) * _lscale
-        costs = np.maximum(1, (frag * cell_cost).astype(np.int32))
-        zone_rows = np.column_stack([
-            np.full(len(jj), li, dtype=np.int32),
-            (ii + gx0).astype(np.int32),
-            (jj + gy0).astype(np.int32),
-            costs,
-        ])
+        try:
+            from grid_router import fragility_rows_from_dist_rs as _fr_rs
+        except ImportError:
+            _fr_rs = None
+        if _fr_rs is not None and dist.dtype == np.int16 and mask.dtype == np.bool_:
+            zone_rows = _fr_rs(
+                mask, dist, int(li), int(gx0), int(gy0),
+                int(depth), float(cell_cost),
+            )
+            if len(zone_rows) == 0:
+                continue
+        else:
+            emitted = mask & (dist > 0)
+            if not emitted.any():
+                continue
+            jj, ii = np.nonzero(emitted)
+            frag = 1.0 - (dist[jj, ii].astype(np.float64) - 1) / depth  # 1 at edge -> ~0 deep
+            costs = np.maximum(1, (frag * cell_cost).astype(np.int32))
+            zone_rows = np.column_stack([
+                np.full(len(jj), li, dtype=np.int32),
+                (ii + gx0).astype(np.int32),
+                (jj + gy0).astype(np.int32),
+                costs,
+            ])
         rows.append(zone_rows)
         rows_by_net.setdefault(znet, []).append(zone_rows)
         if want_states:

@@ -154,6 +154,7 @@ impl PartialOrd for PoseOpenEntry {
 }
 
 /// 64x64 cell bitmask tile for fast blocked-frontier tracking (512 bytes/tile).
+#[derive(Clone)]
 struct BlockedTile {
     base_x: i32,
     base_y: i32,
@@ -166,6 +167,7 @@ struct BlockedTile {
 /// Uses 64x64 bitmask tiles with a 1-entry hot tile cache so `track()` is
 /// ~1 cycle on hit (zero FxHashSet per-cell hashing/rehashing) while
 /// `get_blocked()` produces the exact same sorted/sampled output on failure.
+#[derive(Clone)]
 pub struct BlockedCellTracker {
     tiles: Vec<BlockedTile>,
     index: FxHashMap<u64, u32>,

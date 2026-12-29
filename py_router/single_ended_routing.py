@@ -3366,6 +3366,24 @@ def _probe_route_with_frontier_once(
     _bwd_done = not second_reached_max
     _cached_bwd_path = None
     _has_pours = bool(getattr(pcb_data, 'zones', None))
+    _parallel_pair_fn = None
+    _can_parallel = False
+    if (os.environ.get('KICAD_PARALLEL_FRONTIERS', '1') != '0'
+            and _fwd_handle is not None and _bwd_handle is not None):
+        try:
+            from grid_router import (
+                run_frontier_pair_parallel as _parallel_pair_fn,
+                FrontierSearch as _RustFrontierSearch,
+            )
+            _can_parallel = (
+                _fwd_handle is not _bwd_handle
+                and isinstance(_fwd_handle, _RustFrontierSearch)
+                and isinstance(_bwd_handle, _RustFrontierSearch)
+            )
+        except ImportError:
+            _parallel_pair_fn = None
+            _can_parallel = False
+
     if (first_reached_max and second_reached_max
             and _fwd_handle is not None and _bwd_handle is not None
             and _dyn_base >= 150_000
@@ -3378,9 +3396,16 @@ def _probe_route_with_frontier_once(
                 _t1 = max(60_000, probe_iterations * 5)
                 _checkpoints = [c for c in (_t1, 140_000) if probe_iterations < c < _dyn_base]
             for _cap in _checkpoints:
-                if not _fwd_done:
-                    path, _df, _tf, _, _fex = _fwd_handle.run(
-                        router, obstacles, _cap, collect_blocked=False)
+                if _can_parallel and not _fwd_done and not _bwd_done:
+                    _f_res, _b_res, _ = _parallel_pair_fn(
+                        _fwd_handle, _bwd_handle, router, obstacles,
+                        _cap, _cap,
+                        fwd_collect_blocked=False,
+                        bwd_collect_blocked=False,
+                        cancel_bwd_on_fwd_found=True,
+                        cancel_bwd_on_fwd_exhausted=bool(_fwd_exh_proves_bwd),
+                    )
+                    path, _df, _tf, _, _fex = _f_res
                     first_total_iters += _df
                     total_iterations += _df
                     full_iters = _tf
@@ -3397,9 +3422,7 @@ def _probe_route_with_frontier_once(
                             _diag(f"{print_prefix}Forward search exhausted open set ({_tf} < {_dyn_base}); skipping symmetric {second_label} search")
                             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
                             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
-                if not _bwd_done:
-                    path, _db, _tb, _, _bex = _bwd_handle.run(
-                        router, obstacles, _cap, collect_blocked=False)
+                    path, _db, _tb, _, _bex = _b_res
                     second_total_iters += _db
                     total_iterations += _db
                     if path is not None:
@@ -3415,6 +3438,44 @@ def _probe_route_with_frontier_once(
                             _diag(f"{print_prefix}Backward search exhausted open set ({_tb} < {_dyn_base}); skipping symmetric {first_label} search")
                             fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
                             return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                else:
+                    if not _fwd_done:
+                        path, _df, _tf, _, _fex = _fwd_handle.run(
+                            router, obstacles, _cap, collect_blocked=False)
+                        first_total_iters += _df
+                        total_iterations += _df
+                        full_iters = _tf
+                        if path is not None:
+                            forward_blocked = []
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                        if _fex:
+                            _fwd_done = True
+                            forward_blocked = _fwd_handle.get_blocked()
+                            if _fwd_exh_proves_bwd:
+                                if not backward_blocked:
+                                    backward_blocked = _bwd_handle.get_blocked()
+                                _diag(f"{print_prefix}Forward search exhausted open set ({_tf} < {_dyn_base}); skipping symmetric {second_label} search")
+                                fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                                return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                    if not _bwd_done:
+                        path, _db, _tb, _, _bex = _bwd_handle.run(
+                            router, obstacles, _cap, collect_blocked=False)
+                        second_total_iters += _db
+                        total_iterations += _db
+                        if path is not None:
+                            backward_blocked = []
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return path, total_iterations, fb_out, bb_out, True, fwd_iters, bwd_iters
+                        if _bex:
+                            _bwd_done = True
+                            backward_blocked = _bwd_handle.get_blocked()
+                            if _bwd_exh_proves_fwd:
+                                if not forward_blocked:
+                                    forward_blocked = _fwd_handle.get_blocked()
+                                _diag(f"{print_prefix}Backward search exhausted open set ({_tb} < {_dyn_base}); skipping symmetric {first_label} search")
+                                fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                                return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
                 if _fwd_done and _bwd_done:
                     if not forward_blocked:
                         forward_blocked = _fwd_handle.get_blocked()
@@ -3424,34 +3485,39 @@ def _probe_route_with_frontier_once(
                     return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
         elif _bwd_exh_proves_fwd:
             # Poured-plane boards: bit-exact exhaustion-probe interleaving.
-            # Advance forward to 30k first (preserving exact forward paths);
-            # if still open, probe backward to 30k ONLY to prove unreachability
+            # Advance forward to 80k first (preserving exact forward paths);
+            # if still open, probe backward to 20k ONLY to prove unreachability
             # early (saving 170k-1.47M doomed iterations with ZERO path changes).
             # If backward finds a path, cache it as fallback so forward still
             # gets its full budget to avoid pour-splitting detours.
             _f_cap = max(80_000, probe_iterations * 8)
             _b_cap = max(20_000, probe_iterations * 4)
             if probe_iterations < _f_cap < _dyn_base:
-                path, _df, _tf, _, _fex = _fwd_handle.run(
-                    router, obstacles, _f_cap, collect_blocked=False)
-                first_total_iters += _df
-                total_iterations += _df
-                full_iters = _tf
-                if path is not None:
-                    forward_blocked = []
-                    fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
-                    return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
-                if _fex:
-                    _fwd_done = True
-                    forward_blocked = _fwd_handle.get_blocked()
-                    if _fwd_exh_proves_bwd:
+                if _can_parallel and _fwd_exh_proves_bwd:
+                    _f_res, _b_res, _ = _parallel_pair_fn(
+                        _fwd_handle, _bwd_handle, router, obstacles,
+                        _f_cap, _b_cap,
+                        fwd_collect_blocked=False,
+                        bwd_collect_blocked=False,
+                        cancel_bwd_on_fwd_found=True,
+                        cancel_bwd_on_fwd_exhausted=True,
+                    )
+                    path, _df, _tf, _, _fex = _f_res
+                    first_total_iters += _df
+                    total_iterations += _df
+                    full_iters = _tf
+                    if path is not None:
+                        forward_blocked = []
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                    if _fex:
+                        _fwd_done = True
+                        forward_blocked = _fwd_handle.get_blocked()
                         if not backward_blocked:
                             backward_blocked = _bwd_handle.get_blocked()
                         fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
                         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
-                else:
-                    _bp, _db, _tb, _, _bex = _bwd_handle.run(
-                        router, obstacles, _b_cap, collect_blocked=False)
+                    _bp, _db, _tb, _, _bex = _b_res
                     second_total_iters += _db
                     total_iterations += _db
                     if _bp is not None:
@@ -3465,6 +3531,117 @@ def _probe_route_with_frontier_once(
                         _diag(f"{print_prefix}Backward exhaustion probe ({_tb} < {_dyn_base}) proved unreachable; skipping doomed {first_label} search")
                         fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
                         return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                else:
+                    path, _df, _tf, _, _fex = _fwd_handle.run(
+                        router, obstacles, _f_cap, collect_blocked=False)
+                    first_total_iters += _df
+                    total_iterations += _df
+                    full_iters = _tf
+                    if path is not None:
+                        forward_blocked = []
+                        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                        return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                    if _fex:
+                        _fwd_done = True
+                        forward_blocked = _fwd_handle.get_blocked()
+                        if _fwd_exh_proves_bwd:
+                            if not backward_blocked:
+                                backward_blocked = _bwd_handle.get_blocked()
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+                    else:
+                        _bp, _db, _tb, _, _bex = _bwd_handle.run(
+                            router, obstacles, _b_cap, collect_blocked=False)
+                        second_total_iters += _db
+                        total_iterations += _db
+                        if _bp is not None:
+                            _cached_bwd_path = _bp
+                            _bwd_done = True
+                        elif _bex:
+                            _bwd_done = True
+                            backward_blocked = _bwd_handle.get_blocked()
+                            if not forward_blocked:
+                                forward_blocked = _fwd_handle.get_blocked()
+                            _diag(f"{print_prefix}Backward exhaustion probe ({_tb} < {_dyn_base}) proved unreachable; skipping doomed {first_label} search")
+                            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+                            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+
+    # Phase 3 parallel dual-frontier full-budget search (Wave 23): when both
+    # forward and backward handles remain open, run fwd (with full dynamic
+    # ceiling) and bwd (up to base _dyn_base) simultaneously on 2 OS threads
+    # with GIL released and bit-exact early cancellation. If fwd fails without
+    # proving bwd unreachable and bwd still has remaining dynamic ceiling,
+    # resume bwd from _dyn_base with exact _rem_ceil.
+    if (first_reached_max and not _fwd_done
+            and second_reached_max and not _bwd_done
+            and _cached_bwd_path is None
+            and _can_parallel):
+        _diag(f"{print_prefix}Probe: {first_label}={first_probe_iters}, {second_label}={second_probe_iters} iters, trying {first_label} with full iterations...")
+        _fwd_ceil = int(_dyn_kw.get('max_iterations_ceiling', 0) or 0)
+        _f_res, _b_res, _ = _parallel_pair_fn(
+            _fwd_handle, _bwd_handle, router, obstacles,
+            _dyn_base, _dyn_base,
+            fwd_ceiling=_fwd_ceil,
+            bwd_ceiling=0,
+            quantum_cells=float(_dyn_kw.get('quantum_cells', 2.0)),
+            quantum_pct=float(_dyn_kw.get('quantum_pct', 2.0)),
+            grace_tranches=int(_dyn_kw.get('grace_tranches', 0)),
+            fruitless_pct=float(_dyn_kw.get('fruitless_pct', 0.0)),
+            rate_window=int(_dyn_kw.get('rate_window', 0)),
+            rate_cells=float(_dyn_kw.get('rate_cells', 0.0)),
+            rate_pct=float(_dyn_kw.get('rate_pct', 0.0)),
+            fwd_collect_blocked=True,
+            bwd_collect_blocked=False,
+            cancel_bwd_on_fwd_found=True,
+            cancel_bwd_on_fwd_exhausted=bool(_fwd_exh_proves_bwd),
+        )
+        path, _delta_f, full_iters, full_blocked, _fwd_exhausted = _f_res
+        _note_dynamic_extension(full_iters, _dyn_base, print_prefix)
+        first_total_iters += _delta_f
+        total_iterations += _delta_f
+
+        if path is not None:
+            forward_blocked = []
+            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+            return path, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+
+        forward_blocked = full_blocked
+        if _fwd_exh_proves_bwd and _fwd_exhausted:
+            if not backward_blocked:
+                backward_blocked = _bwd_handle.get_blocked()
+            _diag(f"{print_prefix}Forward search exhausted open set ({full_iters} < {_dyn_base}); skipping symmetric {second_label} search")
+            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+            return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
+
+        _bwd_dyn_kw = dict(_dyn_kw)
+        if _bwd_dyn_kw.get('max_iterations_ceiling', 0) > 0 and full_iters > _dyn_base:
+            _rem_ceil = max(_dyn_base, int(_bwd_dyn_kw['max_iterations_ceiling']) - int(full_iters))
+            _bwd_dyn_kw['max_iterations_ceiling'] = _rem_ceil
+
+        _diag(f"{print_prefix}No route found after {full_iters} iterations ({first_label}), trying {second_label}...")
+        path, _delta_b, backward_full_iters, _, _bwd_exh = _b_res
+        second_total_iters += _delta_b
+        total_iterations += _delta_b
+        if (path is None and not _bwd_exh
+                and int(_bwd_dyn_kw.get('max_iterations_ceiling', 0) or 0) > _dyn_base):
+            path, _delta_b2, backward_full_iters, backward_full_blocked, _ = _bwd_handle.run(
+                router, obstacles, _dyn_base, **_bwd_dyn_kw, collect_blocked=True)
+            second_total_iters += _delta_b2
+            total_iterations += _delta_b2
+        else:
+            backward_full_blocked = [] if path is not None else _bwd_handle.get_blocked()
+        _note_dynamic_extension(backward_full_iters, _dyn_base, print_prefix)
+
+        if path is not None:
+            backward_blocked = []
+            fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+            return path, total_iterations, fb_out, bb_out, True, fwd_iters, bwd_iters
+
+        backward_blocked = backward_full_blocked
+        if not forward_blocked:
+            forward_blocked = _fwd_handle.get_blocked()
+        fb_out, bb_out, fwd_iters, bwd_iters = get_fwd_bwd_out()
+        return None, total_iterations, fb_out, bb_out, False, fwd_iters, bwd_iters
 
     if first_reached_max and not _fwd_done:
         _eff_fwd_base = _dyn_base

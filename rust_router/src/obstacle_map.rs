@@ -4218,6 +4218,59 @@ impl GridObstacleMap {
         }
     }
 
+    /// Stamp a keep-in containment region (one or more allowed polygons with optional holes)
+    /// directly as vertical spans using scanline ray-cast + Y-banded edge distance.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (polys_with_holes, in_track_clear, in_via_clear, wall, grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None))]
+    pub fn stamp_keepin_polygon(
+        &mut self,
+        polys_with_holes: Vec<(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)>,
+        in_track_clear: f64,
+        in_via_clear: f64,
+        wall: f64,
+        grid_step: f64,
+        tie_eps: f64,
+        layer_idxs: Vec<usize>,
+        block_tracks: bool,
+        block_vias: bool,
+        clip: Option<(f64, f64, f64, f64)>,
+    ) -> PyResult<()> {
+        let (t_spans, v_spans) = compute_keepin_polygon_spans(
+            &polys_with_holes, in_track_clear, in_via_clear, wall, grid_step, tie_eps,
+            block_tracks, block_vias, clip,
+        ).map_err(PyValueError::new_err)?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if block_tracks && !t_spans.is_empty() {
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut min_y = i32::MAX;
+            let mut max_y = i32::MIN;
+            for &(gx, lo, hi) in &t_spans {
+                if gx < min_x { min_x = gx; }
+                if gx > max_x { max_x = gx; }
+                if lo < min_y { min_y = lo; }
+                if hi > max_y { max_y = hi; }
+            }
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            let bm = &mut self.blocked_bitmap;
+            for &li in &layer_idxs {
+                if li < self.num_layers {
+                    for &(gx, lo, hi) in &t_spans {
+                        self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
+                            bm.set_fast(gx, gy, li);
+                        });
+                    }
+                }
+            }
+        }
+        if block_vias {
+            for &(gx, lo, hi) in &v_spans {
+                self.blocked_vias.add_span(gx, lo, hi);
+            }
+        }
+        Ok(())
+    }
+
     /// Exact Rust twin of `pcb_modification.py:_local_single_layer_route`
     /// fallback 2D A* (8-connected, turn_penalty=0.05, corner-squeeze guard,
     /// octile heuristic, exact `max_g_cost` & `max_exp`). Operates directly on
@@ -10580,6 +10633,708 @@ pub fn keepout_polygon_vertical_spans_rs<'py>(
     Ok((c_arr.into_pyarray(py), v_arr.into_pyarray(py)))
 }
 
+/// Exact Rust twin of `obstacle_map.py:add_rule_area_keepout_obstacles` keep-in branch:
+/// computes `(track_spans, via_spans)` as vertical `(gx, y_lo, y_hi)` runs for one or
+/// more allowed polygons (each with optional holes), surrounded by a barrier band of
+/// thickness `wall` and inward copper-clearance margins `in_track_clear` / `in_via_clear`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_keepin_polygon_spans(
+    polys_with_holes: &[(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)],
+    in_track_clear: f64,
+    in_via_clear: f64,
+    wall: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    block_tracks: bool,
+    block_vias: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> Result<(Vec<(i32, i32, i32)>, Vec<(i32, i32, i32)>), &'static str> {
+    if grid_step <= 0.0 || (!block_tracks && !block_vias) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let inv_step = 1.0 / grid_step;
+    struct KiEdge {
+        x1: f64, y1: f64, y2: f64,
+        dx: f64, dy: f64, len_sq: f64,
+        min_x: f64, max_x: f64, min_y: f64, max_y: f64,
+    }
+    fn build_edges(poly: &[(f64, f64)]) -> (Vec<KiEdge>, f64, f64, f64, f64) {
+        let n = poly.len();
+        let mut edges = Vec::with_capacity(n);
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for i in 0..n {
+            let (x1, y1) = poly[i];
+            let (x2, y2) = poly[(i + 1) % n];
+            let dx = x2 - x1;
+            let dy = y2 - y1;
+            let ex0 = x1.min(x2);
+            let ex1 = x1.max(x2);
+            let ey0 = y1.min(y2);
+            let ey1 = y1.max(y2);
+            if ex0 < min_x { min_x = ex0; }
+            if ex1 > max_x { max_x = ex1; }
+            if ey0 < min_y { min_y = ey0; }
+            if ey1 > max_y { max_y = ey1; }
+            edges.push(KiEdge {
+                x1, y1, y2, dx, dy,
+                len_sq: dx * dx + dy * dy,
+                min_x: ex0, max_x: ex1, min_y: ey0, max_y: ey1,
+            });
+        }
+        (edges, min_x, max_x, min_y, max_y)
+    }
+    #[inline]
+    fn pt_edge_dist_sq(px: f64, py: f64, e: &KiEdge) -> f64 {
+        if e.len_sq < 1e-10 {
+            let rx = px - e.x1;
+            let ry = py - e.y1;
+            return rx * rx + ry * ry;
+        }
+        let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+        let cx = e.x1 + t * e.dx;
+        let cy = e.y1 + t * e.dy;
+        let rx = px - cx;
+        let ry = py - cy;
+        rx * rx + ry * ry
+    }
+
+    struct PolyData {
+        edges: Vec<KiEdge>,
+        r_gx_lo: i32,
+        r_gx_hi: i32,
+        r_gy_lo: i32,
+        r_gy_hi: i32,
+        holes: Vec<(Vec<KiEdge>, f64, f64, f64, f64)>,
+    }
+
+    let mut all_min_x = f64::INFINITY;
+    let mut all_max_x = f64::NEG_INFINITY;
+    let mut all_min_y = f64::INFINITY;
+    let mut all_max_y = f64::NEG_INFINITY;
+    let mut raw_polys: Vec<(&[(f64, f64)], &[Vec<(f64, f64)>])> = Vec::new();
+    for (p, hs) in polys_with_holes {
+        if p.len() < 3 {
+            continue;
+        }
+        for &(x, y) in p {
+            if x < all_min_x { all_min_x = x; }
+            if x > all_max_x { all_max_x = x; }
+            if y < all_min_y { all_min_y = y; }
+            if y > all_max_y { all_max_y = y; }
+        }
+        raw_polys.push((p.as_slice(), hs.as_slice()));
+    }
+    if raw_polys.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let outer_margin = wall + grid_step;
+    let mut ux0 = (all_min_x - wall) - grid_step;
+    let mut uy0 = (all_min_y - wall) - grid_step;
+    let mut ux1 = (all_max_x + wall) + grid_step;
+    let mut uy1 = (all_max_y + wall) + grid_step;
+    if let Some((cx0, cy0, cx1, cy1)) = clip {
+        if cx0 > ux0 { ux0 = cx0; }
+        if cy0 > uy0 { uy0 = cy0; }
+        if cx1 < ux1 { ux1 = cx1; }
+        if cy1 < uy1 { uy1 = cy1; }
+        if ux0 > ux1 || uy0 > uy1 {
+            let wgx0 = (cx0 * inv_step).round_ties_even() as i32;
+            let wgy0 = (cy0 * inv_step).round_ties_even() as i32;
+            let wgx1 = (cx1 * inv_step).round_ties_even() as i32;
+            let wgy1 = (cy1 * inv_step).round_ties_even() as i32;
+            if wgx1 < wgx0 || wgy1 < wgy0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let Some(wnx) = wgx1.checked_sub(wgx0).and_then(|d| d.checked_add(1)) else {
+                return Err("compute_keepin_polygon_spans: clip-outside span overflow");
+            };
+            if wnx <= 0 {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            if wnx > 50_000_000 {
+                return Err("compute_keepin_polygon_spans: clip-outside span exceeds limit");
+            }
+            let mut spans = Vec::with_capacity(wnx as usize);
+            for gx in wgx0..=wgx1 {
+                spans.push((gx, wgy0, wgy1));
+            }
+            let t_sp = if block_tracks { spans.clone() } else { Vec::new() };
+            let v_sp = if block_vias { spans } else { Vec::new() };
+            return Ok((t_sp, v_sp));
+        }
+    }
+
+    let u_gx_lo = (ux0 * inv_step).round_ties_even() as i32;
+    let u_gy_lo = (uy0 * inv_step).round_ties_even() as i32;
+    let u_gx_hi = (ux1 * inv_step).round_ties_even() as i32;
+    let u_gy_hi = (uy1 * inv_step).round_ties_even() as i32;
+    if u_gx_hi < u_gx_lo || u_gy_hi < u_gy_lo {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let Some(nx_span) = u_gx_hi.checked_sub(u_gx_lo).and_then(|d| d.checked_add(1)) else {
+        return Err("compute_keepin_polygon_spans: grid span overflow");
+    };
+    if nx_span <= 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if nx_span > 50_000_000 {
+        return Err("compute_keepin_polygon_spans: grid span exceeds limit");
+    }
+    let nx = nx_span as usize;
+
+    let mut poly_data: Vec<PolyData> = Vec::with_capacity(raw_polys.len());
+    for (p_ring, p_holes) in &raw_polys {
+        let (edges, pmin_x, pmax_x, pmin_y, pmax_y) = build_edges(p_ring);
+        let px0 = (pmin_x - outer_margin).max(ux0);
+        let py0 = (pmin_y - outer_margin).max(uy0);
+        let px1 = (pmax_x + outer_margin).min(ux1);
+        let py1 = (pmax_y + outer_margin).min(uy1);
+        if px0 > px1 || py0 > py1 {
+            continue;
+        }
+        let r_gx_lo = (px0 * inv_step).round_ties_even() as i32;
+        let r_gy_lo = (py0 * inv_step).round_ties_even() as i32;
+        let r_gx_hi = (px1 * inv_step).round_ties_even() as i32;
+        let r_gy_hi = (py1 * inv_step).round_ties_even() as i32;
+        if r_gx_hi < r_gx_lo || r_gy_hi < r_gy_lo {
+            continue;
+        }
+        let holes: Vec<(Vec<KiEdge>, f64, f64, f64, f64)> = p_holes
+            .iter()
+            .filter(|h| h.len() >= 3)
+            .map(|h| build_edges(h))
+            .collect();
+        poly_data.push(PolyData {
+            edges, r_gx_lo, r_gx_hi, r_gy_lo, r_gy_hi, holes,
+        });
+    }
+    if poly_data.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let t_thr = in_track_clear - tie_eps;
+    let v_thr = in_via_clear - tie_eps;
+    let t_thr_sq = if t_thr > 0.0 { t_thr * t_thr } else { -1.0 };
+    let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
+    let wall_sq = if wall >= 0.0 { wall * wall } else { -1.0 };
+    let inside_band = t_thr.max(v_thr).max(0.0);
+    let hole_band = in_track_clear.max(in_via_clear).max(0.0);
+
+    let mut t_run_lo: Vec<Option<i32>> = if block_tracks { vec![None; nx] } else { Vec::new() };
+    let mut v_run_lo: Vec<Option<i32>> = if block_vias { vec![None; nx] } else { Vec::new() };
+    let mut t_spans: Vec<(i32, i32, i32)> = Vec::new();
+    let mut v_spans: Vec<(i32, i32, i32)> = Vec::new();
+
+    struct ActivePolyRow {
+        pidx: usize,
+        x_cross: Vec<f64>,
+        cidx: usize,
+        row_edges_in: Vec<usize>,
+        row_edges_out: Vec<usize>,
+        active_holes: Vec<(usize, Vec<f64>, usize, Vec<usize>)>,
+    }
+
+    let mut active_polys: Vec<ActivePolyRow> = Vec::with_capacity(poly_data.len());
+    for gy in u_gy_lo..=u_gy_hi {
+        let py = (gy as f64) * grid_step;
+        active_polys.clear();
+        for (pidx, pd) in poly_data.iter().enumerate() {
+            if gy < pd.r_gy_lo || gy > pd.r_gy_hi {
+                continue;
+            }
+            let mut x_cross = Vec::with_capacity(16);
+            let mut row_edges_in = Vec::with_capacity(pd.edges.len());
+            let mut row_edges_out = Vec::with_capacity(pd.edges.len());
+            for (ei, e) in pd.edges.iter().enumerate() {
+                if (e.y1 > py) != (e.y2 > py) {
+                    x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                }
+                if py >= e.min_y - inside_band && py <= e.max_y + inside_band {
+                    row_edges_in.push(ei);
+                }
+                if py >= e.min_y - wall && py <= e.max_y + wall {
+                    row_edges_out.push(ei);
+                }
+            }
+            x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+
+            let mut active_holes = Vec::new();
+            for (hidx, (he, _, _, hmin_y, hmax_y)) in pd.holes.iter().enumerate() {
+                if py < *hmin_y - hole_band || py > *hmax_y + hole_band {
+                    continue;
+                }
+                let mut hc = Vec::with_capacity(8);
+                let mut hre = Vec::new();
+                for (ei, e) in he.iter().enumerate() {
+                    if (e.y1 > py) != (e.y2 > py) {
+                        hc.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+                    }
+                    if py >= e.min_y - hole_band && py <= e.max_y + hole_band {
+                        hre.push(ei);
+                    }
+                }
+                if !hc.is_empty() || !hre.is_empty() {
+                    hc.sort_unstable_by(|a, b| a.total_cmp(b));
+                    active_holes.push((hidx, hc, 0usize, hre));
+                }
+            }
+            active_polys.push(ActivePolyRow {
+                pidx, x_cross, cidx: 0, row_edges_in, row_edges_out, active_holes,
+            });
+        }
+
+        for col in 0..nx {
+            let gx = u_gx_lo + col as i32;
+            let px = (gx as f64) * grid_step;
+            let mut near_or_in = false;
+            let mut allowed_t = false;
+            let mut allowed_v = false;
+
+            for ap in &mut active_polys {
+                let pd = &poly_data[ap.pidx];
+                if gx < pd.r_gx_lo || gx > pd.r_gx_hi {
+                    continue;
+                }
+                let n_cross = ap.x_cross.len();
+                while ap.cidx < n_cross && ap.x_cross[ap.cidx] <= px {
+                    ap.cidx += 1;
+                }
+                let p_in = ((n_cross - ap.cidx) & 1) == 1;
+                if !p_in {
+                    if !near_or_in && wall >= 0.0 {
+                        let mut hit = false;
+                        for &ei in &ap.row_edges_out {
+                            let e = &pd.edges[ei];
+                            if px < e.min_x - wall || px > e.max_x + wall {
+                                continue;
+                            }
+                            if pt_edge_dist_sq(px, py, e) <= wall_sq {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if hit {
+                            near_or_in = true;
+                        }
+                    }
+                    continue;
+                }
+                near_or_in = true;
+                let mut p_allow_t = true;
+                let mut p_allow_v = true;
+                if inside_band > 0.0 && !ap.row_edges_in.is_empty() {
+                    let mut min_d2 = f64::INFINITY;
+                    for &ei in &ap.row_edges_in {
+                        let e = &pd.edges[ei];
+                        if px < e.min_x - inside_band || px > e.max_x + inside_band {
+                            continue;
+                        }
+                        let d2 = pt_edge_dist_sq(px, py, e);
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                        }
+                    }
+                    if min_d2 < t_thr_sq {
+                        p_allow_t = false;
+                    }
+                    if min_d2 < v_thr_sq {
+                        p_allow_v = false;
+                    }
+                }
+                if (p_allow_t || p_allow_v) && !ap.active_holes.is_empty() {
+                    for (hidx, hc, hcidx, hre) in &mut ap.active_holes {
+                        let (he, hmin_x, hmax_x, _, _) = &pd.holes[*hidx];
+                        let nhc = hc.len();
+                        while *hcidx < nhc && hc[*hcidx] <= px {
+                            *hcidx += 1;
+                        }
+                        if px < *hmin_x - hole_band || px > *hmax_x + hole_band {
+                            continue;
+                        }
+                        let h_in = ((nhc - *hcidx) & 1) == 1;
+                        if h_in {
+                            p_allow_t = false;
+                            p_allow_v = false;
+                            break;
+                        }
+                        let mut h_min_d2 = f64::INFINITY;
+                        for &ei in hre.iter() {
+                            let e = &he[ei];
+                            if px < e.min_x - hole_band || px > e.max_x + hole_band {
+                                continue;
+                            }
+                            let d2 = pt_edge_dist_sq(px, py, e);
+                            if d2 < h_min_d2 {
+                                h_min_d2 = d2;
+                            }
+                        }
+                        if p_allow_t && h_min_d2 < t_thr_sq {
+                            p_allow_t = false;
+                        }
+                        if p_allow_v && h_min_d2 < v_thr_sq {
+                            p_allow_v = false;
+                        }
+                        if !p_allow_t && !p_allow_v {
+                            break;
+                        }
+                    }
+                }
+                if p_allow_t { allowed_t = true; }
+                if p_allow_v { allowed_v = true; }
+            }
+
+            if block_tracks {
+                let tb = near_or_in && !allowed_t;
+                if tb {
+                    if t_run_lo[col].is_none() {
+                        t_run_lo[col] = Some(gy);
+                    }
+                } else if let Some(lo) = t_run_lo[col].take() {
+                    t_spans.push((gx, lo, gy - 1));
+                }
+            }
+            if block_vias {
+                let vb = near_or_in && !allowed_v;
+                if vb {
+                    if v_run_lo[col].is_none() {
+                        v_run_lo[col] = Some(gy);
+                    }
+                } else if let Some(lo) = v_run_lo[col].take() {
+                    v_spans.push((gx, lo, gy - 1));
+                }
+            }
+        }
+    }
+    if block_tracks {
+        for col in 0..nx {
+            if let Some(lo) = t_run_lo[col].take() {
+                t_spans.push((u_gx_lo + col as i32, lo, u_gy_hi));
+            }
+        }
+    }
+    if block_vias {
+        for col in 0..nx {
+            if let Some(lo) = v_run_lo[col].take() {
+                v_spans.push((u_gx_lo + col as i32, lo, u_gy_hi));
+            }
+        }
+    }
+    t_spans.sort_unstable();
+    v_spans.sort_unstable();
+    Ok((t_spans, v_spans))
+}
+
+#[pyfunction]
+#[pyo3(signature = (polys_with_holes, in_track_clear, in_via_clear, wall, grid_step, tie_eps, layer_idxs, block_tracks, block_vias, clip=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn keepin_polygon_vertical_spans_rs<'py>(
+    py: Python<'py>,
+    polys_with_holes: Vec<(Vec<(f64, f64)>, Vec<Vec<(f64, f64)>>)>,
+    in_track_clear: f64,
+    in_via_clear: f64,
+    wall: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    layer_idxs: Vec<i32>,
+    block_tracks: bool,
+    block_vias: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> PyResult<(Bound<'py, PyArray2<i32>>, Bound<'py, PyArray2<i32>>)> {
+    let (t_spans, v_spans) = compute_keepin_polygon_spans(
+        &polys_with_holes, in_track_clear, in_via_clear, wall, grid_step, tie_eps,
+        block_tracks, block_vias, clip,
+    ).map_err(PyValueError::new_err)?;
+    let mut c_flat: Vec<i32> = Vec::with_capacity(t_spans.len().saturating_mul(layer_idxs.len()).saturating_mul(4));
+    if block_tracks && !t_spans.is_empty() && !layer_idxs.is_empty() {
+        for &li in &layer_idxs {
+            for &(gx, lo, hi) in &t_spans {
+                c_flat.push(gx);
+                c_flat.push(lo);
+                c_flat.push(hi);
+                c_flat.push(li);
+            }
+        }
+    }
+    let mut v_flat: Vec<i32> = Vec::with_capacity(v_spans.len().saturating_mul(3));
+    if block_vias && !v_spans.is_empty() {
+        for &(gx, lo, hi) in &v_spans {
+            v_flat.push(gx);
+            v_flat.push(lo);
+            v_flat.push(hi);
+        }
+    }
+    let cm = c_flat.len() / 4;
+    let vm = v_flat.len() / 3;
+    let c_arr = numpy::ndarray::Array2::from_shape_vec((cm, 4), c_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let v_arr = numpy::ndarray::Array2::from_shape_vec((vm, 3), v_flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((c_arr.into_pyarray(py), v_arr.into_pyarray(py)))
+}
+
+/// Fast Rust twin of `pairwise_clearances.py` `_rasterize_polygon_box` for a single
+/// zone polygon: computes compact clipped 2D boolean masks for tracks and/or vias
+/// using exact scanline ray-cast + Y-banded edge distance.
+#[pyfunction]
+#[pyo3(signature = (poly, grid_step, t_clear, v_clear, tie_eps, need_t, need_v, clip=None))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn rasterize_polygon_clear_masks_rs<'py>(
+    py: Python<'py>,
+    poly: Vec<(f64, f64)>,
+    grid_step: f64,
+    t_clear: f64,
+    v_clear: f64,
+    tie_eps: f64,
+    need_t: bool,
+    need_v: bool,
+    clip: Option<(f64, f64, f64, f64)>,
+) -> PyResult<Option<(i32, i32, Option<Bound<'py, PyArray2<bool>>>, Option<Bound<'py, PyArray2<bool>>>)>> {
+    if poly.len() < 3 || grid_step <= 0.0 || (!need_t && !need_v) {
+        return Ok(None);
+    }
+    let margin = (if need_t { t_clear } else { 0.0 }).max(if need_v { v_clear } else { 0.0 }) + grid_step;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &poly {
+        if x < min_x { min_x = x; }
+        if x > max_x { max_x = x; }
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+    }
+    let mut cmin_x = min_x - margin;
+    let mut cmax_x = max_x + margin;
+    let mut cmin_y = min_y - margin;
+    let mut cmax_y = max_y + margin;
+    if let Some((cx0, cy0, cx1, cy1)) = clip {
+        if cx0 > cmin_x { cmin_x = cx0; }
+        if cy0 > cmin_y { cmin_y = cy0; }
+        if cx1 < cmax_x { cmax_x = cx1; }
+        if cy1 < cmax_y { cmax_y = cy1; }
+        if cmin_x > cmax_x || cmin_y > cmax_y {
+            return Ok(None);
+        }
+    }
+    let inv_step = 1.0 / grid_step;
+    let gx_lo = (cmin_x * inv_step).round_ties_even() as i32;
+    let gx_hi = (cmax_x * inv_step).round_ties_even() as i32;
+    let gy_lo = (cmin_y * inv_step).round_ties_even() as i32;
+    let gy_hi = (cmax_y * inv_step).round_ties_even() as i32;
+    if gx_hi < gx_lo || gy_hi < gy_lo {
+        return Ok(None);
+    }
+    let Some(nx_i32) = gx_hi.checked_sub(gx_lo).and_then(|d| d.checked_add(1)) else {
+        return Err(PyValueError::new_err("rasterize_polygon_clear_masks_rs: x span overflow"));
+    };
+    let Some(ny_i32) = gy_hi.checked_sub(gy_lo).and_then(|d| d.checked_add(1)) else {
+        return Err(PyValueError::new_err("rasterize_polygon_clear_masks_rs: y span overflow"));
+    };
+    if nx_i32 <= 0 || ny_i32 <= 0 {
+        return Ok(None);
+    }
+    let nx = nx_i32 as usize;
+    let ny = ny_i32 as usize;
+    let Some(total) = nx.checked_mul(ny) else {
+        return Err(PyValueError::new_err("rasterize_polygon_clear_masks_rs: cell count overflow"));
+    };
+    if total > 100_000_000 {
+        return Err(PyValueError::new_err("rasterize_polygon_clear_masks_rs: cell count exceeds limit"));
+    }
+
+    struct ZEdge {
+        x1: f64, y1: f64, y2: f64,
+        dx: f64, dy: f64, len_sq: f64,
+        min_x: f64, max_x: f64, min_y: f64, max_y: f64,
+    }
+    let n = poly.len();
+    let mut edges = Vec::with_capacity(n);
+    for i in 0..n {
+        let (x1, y1) = poly[i];
+        let (x2, y2) = poly[(i + 1) % n];
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        edges.push(ZEdge {
+            x1, y1, y2, dx, dy,
+            len_sq: dx * dx + dy * dy,
+            min_x: x1.min(x2), max_x: x1.max(x2),
+            min_y: y1.min(y2), max_y: y1.max(y2),
+        });
+    }
+    let t_thr = t_clear - tie_eps;
+    let v_thr = v_clear - tie_eps;
+    let t_thr_sq = if t_thr > 0.0 { t_thr * t_thr } else { -1.0 };
+    let v_thr_sq = if v_thr > 0.0 { v_thr * v_thr } else { -1.0 };
+    let max_thr = (if need_t { t_thr } else { 0.0 }).max(if need_v { v_thr } else { 0.0 }).max(0.0);
+
+    let mut t_vec = if need_t { vec![false; total] } else { Vec::new() };
+    let mut v_vec = if need_v { vec![false; total] } else { Vec::new() };
+    let mut x_cross = Vec::with_capacity(16);
+    let mut row_edges = Vec::with_capacity(n);
+
+    for row in 0..ny {
+        let gy = gy_lo + row as i32;
+        let py = (gy as f64) * grid_step;
+        x_cross.clear();
+        row_edges.clear();
+        for (ei, e) in edges.iter().enumerate() {
+            if (e.y1 > py) != (e.y2 > py) {
+                x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
+            }
+            if py >= e.min_y - max_thr && py <= e.max_y + max_thr {
+                row_edges.push(ei);
+            }
+        }
+        x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+        let n_cross = x_cross.len();
+        let row_off = row * nx;
+        let mut cidx = 0usize;
+        for col in 0..nx {
+            let px = ((gx_lo + col as i32) as f64) * grid_step;
+            while cidx < n_cross && x_cross[cidx] <= px {
+                cidx += 1;
+            }
+            let inside = ((n_cross - cidx) & 1) == 1;
+            if inside {
+                if need_t { t_vec[row_off + col] = true; }
+                if need_v { v_vec[row_off + col] = true; }
+            } else if !row_edges.is_empty() {
+                let mut min_d2 = f64::INFINITY;
+                for &ei in &row_edges {
+                    let e = &edges[ei];
+                    if px < e.min_x - max_thr || px > e.max_x + max_thr {
+                        continue;
+                    }
+                    let d2 = if e.len_sq < 1e-10 {
+                        let rx = px - e.x1;
+                        let ry = py - e.y1;
+                        rx * rx + ry * ry
+                    } else {
+                        let t = (((px - e.x1) * e.dx + (py - e.y1) * e.dy) / e.len_sq).clamp(0.0, 1.0);
+                        let rx = px - (e.x1 + t * e.dx);
+                        let ry = py - (e.y1 + t * e.dy);
+                        rx * rx + ry * ry
+                    };
+                    if d2 < min_d2 {
+                        min_d2 = d2;
+                    }
+                }
+                if need_t && min_d2 < t_thr_sq {
+                    t_vec[row_off + col] = true;
+                }
+                if need_v && min_d2 < v_thr_sq {
+                    v_vec[row_off + col] = true;
+                }
+            }
+        }
+    }
+    let t_out = if need_t {
+        Some(
+            numpy::ndarray::Array2::from_shape_vec((ny, nx), t_vec)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )
+    } else {
+        None
+    };
+    let v_out = if need_v {
+        Some(
+            numpy::ndarray::Array2::from_shape_vec((ny, nx), v_vec)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?
+                .into_pyarray(py),
+        )
+    } else {
+        None
+    };
+    Ok(Some((gx_lo, gy_lo, t_out, v_out)))
+}
+
+/// Fast Rust twin of `plane_fragility.py:DynamicPlaneFragility._regen_rows`.
+/// Emits `(N, 4)` int32 `[li, gx0 + i, gy0 + j, cost]` in row-major `(j, i)` order
+/// for all cells where `mask[j, i] && dist[j, i] > 0`.
+#[pyfunction]
+#[pyo3(signature = (mask, dist, li, gx0, gy0, depth, scaled_cost, layer_scale=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn fragility_rows_from_dist_rs<'py>(
+    py: Python<'py>,
+    mask: PyReadonlyArray2<bool>,
+    dist: PyReadonlyArray2<i16>,
+    li: i32,
+    gx0: i32,
+    gy0: i32,
+    depth: i32,
+    scaled_cost: f64,
+    layer_scale: Option<f64>,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let mv = mask.as_array();
+    let dv = dist.as_array();
+    if mv.shape() != dv.shape() {
+        return Err(PyValueError::new_err(
+            "fragility_rows_from_dist_rs: mask and dist shapes must match",
+        ));
+    }
+    let ny = mv.nrows();
+    let nx = mv.ncols();
+    if ny == 0 || nx == 0 || depth <= 0 {
+        let empty = numpy::ndarray::Array2::<i32>::zeros((0, 4));
+        return Ok(empty.into_pyarray(py));
+    }
+    let depth_f = depth as f64;
+    let mut flat: Vec<i32> = Vec::new();
+    #[inline]
+    fn compute_cost(d: i16, depth_f: f64, scaled_cost: f64, layer_scale: Option<f64>) -> i32 {
+        let frag = 1.0 - ((d as f64) - 1.0) / depth_f;
+        let raw = match layer_scale {
+            Some(sc) => (frag * scaled_cost) * sc,
+            None => frag * scaled_cost,
+        };
+        (raw as i32).max(1)
+    }
+    if let (Some(ms), Some(ds)) = (mv.as_slice(), dv.as_slice()) {
+        for j in 0..ny {
+            let gy = gy0 + j as i32;
+            let row_off = j * nx;
+            for i in 0..nx {
+                let idx = row_off + i;
+                if ms[idx] {
+                    let d = ds[idx];
+                    if d > 0 {
+                        let c = compute_cost(d, depth_f, scaled_cost, layer_scale);
+                        flat.push(li);
+                        flat.push(gx0 + i as i32);
+                        flat.push(gy);
+                        flat.push(c);
+                    }
+                }
+            }
+        }
+    } else {
+        for j in 0..ny {
+            let gy = gy0 + j as i32;
+            for i in 0..nx {
+                if mv[[j, i]] {
+                    let d = dv[[j, i]];
+                    if d > 0 {
+                        let c = compute_cost(d, depth_f, scaled_cost, layer_scale);
+                        flat.push(li);
+                        flat.push(gx0 + i as i32);
+                        flat.push(gy);
+                        flat.push(c);
+                    }
+                }
+            }
+        }
+    }
+    let n = flat.len() / 4;
+    let out = numpy::ndarray::Array2::from_shape_vec((n, 4), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(out.into_pyarray(py))
+}
+
 /// Merge and deduplicate a list of vertical span arrays:
 /// - `ncols == 4`: `(gx, y_lo, y_hi, layer)`
 /// - `ncols == 3`: `(gx, y_lo, y_hi)`
@@ -10730,5 +11485,33 @@ mod wave12_tests {
             vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
         );
         assert_eq!(res, vec![true, false, true]);
+    }
+
+    #[test]
+    fn test_wave23_keepin_spans_basic_and_clip_outside() {
+        let poly = vec![(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)];
+        let hole = vec![(1.5, 1.5), (2.5, 1.5), (2.5, 2.5), (1.5, 2.5)];
+        let (ts, vs) = compute_keepin_polygon_spans(
+            &[(poly.clone(), vec![hole])],
+            0.25, 0.5, 1.0, 0.25, 1e-6, true, true, None,
+        ).unwrap();
+        assert!(!ts.is_empty());
+        assert!(!vs.is_empty());
+        // Center of hole (2.0, 2.0) -> (8, 8) must be blocked; interior (1.0, 1.0) -> (4, 4) allowed
+        let has = |spans: &[(i32, i32, i32)], gx: i32, gy: i32| {
+            spans.iter().any(|&(sx, lo, hi)| sx == gx && gy >= lo && gy <= hi)
+        };
+        assert!(has(&ts, 8, 8), "hole center must be blocked for tracks");
+        assert!(has(&vs, 8, 8), "hole center must be blocked for vias");
+        assert!(!has(&ts, 4, 4), "safe interior must be allowed for tracks");
+        assert!(!has(&vs, 4, 4), "safe interior must be allowed for vias");
+
+        // Clip completely outside -> entire clip window blocked
+        let (ts_out, vs_out) = compute_keepin_polygon_spans(
+            &[(poly, vec![])],
+            0.25, 0.5, 1.0, 0.25, 1e-6, true, true, Some((10.0, 10.0, 11.0, 11.0)),
+        ).unwrap();
+        assert_eq!(ts_out.len(), 5);
+        assert_eq!(vs_out.len(), 5);
     }
 }

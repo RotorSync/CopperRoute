@@ -99,10 +99,14 @@ impl QuaternaryHeap {
                 }
                 // Strict comparisons keep the leftmost child on equal keys.
                 let children = &self.data[c0..];
-                let best = if children.len() >= 4 {
-                    let a = if children[1].key < children[0].key { 1 } else { 0 };
-                    let b = if children[3].key < children[2].key { 3 } else { 2 };
-                    c0 + if children[b].key < children[a].key { b } else { a }
+                let best = if let Some(c) = children.get(..4) {
+                    let k0 = c[0].key;
+                    let k1 = c[1].key;
+                    let k2 = c[2].key;
+                    let k3 = c[3].key;
+                    let (a, ka) = if k1 < k0 { (1, k1) } else { (0, k0) };
+                    let (b, kb) = if k3 < k2 { (3, k3) } else { (2, k2) };
+                    c0 + if kb < ka { b } else { a }
                 } else {
                     let mut best = 0;
                     for i in 1..children.len() {
@@ -1198,6 +1202,8 @@ impl ViaBounds {
 struct SearchHeuristic {
     unit_diag: i64,
     unit_orth: i64,
+    h_weight_f64: f64,
+    is_unit_weight: bool,
     single: Option<GridState>,
     grouped: Option<MultiBoxTargetHint>,
     free_vias: FreeViaHint,
@@ -1224,6 +1230,8 @@ impl SearchHeuristic {
         Self {
             unit_diag: DIAG_COST as i64 * min_cost as i64 / 1000,
             unit_orth: ORTHO_COST as i64 * min_cost as i64 / 1000,
+            h_weight_f64: router.h_weight as f64,
+            is_unit_weight: router.h_weight == 1.0,
             single, grouped, free_vias, bounds,
         }
     }
@@ -1268,10 +1276,10 @@ impl SearchHeuristic {
         } else {
             return 0;
         };
-        if router.h_weight == 1.0 {
+        if self.is_unit_weight {
             raw
         } else {
-            (raw as f64 * router.h_weight as f64).clamp(0.0, i32::MAX as f64) as i32
+            (raw as f64 * self.h_weight_f64).clamp(0.0, i32::MAX as f64) as i32
         }
     }
 }
@@ -2667,6 +2675,7 @@ pub struct FrontierSearch {
     sink: FrontierSink,
     exhausted: bool,
     found: bool,
+    cancelled: bool,
     obs_id: u64,
     obs_rev: u64,
     router_sig: u64,
@@ -2694,6 +2703,9 @@ impl FrontierSearch {
         }
         if router.param_sig() != self.router_sig {
             return Err("FrontierSearch.run: router parameters changed since start_frontier_search");
+        }
+        if self.cancelled {
+            return Err("FrontierSearch.run: handle was cancelled by run_frontier_pair_parallel and cannot be resumed");
         }
         if self.found {
             return Ok((None, 0, self.search.iterations, Vec::new(), false));
@@ -2735,15 +2747,111 @@ impl FrontierSearch {
             rate_pct,
         );
 
+        let (res, _) = self.run_loop_with_cancel(
+            router, obstacles, prev_iters, collect_blocked, None, true,
+        );
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn run_inner_with_cancel(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+        max_iterations: u32,
+        max_iterations_ceiling: u32,
+        quantum_cells: f64,
+        quantum_pct: f64,
+        grace_tranches: u32,
+        fruitless_pct: f32,
+        rate_window: u32,
+        rate_cells: f64,
+        rate_pct: f64,
+        collect_blocked: bool,
+        cancel: Option<&AtomicBool>,
+        update_router_exhausted: bool,
+    ) -> Result<((Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool), bool), &'static str> {
+        if obstacles.obs_id != self.obs_id || obstacles.mutation_rev != self.obs_rev {
+            return Err("FrontierSearch.run: obstacle map was mutated or replaced since start_frontier_search");
+        }
+        if router.param_sig() != self.router_sig {
+            return Err("FrontierSearch.run: router parameters changed since start_frontier_search");
+        }
+        if self.cancelled {
+            return Err("FrontierSearch.run: handle was cancelled by run_frontier_pair_parallel and cannot be resumed");
+        }
+        if self.found {
+            return Ok(((None, 0, self.search.iterations, Vec::new(), false), false));
+        }
+        if self.exhausted {
+            if update_router_exhausted {
+                router.last_exhausted.store(true, AtomicOrdering::Relaxed);
+            }
+            let blocked = if collect_blocked { self.sink.tracker.get_blocked() } else { Vec::new() };
+            return Ok(((None, 0, self.search.iterations, blocked, true), false));
+        }
+        let prev_iters = self.search.iterations;
+        self.search.max_iterations = max_iterations.max(prev_iters);
+        if max_iterations > self.search.base_iterations {
+            self.search.base_iterations = max_iterations;
+            let half = max_iterations / 2;
+            if prev_iters < half {
+                self.search.snapshot_at = half;
+                self.search.tranche_ref_h = i32::MAX;
+            } else {
+                self.search.snapshot_at = u32::MAX;
+                if self.search.tranche_ref_h == i32::MAX {
+                    self.search.tranche_ref_h = self.search.best_h;
+                }
+            }
+        }
+        self.search.grace_used = 0;
+        self.search.tranches_granted = 0;
+        self.search.set_iteration_ceiling(
+            max_iterations_ceiling,
+            quantum_cells,
+            quantum_pct,
+            grace_tranches,
+            fruitless_pct,
+            rate_window,
+            rate_cells,
+            rate_pct,
+        );
+        Ok(self.run_loop_with_cancel(
+            router, obstacles, prev_iters, collect_blocked, cancel, update_router_exhausted,
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn run_loop_with_cancel(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+        prev_iters: u32,
+        collect_blocked: bool,
+        cancel: Option<&AtomicBool>,
+        update_router_exhausted: bool,
+    ) -> ((Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool), bool) {
         let mut exhausted = false;
+        let mut cancelled = false;
+        let mut step_cnt: u32 = 0;
         loop {
+            if let Some(flag) = cancel {
+                if (step_cnt & 127) == 0 && flag.load(AtomicOrdering::Relaxed) {
+                    cancelled = true;
+                    break;
+                }
+                step_cnt = step_cnt.wrapping_add(1);
+            }
             match self.search.step(router, obstacles, &mut self.sink) {
                 SearchStep::Found(goal_idx, _g) => {
                     self.found = true;
-                    router.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    if update_router_exhausted {
+                        router.last_exhausted.store(false, AtomicOrdering::Relaxed);
+                    }
                     let path = self.search.store.reconstruct_path(goal_idx);
                     let tot = self.search.iterations;
-                    return Ok((Some(path), tot.saturating_sub(prev_iters), tot, Vec::new(), false));
+                    return ((Some(path), tot.saturating_sub(prev_iters), tot, Vec::new(), false), false);
                 }
                 SearchStep::Exhausted => {
                     exhausted = true;
@@ -2754,15 +2862,179 @@ impl FrontierSearch {
                 SearchStep::Progress | SearchStep::Skipped => {}
             }
         }
-        router.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
+        if update_router_exhausted {
+            router.last_exhausted.store(exhausted, AtomicOrdering::Relaxed);
+        }
         let tot = self.search.iterations;
-        let blocked = if collect_blocked || exhausted {
+        let blocked = if !cancelled && (collect_blocked || exhausted) {
             self.sink.tracker.get_blocked()
         } else {
             Vec::new()
         };
-        Ok((None, tot.saturating_sub(prev_iters), tot, blocked, exhausted))
+        ((None, tot.saturating_sub(prev_iters), tot, blocked, exhausted), cancelled)
     }
+}
+
+/// Run forward and backward resumable `FrontierSearch` handles simultaneously on
+/// two OS threads via `std::thread::scope` (GIL released), with deterministic
+/// early cancellation of `bwd` when `fwd` finishes with Found or Exhausted.
+///
+/// Guarantees 100% bit-exact parity with sequential execution:
+/// - `fwd` always runs to its exact deterministic outcome (never cancelled).
+/// - If `fwd` wins or proves unreachable (`cancel_triggered`), `bwd`'s blocked
+///   tracker is restored to its pre-call snapshot so `bwd.get_blocked()` is
+///   identical to sequential execution.
+#[pyfunction]
+#[pyo3(signature = (
+    fwd, bwd, router, obstacles,
+    fwd_max_iterations, bwd_max_iterations,
+    fwd_ceiling=0, bwd_ceiling=0,
+    quantum_cells=2.0, quantum_pct=2.0, grace_tranches=0, fruitless_pct=0.0,
+    rate_window=0, rate_cells=0.0, rate_pct=0.0,
+    fwd_collect_blocked=true, bwd_collect_blocked=true,
+    cancel_bwd_on_fwd_found=true, cancel_bwd_on_fwd_exhausted=false
+))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn run_frontier_pair_parallel(
+    py: Python<'_>,
+    mut fwd: PyRefMut<'_, FrontierSearch>,
+    mut bwd: PyRefMut<'_, FrontierSearch>,
+    router: &GridRouter,
+    obstacles: &GridObstacleMap,
+    fwd_max_iterations: u32,
+    bwd_max_iterations: u32,
+    fwd_ceiling: u32,
+    bwd_ceiling: u32,
+    quantum_cells: f64,
+    quantum_pct: f64,
+    grace_tranches: u32,
+    fruitless_pct: f32,
+    rate_window: u32,
+    rate_cells: f64,
+    rate_pct: f64,
+    fwd_collect_blocked: bool,
+    bwd_collect_blocked: bool,
+    cancel_bwd_on_fwd_found: bool,
+    cancel_bwd_on_fwd_exhausted: bool,
+) -> PyResult<(
+    (Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool),
+    (Option<Vec<(i32, i32, u8)>>, u32, u32, Vec<(i32, i32, u8)>, bool),
+    bool,
+)> {
+    let rsig = router.param_sig();
+    if obstacles.obs_id != fwd.obs_id
+        || obstacles.mutation_rev != fwd.obs_rev
+        || obstacles.obs_id != bwd.obs_id
+        || obstacles.mutation_rev != bwd.obs_rev
+    {
+        return Err(PyValueError::new_err(
+            "run_frontier_pair_parallel: obstacle map was mutated or replaced since start_frontier_search",
+        ));
+    }
+    if rsig != fwd.router_sig || rsig != bwd.router_sig {
+        return Err(PyValueError::new_err(
+            "run_frontier_pair_parallel: router parameters changed since start_frontier_search",
+        ));
+    }
+    if fwd.cancelled || bwd.cancelled {
+        return Err(PyValueError::new_err(
+            "run_frontier_pair_parallel: cannot resume a previously cancelled FrontierSearch handle",
+        ));
+    }
+
+    let fwd_mut: &mut FrontierSearch = &mut fwd;
+    let bwd_mut: &mut FrontierSearch = &mut bwd;
+    let saved_bwd_tracker = bwd_mut.sink.tracker.clone();
+
+    let (fwd_out, bwd_out, cancel_triggered) = py.allow_threads(|| {
+        let cancel_bwd = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let cancel_ref = &cancel_bwd;
+            let bwd_jh = s.spawn(move || {
+                bwd_mut.run_inner_with_cancel(
+                    router,
+                    obstacles,
+                    bwd_max_iterations,
+                    bwd_ceiling,
+                    quantum_cells,
+                    quantum_pct,
+                    grace_tranches,
+                    fruitless_pct,
+                    rate_window,
+                    rate_cells,
+                    rate_pct,
+                    false,
+                    Some(cancel_ref),
+                    false,
+                )
+            });
+
+            let fwd_res = fwd_mut.run_inner_with_cancel(
+                router,
+                obstacles,
+                fwd_max_iterations,
+                fwd_ceiling,
+                quantum_cells,
+                quantum_pct,
+                grace_tranches,
+                fruitless_pct,
+                rate_window,
+                rate_cells,
+                rate_pct,
+                fwd_collect_blocked,
+                None,
+                false,
+            );
+
+            let mut triggered = false;
+            if let Ok(((ref path_opt, _, _, _, fwd_exh), _)) = fwd_res {
+                if (path_opt.is_some() && cancel_bwd_on_fwd_found)
+                    || (fwd_exh && cancel_bwd_on_fwd_exhausted)
+                {
+                    cancel_bwd.store(true, AtomicOrdering::Relaxed);
+                    triggered = true;
+                }
+            } else {
+                cancel_bwd.store(true, AtomicOrdering::Relaxed);
+                triggered = true;
+            }
+
+            let bwd_res = bwd_jh
+                .join()
+                .unwrap_or(Err("run_frontier_pair_parallel: backward worker thread panicked"));
+            (fwd_res, bwd_res, triggered)
+        })
+    });
+
+    let (fwd_tuple, _) = match fwd_out {
+        Ok(v) => v,
+        Err(e) => {
+            bwd.sink.tracker = saved_bwd_tracker;
+            bwd.cancelled = true;
+            router.last_exhausted.store(false, AtomicOrdering::Relaxed);
+            return Err(PyValueError::new_err(e));
+        }
+    };
+    let (mut bwd_tuple, bwd_cancelled) = match bwd_out {
+        Ok(v) => v,
+        Err(e) => {
+            bwd.sink.tracker = saved_bwd_tracker;
+            bwd.cancelled = true;
+            router.last_exhausted.store(fwd_tuple.4, AtomicOrdering::Relaxed);
+            return Err(PyValueError::new_err(e));
+        }
+    };
+    if cancel_triggered {
+        bwd.sink.tracker = saved_bwd_tracker;
+        bwd.cancelled = true;
+        router.last_exhausted.store(fwd_tuple.4, AtomicOrdering::Relaxed);
+        return Ok((fwd_tuple, (None, 0, bwd_tuple.2, Vec::new(), false), true));
+    }
+    if bwd_tuple.0.is_none() && (bwd_collect_blocked || bwd_tuple.4) {
+        bwd_tuple.3 = bwd.sink.tracker.get_blocked();
+    }
+    router.last_exhausted.store(bwd_tuple.4, AtomicOrdering::Relaxed);
+    Ok((fwd_tuple, bwd_tuple, bwd_cancelled))
 }
 
 #[pymethods]
@@ -3303,6 +3575,7 @@ impl GridRouter {
             sink,
             exhausted: false,
             found: false,
+            cancelled: false,
             obs_id: obstacles.obs_id,
             obs_rev: obstacles.mutation_rev,
             router_sig: self.param_sig(),
@@ -6224,5 +6497,28 @@ mod tests {
         let _ = h_mut.run_inner(&router, &obs_mut, 10, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, false).unwrap();
         obs_mut.add_blocked_cell(5, 5, 0);
         assert!(h_mut.run_inner(&router, &obs_mut, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true).is_err());
+    }
+
+    #[test]
+    fn frontier_search_cancel_flag_stops_immediately() {
+        let obs = GridObstacleMap::new(1);
+        let router = GridRouter::new(2000, 1.0, None, None, 0, 0, Some(vec![1000]), None, None, 0, 0, 0, 0, 0, 0, 0, None);
+        let mut h = router.start_frontier_search(
+            &obs, vec![(0, 0, 0)], vec![(500, 500, 0)], 50_000,
+            false, 0, None, None, 2, TrackMarginArg::Scalar(0.0),
+            0, None, None, None, None, None, None,
+        );
+        let cancel = AtomicBool::new(true);
+        let ((path, delta, tot, blk, exh), cancelled) = h
+            .run_inner_with_cancel(
+                &router, &obs, 50_000, 0, 2.0, 2.0, 0, 0.0, 0, 0.0, 0.0, true, Some(&cancel), false,
+            )
+            .unwrap();
+        assert!(cancelled);
+        assert!(path.is_none());
+        assert_eq!(delta, 0);
+        assert_eq!(tot, 0);
+        assert!(blk.is_empty());
+        assert!(!exh);
     }
 }

@@ -705,12 +705,58 @@ def _rasterize_domain_masks(
             else:
                 v_mask = None
             if o_zones:
+                try:
+                    from grid_router import rasterize_polygon_clear_masks_rs as _rpcm_rs
+                except ImportError:
+                    _rpcm_rs = None
                 _t_full = {li: bool(t_masks[li].all()) for li in active_idxs} if tracks else {}
                 _v_full = bool(v_mask.all()) if vias else True
                 for poly, z_track_idxs, z_on_rule in o_zones:
                     need_t = [li for li in z_track_idxs if not _t_full.get(li, True)] if (tracks and z_track_idxs) else []
                     need_v = bool(vias and z_on_rule and not _v_full)
                     if not need_t and not need_v:
+                        continue
+                    if _rpcm_rs is not None:
+                        try:
+                            _rr = _rpcm_rs(
+                                poly, step, t_clear, v_clear, GRID_TIE_EPS,
+                                bool(need_t), bool(need_v), (bx0, by0, bx1, by1),
+                            )
+                        except ValueError:
+                            _rr = False
+                    else:
+                        _rr = False
+                    if _rr is not False:
+                        if _rr is None:
+                            continue
+                        zgx, zgy, zm_t_full, zm_v_full = _rr
+                        _ref_m = zm_t_full if zm_t_full is not None else zm_v_full
+                        if _ref_m is None:
+                            continue
+                        zny, znx = _ref_m.shape
+                        dx0 = max(0, zgx - gx0)
+                        dy0 = max(0, zgy - gy0)
+                        dx1 = min(nx, zgx + znx - gx0)
+                        dy1 = min(ny, zgy + zny - gy0)
+                        if dx0 >= dx1 or dy0 >= dy1:
+                            continue
+                        sx0 = dx0 + gx0 - zgx
+                        sy0 = dy0 + gy0 - zgy
+                        sx1 = sx0 + (dx1 - dx0)
+                        sy1 = sy0 + (dy1 - dy0)
+                        if need_t and zm_t_full is not None:
+                            zm_t2 = zm_t_full[sy0:sy1, sx0:sx1]
+                            if zm_t2.any():
+                                for li in need_t:
+                                    t_masks[li][dy0:dy1, dx0:dx1] |= zm_t2
+                                    if t_masks[li].all():
+                                        _t_full[li] = True
+                        if need_v and zm_v_full is not None:
+                            zm_v2 = zm_v_full[sy0:sy1, sx0:sx1]
+                            if zm_v2.any():
+                                v_mask[dy0:dy1, dx0:dx1] |= zm_v2
+                                if v_mask.all():
+                                    _v_full = True
                         continue
                     margin = max(t_clear if need_t else 0.0, v_clear if need_v else 0.0) + step
                     zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
@@ -893,7 +939,56 @@ def _rasterize_domain_masks(
                     s_vm = np.zeros((ny, nx), dtype=bool)
             else:
                 s_vm = None
+            if all_zones:
+                try:
+                    from grid_router import rasterize_polygon_clear_masks_rs as _rpcm_rs
+                except ImportError:
+                    _rpcm_rs = None
+            else:
+                _rpcm_rs = None
             for poly, z_track_idxs, z_on_rule, _, _, _, _ in all_zones:
+                _nt = bool(tracks and z_track_idxs)
+                _nv = bool(vias and z_on_rule)
+                if not _nt and not _nv:
+                    continue
+                if _rpcm_rs is not None:
+                    try:
+                        _rr = _rpcm_rs(
+                            poly, step, t_clear, v_clear, GRID_TIE_EPS,
+                            _nt, _nv, (bx0, by0, bx1, by1),
+                        )
+                    except ValueError:
+                        _rr = False
+                else:
+                    _rr = False
+                if _rr is not False:
+                    if _rr is None:
+                        continue
+                    zgx, zgy, zm_t_full, zm_v_full = _rr
+                    _ref_m = zm_t_full if zm_t_full is not None else zm_v_full
+                    if _ref_m is None:
+                        continue
+                    zny, znx = _ref_m.shape
+                    dx0 = max(0, zgx - gx0)
+                    dy0 = max(0, zgy - gy0)
+                    dx1 = min(nx, zgx + znx - gx0)
+                    dy1 = min(ny, zgy + zny - gy0)
+                    if dx0 >= dx1 or dy0 >= dy1:
+                        continue
+                    sx0 = dx0 + gx0 - zgx
+                    sy0 = dy0 + gy0 - zgy
+                    sx1 = sx0 + (dx1 - dx0)
+                    sy1 = sy0 + (dy1 - dy0)
+                    if _nt and zm_t_full is not None:
+                        zm_t2 = zm_t_full[sy0:sy1, sx0:sx1]
+                        if zm_t2.any():
+                            for li in z_track_idxs:
+                                s_tm[li][dy0:dy1, dx0:dx1] |= zm_t2
+                    if _nv and zm_v_full is not None:
+                        zm_v2 = zm_v_full[sy0:sy1, sx0:sx1]
+                        if zm_v2.any():
+                            s_vm[dy0:dy1, dx0:dx1] |= zm_v2
+                    continue
                 margin = max(t_clear, v_clear) + step
                 zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
                     poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
@@ -1189,7 +1284,56 @@ def _rasterize_domain_masks(
             if vias:
                 _paint_circle(vx, vy, vr + v_clear, [], True)
 
+    if o_zones:
+        try:
+            from grid_router import rasterize_polygon_clear_masks_rs as _rpcm_rs
+        except ImportError:
+            _rpcm_rs = None
+    else:
+        _rpcm_rs = None
     for poly, z_track_idxs, z_on_rule in o_zones:
+        _nt = bool(tracks and z_track_idxs)
+        _nv = bool(vias and z_on_rule)
+        if not _nt and not _nv:
+            continue
+        if _rpcm_rs is not None:
+            try:
+                _rr = _rpcm_rs(
+                    poly, step, t_clear, v_clear, GRID_TIE_EPS,
+                    _nt, _nv, (bx0, by0, bx1, by1),
+                )
+            except ValueError:
+                _rr = False
+        else:
+            _rr = False
+        if _rr is not False:
+            if _rr is None:
+                continue
+            zgx, zgy, zm_t_full, zm_v_full = _rr
+            _ref_m = zm_t_full if zm_t_full is not None else zm_v_full
+            if _ref_m is None:
+                continue
+            zny, znx = _ref_m.shape
+            dx0 = max(0, zgx - gx0)
+            dy0 = max(0, zgy - gy0)
+            dx1 = min(nx, zgx + znx - gx0)
+            dy1 = min(ny, zgy + zny - gy0)
+            if dx0 >= dx1 or dy0 >= dy1:
+                continue
+            sx0 = dx0 + gx0 - zgx
+            sy0 = dy0 + gy0 - zgy
+            sx1 = sx0 + (dx1 - dx0)
+            sy1 = sy0 + (dy1 - dy0)
+            if _nt and zm_t_full is not None:
+                zm_t2 = zm_t_full[sy0:sy1, sx0:sx1]
+                if zm_t2.any():
+                    for li in z_track_idxs:
+                        t_masks[li][dy0:dy1, dx0:dx1] |= zm_t2
+            if _nv and zm_v_full is not None:
+                zm_v2 = zm_v_full[sy0:sy1, sx0:sx1]
+                if zm_v2.any():
+                    v_mask[dy0:dy1, dx0:dx1] |= zm_v2
+            continue
         margin = max(t_clear, v_clear) + step
         zgx, zgy, znx, zny, z_in, z_ed = _rasterize_polygon_box(
             poly, coord, margin, clip_bounds=(bx0, by0, bx1, by1))
