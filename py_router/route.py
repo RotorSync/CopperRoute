@@ -8922,10 +8922,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _granted572 = bool(_lrfail) and _harvest_lap_authority572()
                     if not (_lrfail and (_lrok or _granted572)):
                         break
-                    print(f"  Reconciliation progress-loop: lap "
-                          f"{_lap10 + 1} recovered {_lrok} with "
-                          f"{_lrfail} still failed -- one more lap on "
-                          f"the updated board")
+                    if _lap10 + 1 < 3:
+                        print(f"  Reconciliation progress-loop: lap "
+                              f"{_lap10 + 1} recovered {_lrok} with "
+                              f"{_lrfail} still failed -- one more lap on "
+                              f"the updated board")
+                    else:
+                        print(f"  Reconciliation progress-loop: lap "
+                              f"{_lap10 + 1} recovered {_lrok} with "
+                              f"{_lrfail} still failed -- stopping "
+                              f"(reached lap cap of 3)")
             else:
                 _rk.update(return_results=False)
                 # Bounded PROGRESS-LOOP (2026-08-06, Andy's step7-vs-step8
@@ -8971,10 +8977,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _granted572 = bool(_lrfail) and _harvest_lap_authority572()
                     if not (_lrfail and (_lrok or _granted572)):
                         break
-                    print(f"  Reconciliation progress-loop: lap "
-                          f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
-                          f"still failed -- one more lap on the updated "
-                          f"board")
+                    if _lap10 + 1 < 3:
+                        print(f"  Reconciliation progress-loop: lap "
+                              f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
+                              f"still failed -- one more lap on the updated "
+                              f"board")
+                    else:
+                        print(f"  Reconciliation progress-loop: lap "
+                              f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
+                              f"still failed -- stopping "
+                              f"(reached lap cap of 3)")
             print("Note: the JSON_SUMMARY above covers only the "
                   "reconciliation subset (it carries scope="
                   "\"reconciliation-subset\"). The run's tally is the final "
