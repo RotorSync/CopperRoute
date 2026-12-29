@@ -6811,7 +6811,8 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                             d = dd
                 allowed = 2.0 * (d - eff - 1e-4)
                 floor = _fab_track_floor(pcb_data)
-                if (allowed >= floor - 1e-9 and allowed < s.width - 1e-9
+                from fab_tiers import may_narrow as _pm_may_narrow
+                if (_pm_may_narrow() and allowed >= floor - 1e-9 and allowed < s.width - 1e-9
                         and id(s) in routed_seg_ids):
                     # Necking mutates width in place, which only the writer's
                     # re-emit path can express -- so ROUTED segments only. An

@@ -2055,6 +2055,9 @@ def _neck_plane_segments(all_new_segments, pcb_data, clearance, all_layers,
             return getattr(pad, 'roundrect_rratio', 0.25) * min(pad.size_x, pad.size_y)
         return 0.0
 
+    from fab_tiers import may_narrow as _rp_may_narrow
+    if not _rp_may_narrow():
+        return 0
     necked = 0
     for seg in all_new_segments:
         x0, y0 = seg['start']; x1, y1 = seg['end']
