@@ -116,6 +116,42 @@ def find_route_blocker_from_frontier(
     if not blocked_cells:
         return None
 
+    protected = protected_net_ids or set()
+    try:
+        from grid_router import find_route_blocker_from_frontier_rs as _frbff_rs
+    except Exception:
+        _frbff_rs = None
+    if (_frbff_rs is not None
+            and isinstance(exclude_net_id, int) and not isinstance(exclude_net_id, bool)
+            and isinstance(blocked_cells, (list, tuple, set, frozenset))
+            and isinstance(pcb_data.segments, (list, tuple))
+            and isinstance(pcb_data.vias, (list, tuple))):
+        _rs_stats = _frbff_rs(
+            blocked_cells,
+            pcb_data.segments,
+            pcb_data.vias,
+            exclude_net_id,
+            float(config.grid_step),
+            float(config.track_width),
+            float(config.clearance),
+            float(config.via_size),
+        )
+        if _rs_stats is not None:
+            if not _rs_stats:
+                return None
+            # Exact same tie-break as Python: (count, -rank_kind, -rank_idx)
+            top_entry = max(_rs_stats, key=lambda r: (r[1], -r[2], -r[3]))
+            top_blocker = top_entry[0]
+            if top_blocker in protected:
+                net = pcb_data.nets.get(top_blocker)
+                blocker_name = net.name if net else f"net_{top_blocker}"
+                print(f"blocked by {blocker_name} (protected, cannot rip)...", end=" ")
+                non_prot = [r for r in _rs_stats if r[0] not in protected]
+                if non_prot:
+                    return max(non_prot, key=lambda r: (r[1], -r[2], -r[3]))[0]
+                return None
+            return top_blocker
+
     coord = GridCoord(config.grid_step)
     blocked_set = set(blocked_cells)
     protected = protected_net_ids or set()

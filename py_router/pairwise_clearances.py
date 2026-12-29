@@ -416,15 +416,23 @@ def _get_domain_static_geom(pcb_data, other_nids: FrozenSet[int],
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
     # Exact pad + zone geometry signature so shallow-copied local windows or
     # relocated/edited pads never collide with parent static geometry caches.
-    pad_sig = tuple(
-        (nid, tuple(
-            (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
-             getattr(pad, 'drill', 0.0), getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
-            for pad in pads_by_net.get(nid, ())
-        ))
-        for nid in sorted(other_nids)
-        if pads_by_net.get(nid)
-    )
+    try:
+        from grid_router import fast_domain_pad_digest as _fdpd
+    except Exception:
+        _fdpd = None
+    _pd = _fdpd(pads_by_net, other_nids) if _fdpd is not None else None
+    if _pd is not None:
+        pad_sig = _pd
+    else:
+        pad_sig = tuple(
+            (nid, tuple(
+                (pad.global_x, pad.global_y, pad.size_x, pad.size_y,
+                 getattr(pad, 'drill', 0.0), getattr(pad, 'pad_type', ''), tuple(pad.layers or ()))
+                for pad in pads_by_net.get(nid, ())
+            ))
+            for nid in sorted(other_nids)
+            if pads_by_net.get(nid)
+        )
     zone_sig = tuple(
         _zone_geom_sig(z)
         for z in zones_all
@@ -1403,13 +1411,21 @@ def _domain_copper_sig(pcb_data, other_nids: FrozenSet[int]):
         )
         copper_sig = (seg_sig, via_sig)
     pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
-    pad_sig = tuple(
-        (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y,
-                     getattr(p, 'drill', 0.0), getattr(p, 'pad_type', ''), tuple(p.layers or ()))
-                    for p in pads_by_net[nid]))
-        for nid in sorted(other_nids)
-        if pads_by_net.get(nid)
-    )
+    try:
+        from grid_router import fast_domain_pad_digest as _fdpd
+    except Exception:
+        _fdpd = None
+    _pd = _fdpd(pads_by_net, other_nids) if _fdpd is not None else None
+    if _pd is not None:
+        pad_sig = _pd
+    else:
+        pad_sig = tuple(
+            (nid, tuple((p.global_x, p.global_y, p.size_x, p.size_y,
+                         getattr(p, 'drill', 0.0), getattr(p, 'pad_type', ''), tuple(p.layers or ()))
+                        for p in pads_by_net[nid]))
+            for nid in sorted(other_nids)
+            if pads_by_net.get(nid)
+        )
     zone_sig = tuple(
         _zone_geom_sig(z)
         for z in (getattr(pcb_data, 'zones', None) or ())

@@ -6284,17 +6284,55 @@ def _pour_launch_region_cells(pcb_data, net_id, pad_info, pad_components,
                                 _depth_cache[_ck] = _dep
                             # labels is [x, y] (query_component's indexing)
                             _xi, _yi = _np.nonzero(_win == _lb)
-                            for _a, _b in zip(_xi, _yi):
-                                _fx = _m.x0 + float(_a + _i0) * _m.cell
-                                _fy = _m.y0 + float(_b + _j0) * _m.cell
-                                _d2 = (_fx - _sx) ** 2 + (_fy - _sy) ** 2
-                                if _d2 > _r * _r:
-                                    continue
-                                _dmm = float(_dep[_a, _b]) * _m.cell
-                                _frag = max(0.0, 1.0 - _dmm / _DEEP_MM)
-                                _found.append(
-                                    (_d2 ** 0.5 + _FRAG_MM * _frag,
-                                     _fx, _fy, _li))
+                            if len(_xi):
+                                if (_np.isfinite(_sx) and _np.isfinite(_sy)
+                                        and _np.isfinite(_r) and _np.isfinite(_m.cell)
+                                        and _np.isfinite(_m.x0) and _np.isfinite(_m.y0)):
+                                    _fx_a = _m.x0 + (_xi + _i0).astype(_np.float64) * _m.cell
+                                    _fy_a = _m.y0 + (_yi + _j0).astype(_np.float64) * _m.cell
+                                    _d2_a = (_fx_a - _sx) ** 2 + (_fy_a - _sy) ** 2
+                                    _keep = _d2_a <= (_r * _r)
+                                    if _keep.any():
+                                        _kidx = _np.flatnonzero(_keep)
+                                        _d2_k = _d2_a[_kidx]
+                                        _dmm_k = _dep[_xi[_kidx], _yi[_kidx]].astype(_np.float64) * _m.cell
+                                        _frag_k = _np.maximum(0.0, 1.0 - _dmm_k / _DEEP_MM)
+                                        _sc_k = _np.sqrt(_d2_k) + _FRAG_MM * _frag_k
+                                        if len(_sc_k) > _NBEST:
+                                            _part = _np.argpartition(_sc_k, _NBEST - 1)
+                                            _cut = float(_sc_k[_part[_NBEST - 1]])
+                                            # Generous 1e-13 margin so 1-ULP sqrt vs **0.5 diff
+                                            # can never drop a true top-_NBEST candidate.
+                                            _cut_hi = _cut * (1.0 + 1e-13) + 1e-13
+                                            _sel = _np.flatnonzero(_sc_k <= _cut_hi)
+                                            _d2_s = _d2_k[_sel].tolist()
+                                            _dmm_s = _dmm_k[_sel].tolist()
+                                            _fx_s = _fx_a[_kidx[_sel]].tolist()
+                                            _fy_s = _fy_a[_kidx[_sel]].tolist()
+                                        else:
+                                            _d2_s = _d2_k.tolist()
+                                            _dmm_s = _dmm_k.tolist()
+                                            _fx_s = _fx_a[_kidx].tolist()
+                                            _fy_s = _fy_a[_kidx].tolist()
+                                        # Recompute final scores with exact Python ** 0.5 semantics
+                                        # on the tiny survivor set (bit-exact with scalar loop).
+                                        for _d2_v, _dmm_v, _fx_v, _fy_v in zip(_d2_s, _dmm_s, _fx_s, _fy_s):
+                                            _frag_v = max(0.0, 1.0 - _dmm_v / _DEEP_MM)
+                                            _found.append(
+                                                (_d2_v ** 0.5 + _FRAG_MM * _frag_v,
+                                                 _fx_v, _fy_v, _li))
+                                else:
+                                    for _a, _b in zip(_xi, _yi):
+                                        _fx = _m.x0 + float(_a + _i0) * _m.cell
+                                        _fy = _m.y0 + float(_b + _j0) * _m.cell
+                                        _d2 = (_fx - _sx) ** 2 + (_fy - _sy) ** 2
+                                        if _d2 > _r * _r:
+                                            continue
+                                        _dmm = float(_dep[_a, _b]) * _m.cell
+                                        _frag = max(0.0, 1.0 - _dmm / _DEEP_MM)
+                                        _found.append(
+                                            (_d2 ** 0.5 + _FRAG_MM * _frag,
+                                             _fx, _fy, _li))
                         if _found:
                             break
                     _found.sort()
