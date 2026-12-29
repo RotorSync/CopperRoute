@@ -3567,13 +3567,15 @@ unsafe fn mix_window_value_obj(
     v: *mut pyo3::ffi::PyObject,
     h1: &mut u64,
     h2: &mut u64,
-    depth: u8,
+    depth: u16,
     k_dict: *mut pyo3::ffi::PyObject,
     k_trap: *mut pyo3::ffi::PyObject,
     k_gring: *mut pyo3::ffi::PyObject,
     pinned_types: &mut Vec<OwnedPyRef>,
 ) -> bool {
-    if v.is_null() || depth > 24 {
+    // Allow deep left-recursive DRU condition ASTs (depth ~100+) without
+    // falling back to Python _window_value, while still rejecting cycles.
+    if v.is_null() || depth > 256 {
         return false;
     }
     if v == pyo3::ffi::Py_None() {
@@ -4699,6 +4701,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fill_kernels::fill_and_fine, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_near_resample_dilate_and_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::erode_depth_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::carve_fragility_window_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_spread_labels, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_label_components, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_find_round_pinch_bridges, m)?)?;

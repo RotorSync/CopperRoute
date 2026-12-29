@@ -567,6 +567,97 @@ def _has_keep_in(pcb_data, idx: Tuple[int, ...]) -> bool:
     return any(kos[ki].get('keep_in') for ki in idx if 0 <= ki < len(kos))
 
 
+def _keep_in_slice_safe(pcb_data, idx: Tuple[int, ...], config, parent_clip, clip) -> bool:
+    """Return True iff slicing cached spans for `parent_clip` down to `clip` is
+    bit-exact for every keep-in keepout in `idx`.
+
+    For a keep-in keepout, `compute_keepin_polygon_spans` / `add_rule_area_keepout_obstacles`
+    only differs from slicing a wider cached result when `clip` is completely
+    disjoint from the keep-in's wall-expanded union bbox (triggering the full-clip
+    block branch) while `parent_clip` overlapped it (normal wall-band branch).
+    """
+    import math as _math
+    kos = getattr(pcb_data, '_net_keepouts', None) or ()
+    step = float(config.grid_step)
+    if not (_math.isfinite(step) and step > 0.0):
+        return False
+    in_track_clear = float(config.track_width) / 2.0 + 0.5 * step
+    in_via_clear = float(config.via_size) / 2.0
+    wall = max(in_track_clear, in_via_clear) + max(0.8, 6.0 * step)
+    if not _math.isfinite(wall):
+        return False
+    try:
+        cx0, cy0, cx1, cy1 = (float(clip[0]), float(clip[1]), float(clip[2]), float(clip[3]))
+    except (TypeError, ValueError, IndexError):
+        return False
+    if not (_math.isfinite(cx0) and _math.isfinite(cy0) and _math.isfinite(cx1) and _math.isfinite(cy1)):
+        return False
+    p_clip = None
+    if parent_clip is not None:
+        try:
+            p_clip = (float(parent_clip[0]), float(parent_clip[1]),
+                      float(parent_clip[2]), float(parent_clip[3]))
+        except (TypeError, ValueError, IndexError):
+            return False
+        if not all(_math.isfinite(v) for v in p_clip):
+            return False
+    for ki in idx:
+        if not (0 <= ki < len(kos)):
+            continue
+        ko = kos[ki]
+        if not ko.get('keep_in'):
+            continue
+        poly = ko.get('polygon') or ()
+        if len(poly) < 3:
+            continue
+        block_tracks = not ko.get('tracks_allowed', True)
+        block_vias = not ko.get('vias_allowed', True)
+        if not (block_tracks or block_vias):
+            continue
+        poly_list = ko.get('polygons') or [(poly, ko.get('holes') or ())]
+        all_min_x = float('inf')
+        all_min_y = float('inf')
+        all_max_x = float('-inf')
+        all_max_y = float('-inf')
+        has_pts = False
+        for p, _ in poly_list:
+            if len(p) < 3:
+                continue
+            for pt in p:
+                try:
+                    px = float(pt[0])
+                    py = float(pt[1])
+                except (TypeError, ValueError, IndexError):
+                    return False
+                if not (_math.isfinite(px) and _math.isfinite(py)):
+                    return False
+                if px < all_min_x: all_min_x = px
+                if px > all_max_x: all_max_x = px
+                if py < all_min_y: all_min_y = py
+                if py > all_max_y: all_max_y = py
+                has_pts = True
+        if not has_pts:
+            continue
+        ki_ux0 = (all_min_x - wall) - step
+        ki_uy0 = (all_min_y - wall) - step
+        ki_ux1 = (all_max_x + wall) + step
+        ki_uy1 = (all_max_y + wall) + step
+        c_disjoint = (
+            max(ki_ux0, cx0) > min(ki_ux1, cx1)
+            or max(ki_uy0, cy0) > min(ki_uy1, cy1)
+        )
+        if c_disjoint:
+            if p_clip is None:
+                return False
+            p_disjoint = (
+                max(ki_ux0, p_clip[0]) > min(ki_ux1, p_clip[2])
+                or max(ki_uy0, p_clip[1]) > min(ki_uy1, p_clip[3])
+            )
+            if not p_disjoint:
+                return False
+    return True
+
+
 def _cells_for(pcb_data, idx: Tuple[int, ...], config) -> Tuple[np.ndarray, np.ndarray]:
     """(track cells (N, 3), via cells (M, 2)) keep-outs `idx` stamp at the
     run's geometry. Cached per (binding set, geometry, clip) on pcb_data.
@@ -665,7 +756,7 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
     if hit is not None:
         return hit
     has_ki = _has_keep_in(pcb_data, idx)
-    if clip is not None and not has_ki:
+    if clip is not None:
         _parent_nk = getattr(pcb_data, '_parent_pcb_data', None)
         _search_scaches = [scache]
         if (_parent_nk is not None
@@ -675,7 +766,9 @@ def _spans_for(pcb_data, idx: Tuple[int, ...], config):
                 _search_scaches.append(_psc)
         for _ssc in _search_scaches:
             for k_ex, val_ex in _ssc.items():
-                if k_ex[:-1] == base_key and _clip_encloses(k_ex[-1], clip):
+                if (k_ex[:-1] == base_key
+                        and _clip_encloses(k_ex[-1], clip)
+                        and (not has_ki or _keep_in_slice_safe(pcb_data, idx, config, k_ex[-1], clip))):
                     if val_ex[0] is not None:
                         res = _slice_spans_to_clip(val_ex[0], val_ex[1], clip, config.grid_step)
                         if len(scache) > 128:

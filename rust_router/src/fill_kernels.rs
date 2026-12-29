@@ -19,8 +19,9 @@ use numpy::{
     PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
+use numpy::{dtype, PyArrayDescrMethods};
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyIterator, PyList, PyString};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[inline(always)]
@@ -1814,6 +1815,555 @@ pub fn fill_find_round_pinch_bridges(
     Ok(out)
 }
 
+
+/// Safely read an arbitrary (possibly strided/sliced) 2D NumPy `bool` array
+/// into a dense row-major `Vec<u8>` of `0u8`/`1u8` (never creating `&bool` over
+/// raw NumPy buffers, preventing Rust bool validity UB).
+fn read_bool_2d_strided_u8(
+    py: Python<'_>,
+    arr: &Bound<'_, PyUntypedArray>,
+    name: &str,
+) -> PyResult<(usize, usize, Vec<u8>)> {
+    if arr.ndim() != 2 {
+        return Err(PyValueError::new_err(format!("{name}: expected 2D bool array")));
+    }
+    if !arr.dtype().is_equiv_to(&dtype::<bool>(py)) {
+        return Err(PyValueError::new_err(format!("{name}: expected bool dtype")));
+    }
+    let shape = arr.shape();
+    let (h, w) = (shape[0], shape[1]);
+    let total = h
+        .checked_mul(w)
+        .ok_or_else(|| PyValueError::new_err(format!("{name}: shape overflow")))?;
+    let mut out = vec![0u8; total];
+    if total == 0 {
+        return Ok((h, w, out));
+    }
+    let raw = arr.as_array_ptr();
+    let (base_ptr, s0, s1) = unsafe {
+        let p = (*raw).data as *const u8;
+        let strides = (*raw).strides;
+        (p, *strides.offset(0), *strides.offset(1))
+    };
+    if base_ptr.is_null() {
+        return Err(PyValueError::new_err(format!("{name}: null data pointer")));
+    }
+    if s1 == 1 {
+        // Common case: C-order array or 2D slice of C-order array (rows are contiguous).
+        for r in 0..h {
+            let row_ptr = unsafe { base_ptr.offset((r as isize) * s0) };
+            let src = unsafe { std::slice::from_raw_parts(row_ptr, w) };
+            let dst = &mut out[r * w..(r + 1) * w];
+            for c in 0..w {
+                dst[c] = u8::from(src[c] != 0);
+            }
+        }
+    } else {
+        for r in 0..h {
+            let row_off = (r as isize) * s0;
+            let dst = &mut out[r * w..(r + 1) * w];
+            for c in 0..w {
+                let v = unsafe { *base_ptr.offset(row_off + (c as isize) * s1) };
+                dst[c] = u8::from(v != 0);
+            }
+        }
+    }
+    Ok((h, w, out))
+}
+
+/// Core bitpacked 4-neighbour capped erosion matching `plane_fragility._erode_depth`
+/// bit-for-bit, including border cells (row 0 / H-1 / col 0 / W-1 do not erode
+/// against out-of-bounds).
+fn erode_depth_core(mask_u8: &[u8], h: usize, w: usize, depth: usize) -> Vec<i16> {
+    let mut dist = vec![0i16; h * w];
+    if h == 0 || w == 0 || depth == 0 {
+        return dist;
+    }
+    let words = (w + 63) >> 6;
+    let mut cur = vec![0u64; h * words];
+    let mut next = vec![0u64; h * words];
+    for r in 0..h {
+        let row = &mask_u8[r * w..(r + 1) * w];
+        let c_row = &mut cur[r * words..(r + 1) * words];
+        for (c, &v) in row.iter().enumerate() {
+            if v != 0 {
+                c_row[c >> 6] |= 1u64 << (c & 63);
+            }
+        }
+    }
+    let last_word_idx = words - 1;
+    let last_bit_mask = 1u64 << ((w - 1) & 63);
+
+    for d in 1..=depth {
+        let d_val = d as i16;
+        let mut any_inner = 0u64;
+        for r in 0..h {
+            let r_off = r * words;
+            let up_off = if r > 0 { (r - 1) * words } else { 0 };
+            let dn_off = if r + 1 < h { (r + 1) * words } else { 0 };
+            let has_up = r > 0;
+            let has_dn = r + 1 < h;
+            let mut prev_word = 0u64;
+            for wi in 0..words {
+                let cw = cur[r_off + wi];
+                let up = if has_up { cur[up_off + wi] } else { !0u64 };
+                let dn = if has_dn { cur[dn_off + wi] } else { !0u64 };
+                let left = if wi == 0 {
+                    (cw << 1) | 1u64
+                } else {
+                    (cw << 1) | (prev_word >> 63)
+                };
+                let right = if wi < last_word_idx {
+                    (cw >> 1) | (cur[r_off + wi + 1] << 63)
+                } else {
+                    (cw >> 1) | last_bit_mask
+                };
+                prev_word = cw;
+                let inner_w = cw & up & dn & left & right;
+                next[r_off + wi] = inner_w;
+                any_inner |= inner_w;
+                let mut band_w = cw & !inner_w;
+                if band_w != 0 {
+                    let base_col = (wi << 6) + r * w;
+                    while band_w != 0 {
+                        let bit = band_w.trailing_zeros() as usize;
+                        dist[base_col + bit] = d_val;
+                        band_w &= band_w - 1;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if any_inner == 0 {
+            break;
+        }
+    }
+    dist
+}
+
+/// Bitpacked 4-neighbour capped erosion distance (`int16`), bit-exact with
+/// `plane_fragility._erode_depth`. Accepts any 2D bool array or strided slice.
+#[pyfunction]
+pub fn erode_depth_rs<'py>(
+    py: Python<'py>,
+    mask: &Bound<'py, PyUntypedArray>,
+    depth: isize,
+) -> PyResult<Bound<'py, PyArray2<i16>>> {
+    if depth < 0 {
+        let (h, w, _) = read_bool_2d_strided_u8(py, mask, "erode_depth_rs.mask")?;
+        let arr = Array2::<i16>::zeros((h, w));
+        return Ok(arr.into_pyarray(py));
+    }
+    let depth_u = depth as usize;
+    if depth_u > i16::MAX as usize {
+        return Err(PyValueError::new_err(
+            "erode_depth_rs: depth exceeds i16::MAX",
+        ));
+    }
+    let (h, w, mask_u8) = read_bool_2d_strided_u8(py, mask, "erode_depth_rs.mask")?;
+    let dist = erode_depth_core(&mask_u8, h, w, depth_u);
+    let arr = Array2::from_shape_vec((h, w), dist)
+        .map_err(|_| PyValueError::new_err("erode_depth_rs: shape mismatch"))?;
+    Ok(arr.into_pyarray(py))
+}
+
+/// Exact integer floor-sqrt of `r^2 - dj^2` (matching `dj^2 + di^2 <= r^2`).
+#[inline(always)]
+fn disc_row_half_width(r2: i64, dj: i64) -> i64 {
+    let rem = r2 - dj * dj;
+    if rem <= 0 {
+        return 0;
+    }
+    let mut di = (rem as f64).sqrt() as i64;
+    while (di + 1).saturating_mul(di + 1) <= rem {
+        di += 1;
+    }
+    while di.saturating_mul(di) > rem {
+        di -= 1;
+    }
+    di
+}
+
+const DISC_CACHE_MAX_R: i32 = 4096;
+
+#[inline]
+fn disc_half_widths(r: i32, cache: &mut FxHashMap<i32, Vec<i32>>) -> &[i32] {
+    cache.entry(r).or_insert_with(|| {
+        let r64 = r as i64;
+        let r2 = r64 * r64;
+        let len = (2 * r + 1) as usize;
+        let mut hw = Vec::with_capacity(len);
+        for dj in -r64..=r64 {
+            hw.push(disc_row_half_width(r2, dj) as i32);
+        }
+        hw
+    })
+}
+
+/// CPython 3.9 `math.hypot(x, y)` bit-exact 2-arg norm (`max * sqrt(1 + (min/max)^2)`),
+/// avoiding 1-ULP discrepancies against platform `libm::hypot`.
+#[inline]
+fn py_hypot_2(x: f64, y: f64) -> f64 {
+    let mut a = x.abs();
+    let mut b = y.abs();
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if a == 0.0 {
+        return 0.0;
+    }
+    let r = b / a;
+    a * (1.0 + r * r).sqrt()
+}
+
+#[inline]
+fn stamp_disc_u8(
+    win: &mut [u8],
+    h: usize,
+    w: usize,
+    j: i64,
+    i: i64,
+    r: i32,
+    disc_cache: &mut FxHashMap<i32, Vec<i32>>,
+) {
+    let r64 = r as i64;
+    let h64 = h as i64;
+    let w64 = w as i64;
+    let j0 = (j - r64).max(0);
+    let j1 = (j + r64 + 1).min(h64);
+    let i0_clip = (i - r64).max(0);
+    let i1_clip = (i + r64 + 1).min(w64);
+    if j0 >= j1 || i0_clip >= i1_clip {
+        return;
+    }
+    if r <= DISC_CACHE_MAX_R {
+        let hw = disc_half_widths(r, disc_cache);
+        for jj in j0..j1 {
+            let dj = jj - j;
+            let di_max = hw[(dj + r64) as usize] as i64;
+            let c0 = (i - di_max).max(0);
+            let c1 = (i + di_max + 1).min(w64);
+            if c0 < c1 {
+                let row_base = (jj as usize) * w;
+                win[row_base + (c0 as usize)..row_base + (c1 as usize)].fill(0);
+            }
+        }
+    } else {
+        // M3: O(window_height) zero-allocation path for huge radii (no 2r+1 Vec OOM)
+        let r2 = r64 * r64;
+        for jj in j0..j1 {
+            let dj = jj - j;
+            let di_max = disc_row_half_width(r2, dj);
+            let c0 = (i - di_max).max(0);
+            let c1 = (i + di_max + 1).min(w64);
+            if c0 < c1 {
+                let row_base = (jj as usize) * w;
+                win[row_base + (c0 as usize)..row_base + (c1 as usize)].fill(0);
+            }
+        }
+    }
+}
+
+/// Core disc-carving routine matching `FragilityField._carve_window` bit-for-bit.
+#[allow(clippy::too_many_arguments)]
+fn carve_fragility_window_core(
+    win: &mut [u8],
+    h: usize,
+    w: usize,
+    segs: &[(f64, f64, f64, f64, f64)], // (start_x, start_y, end_x, end_y, width)
+    vias: &[(f64, f64, f64)],           // (x, y, size)
+    gx_off: i32,
+    gy_off: i32,
+    step: f64,
+    carve_r_mm: f64,
+    mx0: f64,
+    mx1: f64,
+    my0: f64,
+    my1: f64,
+) -> Result<(), &'static str> {
+    if !step.is_finite()
+        || step <= 0.0
+        || !carve_r_mm.is_finite()
+        || !mx0.is_finite()
+        || !mx1.is_finite()
+        || !my0.is_finite()
+        || !my1.is_finite()
+    {
+        return Err("carve_fragility_window_rs: non-finite scalar parameter");
+    }
+    let inv_step = 1.0 / step;
+    if !inv_step.is_finite() {
+        return Err("carve_fragility_window_rs: inv_step overflow");
+    }
+    if h == 0 || w == 0 {
+        return Ok(());
+    }
+    let gx_off_64 = gx_off as i64;
+    let gy_off_64 = gy_off as i64;
+    let mut disc_cache: FxHashMap<i32, Vec<i32>> = FxHashMap::default();
+
+    for &(start_x, start_y, end_x, end_y, width) in segs {
+        if !start_x.is_finite()
+            || !start_y.is_finite()
+            || !end_x.is_finite()
+            || !end_y.is_finite()
+            || !width.is_finite()
+        {
+            return Err("carve_fragility_window_rs: non-finite segment field");
+        }
+        let (sx0, sx1) = if start_x <= end_x {
+            (start_x, end_x)
+        } else {
+            (end_x, start_x)
+        };
+        if sx1 < mx0 || sx0 > mx1 {
+            continue;
+        }
+        let (sy0, sy1) = if start_y <= end_y {
+            (start_y, end_y)
+        } else {
+            (end_y, start_y)
+        };
+        if sy1 < my0 || sy0 > my1 {
+            continue;
+        }
+        let r_f = ((width / 2.0 + carve_r_mm) / step).round_ties_even();
+        if !r_f.is_finite() || r_f > (i32::MAX / 2) as f64 || r_f < (i32::MIN / 2) as f64 {
+            return Err("carve_fragility_window_rs: invalid segment carve radius");
+        }
+        let r = (r_f as i32).max(1);
+        let dx = end_x - start_x;
+        let dy = end_y - start_y;
+        let n_f = py_hypot_2(dx, dy) / step;
+        if !n_f.is_finite() || n_f < 0.0 || n_f > 10_000_000.0 {
+            return Err("carve_fragility_window_rs: invalid segment sample count");
+        }
+        let n = (n_f as usize).max(1);
+        let n_f64 = n as f64;
+        let mut prev: Option<(i64, i64)> = None;
+        for t in 0..=n {
+            let tf = t as f64;
+            let px = start_x + dx * tf / n_f64;
+            let py = start_y + dy * tf / n_f64;
+            let gi_f = (px * inv_step).round_ties_even();
+            let gj_f = (py * inv_step).round_ties_even();
+            if !gi_f.is_finite()
+                || !gj_f.is_finite()
+                || gi_f < (i64::MIN / 4) as f64
+                || gi_f > (i64::MAX / 4) as f64
+                || gj_f < (i64::MIN / 4) as f64
+                || gj_f > (i64::MAX / 4) as f64
+            {
+                return Err("carve_fragility_window_rs: segment grid coord overflow");
+            }
+            let gi = gi_f as i64;
+            let gj = gj_f as i64;
+            if prev == Some((gi, gj)) {
+                continue;
+            }
+            prev = Some((gi, gj));
+            stamp_disc_u8(win, h, w, gj - gy_off_64, gi - gx_off_64, r, &mut disc_cache);
+        }
+    }
+
+    for &(vx, vy, vsize) in vias {
+        if !vx.is_finite() || !vy.is_finite() || !vsize.is_finite() {
+            return Err("carve_fragility_window_rs: non-finite via field");
+        }
+        if !(mx0 <= vx && vx <= mx1 && my0 <= vy && vy <= my1) {
+            continue;
+        }
+        let r_f = ((vsize / 2.0 + carve_r_mm) / step).round_ties_even();
+        if !r_f.is_finite() || r_f > (i32::MAX / 2) as f64 || r_f < (i32::MIN / 2) as f64 {
+            return Err("carve_fragility_window_rs: invalid via carve radius");
+        }
+        let r = (r_f as i32).max(1);
+        let gi_f = (vx * inv_step).round_ties_even();
+        let gj_f = (vy * inv_step).round_ties_even();
+        if !gi_f.is_finite()
+            || !gj_f.is_finite()
+            || gi_f < (i64::MIN / 4) as f64
+            || gi_f > (i64::MAX / 4) as f64
+            || gj_f < (i64::MIN / 4) as f64
+            || gj_f > (i64::MAX / 4) as f64
+        {
+            return Err("carve_fragility_window_rs: via grid coord overflow");
+        }
+        stamp_disc_u8(
+            win,
+            h,
+            w,
+            (gj_f as i64) - gy_off_64,
+            (gi_f as i64) - gx_off_64,
+            r,
+            &mut disc_cache,
+        );
+    }
+
+    Ok(())
+}
+
+/// Bit-exact Rust implementation of `FragilityField._carve_window`: clones the
+/// (possibly strided) 2D bool `orig_win` slice and carves all foreign segments
+/// and vias intersecting `[mx0..mx1] x [my0..my1]`.
+#[pyfunction]
+#[pyo3(signature = (orig_win, segs, vias, st_net_id, filter_layer, gx_off, gy_off, step, carve_r_mm, mx0, mx1, my0, my1))]
+#[allow(clippy::too_many_arguments)]
+pub fn carve_fragility_window_rs<'py>(
+    py: Python<'py>,
+    orig_win: &Bound<'py, PyUntypedArray>,
+    segs: &Bound<'py, PyAny>,
+    vias: &Bound<'py, PyAny>,
+    st_net_id: i64,
+    filter_layer: Option<&str>,
+    gx_off: i32,
+    gy_off: i32,
+    step: f64,
+    carve_r_mm: f64,
+    mx0: f64,
+    mx1: f64,
+    my0: f64,
+    my1: f64,
+) -> PyResult<Bound<'py, PyArray2<bool>>> {
+    if !step.is_finite()
+        || step <= 0.0
+        || !carve_r_mm.is_finite()
+        || !mx0.is_finite()
+        || !mx1.is_finite()
+        || !my0.is_finite()
+        || !my1.is_finite()
+    {
+        return Err(PyValueError::new_err(
+            "carve_fragility_window_rs: non-finite scalar parameter",
+        ));
+    }
+    let (h, w, mut win) =
+        read_bool_2d_strided_u8(py, orig_win, "carve_fragility_window_rs.orig_win")?;
+    if h == 0 || w == 0 {
+        let arr = Array2::from_shape_vec((h, w), Vec::new())
+            .map_err(|_| PyValueError::new_err("carve_fragility_window_rs: empty shape"))?;
+        return Ok(arr.into_pyarray(py));
+    }
+
+    let k_nid = pyo3::intern!(py, "net_id");
+    let k_layer = pyo3::intern!(py, "layer");
+    let k_sx = pyo3::intern!(py, "start_x");
+    let k_sy = pyo3::intern!(py, "start_y");
+    let k_ex = pyo3::intern!(py, "end_x");
+    let k_ey = pyo3::intern!(py, "end_y");
+    let k_w = pyo3::intern!(py, "width");
+    let k_x = pyo3::intern!(py, "x");
+    let k_y = pyo3::intern!(py, "y");
+    let k_sz = pyo3::intern!(py, "size");
+
+    let mut seg_rows: Vec<(f64, f64, f64, f64, f64)> = Vec::new();
+    let extract_seg = |item: &Bound<'py, PyAny>,
+                       out: &mut Vec<(f64, f64, f64, f64, f64)>|
+     -> PyResult<()> {
+        let nid: i64 = item.getattr(k_nid)?.extract()?;
+        if nid == st_net_id {
+            return Ok(());
+        }
+        if let Some(fl) = filter_layer {
+            let lay_obj = item.getattr(k_layer)?;
+            let lay = lay_obj.downcast::<PyString>()?.to_cow()?;
+            if lay.as_ref() != fl {
+                return Ok(());
+            }
+        }
+        let sx: f64 = item.getattr(k_sx)?.extract()?;
+        let ex: f64 = item.getattr(k_ex)?.extract()?;
+        if !sx.is_finite() || !ex.is_finite() {
+            return Err(PyValueError::new_err("non-finite seg x"));
+        }
+        let (sx0, sx1) = if sx <= ex { (sx, ex) } else { (ex, sx) };
+        if sx1 < mx0 || sx0 > mx1 {
+            return Ok(());
+        }
+        let sy: f64 = item.getattr(k_sy)?.extract()?;
+        let ey: f64 = item.getattr(k_ey)?.extract()?;
+        if !sy.is_finite() || !ey.is_finite() {
+            return Err(PyValueError::new_err("non-finite seg y"));
+        }
+        let (sy0, sy1) = if sy <= ey { (sy, ey) } else { (ey, sy) };
+        if sy1 < my0 || sy0 > my1 {
+            return Ok(());
+        }
+        let sw: f64 = item.getattr(k_w)?.extract()?;
+        if !sw.is_finite() {
+            return Err(PyValueError::new_err("non-finite seg width"));
+        }
+        out.push((sx, sy, ex, ey, sw));
+        Ok(())
+    };
+    if let Ok(lst) = segs.downcast::<PyList>() {
+        seg_rows.reserve(lst.len().min(64));
+        for item in lst.iter() {
+            extract_seg(&item, &mut seg_rows)?;
+        }
+    } else {
+        for item_res in PyIterator::from_object(segs)? {
+            let item = item_res?;
+            extract_seg(&item, &mut seg_rows)?;
+        }
+    }
+
+    let mut via_rows: Vec<(f64, f64, f64)> = Vec::new();
+    let extract_via = |item: &Bound<'py, PyAny>, out: &mut Vec<(f64, f64, f64)>| -> PyResult<()> {
+        let nid: i64 = item.getattr(k_nid)?.extract()?;
+        if nid == st_net_id {
+            return Ok(());
+        }
+        let vx: f64 = item.getattr(k_x)?.extract()?;
+        let vy: f64 = item.getattr(k_y)?.extract()?;
+        if !vx.is_finite() || !vy.is_finite() {
+            return Err(PyValueError::new_err("non-finite via coord"));
+        }
+        if !(mx0 <= vx && vx <= mx1 && my0 <= vy && vy <= my1) {
+            return Ok(());
+        }
+        let vsz: f64 = item.getattr(k_sz)?.extract()?;
+        if !vsz.is_finite() {
+            return Err(PyValueError::new_err("non-finite via size"));
+        }
+        out.push((vx, vy, vsz));
+        Ok(())
+    };
+    if let Ok(lst) = vias.downcast::<PyList>() {
+        via_rows.reserve(lst.len().min(64));
+        for item in lst.iter() {
+            extract_via(&item, &mut via_rows)?;
+        }
+    } else {
+        for item_res in PyIterator::from_object(vias)? {
+            let item = item_res?;
+            extract_via(&item, &mut via_rows)?;
+        }
+    }
+
+    carve_fragility_window_core(
+        &mut win,
+        h,
+        w,
+        &seg_rows,
+        &via_rows,
+        gx_off,
+        gy_off,
+        step,
+        carve_r_mm,
+        mx0,
+        mx1,
+        my0,
+        my1,
+    )
+    .map_err(PyValueError::new_err)?;
+
+    let out_bool: Vec<bool> = win.into_iter().map(|v| v != 0).collect();
+    let arr = Array2::from_shape_vec((h, w), out_bool)
+        .map_err(|_| PyValueError::new_err("carve_fragility_window_rs: shape mismatch"))?;
+    Ok(arr.into_pyarray(py))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1900,5 +2450,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave29b_erode_depth_matches_reference_various_shapes() {
+        let mut seed: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &(h, w, depth) in &[
+            (0usize, 0usize, 5usize),
+            (1, 1, 5),
+            (1, 65, 4),
+            (5, 1, 4),
+            (17, 63, 8),
+            (19, 64, 10),
+            (21, 65, 12),
+            (23, 128, 15),
+            (25, 131, 20),
+            (15, 70, 0),
+        ] {
+            let mut mask = vec![0u8; h * w];
+            for m in &mut mask {
+                *m = u8::from((next_u64() % 100) < 78);
+            }
+            let got = erode_depth_core(&mask, h, w, depth);
+            let mut exp = vec![0i16; h * w];
+            let mut cur = mask.clone();
+            for d in 1..=depth {
+                let mut inner = cur.clone();
+                for r in 0..h {
+                    for c in 0..w {
+                        let mut v = cur[r * w + c];
+                        if r > 0 { v &= cur[(r - 1) * w + c]; }
+                        if r + 1 < h { v &= cur[(r + 1) * w + c]; }
+                        if c > 0 { v &= cur[r * w + (c - 1)]; }
+                        if c + 1 < w { v &= cur[r * w + (c + 1)]; }
+                        inner[r * w + c] = v;
+                    }
+                }
+                let mut any = false;
+                for idx in 0..h * w {
+                    if cur[idx] != 0 && inner[idx] == 0 {
+                        exp[idx] = d as i16;
+                    }
+                    if inner[idx] != 0 {
+                        any = true;
+                    }
+                }
+                cur = inner;
+                if !any {
+                    break;
+                }
+            }
+            assert_eq!(got, exp, "erode_depth mismatch for ({h}, {w}, depth={depth})");
+        }
+    }
+
+    #[test]
+    fn wave29b_carve_fragility_window_matches_reference() {
+        let (h, w) = (45usize, 52usize);
+        let (gx_off, gy_off) = (100i32, 200i32);
+        let step = 0.1f64;
+        let inv_step = 1.0 / step;
+        let carve_r_mm = 0.25f64;
+        let mx0 = (gx_off as f64) * step - (carve_r_mm + 1.0);
+        let mx1 = ((gx_off + w as i32) as f64) * step + (carve_r_mm + 1.0);
+        let my0 = (gy_off as f64) * step - (carve_r_mm + 1.0);
+        let my1 = ((gy_off + h as i32) as f64) * step + (carve_r_mm + 1.0);
+        let segs = [
+            (10.5, 20.5, 14.2, 23.8, 0.20),
+            (12.0, 21.0, 12.0, 21.0, 0.15),
+            (9.2, 22.0, 15.8, 22.0, 0.40),
+            (50.0, 50.0, 55.0, 55.0, 0.20),
+        ];
+        let vias = [
+            (11.35, 22.45, 0.45),
+            (10.0, 20.0, 0.60),
+            (80.0, 80.0, 0.45),
+        ];
+        let mut got = vec![1u8; h * w];
+        carve_fragility_window_core(
+            &mut got, h, w, &segs, &vias, gx_off, gy_off, step, carve_r_mm, mx0, mx1, my0, my1,
+        ).unwrap();
+
+        let mut exp = vec![1u8; h * w];
+        let stamp_ref = |m: &mut [u8], j: i32, i: i32, r: i32| {
+            let j0 = (j - r).max(0);
+            let j1 = (j + r + 1).min(h as i32);
+            let i0 = (i - r).max(0);
+            let i1 = (i + r + 1).min(w as i32);
+            for jj in j0..j1 {
+                for ii in i0..i1 {
+                    let dj = jj - j;
+                    let di = ii - i;
+                    if dj * dj + di * di <= r * r {
+                        m[(jj as usize) * w + (ii as usize)] = 0;
+                    }
+                }
+            }
+        };
+        for &(sx, sy, ex, ey, sw) in &segs {
+            let (sx0, sx1) = if sx <= ex { (sx, ex) } else { (ex, sx) };
+            if sx1 < mx0 || sx0 > mx1 { continue; }
+            let (sy0, sy1) = if sy <= ey { (sy, ey) } else { (ey, sy) };
+            if sy1 < my0 || sy0 > my1 { continue; }
+            let r = (((sw / 2.0 + carve_r_mm) / step).round_ties_even() as i32).max(1);
+            let dx = ex - sx;
+            let dy = ey - sy;
+            let n = ((dx.hypot(dy) / step) as usize).max(1);
+            for t in 0..=n {
+                let gi = ((sx + dx * (t as f64) / (n as f64)) * inv_step).round_ties_even() as i32;
+                let gj = ((sy + dy * (t as f64) / (n as f64)) * inv_step).round_ties_even() as i32;
+                stamp_ref(&mut exp, gj - gy_off, gi - gx_off, r);
+            }
+        }
+        for &(vx, vy, vsz) in &vias {
+            if !(mx0 <= vx && vx <= mx1 && my0 <= vy && vy <= my1) { continue; }
+            let r = (((vsz / 2.0 + carve_r_mm) / step).round_ties_even() as i32).max(1);
+            let gi = (vx * inv_step).round_ties_even() as i32;
+            let gj = (vy * inv_step).round_ties_even() as i32;
+            stamp_ref(&mut exp, gj - gy_off, gi - gx_off, r);
+        }
+        assert_eq!(got, exp);
     }
 }

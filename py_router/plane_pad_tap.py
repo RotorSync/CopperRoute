@@ -736,21 +736,33 @@ def _tap_spatial_index(pcb_data: PCBData):
         else:
             _spre = (
                 _rust_tap_spatial_digest_parts(segs[:prev_n_segs], (), {})
-                if (isinstance(prev_seg_b, dict)
+                if (isinstance(prev_seg_b, (dict, _SplitSegBuckets))
                     and len(segs) >= prev_n_segs
                     and not any(getattr(s, 'graphic', False) for s in segs[prev_n_segs:]))
                 else None
             )
             if _spre is not None and _spre[0] == prev_seg_sig:
-                seg_b = dict(prev_seg_b)
-                _touched_s = set()
-                for s in segs[prev_n_segs:]:
-                    for k in _seg_index_cells(s):
-                        if k not in _touched_s:
-                            prev_list = seg_b.get(k)
-                            seg_b[k] = list(prev_list) if prev_list is not None else []
-                            _touched_s.add(k)
-                        seg_b[k].append(s)
+                if isinstance(prev_seg_b, _SplitSegBuckets):
+                    rest_b = dict(prev_seg_b.rest)
+                    _touched_s = set()
+                    for s in segs[prev_n_segs:]:
+                        for k in _seg_index_cells(s):
+                            if k not in _touched_s:
+                                prev_list = rest_b.get(k)
+                                rest_b[k] = list(prev_list) if prev_list is not None else []
+                                _touched_s.add(k)
+                            rest_b[k].append(s)
+                    seg_b = _SplitSegBuckets(prev_seg_b.art, rest_b, segs)
+                else:
+                    seg_b = dict(prev_seg_b)
+                    _touched_s = set()
+                    for s in segs[prev_n_segs:]:
+                        for k in _seg_index_cells(s):
+                            if k not in _touched_s:
+                                prev_list = seg_b.get(k)
+                                seg_b[k] = list(prev_list) if prev_list is not None else []
+                                _touched_s.add(k)
+                            seg_b[k].append(s)
             else:
                 art = [s for s in segs if getattr(s, 'graphic', False)]
                 rest_b = {}
@@ -886,7 +898,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_pairwise_mask_span_memo', '_pairwise_max_clip_area',
                    '_pfm_copper_grid_cache', '_pfm_digest_pin', '_moat_domain_grids', '_domain_sig_trust_cache', '_copper_trust_gen', '_tap_bi_elem_memo', '_net_keepout_bboxes',
                    '_wt4_ref_plane_meta', '_wt4_ref_static_voids', '_wt4_ref_static_voids_pf',
-                   '_wt4_ref_pours_meta', '_wt4_ref_seg_runs_cache',
+                   '_wt4_ref_pours_meta', '_wt4_ref_seg_runs_cache', '_wt4_ref_seg_gruns_cache',
                    '_wt4_ref_dyn_sig_cache', '_wt4_ref_dyn_poured_cache',
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache'):
         if _cattr in local.__dict__:

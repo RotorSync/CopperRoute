@@ -204,9 +204,27 @@ def _rasterize_polygon(poly, coord, gx0, gy0, W, H) -> np.ndarray:
     return mask
 
 
+try:
+    from grid_router import (
+        carve_fragility_window_rs as _carve_fragility_window_rs,
+        erode_depth_rs as _erode_depth_rs,
+    )
+except ImportError:
+    _carve_fragility_window_rs = None
+    _erode_depth_rs = None
+
+
 def _erode_depth(mask: np.ndarray, depth: int) -> np.ndarray:
     """Capped 4-neighbour erosion distance (int16): 0 outside fill, d = steps
     to the boundary, capped at `depth`. Pure numpy slicing, no scipy."""
+    if (_erode_depth_rs is not None
+            and isinstance(mask, np.ndarray)
+            and mask.ndim == 2
+            and mask.dtype == np.bool_):
+        try:
+            return _erode_depth_rs(mask, int(depth))
+        except (ValueError, TypeError, OverflowError):
+            pass
     dist = np.zeros(mask.shape, dtype=np.int16)
     cur = mask.copy()
     for d in range(1, depth + 1):
@@ -305,6 +323,29 @@ class FragilityField:
         gx_off = st.gx0 + wi0
         gy_off = st.gy0 + wj0
         segs_iter = pcb_data.segments if layer_segs is None else layer_segs
+        vias_iter = pcb_data.vias if cand_vias is None else cand_vias
+        if (_carve_fragility_window_rs is not None
+                and type(self.coord).__name__ == 'GridCoord'
+                and type(self.coord).__module__.endswith('routing_config')):
+            try:
+                st.mask[wj0:wj1, wi0:wi1] = _carve_fragility_window_rs(
+                    st.orig[wj0:wj1, wi0:wi1],
+                    segs_iter,
+                    vias_iter,
+                    int(st_nid),
+                    None if layer_segs is not None else st_layer,
+                    int(gx_off),
+                    int(gy_off),
+                    float(step),
+                    float(self.carve_r_mm),
+                    float(mx0),
+                    float(mx1),
+                    float(my0),
+                    float(my1),
+                )
+                return
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                pass
         for s in segs_iter:
             if s.net_id == st_nid or (layer_segs is None and s.layer != st_layer):
                 continue
@@ -321,7 +362,6 @@ class FragilityField:
             for t in range(n + 1):
                 gi, gj = self.coord.to_grid(s.start_x + dx * t / n, s.start_y + dy * t / n)
                 self._stamp_disc(win, gj - gy_off, gi - gx_off, r)
-        vias_iter = pcb_data.vias if cand_vias is None else cand_vias
         for v in vias_iter:
             if v.net_id == st_nid:
                 continue

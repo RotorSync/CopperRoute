@@ -14260,6 +14260,7 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_wt4_ref_static_voids',
         '_wt4_ref_pours_meta',
         '_wt4_ref_seg_runs_cache',
+        '_wt4_ref_seg_gruns_cache',
         '_wt4_ref_static_voids_pf',
         '_wt4_ref_dyn_sig_cache',
         '_wt4_ref_dyn_poured_cache',

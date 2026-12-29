@@ -2183,41 +2183,92 @@ def _dynamic_ref_slot_field_pfs(
                 if len(runs_cache) > 65536:
                     runs_cache.clear()
 
-            class _SubSeg:
-                __slots__ = ("start_x", "start_y", "end_x", "end_y", "width", "net_id")
-                def __init__(self, sx, sy, ex, ey, w, nid):
-                    self.start_x = sx
-                    self.start_y = sy
-                    self.end_x = ex
-                    self.end_y = ey
-                    self.width = w
-                    self.net_id = nid
+            _gruns_key = (rev, gs, coord.inv_step)
+            gruns_cache_wrap = getattr(pcb_data, "_wt4_ref_seg_gruns_cache", None)
+            if gruns_cache_wrap is None or gruns_cache_wrap[0] != _gruns_key:
+                gruns_cache: Dict[tuple, tuple] = {}
+                try:
+                    pcb_data._wt4_ref_seg_gruns_cache = (_gruns_key, gruns_cache)
+                except Exception:
+                    pass
+            else:
+                gruns_cache = gruns_cache_wrap[1]
+                if len(gruns_cache) > 65536:
+                    gruns_cache.clear()
 
             delta_by_rl: Dict[str, List] = defaultdict(list)
             for s in delta_poured_segs:
                 delta_by_rl[s.layer].append(s)
 
-            sig_dest: Dict[int, List] = defaultdict(list)
-            step_div = max(0.15, min(0.25, gs))
+            # Precompute per-ref-layer destination specs once and invert loop
+            # (rl outer, sl_idx inner) so runs_cache & grid quantization run ONCE
+            # per (rl, seg) with zero _SubSeg or intermediate list allocations.
+            rl_to_targets: Dict[str, List] = defaultdict(list)
+            per_sl_state: Dict[int, tuple] = {}
             for sl, rls in refs.items():
                 if not rls or sl not in layer_map:
                     continue
                 sl_idx = layer_map[sl]
+                if 0 <= sl_idx < len(layer_costs) and layer_costs[sl_idx] < 0:
+                    continue
+                lc = layer_costs[sl_idx] if (0 <= sl_idx < len(layer_costs) and layer_costs[sl_idx] > 0) else 1.0
+                scale = max(1.0, min(lc, 6.0))
                 mult = 1.0 if len(rls) == 1 else 0.55
+                c_g = int(round(cost_grid * mult * scale))
+                if c_g <= 0:
+                    continue
                 for rl in rls:
-                    rl_segs = delta_by_rl.get(rl)
-                    if not rl_segs:
+                    if rl not in delta_by_rl:
                         continue
-                    pnids = pour_nets_by_layer.get(rl, set())
                     zclr = zone_clr_by_layer.get(rl, 0.25)
                     rad = max(0.35, zclr + 0.15)
-                    rl_pours = pours_meta.get(rl, ())
-                    multi_pour = len(pnids) > 1
-                    for s in rl_segs:
-                        if s.net_id not in pnids:
-                            sig_dest[sl_idx].append((s, rad, mult))
-                        elif multi_pour:
-                            rkey = (rl, s.net_id, s.start_x, s.start_y, s.end_x, s.end_y)
+                    r_g = max(1, int(math.ceil(rad / gs)))
+                    st_sl = per_sl_state.get(sl_idx)
+                    if st_sl is None:
+                        st_sl = ([], {}, [])  # (offsets_list, bucket_map, r_segs)
+                        per_sl_state[sl_idx] = st_sl
+                    rl_to_targets[rl].append((r_g, c_g, st_sl))
+
+            inv_step = coord.inv_step
+            _round = round
+            _int = int
+            hw_cache: Dict[object, int] = {}
+            step_div = max(0.15, min(0.25, gs))
+            for rl, targets in rl_to_targets.items():
+                rl_segs = delta_by_rl[rl]
+                pnids = pour_nets_by_layer.get(rl, set())
+                rl_pours = pours_meta.get(rl, ())
+                multi_pour = len(pnids) > 1
+                # Localize single-target vs multi-target bucket resolution
+                for s in rl_segs:
+                    snid = s.net_id
+                    if snid not in pnids:
+                        sw = s.width
+                        hw_g = hw_cache.get(sw)
+                        if hw_g is None:
+                            hw_g = _int(((sw or 0.0) / 2.0) * inv_step)
+                            hw_cache[sw] = hw_g
+                        gx1 = _round(s.start_x * inv_step)
+                        gy1 = _round(s.start_y * inv_step)
+                        gx2 = _round(s.end_x * inv_step)
+                        gy2 = _round(s.end_y * inv_step)
+                        for r_g, c_g, (offs_list, bmap, r_segs) in targets:
+                            bk = (hw_g, r_g, c_g)
+                            bi = bmap.get(bk)
+                            if bi is None:
+                                offs = _get_proximity_offsets_tuples(r_g, c_g, hw_g)
+                                if offs:
+                                    bi = len(offs_list)
+                                    offs_list.append(offs)
+                                else:
+                                    bi = -1
+                                bmap[bk] = bi
+                            if bi >= 0:
+                                r_segs.append((gx1, gy1, gx2, gy2, bi))
+                    elif multi_pour:
+                        rkey = (rl, snid, s.start_x, s.start_y, s.end_x, s.end_y)
+                        g_runs = gruns_cache.get(rkey)
+                        if g_runs is None:
                             sub_runs = runs_cache.get(rkey)
                             if sub_runs is None:
                                 seg_len = math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
@@ -2226,7 +2277,6 @@ def _dynamic_ref_slot_field_pfs(
                                 dy = s.end_y - s.start_y
                                 sx0 = s.start_x
                                 sy0 = s.start_y
-                                snid = s.net_id
                                 run_start = None
                                 acc = []
                                 for k_i in range(n_sub + 1):
@@ -2244,12 +2294,37 @@ def _dynamic_ref_slot_field_pfs(
                                     acc.append((run_start[0], run_start[1], s.end_x, s.end_y))
                                 sub_runs = tuple(acc)
                                 runs_cache[rkey] = sub_runs
-                            for rx0, ry0, rx1, ry1 in sub_runs:
-                                sig_dest[sl_idx].append((_SubSeg(rx0, ry0, rx1, ry1, s.width, s.net_id), rad, mult))
+                            g_runs = tuple(
+                                (_round(rx0 * inv_step), _round(ry0 * inv_step),
+                                 _round(rx1 * inv_step), _round(ry1 * inv_step))
+                                for rx0, ry0, rx1, ry1 in sub_runs
+                            )
+                            gruns_cache[rkey] = g_runs
+                        if g_runs:
+                            sw = s.width
+                            hw_g = hw_cache.get(sw)
+                            if hw_g is None:
+                                hw_g = _int(((sw or 0.0) / 2.0) * inv_step)
+                                hw_cache[sw] = hw_g
+                            for r_g, c_g, (offs_list, bmap, r_segs) in targets:
+                                bk = (hw_g, r_g, c_g)
+                                bi = bmap.get(bk)
+                                if bi is None:
+                                    offs = _get_proximity_offsets_tuples(r_g, c_g, hw_g)
+                                    if offs:
+                                        bi = len(offs_list)
+                                        offs_list.append(offs)
+                                    else:
+                                        bi = -1
+                                    bmap[bk] = bi
+                                if bi >= 0:
+                                    for gx1, gy1, gx2, gy2 in g_runs:
+                                        r_segs.append((gx1, gy1, gx2, gy2, bi))
 
-            _rasterize_layer_sources_into_pf(
-                sig_pf, sig_dest, layer_costs, cost_grid, gs, coord, sample_every
-            )
+            for sl_idx in sorted(per_sl_state):
+                offs_list, _, r_segs = per_sl_state[sl_idx]
+                if r_segs:
+                    sig_pf.rasterize_slot_field(int(sl_idx), r_segs, offs_list, int(sample_every))
             if len(sig_cache) >= _PF_CACHE_MAX_ENTRIES and base_key not in sig_cache:
                 sig_cache.clear()
             if _use_rs_scan:
@@ -2300,7 +2375,11 @@ def _dynamic_ref_slot_field_pfs(
             delta_by_sl: Dict[str, List] = defaultdict(list)
             for s in delta_sig_segs:
                 delta_by_sl[s.layer].append(s)
-            poured_dest: Dict[int, List] = defaultdict(list)
+            inv_step = coord.inv_step
+            _round = round
+            _int = int
+            hw_cache_p: Dict[object, int] = {}
+            per_rl_state: Dict[int, tuple] = {}
             for sl, rls in refs.items():
                 if not rls:
                     continue
@@ -2308,17 +2387,55 @@ def _dynamic_ref_slot_field_pfs(
                 if not sl_segs:
                     continue
                 mult = 0.85 if len(rls) == 1 else 0.45
+                rl_targets = []
                 for rl in rls:
                     if rl not in layer_map:
                         continue
+                    rl_idx = layer_map[rl]
+                    if 0 <= rl_idx < len(layer_costs) and layer_costs[rl_idx] < 0:
+                        continue
+                    lc = layer_costs[rl_idx] if (0 <= rl_idx < len(layer_costs) and layer_costs[rl_idx] > 0) else 1.0
+                    scale = max(1.0, min(lc, 6.0))
+                    c_g = int(round(cost_grid * mult * scale))
+                    if c_g <= 0:
+                        continue
                     zclr = zone_clr_by_layer.get(rl, 0.25)
                     rad = max(0.35, zclr + 0.10)
-                    rl_idx = layer_map[rl]
-                    for s in sl_segs:
-                        poured_dest[rl_idx].append((s, rad, mult))
-            _rasterize_layer_sources_into_pf(
-                poured_pf, poured_dest, layer_costs, cost_grid, gs, coord, sample_every
-            )
+                    r_g = max(1, int(math.ceil(rad / gs)))
+                    st_rl = per_rl_state.get(rl_idx)
+                    if st_rl is None:
+                        st_rl = ([], {}, [])
+                        per_rl_state[rl_idx] = st_rl
+                    rl_targets.append((r_g, c_g, st_rl))
+                if not rl_targets:
+                    continue
+                for s in sl_segs:
+                    sw = s.width
+                    hw_g = hw_cache_p.get(sw)
+                    if hw_g is None:
+                        hw_g = _int(((sw or 0.0) / 2.0) * inv_step)
+                        hw_cache_p[sw] = hw_g
+                    gx1 = _round(s.start_x * inv_step)
+                    gy1 = _round(s.start_y * inv_step)
+                    gx2 = _round(s.end_x * inv_step)
+                    gy2 = _round(s.end_y * inv_step)
+                    for r_g, c_g, (offs_list, bmap, r_segs) in rl_targets:
+                        bk = (hw_g, r_g, c_g)
+                        bi = bmap.get(bk)
+                        if bi is None:
+                            offs = _get_proximity_offsets_tuples(r_g, c_g, hw_g)
+                            if offs:
+                                bi = len(offs_list)
+                                offs_list.append(offs)
+                            else:
+                                bi = -1
+                            bmap[bk] = bi
+                        if bi >= 0:
+                            r_segs.append((gx1, gy1, gx2, gy2, bi))
+            for rl_idx in sorted(per_rl_state):
+                offs_list, _, r_segs = per_rl_state[rl_idx]
+                if r_segs:
+                    poured_pf.rasterize_slot_field(int(rl_idx), r_segs, offs_list, int(sample_every))
             if len(poured_cache) >= _PF_CACHE_MAX_ENTRIES and base_key not in poured_cache:
                 poured_cache.clear()
             if _use_rs_scan:
