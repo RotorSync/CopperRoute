@@ -1898,7 +1898,7 @@ def _pin_pfm_copper_grid(pcb_data):
     if _d is None or _d.get('_pfm_digest_pin') is not None:
         yield
         return
-    token = [None]
+    token = [None, None]  # [0]=(base_sig, grid_res), [1]=(base_sig, copper_digest)
     _d['_pfm_digest_pin'] = token
     try:
         yield
@@ -1917,36 +1917,83 @@ except Exception:
     _PFM_FAST_PADS_DIGEST = None
 
 
+def _pfm_copper_base_sig(pcb_data):
+    segs = pcb_data.segments
+    vias = pcb_data.vias
+    stail = segs[-1] if segs else None
+    vtail = vias[-1] if vias else None
+    _pd = getattr(pcb_data, '__dict__', None)
+    _tgen = _pd.get('_copper_trust_gen') if _pd is not None else None
+    return (
+        id(segs), len(segs), id(vias), len(vias),
+        getattr(pcb_data, '_copper_epoch', 0), _tgen,
+        (stail.start_x, stail.start_y, stail.end_x, stail.end_y,
+         stail.layer, stail.width, stail.net_id,
+         getattr(stail, 'graphic', False), getattr(stail, 'graphic_filled', False),
+         getattr(stail, 'graphic_kind', None), getattr(stail, 'graphic_circle', None),
+         getattr(stail, 'owner_ref', None)) if stail is not None else None,
+        (vtail.x, vtail.y, vtail.size, getattr(vtail, 'drill', 0.0),
+         vtail.net_id, getattr(vtail, 'via_type', None)) if vtail is not None else None,
+    )
+
+
+def _get_pfm_copper_digest(pcb_data, base_sig=None):
+    """Return exact `fast_copper_geom_digest(segs, vias)` for `pcb_data`,
+    reusing the pinned digest inside `_pin_pfm_copper_grid` (and the verified
+    trust-scoped digest inside `_foreign_seg_arr_trust`) in O(1) so nested
+    `_cached_model` / `_resolve_higher` / `_get_pfm_copper_grid` calls scan
+    the board's copper at most ONCE."""
+    _fcgd = _PFM_FAST_COPPER_GEOM_DIGEST
+    if _fcgd is None:
+        return None
+    if base_sig is None:
+        base_sig = _pfm_copper_base_sig(pcb_data)
+    _pd = getattr(pcb_data, '__dict__', None)
+    pin = _pd.get('_pfm_digest_pin') if _pd is not None else None
+    if pin is not None and len(pin) >= 2 and pin[1] is not None and pin[1][0] == base_sig:
+        return pin[1][1]
+    _tgen = _pd.get('_copper_trust_gen') if _pd is not None else None
+    _trust = bool(_pd.get('_foreign_seg_arr_trust', False)) if _pd is not None else False
+    _trust = _trust and (_tgen is not None)
+    if _trust:
+        _tc = _pd.get('_pfm_digest_trust_cache')
+        if _tc is not None and _tc[0] == base_sig and _tc[1] == _tgen:
+            if pin is not None and len(pin) >= 2:
+                pin[1] = (base_sig, _tc[2])
+            return _tc[2]
+    _cd = _fcgd(pcb_data.segments, pcb_data.vias)
+    if _cd is not None:
+        if pin is not None and len(pin) >= 2:
+            pin[1] = (base_sig, _cd)
+        if _trust:
+            try:
+                _pd['_pfm_digest_trust_cache'] = (base_sig, _tgen, _cd)
+            except Exception:
+                pass
+    return _cd
+
+
 def _get_pfm_copper_grid(pcb_data):
     """Cached 4mm spatial grid over pcb_data.segments (by layer) and pcb_data.vias,
     validated with exact geometry digest on top-level calls and reused O(1) inside
     synchronized `_foreign_seg_arr_trust` scopes via `_copper_trust_gen`."""
     segs = pcb_data.segments
     vias = pcb_data.vias
-    stail = segs[-1] if segs else None
-    vtail = vias[-1] if vias else None
-    base_sig = (
-        id(segs), len(segs), id(vias), len(vias),
-        getattr(pcb_data, '_copper_epoch', 0),
-        (stail.start_x, stail.start_y, stail.end_x, stail.end_y,
-         stail.layer, stail.width, stail.net_id) if stail is not None else None,
-        (vtail.x, vtail.y, vtail.size, getattr(vtail, 'drill', 0.0),
-         vtail.net_id) if vtail is not None else None,
-    )
+    base_sig = _pfm_copper_base_sig(pcb_data)
     _pd = getattr(pcb_data, '__dict__', None)
     pin = _pd.get('_pfm_digest_pin') if _pd is not None else None
     if pin is not None and pin[0] is not None and pin[0][0] == base_sig:
         return pin[0][1]
-    cached = getattr(pcb_data, '_pfm_copper_grid_cache', None)
+    cached = _pd.get('_pfm_copper_grid_cache') if _pd is not None else getattr(pcb_data, '_pfm_copper_grid_cache', None)
     _tgen = _pd.get('_copper_trust_gen') if _pd is not None else None
-    _trust = bool(getattr(pcb_data, '_foreign_seg_arr_trust', False)) and (_tgen is not None)
+    _trust = (bool(_pd.get('_foreign_seg_arr_trust', False)) if _pd is not None else False) and (_tgen is not None)
     if _trust and cached is not None and len(cached) >= 4 and cached[0] == base_sig and cached[3] == _tgen:
         if pin is not None:
             pin[0] = (base_sig, cached[1])
         return cached[1]
     _fcgd = _PFM_FAST_COPPER_GEOM_DIGEST
     if _fcgd is not None:
-        _cd = _fcgd(segs, vias)
+        _cd = _get_pfm_copper_digest(pcb_data, base_sig)
         full_sig = base_sig + (_cd,) if _cd is not None else None
     else:
         full_sig = base_sig + (
@@ -2158,9 +2205,10 @@ def _resolve_higher(pcb_data, higher):
         needed[id(other)] = other
         pending.extend(_higher_pours(pcb_data, other))
     resolved = {}
-    for other in sorted(needed.values(), key=lambda z: z.priority, reverse=True):
-        model = _cached_model(pcb_data, other, resolved)
-        resolved[id(other)] = (model, kept_fill(pcb_data, other, model))
+    with _pin_pfm_copper_grid(pcb_data):
+        for other in sorted(needed.values(), key=lambda z: z.priority, reverse=True):
+            model = _cached_model(pcb_data, other, resolved)
+            resolved[id(other)] = (model, kept_fill(pcb_data, other, model))
     return resolved
 
 
@@ -2185,7 +2233,7 @@ def _cached_model(pcb_data, zone, resolved=None):
     _ssig = _static_sig(pcb_data, zone)
     _fast_sig = None
     if _PFM_FAST_COPPER_GEOM_DIGEST is not None:
-        _cd = _PFM_FAST_COPPER_GEOM_DIGEST(pcb_data.segments, pcb_data.vias)
+        _cd = _get_pfm_copper_digest(pcb_data)
         if _cd is not None:
             _fast_sig = (_ssig, _cd, deps)
             if model is not None and getattr(model, '_fast_board_sig', None) == _fast_sig:

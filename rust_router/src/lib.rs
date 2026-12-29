@@ -1002,6 +1002,7 @@ pub(crate) struct VerifiedDictSchema<const N: usize> {
     _tp_pin: OwnedPyRef,
     tp: *mut pyo3::ffi::PyTypeObject,
     k_dict: *mut pyo3::ffi::PyObject,
+    dict_offset: Option<usize>,
     keys: [*mut pyo3::ffi::PyObject; N],
     defaults: [Option<OwnedPyRef>; N],
 }
@@ -1098,6 +1099,42 @@ impl<const N: usize> VerifiedDictSchema<N> {
             return Err(PyErr::fetch(py));
         }
         let is_exact_dict = pyo3::ffi::PyDict_CheckExact(test_d) != 0;
+        // Wave 33C: runtime-verified direct tp_dictoffset slot load.
+        // Only enabled when tp_dictoffset > 0 (fixed offset from instance start)
+        // AND the pointer stored at item + off matches test_d from PyObject_GetAttr
+        // on the exact CPython ABI we are running on.
+        let dict_offset = if is_exact_dict {
+            let raw_off: isize = tp_bound
+                .getattr("__dictoffset__")
+                .and_then(|v| v.extract::<isize>())
+                .unwrap_or(0);
+            let basic_sz: usize = tp_bound
+                .getattr("__basicsize__")
+                .and_then(|v| v.extract::<usize>())
+                .unwrap_or(0);
+            let ptr_sz = std::mem::size_of::<*mut pyo3::ffi::PyObject>();
+            let ptr_al = std::mem::align_of::<*mut pyo3::ffi::PyObject>();
+            if raw_off > 0 {
+                let off = raw_off as usize;
+                if off >= std::mem::size_of::<pyo3::ffi::PyObject>()
+                    && off % ptr_al == 0
+                    && off.saturating_add(ptr_sz) <= basic_sz
+                {
+                    let slot_ptr = *((item as *const u8).add(off) as *const *mut pyo3::ffi::PyObject);
+                    if slot_ptr == test_d {
+                        Some(off)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         pyo3::ffi::Py_DECREF(test_d);
         if !is_exact_dict {
             return Ok(None);
@@ -1108,6 +1145,7 @@ impl<const N: usize> VerifiedDictSchema<N> {
             _tp_pin: OwnedPyRef(tp as *mut pyo3::ffi::PyObject),
             tp,
             k_dict,
+            dict_offset,
             keys,
             defaults,
         }))
@@ -1121,6 +1159,17 @@ impl<const N: usize> VerifiedDictSchema<N> {
     ) -> PyResult<Option<OwnedPyRef>> {
         if pyo3::ffi::Py_TYPE(item) != self.tp {
             return Ok(None);
+        }
+        if let Some(off) = self.dict_offset {
+            let d = *((item as *const u8).add(off) as *const *mut pyo3::ffi::PyObject);
+            if !d.is_null() {
+                if pyo3::ffi::PyDict_CheckExact(d) != 0 {
+                    pyo3::ffi::Py_INCREF(d);
+                    return Ok(Some(OwnedPyRef(d)));
+                }
+                return Ok(None);
+            }
+            // Lazy unallocated __dict__ (NULL slot): fall through to PyObject_GetAttr
         }
         let d = pyo3::ffi::PyObject_GetAttr(item, self.k_dict);
         if d.is_null() {
@@ -2750,6 +2799,8 @@ fn fast_copper_geom_digest(
                     || !mix_opt_exact_attr(py, p, k_g, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_gf, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_gr, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, p, k_gk, &mut h1, &mut h2)?
+                    || !mix_opt_exact_attr(py, p, k_gc, &mut h1, &mut h2)?
                     || !mix_opt_exact_attr(py, p, k_or, &mut h1, &mut h2)?
                 {
                     return Ok(None);
