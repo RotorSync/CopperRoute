@@ -1565,6 +1565,7 @@ pub fn cells_to_vertical_spans_rs<'py>(
     }
 }
 
+#[cfg(test)]
 fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec<bool> {
     if shell_wall <= 0 {
         return src.to_vec();
@@ -1636,6 +1637,339 @@ fn mask2d_shell_impl(src: &[bool], ny: usize, nx: usize, shell_wall: i32) -> Vec
 /// applying an exact `shell_wall`-pass 3x3 erosion shell (`_shell_of_mask`).
 /// When `layer >= 0`, emits (M, 4) [gx, y_lo, y_hi, layer]; when `layer < 0`,
 /// emits (M, 3) [gx, y_lo, y_hi].
+
+/// Wave 30C: Fast 8-byte word scan for first/last `true` and popcount on `&[bool]`.
+#[inline]
+fn row_first_true(row: &[bool]) -> Option<usize> {
+    let n = row.len();
+    let ptr = row.as_ptr() as *const u8;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = unsafe { std::ptr::read_unaligned(ptr.add(i) as *const u64) };
+        if w != 0 {
+            for k in 0..8 {
+                if row[i + k] {
+                    return Some(i + k);
+                }
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        if row[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn row_last_true(row: &[bool]) -> Option<usize> {
+    let mut i = row.len();
+    let ptr = row.as_ptr() as *const u8;
+    while i >= 8 {
+        i -= 8;
+        let w = unsafe { std::ptr::read_unaligned(ptr.add(i) as *const u64) };
+        if w != 0 {
+            for k in (0..8).rev() {
+                if row[i + k] {
+                    return Some(i + k);
+                }
+            }
+        }
+    }
+    while i > 0 {
+        i -= 1;
+        if row[i] {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[inline]
+fn slice_all_true(sl: &[bool]) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let n = sl.len();
+    let ptr = sl.as_ptr() as *const u8;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let w = unsafe { std::ptr::read_unaligned(ptr.add(i) as *const u64) };
+        if w != ONES {
+            return false;
+        }
+        i += 8;
+    }
+    while i < n {
+        if !sl[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn slice_count_true(sl: &[bool]) -> usize {
+    let n = sl.len();
+    let ptr = sl.as_ptr() as *const u8;
+    let mut i = 0usize;
+    let mut total = 0usize;
+    // Accumulate up to 255 8-byte words into 8 parallel byte lanes before folding
+    while i + 8 <= n {
+        let mut acc = 0u64;
+        let chunk_end = (i + 255 * 8).min(n & !7);
+        while i < chunk_end {
+            acc += unsafe { std::ptr::read_unaligned(ptr.add(i) as *const u64) };
+            i += 8;
+        }
+        total += (acc & 0xFF) as usize
+            + ((acc >> 8) & 0xFF) as usize
+            + ((acc >> 16) & 0xFF) as usize
+            + ((acc >> 24) & 0xFF) as usize
+            + ((acc >> 32) & 0xFF) as usize
+            + ((acc >> 40) & 0xFF) as usize
+            + ((acc >> 48) & 0xFF) as usize
+            + ((acc >> 56) & 0xFF) as usize;
+    }
+    while i < n {
+        total += sl[i] as usize;
+        i += 1;
+    }
+    total
+}
+
+/// Bitpacked `u64` separable box-erosion shell (`orig & !erode_{2k+1}(orig)`)
+/// using binary-doubling horizontal shift-AND + Van Herk 3-op vertical AND,
+/// followed by direct 64-column XOR vertical-span extraction.
+/// 100% bit-exact with `mask2d_shell_impl` + `extract_spans_strip_mined`.
+#[allow(clippy::too_many_arguments)]
+fn extract_shell_spans_bitpacked(
+    src_slice: &[bool],
+    stride: usize,
+    sr0: usize,
+    sny: usize,
+    sc0: usize,
+    snx: usize,
+    shell_wall: i32,
+    gx_base: i32,
+    gy_base: i32,
+    layer: i32,
+    flat: &mut Vec<i32>,
+) {
+    let k = shell_wall as usize;
+    let w = 2 * k + 1;
+    let words = (snx + 63) >> 6;
+    let rem_bits = snx & 63;
+    let last_mask = if rem_bits == 0 { !0u64 } else { (1u64 << rem_bits) - 1 };
+
+    // 1. Pack (sny, snx) bool sub-rectangle directly into bitpacked u64 rows
+    let mut orig_bits = vec![0u64; sny * words];
+    for r in 0..sny {
+        let src_row = &src_slice[(sr0 + r) * stride + sc0..(sr0 + r) * stride + sc0 + snx];
+        let dst_row = &mut orig_bits[r * words..(r + 1) * words];
+        let ptr = src_row.as_ptr() as *const u8;
+        for wi in 0..words {
+            let c_base = wi << 6;
+            let c_len = (snx - c_base).min(64);
+            let mut word = 0u64;
+            let full8 = c_len >> 3;
+            for b8 in 0..full8 {
+                let v8 = unsafe { std::ptr::read_unaligned(ptr.add(c_base + (b8 << 3)) as *const u64) }.to_le();
+                if v8 != 0 {
+                    // Each bool byte is guaranteed 0x00 or 0x01; SWAR multiply packs
+                    // all 8 bytes into 8 contiguous LSB-first bits in 2 cycles with zero carry.
+                    let m8 = (v8.wrapping_mul(0x0102_0408_1020_4080) >> 56) & 0xFF;
+                    word |= m8 << (b8 << 3);
+                }
+            }
+            for c in (full8 << 3)..c_len {
+                if src_row[c_base + c] {
+                    word |= 1u64 << c;
+                }
+            }
+            dst_row[wi] = word;
+        }
+    }
+
+    // 2. If sub-rect is smaller than w in either dimension, nothing erodes -> shell == orig
+    let shell_bits: Vec<u64> = if k == 0 || sny < w || snx < w {
+        orig_bits
+    } else {
+        // Horizontal erosion: h_eroded[r][c] = AND_{d=-k..=k} orig[r][c+d] (0 on border)
+        let mut h_eroded = vec![0u64; sny * words];
+        let mut acc = vec![0u64; words];
+        let mut pow = vec![0u64; words];
+        let mut tmp = vec![0u64; words];
+
+        #[inline]
+        fn and_shifted_right(dst: &mut [u64], src: &[u64], shift: usize) {
+            let n = dst.len();
+            let ws = shift >> 6;
+            let bs = shift & 63;
+            if bs == 0 {
+                for i in 0..n {
+                    let s = if i + ws < n { src[i + ws] } else { 0 };
+                    dst[i] &= s;
+                }
+            } else {
+                let inv = 64 - bs;
+                for i in 0..n {
+                    let lo = if i + ws < n { src[i + ws] } else { 0 };
+                    let hi = if i + ws + 1 < n { src[i + ws + 1] } else { 0 };
+                    dst[i] &= (lo >> bs) | (hi << inv);
+                }
+            }
+        }
+        #[inline]
+        fn copy_and_shifted_right(dst: &mut [u64], src: &[u64], shift: usize) {
+            let n = dst.len();
+            let ws = shift >> 6;
+            let bs = shift & 63;
+            if bs == 0 {
+                for i in 0..n {
+                    let s = if i + ws < n { src[i + ws] } else { 0 };
+                    dst[i] = src[i] & s;
+                }
+            } else {
+                let inv = 64 - bs;
+                for i in 0..n {
+                    let lo = if i + ws < n { src[i + ws] } else { 0 };
+                    let hi = if i + ws + 1 < n { src[i + ws + 1] } else { 0 };
+                    dst[i] = src[i] & ((lo >> bs) | (hi << inv));
+                }
+            }
+        }
+
+        for r in 0..sny {
+            let src_r = &orig_bits[r * words..(r + 1) * words];
+            acc.copy_from_slice(src_r);
+            pow.copy_from_slice(src_r);
+            let mut acc_len = 1usize;
+            let mut pow_len = 1usize;
+            let mut rem = w - 1;
+            while rem > 0 {
+                if (rem & 1) != 0 {
+                    and_shifted_right(&mut acc, &pow, acc_len);
+                    acc_len += pow_len;
+                }
+                rem >>= 1;
+                if rem > 0 {
+                    copy_and_shifted_right(&mut tmp, &pow, pow_len);
+                    std::mem::swap(&mut pow, &mut tmp);
+                    pow_len <<= 1;
+                }
+            }
+            // Shift left by k into h_eroded[r] so bit c = acc[c - k] (0 for c < k)
+            let dst_r = &mut h_eroded[r * words..(r + 1) * words];
+            let ws = k >> 6;
+            let bs = k & 63;
+            if bs == 0 {
+                for i in ws..words {
+                    dst_r[i] = acc[i - ws];
+                }
+            } else {
+                let inv = 64 - bs;
+                for i in ws..words {
+                    let hi = acc[i - ws] << bs;
+                    let lo = if i > ws { acc[i - ws - 1] >> inv } else { 0 };
+                    dst_r[i] = hi | lo;
+                }
+            }
+            dst_r[words - 1] &= last_mask;
+        }
+
+        // Van Herk vertical erosion (3 ops per word regardless of k!)
+        let mut v_pref = vec![0u64; sny * words];
+        let mut v_suff = vec![0u64; sny * words];
+        let mut b0 = 0usize;
+        while b0 < sny {
+            let b1 = (b0 + w).min(sny);
+            // Prefix forward in [b0..b1)
+            v_pref[b0 * words..(b0 + 1) * words]
+                .copy_from_slice(&h_eroded[b0 * words..(b0 + 1) * words]);
+            for r in (b0 + 1)..b1 {
+                let prev_off = (r - 1) * words;
+                let cur_off = r * words;
+                for wi in 0..words {
+                    v_pref[cur_off + wi] = v_pref[prev_off + wi] & h_eroded[cur_off + wi];
+                }
+            }
+            // Suffix backward in [b0..b1)
+            let last_r = b1 - 1;
+            v_suff[last_r * words..(last_r + 1) * words]
+                .copy_from_slice(&h_eroded[last_r * words..(last_r + 1) * words]);
+            for r in (b0..last_r).rev() {
+                let next_off = (r + 1) * words;
+                let cur_off = r * words;
+                for wi in 0..words {
+                    v_suff[cur_off + wi] = v_suff[next_off + wi] & h_eroded[cur_off + wi];
+                }
+            }
+            b0 = b1;
+        }
+
+        // Shell = orig & !v_eroded in-place into orig_bits!
+        for r in k..(sny - k) {
+            let s_off = (r - k) * words;
+            let p_off = (r + k) * words;
+            let o_off = r * words;
+            for wi in 0..words {
+                let eroded = v_suff[s_off + wi] & v_pref[p_off + wi];
+                orig_bits[o_off + wi] &= !eroded;
+            }
+        }
+        orig_bits
+    };
+
+    // 3. Direct 64-column XOR vertical-span extraction in exact column-major sorted order
+    let mut col_runs: [Vec<(i32, i32)>; 64] = std::array::from_fn(|_| Vec::new());
+    let mut open_lo: [i32; 64] = [-1; 64];
+    for wi in 0..words {
+        let c_base = wi << 6;
+        let c_len = (snx - c_base).min(64);
+        for j in 0..c_len {
+            open_lo[j] = -1;
+            col_runs[j].clear();
+        }
+        let mut prev_w = 0u64;
+        for r in 0..sny {
+            let cur_w = shell_bits[r * words + wi];
+            let mut diff = prev_w ^ cur_w;
+            if diff != 0 {
+                prev_w = cur_w;
+                let y_i32 = r as i32;
+                while diff != 0 {
+                    let b = diff.trailing_zeros() as usize;
+                    diff &= diff - 1;
+                    if ((cur_w >> b) & 1) != 0 {
+                        open_lo[b] = y_i32;
+                    } else {
+                        col_runs[b].push((open_lo[b], y_i32 - 1));
+                        open_lo[b] = -1;
+                    }
+                }
+            }
+        }
+        let y_end = (sny as i32) - 1;
+        for j in 0..c_len {
+            if open_lo[j] >= 0 {
+                col_runs[j].push((open_lo[j], y_end));
+            }
+            let gx = gx_base + ((c_base + j) as i32);
+            for &(ylo, yhi) in &col_runs[j] {
+                flat.push(gx);
+                flat.push(gy_base + ylo);
+                flat.push(gy_base + yhi);
+                if layer >= 0 {
+                    flat.push(layer);
+                }
+            }
+        }
+    }
+}
+
 #[pyfunction]
 pub fn mask2d_to_vertical_spans_rs<'py>(
     py: Python<'py>,
@@ -1675,14 +2009,14 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
     let mut true_count = 0usize;
     for r in 0..ny {
         let row = &src_slice[r * nx..(r + 1) * nx];
-        if let Some(first_c) = row.iter().position(|&b| b) {
+        if let Some(first_c) = row_first_true(row) {
             if r < r_min { r_min = r; }
             r_max = r;
             if first_c < c_min { c_min = first_c; }
-            let last_c = row.iter().rposition(|&b| b).unwrap();
+            let last_c = row_last_true(row).unwrap();
             if last_c > c_max { c_max = last_c; }
             if shell_wall > 0 && true_count <= 40_000 {
-                true_count += row[first_c..=last_c].iter().filter(|&&b| b).count();
+                true_count += slice_count_true(&row[first_c..=last_c]);
             }
         }
     }
@@ -1705,7 +2039,7 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
     // Exact O(nx) fast path for a 100% solid rectangle (common on 0.025mm rescue
     // windows inside an isolation moat): avoids allocating and eroding (ny, nx).
     let is_all_true = r_min == 0 && r_max == ny - 1 && c_min == 0 && c_max == nx - 1
-        && src_slice.iter().all(|&b| b);
+        && slice_all_true(src_slice);
     if is_all_true {
         if nx > (i32::MAX as usize) || ny > (i32::MAX as usize) {
             return Err(PyValueError::new_err("mask dimensions exceed i32::MAX"));
@@ -1843,14 +2177,8 @@ pub fn mask2d_to_vertical_spans_rs<'py>(
     }
 
     if shell_wall > 0 && true_count > 40_000 {
-        let mut sub = vec![false; sny * snx];
-        for r in 0..sny {
-            let src_off = (sr0 + r) * nx + sc0;
-            sub[r * snx..(r + 1) * snx].copy_from_slice(&src_slice[src_off..src_off + snx]);
-        }
-        let active = mask2d_shell_impl(&sub, sny, snx, shell_wall);
-        extract_spans_strip_mined(
-            &active, snx, 0, sny - 1, 0, snx - 1,
+        extract_shell_spans_bitpacked(
+            src_slice, nx, sr0, sny, sc0, snx, shell_wall,
             gx0 + (sc0 as i32), gy0 + (sr0 as i32), layer, &mut flat,
         );
     } else {
@@ -2102,6 +2430,58 @@ mod tests {
         let all_t = vec![true; ny * nx];
         for wall in [1, 5, 20, 21] {
             assert_eq!(mask2d_shell_impl(&all_t, ny, nx, wall), ref_shell(&all_t, ny, nx, wall));
+        }
+    }
+
+    #[test]
+    fn wave30c_bitpacked_shell_spans_matches_mask2d_shell_bit_exact() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for &(ny, nx, k) in &[(13, 17, 1), (40, 130, 1), (45, 193, 2), (65, 257, 3), (30, 64, 4), (5, 70, 3)] {
+            // Build mostly-true blobs with holes and boundary touches
+            let mut mask = vec![false; ny * nx];
+            for r in 0..ny {
+                for c in 0..nx {
+                    let h = next_u64();
+                    // Dense 80% true interior + random gaps
+                    mask[r * nx + c] = (h % 10) < 8;
+                }
+            }
+            // Add a solid block too
+            for r in (ny / 4)..(3 * ny / 4).min(ny) {
+                for c in (nx / 4)..(3 * nx / 4).min(nx) {
+                    mask[r * nx + c] = true;
+                }
+            }
+            let ref_shell = mask2d_shell_impl(&mask, ny, nx, k);
+            // Reference column-major vertical spans
+            let mut ref_flat: Vec<i32> = Vec::new();
+            for c in 0..nx {
+                let mut r = 0usize;
+                while r < ny {
+                    if !ref_shell[r * nx + c] {
+                        r += 1;
+                        continue;
+                    }
+                    let lo = r;
+                    while r + 1 < ny && ref_shell[(r + 1) * nx + c] {
+                        r += 1;
+                    }
+                    ref_flat.push(10 + c as i32);
+                    ref_flat.push(-5 + lo as i32);
+                    ref_flat.push(-5 + r as i32);
+                    ref_flat.push(2);
+                    r += 1;
+                }
+            }
+            let mut got_flat: Vec<i32> = Vec::new();
+            extract_shell_spans_bitpacked(&mask, nx, 0, ny, 0, nx, k, 10, -5, 2, &mut got_flat);
+            assert_eq!(got_flat, ref_flat, "Mismatch for ny={ny} nx={nx} k={k}");
         }
     }
 }

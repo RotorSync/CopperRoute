@@ -1956,6 +1956,44 @@ impl BlockedBitmap {
         }
     }
 
+    /// Wave 30A-1: 64-bit word-fill for an entire horizontal row segment `[x0..=x1]` at `gy`.
+    #[inline]
+    fn set_row_range(&mut self, x0: i32, x1: i32, gy: i32, layer: usize) {
+        if x0 > x1 {
+            return;
+        }
+        let dy = (gy as i64) - (self.min_y as i64);
+        let dx0_i = (x0 as i64) - (self.min_x as i64);
+        let dx1_i = (x1 as i64) - (self.min_x as i64);
+        if self.width > 0
+            && dy >= 0
+            && dy < (self.height as i64)
+            && dx0_i >= 0
+            && dx1_i < (self.width as i64)
+        {
+            let dx0 = dx0_i as usize;
+            let dx1 = dx1_i as usize;
+            let row_off = layer * self.words_per_layer + (dy as usize) * self.row_words;
+            let w0 = dx0 >> 6;
+            let w1 = dx1 >> 6;
+            let lo_mask = !0u64 << (dx0 & 63);
+            let hi_mask = !0u64 >> (63 - (dx1 & 63));
+            if w0 == w1 {
+                self.bits[row_off + w0] |= lo_mask & hi_mask;
+            } else {
+                self.bits[row_off + w0] |= lo_mask;
+                if w0 + 1 < w1 {
+                    self.bits[row_off + w0 + 1..row_off + w1].fill(!0u64);
+                }
+                self.bits[row_off + w1] |= hi_mask;
+            }
+        } else {
+            for gx64 in (x0 as i64)..=(x1 as i64) {
+                self.set_fast(gx64 as i32, gy, layer);
+            }
+        }
+    }
+
     /// Unmark a cell (refcount transitioned 1 -> 0).
     #[inline]
     fn clear(&mut self, gx: i32, gy: i32, layer: usize) {
@@ -5161,6 +5199,7 @@ impl GridObstacleMap {
         let by_v_lo = check_i32(((gmax_y as i64) - (via_expand as i64) + 1).max((gmax_y as i64) - (edge_expand as i64)))?;
 
         let mut ex_sets: Vec<FxHashSet<i64>> = vec![FxHashSet::default(); num_layers];
+        let mut ex_rows: Vec<FxHashSet<i32>> = vec![FxHashSet::default(); num_layers];
         let mut any_ex = false;
         if let Some(d) = layer_exempt {
             for (k, v) in d.iter() {
@@ -5169,6 +5208,7 @@ impl GridObstacleMap {
                     for it in v.try_iter()? {
                         let packed: i64 = it?.extract()?;
                         ex_sets[li].insert(packed);
+                        ex_rows[li].insert((packed as u32) as i32);
                         any_ex = true;
                     }
                 }
@@ -5193,10 +5233,7 @@ impl GridObstacleMap {
                 if !any_ex {
                     for li in 0..num_layers {
                         for gy64 in y0_64..=y1_64 {
-                            let gy = gy64 as i32;
-                            for gx64 in x0_64..=x1_64 {
-                                sb.set_fast(gx64 as i32, gy, li);
-                            }
+                            sb.set_row_range(x0, x1, gy64 as i32, li);
                         }
                     }
                 } else {
@@ -5204,14 +5241,16 @@ impl GridObstacleMap {
                         let ex_s = &ex_sets[li];
                         if ex_s.is_empty() {
                             for gy64 in y0_64..=y1_64 {
-                                let gy = gy64 as i32;
-                                for gx64 in x0_64..=x1_64 {
-                                    sb.set_fast(gx64 as i32, gy, li);
-                                }
+                                sb.set_row_range(x0, x1, gy64 as i32, li);
                             }
                         } else {
+                            let ex_r = &ex_rows[li];
                             for gy64 in y0_64..=y1_64 {
                                 let gy = gy64 as i32;
+                                if !ex_r.contains(&gy) {
+                                    sb.set_row_range(x0, x1, gy, li);
+                                    continue;
+                                }
                                 let y_lo = (gy as i64) & 0xFFFF_FFFF;
                                 for gx64 in x0_64..=x1_64 {
                                     let gx = gx64 as i32;
@@ -5227,10 +5266,7 @@ impl GridObstacleMap {
             }
             if do_via {
                 for gy64 in y0_64..=y1_64 {
-                    let gy = gy64 as i32;
-                    for gx64 in x0_64..=x1_64 {
-                        sv.set_fast(gx64 as i32, gy, 0);
-                    }
+                    sv.set_row_range(x0, x1, gy64 as i32, 0);
                 }
             }
         };
@@ -7208,42 +7244,95 @@ impl GridObstacleMap {
         let mut max_y = i32::MIN;
 
         unsafe {
+            // Wave 30A-2: VerifiedDictSchema eliminates 9 PyObject_GetAttr calls +
+            // per-segment AttributeError on optional `graphic` / `owner_ref` fields.
+            let seg_schema = if let Some(first_ref) = crate::OwnedPyRef::borrow_from_list(lp, 0) {
+                crate::VerifiedDictSchema::try_for_item(
+                    py,
+                    first_ref.as_ptr(),
+                    [k_nid, k_l, k_sx, k_sy, k_ex, k_ey, k_w, k_g, k_or],
+                )?
+            } else {
+                None
+            };
+
             for i in 0..n {
                 let Some(item_ref) = crate::OwnedPyRef::borrow_from_list(lp, i as pyo3::ffi::Py_ssize_t) else {
                     return Err(PyErr::fetch(py));
                 };
                 let item = item_ref.as_ptr();
+                let dref = if let Some(ref sc) = seg_schema {
+                    sc.get_instance_dict(py, item)?
+                } else {
+                    None
+                };
 
-                let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
-                if nid_obj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-                let nid = pyo3::ffi::PyLong_AsLongLong(nid_obj);
-                pyo3::ffi::Py_DECREF(nid_obj);
-                if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                    return Err(PyErr::fetch(py));
-                }
-
-                if has_own_pad_nets {
-                    let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
-                    let is_g = if g_obj.is_null() {
-                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                            pyo3::ffi::PyErr_Clear();
-                            false
+                // Resolve nid, graphic/owner_ref skip, and layer BEFORE reading coordinates
+                // (preserves exact skip order for non-.Cu layers and ensures no borrowed
+                // pointer is held across any Python conversion callback).
+                let use_fast = seg_schema.is_some() && dref.is_some();
+                let nid = if use_fast {
+                    let sc = seg_schema.as_ref().unwrap();
+                    let dp = dref.as_ref().unwrap().as_ptr();
+                    let o_nid = sc.lookup(py, dp, 0)?;
+                    if !o_nid.is_null() {
+                        if pyo3::ffi::PyLong_CheckExact(o_nid) != 0 {
+                            let v = pyo3::ffi::PyLong_AsLongLong(o_nid);
+                            if v == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                return Err(PyErr::fetch(py));
+                            }
+                            v
                         } else {
-                            return Err(PyErr::fetch(py));
+                            pyo3::ffi::Py_INCREF(o_nid);
+                            let v = pyo3::ffi::PyLong_AsLongLong(o_nid);
+                            pyo3::ffi::Py_DECREF(o_nid);
+                            if v == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                return Err(PyErr::fetch(py));
+                            }
+                            v
                         }
                     } else {
-                        let rc = pyo3::ffi::PyObject_IsTrue(g_obj);
-                        pyo3::ffi::Py_DECREF(g_obj);
-                        if rc < 0 {
+                        let o = pyo3::ffi::PyObject_GetAttr(item, k_nid);
+                        if o.is_null() { return Err(PyErr::fetch(py)); }
+                        let v = pyo3::ffi::PyLong_AsLongLong(o);
+                        pyo3::ffi::Py_DECREF(o);
+                        if v == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
                             return Err(PyErr::fetch(py));
                         }
-                        rc > 0
-                    };
-                    if is_g {
-                        let or_obj = pyo3::ffi::PyObject_GetAttr(item, k_or);
-                        let has_or = if or_obj.is_null() {
+                        v
+                    }
+                } else {
+                    let nid_obj = pyo3::ffi::PyObject_GetAttr(item, k_nid);
+                    if nid_obj.is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    let v = pyo3::ffi::PyLong_AsLongLong(nid_obj);
+                    pyo3::ffi::Py_DECREF(nid_obj);
+                    if v == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                        return Err(PyErr::fetch(py));
+                    }
+                    v
+                };
+
+                if has_own_pad_nets {
+                    let is_g = if use_fast {
+                        let sc = seg_schema.as_ref().unwrap();
+                        let dp = dref.as_ref().unwrap().as_ptr();
+                        let o_g = sc.lookup(py, dp, 7)?;
+                        if o_g.is_null() || o_g == pyo3::ffi::Py_None() {
+                            false
+                        } else if pyo3::ffi::PyBool_Check(o_g) != 0 {
+                            o_g == pyo3::ffi::Py_True()
+                        } else {
+                            pyo3::ffi::Py_INCREF(o_g);
+                            let rc = pyo3::ffi::PyObject_IsTrue(o_g);
+                            pyo3::ffi::Py_DECREF(o_g);
+                            if rc < 0 { return Err(PyErr::fetch(py)); }
+                            rc > 0
+                        }
+                    } else {
+                        let g_obj = pyo3::ffi::PyObject_GetAttr(item, k_g);
+                        if g_obj.is_null() {
                             if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
                                 pyo3::ffi::PyErr_Clear();
                                 false
@@ -7251,12 +7340,43 @@ impl GridObstacleMap {
                                 return Err(PyErr::fetch(py));
                             }
                         } else {
-                            let rc = pyo3::ffi::PyObject_IsTrue(or_obj);
-                            pyo3::ffi::Py_DECREF(or_obj);
-                            if rc < 0 {
-                                return Err(PyErr::fetch(py));
-                            }
+                            let rc = pyo3::ffi::PyObject_IsTrue(g_obj);
+                            pyo3::ffi::Py_DECREF(g_obj);
+                            if rc < 0 { return Err(PyErr::fetch(py)); }
                             rc > 0
+                        }
+                    };
+                    if is_g {
+                        let has_or = if use_fast {
+                            let sc = seg_schema.as_ref().unwrap();
+                            let dp = dref.as_ref().unwrap().as_ptr();
+                            let o_or = sc.lookup(py, dp, 8)?;
+                            if o_or.is_null() || o_or == pyo3::ffi::Py_None() {
+                                false
+                            } else if pyo3::ffi::PyBool_Check(o_or) != 0 {
+                                o_or == pyo3::ffi::Py_True()
+                            } else {
+                                pyo3::ffi::Py_INCREF(o_or);
+                                let rc = pyo3::ffi::PyObject_IsTrue(o_or);
+                                pyo3::ffi::Py_DECREF(o_or);
+                                if rc < 0 { return Err(PyErr::fetch(py)); }
+                                rc > 0
+                            }
+                        } else {
+                            let or_obj = pyo3::ffi::PyObject_GetAttr(item, k_or);
+                            if or_obj.is_null() {
+                                if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                                    pyo3::ffi::PyErr_Clear();
+                                    false
+                                } else {
+                                    return Err(PyErr::fetch(py));
+                                }
+                            } else {
+                                let rc = pyo3::ffi::PyObject_IsTrue(or_obj);
+                                pyo3::ffi::Py_DECREF(or_obj);
+                                if rc < 0 { return Err(PyErr::fetch(py)); }
+                                rc > 0
+                            }
                         };
                         if has_or {
                             skipped.push(i);
@@ -7268,12 +7388,27 @@ impl GridObstacleMap {
                     continue;
                 }
 
-                let lobj = pyo3::ffi::PyObject_GetAttr(item, k_l);
-                if lobj.is_null() {
-                    return Err(PyErr::fetch(py));
-                }
+                // Resolve layer immediately (before reading coordinates) so non-.Cu
+                // layers skip without accessing start_x/end_x/width and `lobj` is
+                // never held borrowed across numeric conversions.
+                let (lobj, lobj_owned) = if use_fast {
+                    let sc = seg_schema.as_ref().unwrap();
+                    let dp = dref.as_ref().unwrap().as_ptr();
+                    let o_l = sc.lookup(py, dp, 1)?;
+                    if !o_l.is_null() {
+                        (o_l, false)
+                    } else {
+                        let o = pyo3::ffi::PyObject_GetAttr(item, k_l);
+                        if o.is_null() { return Err(PyErr::fetch(py)); }
+                        (o, true)
+                    }
+                } else {
+                    let o = pyo3::ffi::PyObject_GetAttr(item, k_l);
+                    if o.is_null() { return Err(PyErr::fetch(py)); }
+                    (o, true)
+                };
                 let (li_opt, is_cu, lclr_opt) = if lobj == last_lptr {
-                    pyo3::ffi::Py_DECREF(lobj);
+                    if lobj_owned { pyo3::ffi::Py_DECREF(lobj); }
                     last_linfo
                 } else {
                     let mut hit = None;
@@ -7284,12 +7419,17 @@ impl GridObstacleMap {
                         }
                     }
                     if let Some(info) = hit {
-                        pyo3::ffi::Py_DECREF(lobj);
+                        if lobj_owned { pyo3::ffi::Py_DECREF(lobj); }
                         last_lptr = lobj;
                         last_linfo = info;
                         info
                     } else {
-                        let b = Bound::from_owned_ptr(py, lobj);
+                        let b = if lobj_owned {
+                            Bound::from_owned_ptr(py, lobj)
+                        } else {
+                            pyo3::ffi::Py_INCREF(lobj);
+                            Bound::from_owned_ptr(py, lobj)
+                        };
                         let lname: String = b.extract()?;
                         let info = (
                             layer_idx_map.get(&lname).copied(),
@@ -7309,39 +7449,81 @@ impl GridObstacleMap {
                     continue;
                 }
 
-                let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, attr);
-                    if o.is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    let v = pyo3::ffi::PyFloat_AsDouble(o);
-                    pyo3::ffi::Py_DECREF(o);
-                    if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                        return Err(PyErr::fetch(py));
-                    }
-                    Ok(v)
-                };
-                let x1 = get_f64(k_sx)?;
-                let y1 = get_f64(k_sy)?;
-                let x2 = get_f64(k_ex)?;
-                let y2 = get_f64(k_ey)?;
-                let w_raw = {
-                    let o = pyo3::ffi::PyObject_GetAttr(item, k_w);
-                    if o.is_null() {
-                        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
-                            pyo3::ffi::PyErr_Clear();
-                            0.0
+                // Read coordinates & width one-by-one (pinning non-exact objects with
+                // Py_INCREF before PyFloat_AsDouble so dict mutation cannot UAF).
+                let (x1, y1, x2, y2, w_raw) = if use_fast {
+                    let sc = seg_schema.as_ref().unwrap();
+                    let dp = dref.as_ref().unwrap().as_ptr();
+                    let read_f64_safe = |idx: usize, attr: *mut pyo3::ffi::PyObject, optional_zero: bool| -> PyResult<f64> {
+                        let o = sc.lookup(py, dp, idx)?;
+                        if !o.is_null() {
+                            if pyo3::ffi::PyFloat_CheckExact(o) != 0 {
+                                Ok(pyo3::ffi::PyFloat_AsDouble(o))
+                            } else {
+                                pyo3::ffi::Py_INCREF(o);
+                                let v = pyo3::ffi::PyFloat_AsDouble(o);
+                                pyo3::ffi::Py_DECREF(o);
+                                if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                    return Err(PyErr::fetch(py));
+                                }
+                                Ok(v)
+                            }
+                        } else if optional_zero {
+                            Ok(0.0)
                         } else {
+                            let o2 = pyo3::ffi::PyObject_GetAttr(item, attr);
+                            if o2.is_null() { return Err(PyErr::fetch(py)); }
+                            let v = pyo3::ffi::PyFloat_AsDouble(o2);
+                            pyo3::ffi::Py_DECREF(o2);
+                            if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                return Err(PyErr::fetch(py));
+                            }
+                            Ok(v)
+                        }
+                    };
+                    (
+                        read_f64_safe(2, k_sx, false)?,
+                        read_f64_safe(3, k_sy, false)?,
+                        read_f64_safe(4, k_ex, false)?,
+                        read_f64_safe(5, k_ey, false)?,
+                        read_f64_safe(6, k_w, true)?,
+                    )
+                } else {
+                    let get_f64 = |attr: *mut pyo3::ffi::PyObject| -> PyResult<f64> {
+                        let o = pyo3::ffi::PyObject_GetAttr(item, attr);
+                        if o.is_null() {
                             return Err(PyErr::fetch(py));
                         }
-                    } else {
                         let v = pyo3::ffi::PyFloat_AsDouble(o);
                         pyo3::ffi::Py_DECREF(o);
                         if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
                             return Err(PyErr::fetch(py));
                         }
-                        v
-                    }
+                        Ok(v)
+                    };
+                    let x1 = get_f64(k_sx)?;
+                    let y1 = get_f64(k_sy)?;
+                    let x2 = get_f64(k_ex)?;
+                    let y2 = get_f64(k_ey)?;
+                    let w_raw = {
+                        let o = pyo3::ffi::PyObject_GetAttr(item, k_w);
+                        if o.is_null() {
+                            if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+                                pyo3::ffi::PyErr_Clear();
+                                0.0
+                            } else {
+                                return Err(PyErr::fetch(py));
+                            }
+                        } else {
+                            let v = pyo3::ffi::PyFloat_AsDouble(o);
+                            pyo3::ffi::Py_DECREF(o);
+                            if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                                return Err(PyErr::fetch(py));
+                            }
+                            v
+                        }
+                    };
+                    (x1, y1, x2, y2, w_raw)
                 };
 
                 let obs_clr = effective_clearance.max(nc_map.get(&nid).copied().unwrap_or(base_clearance));
@@ -11252,182 +11434,237 @@ pub(crate) fn compute_keepin_polygon_spans(
     let mut t_spans: Vec<(i32, i32, i32)> = Vec::new();
     let mut v_spans: Vec<(i32, i32, i32)> = Vec::new();
 
-    struct ActivePolyRow {
-        pidx: usize,
-        x_cross: Vec<f64>,
-        cidx: usize,
-        row_edges_in: Vec<usize>,
-        row_edges_out: Vec<usize>,
-        active_holes: Vec<(usize, Vec<f64>, usize, Vec<usize>)>,
-    }
+    // Wave 30B: Row-level bulk scanline span fill + per-edge X-banded stamping
+    // with reused scratch buffers (zero per-row Vec allocations; skips 95%+ of
+    // edge distance checks on interior/exterior cells, bit-exact with reference).
+    let box_x0 = (u_gx_lo as f64) * grid_step;
+    let box_x1 = ((u_gx_lo + (nx as i32) - 1) as f64) * grid_step;
+    let mut row_near_or_in = vec![false; nx];
+    let mut row_allow_t = if block_tracks { vec![false; nx] } else { Vec::new() };
+    let mut row_allow_v = if block_vias { vec![false; nx] } else { Vec::new() };
+    let mut poly_in = vec![false; nx];
+    let mut poly_at = if block_tracks { vec![false; nx] } else { Vec::new() };
+    let mut poly_av = if block_vias { vec![false; nx] } else { Vec::new() };
+    let mut x_cross: Vec<f64> = Vec::with_capacity(32);
+    let mut h_cross: Vec<f64> = Vec::with_capacity(16);
 
-    let mut active_polys: Vec<ActivePolyRow> = Vec::with_capacity(poly_data.len());
     for gy in u_gy_lo..=u_gy_hi {
         let py = (gy as f64) * grid_step;
-        active_polys.clear();
-        for (pidx, pd) in poly_data.iter().enumerate() {
+        row_near_or_in.fill(false);
+        if block_tracks {
+            row_allow_t.fill(false);
+        }
+        if block_vias {
+            row_allow_v.fill(false);
+        }
+
+        for pd in &poly_data {
             if gy < pd.r_gy_lo || gy > pd.r_gy_hi {
                 continue;
             }
-            let mut x_cross = Vec::with_capacity(16);
-            let mut row_edges_in = Vec::with_capacity(pd.edges.len());
-            let mut row_edges_out = Vec::with_capacity(pd.edges.len());
-            for (ei, e) in pd.edges.iter().enumerate() {
+            let pc0 = ((pd.r_gx_lo as i64) - (u_gx_lo as i64)).clamp(0, nx as i64) as usize;
+            let pc1 = ((pd.r_gx_hi as i64) - (u_gx_lo as i64) + 1).clamp(0, nx as i64) as usize;
+            if pc0 >= pc1 {
+                continue;
+            }
+            x_cross.clear();
+            for e in &pd.edges {
                 if (e.y1 > py) != (e.y2 > py) {
                     x_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
                 }
-                if py >= e.min_y - inside_band && py <= e.max_y + inside_band {
-                    row_edges_in.push(ei);
+            }
+            poly_in[pc0..pc1].fill(false);
+            let nc = x_cross.len();
+            if nc > 0 {
+                x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+                let mut idx = 0usize;
+                if (nc & 1) == 1 {
+                    let c_end = poly_first_col_ge(x_cross[0], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .clamp(pc0, pc1);
+                    if pc0 < c_end {
+                        poly_in[pc0..c_end].fill(true);
+                    }
+                    idx = 1;
                 }
-                if py >= e.min_y - wall && py <= e.max_y + wall {
-                    row_edges_out.push(ei);
+                while idx + 1 < nc {
+                    let c_lo = poly_first_col_ge(x_cross[idx], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .clamp(pc0, pc1);
+                    let c_hi = poly_first_col_ge(x_cross[idx + 1], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .clamp(pc0, pc1);
+                    if c_lo < c_hi {
+                        poly_in[c_lo..c_hi].fill(true);
+                    }
+                    idx += 2;
                 }
             }
-            x_cross.sort_unstable_by(|a, b| a.total_cmp(b));
 
-            let mut active_holes = Vec::new();
-            for (hidx, (he, _, _, hmin_y, hmax_y)) in pd.holes.iter().enumerate() {
+            // Inside cells are near_or_in and tentatively allowed for tracks & vias.
+            for col in pc0..pc1 {
+                if poly_in[col] {
+                    row_near_or_in[col] = true;
+                }
+            }
+            if block_tracks {
+                poly_at[pc0..pc1].copy_from_slice(&poly_in[pc0..pc1]);
+            }
+            if block_vias {
+                poly_av[pc0..pc1].copy_from_slice(&poly_in[pc0..pc1]);
+            }
+
+            // Outer wall band (outside cells within `wall` of any polygon edge -> near_or_in)
+            if wall >= 0.0 {
+                for e in &pd.edges {
+                    if py < e.min_y - wall || py > e.max_y + wall {
+                        continue;
+                    }
+                    let c0 = poly_first_col_ge(e.min_x - wall, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .max(pc0);
+                    let c1 = poly_first_col_gt(e.max_x + wall, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .min(pc1);
+                    for col in c0..c1 {
+                        if row_near_or_in[col] {
+                            continue;
+                        }
+                        let px = ((u_gx_lo + col as i32) as f64) * grid_step;
+                        if pt_edge_dist_sq(px, py, e) <= wall_sq {
+                            row_near_or_in[col] = true;
+                        }
+                    }
+                }
+            }
+
+            // Inward clearance band along polygon edges (disallows inside cells within t_thr / v_thr)
+            if inside_band > 0.0 {
+                for e in &pd.edges {
+                    if py < e.min_y - inside_band || py > e.max_y + inside_band {
+                        continue;
+                    }
+                    let c0 = poly_first_col_ge(e.min_x - inside_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .max(pc0);
+                    let c1 = poly_first_col_gt(e.max_x + inside_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .min(pc1);
+                    for col in c0..c1 {
+                        let need_t = block_tracks && poly_at[col];
+                        let need_v = block_vias && poly_av[col];
+                        if !need_t && !need_v {
+                            continue;
+                        }
+                        let px = ((u_gx_lo + col as i32) as f64) * grid_step;
+                        let d2 = pt_edge_dist_sq(px, py, e);
+                        if need_t && d2 < t_thr_sq {
+                            poly_at[col] = false;
+                        }
+                        if need_v && d2 < v_thr_sq {
+                            poly_av[col] = false;
+                        }
+                    }
+                }
+            }
+
+            // Holes inside this polygon (disallows hole interior + clearance band)
+            for (he, hmin_x, hmax_x, hmin_y, hmax_y) in &pd.holes {
                 if py < *hmin_y - hole_band || py > *hmax_y + hole_band {
                     continue;
                 }
-                let mut hc = Vec::with_capacity(8);
-                let mut hre = Vec::new();
-                for (ei, e) in he.iter().enumerate() {
+                let hc0 = poly_first_col_ge(*hmin_x - hole_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                    .max(pc0);
+                let hc1 = poly_first_col_gt(*hmax_x + hole_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                    .min(pc1);
+                if hc0 >= hc1 {
+                    continue;
+                }
+                h_cross.clear();
+                for e in he {
                     if (e.y1 > py) != (e.y2 > py) {
-                        hc.push(e.x1 + (py - e.y1) * e.dx / e.dy);
-                    }
-                    if py >= e.min_y - hole_band && py <= e.max_y + hole_band {
-                        hre.push(ei);
+                        h_cross.push(e.x1 + (py - e.y1) * e.dx / e.dy);
                     }
                 }
-                if !hc.is_empty() || !hre.is_empty() {
-                    hc.sort_unstable_by(|a, b| a.total_cmp(b));
-                    active_holes.push((hidx, hc, 0usize, hre));
-                }
-            }
-            active_polys.push(ActivePolyRow {
-                pidx, x_cross, cidx: 0, row_edges_in, row_edges_out, active_holes,
-            });
-        }
-
-        for col in 0..nx {
-            let gx = u_gx_lo + col as i32;
-            let px = (gx as f64) * grid_step;
-            let mut near_or_in = false;
-            let mut allowed_t = false;
-            let mut allowed_v = false;
-
-            for ap in &mut active_polys {
-                let pd = &poly_data[ap.pidx];
-                if gx < pd.r_gx_lo || gx > pd.r_gx_hi {
-                    continue;
-                }
-                let n_cross = ap.x_cross.len();
-                while ap.cidx < n_cross && ap.x_cross[ap.cidx] <= px {
-                    ap.cidx += 1;
-                }
-                let p_in = ((n_cross - ap.cidx) & 1) == 1;
-                if !p_in {
-                    if !near_or_in && wall >= 0.0 {
-                        let mut hit = false;
-                        for &ei in &ap.row_edges_out {
-                            let e = &pd.edges[ei];
-                            if px < e.min_x - wall || px > e.max_x + wall {
-                                continue;
-                            }
-                            if pt_edge_dist_sq(px, py, e) <= wall_sq {
-                                hit = true;
-                                break;
-                            }
+                let nhc = h_cross.len();
+                if nhc > 0 {
+                    h_cross.sort_unstable_by(|a, b| a.total_cmp(b));
+                    let mut idx = 0usize;
+                    if (nhc & 1) == 1 {
+                        let c_end = poly_first_col_ge(h_cross[0], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                            .clamp(hc0, hc1);
+                        if hc0 < c_end {
+                            if block_tracks { poly_at[hc0..c_end].fill(false); }
+                            if block_vias { poly_av[hc0..c_end].fill(false); }
                         }
-                        if hit {
-                            near_or_in = true;
-                        }
+                        idx = 1;
                     }
-                    continue;
+                    while idx + 1 < nhc {
+                        let c_lo = poly_first_col_ge(h_cross[idx], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                            .clamp(hc0, hc1);
+                        let c_hi = poly_first_col_ge(h_cross[idx + 1], u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                            .clamp(hc0, hc1);
+                        if c_lo < c_hi {
+                            if block_tracks { poly_at[c_lo..c_hi].fill(false); }
+                            if block_vias { poly_av[c_lo..c_hi].fill(false); }
+                        }
+                        idx += 2;
+                    }
                 }
-                near_or_in = true;
-                let mut p_allow_t = true;
-                let mut p_allow_v = true;
-                if inside_band > 0.0 && !ap.row_edges_in.is_empty() {
-                    let mut min_d2 = f64::INFINITY;
-                    for &ei in &ap.row_edges_in {
-                        let e = &pd.edges[ei];
-                        if px < e.min_x - inside_band || px > e.max_x + inside_band {
+                for e in he {
+                    if py < e.min_y - hole_band || py > e.max_y + hole_band {
+                        continue;
+                    }
+                    let c0 = poly_first_col_ge(e.min_x - hole_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .max(hc0);
+                    let c1 = poly_first_col_gt(e.max_x + hole_band, u_gx_lo, nx, grid_step, inv_step, box_x0, box_x1)
+                        .min(hc1);
+                    for col in c0..c1 {
+                        let need_t = block_tracks && poly_at[col];
+                        let need_v = block_vias && poly_av[col];
+                        if !need_t && !need_v {
                             continue;
                         }
+                        let px = ((u_gx_lo + col as i32) as f64) * grid_step;
                         let d2 = pt_edge_dist_sq(px, py, e);
-                        if d2 < min_d2 {
-                            min_d2 = d2;
+                        if need_t && d2 < t_thr_sq {
+                            poly_at[col] = false;
                         }
-                    }
-                    if min_d2 < t_thr_sq {
-                        p_allow_t = false;
-                    }
-                    if min_d2 < v_thr_sq {
-                        p_allow_v = false;
-                    }
-                }
-                if (p_allow_t || p_allow_v) && !ap.active_holes.is_empty() {
-                    for (hidx, hc, hcidx, hre) in &mut ap.active_holes {
-                        let (he, hmin_x, hmax_x, _, _) = &pd.holes[*hidx];
-                        let nhc = hc.len();
-                        while *hcidx < nhc && hc[*hcidx] <= px {
-                            *hcidx += 1;
-                        }
-                        if px < *hmin_x - hole_band || px > *hmax_x + hole_band {
-                            continue;
-                        }
-                        let h_in = ((nhc - *hcidx) & 1) == 1;
-                        if h_in {
-                            p_allow_t = false;
-                            p_allow_v = false;
-                            break;
-                        }
-                        let mut h_min_d2 = f64::INFINITY;
-                        for &ei in hre.iter() {
-                            let e = &he[ei];
-                            if px < e.min_x - hole_band || px > e.max_x + hole_band {
-                                continue;
-                            }
-                            let d2 = pt_edge_dist_sq(px, py, e);
-                            if d2 < h_min_d2 {
-                                h_min_d2 = d2;
-                            }
-                        }
-                        if p_allow_t && h_min_d2 < t_thr_sq {
-                            p_allow_t = false;
-                        }
-                        if p_allow_v && h_min_d2 < v_thr_sq {
-                            p_allow_v = false;
-                        }
-                        if !p_allow_t && !p_allow_v {
-                            break;
+                        if need_v && d2 < v_thr_sq {
+                            poly_av[col] = false;
                         }
                     }
                 }
-                if p_allow_t { allowed_t = true; }
-                if p_allow_v { allowed_v = true; }
             }
 
             if block_tracks {
-                let tb = near_or_in && !allowed_t;
-                if tb {
+                for col in pc0..pc1 {
+                    if poly_at[col] {
+                        row_allow_t[col] = true;
+                    }
+                }
+            }
+            if block_vias {
+                for col in pc0..pc1 {
+                    if poly_av[col] {
+                        row_allow_v[col] = true;
+                    }
+                }
+            }
+        }
+
+        if block_tracks {
+            for col in 0..nx {
+                if row_near_or_in[col] && !row_allow_t[col] {
                     if t_run_lo[col].is_none() {
                         t_run_lo[col] = Some(gy);
                     }
                 } else if let Some(lo) = t_run_lo[col].take() {
-                    t_spans.push((gx, lo, gy - 1));
+                    t_spans.push((u_gx_lo + col as i32, lo, gy - 1));
                 }
             }
-            if block_vias {
-                let vb = near_or_in && !allowed_v;
-                if vb {
+        }
+        if block_vias {
+            for col in 0..nx {
+                if row_near_or_in[col] && !row_allow_v[col] {
                     if v_run_lo[col].is_none() {
                         v_run_lo[col] = Some(gy);
                     }
                 } else if let Some(lo) = v_run_lo[col].take() {
-                    v_spans.push((gx, lo, gy - 1));
+                    v_spans.push((u_gx_lo + col as i32, lo, gy - 1));
                 }
             }
         }
@@ -12734,5 +12971,60 @@ mod wave12_tests {
         assert!(compute_board_edge_mask_core(
             &[vec![(f64::NAN, 0.0), (1.0, 0.0), (0.0, 1.0)]], 0, 0, 4, 4, 0, 0.25, 0.25, 1e-6
         ).is_err());
+    }
+
+    #[test]
+    fn test_wave30a_set_row_range_and_30b_keepin_parity() {
+        // 30A: DenseBlockedBitmap::set_row_range bit-exact vs set_fast across word boundaries
+        let mut bm_fast = BlockedBitmap::new(2);
+        let mut bm_ref = BlockedBitmap::new(2);
+        bm_fast.ensure_bounds(-20, -10, 200, 30);
+        bm_ref.ensure_bounds(-20, -10, 200, 30);
+        let ranges = [
+            (-20, -20, -10, 0),
+            (-19, 44, -9, 0),
+            (-20, 200, 0, 1),
+            (17, 18, 5, 0),
+            (63, 128, 7, 1),
+            (64, 127, 8, 1),
+            (0, 199, 25, 0),
+            // Out-of-bounds fallback test
+            (-50, -40, 3, 0),
+        ];
+        for &(x0, x1, gy, li) in &ranges {
+            bm_fast.set_row_range(x0, x1, gy, li);
+            for gx in x0..=x1 {
+                bm_ref.set_fast(gx, gy, li);
+            }
+        }
+        assert_eq!(bm_fast.bits, bm_ref.bits);
+        assert_eq!(bm_fast.overflow, bm_ref.overflow);
+
+        // 30B: compute_keepin_polygon_spans with concave polygon + hole + second island
+        let l_poly = vec![(0.0, 0.0), (5.0, 0.0), (5.0, 2.0), (2.5, 2.0), (2.5, 5.0), (0.0, 5.0)];
+        let hole = vec![(0.75, 0.75), (1.75, 0.75), (1.75, 1.75), (0.75, 1.75)];
+        let island = vec![(6.0, 1.0), (8.0, 1.0), (8.0, 3.0), (6.0, 3.0)];
+        let (ts, vs) = compute_keepin_polygon_spans(
+            &[(l_poly, vec![hole]), (island, vec![])],
+            0.25, 0.5, 0.75, 0.25, 1e-6, true, true, None,
+        ).unwrap();
+        let has = |spans: &[(i32, i32, i32)], gx: i32, gy: i32| {
+            spans.iter().any(|&(sx, lo, hi)| sx == gx && gy >= lo && gy <= hi)
+        };
+        // Hole center (1.25, 1.25) -> (5, 5): blocked for both
+        assert!(has(&ts, 5, 5));
+        assert!(has(&vs, 5, 5));
+        // Safe interior of L top arm (1.25, 3.5) -> (5, 14): allowed for both
+        assert!(!has(&ts, 5, 14));
+        assert!(!has(&vs, 5, 14));
+        // Safe interior of island (7.0, 2.0) -> (28, 8): allowed for both
+        assert!(!has(&ts, 28, 8));
+        assert!(!has(&vs, 28, 8));
+        // Just outside L edge within wall (-0.5, 2.5) -> (-2, 10): blocked for both
+        assert!(has(&ts, -2, 10));
+        assert!(has(&vs, -2, 10));
+        // Inside L at 0.25mm from edge (0.25, 3.5) -> (1, 14): track tie (0.25 >= 0.25-1e-6) allowed, via (< 0.5) blocked!
+        assert!(!has(&ts, 1, 14));
+        assert!(has(&vs, 1, 14));
     }
 }

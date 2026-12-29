@@ -98,6 +98,7 @@ except ImportError:
 try:
     from grid_router import (
         fast_copper_list_digest as _fast_copper_list_digest,
+        extract_foreign_seg_arrays_rs as _extract_foreign_seg_arrays_rs,
         fast_pads_by_net_geom_digest as _fast_pads_by_net_geom_digest,
         seg_foreign_seg_min_dist as _seg_foreign_seg_min_dist,
         seg_foreign_seg_min_dist_pair as _seg_foreign_seg_min_dist_pair,
@@ -105,6 +106,7 @@ try:
     )
 except ImportError:
     _fast_copper_list_digest = None
+    _extract_foreign_seg_arrays_rs = None
     _fast_pads_by_net_geom_digest = None
     _seg_foreign_seg_min_dist = None
     _seg_foreign_seg_min_dist_pair = None
@@ -791,78 +793,106 @@ def _foreign_seg_arrays(pcb_data, layer):
             )
         )
         if not _sig_hit:
-            # Bucket segments by layer in one pass and extract via vectors once
-            # (eliminates 8x full-board segment & via scans on 8L boards).
-            _by_layer = {}
-            for s in segs:
-                _sl = s.layer
-                _bkt = _by_layer.get(_sl)
-                if _bkt is None:
-                    _by_layer[_sl] = [s]
-                else:
-                    _bkt.append(s)
-            _v_nid, _v_x, _v_y, _v_hw = [], [], [], []
-            for v in vias:
-                _vs = getattr(v, 'size', 0)
-                _r = (_vs if _vs and _vs > 0 else 0.0) / 2.0
-                _v_nid.append(v.net_id); _v_x.append(v.x); _v_y.append(v.y); _v_hw.append(_r)
-            cache = (sig, {}, base_sig, _by_layer, (_v_nid, _v_x, _v_y, _v_hw))
+            _rs_ext = None
+            if _extract_foreign_seg_arrays_rs is not None:
+                try:
+                    _rs_ext = _extract_foreign_seg_arrays_rs(segs, vias)
+                except Exception:
+                    _rs_ext = None
+            if _rs_ext is not None:
+                _rs_layers, _rs_via_only = _rs_ext
+                cache = (sig, {}, base_sig, '__rust__', _rs_layers, _rs_via_only)
+            else:
+                # Bucket segments by layer in one pass and extract via vectors once
+                # (eliminates 8x full-board segment & via scans on 8L boards).
+                _by_layer = {}
+                for s in segs:
+                    _sl = s.layer
+                    _bkt = _by_layer.get(_sl)
+                    if _bkt is None:
+                        _by_layer[_sl] = [s]
+                    else:
+                        _bkt.append(s)
+                _v_nid, _v_x, _v_y, _v_hw = [], [], [], []
+                for v in vias:
+                    _vs = getattr(v, 'size', 0)
+                    _r = (_vs if _vs and _vs > 0 else 0.0) / 2.0
+                    _v_nid.append(v.net_id); _v_x.append(v.x); _v_y.append(v.y); _v_hw.append(_r)
+                cache = (sig, {}, base_sig, _by_layer, (_v_nid, _v_x, _v_y, _v_hw))
             pcb_data._foreign_seg_arr_cache = cache
         per_layer = cache[1]
     arr = per_layer.get(layer)
     if arr is None:
-        _own_pad_nets = _cached_own_pad_nets(pcb_data)
-        if len(cache) >= 5:
-            _row_segs = cache[3].get(layer, ())
-            _v_nid, _v_x, _v_y, _v_hw = cache[4]
-            nid = [s.net_id for s in _row_segs]
-            ax = [s.start_x for s in _row_segs]
-            ay = [s.start_y for s in _row_segs]
-            bx = [s.end_x for s in _row_segs]
-            by = [s.end_y for s in _row_segs]
-            hw = [(s.width if s.width > 0 else 0.0) * 0.5 for s in _row_segs]
-            if _v_nid:
-                nid.extend(_v_nid); ax.extend(_v_x); ay.extend(_v_y)
-                bx.extend(_v_x); by.extend(_v_y); hw.extend(_v_hw)
+        if len(cache) >= 6 and cache[3] == '__rust__':
+            _entry = cache[4].get(layer)
+            if _entry is None:
+                _entry = cache[5]
+            arr, _bbox, _raw_grows, _raw_gids = _entry
+            if _raw_grows:
+                _own_pad_nets = _cached_own_pad_nets(pcb_data)
+                _g_rows, _g_nets = [], []
+                for _ri, _gid in zip(_raw_grows, _raw_gids):
+                    _lift = _own_pad_nets.get(_gid)
+                    if _lift:
+                        _g_rows.append(_ri); _g_nets.append(_lift)
+                per_layer[(layer, 'giftrows')] = (_g_rows, _g_nets)
+            else:
+                per_layer[(layer, 'giftrows')] = ([], [])
+            per_layer[layer] = arr
+            per_layer[(layer, 'bbox')] = _bbox
         else:
-            nid, ax, ay, bx, by, hw = [], [], [], [], [], []
-            _row_segs = []
-            for s in segs:
-                if s.layer == layer:
-                    _row_segs.append(s)
-                    nid.append(s.net_id); ax.append(s.start_x); ay.append(s.start_y)
-                    bx.append(s.end_x); by.append(s.end_y)
-                    hw.append((s.width if s.width > 0 else 0.0) / 2.0)
-            for v in vias:
-                r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
-                nid.append(v.net_id); ax.append(v.x); ay.append(v.y)
-                bx.append(v.x); by.append(v.y); hw.append(r)
-        # #908: which rows are a FOOTPRINT'S OWN copper, and which nets that
-        # copper is the intended conductor for. A net tie's bridge is net 0, so
-        # the plain `nid != net_id` test below calls it foreign to the very
-        # nets it exists to join -- and the terminal SHORT gate then rejects
-        # every rescue that lands on the tie pad ("terminal copper would
-        # OVERLAP a foreign track/via"). Recorded here so the mask is built
-        # once per (layer, net) and dies with these arrays.
-        _g_rows, _g_nets = [], []
-        for _i, _s in enumerate(_row_segs):
-            if getattr(_s, 'graphic', False):
-                _lift = _own_pad_nets.get(id(_s))
-                if _lift:
-                    _g_rows.append(_i); _g_nets.append(_lift)
-        per_layer[(layer, 'giftrows')] = (_g_rows, _g_nets)
-        arr = (np.asarray(nid, dtype=np.int64), np.asarray(ax, dtype=float),
-               np.asarray(ay, dtype=float), np.asarray(bx, dtype=float),
-               np.asarray(by, dtype=float), np.asarray(hw, dtype=float))
-        per_layer[layer] = arr
-        # the per-item bounding boxes _seg_foreign_seg_dist windows on,
-        # once per rebuild instead of four array ops per query (23.6k
-        # queries per braid smoothing pass, 2026-09-06)
-        _n, _ax, _ay, _bx, _by, _hw = arr
-        per_layer[(layer, 'bbox')] = (np.minimum(_ax, _bx) - _hw,
-                                      np.maximum(_ax, _bx) + _hw,
-                                      np.minimum(_ay, _by) - _hw,
-                                      np.maximum(_ay, _by) + _hw)
+            _own_pad_nets = _cached_own_pad_nets(pcb_data)
+            if len(cache) >= 5:
+                _row_segs = cache[3].get(layer, ())
+                _v_nid, _v_x, _v_y, _v_hw = cache[4]
+                nid = [s.net_id for s in _row_segs]
+                ax = [s.start_x for s in _row_segs]
+                ay = [s.start_y for s in _row_segs]
+                bx = [s.end_x for s in _row_segs]
+                by = [s.end_y for s in _row_segs]
+                hw = [(s.width if s.width > 0 else 0.0) * 0.5 for s in _row_segs]
+                if _v_nid:
+                    nid.extend(_v_nid); ax.extend(_v_x); ay.extend(_v_y)
+                    bx.extend(_v_x); by.extend(_v_y); hw.extend(_v_hw)
+            else:
+                nid, ax, ay, bx, by, hw = [], [], [], [], [], []
+                _row_segs = []
+                for s in segs:
+                    if s.layer == layer:
+                        _row_segs.append(s)
+                        nid.append(s.net_id); ax.append(s.start_x); ay.append(s.start_y)
+                        bx.append(s.end_x); by.append(s.end_y)
+                        hw.append((s.width if s.width > 0 else 0.0) / 2.0)
+                for v in vias:
+                    r = (v.size if getattr(v, 'size', 0) and v.size > 0 else 0.0) / 2.0
+                    nid.append(v.net_id); ax.append(v.x); ay.append(v.y)
+                    bx.append(v.x); by.append(v.y); hw.append(r)
+            # #908: which rows are a FOOTPRINT'S OWN copper, and which nets that
+            # copper is the intended conductor for. A net tie's bridge is net 0, so
+            # the plain `nid != net_id` test below calls it foreign to the very
+            # nets it exists to join -- and the terminal SHORT gate then rejects
+            # every rescue that lands on the tie pad ("terminal copper would
+            # OVERLAP a foreign track/via"). Recorded here so the mask is built
+            # once per (layer, net) and dies with these arrays.
+            _g_rows, _g_nets = [], []
+            for _i, _s in enumerate(_row_segs):
+                if getattr(_s, 'graphic', False):
+                    _lift = _own_pad_nets.get(id(_s))
+                    if _lift:
+                        _g_rows.append(_i); _g_nets.append(_lift)
+            per_layer[(layer, 'giftrows')] = (_g_rows, _g_nets)
+            arr = (np.asarray(nid, dtype=np.int64), np.asarray(ax, dtype=float),
+                   np.asarray(ay, dtype=float), np.asarray(bx, dtype=float),
+                   np.asarray(by, dtype=float), np.asarray(hw, dtype=float))
+            per_layer[layer] = arr
+            # the per-item bounding boxes _seg_foreign_seg_dist windows on,
+            # once per rebuild instead of four array ops per query (23.6k
+            # queries per braid smoothing pass, 2026-09-06)
+            _n, _ax, _ay, _bx, _by, _hw = arr
+            per_layer[(layer, 'bbox')] = (np.minimum(_ax, _bx) - _hw,
+                                          np.maximum(_ax, _bx) + _hw,
+                                          np.minimum(_ay, _by) - _hw,
+                                          np.maximum(_ay, _by) + _hw)
     return arr
 
 

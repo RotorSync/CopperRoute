@@ -920,7 +920,7 @@ unsafe fn mix_opt_borrowed(
 /// `PyObject_GetAttr` MRO walks, refcount churn, and thousands of `AttributeError`
 /// exception allocations on optional dataclass fields like `graphic_filled`,
 /// `graphic_ring`, and `via_type`.
-struct VerifiedDictSchema<const N: usize> {
+pub(crate) struct VerifiedDictSchema<const N: usize> {
     _tp_pin: OwnedPyRef,
     tp: *mut pyo3::ffi::PyTypeObject,
     k_dict: *mut pyo3::ffi::PyObject,
@@ -929,7 +929,7 @@ struct VerifiedDictSchema<const N: usize> {
 }
 
 impl<const N: usize> VerifiedDictSchema<N> {
-    unsafe fn try_for_item(
+    pub(crate) unsafe fn try_for_item(
         py: Python<'_>,
         item: *mut pyo3::ffi::PyObject,
         keys: [*mut pyo3::ffi::PyObject; N],
@@ -1040,7 +1040,7 @@ impl<const N: usize> VerifiedDictSchema<N> {
     }
 
     #[inline]
-    unsafe fn get_instance_dict(
+    pub(crate) unsafe fn get_instance_dict(
         &self,
         py: Python<'_>,
         item: *mut pyo3::ffi::PyObject,
@@ -1064,7 +1064,7 @@ impl<const N: usize> VerifiedDictSchema<N> {
     }
 
     #[inline]
-    unsafe fn lookup(
+    pub(crate) unsafe fn lookup(
         &self,
         py: Python<'_>,
         d: *mut pyo3::ffi::PyObject,
@@ -1089,6 +1089,486 @@ impl<const N: usize> VerifiedDictSchema<N> {
 /// Captures the exact same fields as `_seg_index_key` + via/pad location tuples
 /// (`id`, coords, widths/sizes, `graphic`, `graphic_ring`) structurally (never
 /// `PyObject_Hash`). Returns `None` if an unsupported custom/oversized value appears.
+
+/// Wave 30D-1: Single-pass Rust extraction for `single_ended_routing._foreign_seg_arrays`.
+///
+/// Uses `VerifiedDictSchema` to extract all segments (bucketed by exact `str` layer)
+/// and vias in one C-API pass, building contiguous numpy arrays + per-item bounding boxes
+/// + graphic row/object-id lists. Returns `None` on non-standard types/subclasses so
+/// Python falls back transparently.
+
+/// Exact-scalar f64 reader with ZERO arbitrary Python callbacks:
+/// accepts exact `float` (`PyFloat_AS_DOUBLE`) or exact `int` (`PyLong_AsDouble`),
+/// returning `None` for any custom subclass/type so caller falls back cleanly.
+#[inline]
+unsafe fn exact_py_f64(o: *mut pyo3::ffi::PyObject) -> Option<f64> {
+    if o.is_null() {
+        return None;
+    }
+    if pyo3::ffi::PyFloat_CheckExact(o) != 0 {
+        return Some(pyo3::ffi::PyFloat_AsDouble(o));
+    }
+    if pyo3::ffi::PyLong_CheckExact(o) != 0 {
+        let v = pyo3::ffi::PyLong_AsDouble(o);
+        if v == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        return Some(v);
+    }
+    None
+}
+
+/// Exact-scalar bool/None reader with ZERO arbitrary Python callbacks.
+#[inline]
+unsafe fn exact_py_opt_bool(o: *mut pyo3::ffi::PyObject) -> Option<bool> {
+    if o.is_null() || o == pyo3::ffi::Py_None() {
+        return Some(false);
+    }
+    if pyo3::ffi::PyBool_Check(o) != 0 {
+        return Some(o == pyo3::ffi::Py_True());
+    }
+    if pyo3::ffi::PyLong_CheckExact(o) != 0 {
+        let v = pyo3::ffi::PyLong_AsLongLong(o);
+        if v == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        return Some(v != 0);
+    }
+    None
+}
+
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn extract_foreign_seg_arrays_rs<'py>(
+    py: Python<'py>,
+    segs: &Bound<'py, PyAny>,
+    vias: &Bound<'py, PyAny>,
+) -> PyResult<Option<PyObject>> {
+    let Ok(seg_list) = segs.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let Ok(via_list) = vias.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let sp = seg_list.as_ptr();
+    let vp = via_list.as_ptr();
+    let ns = unsafe { pyo3::ffi::PyList_Size(sp) } as usize;
+    let nv = unsafe { pyo3::ffi::PyList_Size(vp) } as usize;
+
+    let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+    let k_layer = pyo3::intern!(py, "layer").as_ptr();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_vx = pyo3::intern!(py, "x").as_ptr();
+    let k_vy = pyo3::intern!(py, "y").as_ptr();
+    let k_vs = pyo3::intern!(py, "size").as_ptr();
+
+    let mut v_nid: Vec<i64> = Vec::with_capacity(nv);
+    let mut v_x: Vec<f64> = Vec::with_capacity(nv);
+    let mut v_y: Vec<f64> = Vec::with_capacity(nv);
+    let mut v_hw: Vec<f64> = Vec::with_capacity(nv);
+
+    unsafe {
+        let mut via_schema: Option<VerifiedDictSchema<4>> = None;
+        if nv > 0 {
+            if let Some(first_v) = OwnedPyRef::borrow_from_list(vp, 0) {
+                via_schema = VerifiedDictSchema::try_for_item(
+                    py,
+                    first_v.as_ptr(),
+                    [k_nid, k_vx, k_vy, k_vs],
+                )?;
+            }
+        }
+        for i in 0..nv {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(vp, i as pyo3::ffi::Py_ssize_t) else {
+                return Err(PyErr::fetch(py));
+            };
+            let item = item_ref.as_ptr();
+            let Some(ref sc) = via_schema else {
+                return Ok(None);
+            };
+            let Some(dref) = sc.get_instance_dict(py, item)? else {
+                return Ok(None);
+            };
+            let dp = dref.as_ptr();
+            let o_nid = sc.lookup(py, dp, 0)?;
+            let o_x = sc.lookup(py, dp, 1)?;
+            let o_y = sc.lookup(py, dp, 2)?;
+            let o_s = sc.lookup(py, dp, 3)?;
+            if o_nid.is_null() || o_x.is_null() || o_y.is_null() {
+                return Ok(None);
+            }
+            if pyo3::ffi::PyLong_CheckExact(o_nid) == 0 {
+                return Ok(None);
+            }
+            let nid = pyo3::ffi::PyLong_AsLongLong(o_nid);
+            if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            let Some(vx) = exact_py_f64(o_x) else { return Ok(None); };
+            let Some(vy) = exact_py_f64(o_y) else { return Ok(None); };
+            let r = if o_s.is_null() || o_s == pyo3::ffi::Py_None() {
+                0.0
+            } else {
+                let Some(s_val) = exact_py_f64(o_s) else { return Ok(None); };
+                if s_val > 0.0 { s_val * 0.5 } else { 0.0 }
+            };
+            v_nid.push(nid);
+            v_x.push(vx);
+            v_y.push(vy);
+            v_hw.push(r);
+        }
+    }
+
+    struct LayerBuf {
+        name_obj: OwnedPyRef,
+        name_str: String,
+        nid: Vec<i64>,
+        ax: Vec<f64>,
+        ay: Vec<f64>,
+        bx: Vec<f64>,
+        by: Vec<f64>,
+        hw: Vec<f64>,
+        g_rows: Vec<usize>,
+        g_ids: Vec<usize>,
+    }
+    let mut layer_bufs: Vec<LayerBuf> = Vec::with_capacity(8);
+    let mut layer_ptr_map: Vec<(*mut pyo3::ffi::PyObject, usize)> = Vec::with_capacity(16);
+    let mut last_lptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    let mut last_lidx: usize = 0;
+
+    unsafe {
+        let mut seg_schema: Option<VerifiedDictSchema<8>> = None;
+        if ns > 0 {
+            if let Some(first_s) = OwnedPyRef::borrow_from_list(sp, 0) {
+                seg_schema = VerifiedDictSchema::try_for_item(
+                    py,
+                    first_s.as_ptr(),
+                    [k_nid, k_layer, k_sx, k_sy, k_ex, k_ey, k_w, k_g],
+                )?;
+            }
+        }
+        for i in 0..ns {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(sp, i as pyo3::ffi::Py_ssize_t) else {
+                return Err(PyErr::fetch(py));
+            };
+            let item = item_ref.as_ptr();
+            let Some(ref sc) = seg_schema else {
+                return Ok(None);
+            };
+            let Some(dref) = sc.get_instance_dict(py, item)? else {
+                return Ok(None);
+            };
+            let dp = dref.as_ptr();
+            let o_nid = sc.lookup(py, dp, 0)?;
+            let o_l = sc.lookup(py, dp, 1)?;
+            let o_sx = sc.lookup(py, dp, 2)?;
+            let o_sy = sc.lookup(py, dp, 3)?;
+            let o_ex = sc.lookup(py, dp, 4)?;
+            let o_ey = sc.lookup(py, dp, 5)?;
+            let o_w = sc.lookup(py, dp, 6)?;
+            let o_g = sc.lookup(py, dp, 7)?;
+            if o_nid.is_null() || o_l.is_null() || o_sx.is_null() || o_sy.is_null()
+                || o_ex.is_null() || o_ey.is_null() || o_w.is_null()
+            {
+                return Ok(None);
+            }
+            if pyo3::ffi::PyLong_CheckExact(o_nid) == 0 || pyo3::ffi::PyUnicode_CheckExact(o_l) == 0 {
+                return Ok(None);
+            }
+            let nid = pyo3::ffi::PyLong_AsLongLong(o_nid);
+            if nid == -1 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            let Some(sx) = exact_py_f64(o_sx) else { return Ok(None); };
+            let Some(sy) = exact_py_f64(o_sy) else { return Ok(None); };
+            let Some(ex) = exact_py_f64(o_ex) else { return Ok(None); };
+            let Some(ey) = exact_py_f64(o_ey) else { return Ok(None); };
+            let Some(wv) = exact_py_f64(o_w) else { return Ok(None); };
+            let Some(is_g) = exact_py_opt_bool(o_g) else { return Ok(None); };
+
+            let lidx = if o_l == last_lptr {
+                last_lidx
+            } else if let Some(&(_, idx)) = layer_ptr_map.iter().find(|&&(p, _)| p == o_l) {
+                last_lptr = o_l;
+                last_lidx = idx;
+                idx
+            } else {
+                let b_str = Bound::from_borrowed_ptr(py, o_l);
+                let Ok(py_str) = b_str.downcast::<pyo3::types::PyString>() else {
+                    return Ok(None);
+                };
+                let s_cow = py_str.to_cow()?;
+                let s_ref: &str = s_cow.as_ref();
+                let found = layer_bufs.iter().position(|lb| lb.name_str == s_ref);
+                let idx = if let Some(existing) = found {
+                    existing
+                } else {
+                    pyo3::ffi::Py_INCREF(o_l);
+                    let idx = layer_bufs.len();
+                    layer_bufs.push(LayerBuf {
+                        name_obj: OwnedPyRef(o_l),
+                        name_str: s_ref.to_owned(),
+                        nid: Vec::new(),
+                        ax: Vec::new(),
+                        ay: Vec::new(),
+                        bx: Vec::new(),
+                        by: Vec::new(),
+                        hw: Vec::new(),
+                        g_rows: Vec::new(),
+                        g_ids: Vec::new(),
+                    });
+                    idx
+                };
+                if layer_ptr_map.len() < 64 {
+                    layer_ptr_map.push((o_l, idx));
+                }
+                last_lptr = o_l;
+                last_lidx = idx;
+                idx
+            };
+
+            let lb = &mut layer_bufs[lidx];
+            let row_idx = lb.nid.len();
+            lb.nid.push(nid);
+            lb.ax.push(sx);
+            lb.ay.push(sy);
+            lb.bx.push(ex);
+            lb.by.push(ey);
+            lb.hw.push(if wv > 0.0 { wv * 0.5 } else { 0.0 });
+            if is_g {
+                lb.g_rows.push(row_idx);
+                lb.g_ids.push(item as usize);
+            }
+        }
+    }
+
+    let make_layer_entry = |py: Python<'py>,
+                            mut nid: Vec<i64>,
+                            mut ax: Vec<f64>,
+                            mut ay: Vec<f64>,
+                            mut bx: Vec<f64>,
+                            mut by: Vec<f64>,
+                            mut hw: Vec<f64>,
+                            g_rows: Vec<usize>,
+                            g_ids: Vec<usize>|
+     -> PyResult<PyObject> {
+        if !v_nid.is_empty() {
+            nid.extend_from_slice(&v_nid);
+            ax.extend_from_slice(&v_x);
+            ay.extend_from_slice(&v_y);
+            bx.extend_from_slice(&v_x);
+            by.extend_from_slice(&v_y);
+            hw.extend_from_slice(&v_hw);
+        }
+        let m = nid.len();
+        let mut bmin_x = Vec::with_capacity(m);
+        let mut bmax_x = Vec::with_capacity(m);
+        let mut bmin_y = Vec::with_capacity(m);
+        let mut bmax_y = Vec::with_capacity(m);
+        for j in 0..m {
+            let x1 = ax[j];
+            let x2 = bx[j];
+            let y1 = ay[j];
+            let y2 = by[j];
+            let r = hw[j];
+            // Match numpy np.minimum / np.maximum NaN propagation
+            let xlo = if x1.is_nan() || x2.is_nan() { f64::NAN } else if x1 <= x2 { x1 } else { x2 };
+            let xhi = if x1.is_nan() || x2.is_nan() { f64::NAN } else if x1 >= x2 { x1 } else { x2 };
+            let ylo = if y1.is_nan() || y2.is_nan() { f64::NAN } else if y1 <= y2 { y1 } else { y2 };
+            let yhi = if y1.is_nan() || y2.is_nan() { f64::NAN } else if y1 >= y2 { y1 } else { y2 };
+            bmin_x.push(xlo - r);
+            bmax_x.push(xhi + r);
+            bmin_y.push(ylo - r);
+            bmax_y.push(yhi + r);
+        }
+        let arr_tup = (
+            numpy::PyArray1::from_vec(py, nid),
+            numpy::PyArray1::from_vec(py, ax),
+            numpy::PyArray1::from_vec(py, ay),
+            numpy::PyArray1::from_vec(py, bx),
+            numpy::PyArray1::from_vec(py, by),
+            numpy::PyArray1::from_vec(py, hw),
+        );
+        let bbox_tup = (
+            numpy::PyArray1::from_vec(py, bmin_x),
+            numpy::PyArray1::from_vec(py, bmax_x),
+            numpy::PyArray1::from_vec(py, bmin_y),
+            numpy::PyArray1::from_vec(py, bmax_y),
+        );
+        Ok((arr_tup, bbox_tup, g_rows, g_ids).into_pyobject(py)?.into_any().unbind())
+    };
+
+    let out_dict = pyo3::types::PyDict::new(py);
+    for lb in layer_bufs {
+        let entry = make_layer_entry(
+            py, lb.nid, lb.ax, lb.ay, lb.bx, lb.by, lb.hw, lb.g_rows, lb.g_ids,
+        )?;
+        let key_bound = unsafe { Bound::from_borrowed_ptr(py, lb.name_obj.as_ptr()) };
+        out_dict.set_item(key_bound, entry)?;
+    }
+    let via_only = make_layer_entry(
+        py, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        Vec::new(), Vec::new(),
+    )?;
+    Ok(Some((out_dict, via_only).into_pyobject(py)?.into_any().unbind()))
+}
+
+/// Wave 30D-2: Fast Rust segment spatial-bucket builder for `plane_pad_tap._tap_spatial_index`.
+///
+/// Partitions `segs` into `(art_list, rest_dict)` where `rest_dict[(cx, cy)]` holds the
+/// exact Python `Segment` references in original board order, matching `_seg_index_cells`
+/// bit-for-bit. Returns `None` if any non-graphic segment has a `graphic_ring` or custom type
+/// so Python falls back transparently.
+#[pyfunction]
+fn build_tap_seg_buckets_rs<'py>(
+    py: Python<'py>,
+    segs: &Bound<'py, PyAny>,
+    cell_size: f64,
+) -> PyResult<Option<(Bound<'py, pyo3::types::PyList>, Bound<'py, pyo3::types::PyDict>)>> {
+    if !(cell_size.is_finite() && cell_size > 0.0) {
+        return Ok(None);
+    }
+    let Ok(seg_list) = segs.downcast::<pyo3::types::PyList>() else {
+        return Ok(None);
+    };
+    let sp = seg_list.as_ptr();
+    let ns = unsafe { pyo3::ffi::PyList_Size(sp) } as usize;
+    if ns == 0 {
+        return Ok(Some((
+            pyo3::types::PyList::empty(py),
+            pyo3::types::PyDict::new(py),
+        )));
+    }
+
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
+    let k_gr = pyo3::intern!(py, "graphic_ring").as_ptr();
+
+    let mut art_indices: Vec<usize> = Vec::new();
+    let mut buckets: rustc_hash::FxHashMap<(i32, i32), Vec<usize>> =
+        rustc_hash::FxHashMap::default();
+    let mut total_entries: usize = 0;
+
+    unsafe {
+        let Some(first_s) = OwnedPyRef::borrow_from_list(sp, 0) else {
+            return Err(PyErr::fetch(py));
+        };
+        let Some(sc) = VerifiedDictSchema::try_for_item(
+            py,
+            first_s.as_ptr(),
+            [k_sx, k_sy, k_ex, k_ey, k_w, k_g, k_gr],
+        )? else {
+            return Ok(None);
+        };
+        for i in 0..ns {
+            let Some(item_ref) = OwnedPyRef::borrow_from_list(sp, i as pyo3::ffi::Py_ssize_t) else {
+                return Err(PyErr::fetch(py));
+            };
+            let item = item_ref.as_ptr();
+            let Some(dref) = sc.get_instance_dict(py, item)? else {
+                return Ok(None);
+            };
+            let dp = dref.as_ptr();
+            let o_g = sc.lookup(py, dp, 5)?;
+            let Some(is_g) = exact_py_opt_bool(o_g) else { return Ok(None); };
+            if is_g {
+                art_indices.push(i);
+                continue;
+            }
+            let o_gr = sc.lookup(py, dp, 6)?;
+            if !o_gr.is_null() && o_gr != pyo3::ffi::Py_None() {
+                // Non-graphic segment with graphic_ring -> fall back to Python
+                return Ok(None);
+            }
+            let Some(sx) = exact_py_f64(sc.lookup(py, dp, 0)?) else { return Ok(None); };
+            let Some(sy) = exact_py_f64(sc.lookup(py, dp, 1)?) else { return Ok(None); };
+            let Some(ex) = exact_py_f64(sc.lookup(py, dp, 2)?) else { return Ok(None); };
+            let Some(ey) = exact_py_f64(sc.lookup(py, dp, 3)?) else { return Ok(None); };
+            let Some(wv) = exact_py_f64(sc.lookup(py, dp, 4)?) else { return Ok(None); };
+            if !(sx.is_finite() && sy.is_finite() && ex.is_finite() && ey.is_finite() && wv.is_finite()) {
+                return Ok(None);
+            }
+            let r = wv / 2.0;
+            let min_x = sx.min(ex) - r;
+            let min_y = sy.min(ey) - r;
+            let max_x = sx.max(ex) + r;
+            let max_y = sy.max(ey) + r;
+            let cx0_f = (min_x / cell_size).floor();
+            let cy0_f = (min_y / cell_size).floor();
+            let cx1_f = (max_x / cell_size).floor();
+            let cy1_f = (max_y / cell_size).floor();
+            if !(cx0_f.is_finite() && cy0_f.is_finite() && cx1_f.is_finite() && cy1_f.is_finite())
+                || cx0_f < (i32::MIN / 2) as f64 || cx1_f > (i32::MAX / 2) as f64
+                || cy0_f < (i32::MIN / 2) as f64 || cy1_f > (i32::MAX / 2) as f64
+            {
+                return Ok(None);
+            }
+            let cx0 = cx0_f as i32;
+            let cy0 = cy0_f as i32;
+            let cx1 = cx1_f as i32;
+            let cy1 = cy1_f as i32;
+            let span_x = (cx1 as i64) - (cx0 as i64) + 1;
+            let span_y = (cy1 as i64) - (cy0 as i64) + 1;
+            if span_x <= 0 || span_y <= 0 || span_x.saturating_mul(span_y) > 65_536 {
+                return Ok(None);
+            }
+            total_entries = total_entries.saturating_add((span_x * span_y) as usize);
+            if total_entries > 20_000_000 {
+                return Ok(None);
+            }
+            for cx in cx0..=cx1 {
+                for cy in cy0..=cy1 {
+                    buckets.entry((cx, cy)).or_default().push(i);
+                }
+            }
+        }
+    }
+
+    // Materialize exact Python objects in one pass per distinct bucket
+    let art_list = unsafe {
+        let lp = pyo3::ffi::PyList_New(art_indices.len() as pyo3::ffi::Py_ssize_t);
+        if lp.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        for (pos, &seg_i) in art_indices.iter().enumerate() {
+            let item = pyo3::ffi::PyList_GetItem(sp, seg_i as pyo3::ffi::Py_ssize_t);
+            pyo3::ffi::Py_INCREF(item);
+            pyo3::ffi::PyList_SetItem(lp, pos as pyo3::ffi::Py_ssize_t, item);
+        }
+        Bound::from_owned_ptr(py, lp).downcast_into_unchecked::<pyo3::types::PyList>()
+    };
+    let rest_dict = pyo3::types::PyDict::new(py);
+    for ((cx, cy), indices) in buckets {
+        let blist = unsafe {
+            let lp = pyo3::ffi::PyList_New(indices.len() as pyo3::ffi::Py_ssize_t);
+            if lp.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            for (pos, &seg_i) in indices.iter().enumerate() {
+                let item = pyo3::ffi::PyList_GetItem(sp, seg_i as pyo3::ffi::Py_ssize_t);
+                pyo3::ffi::Py_INCREF(item);
+                pyo3::ffi::PyList_SetItem(lp, pos as pyo3::ffi::Py_ssize_t, item);
+            }
+            Bound::from_owned_ptr(py, lp)
+        };
+        rest_dict.set_item((cx, cy), blist)?;
+    }
+    Ok(Some((art_list, rest_dict)))
+}
+
 #[pyfunction]
 fn fast_tap_spatial_digest(
     py: Python<'_>,
@@ -4637,6 +5117,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PoseRouter>()?;
     m.add_function(wrap_pyfunction!(fast_copper_list_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_foreign_seg_arrays_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(build_tap_seg_buckets_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_tap_spatial_digest_parts, m)?)?;
     m.add_function(wrap_pyfunction!(fast_pads_by_net_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;

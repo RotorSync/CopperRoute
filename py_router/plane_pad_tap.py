@@ -623,13 +623,18 @@ def _build_tap_spatial_index(pcb_data: PCBData):
     via_b: Dict[Tuple[int, int], list] = {}
     pad_b: Dict[Tuple[int, int], list] = {}
     segs = pcb_data.segments
-    art = [s for s in segs if getattr(s, 'graphic', False)]
-    rest_b: Dict[Tuple[int, int], list] = {}
-    for s in segs:
-        if getattr(s, 'graphic', False):
-            continue
-        for k in _seg_index_cells(s):
-            rest_b.setdefault(k, []).append(s)
+    _rs_bkt = (_rust_build_tap_seg_buckets(segs, _TAP_INDEX_CELL)
+               if _rust_build_tap_seg_buckets is not None else None)
+    if _rs_bkt is not None:
+        art, rest_b = _rs_bkt
+    else:
+        art = [s for s in segs if getattr(s, 'graphic', False)]
+        rest_b: Dict[Tuple[int, int], list] = {}
+        for s in segs:
+            if getattr(s, 'graphic', False):
+                continue
+            for k in _seg_index_cells(s):
+                rest_b.setdefault(k, []).append(s)
     seg_b = (_SplitSegBuckets(_tap_art_buckets(pcb_data, art), rest_b, segs)
              if art else rest_b)
     for v in pcb_data.vias:
@@ -651,6 +656,7 @@ try:
     from grid_router import fast_tap_spatial_digest_parts as _rust_tap_spatial_digest_parts
     from grid_router import fast_tap_window_items_digest as _rust_tap_window_items_digest
     from grid_router import fast_window_value_digest as _rust_window_value_digest
+    from grid_router import build_tap_seg_buckets_rs as _rust_build_tap_seg_buckets
     try:
         _rust_tap_window_items_digest([], Pad, 2, True)
         _RUST_WIN_DIGEST_HAS_NESTED = True
@@ -661,6 +667,7 @@ except ImportError:
     _rust_tap_spatial_digest_parts = None
     _rust_tap_window_items_digest = None
     _rust_window_value_digest = None
+    _rust_build_tap_seg_buckets = None
     _RUST_WIN_DIGEST_HAS_NESTED = False
 
 
@@ -764,13 +771,18 @@ def _tap_spatial_index(pcb_data: PCBData):
                                 _touched_s.add(k)
                             seg_b[k].append(s)
             else:
-                art = [s for s in segs if getattr(s, 'graphic', False)]
-                rest_b = {}
-                for s in segs:
-                    if getattr(s, 'graphic', False):
-                        continue
-                    for k in _seg_index_cells(s):
-                        rest_b.setdefault(k, []).append(s)
+                _rs_bkt = (_rust_build_tap_seg_buckets(segs, _TAP_INDEX_CELL)
+                           if _rust_build_tap_seg_buckets is not None else None)
+                if _rs_bkt is not None:
+                    art, rest_b = _rs_bkt
+                else:
+                    art = [s for s in segs if getattr(s, 'graphic', False)]
+                    rest_b = {}
+                    for s in segs:
+                        if getattr(s, 'graphic', False):
+                            continue
+                        for k in _seg_index_cells(s):
+                            rest_b.setdefault(k, []).append(s)
                 seg_b = (_SplitSegBuckets(_tap_art_buckets(pcb_data, art), rest_b, segs)
                          if art else rest_b)
 
