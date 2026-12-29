@@ -170,20 +170,43 @@ def find_via_position(
     pad_half_w_grid = max(1, coord.to_grid_dist(_phw))
     pad_half_h_grid = max(1, coord.to_grid_dist(_phh))
     _rotated = bool(getattr(pad, 'rect_rotation', 0.0))
-    for r in range(1, max(pad_half_w_grid, pad_half_h_grid) + 1):
-        for dx in range(-r, r + 1):
-            for dy in range(-r, r + 1):
-                if abs(dx) != r and abs(dy) != r:
-                    continue  # ring edge only
-                if abs(dx) > pad_half_w_grid or abs(dy) > pad_half_h_grid:
-                    continue  # outside pad bbox
-                gx, gy = pad_gx + dx, pad_gy + dy
-                bx, by = coord.to_float(gx, gy)
-                if _rotated and not point_in_pad_rect(bx, by, pad):
-                    continue  # outside the (rotated) pad copper
-                if position_filter is not None and not position_filter(bx, by):
-                    continue  # e.g. outside the net's Voronoi cell (issue #287)
-                if not obstacles.is_via_blocked(gx, gy):
+    # Wave 38B: Fast O(area) Rust pre-check skips the entire in-pad ring loop
+    # when via-in-pad is blocked (95%+ of calls), and when open cells exist,
+    # walks only the 4 ring edges in exact (r, dx, dy) order (O(R^2) vs O(R^3)).
+    _has_inpad_open = (
+        obstacles.has_unblocked_via_in_rect(
+            pad_gx - pad_half_w_grid, pad_gy - pad_half_h_grid,
+            pad_gx + pad_half_w_grid, pad_gy + pad_half_h_grid,
+        )
+        if hasattr(obstacles, 'has_unblocked_via_in_rect') else True
+    )
+    if _has_inpad_open:
+        _step_ip = coord.grid_step
+        _max_r = pad_half_w_grid if pad_half_w_grid >= pad_half_h_grid else pad_half_h_grid
+        for r in range(1, _max_r + 1):
+            dx_lo = -r if r <= pad_half_w_grid else -pad_half_w_grid
+            dx_hi = r if r <= pad_half_w_grid else pad_half_w_grid
+            dy_lo = -r if r <= pad_half_h_grid else -pad_half_h_grid
+            dy_hi = r if r <= pad_half_h_grid else pad_half_h_grid
+            _edge_dys = []
+            if dy_lo <= -r <= dy_hi:
+                _edge_dys.append(-r)
+            if dy_lo <= r <= dy_hi:
+                _edge_dys.append(r)
+            _full_dys = range(dy_lo, dy_hi + 1)
+            for dx in range(dx_lo, dx_hi + 1):
+                dys = _full_dys if (dx == -r or dx == r) else _edge_dys
+                gx = pad_gx + dx
+                bx = gx * _step_ip
+                for dy in dys:
+                    gy = pad_gy + dy
+                    if obstacles.is_via_blocked(gx, gy):
+                        continue
+                    by = gy * _step_ip
+                    if _rotated and not point_in_pad_rect(bx, by, pad):
+                        continue  # outside the (rotated) pad copper
+                    if position_filter is not None and not position_filter(bx, by):
+                        continue  # e.g. outside the net's Voronoi cell (issue #287)
                     if _pref_ok(bx, by):
                         return (bx, by)
                     if _inpad_fallback is None:
@@ -386,13 +409,10 @@ def find_via_position(
     src_set = set()
     n_pref_sources = 0
     skipped_count = 0
-    for cand_i, (dist_sq, via_pos, gx, gy) in enumerate(valid_positions):
-        # Skip cells near a position where routing already failed (rip-up retries)
-        if failed_route_positions and skip_radius_sq > 0:
-            if any((gx - fgx) ** 2 + (gy - fgy) ** 2 <= skip_radius_sq
-                   for fgx, fgy in failed_route_positions):
-                skipped_count += 1
-                continue
+    # Wave 38B: Both open_via_cells_within_np and the legacy numpy path already
+    # excluded every cell within skip_radius_sq of failed_route_positions, so
+    # re-running an O(N * F) Python `any(...)` loop here is pure redundant work.
+    for cand_i, (_dist_sq, _via_pos, gx, gy) in enumerate(valid_positions):
         source_cells.append((gx, gy, layer_idx))
         src_set.add((gx, gy))
         if cand_i < n_preferred:

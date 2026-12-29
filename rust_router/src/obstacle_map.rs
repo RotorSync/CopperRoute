@@ -4495,17 +4495,30 @@ impl GridObstacleMap {
     /// takes `(x, y, r_mm)` tuples and stamps all grid cells `(gx, gy)` whose
     /// true float center satisfies `(gx*step - x)^2 + (gy*step - y)^2 <= (r_mm - tie_eps)^2`
     /// directly as vertical column spans into `self.blocked_vias`.
+    #[pyo3(signature = (vias_xyr, grid_step, tie_eps, layer=None, rg_pad=1))]
     pub fn stamp_plane_vias_exact(
         &mut self,
         vias_xyr: Vec<(f64, f64, f64)>,
         grid_step: f64,
         tie_eps: f64,
+        layer: Option<usize>,
+        rg_pad: i32,
     ) {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if vias_xyr.is_empty() || grid_step <= 0.0 {
             return;
         }
+        if let Some(li) = layer {
+            if li >= self.num_layers {
+                return;
+            }
+        }
         let inv_step = 1.0 / grid_step;
+        let mut cell_spans: Vec<(i32, i32, i32)> = Vec::new();
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
         for (vx, vy, r_mm) in vias_xyr {
             let eff = r_mm - tie_eps;
             if eff <= 0.0 {
@@ -4514,7 +4527,7 @@ impl GridObstacleMap {
             let r_sq = eff * eff;
             let gx_c = (vx / grid_step).round_ties_even() as i32;
             let gy_c = (vy / grid_step).round_ties_even() as i32;
-            let rg = (r_mm * inv_step).ceil() as i32 + 1;
+            let rg = ((r_mm * inv_step).ceil() as i32).saturating_add(rg_pad.clamp(0, 4)).max(0);
             for ex in -rg..=rg {
                 let gx = gx_c + ex;
                 let dx = (gx as f64) * grid_step - vx;
@@ -4541,7 +4554,26 @@ impl GridObstacleMap {
                     y_hi -= 1;
                 }
                 if y_lo <= y_hi {
-                    self.blocked_vias.add_span(gx, y_lo, y_hi);
+                    if layer.is_none() {
+                        self.blocked_vias.add_span(gx, y_lo, y_hi);
+                    } else {
+                        if gx < min_x { min_x = gx; }
+                        if gx > max_x { max_x = gx; }
+                        if y_lo < min_y { min_y = y_lo; }
+                        if y_hi > max_y { max_y = y_hi; }
+                        cell_spans.push((gx, y_lo, y_hi));
+                    }
+                }
+            }
+        }
+        if let Some(li) = layer {
+            if min_x <= max_x {
+                self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+                let bm = &mut self.blocked_bitmap;
+                for (gx, lo, hi) in cell_spans {
+                    self.blocked_cells[li].add_span_notify(gx, lo, hi, |gy| {
+                        bm.set_fast(gx, gy, li);
+                    });
                 }
             }
         }
@@ -4550,19 +4582,21 @@ impl GridObstacleMap {
     /// Bulk Rust capsule-span stamper into `self.blocked_vias` for plane via maps.
     /// Exact twin of calling `segment_blocked_spans(x1,y1,x2,y2,margin,step)` +
     /// `add_blocked_via_spans_batch` for every segment in `(x1, y1, x2, y2, margin)`.
+    #[pyo3(signature = (segs_xyr, grid_step, tie_eps, clip_box=None))]
     pub fn stamp_plane_seg_capsules_via_direct(
         &mut self,
         segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
         grid_step: f64,
         tie_eps: f64,
+        clip_box: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<()> {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if segs_xyr.is_empty() {
             return Ok(());
         }
         for (x1, y1, x2, y2, margin) in segs_xyr {
-            crate::geometry_kernels::for_each_capsule_span(
-                x1, y1, x2, y2, margin, grid_step, tie_eps,
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
                 |gx, lo, hi| {
                     if hi >= lo {
                         self.blocked_vias.add_span(gx, lo, hi);
@@ -4575,12 +4609,14 @@ impl GridObstacleMap {
 
     /// Bulk Rust capsule-span stamper into `self.blocked_cells[layer]` for plane
     /// single-layer routing maps.
+    #[pyo3(signature = (segs_xyr, grid_step, tie_eps, layer, clip_box=None))]
     pub fn stamp_plane_seg_capsules_layer_direct(
         &mut self,
         segs_xyr: Vec<(f64, f64, f64, f64, f64)>,
         grid_step: f64,
         tie_eps: f64,
         layer: usize,
+        clip_box: Option<(i32, i32, i32, i32)>,
     ) -> PyResult<()> {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
         if layer >= self.num_layers || segs_xyr.is_empty() {
@@ -4592,8 +4628,8 @@ impl GridObstacleMap {
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
         for (x1, y1, x2, y2, margin) in segs_xyr {
-            crate::geometry_kernels::for_each_capsule_span(
-                x1, y1, x2, y2, margin, grid_step, tie_eps,
+            crate::geometry_kernels::for_each_capsule_span_clipped(
+                x1, y1, x2, y2, margin, grid_step, tie_eps, clip_box,
                 |gx, lo, hi| {
                     if hi >= lo {
                         if gx < min_x { min_x = gx; }

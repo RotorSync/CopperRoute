@@ -412,12 +412,40 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
     margin: f64,
     grid_step: f64,
     tie_eps: f64,
+    emit: F,
+) -> PyResult<()> {
+    for_each_capsule_span_clipped(x1, y1, x2, y2, margin, grid_step, tie_eps, None, emit)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_capsule_span_clipped<F: FnMut(i32, i32, i32)>(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    margin: f64,
+    grid_step: f64,
+    tie_eps: f64,
+    clip_box: Option<(i32, i32, i32, i32)>,
     mut emit: F,
 ) -> PyResult<()> {
     let b = capsule_box(x1, y1, x2, y2, margin, grid_step, tie_eps)?;
     if b.empty || !(b.m_eff_sq > 0.0) {
         return Ok(());
     }
+    let (gx_start, gx_end, clip_y_lo, clip_y_hi) = if let Some((cx0, cy0, cx1, cy1)) = clip_box {
+        if cx0 > cx1 || cy0 > cy1 {
+            return Ok(());
+        }
+        let gs = b.gx_min.max(cx0 as i64);
+        let ge = b.gx_max.min(cx1 as i64);
+        if gs > ge || b.gy_max < (cy0 as i64) || b.gy_min > (cy1 as i64) {
+            return Ok(());
+        }
+        (gs, ge, cy0, cy1)
+    } else {
+        (b.gx_min, b.gx_max, i32::MIN, i32::MAX)
+    };
     let inv_step = 1.0 / grid_step;
     // Cover the ACTUAL squared predicate `ddx^2 + ddy^2 < (margin - tie_eps)^2`
     // even when `tie_eps > margin` (negative m_eff -> positive m_eff_sq).
@@ -448,7 +476,14 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
     let ymin_seg = y1.min(y2) - m;
     let ymax_seg = y1.max(y2) + m;
 
-    for gx in b.gx_min..=b.gx_max {
+    let mut emit_clipped = |gx: i32, lo: i32, hi: i32| {
+        let c_lo = lo.max(clip_y_lo);
+        let c_hi = hi.min(clip_y_hi);
+        if c_lo <= c_hi {
+            emit(gx, c_lo, c_hi);
+        }
+    };
+    for gx in gx_start..=gx_end {
         let cx = (gx as f64) * grid_step;
         let mut cy_lo = f64::INFINITY;
         let mut cy_hi = f64::NEG_INFINITY;
@@ -525,11 +560,11 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
                         cur_lo = Some(gy);
                     }
                 } else if let Some(run_lo) = cur_lo.take() {
-                    emit(gx as i32, run_lo as i32, (gy - 1) as i32);
+                    emit_clipped(gx as i32, run_lo as i32, (gy - 1) as i32);
                 }
             }
             if let Some(run_lo) = cur_lo {
-                emit(gx as i32, run_lo as i32, hi as i32);
+                emit_clipped(gx as i32, run_lo as i32, hi as i32);
             }
             continue;
         }
@@ -550,7 +585,7 @@ pub(crate) fn for_each_capsule_span<F: FnMut(i32, i32, i32)>(
             hi += 1;
         }
         if lo <= hi {
-            emit(gx as i32, lo as i32, hi as i32);
+            emit_clipped(gx as i32, lo as i32, hi as i32);
         }
     }
     Ok(())

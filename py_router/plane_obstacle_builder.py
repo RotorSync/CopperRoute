@@ -691,16 +691,22 @@ def build_via_obstacle_map(
             pad_clearance = same_net_pad_clearance if is_target_net else None
             _base_net_clr = (pad_clearance if pad_clearance is not None
                              else _pair_or_obs_clr(config, exclude_net_id, net_id))
+            _net_stack_clr = None
+            _has_pw_p = bool(getattr(pcb_data, "_pairwise_clearances", None))
             for pad in pads:
                 pad_count += 1
                 clr = _base_net_clr
                 if pad_clearance is None:
-                    _pls = [l for l in (pad.layers or ()) if l.endswith(".Cu") and l != "*.Cu"]
-                    if "*.Cu" in (pad.layers or ()) or not _pls:
-                        clr = _pair_or_obs_clr(config, exclude_net_id, net_id, kind='stack', pcb_data=pcb_data)
-                    elif _has_lc_p or getattr(pcb_data, "_pairwise_clearances", None):
-                        clr = max(_pair_or_obs_clr(config, exclude_net_id, net_id, layer=l, kind='layer', pcb_data=pcb_data) for l in _pls)
-                    clr = config.pad_override_clearance(clr, pad)
+                    _pl_raw = pad.layers or ()
+                    _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
+                    if "*.Cu" in _pl_raw or not _pls:
+                        if _net_stack_clr is None:
+                            _net_stack_clr = _cached_stack_clr(net_id)
+                        clr = _net_stack_clr
+                    elif _has_lc_p or _has_pw_p:
+                        clr = max(_cached_layer_clr(net_id, l) for l in _pls)
+                    if getattr(pad, 'local_clearance', 0.0):
+                        clr = config.pad_override_clearance(clr, pad)
                 margin = _v_half_p + clr + _half_gs
                 if getattr(pad, "polygons", None):
                     _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode=True)
@@ -788,22 +794,60 @@ def _add_segment_via_obstacle(obstacles: GridObstacleMap, seg: Segment,
     _batch_vias(obstacles, vias)
 
 
+from collections import OrderedDict as _POB_OrderedDict
+_CUSTOM_PAD_POLY_CACHE = _POB_OrderedDict()
+_CUSTOM_PAD_POLY_CACHE_MAX = 512
+_CUSTOM_PAD_POLY_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_CUSTOM_PAD_POLY_CACHE_BYTES = [0]
+
+
 def _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode, layer_idx=None):
     """Block a custom comb/finger pad by its real copper polygon(s) expanded by
     `margin`, leaving the finger channels open instead of filling the bounding box
-    (issue #188). Used by the plane obstacle builder's via- and track-blocking."""
-    import numpy as np
+    (issue #188). Wave 38A: exact-float byte-budgeted LRU cache + single Rust batch stamp."""
+    _step = float(coord.grid_step)
+    _mkey = float(margin)
     for poly in pad.polygons:
-        gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, margin)
-        if inside is None:
-            continue
-        mask = inside | (edist <= margin - GRID_TIE_EPS)
-        gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)
-        for gx_i, gy_i in zip(gxs.tolist(), gys.tolist()):
-            if via_mode:
-                obstacles.add_blocked_via(gx_i, gy_i)
+        _pkey = (tuple((float(pt[0]), float(pt[1])) for pt in poly), _mkey, _step)
+        pts = _CUSTOM_PAD_POLY_CACHE.get(_pkey)
+        if pts is not None:
+            _CUSTOM_PAD_POLY_CACHE.move_to_end(_pkey)
+        else:
+            gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, margin)
+            if inside is None:
+                pts = np.empty((0, 2), dtype=np.int32)
             else:
-                obstacles.add_blocked_cell(gx_i, gy_i, layer_idx)
+                mask = inside | (edist <= margin - GRID_TIE_EPS)
+                gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)
+                if len(gxs):
+                    pts = np.ascontiguousarray(np.column_stack((gxs, gys)), dtype=np.int32)
+                else:
+                    pts = np.empty((0, 2), dtype=np.int32)
+            pts.flags.writeable = False
+            _nb = int(pts.nbytes)
+            if _nb <= _CUSTOM_PAD_POLY_CACHE_MAX_BYTES:
+                while (_CUSTOM_PAD_POLY_CACHE and (
+                    len(_CUSTOM_PAD_POLY_CACHE) >= _CUSTOM_PAD_POLY_CACHE_MAX
+                    or _CUSTOM_PAD_POLY_CACHE_BYTES[0] + _nb > _CUSTOM_PAD_POLY_CACHE_MAX_BYTES
+                )):
+                    _, _ev = _CUSTOM_PAD_POLY_CACHE.popitem(last=False)
+                    _CUSTOM_PAD_POLY_CACHE_BYTES[0] = max(0, _CUSTOM_PAD_POLY_CACHE_BYTES[0] - int(_ev.nbytes))
+                _CUSTOM_PAD_POLY_CACHE[_pkey] = pts
+                _CUSTOM_PAD_POLY_CACHE_BYTES[0] += _nb
+        if len(pts) == 0:
+            continue
+        if via_mode:
+            if hasattr(obstacles, 'add_blocked_vias_batch'):
+                obstacles.add_blocked_vias_batch(pts)
+            else:
+                for gx_i, gy_i in pts.tolist():
+                    obstacles.add_blocked_via(gx_i, gy_i)
+        else:
+            if hasattr(obstacles, 'add_blocked_cells_layer_batch'):
+                obstacles.add_blocked_cells_layer_batch(pts, layer_idx)
+            else:
+                for gx_i, gy_i in pts.tolist():
+                    obstacles.add_blocked_cell(gx_i, gy_i, layer_idx)
 
 
 def _add_pad_via_obstacle(obstacles: GridObstacleMap, pad: Pad,
@@ -1510,23 +1554,29 @@ def build_routing_obstacle_map(
     # refcounts a given cell the same number of times whether the rows arrive
     # split or joined.
     _pad_cell_arrs = []
+    _rt_layer_clr_cache = {}
+    def _cached_rt_layer_clr(obs_nid: int) -> float:
+        c = _rt_layer_clr_cache.get(obs_nid)
+        if c is None:
+            c = _pair_or_obs_clr(config, exclude_net_id, obs_nid, layer=route_layer, kind='layer', pcb_data=pcb_data)
+            _rt_layer_clr_cache[obs_nid] = c
+        return c
+
     if not skip_pad_blocking:
         for net_id, pads in pcb_data.pads_by_net.items():
             if net_id == exclude_net_id:
                 continue
+            _net_lay_clr = None
             for pad in pads:
                 # Check if pad is on the route layer
                 if route_layer in _expand_pad_layers(pad.layers, [route_layer]):
                     gx, gy = coord.to_grid(pad.global_x, pad.global_y)
                     half_width = pad.size_x / 2
                     half_height = pad.size_y / 2
-                    # Honor a per-pad local clearance override (e.g. fiducial
-                    # keep-clear rings carry a clearance far larger than the
-                    # board global), else copper routes within the pad's
-                    # required clearance (no-net fiducial DRC, upduino #146).
-                    pad_clr = config.pad_override_clearance(
-                        _pair_or_obs_clr(config, exclude_net_id, net_id, layer=route_layer, kind='layer', pcb_data=pcb_data),
-                        pad)
+                    if _net_lay_clr is None:
+                        _net_lay_clr = _cached_rt_layer_clr(net_id)
+                    pad_clr = (config.pad_override_clearance(_net_lay_clr, pad)
+                               if getattr(pad, 'local_clearance', 0.0) else _net_lay_clr)
                     # Half-grid discretization cushion, matching this file's own
                     # VIA stamps and build_base_obstacles (#173) -- the segment
                     # capsule below deliberately carries NO cushion, same as the
@@ -1641,36 +1691,50 @@ def build_routing_obstacle_map(
     from geometry_utils import via_on_layer
     t0 = time.time()
     via_count = 0
-    for via in pcb_data.vias:
-        if via.net_id == exclude_net_id:
-            continue
-        if not via_on_layer(via, route_layer):
-            continue
-        gx, gy = coord.to_grid(via.x, via.y)
-        # Block cells by REAL distance to the via centre (not the grid-quantised
-        # cell) plus a half-cell buffer for the routed track's own discretisation,
-        # so a sub-cell via offset can't let a 0.3 mm plane trace sit inside the
-        # clearance envelope (#70). The grid-circle-on-quantised-cell form lost up
-        # to ~half a cell on the via side.
-        r_mm = (via.size / 2 + route_track_w / 2
-                + _pair_or_obs_clr(config, exclude_net_id, via.net_id, layer=route_layer, kind='layer', pcb_data=pcb_data)
-                + config.grid_step / 2)
-        rg = coord.to_grid_dist_safe(r_mm)
-        r_sq = (r_mm - GRID_TIE_EPS) ** 2   # tie -> OPEN; twin in obstacle_cache
-        # Vectorized real-centre disc (bit-identical to the scalar double loop:
-        # same (gx+ex)*step - via.x distance and <= r_sq test), one batch call (#225).
-        ex = np.arange(-rg, rg + 1, dtype=np.int32)
-        exg, eyg = np.meshgrid(ex, ex, indexing="ij")
-        ddx = (gx + exg) * config.grid_step - via.x
-        ddy = (gy + eyg) * config.grid_step - via.y
-        mask = (ddx * ddx + ddy * ddy) <= r_sq
-        if mask.any():
-            vcells = np.empty((int(mask.sum()), 3), dtype=np.int32)
-            vcells[:, 0] = exg[mask] + gx
-            vcells[:, 1] = eyg[mask] + gy
-            vcells[:, 2] = layer_idx
-            obstacles.add_blocked_cells_batch(vcells)
-        via_count += 1
+    _used_rust_via_layer = False
+    if hasattr(obstacles, "stamp_plane_vias_exact"):
+        _half_rtw = route_track_w / 2
+        _half_gs_v = config.grid_step / 2
+        _rt_v_xyr = [
+            (via.x, via.y,
+             via.size / 2 + _half_rtw + _cached_rt_layer_clr(via.net_id) + _half_gs_v)
+            for via in pcb_data.vias
+            if via.net_id != exclude_net_id and via_on_layer(via, route_layer)
+        ]
+        via_count = len(_rt_v_xyr)
+        if not _rt_v_xyr:
+            _used_rust_via_layer = True
+        else:
+            try:
+                obstacles.stamp_plane_vias_exact(
+                    _rt_v_xyr, coord.grid_step, GRID_TIE_EPS, layer_idx, 0)
+                _used_rust_via_layer = True
+            except TypeError:
+                via_count = 0
+    if not _used_rust_via_layer:
+        for via in pcb_data.vias:
+            if via.net_id == exclude_net_id:
+                continue
+            if not via_on_layer(via, route_layer):
+                continue
+            gx, gy = coord.to_grid(via.x, via.y)
+            r_mm = (via.size / 2 + route_track_w / 2
+                    + _cached_rt_layer_clr(via.net_id)
+                    + config.grid_step / 2)
+            rg = coord.to_grid_dist_safe(r_mm)
+            r_sq = (r_mm - GRID_TIE_EPS) ** 2
+            ex = np.arange(-rg, rg + 1, dtype=np.int32)
+            exg, eyg = np.meshgrid(ex, ex, indexing="ij")
+            ddx = (gx + exg) * config.grid_step - via.x
+            ddy = (gy + eyg) * config.grid_step - via.y
+            mask = (ddx * ddx + ddy * ddy) <= r_sq
+            if mask.any():
+                vcells = np.empty((int(mask.sum()), 3), dtype=np.int32)
+                vcells[:, 0] = exg[mask] + gx
+                vcells[:, 1] = eyg[mask] + gy
+                vcells[:, 2] = layer_idx
+                obstacles.add_blocked_cells_batch(vcells)
+            via_count += 1
     if verbose:
         print(f"  Vias: {via_count} vias in {time.time() - t0:.2f}s")
 

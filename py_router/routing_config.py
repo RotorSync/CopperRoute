@@ -484,11 +484,17 @@ class GridRouteConfig:
         at rules.min_clearance, REPLACING ``base`` (design_rules.override_clearance).
         ``base`` is returned unchanged when neither pad carries one, so a board
         without overrides is byte-identical to before."""
-        from design_rules import override_clearance
+        # Wave 38D: Fast path when neither pad carries a positive local_clearance
+        # (99.9% of pads) -- avoids deferred import + helper overhead 340k+ times.
+        v1 = (getattr(pad, 'local_clearance', 0.0) or 0.0) if pad is not None else 0.0
+        v2 = (getattr(other_pad, 'local_clearance', 0.0) or 0.0) if other_pad is not None else 0.0
+        lc = v1 if v1 >= v2 else v2
+        if lc <= 0.0:
+            return base
         rules = self.rules
-        bm = (rules.board_min.get('min_clearance', 0.0) if rules is not None
+        bm = ((rules.board_min.get('min_clearance', 0.0) or 0.0) if rules is not None
               and getattr(rules, 'board_min', None) else 0.0)
-        return override_clearance(base, bm, pad, other_pad)
+        return lc if lc >= bm else bm
 
     def track_obstacle_clearance(self, net_id: int, resolved: float) -> float:
         """Track-rule seg-vs-seg clearance against obstacle net ``net_id``:
