@@ -1061,24 +1061,88 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size,
             ly = -hy + (2.0 * hy * j) / ny
             perim_pts.append((hx, ly, half_step_y))
             perim_pts.append((-hx, ly, half_step_y))
+        # Wave 45: For plain finite analytic foreign pads, sort closest-first and
+        # early-abort once a pad caps the sample below `best_exit` (~10x fewer calls).
+        # For custom/trapezoid/proxy/non-finite pads, run the exact exhaustive loop
+        # (preserving trapezoid LRU cache ordering and NaN min semantics 100%).
+        from kicad_parser import Pad as _PadCls
+        _isfinite = math.isfinite
+        _fast_analytic = (
+            _isfinite(cx) and _isfinite(cy) and _isfinite(hx) and _isfinite(hy)
+            and _isfinite(ca) and _isfinite(sa)
+            and all(
+                type(fp) is _PadCls
+                and not fp.polygons
+                and not fp.trapezoid_layer_specs
+                and not fp.trapezoid_polygons
+                and isinstance(fp.global_x, (int, float)) and _isfinite(fp.global_x)
+                and isinstance(fp.global_y, (int, float)) and _isfinite(fp.global_y)
+                and isinstance(fp.size_x, (int, float)) and _isfinite(fp.size_x)
+                and isinstance(fp.size_y, (int, float)) and _isfinite(fp.size_y)
+                and (not fp.rect_rotation or (isinstance(fp.rect_rotation, (int, float)) and _isfinite(fp.rect_rotation)))
+                and (fp.shape != 'roundrect' or (isinstance(fp.roundrect_rratio, (int, float)) and _isfinite(fp.roundrect_rratio)))
+                for fp in near_foreign
+            )
+        )
+        half_tw = track_w * 0.5
         best_exit = -1e9
-        for (lx, ly, half_edge_step) in perim_pts:
-            wx = cx + lx * ca - ly * sa
-            wy = cy + lx * sa + ly * ca
-            d_min = min(point_to_pad_distance(wx, wy, fp) for fp in near_foreign)
-            c_here = d_min - track_w * 0.5 + half_edge_step
-            if c_here > best_exit:
-                best_exit = c_here
-        # Also allow via-in-pad escape anywhere inside pad (center + inner offsets)
-        if has_multi_layer and via_size > 0:
-            for (vlx, vly) in ((0.0, 0.0), (hx * 0.5, 0.0), (-hx * 0.5, 0.0),
-                               (0.0, hy * 0.5), (0.0, -hy * 0.5)):
-                vwx = cx + vlx * ca - vly * sa
-                vwy = cy + vlx * sa + vly * ca
-                d_ctr = min(point_to_pad_distance(vwx, vwy, fp) for fp in near_foreign)
-                v_clr = d_ctr - via_size * 0.5
-                if v_clr > best_exit:
-                    best_exit = v_clr
+        if _fast_analytic:
+            near_foreign.sort(key=lambda fp: (fp.global_x - cx) ** 2 + (fp.global_y - cy) ** 2)
+            fp0 = near_foreign[0]
+            nf_rest = near_foreign[1:]
+            for (lx, ly, half_edge_step) in perim_pts:
+                wx = cx + lx * ca - ly * sa
+                wy = cy + lx * sa + ly * ca
+                thresh = best_exit + half_tw - half_edge_step - 1e-9 - 1e-12 * abs(best_exit)
+                d_min = point_to_pad_distance(wx, wy, fp0)
+                if not (d_min < thresh):
+                    for fp in nf_rest:
+                        d = point_to_pad_distance(wx, wy, fp)
+                        if d < thresh:
+                            d_min = d
+                            break
+                        if d < d_min:
+                            d_min = d
+                c_here = d_min - half_tw + half_edge_step
+                if c_here > best_exit:
+                    best_exit = c_here
+            if has_multi_layer and via_size > 0:
+                half_vs = via_size * 0.5
+                for (vlx, vly) in ((0.0, 0.0), (hx * 0.5, 0.0), (-hx * 0.5, 0.0),
+                                   (0.0, hy * 0.5), (0.0, -hy * 0.5)):
+                    vwx = cx + vlx * ca - vly * sa
+                    vwy = cy + vlx * sa + vly * ca
+                    thresh_v = best_exit + half_vs - 1e-9 - 1e-12 * abs(best_exit)
+                    d_ctr = point_to_pad_distance(vwx, vwy, fp0)
+                    if not (d_ctr < thresh_v):
+                        for fp in nf_rest:
+                            d = point_to_pad_distance(vwx, vwy, fp)
+                            if d < thresh_v:
+                                d_ctr = d
+                                break
+                            if d < d_ctr:
+                                d_ctr = d
+                    v_clr = d_ctr - half_vs
+                    if v_clr > best_exit:
+                        best_exit = v_clr
+        else:
+            for (lx, ly, half_edge_step) in perim_pts:
+                wx = cx + lx * ca - ly * sa
+                wy = cy + lx * sa + ly * ca
+                d_min = min(point_to_pad_distance(wx, wy, fp) for fp in near_foreign)
+                c_here = d_min - half_tw + half_edge_step
+                if c_here > best_exit:
+                    best_exit = c_here
+            if has_multi_layer and via_size > 0:
+                half_vs = via_size * 0.5
+                for (vlx, vly) in ((0.0, 0.0), (hx * 0.5, 0.0), (-hx * 0.5, 0.0),
+                                   (0.0, hy * 0.5), (0.0, -hy * 0.5)):
+                    vwx = cx + vlx * ca - vly * sa
+                    vwy = cy + vlx * sa + vly * ca
+                    d_ctr = min(point_to_pad_distance(vwx, vwy, fp) for fp in near_foreign)
+                    v_clr = d_ctr - half_vs
+                    if v_clr > best_exit:
+                        best_exit = v_clr
         if tightest is None or best_exit < tightest:
             tightest = best_exit
     return tightest

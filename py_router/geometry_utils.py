@@ -132,6 +132,9 @@ class UnionFind:
         return self._root_id(x) == self._root_id(y)
 
 
+_sqrt = math.sqrt
+
+
 def point_to_segment_distance(px: float, py: float,
                                x1: float, y1: float,
                                x2: float, y2: float) -> float:
@@ -147,14 +150,22 @@ def point_to_segment_distance(px: float, py: float,
 
     if length_sq < 1e-10:
         # Segment is effectively a point
-        return math.sqrt((px - x1)**2 + (py - y1)**2)
+        return _sqrt((px - x1) ** 2 + (py - y1) ** 2)
 
     # Project point onto line, clamped to segment [0, 1]
-    t = max(0, min(1, ((px - x1) * dx + (py - y1) * dy) / length_sq))
-    proj_x = x1 + t * dx
-    proj_y = y1 + t * dy
+    t = ((px - x1) * dx + (py - y1) * dy) / length_sq
+    if t <= 0.0:
+        proj_x = x1
+        proj_y = y1
+    elif t >= 1.0 or t != t:
+        # Match max(0, min(1, t)) == 1 for t >= 1 or NaN
+        proj_x = x1 + dx
+        proj_y = y1 + dy
+    else:
+        proj_x = x1 + t * dx
+        proj_y = y1 + t * dy
 
-    return math.sqrt((px - proj_x)**2 + (py - proj_y)**2)
+    return _sqrt((px - proj_x) ** 2 + (py - proj_y) ** 2)
 
 
 def point_to_segment_dist_sq(px: float, py: float,
@@ -175,9 +186,16 @@ def point_to_segment_dist_sq(px: float, py: float,
         # Segment is effectively a point
         return (px - x1) ** 2 + (py - y1) ** 2
 
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
-    cx = x1 + t * dx
-    cy = y1 + t * dy
+    t = ((px - x1) * dx + (py - y1) * dy) / length_sq
+    if t <= 0.0:
+        cx = x1
+        cy = y1
+    elif t >= 1.0 or t != t:
+        cx = x1 + dx
+        cy = y1 + dy
+    else:
+        cx = x1 + t * dx
+        cy = y1 + t * dy
     return (px - cx) ** 2 + (py - cy) ** 2
 
 
@@ -222,10 +240,10 @@ def segments_intersect(seg1_x1: float, seg1_y1: float, seg1_x2: float, seg1_y2: 
     Uses the CCW (counter-clockwise) orientation test. Returns True only for
     proper intersection, not endpoint touching.
     """
-    return (ccw(seg1_x1, seg1_y1, seg2_x1, seg2_y1, seg2_x2, seg2_y2) !=
-            ccw(seg1_x2, seg1_y2, seg2_x1, seg2_y1, seg2_x2, seg2_y2) and
-            ccw(seg1_x1, seg1_y1, seg1_x2, seg1_y2, seg2_x1, seg2_y1) !=
-            ccw(seg1_x1, seg1_y1, seg1_x2, seg1_y2, seg2_x2, seg2_y2))
+    return ((((seg2_y2 - seg1_y1) * (seg2_x1 - seg1_x1) > (seg2_y1 - seg1_y1) * (seg2_x2 - seg1_x1)) !=
+             ((seg2_y2 - seg1_y2) * (seg2_x1 - seg1_x2) > (seg2_y1 - seg1_y2) * (seg2_x2 - seg1_x2))) and
+            (((seg2_y1 - seg1_y1) * (seg1_x2 - seg1_x1) > (seg1_y2 - seg1_y1) * (seg2_x1 - seg1_x1)) !=
+             ((seg2_y2 - seg1_y1) * (seg1_x2 - seg1_x1) > (seg1_y2 - seg1_y1) * (seg2_x2 - seg1_x1))))
 
 
 def segments_intersect_tuple(p1: Tuple[float, float], p2: Tuple[float, float],
@@ -289,18 +307,80 @@ def segment_to_segment_distance(seg1_x1: float, seg1_y1: float, seg1_x2: float, 
     First checks if segments intersect (distance 0), then checks all
     endpoint-to-segment distances and returns the minimum.
     """
-    # If segments intersect, distance is 0
-    if segments_intersect(seg1_x1, seg1_y1, seg1_x2, seg1_y2,
-                          seg2_x1, seg2_y1, seg2_x2, seg2_y2):
+    # Always run exact inlined CCW intersection test (no bbox skip, preserving
+    # FP-cancellation parity with segments_intersect).
+    if ((((seg2_y2 - seg1_y1) * (seg2_x1 - seg1_x1) > (seg2_y1 - seg1_y1) * (seg2_x2 - seg1_x1)) !=
+         ((seg2_y2 - seg1_y2) * (seg2_x1 - seg1_x2) > (seg2_y1 - seg1_y2) * (seg2_x2 - seg1_x2))) and
+        (((seg2_y1 - seg1_y1) * (seg1_x2 - seg1_x1) > (seg1_y2 - seg1_y1) * (seg2_x1 - seg1_x1)) !=
+         ((seg2_y2 - seg1_y1) * (seg1_x2 - seg1_x1) > (seg1_y2 - seg1_y1) * (seg2_x2 - seg1_x1)))):
         return 0.0
 
-    # Check distance from each endpoint to the other segment
-    d1 = point_to_segment_distance(seg1_x1, seg1_y1, seg2_x1, seg2_y1, seg2_x2, seg2_y2)
-    d2 = point_to_segment_distance(seg1_x2, seg1_y2, seg2_x1, seg2_y1, seg2_x2, seg2_y2)
-    d3 = point_to_segment_distance(seg2_x1, seg2_y1, seg1_x1, seg1_y1, seg1_x2, seg1_y2)
-    d4 = point_to_segment_distance(seg2_x2, seg2_y2, seg1_x1, seg1_y1, seg1_x2, seg1_y2)
+    # Endpoints of seg1 -> seg2 (squared distance with ** 2 for bit-exact parity
+    # with point_to_segment_distance + single sqrt at the end).
+    dx2 = seg2_x2 - seg2_x1
+    dy2 = seg2_y2 - seg2_y1
+    l2 = dx2 * dx2 + dy2 * dy2
+    if l2 < 1e-10:
+        best_sq = (seg1_x1 - seg2_x1) ** 2 + (seg1_y1 - seg2_y1) ** 2
+        d_sq = (seg1_x2 - seg2_x1) ** 2 + (seg1_y2 - seg2_y1) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+    else:
+        t = ((seg1_x1 - seg2_x1) * dx2 + (seg1_y1 - seg2_y1) * dy2) / l2
+        if t <= 0.0:
+            px, py = seg2_x1, seg2_y1
+        elif t >= 1.0 or t != t:
+            px, py = seg2_x1 + dx2, seg2_y1 + dy2
+        else:
+            px, py = seg2_x1 + t * dx2, seg2_y1 + t * dy2
+        best_sq = (seg1_x1 - px) ** 2 + (seg1_y1 - py) ** 2
 
-    return min(d1, d2, d3, d4)
+        t = ((seg1_x2 - seg2_x1) * dx2 + (seg1_y2 - seg2_y1) * dy2) / l2
+        if t <= 0.0:
+            px, py = seg2_x1, seg2_y1
+        elif t >= 1.0 or t != t:
+            px, py = seg2_x1 + dx2, seg2_y1 + dy2
+        else:
+            px, py = seg2_x1 + t * dx2, seg2_y1 + t * dy2
+        d_sq = (seg1_x2 - px) ** 2 + (seg1_y2 - py) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+
+    # Endpoints of seg2 -> seg1
+    dx1 = seg1_x2 - seg1_x1
+    dy1 = seg1_y2 - seg1_y1
+    l1 = dx1 * dx1 + dy1 * dy1
+    if l1 < 1e-10:
+        d_sq = (seg2_x1 - seg1_x1) ** 2 + (seg2_y1 - seg1_y1) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+        d_sq = (seg2_x2 - seg1_x1) ** 2 + (seg2_y2 - seg1_y1) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+    else:
+        t = ((seg2_x1 - seg1_x1) * dx1 + (seg2_y1 - seg1_y1) * dy1) / l1
+        if t <= 0.0:
+            px, py = seg1_x1, seg1_y1
+        elif t >= 1.0 or t != t:
+            px, py = seg1_x1 + dx1, seg1_y1 + dy1
+        else:
+            px, py = seg1_x1 + t * dx1, seg1_y1 + t * dy1
+        d_sq = (seg2_x1 - px) ** 2 + (seg2_y1 - py) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+
+        t = ((seg2_x2 - seg1_x1) * dx1 + (seg2_y2 - seg1_y1) * dy1) / l1
+        if t <= 0.0:
+            px, py = seg1_x1, seg1_y1
+        elif t >= 1.0 or t != t:
+            px, py = seg1_x1 + dx1, seg1_y1 + dy1
+        else:
+            px, py = seg1_x1 + t * dx1, seg1_y1 + t * dy1
+        d_sq = (seg2_x2 - px) ** 2 + (seg2_y2 - py) ** 2
+        if d_sq < best_sq:
+            best_sq = d_sq
+
+    return _sqrt(best_sq)
 
 
 def segment_to_segment_distance_seg(seg1: "Segment", seg2: "Segment") -> float:

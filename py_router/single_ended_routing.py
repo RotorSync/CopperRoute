@@ -494,42 +494,51 @@ def _custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
         return math.inf
     from check_connected import point_in_polygon
     from check_drc import point_to_pad_distance
-    from geometry_utils import point_to_segment_distance, segments_intersect
-    sminx = min(x1, x2) - window
-    smaxx = max(x1, x2) + window
-    sminy = min(y1, y2) - window
-    smaxy = max(y1, y2) + window
+    from geometry_utils import segment_to_segment_distance
+    sminx = (x2 if x2 < x1 else x1) - window
+    smaxx = (x2 if x2 > x1 else x1) + window
+    sminy = (y2 if y2 < y1 else y1) - window
+    smaxy = (y2 if y2 > y1 else y1) + window
     best = math.inf
     for nid, pad in custom:
         if nid == net_id:
             continue
-        ex = pad.size_x / 2.0
-        ey = pad.size_y / 2.0
         _polys_cur = getattr(pad, 'polygons', None) or ()
-        _pbb_key = (tuple(tuple((v[0], v[1]) for v in poly) for poly in _polys_cur),
-                    pad.global_x, pad.global_y, ex, ey)
-        bb = getattr(pad, '_poly_bbox', None)
-        if bb is None or getattr(pad, '_poly_bbox_key', None) != _pbb_key:
-            vs = [v for poly in _polys_cur for v in poly]
-            if vs:
-                bb = (min(v[0] for v in vs), min(v[1] for v in vs),
-                      max(v[0] for v in vs), max(v[1] for v in vs))
-            else:
-                bb = (pad.global_x - ex, pad.global_y - ey,
-                      pad.global_x + ex, pad.global_y + ey)
-            try:
-                pad._poly_bbox = bb
-                pad._poly_bbox_key = _pbb_key
-            except Exception:
-                pass
-        if bb[2] < sminx or bb[0] > smaxx or bb[3] < sminy or bb[1] > smaxy:
+        has_v = False
+        if _polys_cur:
+            # Direct min/max bbox scan seeded from the first vertex (matches Python
+            # min/max NaN semantics without allocating nested tuples per call).
+            for poly in _polys_cur:
+                for v in poly:
+                    vx, vy = v[0], v[1]
+                    if not has_v:
+                        bb_x0 = bb_x1 = vx
+                        bb_y0 = bb_y1 = vy
+                        has_v = True
+                    else:
+                        if vx < bb_x0:
+                            bb_x0 = vx
+                        if vx > bb_x1:
+                            bb_x1 = vx
+                        if vy < bb_y0:
+                            bb_y0 = vy
+                        if vy > bb_y1:
+                            bb_y1 = vy
+        if not has_v:
+            ex = pad.size_x * 0.5
+            ey = pad.size_y * 0.5
+            bb_x0 = pad.global_x - ex
+            bb_x1 = pad.global_x + ex
+            bb_y0 = pad.global_y - ey
+            bb_y1 = pad.global_y + ey
+        if bb_x1 < sminx or bb_x0 > smaxx or bb_y1 < sminy or bb_y0 > smaxy:
             continue
         adj = 0.0
         if base_clearance is not None:
             adj = max((getattr(pad, 'local_clearance', 0.0) or 0.0) - base_clearance, 0.0)
             if net_clearances:
                 adj = max(adj, max(0.0, float(net_clearances.get(nid, base_clearance)) - base_clearance))
-        polys = getattr(pad, 'polygons', None) or ()
+        polys = _polys_cur
         if not polys:
             d = min(point_to_pad_distance(x1, y1, pad), point_to_pad_distance(x2, y2, pad)) - adj
             if d < best:
@@ -543,18 +552,17 @@ def _custom_pad_seg_min_dist(custom, net_id, x1, y1, x2, y2,
             if point_in_polygon(x1, y1, poly) or point_in_polygon(x2, y2, poly):
                 pad_d = 0.0
                 break
-            for i in range(n_p):
-                px1, py1 = poly[i]
-                px2, py2 = poly[(i + 1) % n_p]
-                if segments_intersect(x1, y1, x2, y2, px1, py1, px2, py2):
-                    pad_d = 0.0
-                    break
-                d_edge = min(
-                    point_to_segment_distance(x1, y1, px1, py1, px2, py2),
-                    point_to_segment_distance(x2, y2, px1, py1, px2, py2),
-                    point_to_segment_distance(px1, py1, x1, y1, x2, y2),
-                    point_to_segment_distance(px2, py2, x1, y1, x2, y2),
-                )
+            px1, py1 = poly[0]
+            for px2, py2 in poly[1:]:
+                d_edge = segment_to_segment_distance(x1, y1, x2, y2, px1, py1, px2, py2)
+                if d_edge < pad_d:
+                    pad_d = d_edge
+                    if pad_d == 0.0:
+                        break
+                px1, py1 = px2, py2
+            if pad_d != 0.0:
+                px2, py2 = poly[0]
+                d_edge = segment_to_segment_distance(x1, y1, x2, y2, px1, py1, px2, py2)
                 if d_edge < pad_d:
                     pad_d = d_edge
             if pad_d == 0.0:

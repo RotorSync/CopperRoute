@@ -756,18 +756,44 @@ def _point_in_poly(x: float, y: float, poly) -> bool:
 
 def _point_to_polys_distance(x: float, y: float, polys) -> float:
     """Min distance from a point to any of the polygons (0 if inside one)."""
-    best = float('inf')
+    best_sq = float('inf')
     for poly in polys:
-        if _point_in_poly(x, y, poly):
-            return 0.0
         n = len(poly)
+        if n == 0:
+            continue
+        inside = False
+        xj, yj = poly[n - 1]
         for i in range(n):
-            x1, y1 = poly[i]
-            x2, y2 = poly[(i + 1) % n]
-            d = point_to_segment_distance(x, y, x1, y1, x2, y2)
-            if d < best:
-                best = d
-    return best
+            xi, yi = poly[i]
+            # Exact ray-cast matching _point_in_poly (edge j -> i)
+            if ((yi > y) != (yj > y)) and (x < (xj - xi) * (y - yi) / (yj - yi) + xi):
+                inside = not inside
+            # Inline squared distance matching point_to_segment_distance on edge j -> i
+            # (cyclic shift of directed edges i -> (i+1)%n; uses ** 2 for bit-exact parity).
+            dx = xi - xj
+            dy = yi - yj
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-10:
+                px_e = xj
+                py_e = yj
+            else:
+                t = ((x - xj) * dx + (y - yj) * dy) / l2
+                if t <= 0.0:
+                    px_e = xj
+                    py_e = yj
+                elif t >= 1.0 or t != t:
+                    px_e = xj + dx
+                    py_e = yj + dy
+                else:
+                    px_e = xj + t * dx
+                    py_e = yj + t * dy
+            d2 = (x - px_e) ** 2 + (y - py_e) ** 2
+            if d2 < best_sq:
+                best_sq = d2
+            xj, yj = xi, yi
+        if inside:
+            return 0.0
+    return math.sqrt(best_sq)
 
 
 def _nearest_point_on_polys(x: float, y: float, polys) -> Tuple[float, float]:
@@ -2290,23 +2316,62 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
     copper). Handles custom-polygon pads, rounded/rect/circle/oval shapes, and
     diagonal (rect_rotation) pads -- the same geometry the pad-segment and
     pad-via checks use, factored out for reuse by the pad-pad check (#234)."""
-    pad_polys = pad_copper_polygons(pad, layer=layer)
-    if pad_polys:
-        return _point_to_polys_distance(px, py, pad_polys)
-
-    if pad.shape in ('circle', 'oval'):
-        corner_radius = min(pad.size_x, pad.size_y) / 2
-    elif pad.shape == 'roundrect':
-        corner_radius = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
+    if type(pad) is Pad:
+        if pad.polygons or pad.trapezoid_layer_specs or pad.trapezoid_polygons:
+            pad_polys = pad_copper_polygons(pad, layer=layer)
+            if pad_polys:
+                return _point_to_polys_distance(px, py, pad_polys)
     else:
-        corner_radius = 0.0
+        pad_polys = pad_copper_polygons(pad, layer=layer)
+        if pad_polys:
+            return _point_to_polys_distance(px, py, pad_polys)
 
-    x, y = px, py
-    if pad.rect_rotation:
-        rad = math.radians(pad.rect_rotation)
-        x, y = _into_pad_frame(x, y, pad, math.cos(rad), math.sin(rad))
-    return point_to_rect_distance(x, y, pad.global_x, pad.global_y,
-                                  pad.size_x / 2, pad.size_y / 2, corner_radius)
+    sx = pad.size_x
+    sy = pad.size_y
+    hx = sx * 0.5
+    hy = sy * 0.5
+    sh = pad.shape
+    if sh == 'circle' or sh == 'oval':
+        # Match min(sx, sy) / 2 including NaN operand order (b < a ? b : a)
+        cr = (sy if sy < sx else sx) * 0.5
+    elif sh == 'roundrect':
+        cr = pad.roundrect_rratio * (sy if sy < sx else sx)
+    else:
+        cr = 0.0
+
+    cx = pad.global_x
+    cy = pad.global_y
+    rot = pad.rect_rotation
+    if rot:
+        # Preserve exact _into_pad_frame + point_to_rect_distance rounding order
+        rad = math.radians(rot)
+        c = math.cos(rad)
+        s = math.sin(rad)
+        dx0 = px - cx
+        dy0 = py - cy
+        rx = cx + dx0 * c + dy0 * s
+        ry = cy - dx0 * s + dy0 * c
+        rel_x = abs(rx - cx)
+        rel_y = abs(ry - cy)
+    else:
+        rel_x = abs(px - cx)
+        rel_y = abs(py - cy)
+
+    if cr > 0.0:
+        ihx = hx - cr
+        ihy = hy - cr
+        if rel_x > ihx and rel_y > ihy:
+            dx = rel_x - ihx
+            dy = rel_y - ihy
+            d = math.sqrt(dx * dx + dy * dy) - cr
+            return d if d > 0.0 else 0.0
+
+    # Match max(0, rel - half) including NaN -> 0.0
+    dx = rel_x - hx
+    dx = dx if dx > 0.0 else 0.0
+    dy = rel_y - hy
+    dy = dy if dy > 0.0 else 0.0
+    return math.sqrt(dx * dx + dy * dy)
 
 
 def _pad_perimeter_points(pad: Pad, n_per_side: int = 8) -> List[Tuple[float, float]]:
