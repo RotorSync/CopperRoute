@@ -4088,6 +4088,7 @@ Examples:
     # KiCad's REAL fill produces can survive every model-based pass (castor
     # +3.3VA bare island, lumenpnp U5 pocket). Ask kicad-cli for the exact
     # missing links on the processed nets and route precisely those.
+    _orc = None
     if (not args.dry_run and not args.no_kicad_recheck and args.output_file):
         from kicad_oracle import oracle_reconnect
         from routing_config import GridRouteConfig
@@ -4229,6 +4230,10 @@ Examples:
         "min_clearance_used": _cl.effective(args.clearance),
         "plane_nets": _plane_nets,
     }
+    if isinstance(_orc, dict) and _orc.get("kicad_drc_unconnected") is not None:
+        _summary["kicad_drc_unconnected"] = int(_orc["kicad_drc_unconnected"])
+        _summary["kicad_drc_unconnected_by_net"] = dict(
+            _orc.get("kicad_drc_unconnected_by_net") or {})
     if LAST_RIPPED_RECONNECT is not None:
         _summary["ripped_reconnect"] = LAST_RIPPED_RECONNECT
     if LAST_FORCED_VIA_REMOVED:
@@ -4321,8 +4326,8 @@ Examples:
           flush=True)
 
     if _open or _summary.get("failed"):
-        print(f"{RED}PLANE PADS LEFT UNCONNECTED ({len(_open)}) on the written "
-              f"board: {', '.join(_open[:20])}"
+        print(f"{RED}PLANE PADS LEFT UNCONNECTED ({len(_open)} pad(s) by internal fill model) "
+              f"on the written board: {', '.join(_open[:20])}"
               f"{f' (+{len(_open) - 20} more)' if len(_open) > 20 else ''}"
               f"{RESET}")
         try:
@@ -4337,6 +4342,13 @@ Examples:
         print(f"{YELLOW}Plane completion NOT graded "
               f"({_summary.get('completion_error')}); verify with "
               f"check_connected.py before reading this run as clean.{RESET}")
+    if _summary.get("kicad_drc_unconnected") is not None and (
+            _summary["kicad_drc_unconnected"] > 0 or _open or _summary.get("failed")):
+        _kd_tot = _summary["kicad_drc_unconnected"]
+        _kd_map = _summary.get("kicad_drc_unconnected_by_net") or {}
+        _kd_br = ", ".join(f"{k}: {v}" for k, v in _kd_map.items())
+        _kd_s = f" ({_kd_br})" if _kd_br else ""
+        print(f"  KiCad DRC plane unconnected items: {_kd_tot}{_kd_s}")
 
     if LAST_RIPPED_STILL_OPEN:
         print(f"{RED}RIP CASUALTIES SHIP OPEN ({len(LAST_RIPPED_STILL_OPEN)}): "

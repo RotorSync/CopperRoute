@@ -6570,6 +6570,141 @@ impl GridObstacleMap {
         self.mutation_rev = self.mutation_rev.wrapping_add(1);
     }
 
+    /// Wave 42A: Stamp `(S, 3)` int32 vertical spans `[gx, y_lo, y_hi]` onto a single
+    /// routing layer without allocating an `(S, 4)` array or `(K, 3)` pair array.
+    pub fn add_blocked_cell_spans_layer_batch(
+        &mut self,
+        py: Python<'_>,
+        layer: usize,
+        spans: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let Some(ro) = as_aligned_c_i32_2d(py, spans, "add_blocked_cell_spans_layer_batch", 3)? else {
+            return Ok(());
+        };
+        if layer >= self.num_layers {
+            self.mutation_rev = self.mutation_rev.wrapping_add(1);
+            return Ok(());
+        }
+        let sl = ro.as_slice().map_err(|_| {
+            PyValueError::new_err("add_blocked_cell_spans_layer_batch: expected contiguous int32 spans")
+        })?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for c in sl.chunks_exact(3) {
+            let gx = c[0];
+            let lo = c[1];
+            let hi = c[2];
+            if hi < lo {
+                continue;
+            }
+            if gx < min_x { min_x = gx; }
+            if gx > max_x { max_x = gx; }
+            if lo < min_y { min_y = lo; }
+            if hi > max_y { max_y = hi; }
+        }
+        if min_x <= max_x {
+            self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+            let bm = &mut self.blocked_bitmap;
+            let rc = &mut self.blocked_cells[layer];
+            for c in sl.chunks_exact(3) {
+                let gx = c[0];
+                let lo = c[1];
+                let hi = c[2];
+                if hi >= lo {
+                    rc.add_span_notify(gx, lo, hi, |gy| {
+                        bm.set_fast(gx, gy, layer);
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Wave 42A: Bit-exact direct Rust span stamper for polygon board-edge obstacles
+    /// (both via maps `layer=None` and single-layer track maps `layer=Some(l)`), with
+    /// optional local-window parent fence bits (`fence_mask`: bit0=left, bit1=top/min_y,
+    /// bit2=right, bit3=bottom/max_y). Eliminates full-window NumPy meshgrids, pair
+    /// array allocations, and ray-casting on interior pad-tap windows.
+    #[pyo3(signature = (rings, gmin_x, gmin_y, gmax_x, gmax_y, grid_margin, grid_step, edge_clearance, tie_eps, layer=None, fence_expand=0, fence_mask=0))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_blocked_border_polygon_direct(
+        &mut self,
+        rings: Vec<Vec<(f64, f64)>>,
+        gmin_x: i32,
+        gmin_y: i32,
+        gmax_x: i32,
+        gmax_y: i32,
+        grid_margin: i32,
+        grid_step: f64,
+        edge_clearance: f64,
+        tie_eps: f64,
+        layer: Option<usize>,
+        fence_expand: i32,
+        fence_mask: u8,
+    ) -> PyResult<()> {
+        let spans = compute_board_edge_spans_core(
+            &rings,
+            gmin_x,
+            gmin_y,
+            gmax_x,
+            gmax_y,
+            grid_margin,
+            grid_step,
+            edge_clearance,
+            tie_eps,
+            fence_expand,
+            fence_mask,
+        )
+        .map_err(|msg| {
+            if msg.starts_with("MEMORY_LIMIT:") {
+                pyo3::exceptions::PyMemoryError::new_err(msg)
+            } else {
+                PyValueError::new_err(msg)
+            }
+        })?;
+        self.mutation_rev = self.mutation_rev.wrapping_add(1);
+        if spans.is_empty() {
+            return Ok(());
+        }
+        match layer {
+            None => {
+                let target = &mut self.blocked_vias;
+                for (gx, lo, hi) in spans {
+                    target.add_span(gx, lo, hi);
+                }
+            }
+            Some(l) => {
+                if l >= self.num_layers {
+                    return Ok(());
+                }
+                let mut min_x = i32::MAX;
+                let mut min_y = i32::MAX;
+                let mut max_x = i32::MIN;
+                let mut max_y = i32::MIN;
+                for &(gx, lo, hi) in &spans {
+                    if gx < min_x { min_x = gx; }
+                    if gx > max_x { max_x = gx; }
+                    if lo < min_y { min_y = lo; }
+                    if hi > max_y { max_y = hi; }
+                }
+                if min_x <= max_x {
+                    self.blocked_bitmap.ensure_bounds(min_x, min_y, max_x, max_y);
+                    let bm = &mut self.blocked_bitmap;
+                    let rc = &mut self.blocked_cells[l];
+                    for (gx, lo, hi) in spans {
+                        rc.add_span_notify(gx, lo, hi, |gy| {
+                            bm.set_fast(gx, gy, l);
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// #422: Add a single PERMANENT (static) blocked cell (bitmap only, no
     /// refcount entry). Mirrors add_blocked_cell for board geometry.
     pub fn add_static_blocked_cell(&mut self, gx: i32, gy: i32, layer: usize) {
@@ -14161,6 +14296,287 @@ pub fn board_edge_blocked_cells_rs<'py>(
         }
     }
     let arr = numpy::ndarray::Array2::from_shape_vec((count, 2), flat)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(arr.into_pyarray(py))
+}
+
+/// Wave 42A: Compute vertical spans `(gx, y_lo, y_hi)` for a polygon board-edge
+/// obstacle box with optional local-window fence bits (`fence_mask`: bit0=left,
+/// bit1=min_y, bit2=right, bit3=max_y). Includes an O(1) interior/exterior fast
+/// path when no ring edge's clearance-expanded bbox intersects the window box.
+#[allow(clippy::too_many_arguments)]
+fn compute_board_edge_spans_core(
+    rings: &[Vec<(f64, f64)>],
+    gmin_x: i32,
+    gmin_y: i32,
+    gmax_x: i32,
+    gmax_y: i32,
+    grid_margin: i32,
+    grid_step: f64,
+    edge_clearance: f64,
+    tie_eps: f64,
+    fence_expand: i32,
+    fence_mask: u8,
+) -> Result<Vec<(i32, i32, i32)>, &'static str> {
+    if !(grid_step.is_finite() && grid_step > 0.0 && edge_clearance.is_finite() && tie_eps.is_finite()) {
+        return Err("board_edge_cell_mask_rs: non-finite scalar parameter");
+    }
+    if grid_margin < 0 {
+        return Err("board_edge_cell_mask_rs: negative grid_margin");
+    }
+    let inv_step = 1.0 / grid_step;
+    if !inv_step.is_finite() {
+        return Err("board_edge_cell_mask_rs: inv_step overflow");
+    }
+    let gx_lo = gmin_x.checked_sub(grid_margin).ok_or("board_edge_cell_mask_rs: gx_lo overflow")?;
+    let gx_hi = gmax_x.checked_add(grid_margin).ok_or("board_edge_cell_mask_rs: gx_hi overflow")?;
+    let gy_lo = gmin_y.checked_sub(grid_margin).ok_or("board_edge_cell_mask_rs: gy_lo overflow")?;
+    let gy_hi = gmax_y.checked_add(grid_margin).ok_or("board_edge_cell_mask_rs: gy_hi overflow")?;
+    if gx_hi < gx_lo || gy_hi < gy_lo {
+        return Ok(Vec::new());
+    }
+    let nx = (gx_hi as i64 - gx_lo as i64 + 1) as usize;
+    let ny = (gy_hi as i64 - gy_lo as i64 + 1) as usize;
+    let total = nx.checked_mul(ny).ok_or("board_edge_cell_mask_rs: cell count overflow")?;
+    if total > 100_000_000 {
+        return Err("MEMORY_LIMIT: board_edge_cell_mask_rs: cell count exceeds limit");
+    }
+
+    // Validate all vertices and check whether ANY ring edge's clearance-expanded
+    // bbox intersects the window's coordinate box.
+    let box_x0 = (gx_lo as f64) * grid_step;
+    let box_x1 = (gx_hi as f64) * grid_step;
+    let box_y0 = (gy_lo as f64) * grid_step;
+    let box_y1 = (gy_hi as f64) * grid_step;
+    let thr = edge_clearance - tie_eps;
+    let coord_scale = box_x0.abs().max(box_x1.abs()).max(box_y0.abs()).max(box_y1.abs()).max(1.0);
+    let thr_pad = thr.max(0.0) + 1e-6 * coord_scale;
+
+    let mut any_edge_near = coord_scale > 1e7;
+    let mut ring_edges_list: Vec<Vec<PolyEdge2D>> = Vec::with_capacity(rings.len());
+    for ring in rings {
+        if ring.len() < 3 {
+            continue;
+        }
+        for &(x, y) in ring {
+            if !(x.is_finite() && y.is_finite()) {
+                return Err("board_edge_cell_mask_rs: non-finite outline vertex");
+            }
+            if x.abs() > 1e7 || y.abs() > 1e7 {
+                any_edge_near = true;
+            }
+        }
+        let edges = build_poly_edges(ring);
+        if !any_edge_near {
+            for e in &edges {
+                if e.max_x + thr_pad >= box_x0
+                    && e.min_x - thr_pad <= box_x1
+                    && e.max_y + thr_pad >= box_y0
+                    && e.min_y - thr_pad <= box_y1
+                {
+                    any_edge_near = true;
+                    break;
+                }
+            }
+        }
+        ring_edges_list.push(edges);
+    }
+
+    let fm = fence_mask & 0x0F;
+    if !any_edge_near {
+        // Every cell in the window has identical inside/outside parity and is
+        // strictly beyond `thr` from every ring edge. Evaluate exact ray-cast
+        // parity at (box_x0, box_y0) once.
+        let mut inside_any = false;
+        for edges in &ring_edges_list {
+            let mut crossings = 0usize;
+            for e in edges {
+                if e.dy != 0.0 && ((e.y1 > box_y0) != (e.y2 > box_y0)) {
+                    let xi = e.dx * (box_y0 - e.y1) / e.dy + e.x1;
+                    if xi > box_x0 {
+                        crossings += 1;
+                    }
+                }
+            }
+            if (crossings & 1) == 1 {
+                inside_any = true;
+                break;
+            }
+        }
+        if !inside_any {
+            // Whole window outside polygon -> every column [gy_lo..=gy_hi] blocked.
+            let mut spans = Vec::with_capacity(nx);
+            for gx in gx_lo..=gx_hi {
+                spans.push((gx, gy_lo, gy_hi));
+            }
+            return Ok(spans);
+        }
+        if fm == 0 {
+            // Whole window strictly inside polygon and no parent fence -> zero cells blocked!
+            return Ok(Vec::new());
+        }
+        // Whole window strictly inside polygon: emit ONLY the active parent fence strips.
+        let fe = fence_expand as i64;
+        let x_left_hi = if (fm & 1) != 0 {
+            ((gmin_x as i64) + fe - 1).min(gx_hi as i64)
+        } else {
+            (gx_lo as i64) - 1
+        };
+        let x_right_lo = if (fm & 4) != 0 {
+            ((gmax_x as i64) - fe + 1).max(gx_lo as i64)
+        } else {
+            (gx_hi as i64) + 1
+        };
+        let y_min_hi = if (fm & 2) != 0 {
+            ((gmin_y as i64) + fe - 1).min(gy_hi as i64)
+        } else {
+            (gy_lo as i64) - 1
+        };
+        let y_max_lo = if (fm & 8) != 0 {
+            ((gmax_y as i64) - fe + 1).max(gy_lo as i64)
+        } else {
+            (gy_hi as i64) + 1
+        };
+        let full_y = y_min_hi >= y_max_lo - 1;
+        let mut spans = Vec::with_capacity(nx);
+        for gx_i64 in (gx_lo as i64)..=(gx_hi as i64) {
+            let gx = gx_i64 as i32;
+            if gx_i64 <= x_left_hi || gx_i64 >= x_right_lo || full_y {
+                spans.push((gx, gy_lo, gy_hi));
+            } else {
+                if y_min_hi >= (gy_lo as i64) {
+                    spans.push((gx, gy_lo, y_min_hi as i32));
+                }
+                if y_max_lo <= (gy_hi as i64) {
+                    spans.push((gx, y_max_lo as i32, gy_hi));
+                }
+            }
+        }
+        return Ok(spans);
+    }
+
+    // General path: outline edges cross or graze the window.
+    let mut all_edges: Vec<PolyEdge2D> = Vec::new();
+    let mut inside = vec![false; total];
+    for edges in ring_edges_list {
+        or_ring_inside_mask(&edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, &mut inside);
+        all_edges.extend(edges);
+    }
+    for b in &mut inside {
+        *b = !*b;
+    }
+    let mut mask = inside;
+    if thr > 0.0 && !all_edges.is_empty() {
+        stamp_edges_band_mask(&all_edges, gx_lo, gy_lo, nx, ny, grid_step, inv_step, thr, &mut mask);
+    }
+    if fm != 0 {
+        let fe = fence_expand as i64;
+        let x_left_hi = if (fm & 1) != 0 { ((gmin_x as i64) + fe - 1).min(gx_hi as i64) } else { (gx_lo as i64) - 1 };
+        let x_right_lo = if (fm & 4) != 0 { ((gmax_x as i64) - fe + 1).max(gx_lo as i64) } else { (gx_hi as i64) + 1 };
+        let y_min_hi = if (fm & 2) != 0 { ((gmin_y as i64) + fe - 1).min(gy_hi as i64) } else { (gy_lo as i64) - 1 };
+        let y_max_lo = if (fm & 8) != 0 { ((gmax_y as i64) - fe + 1).max(gy_lo as i64) } else { (gy_hi as i64) + 1 };
+        let c_left_end = if x_left_hi >= (gx_lo as i64) { ((x_left_hi - gx_lo as i64 + 1) as usize).min(nx) } else { 0 };
+        let c_right_start = if x_right_lo <= (gx_hi as i64) { ((x_right_lo - gx_lo as i64) as usize).min(nx) } else { nx };
+        for row in 0..ny {
+            let gy_i64 = (gy_lo as i64) + (row as i64);
+            let row_sl = &mut mask[row * nx..(row + 1) * nx];
+            if gy_i64 <= y_min_hi || gy_i64 >= y_max_lo {
+                row_sl.fill(true);
+            } else {
+                if c_left_end > 0 {
+                    row_sl[..c_left_end].fill(true);
+                }
+                if c_right_start < nx {
+                    row_sl[c_right_start..].fill(true);
+                }
+            }
+        }
+    }
+
+    // Extract contiguous vertical spans `(gx, y_lo, y_hi)` in cache-friendly 64-col strips.
+    // Use row-index sentinel `usize::MAX` so `gy_lo == i32::MIN` is handled exactly (F5).
+    let mut spans: Vec<(i32, i32, i32)> = Vec::with_capacity(nx * 2);
+    let mut run_start = [usize::MAX; 64];
+    let mut col0 = 0usize;
+    while col0 < nx {
+        let strip_w = (nx - col0).min(64);
+        run_start[..strip_w].fill(usize::MAX);
+        for row in 0..ny {
+            let base = row * nx + col0;
+            for k in 0..strip_w {
+                let b = mask[base + k];
+                let rs = run_start[k];
+                if b {
+                    if rs == usize::MAX {
+                        run_start[k] = row;
+                    }
+                } else if rs != usize::MAX {
+                    let y_lo = (gy_lo as i64 + rs as i64) as i32;
+                    let y_hi = (gy_lo as i64 + (row - 1) as i64) as i32;
+                    spans.push(((gx_lo as i64 + (col0 + k) as i64) as i32, y_lo, y_hi));
+                    run_start[k] = usize::MAX;
+                }
+            }
+        }
+        for k in 0..strip_w {
+            let rs = run_start[k];
+            if rs != usize::MAX {
+                let y_lo = (gy_lo as i64 + rs as i64) as i32;
+                spans.push(((gx_lo as i64 + (col0 + k) as i64) as i32, y_lo, gy_hi));
+            }
+        }
+        col0 += strip_w;
+    }
+    Ok(spans)
+}
+
+/// Wave 42A: Bit-exact Rust helper returning `(S, 3) int32` vertical spans `[gx, y_lo, y_hi]`
+/// for caching full-board polygon outlines (compact spans instead of `(K, 2)` pairs).
+#[pyfunction]
+#[pyo3(signature = (rings, gmin_x, gmin_y, gmax_x, gmax_y, grid_margin, grid_step, edge_clearance, tie_eps, fence_expand=0, fence_mask=0))]
+#[allow(clippy::too_many_arguments)]
+pub fn board_edge_blocked_spans_rs<'py>(
+    py: Python<'py>,
+    rings: Vec<Vec<(f64, f64)>>,
+    gmin_x: i32,
+    gmin_y: i32,
+    gmax_x: i32,
+    gmax_y: i32,
+    grid_margin: i32,
+    grid_step: f64,
+    edge_clearance: f64,
+    tie_eps: f64,
+    fence_expand: i32,
+    fence_mask: u8,
+) -> PyResult<Bound<'py, PyArray2<i32>>> {
+    let spans = compute_board_edge_spans_core(
+        &rings,
+        gmin_x,
+        gmin_y,
+        gmax_x,
+        gmax_y,
+        grid_margin,
+        grid_step,
+        edge_clearance,
+        tie_eps,
+        fence_expand,
+        fence_mask,
+    )
+    .map_err(|msg| {
+        if msg.starts_with("MEMORY_LIMIT:") {
+            pyo3::exceptions::PyMemoryError::new_err(msg)
+        } else {
+            PyValueError::new_err(msg)
+        }
+    })?;
+    let m = spans.len();
+    let mut flat = Vec::with_capacity(m * 3);
+    for (gx, lo, hi) in spans {
+        flat.push(gx);
+        flat.push(lo);
+        flat.push(hi);
+    }
+    let arr = numpy::ndarray::Array2::from_shape_vec((m, 3), flat)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }

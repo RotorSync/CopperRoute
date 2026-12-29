@@ -189,20 +189,26 @@ class TestIssue24RustPolygonKernels(unittest.TestCase):
         pcb_py = PCBData(
             board_info=bi, nets={}, footprints={}, vias=[], segments=[], pads_by_net={}
         )
-        orig_c, orig_m, orig_b = (
+        orig_c, orig_m, orig_b, orig_s, orig_p = (
             pob._rasterize_cutout_cells_rs,
             pob._board_edge_cell_mask_rs,
             pob._board_edge_blocked_cells_rs,
+            pob._board_edge_blocked_spans_rs,
+            pob._points_to_vertical_spans_rs,
         )
         try:
             pob._rasterize_cutout_cells_rs = None
             pob._board_edge_cell_mask_rs = None
             pob._board_edge_blocked_cells_rs = None
+            pob._board_edge_blocked_spans_rs = None
+            pob._points_to_vertical_spans_rs = None
             pob._add_board_edge_via_obstacles(obs_py, pcb_py, cfg)
         finally:
             pob._rasterize_cutout_cells_rs = orig_c
             pob._board_edge_cell_mask_rs = orig_m
             pob._board_edge_blocked_cells_rs = orig_b
+            pob._board_edge_blocked_spans_rs = orig_s
+            pob._points_to_vertical_spans_rs = orig_p
 
         for gx in range(-10, 71):
             for gy in range(-10, 71):

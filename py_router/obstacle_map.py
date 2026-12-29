@@ -5919,7 +5919,7 @@ def _per_net_rung_geometry(obstacles, config) -> List[Tuple[int, float, float]]:
     # via_rungs sorts every net_via_sizes entry; the raw adds ask once per net
     # per stamp, so keep the answer on the config, keyed by what it reads.
     _nvs = getattr(config, 'net_via_sizes', None) or {}
-    _key = (run, id(_nvs), len(_nvs))
+    _key = (run, tuple(_nvs.items()))
     _memo = config.__dict__.get('_rung_layout_memo')
     if _memo is not None and _memo[0] == _key:
         per = _memo[1]

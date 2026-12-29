@@ -43,6 +43,14 @@ except ImportError:
     _rasterize_cutout_cells_rs = None
     _board_edge_cell_mask_rs = None
     _board_edge_blocked_cells_rs = None
+try:
+    from grid_router import board_edge_blocked_spans_rs as _board_edge_blocked_spans_rs
+except Exception:
+    _board_edge_blocked_spans_rs = None
+try:
+    from grid_router import points_to_vertical_spans as _points_to_vertical_spans_rs
+except Exception:
+    _points_to_vertical_spans_rs = None
 
 
 def _precompute_circle_offsets(radius_sq: float) -> np.ndarray:
@@ -958,6 +966,79 @@ _EDGE_MASK_CACHE_MAX = 8       # masks (window grids shared separately)
 _EDGE_GRID_CACHE_MAX = 2       # (gx_flat, gy_flat) meshgrids per window
 _CUTOUT_CACHE_MAX = 512        # small per-cutout window entries
 _CUTOUT_CACHE_MAX_BYTES = 128 * 1024 * 1024
+# Wave 42A: Immutable-keyed bounded global read-only span caches shared across
+# ephemeral `make_local_window` PCBData copies (eliminates per-window re-rasterization
+# of static board outlines and cutouts across 1,000+ pad-tap windows).
+_GLOBAL_EDGE_SPANS_LRU: Dict = {}
+_GLOBAL_EDGE_SPANS_MAX = 32
+_GLOBAL_EDGE_SPANS_MAX_BYTES = 16 * 1024 * 1024
+_GLOBAL_CUTOUT_SPANS_LRU: Dict = {}
+_GLOBAL_CUTOUT_SPANS_MAX = 64
+_GLOBAL_CUTOUT_SPANS_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _bounded_span_lru_put(cache: dict, key, arr, max_entries: int, max_bytes: int):
+    if arr is not None:
+        arr.setflags(write=False)
+        if arr.nbytes > max_bytes:
+            return
+    _lru_put(cache, key, (arr,), max_entries)
+    total = sum(v[0].nbytes for v in cache.values() if v[0] is not None)
+    while total > max_bytes and cache:
+        old_k = next(iter(cache))
+        old_v = cache.pop(old_k)
+        if old_v[0] is not None:
+            total -= old_v[0].nbytes
+
+
+def _rasterize_cutout_spans_cached(pcb_data, cutout_idx: int, cutout, coord: GridCoord,
+                                   clearance: float, band_only: bool = False,
+                                   clip_bounds=None):
+    """Wave 42A: Immutable-keyed vertical-span twin of `_rasterize_cutout_cached`.
+    Computes exact un-rounded geometry directly (never delegating to the rounded
+    per-PCB cache) and returns read-only `(S, 3)` int32 `[gx, y_lo, y_hi]` spans."""
+    if _points_to_vertical_spans_rs is None or len(cutout) < 3:
+        return None
+    try:
+        poly_exact = tuple((float(pt[0]), float(pt[1])) for pt in cutout)
+        cb_exact = (
+            tuple(float(b) for b in clip_bounds)
+            if clip_bounds is not None else None
+        )
+        key = (poly_exact, float(coord.grid_step), float(clearance), float(GRID_TIE_EPS),
+               bool(band_only), cb_exact)
+    except (TypeError, ValueError):
+        return None
+    hit = _lru_get(_GLOBAL_CUTOUT_SPANS_LRU, key)
+    if hit is not None:
+        return hit[0]
+    cells = None
+    _rs_ok = False
+    if _rasterize_cutout_cells_rs is not None:
+        try:
+            cells = _rasterize_cutout_cells_rs(
+                list(poly_exact), float(coord.grid_step), float(clearance),
+                float(GRID_TIE_EPS), bool(band_only), cb_exact,
+            )
+            _rs_ok = True
+        except (ValueError, TypeError, OverflowError):
+            _rs_ok = False
+    if not _rs_ok:
+        c_gx_lo, c_gy_lo, c_nx, c_ny, c_inside, c_edge = _rasterize_polygon_box(
+            cutout, coord, clearance, clip_bounds=clip_bounds)
+        if c_inside is not None:
+            _clr = clearance - GRID_TIE_EPS
+            cmask = (c_edge < _clr) if band_only else (c_inside | (c_edge < _clr))
+            cgx, cgy = _box_masked_cells(c_gx_lo, c_gy_lo, c_nx, cmask)
+            cells = np.column_stack([cgx, cgy])
+    if cells is None or len(cells) == 0:
+        spans = np.empty((0, 3), dtype=np.int32)
+    else:
+        spans = _points_to_vertical_spans_rs(np.ascontiguousarray(cells, dtype=np.int32))
+    _bounded_span_lru_put(
+        _GLOBAL_CUTOUT_SPANS_LRU, key, spans,
+        _GLOBAL_CUTOUT_SPANS_MAX, _GLOBAL_CUTOUT_SPANS_MAX_BYTES)
+    return spans
 
 
 def _lru_get(cache, key):
@@ -1240,32 +1321,51 @@ def _add_board_edge_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
                         and not _is_rectangular_outline(single, board_bounds)))
 
     if use_polygon:
-        # Polygon board: rasterize the outline bbox + margin in one shot. Every
-        # cell outside the board (ray-cast) is blocked, plus inside cells within the
-        # via edge clearance. Use Rust direct (K, 2) blocked-cells cache when available
-        # to avoid building full-board meshgrids on every via-map build (#24).
+        # Wave 42A: Direct Rust span-fill (O(1) on interior local windows; cached
+        # compact (S, 3) vertical spans on full-board outlines). Zero meshgrids.
         _vcells_done = False
-        if _board_edge_blocked_cells_rs is not None and board_outline:
+        _parent_v = getattr(pcb_data.board_info, 'parent_board_bounds', None)
+        if board_outline and (
+                hasattr(obstacles, 'add_blocked_border_polygon_direct')
+                or _board_edge_blocked_spans_rs is not None):
             try:
-                _rings_f, _ol_fp = _normalize_outline_rings(board_outline)
+                _rings_f, _ = _normalize_outline_rings(board_outline)
                 if _rings_f is not None:
-                    _ec_cache = getattr(pcb_data, '_edge_via_cells_cache', None)
-                    if _ec_cache is None:
-                        _ec_cache = {}
-                        pcb_data._edge_via_cells_cache = _ec_cache
-                    _ec_key = (_ol_fp, round(coord.grid_step, 9), gmin_x, gmin_y, gmax_x, gmax_y,
-                               grid_margin, round(via_edge_clearance, 9))
-                    _vcells = _lru_get(_ec_cache, _ec_key)
-                    if _vcells is None:
-                        _vcells = _board_edge_blocked_cells_rs(
+                    if _parent_v is not None and hasattr(obstacles, 'add_blocked_border_polygon_direct'):
+                        obstacles.add_blocked_border_polygon_direct(
                             _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
                             int(grid_margin), float(coord.grid_step), float(via_edge_clearance),
-                            float(GRID_TIE_EPS),
+                            float(GRID_TIE_EPS), None, 0, 0,
                         )
-                        _lru_put(_ec_cache, _ec_key, _vcells, _EDGE_MASK_CACHE_MAX)
-                    if len(_vcells):
-                        obstacles.add_blocked_vias_batch(_vcells)
-                    _vcells_done = True
+                        _vcells_done = True
+                    elif _board_edge_blocked_spans_rs is not None and hasattr(obstacles, 'add_blocked_via_spans_batch'):
+                        _rings_key = tuple(tuple(r) for r in _rings_f)
+                        _sp_key = (_rings_key, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                                   int(grid_margin), float(coord.grid_step), float(via_edge_clearance),
+                                   float(GRID_TIE_EPS), 0, 0)
+                        _hit = _lru_get(_GLOBAL_EDGE_SPANS_LRU, _sp_key)
+                        if _hit is None:
+                            _vspans = _board_edge_blocked_spans_rs(
+                                _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                                int(grid_margin), float(coord.grid_step), float(via_edge_clearance),
+                                float(GRID_TIE_EPS), 0, 0,
+                            )
+                            _bounded_span_lru_put(
+                                _GLOBAL_EDGE_SPANS_LRU, _sp_key, _vspans,
+                                _GLOBAL_EDGE_SPANS_MAX, _GLOBAL_EDGE_SPANS_MAX_BYTES)
+                        else:
+                            _vspans = _hit[0]
+                        _ec_cache = getattr(pcb_data, '_edge_via_cells_cache', None)
+                        if _ec_cache is None:
+                            _ec_cache = {}
+                            try:
+                                pcb_data._edge_via_cells_cache = _ec_cache
+                            except Exception:
+                                pass
+                        _lru_put(_ec_cache, _sp_key, _vspans, _EDGE_MASK_CACHE_MAX)
+                        if len(_vspans):
+                            obstacles.add_blocked_via_spans_batch(_vspans)
+                        _vcells_done = True
             except (ValueError, TypeError, OverflowError, IndexError):
                 _vcells_done = False
         if not _vcells_done:
@@ -1288,25 +1388,40 @@ def _add_board_edge_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
             if mask.any():
                 obstacles.add_blocked_vias_batch(np.column_stack([gx_flat[mask], gy_flat[mask]]))
 
-    # Block vias inside board cutouts
+    # Block vias inside board cutouts (Wave 42A: global span LRU + span-batch stamp)
+    _has_vspans_api = hasattr(obstacles, 'add_blocked_via_spans_batch')
     for _ci, cutout in enumerate(pcb_data.board_info.board_cutouts):
         if len(cutout) < 3:
             continue
-        _cells = _rasterize_cutout_cached(
-            pcb_data, _ci, cutout, coord, via_edge_clearance)
-        if _cells is not None and len(_cells):
-            obstacles.add_blocked_vias_batch(_cells)
+        _sp = (_rasterize_cutout_spans_cached(pcb_data, _ci, cutout, coord, via_edge_clearance)
+               if _has_vspans_api else None)
+        if _sp is not None:
+            if len(_sp):
+                obstacles.add_blocked_via_spans_batch(_sp)
+        else:
+            _cells = _rasterize_cutout_cached(
+                pcb_data, _ci, cutout, coord, via_edge_clearance)
+            if _cells is not None and len(_cells):
+                obstacles.add_blocked_vias_batch(_cells)
 
     # Milled inner contours (#505): band only -- a mill line, not an opening.
     for _ei, _ec in enumerate(getattr(pcb_data.board_info,
                                       'board_edge_contours', None) or []):
         if len(_ec) < 3:
             continue
-        _cells = _rasterize_cutout_cached(
-            pcb_data, _ei, _ec, coord, via_edge_clearance, band_only=True,
-            clip_bounds=pcb_data.board_info.board_bounds)
-        if _cells is not None and len(_cells):
-            obstacles.add_blocked_vias_batch(_cells)
+        _sp = (_rasterize_cutout_spans_cached(
+                   pcb_data, _ei, _ec, coord, via_edge_clearance, band_only=True,
+                   clip_bounds=pcb_data.board_info.board_bounds)
+               if _has_vspans_api else None)
+        if _sp is not None:
+            if len(_sp):
+                obstacles.add_blocked_via_spans_batch(_sp)
+        else:
+            _cells = _rasterize_cutout_cached(
+                pcb_data, _ei, _ec, coord, via_edge_clearance, band_only=True,
+                clip_bounds=pcb_data.board_info.board_bounds)
+            if _cells is not None and len(_cells):
+                obstacles.add_blocked_vias_batch(_cells)
 
 
 def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,
@@ -1349,33 +1464,74 @@ def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                         and not _is_rectangular_outline(single, board_bounds)))
 
     if use_polygon:
-        # Polygon board: rasterize the outline bbox + margin once and block (on this
-        # one layer) every cell outside the board plus inside cells within the track
-        # edge clearance. Mirrors obstacle_map._add_polygon_edge_obstacles (issue #81).
-        gx_flat, gy_flat, cell_mask = _board_edge_cell_mask_cached(
-            pcb_data, coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
-            grid_margin, track_edge_clearance)
-        # A make_local_window copy keeps a polygonal board's outline, which
-        # blocks only what lies outside the BOARD: a window side inside the
-        # board stays open, and past this band the map holds nothing at all,
-        # so a trace search walks out of the window into copper the window
-        # never loaded (a rescue tap's via->pad trace crossed a foreign track
-        # that way). Fence every such side with the rectangular branch's band;
-        # a side the window shares with the board's own bounds is the
-        # outline's. The cached mask is shared, so it is never edited in place.
+        # Wave 42A: Direct Rust span-fill (O(1) on interior local windows; cached
+        # compact (S, 3) vertical spans on full-board outlines). Zero meshgrids,
+        # zero (K, 3) pair arrays. Eliminates 165s / 16.2% hotspot in repair_planes.
         parent = getattr(pcb_data.board_info, 'parent_board_bounds', None)
+        _fmask = 0
         if parent:
-            fence = np.zeros_like(cell_mask)
             if min_x > parent[0]:
-                fence |= gx_flat < gmin_x + track_expand
+                _fmask |= 1
             if min_y > parent[1]:
-                fence |= gy_flat < gmin_y + track_expand
+                _fmask |= 2
             if max_x < parent[2]:
-                fence |= gx_flat > gmax_x - track_expand
+                _fmask |= 4
             if max_y < parent[3]:
-                fence |= gy_flat > gmax_y - track_expand
-            cell_mask = cell_mask | fence
-        _block_cells_on_layers(obstacles, gx_flat, gy_flat, cell_mask, [layer_idx])
+                _fmask |= 8
+        _tcells_done = False
+        if board_outline and layer_idx >= 0 and (
+                hasattr(obstacles, 'add_blocked_border_polygon_direct')
+                or (_board_edge_blocked_spans_rs is not None
+                    and hasattr(obstacles, 'add_blocked_cell_spans_layer_batch'))):
+            try:
+                _rings_f, _ = _normalize_outline_rings(board_outline)
+                if _rings_f is not None:
+                    if parent is not None and hasattr(obstacles, 'add_blocked_border_polygon_direct'):
+                        obstacles.add_blocked_border_polygon_direct(
+                            _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                            int(grid_margin), float(coord.grid_step), float(track_edge_clearance),
+                            float(GRID_TIE_EPS), int(layer_idx), int(track_expand), int(_fmask),
+                        )
+                        _tcells_done = True
+                    elif (_board_edge_blocked_spans_rs is not None
+                          and hasattr(obstacles, 'add_blocked_cell_spans_layer_batch')):
+                        _rings_key = tuple(tuple(r) for r in _rings_f)
+                        _sp_key = (_rings_key, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                                   int(grid_margin), float(coord.grid_step), float(track_edge_clearance),
+                                   float(GRID_TIE_EPS), int(track_expand), int(_fmask))
+                        _hit = _lru_get(_GLOBAL_EDGE_SPANS_LRU, _sp_key)
+                        if _hit is None:
+                            _tspans = _board_edge_blocked_spans_rs(
+                                _rings_f, int(gmin_x), int(gmin_y), int(gmax_x), int(gmax_y),
+                                int(grid_margin), float(coord.grid_step), float(track_edge_clearance),
+                                float(GRID_TIE_EPS), int(track_expand), int(_fmask),
+                            )
+                            _bounded_span_lru_put(
+                                _GLOBAL_EDGE_SPANS_LRU, _sp_key, _tspans,
+                                _GLOBAL_EDGE_SPANS_MAX, _GLOBAL_EDGE_SPANS_MAX_BYTES)
+                        else:
+                            _tspans = _hit[0]
+                        if len(_tspans):
+                            obstacles.add_blocked_cell_spans_layer_batch(int(layer_idx), _tspans)
+                        _tcells_done = True
+            except (ValueError, TypeError, OverflowError, IndexError):
+                _tcells_done = False
+        if not _tcells_done:
+            gx_flat, gy_flat, cell_mask = _board_edge_cell_mask_cached(
+                pcb_data, coord, board_outline, gmin_x, gmin_y, gmax_x, gmax_y,
+                grid_margin, track_edge_clearance)
+            if parent:
+                fence = np.zeros_like(cell_mask)
+                if min_x > parent[0]:
+                    fence |= gx_flat < gmin_x + track_expand
+                if min_y > parent[1]:
+                    fence |= gy_flat < gmin_y + track_expand
+                if max_x < parent[2]:
+                    fence |= gx_flat > gmax_x - track_expand
+                if max_y < parent[3]:
+                    fence |= gy_flat > gmax_y - track_expand
+                cell_mask = cell_mask | fence
+            _block_cells_on_layers(obstacles, gx_flat, gy_flat, cell_mask, [layer_idx])
     else:
         # Rectangular board - direct Rust span-fill (Wave 40B; avoids 4M-cell meshgrid).
         if hasattr(obstacles, 'add_blocked_border_rect') and layer_idx >= 0:
@@ -1389,27 +1545,42 @@ def _add_board_edge_track_obstacles(obstacles: GridObstacleMap, pcb_data: PCBDat
                     (gy_flat < gmin_y + track_expand) | (gy_flat > gmax_y - track_expand))
             _block_cells_on_layers(obstacles, gx_flat, gy_flat, mask, [layer_idx])
 
-    # Block tracks inside board cutouts
+    # Block tracks inside board cutouts (Wave 42A: global span LRU + span-batch stamp)
+    _has_cspans_api = layer_idx >= 0 and hasattr(obstacles, 'add_blocked_cell_spans_layer_batch')
     for _ci, cutout in enumerate(pcb_data.board_info.board_cutouts):
         if len(cutout) < 3:
             continue
-        _cells = _rasterize_cutout_cached(
-            pcb_data, _ci, cutout, coord, track_edge_clearance)
-        if _cells is not None and len(_cells):
-            _lcol = np.full((_cells.shape[0], 1), layer_idx, dtype=np.int32)
-            obstacles.add_blocked_cells_batch(np.hstack([_cells, _lcol]))
+        _sp = (_rasterize_cutout_spans_cached(pcb_data, _ci, cutout, coord, track_edge_clearance)
+               if _has_cspans_api else None)
+        if _sp is not None:
+            if len(_sp):
+                obstacles.add_blocked_cell_spans_layer_batch(int(layer_idx), _sp)
+        else:
+            _cells = _rasterize_cutout_cached(
+                pcb_data, _ci, cutout, coord, track_edge_clearance)
+            if _cells is not None and len(_cells):
+                _lcol = np.full((_cells.shape[0], 1), layer_idx, dtype=np.int32)
+                obstacles.add_blocked_cells_batch(np.hstack([_cells, _lcol]))
 
     # Milled inner contours (#505): band only -- a mill line, not an opening.
     for _ei, _ec in enumerate(getattr(pcb_data.board_info,
                                       'board_edge_contours', None) or []):
         if len(_ec) < 3:
             continue
-        _cells = _rasterize_cutout_cached(
-            pcb_data, _ei, _ec, coord, track_edge_clearance, band_only=True,
-            clip_bounds=pcb_data.board_info.board_bounds)
-        if _cells is not None and len(_cells):
-            _lcol = np.full((_cells.shape[0], 1), layer_idx, dtype=np.int32)
-            obstacles.add_blocked_cells_batch(np.hstack([_cells, _lcol]))
+        _sp = (_rasterize_cutout_spans_cached(
+                   pcb_data, _ei, _ec, coord, track_edge_clearance, band_only=True,
+                   clip_bounds=pcb_data.board_info.board_bounds)
+               if _has_cspans_api else None)
+        if _sp is not None:
+            if len(_sp):
+                obstacles.add_blocked_cell_spans_layer_batch(int(layer_idx), _sp)
+        else:
+            _cells = _rasterize_cutout_cached(
+                pcb_data, _ei, _ec, coord, track_edge_clearance, band_only=True,
+                clip_bounds=pcb_data.board_info.board_bounds)
+            if _cells is not None and len(_cells):
+                _lcol = np.full((_cells.shape[0], 1), layer_idx, dtype=np.int32)
+                obstacles.add_blocked_cells_batch(np.hstack([_cells, _lcol]))
 
 
 def _add_drill_hole_via_obstacles(obstacles: GridObstacleMap, pcb_data: PCBData,

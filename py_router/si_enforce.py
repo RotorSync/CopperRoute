@@ -1251,8 +1251,8 @@ def _mounting_hole_base_geometry(pcb_data, hole_idx: int, hole, config):
     tw = float(config.track_width or 0.2)
     vs = float(config.via_size or 0.6)
     n_layers = len(config.layers)
-    key = (hole_idx, round(hole.x, 4), round(hole.y, 4), round(hole.drill, 4),
-           round(g, 6), round(tw, 5), round(vs, 5), n_layers)
+    key = (hole_idx, float(hole.x), float(hole.y), float(hole.drill),
+           g, tw, vs, n_layers)
     cache = getattr(pcb_data, "_wt4_mh_geo_cache", None)
     if cache is None:
         cache = {}
@@ -1346,31 +1346,65 @@ def mounting_hole_keepout_stamp(obstacles, pcb_data, net_id: int, config):
         yield
         return
 
-    track_spans_list = []
-    track_cells_list = []
-    via_spans_list = []
-    via_pts_list = []
-    for idx, h in active:
-        t_sp, v_sp, v_pts, r_track = _mounting_hole_base_geometry(pcb_data, idx, h, config)
-        if _mounting_hole_has_own_pad_overlap(pcb_data, net_id, h, r_track):
-            tc = _filter_hole_cells_for_own_pads(h, r_track, pcb_data, net_id, config)
-            if len(tc):
-                track_cells_list.append(tc)
-        elif len(t_sp):
-            track_spans_list.append(t_sp)
-        if len(v_sp):
-            via_spans_list.append(v_sp)
-        if len(v_pts):
-            via_pts_list.append(v_pts)
+    # Wave 42B: Cache combined (t_spans, v_spans, v_pts) across nets when no active
+    # hole overlaps an own-net pad (98%+ of nets), cache per-rung vertical spans
+    # instead of recomputing _circle_vertical_spans on every net, and stamp/un-stamp
+    # via rungs with vertical spans (add/remove_blocked_via_spans_rung_batch) rather
+    # than thousands of individual (x, y) pairs.
+    _has_span_rungs = (
+        hasattr(obstacles, "add_blocked_via_spans_rung_batch")
+        and hasattr(obstacles, "remove_blocked_via_spans_rung_batch")
+    )
+    _rg = float(config.grid_step or 0.1)
+    _tw = float(config.track_width or 0.2)
+    _vs = float(config.via_size or 0.6)
+    _nlayers = len(config.layers)
+    _active_sig = tuple((idx, float(h.x), float(h.y), float(h.drill)) for idx, h in active)
+    _base_entries = [_mounting_hole_base_geometry(pcb_data, idx, h, config) for idx, h in active]
+    _any_own_overlap = any(
+        _mounting_hole_has_own_pad_overlap(pcb_data, net_id, h, entry[3])
+        for (_, h), entry in zip(active, _base_entries)
+    )
+    _combo_cache = getattr(pcb_data, "_wt4_mh_combo_cache", None)
+    if _combo_cache is None:
+        _combo_cache = {}
+        try:
+            pcb_data._wt4_mh_combo_cache = _combo_cache
+        except Exception:
+            pass
+    _combo_key = (_active_sig, _rg, _tw, _vs, _nlayers)
+    if not _any_own_overlap and _combo_key in _combo_cache:
+        t_spans, v_spans, v_pts = _combo_cache[_combo_key]
+        t_cells = np.empty((0, 3), dtype=np.int32)
+    else:
+        track_spans_list = []
+        track_cells_list = []
+        via_spans_list = []
+        via_pts_list = []
+        for (idx, h), (t_sp, v_sp, v_pts_h, r_track) in zip(active, _base_entries):
+            if _any_own_overlap and _mounting_hole_has_own_pad_overlap(pcb_data, net_id, h, r_track):
+                tc = _filter_hole_cells_for_own_pads(h, r_track, pcb_data, net_id, config)
+                if len(tc):
+                    track_cells_list.append(tc)
+            elif len(t_sp):
+                track_spans_list.append(t_sp)
+            if len(v_sp):
+                via_spans_list.append(v_sp)
+            if len(v_pts_h):
+                via_pts_list.append(v_pts_h)
 
-    t_spans = (np.ascontiguousarray(np.concatenate(track_spans_list, axis=0))
-               if track_spans_list else np.empty((0, 4), dtype=np.int32))
-    t_cells = (np.ascontiguousarray(np.concatenate(track_cells_list, axis=0))
-               if track_cells_list else np.empty((0, 3), dtype=np.int32))
-    v_spans = (np.ascontiguousarray(np.concatenate(via_spans_list, axis=0))
-               if via_spans_list else np.empty((0, 3), dtype=np.int32))
-    v_pts = (np.ascontiguousarray(np.concatenate(via_pts_list, axis=0))
-             if via_pts_list else np.empty((0, 2), dtype=np.int32))
+        t_spans = (np.ascontiguousarray(np.concatenate(track_spans_list, axis=0))
+                   if track_spans_list else np.empty((0, 4), dtype=np.int32))
+        t_cells = (np.ascontiguousarray(np.concatenate(track_cells_list, axis=0))
+                   if track_cells_list else np.empty((0, 3), dtype=np.int32))
+        v_spans = (np.ascontiguousarray(np.concatenate(via_spans_list, axis=0))
+                   if via_spans_list else np.empty((0, 3), dtype=np.int32))
+        v_pts = (np.ascontiguousarray(np.concatenate(via_pts_list, axis=0))
+                 if via_pts_list else np.empty((0, 2), dtype=np.int32))
+        if not _any_own_overlap:
+            if len(_combo_cache) >= 64:
+                _combo_cache.clear()
+            _combo_cache[_combo_key] = (t_spans, v_spans, v_pts)
 
     from obstacle_map import (
         _rung_small_armed,
@@ -1385,28 +1419,48 @@ def mounting_hole_keepout_stamp(obstacles, pcb_data, net_id: int, config):
     # (which already gets v_spans); populating an empty rung with mounting holes
     # alone would hide all base/routed copper on that rung!
     pop_rungs = (set(populated_via_rungs(obstacles))
-                 if (len(v_pts) and hasattr(obstacles, "rung_count")) else set())
+                 if (len(v_spans) and hasattr(obstacles, "rung_count")) else set())
     stamped_per_net_rungs = []
     stamped_small = False
 
     if len(pop_rungs):
         geos = [g for g in _per_net_rung_geometry(obstacles, config) if g[0] in pop_rungs]
-        rg = float(config.grid_step or 0.1)
-        rcoord = GridCoord(rg)
+        _rung_cache = getattr(pcb_data, "_wt4_mh_rung_spans_cache", None)
+        if _rung_cache is None:
+            _rung_cache = {}
+            try:
+                pcb_data._wt4_mh_rung_spans_cache = _rung_cache
+            except Exception:
+                pass
+        rcoord = None
         seen_rung_ids = set()
         for r_idx, d_via, _h_via in geos:
             seen_rung_ids.add(r_idx)
-            r_all = []
-            for _i, _h in active:
-                r_via = _mh_reach(_h.drill) + float(d_via) / 2.0 + 0.5 * rg
-                _, pts_r = _circle_vertical_spans(_h.x, _h.y, r_via, rcoord)
-                if len(pts_r):
-                    r_all.append(pts_r)
-            if r_all:
-                rcells = np.ascontiguousarray(np.concatenate(r_all, axis=0))
-                stamped_per_net_rungs.append((r_idx, rcells))
+            _dvia_f = float(d_via)
+            _rk = (_active_sig, _dvia_f, _rg, _has_span_rungs)
+            _cached_r = _rung_cache.get(_rk)
+            if _cached_r is None:
+                if rcoord is None:
+                    rcoord = GridCoord(_rg)
+                r_all = []
+                for _i, _h in active:
+                    r_via = _mh_reach(_h.drill) + _dvia_f / 2.0 + 0.5 * _rg
+                    sp_r, pts_r = _circle_vertical_spans(_h.x, _h.y, r_via, rcoord)
+                    part = sp_r if _has_span_rungs else pts_r
+                    if len(part):
+                        r_all.append(part)
+                _cached_r = (
+                    np.ascontiguousarray(np.concatenate(r_all, axis=0))
+                    if r_all
+                    else np.empty((0, 3 if _has_span_rungs else 2), dtype=np.int32)
+                )
+                if len(_rung_cache) >= 256:
+                    _rung_cache.clear()
+                _rung_cache[_rk] = _cached_r
+            if len(_cached_r):
+                stamped_per_net_rungs.append((r_idx, _cached_r))
         if (1 in pop_rungs and 1 not in seen_rung_ids and _rung_small_armed()
-                and hasattr(obstacles, "add_blocked_vias_small_batch")):
+                and (_has_span_rungs or hasattr(obstacles, "add_blocked_vias_small_batch"))):
             stamped_small = True
 
     undo_stack = []
@@ -1421,11 +1475,19 @@ def mounting_hole_keepout_stamp(obstacles, pcb_data, net_id: int, config):
             obstacles.add_blocked_via_spans_batch(v_spans)
             undo_stack.append((obstacles.remove_blocked_via_spans_batch, (v_spans,)))
         if stamped_small:
-            obstacles.add_blocked_vias_small_batch(v_pts)
-            undo_stack.append((obstacles.remove_blocked_vias_small_batch, (v_pts,)))
-        for r_idx, rcells in stamped_per_net_rungs:
-            obstacles.add_blocked_vias_rung_batch(r_idx, rcells)
-            undo_stack.append((obstacles.remove_blocked_vias_rung_batch, (r_idx, rcells)))
+            if _has_span_rungs:
+                obstacles.add_blocked_via_spans_rung_batch(1, v_spans)
+                undo_stack.append((obstacles.remove_blocked_via_spans_rung_batch, (1, v_spans)))
+            else:
+                obstacles.add_blocked_vias_small_batch(v_pts)
+                undo_stack.append((obstacles.remove_blocked_vias_small_batch, (v_pts,)))
+        for r_idx, rdata in stamped_per_net_rungs:
+            if _has_span_rungs:
+                obstacles.add_blocked_via_spans_rung_batch(r_idx, rdata)
+                undo_stack.append((obstacles.remove_blocked_via_spans_rung_batch, (r_idx, rdata)))
+            else:
+                obstacles.add_blocked_vias_rung_batch(r_idx, rdata)
+                undo_stack.append((obstacles.remove_blocked_vias_rung_batch, (r_idx, rdata)))
         yield
     finally:
         for fn, args in reversed(undo_stack):

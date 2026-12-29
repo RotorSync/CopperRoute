@@ -2564,6 +2564,7 @@ def oracle_reconnect(board_file: str, net_names, config,
     collapsed_dups = 0  # duplicate work entries dropped (see the round loop)
     remaining = -1
     links = None
+    _last_cli_links = None  # Issue #34: latest pure kicad-cli DRC link list on board_file
     # True when we never obtained a trustworthy link list (source failure or
     # cancel): `remaining` may then be a STALE count from a previous round,
     # so remaining_links must report None ("unknown"), never [] ("none").
@@ -2671,6 +2672,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                                               timed_out=_timed_out,
                                               target_nets=names))
             if _cli648 is not None:
+                _last_cli_links = _cli648
                 # Out-of-scope links from BOTH sources (#659 audit). The
                 # exact source's foreign links were already kept here, but
                 # kicad-cli's were not: `_cli648` is whole-board, yet it is
@@ -2736,6 +2738,8 @@ def oracle_reconnect(board_file: str, net_names, config,
             links = kicad_unconnected(board_file, kicad_cli,
                                        timed_out=_timed_out,
                                        target_nets=names)
+            if links is not None:
+                _last_cli_links = links
         if links is None and env_knobs.RASTER_ORACLE:
             # THIRD BRANCH (#648): our own fill-aware model, no KiCad at all.
             # OPT-IN, and deliberately not a silent fallback: making the leg
@@ -3989,22 +3993,40 @@ def oracle_reconnect(board_file: str, net_names, config,
                            + content[idx:])
             with open(board_file, 'w', encoding='utf-8') as f:
                 f.write(content)
+            _last_cli_links = None  # board mutated: invalidate prior CLI snapshot (#34)
         if not progress:
             break
     else:
         # ran all rounds; get the final count (same source as the rounds)
+        # Issue #34: when kicad_cli is available, also fetch the pure kicad-cli DRC
+        # count in parallel with exact_unconnected so the end-of-run summary reports
+        # the exact KiCad unconnected count without a separate DRC pass.
         links = None
+        _final_cli_pre = None
         if not env_knobs.LEGACY_ORACLE:
             try:
                 from kicad_exact_fill import exact_unconnected
-                links = exact_unconnected(board_file, names,
-                                          project_from=project_from)
+                if env_knobs.ORACLE_UNION and kicad_cli and not _timed_out:
+                    import concurrent.futures as _cf_fin
+                    with _cf_fin.ThreadPoolExecutor(max_workers=2) as _ex_fin:
+                        _f_ex = _ex_fin.submit(exact_unconnected, board_file, names, project_from=project_from)
+                        _f_cl = _ex_fin.submit(kicad_unconnected, board_file, kicad_cli, timed_out=_timed_out, target_nets=names)
+                        links = _f_ex.result()
+                        _final_cli_pre = _f_cl.result()
+                else:
+                    links = exact_unconnected(board_file, names,
+                                              project_from=project_from)
             except Exception:
                 links = None
+        if _final_cli_pre is not None:
+            _last_cli_links = _final_cli_pre
         if links is None:
-            links = kicad_unconnected(board_file, kicad_cli,
-                                       timed_out=_timed_out,
-                                       target_nets=names)
+            links = (_final_cli_pre if _final_cli_pre is not None
+                     else kicad_unconnected(board_file, kicad_cli,
+                                            timed_out=_timed_out,
+                                            target_nets=names))
+            if links is not None:
+                _last_cli_links = links
         if links is not None:
             remaining = len([l for l in links if l[0] in names])
         else:
@@ -4066,7 +4088,8 @@ def oracle_reconnect(board_file: str, net_names, config,
             if _content2 is None:
                 with open(board_file, 'r', encoding='utf-8') as f:
                     _content2 = f.read()
-            _nm_map = {_lnid: _lnet} if v10 else None
+                _v10_debris = board_uses_name_nets(_content2)
+            _nm_map = {_lnid: _lnet} if _v10_debris else None
             _content2, _n1 = remove_segments_from_content(
                 _content2, _dsegs, net_id_to_name=_nm_map)
             if _dvias:
@@ -4097,6 +4120,12 @@ def oracle_reconnect(board_file: str, net_names, config,
         if _content2 is not None:
             with open(board_file, 'w', encoding='utf-8') as f:
                 f.write(_content2)
+            _last_cli_links = None  # board mutated: invalidate prior CLI snapshot (#34)
+            if env_knobs.ORACLE_UNION and kicad_cli and not _timed_out:
+                _post_debris_cli = kicad_unconnected(
+                    board_file, kicad_cli, timed_out=_timed_out, target_nets=names)
+                if _post_debris_cli is not None:
+                    _last_cli_links = _post_debris_cli
         _note_net_names(pcb_data)   # #1133
 
     # #1133: hand every returned object back on the CALLER's net ids. The
@@ -4121,10 +4150,28 @@ def oracle_reconnect(board_file: str, net_names, config,
                   f"item(s) whose net the caller's board does not carry -- "
                   f"dropped from the result, not shipped on a guessed net")
 
+    _kdrc_by_net = None
+    _kdrc_total = None
+    if _last_cli_links is not None:
+        _kdrc_by_net = {}
+        for _lk34 in _last_cli_links:
+            _n34 = _lk34[0]
+            if _n34 in names:
+                _kdrc_by_net[_n34] = _kdrc_by_net.get(_n34, 0) + 1
+        _kdrc_by_net = dict(sorted(_kdrc_by_net.items()))
+        _kdrc_total = sum(_kdrc_by_net.values())
+
     if rounds and remaining > 0:
         _xb = f" ({cross_board} cross-board exempt)" if cross_board else ""
-        print(f"  KiCad-oracle recheck: {remaining} link(s) still "
-              f"unconnected per KiCad after {rounds} round(s){_xb}")
+        if _kdrc_total is not None and _kdrc_total != remaining:
+            _kb = ", ".join(f"{k}: {v}" for k, v in _kdrc_by_net.items())
+            _kb_s = f" ({_kb})" if _kb else ""
+            print(f"  KiCad-oracle recheck: {remaining} exact-fill/union link(s) "
+                  f"[{_kdrc_total} kicad-cli DRC item(s){_kb_s}] still "
+                  f"unconnected after {rounds} round(s){_xb}")
+        else:
+            print(f"  KiCad-oracle recheck: {remaining} link(s) still "
+                  f"unconnected per KiCad after {rounds} round(s){_xb}")
     return {'available': True,
             'reason': 'timed_out' if _timed_out else 'ok',
             # A leg that RAN but lost its kicad-cli source to the clock part
@@ -4135,6 +4182,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                     if _timed_out else 'the oracle ran'),
             'rounds': rounds, 'links_routed': routed,
             'links_failed': failed, 'remaining': remaining,
+            'kicad_drc_unconnected': _kdrc_total,
+            'kicad_drc_unconnected_by_net': _kdrc_by_net,
             # Duplicate work entries dropped before the link loop -- disclosed
             # rather than silently swallowed, since `links_failed` used to
             # carry them (one link counted once per duplicate).
