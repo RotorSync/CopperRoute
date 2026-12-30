@@ -4024,14 +4024,14 @@ Examples:
     # writes output_file (essential for --overwrite / input==output, and reused
     # below to avoid redundant full-board re-parses).
     _in_pcb_pre = None
-    _in_st_keys = None
+    _in_st_map = None
     if not args.dry_run and args.input_file and os.path.isfile(args.input_file):
         try:
             _in_pcb_pre = parse_kicad_pcb(args.input_file)
             from plane_fragility import audit_starved_thermals as _audit_st_pre
             _in_st_pre = _audit_st_pre(_in_pcb_pre)
-            _in_st_keys = {
-                (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"])
+            _in_st_map = {
+                (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
                 for d in _in_st_pre
             }
         except Exception as _ste_pre:                           # noqa: BLE001
@@ -4290,28 +4290,34 @@ Examples:
         # thermal spokes on the written board vs pre-repair baseline.
         _out_pcb_post = None
         try:
-            from plane_fragility import audit_starved_thermals as _audit_st
+            from plane_fragility import (
+                audit_starved_thermals as _audit_st,
+                diff_starved_thermal_findings as _diff_st,
+                format_starved_thermal_finding as _fmt_st,
+            )
             _out_pcb_post = parse_kicad_pcb(args.output_file)
             _out_st = _audit_st(_out_pcb_post)
-            if _in_st_keys is None:
+            if _in_st_map is None:
                 _in_st_pcb = _in_pcb_pre if _in_pcb_pre is not None else parse_kicad_pcb(args.input_file)
-                _in_st_keys = {
-                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"])
+                _in_st_map = {
+                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
                     for d in _audit_st(_in_st_pcb)
                 }
-            _new_st = [d for d in _out_st
-                       if (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]) not in _in_st_keys]
+            _new_st = _diff_st(_in_st_map, _out_st)
             if _out_st:
                 _summary["starved_thermals"] = _out_st
             if _new_st:
                 _summary["new_starved_thermals"] = _new_st
-                _names_st = ", ".join(
-                    f"{d['ref']}.{d['pad']} ({d['net']}, {d['layer']}: "
-                    f"{d['spokes_clear']}/{d['min_spokes']} spokes)"
-                    for d in _new_st[:8]
-                )
-                print(f"{YELLOW}WARNING: plane repair left {len(_new_st)} new "
-                      f"starved-thermal risk(s): {_names_st}{RESET}")
+                _drc_st = [d for d in _new_st if d.get("kicad_drc_expected", True)]
+                _det_st = [d for d in _new_st if not d.get("kicad_drc_expected", True)]
+                if _drc_st:
+                    _names_drc = ", ".join(_fmt_st(d) for d in _drc_st[:8])
+                    print(f"{YELLOW}WARNING: plane repair left {len(_drc_st)} new "
+                          f"starved-thermal DRC risk(s): {_names_drc}{RESET}")
+                if _det_st:
+                    _names_det = ", ".join(_fmt_st(d) for d in _det_st[:8])
+                    print(f"{YELLOW}WARNING: plane repair detached {len(_det_st)} inner-layer "
+                          f"thermal pad(s) from pour: {_names_det}{RESET}")
         except Exception as _ste:                               # noqa: BLE001
             print(f"  (starved-thermal audit skipped: {type(_ste).__name__}: {_ste})")
     # `complete` keeps its route_summary meaning: the run FINISHED (it is never

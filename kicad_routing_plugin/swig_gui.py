@@ -353,6 +353,13 @@ class RoutingDialog(wx.Dialog):
             except Exception as e:
                 print(f"Warning: Error syncing footprint positions from board: {e}")
 
+            for _tcache in (
+                '_thermal_spoke_guard_cache',
+                '_thermal_via_collar_index_cache',
+                '_thermal_pad_spoke_index_cache',
+            ):
+                self.pcb_data.__dict__.pop(_tcache, None)
+
             # #962: the paste openings follow the parts just synced, or the
             # via-in-paste keep-out and Type VII stamping read them where a
             # moved part used to be.

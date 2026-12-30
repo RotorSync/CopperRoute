@@ -1563,9 +1563,21 @@ def widen_link_legs(route_points, used_width, pcb_data, net_id, config,
                 continue
 
             def _ok(a, b, _l=l1, _w=want):
-                return wide_route_clear([(a[0], a[1], _l), (b[0], b[1], _l)], _w,
+                if not wide_route_clear([(a[0], a[1], _l), (b[0], b[1], _l)], _w,
                                         pcb_data, net_id, config,
-                                        board_edge_clearance=bec)
+                                        board_edge_clearance=bec):
+                    return False
+                if _l not in ('F.Cu', 'B.Cu'):
+                    from types import SimpleNamespace as _WLL_NS
+                    from plane_fragility import find_starved_foreign_thermals_by_route as _wll_st
+                    if _wll_st(
+                        pcb_data,
+                        [_WLL_NS(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
+                                 width=_w, layer=_l, net_id=net_id)],
+                        [], {net_id},
+                    ):
+                        return False
+                return True
             if _ok((x1, y1), (x2, y2)):
                 out.append((x1, y1, x2, y2, l1, want))
                 continue
@@ -3102,7 +3114,10 @@ def oracle_reconnect(board_file: str, net_names, config,
                         net_vias=net_vias,
                         track_margin=0,
                         max_iterations=max_iterations,
-                        verbose=verbose)
+                        verbose=verbose,
+                        pcb_data=pcb_data,
+                        net_id=net_id,
+                        candidate_track_width=_ecfg.track_width)
                     if _eres and (len(_eres[0]) >= 2 or _eres[1]):
                         return 'route', (_eres, _ecfg, _eobst)
                 # Rescue-ladder the approach gap (scoped window, fine grid,
@@ -3388,7 +3403,10 @@ def oracle_reconnect(board_file: str, net_names, config,
                     net_vias=net_vias,
                     track_margin=0,
                     max_iterations=max_iterations,
-                    verbose=verbose)
+                    verbose=verbose,
+                    pcb_data=pcb_data,
+                    net_id=net_id,
+                    candidate_track_width=rung_cfg.track_width)
                 if result:
                     used_via_size, used_via_drill = vs, vd
                     break
@@ -3428,7 +3446,10 @@ def oracle_reconnect(board_file: str, net_names, config,
                         net_vias=net_vias,
                         track_margin=margin,
                         max_iterations=max_iterations,
-                        verbose=verbose)
+                        verbose=verbose,
+                        pcb_data=pcb_data,
+                        net_id=net_id,
+                        candidate_track_width=w)
                     if not wider:
                         break
                     # Seed cells are exemption-cleared (clone_fresh), so the
@@ -3789,7 +3810,10 @@ def oracle_reconnect(board_file: str, net_names, config,
                     net_vias=net_vias,
                     track_margin=0,
                     max_iterations=max_iterations,
-                    verbose=verbose)
+                    verbose=verbose,
+                    pcb_data=pcb_data,
+                    net_id=net_id,
+                    candidate_track_width=rung_cfg.track_width)
                 if result2 and (len(result2[0]) >= 2 or result2[1]):
                     result = result2
                     route_points, via_positions = result

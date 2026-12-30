@@ -2239,7 +2239,7 @@ def _try_route_between_regions(
             out.append(pt)
         return out
 
-    def _try_route(src, tgt, margin, iters, label):
+    def _try_route(src, tgt, margin, iters, label, cand_width=None):
         """Helper to attempt one route and track stats."""
         nonlocal _attempt_count, _total_route_time
         _t0 = _time.time()
@@ -2253,7 +2253,10 @@ def _try_route_between_regions(
             track_margin=margin,
             max_iterations=iters,
             verbose=verbose,
-            router=router
+            router=router,
+            pcb_data=pcb_data,
+            net_id=net_id,
+            candidate_track_width=(min_track_width if cand_width is None else cand_width),
         )
         _dt = _time.time() - _t0
         _attempt_count += 1
@@ -2382,12 +2385,12 @@ def _try_route_between_regions(
 
                 wider, _ = _try_route(
                     lo_src, hi_tgt, track_margin, iter_budget,
-                    f"w={try_width:.2f}mm few->many")
+                    f"w={try_width:.2f}mm few->many", cand_width=try_width)
 
                 if wider is None:
                     wider, _ = _try_route(
                         hi_tgt, lo_src, track_margin, iter_budget,
-                        f"w={try_width:.2f}mm many->few")
+                        f"w={try_width:.2f}mm many->few", cand_width=try_width)
 
                 if wider is not None:
                     # Seed cells are exemption-cleared (clone_fresh), so the
@@ -2874,6 +2877,18 @@ def route_disconnected_regions(
 
     segments: List[Dict] = []
     vias: List[Dict] = []
+    # H6: maintain a cumulative working copper view so subsequent joins in the
+    # same call see copper emitted by earlier joins (prevents cumulative 4->2->0
+    # foreign thermal starvation across joins).
+    _work_segs = list(pcb_data.segments) if pcb_data is not None else []
+    _work_vias = list(pcb_data.vias) if pcb_data is not None else []
+    if pcb_data is not None:
+        from plane_fill_model import CopperView as _PRC_CopperView
+        _work_pcb = _PRC_CopperView(pcb_data, _work_segs, _work_vias)
+    else:
+        _work_pcb = None
+    _work_seg_sync = 0
+    _work_via_sync = 0
     routes_added = 0
     routes_failed = 0
     routes_coincident = 0   # pairs that turned out to be the same copper
@@ -2886,7 +2901,7 @@ def route_disconnected_regions(
         via_cost=config.via_cost_units(),
         h_weight=config.heuristic_weight,
         turn_cost=config.turn_cost,
-        via_proximity_cost=1,
+        via_proximity_cost=4,
         # One cost per layer_map index, by NAME (#1185).
         layer_costs=config.layer_costs_for(routing_layers),
         proximity_heuristic_cost=config.get_proximity_heuristic_cost()
@@ -3005,7 +3020,7 @@ def route_disconnected_regions(
                 coord=coord,
                 verbose=verbose,
                 router=plane_router,
-                pcb_data=pcb_data,
+                pcb_data=_work_pcb,
                 net_id=net_id,
                 open_ok_i=_open_ok_i,
                 open_ok_j=_open_ok_j,
@@ -3046,7 +3061,7 @@ def route_disconnected_regions(
                 coord=coord,
                 verbose=verbose,
                 router=plane_router,
-                pcb_data=pcb_data,
+                pcb_data=_work_pcb,
                 net_id=net_id,
                 open_ok_i=_open_ok_i,
                 open_ok_j=_open_ok_j,
@@ -3100,7 +3115,7 @@ def route_disconnected_regions(
                 coord=coord,
                 verbose=verbose,
                 router=plane_router,
-                pcb_data=pcb_data,
+                pcb_data=_work_pcb,
                 net_id=net_id,
                 open_ok_i=_open_ok_i,
                 open_ok_j=_open_ok_j,
@@ -3412,6 +3427,22 @@ def route_disconnected_regions(
                 _bridge_to_survivor(open_space_via[0], open_space_via[1],
                                     _near[0], _near[1])
 
+        if _work_pcb is not None:
+            from kicad_parser import Segment as _WSeg, Via as _WVia
+            for _sd in segments[_work_seg_sync:]:
+                _work_segs.append(_WSeg(
+                    start_x=_sd['start'][0], start_y=_sd['start'][1],
+                    end_x=_sd['end'][0], end_y=_sd['end'][1],
+                    width=_sd['width'], layer=_sd['layer'], net_id=_sd['net_id'],
+                ))
+            _work_seg_sync = len(segments)
+            for _vd in vias[_work_via_sync:]:
+                _work_vias.append(_WVia(
+                    x=_vd['x'], y=_vd['y'],
+                    size=_vd['size'], drill=_vd['drill'],
+                    layers=['F.Cu', 'B.Cu'], net_id=_vd['net_id'],
+                ))
+            _work_via_sync = len(vias)
         routes_added += 1
         _merge_components(root_i, root_j, route_points)
 
@@ -4074,7 +4105,7 @@ def build_base_obstacles(
         )
         stamp_foreign_thermal_spoke_guards(
             obstacles, pcb_data, config, exclude_net_ids, routing_layers,
-            track_width=_gtw,
+            track_width=_gtw, cost_mult=4.0,
         )
     except Exception:
         pass
@@ -4157,7 +4188,11 @@ def route_plane_connection_wide(
     track_margin: float = 0.0,
     max_iterations: int = 200000,
     verbose: bool = False,
-    router: Optional[GridRouter] = None
+    router: Optional[GridRouter] = None,
+    pcb_data: Optional[PCBData] = None,
+    net_id: Optional[int] = None,
+    candidate_track_width: Optional[float] = None,
+    _thermal_retry: bool = False,
 ) -> Optional[Tuple[List[Tuple[float, float, str]], List[Tuple[float, float]]]]:
     """
     Route a wide trace between any source point and any target point.
@@ -4251,7 +4286,7 @@ def route_plane_connection_wide(
                 via_cost=config.via_cost_units(),
                 h_weight=config.heuristic_weight,
                 turn_cost=config.turn_cost,
-                via_proximity_cost=1,
+                via_proximity_cost=4,
                 # One cost per routing_layers index, by NAME (#1185).
                 layer_costs=config.layer_costs_for(routing_layers),
                 proximity_heuristic_cost=config.get_proximity_heuristic_cost()
@@ -4322,6 +4357,106 @@ def route_plane_connection_wide(
             if pt[0] == last[0] and pt[1] == last[1] and pt[2] == last[2]:
                 continue  # Skip duplicate
         cleaned_points.append(pt)
+
+    # GitHub #41 (Codex H3/H4): prevent plane-repair bridges/vias from stripping
+    # a foreign inner-layer thermal-relieved PTH pad's spokes. Always validate
+    # detour candidates too; if a first detour hurts a second pad, attempt one
+    # combined detour blocking both sets and return the strictly least-damaging
+    # route (never accepting a worse detour).
+    if (not _thermal_retry
+            and pcb_data is not None
+            and net_id is not None
+            and (len(cleaned_points) >= 2 or new_via_positions)):
+        try:
+            from types import SimpleNamespace as _TS_NS
+            from plane_fragility import (
+                find_starved_foreign_thermals_by_route as _find_st_by_route,
+                hard_block_thermal_pad_collars as _hb_thermal_collars,
+            )
+            eff_w = (
+                float(candidate_track_width)
+                if candidate_track_width is not None
+                else float(getattr(config, 'track_width', 0.2) or 0.2)
+            )
+            _vs = float(getattr(config, 'via_size', 0.45) or 0.45)
+            _vd = float(getattr(config, 'via_drill', 0.25) or 0.25)
+
+            def _eval_thermal_endangered(pts, vpos):
+                c_segs = [
+                    _TS_NS(
+                        start_x=pts[k][0], start_y=pts[k][1],
+                        end_x=pts[k + 1][0], end_y=pts[k + 1][1],
+                        width=eff_w, layer=pts[k][2], net_id=net_id,
+                    )
+                    for k in range(len(pts) - 1)
+                    if pts[k][2] == pts[k + 1][2]
+                ]
+                c_vias = [
+                    _TS_NS(
+                        x=vx, y=vy, size=_vs, drill=_vd,
+                        layers=['F.Cu', 'B.Cu'], net_id=net_id,
+                    )
+                    for vx, vy in vpos
+                ]
+                return _find_st_by_route(pcb_data, c_segs, c_vias, {net_id})
+
+            def _damage_rank(elist):
+                return (
+                    sum(1 for e in elist if e['after_spokes'] == 0),
+                    len(elist),
+                    sum(max(0, e['before_spokes'] - e['after_spokes']) for e in elist),
+                )
+
+            endangered = _eval_thermal_endangered(cleaned_points, new_via_positions)
+            if endangered:
+                best_res = (cleaned_points, new_via_positions)
+                best_rank = _damage_rank(endangered)
+                total_detour_iters = 0
+
+                seen_ep = {(e['layer'], e['znet'], id(e['pad'])) for e in endangered}
+                block_list = list(endangered)
+                for _attempt in range(2):
+                    d_obs = base_obstacles.clone_fresh()
+                    _hb_thermal_collars(
+                        d_obs, block_list, layer_name_to_idx, coord, config, eff_w,
+                    )
+                    d_res, d_iters = route_plane_connection_wide(
+                        source_points, target_points,
+                        plane_layer_idx=plane_layer_idx,
+                        routing_layers=routing_layers,
+                        base_obstacles=d_obs,
+                        config=config,
+                        net_vias=net_vias,
+                        track_margin=track_margin,
+                        max_iterations=max_iterations,
+                        verbose=verbose,
+                        router=router,
+                        pcb_data=pcb_data,
+                        net_id=net_id,
+                        candidate_track_width=eff_w,
+                        _thermal_retry=True,
+                    )
+                    total_detour_iters += d_iters
+                    if d_res is None:
+                        break
+                    d_end = _eval_thermal_endangered(d_res[0], d_res[1])
+                    d_rank = _damage_rank(d_end)
+                    if d_rank < best_rank:
+                        best_res, best_rank = d_res, d_rank
+                    if not d_end or _attempt >= 1:
+                        break
+                    added_new = False
+                    for e in d_end:
+                        ek = (e['layer'], e['znet'], id(e['pad']))
+                        if ek not in seen_ep:
+                            seen_ep.add(ek)
+                            block_list.append(e)
+                            added_new = True
+                    if not added_new:
+                        break
+                return best_res, iterations + total_detour_iters
+        except Exception:
+            pass
 
     return (cleaned_points, new_via_positions), iterations
 

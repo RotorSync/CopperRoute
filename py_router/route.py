@@ -2761,6 +2761,24 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     from fab_notes import via_snapshot as _via_snapshot962
     _input_vias962 = _via_snapshot962(pcb_data.vias, pcb_data)
 
+    # GitHub #40 (Codex L1/M10): capture pre-route thermal baseline BEFORE any
+    # --force-reroute or --incremental-from copper stripping runs.
+    _thermal_audit_in_map = None
+    if final_reconcile and pour_barriers is None:
+        try:
+            from kicad_parser import pour_zones as _pz_ta
+            if any(
+                getattr(_z, 'layer', None) not in (None, '', 'F.Cu', 'B.Cu')
+                for _z in _pz_ta(getattr(pcb_data, 'zones', None))
+            ):
+                from plane_fragility import audit_starved_thermals as _audit_st_rt_in
+                _thermal_audit_in_map = {
+                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
+                    for d in _audit_st_rt_in(pcb_data, check_isolated_islands=True)
+                }
+        except Exception:
+            _thermal_audit_in_map = None
+
     # --incremental-from: re-route only the nets a small design edit touched.
     # Compute the DIRTY net set against the previous routed output, preserve
     # every clean net's copper, rip only the dirty nets and route them against
@@ -9693,6 +9711,51 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print(f"  WARNING: pour-cut audit skipped "
                   f"({type(_pce).__name__}: {_pce})")
 
+    # GitHub #40 (Codex H2/M10): audit inner-layer thermal-relieved PTH pads on
+    # shipped copper (GUI write-model CopperView or CLI written file) against
+    # pre-strip baseline, reporting both newly introduced and worsened risks.
+    _starved_thermals_rt = None
+    _new_starved_thermals_rt = None
+    if final_reconcile and not _ckpt_stop and _thermal_audit_in_map is not None:
+        try:
+            from plane_fragility import (
+                audit_starved_thermals as _audit_st_rt_out,
+                diff_starved_thermal_findings as _diff_st_rt,
+                format_starved_thermal_finding as _fmt_st_rt,
+            )
+            _rd_st = locals().get('results_data')
+            _st_board = None
+            if return_results and _rd_st is not None:
+                from plane_fill_model import CopperView as _ST_CopperView
+                _st_s, _st_v = _gui_write_model(_rd_st)
+                _st_board = _ST_CopperView(
+                    pcb_data,
+                    [s for _l in _st_s.values() for s in _l],
+                    [v for _l in _st_v.values() for v in _l],
+                )
+            elif output_file and os.path.isfile(output_file):
+                _pc_b = locals().get('_pc_board')
+                if _pc_b is not None and _pc_b is not pcb_data:
+                    _st_board = _pc_b
+                else:
+                    from kicad_parser import parse_kicad_pcb as _pk_st_rt
+                    _st_board = _pk_st_rt(output_file)
+            if _st_board is not None:
+                _starved_thermals_rt = _audit_st_rt_out(_st_board, check_isolated_islands=True)
+                _new_starved_thermals_rt = _diff_st_rt(_thermal_audit_in_map, _starved_thermals_rt)
+                if _new_starved_thermals_rt:
+                    _st_str = ", ".join(_fmt_st_rt(d) for d in _new_starved_thermals_rt[:8])
+                    print(f"{YELLOW}  WARNING: route left {len(_new_starved_thermals_rt)} new "
+                          f"inner-plane thermal risk(s): {_st_str}{RESET}")
+                if return_results and _rd_st is not None:
+                    if _starved_thermals_rt:
+                        _rd_st['starved_thermals'] = _starved_thermals_rt
+                    if _new_starved_thermals_rt:
+                        _rd_st['new_starved_thermals'] = _new_starved_thermals_rt
+        except Exception as _ste_rt:                            # noqa: BLE001
+            print(f"  WARNING: starved-thermal audit skipped "
+                  f"({type(_ste_rt).__name__}: {_ste_rt})")
+
     # Net-filtered keep-outs: the bound-net copper the SHIPPED board has
     # inside a region. stamp() keeps the router's own searches out, but the
     # plane finalize's taps and joins and the post-route passes lay copper
@@ -9781,6 +9844,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # #1260: likewise the pour-cut audit of the shipped board.
             if _merged is not None and _pour_cuts:
                 _merged['pour_cuts'] = _pour_cuts
+            if _merged is not None and _starved_thermals_rt:
+                _merged['starved_thermals'] = _starved_thermals_rt
+            if _merged is not None and _new_starved_thermals_rt:
+                _merged['new_starved_thermals'] = _new_starved_thermals_rt
             # Likewise the net-filtered keep-out audit of the shipped board.
             if _merged is not None and _nk_shipped is not None:
                 _merged['net_keepouts'] = _nk_shipped

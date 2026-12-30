@@ -285,7 +285,7 @@ class TestPhase2RustConnectivityAndCaches(unittest.TestCase):
         # 37-field (+ optional _trapezoid_unrot_bbox) Pad fast path in _window_value
         wv = ppt._window_value(p1)
         self.assertIs(wv[0], Pad)
-        self.assertEqual(len(wv[1]), 38)
+        self.assertEqual(len(wv[1]), 41)
         p1.trapezoid_layer_specs = (('F.Cu', 1.0, 1.0, 0.1, 0.0, 0.0, 0.0),)
         p1._trapezoid_unrot_bbox = (1.0, 1.0)
         wv_t1 = ppt._window_value(p1)

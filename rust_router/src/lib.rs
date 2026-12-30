@@ -3820,6 +3820,9 @@ fn fast_tap_window_items_digest(
             let k_dl = pyo3::intern!(py, "die_length").as_ptr();
             let k_dd = pyo3::intern!(py, "die_delay").as_ptr();
             let k_se = pyo3::intern!(py, "sense").as_ptr();
+            let k_tg = pyo3::intern!(py, "thermal_gap").as_ptr();
+            let k_tbw = pyo3::intern!(py, "thermal_bridge_width").as_ptr();
+            let k_tba = pyo3::intern!(py, "thermal_bridge_angle").as_ptr();
 
             for i in 0..n {
                 let Some(obj_ref) = OwnedPyRef::borrow_from_list(lp, i) else {
@@ -3837,7 +3840,7 @@ fn fast_tap_window_items_digest(
                 let dlen = pyo3::ffi::PyDict_Size(d);
                 let has_priv = !pyo3::ffi::PyDict_GetItem(d, k_priv).is_null();
                 pyo3::ffi::Py_DECREF(d);
-                if !((dlen == 38 && has_priv) || (dlen == 37 && !has_priv)) {
+                if !((dlen == 41 && has_priv) || (dlen == 40 && !has_priv)) {
                     return Ok(None);
                 }
                 if has_priv {
@@ -3900,6 +3903,9 @@ fn fast_tap_window_items_digest(
                     || !mix_exact_attr_hash(obj, k_dl, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_dd, &mut h1, &mut h2)
                     || !mix_exact_attr_hash(obj, k_se, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_tg, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_tbw, &mut h1, &mut h2)
+                    || !mix_exact_attr_hash(obj, k_tba, &mut h1, &mut h2)
                 {
                     return Ok(None);
                 }

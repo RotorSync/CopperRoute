@@ -480,6 +480,10 @@ class Pad:
     # Unrotated `(bbox_x, bbox_y)` in pad-frame orientation for paste-inflation
     # detection across arbitrary `footprint_at_pose` rotations.
     _trapezoid_unrot_bbox: Optional[Tuple[float, float]] = None
+    # Per-pad thermal relief overrides (GitHub #41 / H1; appended for positional compat)
+    thermal_gap: Optional[float] = None
+    thermal_bridge_width: Optional[float] = None
+    thermal_bridge_angle: Optional[float] = None
 
 
 _VIA_BIRTH_WATCH = None
@@ -683,6 +687,7 @@ class Zone:
     connect_pads: str = "thermal"  # thermal | solid | none | thru_hole_only (Issue #30)
     thermal_gap: float = None  # (thermal_gap X) mm; None = KiCad default (0.5 mm)
     thermal_bridge_width: float = None  # (thermal_bridge_width X) mm; None = KiCad default
+    thermal_bridge_angle: float = None  # (thermal_bridge_angle deg); None = KiCad default (45 for circles)
     in_footprint: bool = False  # #478: zone is owned by a footprint (nested in its
     # (footprint ...) block). Points are still BOARD coordinates. Consumers treat it
     # as normal copper/keep-out; plane creation must not replace or abort on it.
@@ -5136,6 +5141,13 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                     else:
                         _trap_unrot_bbox = (size_x, size_y)
 
+            _ptg_m = re.search(r'\(thermal_gap\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
+            _ptg = float(_ptg_m.group(1)) if _ptg_m else None
+            _ptbw_m = re.search(r'\(thermal_bridge_width\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
+            _ptbw = float(_ptbw_m.group(1)) if _ptbw_m else None
+            _ptba_m = re.search(r'\(thermal_bridge_angle\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
+            _ptba = float(_ptba_m.group(1)) if _ptba_m else None
+
             pad = Pad(
                 component_ref=reference,
                 pad_number=pad_num,
@@ -5176,6 +5188,9 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 rect_delta=pad_rect_delta,
                 trapezoid_layer_specs=pad_trap_specs,
                 _trapezoid_unrot_bbox=_trap_unrot_bbox,
+                thermal_gap=_ptg,
+                thermal_bridge_width=_ptbw,
+                thermal_bridge_angle=_ptba,
             )
 
             footprint.pads.append(pad)
@@ -7454,6 +7469,8 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
         zone_thermal_gap = float(_tg_match.group(1)) if _tg_match else None
         _tb_match = re.search(r'\(thermal_bridge_width\s+(' + _NUM_RE + r')\)', zone_header)
         zone_thermal_bridge = float(_tb_match.group(1)) if _tb_match else None
+        _tba_match = re.search(r'\(thermal_bridge_angle\s+(' + _NUM_RE + r')\)', zone_header)
+        zone_thermal_angle = float(_tba_match.group(1)) if _tba_match else None
         # #1164: a teardrop area is (attr (teardrop (type padvia|track_end)))
         # in the header. A pad's own `(teardrops ...)` settings never reach a
         # zone block.
@@ -7519,6 +7536,7 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
                 connect_pads=zone_connect_pads,
                 thermal_gap=zone_thermal_gap,
                 thermal_bridge_width=zone_thermal_bridge,
+                thermal_bridge_angle=zone_thermal_angle,
                 in_footprint=in_footprint,
                 teardrop=is_teardrop,
                 holes=holes,
@@ -9839,6 +9857,32 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 except Exception:
                     geometry_approximations.append('padstack geometry unavailable')
 
+            _pn_tg = None
+            _pn_tbw = None
+            _pn_tba = None
+            try:
+                if hasattr(pad, 'GetThermalGap'):
+                    _v_tg = pad.GetThermalGap()
+                    if _v_tg is not None and _v_tg > 0:
+                        _pn_tg = to_mm(_v_tg)
+            except Exception:
+                _pn_tg = None
+            try:
+                if hasattr(pad, 'GetThermalBridgeWidth'):
+                    _v_tbw = pad.GetThermalBridgeWidth()
+                    if _v_tbw is not None and _v_tbw > 0:
+                        _pn_tbw = to_mm(_v_tbw)
+            except Exception:
+                _pn_tbw = None
+            try:
+                if hasattr(pad, 'GetThermalSpokeAngleDegrees'):
+                    _pn_tba = float(pad.GetThermalSpokeAngleDegrees())
+                elif hasattr(pad, 'GetThermalSpokeAngle'):
+                    _ang_p = pad.GetThermalSpokeAngle()
+                    _pn_tba = float(_ang_p.AsDegrees()) if hasattr(_ang_p, 'AsDegrees') else float(_ang_p)
+            except Exception:
+                _pn_tba = None
+
             pad_obj = Pad(
                 component_ref=reference,
                 pad_number=pad_num,
@@ -9876,6 +9920,9 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 rect_delta=pad_rect_delta,
                 trapezoid_layer_specs=pad_trap_specs,
                 _trapezoid_unrot_bbox=_trap_unrot_bbox,
+                thermal_gap=_pn_tg,
+                thermal_bridge_width=_pn_tbw,
+                thermal_bridge_angle=_pn_tba,
             )
 
             footprint.pads.append(pad_obj)
@@ -10794,6 +10841,7 @@ def _extract_zones_from_pcbnew(board, to_mm, get_layer_name):
                         break
                     except Exception:
                         pass
+            _z_tang = None
             # #1164: the text parser's (attr (teardrop ...)); pcbnew 8+.
             try:
                 _td = bool(zone.IsTeardropArea())
@@ -10822,6 +10870,7 @@ def _extract_zones_from_pcbnew(board, to_mm, get_layer_name):
                     connect_pads=_z_connect_pads,
                     thermal_gap=_z_tgap,
                     thermal_bridge_width=_z_tbr,
+                    thermal_bridge_angle=_z_tang,
                     in_footprint=_in_fp,
                     teardrop=_td,
                     holes=holes,
