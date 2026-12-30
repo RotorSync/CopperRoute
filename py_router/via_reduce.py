@@ -59,6 +59,57 @@ def _seg_seg_intersection_t(
     return None
 
 
+def _safe_via_support_counts(vias, segs, pads, copper_layers, via_support_parts_fn) -> Dict[int, int]:
+    """Compute `{id(v): support_layer_count}` via Rust-backed batching for concrete
+    Via/Segment inputs, with exact sequential fallback for proxies/exceptions (Codex M2/M3)."""
+    if not vias:
+        return {}
+    from kicad_parser import Via as _VRViaCls, Segment as _VRSegCls
+    if (all(type(vv) is _VRViaCls for vv in vias)
+            and all(type(ss) is _VRSegCls for ss in segs)):
+        try:
+            from check_weird import via_support_parts_batch as _vr_vsp_batch
+            return {
+                id(vv): len(set(fx) | set(bs.values()))
+                for vv, (_, fx, bs) in zip(vias, _vr_vsp_batch(vias, segs, pads, [], copper_layers))
+            }
+        except Exception:
+            pass
+    out = {}
+    for vv in vias:
+        _, fx, bs = via_support_parts_fn(vv, segs, pads, [], copper_layers)
+        out[id(vv)] = len(set(fx) | set(bs.values()))
+    return out
+
+
+def _safe_via_support_guard(vias, base_sup, segs, pads, copper_layers, via_support_parts_fn) -> bool:
+    """Return True iff every via with `base_sup >= 1` keeps >= min(b_s, 2) support
+    layers, preserving exact sequential short-circuit & proxy parity (Codex M2/M3)."""
+    req_vias = [vv for vv in vias if base_sup.get(id(vv), 0) >= 1]
+    if not req_vias:
+        return True
+    from kicad_parser import Via as _VRViaCls, Segment as _VRSegCls
+    if (all(type(vv) is _VRViaCls for vv in req_vias)
+            and all(type(ss) is _VRSegCls for ss in segs)):
+        try:
+            from check_weird import via_support_parts_batch as _vr_vsp_batch
+            for vv, (_sp, _fx, _bs) in zip(
+                req_vias, _vr_vsp_batch(req_vias, segs, pads, [], copper_layers)
+            ):
+                b_s = base_sup.get(id(vv), 0)
+                if len(set(_fx) | set(_bs.values())) < min(b_s, 2):
+                    return False
+            return True
+        except Exception:
+            pass
+    for vv in req_vias:
+        b_s = base_sup.get(id(vv), 0)
+        _sp, _fx, _bs = via_support_parts_fn(vv, segs, pads, [], copper_layers)
+        if len(set(_fx) | set(_bs.values())) < min(b_s, 2):
+            return False
+    return True
+
+
 def _pad_conservative_radius(pad, cap_a=None, cap_b=None, cap_r: Optional[float] = None) -> float:
     """Conservative bounding radius around (pad.global_x, pad.global_y) covering
     rotated rectangle, offset, custom/trapezoid/padstack copper polygons, and drill capsule."""
@@ -1179,13 +1230,10 @@ def absorb_th_pad_via_leaves(
                             base_dangles = dangling_end_count_fn(net_segs, net_vias, net_pads)
                             base_cyc, base_cu_comps = _build_net_topology(
                                 net_segs, net_vias, net_pads, copper_layers, tol)
-                            base_sup = {}
-                            for vv in net_vias:
-                                if vv is v:
-                                    continue
-                                _, fx, bs = via_support_parts(
-                                    vv, net_segs, net_pads, [], copper_layers)
-                                base_sup[id(vv)] = len(set(fx) | set(bs.values()))
+                            _other_vias = [vv for vv in net_vias if vv is not v]
+                            base_sup = _safe_via_support_counts(
+                                _other_vias, net_segs, net_pads, copper_layers, via_support_parts
+                            )
 
                         trial_segs = [s for s in net_segs if id(s) not in chain_ids] + cand
                         trial_vias = [vv for vv in net_vias if vv is not v]
@@ -2615,11 +2663,9 @@ def flatten_via_branches(
 
                         trial_segs = [s for s in net_segs if id(s) not in chain_seg_ids] + cand
                         trial_vias = [v for v in net_vias if id(v) not in chain_via_ids]
-                        base_sup = {}
-                        for vv in trial_vias:
-                            _, fx, bs = via_support_parts(
-                                vv, net_segs, net_pads, [], copper_layers)
-                            base_sup[id(vv)] = len(set(fx) | set(bs.values()))
+                        base_sup = _safe_via_support_counts(
+                            trial_vias, net_segs, net_pads, copper_layers, via_support_parts
+                        )
 
                         after_conn = check_net_connectivity(
                             net_id, trial_segs, trial_vias, net_pads, unflashed_hole_only=True)
@@ -2634,14 +2680,10 @@ def flatten_via_branches(
                         if not via_support_ok_fn(trial_segs, trial_vias, net_pads, base_sup):
                             return False
                         # Codex R1 P1 #3: strictly guard ALL retained vias including single-supported (b==1)
-                        for vv in trial_vias:
-                            b_s = base_sup.get(id(vv), 0)
-                            if b_s >= 1:
-                                _sp, _fx, _bs = via_support_parts(
-                                    vv, trial_segs, net_pads, [], copper_layers)
-                                _a_s = len(set(_fx) | set(_bs.values()))
-                                if _a_s < min(b_s, 2):
-                                    return False
+                        if not _safe_via_support_guard(
+                            trial_vias, base_sup, trial_segs, net_pads, copper_layers, via_support_parts
+                        ):
+                            return False
                         after_cyc, after_cu_comps = _build_net_topology(
                             trial_segs, trial_vias, net_pads, copper_layers, tol)
                         if after_cyc > base_cyc or after_cu_comps > base_cu_comps:
@@ -3323,20 +3365,14 @@ def _prune_redundant_vias(
                         continue
                     if dangling_end_count_fn(trial_segs, trial_vias, net_pads) > base_dangles:
                         continue
-                    base_sup = {}
-                    for vv in trial_vias:
-                        _, fx, bs = via_support_parts(vv, net_segs, net_pads, [], copper_layers)
-                        base_sup[id(vv)] = len(set(fx) | set(bs.values()))
+                    base_sup = _safe_via_support_counts(
+                        trial_vias, net_segs, net_pads, copper_layers, via_support_parts
+                    )
                     if not via_support_ok_fn(trial_segs, trial_vias, net_pads, base_sup):
                         continue
-                    sup_lost = False
-                    for vv in trial_vias:
-                        b_s = base_sup.get(id(vv), 0)
-                        if b_s >= 1:
-                            _, _fx, _bs = via_support_parts(vv, trial_segs, net_pads, [], copper_layers)
-                            if len(set(_fx) | set(_bs.values())) < min(b_s, 2):
-                                sup_lost = True
-                                break
+                    sup_lost = not _safe_via_support_guard(
+                        trial_vias, base_sup, trial_segs, net_pads, copper_layers, via_support_parts
+                    )
                     if sup_lost:
                         continue
                     after_cyc, after_cu_comps = _build_net_topology(
@@ -3950,10 +3986,9 @@ def _steiner_zero_via_bridge_cut(
                             net_segs, net_vias, net_pads, copper_layers, tol
                         )
                         base_pcomps_sets = [frozenset(id(p) for p in pc[0]) for pc in _b_pc]
-                        base_via_sup_cache = {}
-                        for _vv_b in net_vias:
-                            _, _fx_b, _bs_b = via_support_parts(_vv_b, net_segs, net_pads, [], copper_layers)
-                            base_via_sup_cache[id(_vv_b)] = len(set(_fx_b) | set(_bs_b.values()))
+                        base_via_sup_cache = _safe_via_support_counts(
+                            net_vias, net_segs, net_pads, copper_layers, via_support_parts
+                        )
                     return base_conn.get("connected") is not False
 
                 def _resolve_cut_widths(
@@ -4185,12 +4220,10 @@ def _steiner_zero_via_bridge_cut(
                     base_sup = {id(vv): base_via_sup_cache.get(id(vv), 0) for vv in trial_vias}
                     if not via_support_ok_fn(trial_segs, trial_vias, net_pads, base_sup):
                         return False
-                    for vv in trial_vias:
-                        b_s = base_sup.get(id(vv), 0)
-                        if b_s >= 1:
-                            _, _fx, _bs = via_support_parts(vv, trial_segs, net_pads, [], copper_layers)
-                            if len(set(_fx) | set(_bs.values())) < min(b_s, 2):
-                                return False
+                    if not _safe_via_support_guard(
+                        trial_vias, base_sup, trial_segs, net_pads, copper_layers, via_support_parts
+                    ):
+                        return False
                     # Codex Blocker 4: verify every formerly physically-connected pad retains
                     # physical copper attachment in a single component (no 0.4mm nominal credit).
                     _t_pc, _t_pl = _fast_net_components(trial_segs, trial_vias, net_pads, copper_layers, tol)

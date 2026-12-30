@@ -61,25 +61,27 @@ def _dangling_endpoints_layered(pcb_data, tol: float = _STUB_TOL):
     other same-net copper ON THE SAME LAYER (segment endpoint / pad center /
     layer-spanning via center / same-net T-junction within ``tol``) and not
     inside a same-net+layer zone. Returns list of (x, y, seg, net_id, layer)."""
-    from geometry_utils import via_copper_layers
+    from geometry_utils import via_copper_layers, PARTIAL_VIA_TYPES as _BSR_PARTIAL_VT
+    from kicad_parser import Via as _BSR_ViaCls
     cu_layers = list(
         getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
         or ['F.Cu', 'B.Cu']
     )
     cell = max(0.04, 2.0 * tol)
+    _floor = math.floor
+    _hypot = math.hypot
     grid = defaultdict(list)
-
-    def gkey(nid, layer, px, py):
-        return (nid, layer, int(math.floor(px / cell)), int(math.floor(py / cell)))
-
-    def add_pt(nid, layer, px, py):
-        grid[gkey(nid, layer, px, py)].append((px, py))
 
     segs_by_net_layer = defaultdict(list)
     for s in pcb_data.segments:
-        add_pt(s.net_id, s.layer, s.start_x, s.start_y)
-        add_pt(s.net_id, s.layer, s.end_x, s.end_y)
-        segs_by_net_layer[(s.net_id, s.layer)].append(s)
+        nid_s = s.net_id
+        lyr_s = s.layer
+        sx, sy, ex, ey = s.start_x, s.start_y, s.end_x, s.end_y
+        grid[(nid_s, lyr_s, int(_floor(sx / cell)), int(_floor(sy / cell)))].append((sx, sy))
+        grid[(nid_s, lyr_s, int(_floor(ex / cell)), int(_floor(ey / cell)))].append((ex, ey))
+        segs_by_net_layer[(nid_s, lyr_s)].append(s)
+
+    _pl_memo = {}
     for nid, pads in pcb_data.pads_by_net.items():
         for p in pads:
             if getattr(p, 'pad_type', '') == 'np_thru_hole':
@@ -87,52 +89,84 @@ def _dangling_endpoints_layered(pcb_data, tol: float = _STUB_TOL):
             if pad_is_plated_through(p):
                 p_layers = cu_layers
             else:
-                p_layers = expand_pad_layers(getattr(p, 'layers', None) or (), cu_layers)
-            for pl in p_layers:
-                add_pt(nid, pl, p.global_x, p.global_y)
+                _raw_pl = getattr(p, 'layers', None) or ()
+                _pl_k = tuple(_raw_pl)
+                p_layers = _pl_memo.get(_pl_k)
+                if p_layers is None:
+                    # Codex L1: pass materialized tuple so one-shot iterables are not exhausted
+                    p_layers = expand_pad_layers(_pl_k, cu_layers)
+                    _pl_memo[_pl_k] = p_layers
+            if p_layers:
+                # Codex L2: only quantize pad coordinates when the pad actually lands on copper
+                px_p, py_p = p.global_x, p.global_y
+                gx_p, gy_p = int(_floor(px_p / cell)), int(_floor(py_p / cell))
+                for pl in p_layers:
+                    grid[(nid, pl, gx_p, gy_p)].append((px_p, py_p))
     for v in pcb_data.vias:
-        for vl in via_copper_layers(v, cu_layers):
-            add_pt(v.net_id, vl, v.x, v.y)
+        if type(v) is _BSR_ViaCls and getattr(v, 'via_type', 'through') not in _BSR_PARTIAL_VT:
+            v_ls = cu_layers
+        else:
+            v_ls = via_copper_layers(v, cu_layers)
+        if v_ls:
+            # Codex L2: only quantize via coordinates when the via spans a copper layer
+            vx_v, vy_v = v.x, v.y
+            gx_v, gy_v = int(_floor(vx_v / cell)), int(_floor(vy_v / cell))
+            nid_v = v.net_id
+            for vl in v_ls:
+                grid[(nid_v, vl, gx_v, gy_v)].append((vx_v, vy_v))
 
+    # Wave 67: Build per-(net_id, layer) T-junction segment grids LAZILY only
+    # when an endpoint actually has < 2 nearby points in `grid` (skips ~95%+
+    # of whole-board tgrid construction on clean routed boards).
     tcell = 2.0
-    tgrid = defaultdict(list)
-    tlarge = defaultdict(list)
-    for (nid, layer), segs in segs_by_net_layer.items():
-        for s in segs:
-            gx0 = int(math.floor((min(s.start_x, s.end_x) - tol) / tcell))
-            gx1 = int(math.floor((max(s.start_x, s.end_x) + tol) / tcell))
-            gy0 = int(math.floor((min(s.start_y, s.end_y) - tol) / tcell))
-            gy1 = int(math.floor((max(s.start_y, s.end_y) + tol) / tcell))
+    _nl_tindex_cache = {}
+
+    def _get_nl_tindex(net_id, layer):
+        nl_k = (net_id, layer)
+        ti = _nl_tindex_cache.get(nl_k)
+        if ti is not None:
+            return ti
+        tg = defaultdict(list)
+        tl = []
+        for s in segs_by_net_layer.get(nl_k, ()):
+            gx0 = int(_floor((min(s.start_x, s.end_x) - tol) / tcell))
+            gx1 = int(_floor((max(s.start_x, s.end_x) + tol) / tcell))
+            gy0 = int(_floor((min(s.start_y, s.end_y) - tol) / tcell))
+            gy1 = int(_floor((max(s.start_y, s.end_y) + tol) / tcell))
             if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 64:
-                tlarge[(nid, layer)].append(s)
+                tl.append(s)
             else:
                 for gx in range(gx0, gx1 + 1):
                     for gy in range(gy0, gy1 + 1):
-                        tgrid[(nid, layer, gx, gy)].append(s)
+                        tg[(gx, gy)].append(s)
+        ti = (tg, tl)
+        _nl_tindex_cache[nl_k] = ti
+        return ti
 
     def count_near(px, py, net_id, layer):
         c = 0
-        kx = int(math.floor(px / cell))
-        ky = int(math.floor(py / cell))
+        kx = int(_floor(px / cell))
+        ky = int(_floor(py / cell))
         for dx in (-1, 0, 1):
             for dy in (-1, 0, 1):
                 for (qx, qy) in grid.get((net_id, layer, kx + dx, ky + dy), ()):
-                    if math.hypot(px - qx, py - qy) <= tol:
+                    if _hypot(px - qx, py - qy) <= tol:
                         c += 1
                         if c >= 2:
                             return c
-        tkx, tky = int(math.floor(px / tcell)), int(math.floor(py / tcell))
-        for o in tgrid.get((net_id, layer, tkx, tky), ()):
-            if (math.hypot(px - o.start_x, py - o.start_y) <= tol
-                    or math.hypot(px - o.end_x, py - o.end_y) <= tol):
+        tg, tl = _get_nl_tindex(net_id, layer)
+        tkx, tky = int(_floor(px / tcell)), int(_floor(py / tcell))
+        for o in tg.get((tkx, tky), ()):
+            if (_hypot(px - o.start_x, py - o.start_y) <= tol
+                    or _hypot(px - o.end_x, py - o.end_y) <= tol):
                 continue
             if _pt_seg_dist(px, py, o.start_x, o.start_y, o.end_x, o.end_y) <= tol:
                 c += 1
                 if c >= 2:
                     return c
-        for o in tlarge.get((net_id, layer), ()):
-            if (math.hypot(px - o.start_x, py - o.start_y) <= tol
-                    or math.hypot(px - o.end_x, py - o.end_y) <= tol):
+        for o in tl:
+            if (_hypot(px - o.start_x, py - o.start_y) <= tol
+                    or _hypot(px - o.end_x, py - o.end_y) <= tol):
                 continue
             if _pt_seg_dist(px, py, o.start_x, o.start_y, o.end_x, o.end_y) <= tol:
                 c += 1

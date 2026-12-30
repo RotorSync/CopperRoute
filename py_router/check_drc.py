@@ -1336,6 +1336,33 @@ class FilledGraphic:
         return best
 
 
+def _board_graphic_segments(pcb_data) -> tuple:
+    """Return cached tuple of graphic segments (`graphic=True` or `graphic_ring`)
+    keyed on `_copper_epoch` and segment-list endpoints (matching the
+    pcb_modification.bump_copper_epoch mutation contract; Wave 68 / Codex H1)."""
+    segs = pcb_data.segments
+    n = len(segs)
+    seg_id = id(segs)
+    ep = getattr(pcb_data, '_copper_epoch', -1)
+    cached = getattr(pcb_data, '_graphic_segs_cache', None)
+    if cached is not None:
+        c_ep, c_id, c_len, c_first, c_last, c_gsegs = cached
+        if c_ep == ep and c_id == seg_id and n == c_len:
+            if n == 0 or (segs[0] is c_first and segs[-1] is c_last):
+                return c_gsegs
+    gsegs = tuple(
+        sg for sg in segs
+        if getattr(sg, 'graphic', False) or getattr(sg, 'graphic_ring', None)
+    )
+    try:
+        pcb_data._graphic_segs_cache = (
+            ep, seg_id, n, segs[0] if n else None, segs[-1] if n else None, gsegs
+        )
+    except (AttributeError, TypeError):
+        pass
+    return gsegs
+
+
 def filled_graphic_shapes(pcb_data) -> List[FilledGraphic]:
     """Every FILLED copper graphic on the board, one record each (#1181).
 
@@ -1346,14 +1373,20 @@ def filled_graphic_shapes(pcb_data) -> List[FilledGraphic]:
     graded the short clean. The obstacle map stamps these interiors and
     check_drc grades containment in them.
     """
-    segs = pcb_data.segments
-    _ck = (getattr(pcb_data, '_copper_epoch', -1), id(segs), len(segs),
-           id(segs[0]) if segs else 0, id(segs[-1]) if segs else 0)
+    gsegs = _board_graphic_segments(pcb_data)
+    if not gsegs:
+        return []
+    _ck = tuple(
+        (id(sg), getattr(sg, 'graphic_ring', None), sg.layer, sg.net_id,
+         getattr(sg, 'owner_ref', ''), getattr(sg, 'graphic_kind', ''),
+         getattr(sg, 'graphic_circle', None))
+        for sg in gsegs
+    )
     _cached = getattr(pcb_data, '_filled_graphic_shapes_cache', None)
     if _cached is not None and _cached[0] == _ck:
         return list(_cached[1])
     out: Dict[tuple, FilledGraphic] = {}
-    for sg in segs:
+    for sg in gsegs:
         ring = getattr(sg, 'graphic_ring', None)
         if not ring or len(ring) < 3:
             continue
@@ -1882,9 +1915,70 @@ def graphic_own_pad_nets(pcb_data, pad_net_overrides=None):
     two must not disagree about what "touches" means, and erring narrow lifts
     less, which is the safe direction for a generator.
     """
-    out = {}
+    gsegs = _board_graphic_segments(pcb_data)
+    if not gsegs:
+        return {}
     fps = getattr(pcb_data, 'footprints', None) or {}
-    for g in pcb_data.segments:
+    if not fps:
+        return {}
+    _cu_board = getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+    _cu_key = tuple(_cu_board) if _cu_board else None
+    _cache_key = None
+    if pad_net_overrides is None:
+        _g_sig = []
+        _owner_fps = {}
+        for g in gsegs:
+            if not getattr(g, 'graphic', False):
+                continue
+            owner = getattr(g, 'owner_ref', '')
+            fp = fps.get(owner) if owner else None
+            if fp is None:
+                continue
+            _g_sig.append((id(g), g.start_x, g.start_y, g.end_x, g.end_y, g.width, g.layer, owner))
+            if owner not in _owner_fps:
+                _owner_fps[owner] = fp
+        if not _g_sig:
+            return {}
+        # Codex H2/L1/L2: bypass memoization if any owner pad is a custom proxy,
+        # polygon/trapezoid pad, or carries a one-shot non-sequence layers iterable;
+        # include pad_number and rotation in the standard-Pad signature.
+        _can_cache = True
+        _fp_sig_list = []
+        for owner, fp in sorted(_owner_fps.items()):
+            _pd_sigs = []
+            for pd in fp.pads:
+                if (type(pd) is not Pad
+                        or pd.polygons
+                        or pd.trapezoid_polygons
+                        or pd.trapezoid_layer_specs
+                        or pd._trapezoid_unrot_bbox is not None):
+                    _can_cache = False
+                    break
+                _raw_ls = pd.layers
+                if _raw_ls is not None and not isinstance(_raw_ls, (list, tuple, set, frozenset)):
+                    _can_cache = False
+                    break
+                _pd_sigs.append((
+                    id(pd), pd.pad_number, pd.net_id,
+                    pd.global_x, pd.global_y, pd.size_x, pd.size_y,
+                    pd.shape, pd.rotation, pd.rect_rotation,
+                    pd.roundrect_rratio, tuple(_raw_ls) if _raw_ls else (),
+                ))
+            if not _can_cache:
+                break
+            _fp_sig_list.append((
+                owner, id(fp),
+                tuple(tuple(grp) for grp in (getattr(fp, 'net_tie_groups', None) or ())),
+                tuple(_pd_sigs),
+            ))
+        if _can_cache:
+            _cache_key = (_cu_key, tuple(_g_sig), tuple(_fp_sig_list))
+            _cached = getattr(pcb_data, '_graphic_own_pad_nets_cache', None)
+            if _cached is not None and _cached[0] == _cache_key:
+                return dict(_cached[1])
+
+    out = {}
+    for g in gsegs:
         if not getattr(g, 'graphic', False):
             continue
         owner = getattr(g, 'owner_ref', '')
@@ -1893,7 +1987,7 @@ def graphic_own_pad_nets(pcb_data, pad_net_overrides=None):
             continue
         hw = g.width / 2.0
         nets = set()
-        _cu_all = getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or [g.layer]
+        _cu_all = _cu_board or [g.layer]
         for pd in fp.pads:
             pd_nid = (pad_net_overrides.get(id(pd), pd.net_id)
                       if pad_net_overrides else pd.net_id)
@@ -1922,6 +2016,11 @@ def graphic_own_pad_nets(pcb_data, pad_net_overrides=None):
         nets |= tie
         if nets:
             out[id(g)] = frozenset(nets)
+    if _cache_key is not None:
+        try:
+            pcb_data._graphic_own_pad_nets_cache = (_cache_key, dict(out))
+        except (AttributeError, TypeError):
+            pass
     return out
 
 
@@ -2321,7 +2420,9 @@ def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
     return False
 
 
-def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] = None) -> float:
+def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] = None,
+                          _abs=abs, _sqrt=math.sqrt,
+                          _radians=math.radians, _cos=math.cos, _sin=math.sin) -> float:
     """Edge-to-edge distance from a point to a pad's copper (0 if inside the
     copper). Handles custom-polygon pads, rounded/rect/circle/oval shapes, and
     diagonal (rect_rotation) pads -- the same geometry the pad-segment and
@@ -2354,18 +2455,18 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
     rot = pad.rect_rotation
     if rot:
         # Preserve exact _into_pad_frame + point_to_rect_distance rounding order
-        rad = math.radians(rot)
-        c = math.cos(rad)
-        s = math.sin(rad)
+        rad = _radians(rot)
+        c = _cos(rad)
+        s = _sin(rad)
         dx0 = px - cx
         dy0 = py - cy
         rx = cx + dx0 * c + dy0 * s
         ry = cy - dx0 * s + dy0 * c
-        rel_x = abs(rx - cx)
-        rel_y = abs(ry - cy)
+        rel_x = _abs(rx - cx)
+        rel_y = _abs(ry - cy)
     else:
-        rel_x = abs(px - cx)
-        rel_y = abs(py - cy)
+        rel_x = _abs(px - cx)
+        rel_y = _abs(py - cy)
 
     if cr > 0.0:
         ihx = hx - cr
@@ -2373,7 +2474,7 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
         if rel_x > ihx and rel_y > ihy:
             dx = rel_x - ihx
             dy = rel_y - ihy
-            d = math.sqrt(dx * dx + dy * dy) - cr
+            d = _sqrt(dx * dx + dy * dy) - cr
             return d if d > 0.0 else 0.0
 
     # Match max(0, rel - half) including NaN -> 0.0
@@ -2381,7 +2482,7 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
     dx = dx if dx > 0.0 else 0.0
     dy = rel_y - hy
     dy = dy if dy > 0.0 else 0.0
-    return math.sqrt(dx * dx + dy * dy)
+    return _sqrt(dx * dx + dy * dy)
 
 
 def _pad_perimeter_points(pad: Pad, n_per_side: int = 8) -> List[Tuple[float, float]]:
@@ -3122,12 +3223,17 @@ def npth_slot_capsules(pcb_data):
     """
     caps = []
     from kicad_parser import pad_drill_capsule as _pdc
+    _PadCls = Pad
+    _hypot = math.hypot
     for fp in pcb_data.footprints.values():
         for pd in fp.pads:
-            if getattr(pd, 'pad_type', '') != 'np_thru_hole' or pd.drill <= 0:
+            if type(pd) is _PadCls:
+                if pd.pad_type != 'np_thru_hole' or pd.drill <= 0:
+                    continue
+            elif getattr(pd, 'pad_type', '') != 'np_thru_hole' or pd.drill <= 0:
                 continue
             (p1, p2, r) = _pdc(pd)
-            if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 1e-9:
+            if _hypot(p2[0] - p1[0], p2[1] - p1[1]) <= 1e-9:
                 continue  # round drill: not part of the milled edge
             caps.append((p1, p2, r, f"{pd.component_ref}.{pd.pad_number}"))
     return caps

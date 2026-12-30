@@ -1006,23 +1006,52 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size,
     if not fps_map:
         return None
 
-    # Build/reuse static per-layer pad spatial buckets (pads don't move during rescue)
-    cache = getattr(pcb_data, '_rescue_pad_grid_cache', None)
-    if cache is None:
-        cell = 2.0
+    # Build/reuse per-layer pad spatial buckets, validated against live footprint
+    # pad membership, coordinates, pad_type, layers, and copper_layers (Codex M1).
+    cell = 2.0
+    _cu_sig = tuple(copper_layers)
+    _grid_sig_ok = True
+    _fp_grid_sig_items = []
+    for _fp_g in fps_map.values():
+        _p_items = []
+        for _p_g in _fp_g.pads:
+            _raw_pls = getattr(_p_g, 'layers', None)
+            if _raw_pls is not None and not isinstance(_raw_pls, (list, tuple, set, frozenset)):
+                _grid_sig_ok = False
+                break
+            _p_items.append((
+                id(_p_g),
+                getattr(_p_g, 'pad_type', ''),
+                _p_g.global_x,
+                _p_g.global_y,
+                tuple(_raw_pls) if _raw_pls else (),
+            ))
+        if not _grid_sig_ok:
+            break
+        _fp_grid_sig_items.append((id(_fp_g), tuple(_p_items)))
+    _grid_key = (_cu_sig, id(fps_map), tuple(_fp_grid_sig_items)) if _grid_sig_ok else None
+    cache = getattr(pcb_data, '_rescue_pad_grid_cache', None) if _grid_key is not None else None
+    if cache is not None and len(cache) == 3 and cache[0] == _grid_key:
+        _, cell, by_layer = cache
+    else:
         by_layer = {}
         for fp in fps_map.values():
             for p in fp.pads:
                 if getattr(p, 'pad_type', '') == 'np_thru_hole':
                     continue
-                pls = expand_pad_layers(getattr(p, 'layers', None) or (), copper_layers)
+                _raw_pls = getattr(p, 'layers', None) or ()
+                pls = expand_pad_layers(_raw_pls, copper_layers)
+                if not pls:
+                    continue
                 gx = int(math.floor(p.global_x / cell))
                 gy = int(math.floor(p.global_y / cell))
                 for L in pls:
                     by_layer.setdefault(L, {}).setdefault((gx, gy), []).append(p)
-        cache = (cell, by_layer)
-        pcb_data._rescue_pad_grid_cache = cache
-    cell, by_layer = cache
+        if _grid_key is not None:
+            try:
+                pcb_data._rescue_pad_grid_cache = (_grid_key, cell, by_layer)
+            except (AttributeError, TypeError):
+                pass
 
     net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
     net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
@@ -1124,43 +1153,74 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size,
         best_exit = -1e9
         if _fast_analytic:
             near_foreign.sort(key=lambda fp: (fp.global_x - cx) ** 2 + (fp.global_y - cy) ** 2)
-            fp0 = near_foreign[0]
-            nf_rest = near_foreign[1:]
-            for (lx, ly, half_edge_step) in perim_pts:
-                wx = cx + lx * ca - ly * sa
-                wy = cy + lx * sa + ly * ca
-                thresh = best_exit + half_tw - half_edge_step - 1e-9 - 1e-12 * abs(best_exit)
-                d_min = point_to_pad_distance(wx, wy, fp0)
-                if not (d_min < thresh):
-                    for fp in nf_rest:
-                        d = point_to_pad_distance(wx, wy, fp)
-                        if d < thresh:
-                            d_min = d
-                            break
-                        if d < d_min:
-                            d_min = d
-                c_here = d_min - half_tw + half_edge_step
-                if c_here > best_exit:
-                    best_exit = c_here
-            if has_multi_layer and via_size > 0:
-                half_vs = via_size * 0.5
-                for (vlx, vly) in ((0.0, 0.0), (hx * 0.5, 0.0), (-hx * 0.5, 0.0),
-                                   (0.0, hy * 0.5), (0.0, -hy * 0.5)):
-                    vwx = cx + vlx * ca - vly * sa
-                    vwy = cy + vlx * sa + vly * ca
-                    thresh_v = best_exit + half_vs - 1e-9 - 1e-12 * abs(best_exit)
-                    d_ctr = point_to_pad_distance(vwx, vwy, fp0)
-                    if not (d_ctr < thresh_v):
+            # Wave 67: Cache per-pad static escape bound keyed by live pad + sorted
+            # neighbor geometry + (track_w, via_size, has_multi_layer). Eliminates
+            # ~95% of repeated point_to_pad_distance sweeps across rescue attempts
+            # while immediately invalidating on any pad/neighbor move or resize.
+            _bcache = getattr(pcb_data, '_rescue_pad_bound_cache', None)
+            if _bcache is None:
+                _bcache = {}
+                pcb_data._rescue_pad_bound_cache = _bcache
+            _nf_sig = tuple(
+                (fp.global_x, fp.global_y, fp.size_x, fp.size_y, fp.shape,
+                 fp.rect_rotation or 0.0, fp.roundrect_rratio if fp.shape == 'roundrect' else 0.0)
+                for fp in near_foreign
+            )
+            # Codex L3: preserve exact numeric types (e.g. np.float32 vs Python float)
+            # so cache keys never conflate distinct arithmetic types.
+            _use_via_b = bool(has_multi_layer and via_size > 0)
+            _bkey = (
+                cx, cy, hx, hy, ca, sa,
+                type(track_w), float(track_w),
+                type(via_size) if _use_via_b else float,
+                float(via_size) if _use_via_b else 0.0,
+                _use_via_b,
+                _nf_sig,
+            )
+            _cached_exit = _bcache.get(_bkey)
+            if _cached_exit is not None:
+                best_exit = _cached_exit
+            else:
+                fp0 = near_foreign[0]
+                nf_rest = near_foreign[1:]
+                for (lx, ly, half_edge_step) in perim_pts:
+                    wx = cx + lx * ca - ly * sa
+                    wy = cy + lx * sa + ly * ca
+                    thresh = best_exit + half_tw - half_edge_step - 1e-9 - 1e-12 * abs(best_exit)
+                    d_min = point_to_pad_distance(wx, wy, fp0)
+                    if not (d_min < thresh):
                         for fp in nf_rest:
-                            d = point_to_pad_distance(vwx, vwy, fp)
-                            if d < thresh_v:
-                                d_ctr = d
+                            d = point_to_pad_distance(wx, wy, fp)
+                            if d < thresh:
+                                d_min = d
                                 break
-                            if d < d_ctr:
-                                d_ctr = d
-                    v_clr = d_ctr - half_vs
-                    if v_clr > best_exit:
-                        best_exit = v_clr
+                            if d < d_min:
+                                d_min = d
+                    c_here = d_min - half_tw + half_edge_step
+                    if c_here > best_exit:
+                        best_exit = c_here
+                if has_multi_layer and via_size > 0:
+                    half_vs = via_size * 0.5
+                    for (vlx, vly) in ((0.0, 0.0), (hx * 0.5, 0.0), (-hx * 0.5, 0.0),
+                                       (0.0, hy * 0.5), (0.0, -hy * 0.5)):
+                        vwx = cx + vlx * ca - vly * sa
+                        vwy = cy + vlx * sa + vly * ca
+                        thresh_v = best_exit + half_vs - 1e-9 - 1e-12 * abs(best_exit)
+                        d_ctr = point_to_pad_distance(vwx, vwy, fp0)
+                        if not (d_ctr < thresh_v):
+                            for fp in nf_rest:
+                                d = point_to_pad_distance(vwx, vwy, fp)
+                                if d < thresh_v:
+                                    d_ctr = d
+                                    break
+                                if d < d_ctr:
+                                    d_ctr = d
+                        v_clr = d_ctr - half_vs
+                        if v_clr > best_exit:
+                            best_exit = v_clr
+                if len(_bcache) >= 4096:
+                    _bcache.clear()
+                _bcache[_bkey] = best_exit
         else:
             for (lx, ly, half_edge_step) in perim_pts:
                 wx = cx + lx * ca - ly * sa

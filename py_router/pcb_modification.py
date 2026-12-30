@@ -9238,11 +9238,31 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 return False
             return True
 
+        from check_weird import via_support_parts_batch as _vsp_batch_vso
+
         def _via_support_ok(trial_segs, trial_vias, net_pads, before_sup):
-            for v in trial_vias:
+            cand_vias = [v for v in trial_vias if before_sup.get(id(v), 0) >= 1]
+            if not cand_vias:
+                return True
+            # Codex M2/M3: restrict Rust/batch path to concrete Via/Segment
+            # instances and fall back to sequential via_support_parts on any
+            # exception to preserve exact short-circuit and proxy parity.
+            if (all(type(v) is Via for v in cand_vias)
+                    and all(type(sg) is Segment for sg in trial_segs)):
+                try:
+                    parts = _vsp_batch_vso(cand_vias, trial_segs, net_pads, [], copper_layers)
+                    for v, (span, fixed, by_seg) in zip(cand_vias, parts):
+                        if len(span) < 2:
+                            continue
+                        b = before_sup.get(id(v), 0)
+                        sup = set(fixed) | set(by_seg.values())
+                        if min(len(sup), 2) < min(b, 2):
+                            return False
+                    return True
+                except Exception:
+                    pass
+            for v in cand_vias:
                 b = before_sup.get(id(v), 0)
-                if b < 1:
-                    continue
                 span, fixed, by_seg = via_support_parts(v, trial_segs, net_pads, [], copper_layers)
                 if len(span) < 2:
                     continue
