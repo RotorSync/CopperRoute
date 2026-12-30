@@ -3552,10 +3552,10 @@ def oracle_reconnect(board_file: str, net_names, config,
                     pcb_data=pcb_data,
                     net_id=net_id,
                     candidate_track_width=rung_cfg.track_width)
-                rung_obstacles = None
                 if result:
                     used_via_size, used_via_drill = vs, vd
                     break
+                rung_obstacles = None
             used_width = config.track_width
             if result:
                 # Width upgrade (join-style): the narrow route found the
@@ -4006,6 +4006,9 @@ def oracle_reconnect(board_file: str, net_names, config,
                               f"<->({bx:.2f},{by:.2f})  FAILED (degenerate)")
                         failed += 1
                         continue
+            # Release per-rung obstacle map now that width upgrade and degenerate
+            # raw retry are done (GitHub #45/#50).
+            rung_obstacles = None
             # Same-net drill guard (#282 class): the link's obstacle map
             # excludes the net's OWN copper, so a new via can land within
             # hole-to-hole of an existing same-net via (0.355mm overlaps on

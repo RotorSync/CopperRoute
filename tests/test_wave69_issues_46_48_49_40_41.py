@@ -623,5 +623,76 @@ class TestWave69Issues46To49(unittest.TestCase):
             [],
         )
 
+    def test_issue50_oracle_width_upgrade_receives_live_rung_obstacles(self):
+        """GitHub #50: when a narrow via-rung route succeeds in oracle_reconnect,
+        the winning rung_obstacles MUST remain non-None for the width-upgrade
+        loop (and degenerate raw retry), and only be cleared afterward."""
+        import inspect, kicad_oracle
+        src = inspect.getsource(kicad_oracle.oracle_reconnect)
+        # Verify rung_obstacles = None does NOT precede `if result:` break in the via-rung loop
+        idx_rungs = src.index("for vs, vd in oracle_via_rungs(")
+        idx_wid = src.index("# Width upgrade (join-style):", idx_rungs)
+        rung_block = src[idx_rungs:idx_wid]
+        idx_if_res = rung_block.index("if result:")
+        idx_break = rung_block.index("break", idx_if_res)
+        # Between route_plane_connection_wide(...) and `break`, rung_obstacles must NOT be cleared to None
+        idx_call = rung_block.index("result, _iters = route_plane_connection_wide(")
+        between = rung_block[idx_call:idx_break]
+        self.assertNotIn("rung_obstacles = None", between)
+        # Failed rungs still release rung_obstacles = None after `break`
+        self.assertIn("rung_obstacles = None", rung_block[idx_break:])
+        # And winning rung_obstacles is still released after degenerate retry
+        idx_own = src.index("# Same-net drill guard (#282 class):", idx_wid)
+        self.assertIn("rung_obstacles = None", src[idx_wid:idx_own])
+
+        # Live behavioral witness: execute oracle_reconnect through a successful
+        # narrow route AND into the width-upgrade loop where rung_obstacles is passed.
+        import tempfile, unittest.mock as mock
+        board_txt = "\n".join([
+            '(kicad_pcb (version 20240108) (generator "pcbnew")',
+            '  (layers (0 "F.Cu" signal) (31 "B.Cu" signal))',
+            '  (net 0 "") (net 1 "GND")',
+            '  (gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))',
+            '  (footprint "R" (layer "F.Cu") (at 4 10)',
+            '    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net 1 "GND")))',
+            '  (footprint "R" (layer "F.Cu") (at 16 10)',
+            '    (pad "1" thru_hole circle (at 0 0) (size 1.4 1.4) (drill 0.8) (layers "*.Cu") (net 1 "GND")))',
+            ')',
+        ]) + "\n"
+        seen_obs = []
+        import plane_region_connector as prc
+        orig_rpcw = prc.route_plane_connection_wide
+
+        def _spy_rpcw(*args, **kwargs):
+            seen_obs.append(kwargs.get("base_obstacles"))
+            return orig_rpcw(*args, **kwargs)
+
+        calls = {"n": 0}
+        def _fake_unconn(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return [("GND", (4.0, 10.0, "F.Cu"), (16.0, 10.0, "F.Cu"))]
+            return []
+
+        cfg = GridRouteConfig(
+            grid_step=0.2, track_width=0.16, clearance=0.2,
+            via_size=0.45, via_drill=0.25, layers=["F.Cu", "B.Cu"],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            bf = os.path.join(td, "b50.kicad_pcb")
+            with open(bf, "w", encoding="utf-8") as f:
+                f.write(board_txt)
+            with mock.patch.object(kicad_oracle, "kicad_unconnected", side_effect=_fake_unconn), \
+                 mock.patch.object(kicad_oracle, "find_kicad_cli", return_value="/usr/bin/true"), \
+                 mock.patch.object(prc, "route_plane_connection_wide", side_effect=_spy_rpcw):
+                res = kicad_oracle.oracle_reconnect(
+                    bf, ["GND"], cfg, track_via_clearance=0.2, hole_to_hole_clearance=0.2,
+                    max_rounds=2, max_iterations=5000, verbose=False,
+                )
+        self.assertGreaterEqual(len(seen_obs), 2, f"Expected narrow + width-upgrade calls, got {len(seen_obs)}")
+        self.assertTrue(all(ob is not None for ob in seen_obs), f"None base_obstacles passed to width upgrade: {seen_obs}")
+        self.assertGreater(len(res.get("new_segments") or ()), 0)
+        self.assertAlmostEqual(max(s.width for s in res["new_segments"]), 0.8, places=2)
+
 if __name__ == "__main__":
     unittest.main()
