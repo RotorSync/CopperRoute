@@ -23,9 +23,14 @@ from __future__ import annotations
 
 import math
 try:
-    from grid_router import fast_net_components_rs as _rust_fast_net_components
+    import grid_router as _gr_vr_mod
+    _rust_fast_net_components = getattr(_gr_vr_mod, 'fast_net_components_rs', None)
+    _rust_topo_split_layer_segs = getattr(_gr_vr_mod, 'topology_split_layer_segs_rs', None)
+    _rust_topo_cluster_endpoints = getattr(_gr_vr_mod, 'topology_cluster_endpoints_rs', None)
 except Exception:
     _rust_fast_net_components = None
+    _rust_topo_split_layer_segs = None
+    _rust_topo_cluster_endpoints = None
 from collections import defaultdict
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -158,112 +163,158 @@ def _build_net_topology(
 
     for layer, lsegs in by_layer.items():
         n = len(lsegs)
-        splits: List[List[float]] = [[0.0, 1.0] for _ in range(n)]
+        # Wave 63: Native Rust segment-pair T-junction + crossing + via splits
+        splits = None
+        seg_geom = None
+        seg_buckets = None
+        if _rust_topo_split_layer_segs is not None and type(tol) in (int, float):
+            _rs_segs = []
+            _rs_ok = True
+            for si in lsegs:
+                _sx0, _sy0, _sx1, _sy1 = si.start_x, si.start_y, si.end_x, si.end_y
+                _hi = (si.width or 0.0) * 0.5
+                if (type(_sx0) in (int, float) and type(_sy0) in (int, float)
+                        and type(_sx1) in (int, float) and type(_sy1) in (int, float)
+                        and type(_hi) in (int, float)):
+                    _rs_segs.append((float(_sx0), float(_sy0), float(_sx1), float(_sy1), float(_hi)))
+                else:
+                    _rs_ok = False
+                    break
+            if _rs_ok:
+                _rs_vias = []
+                for _v, vx, vy, vr, vls in via_info:
+                    if layer not in vls:
+                        continue
+                    if type(vx) in (int, float) and type(vy) in (int, float) and type(vr) in (int, float):
+                        _rs_vias.append((float(vx), float(vy), float(vr)))
+                    else:
+                        _rs_ok = False
+                        break
+            if _rs_ok:
+                splits = _rust_topo_split_layer_segs(_rs_segs, _rs_vias, float(tol))
 
-        # Precompute per-segment geometry + bbox and insert into spatial buckets
-        seg_geom = []
-        seg_buckets: Dict[Tuple[int, int], List[int]] = defaultdict(list)
-        for i, si in enumerate(lsegs):
-            sx0, sy0, sx1, sy1 = si.start_x, si.start_y, si.end_x, si.end_y
-            dxi, dyi = sx1 - sx0, sy1 - sy0
-            L2i = dxi * dxi + dyi * dyi
-            hi = (si.width or 0.0) * 0.5
-            minx = sx0 if sx0 <= sx1 else sx1
-            maxx = sx1 if sx0 <= sx1 else sx0
-            miny = sy0 if sy0 <= sy1 else sy1
-            maxy = sy1 if sy0 <= sy1 else sy0
-            seg_geom.append((sx0, sy0, sx1, sy1, dxi, dyi, L2i, hi, minx, maxx, miny, maxy))
-            if L2i >= 1e-12:
-                exp = hi + tol
-                gx0 = int(math.floor((minx - exp) * _INV_SPLIT_CELL))
-                gx1 = int(math.floor((maxx + exp) * _INV_SPLIT_CELL))
-                gy0 = int(math.floor((miny - exp) * _INV_SPLIT_CELL))
-                gy1 = int(math.floor((maxy + exp) * _INV_SPLIT_CELL))
+        if splits is None:
+            splits = [[0.0, 1.0] for _ in range(n)]
+            seg_geom = []
+            seg_buckets = defaultdict(list)
+            for i, si in enumerate(lsegs):
+                sx0, sy0, sx1, sy1 = si.start_x, si.start_y, si.end_x, si.end_y
+                dxi, dyi = sx1 - sx0, sy1 - sy0
+                L2i = dxi * dxi + dyi * dyi
+                hi = (si.width or 0.0) * 0.5
+                minx = sx0 if sx0 <= sx1 else sx1
+                maxx = sx1 if sx0 <= sx1 else sx0
+                miny = sy0 if sy0 <= sy1 else sy1
+                maxy = sy1 if sy0 <= sy1 else sy0
+                seg_geom.append((sx0, sy0, sx1, sy1, dxi, dyi, L2i, hi, minx, maxx, miny, maxy))
+                if L2i >= 1e-12:
+                    exp = hi + tol
+                    gx0 = int(math.floor((minx - exp) * _INV_SPLIT_CELL))
+                    gx1 = int(math.floor((maxx + exp) * _INV_SPLIT_CELL))
+                    gy0 = int(math.floor((miny - exp) * _INV_SPLIT_CELL))
+                    gy1 = int(math.floor((maxy + exp) * _INV_SPLIT_CELL))
+                    for gx in range(gx0, gx1 + 1):
+                        for gy in range(gy0, gy1 + 1):
+                            seg_buckets[(gx, gy)].append(i)
+
+            cand_pairs: Set[Tuple[int, int]] = set()
+            for bucket in seg_buckets.values():
+                nb = len(bucket)
+                if nb < 2:
+                    continue
+                for bi in range(nb):
+                    ii = bucket[bi]
+                    for bj in range(bi + 1, nb):
+                        jj = bucket[bj]
+                        if ii < jj:
+                            cand_pairs.add((ii, jj))
+                        elif jj < ii:
+                            cand_pairs.add((jj, ii))
+
+            for i, j in sorted(cand_pairs):
+                sx0, sy0, sx1, sy1, dxi, dyi, L2i, hi, minxi, maxxi, minyi, maxyi = seg_geom[i]
+                tx0, ty0, tx1, ty1, dxj, dyj, L2j, hj, minxj, maxxj, minyj, maxyj = seg_geom[j]
+                pad_m = hi + hj + tol
+                if maxxi + pad_m < minxj or maxxj + pad_m < minxi or maxyi + pad_m < minyj or maxyj + pad_m < minyi:
+                    continue
+                thr_i = tol if tol >= hi + 0.02 else hi + 0.02
+                for px, py in ((tx0, ty0), (tx1, ty1)):
+                    t = ((px - sx0) * dxi + (py - sy0) * dyi) / L2i
+                    if 1e-4 < t < 1.0 - 1e-4:
+                        rx = px - (sx0 + t * dxi)
+                        ry = py - (sy0 + t * dyi)
+                        if math.hypot(rx, ry) <= thr_i:
+                            splits[i].append(t)
+                thr_j = tol if tol >= hj + 0.02 else hj + 0.02
+                for px, py in ((sx0, sy0), (sx1, sy1)):
+                    u = ((px - tx0) * dxj + (py - ty0) * dyj) / L2j
+                    if 1e-4 < u < 1.0 - 1e-4:
+                        rx = px - (tx0 + u * dxj)
+                        ry = py - (ty0 + u * dyj)
+                        if math.hypot(rx, ry) <= thr_j:
+                            splits[j].append(u)
+                hit = _seg_seg_intersection_t(sx0, sy0, sx1, sy1, tx0, ty0, tx1, ty1)
+                if hit is not None:
+                    ti, uj = hit
+                    if 1e-4 < ti < 1.0 - 1e-4:
+                        splits[i].append(ti)
+                    if 1e-4 < uj < 1.0 - 1e-4:
+                        splits[j].append(uj)
+
+            for _v, vx, vy, vr, vls in via_info:
+                if layer not in vls:
+                    continue
+                q = vr + tol + 0.05
+                gx0 = int(math.floor((vx - q) * _INV_SPLIT_CELL))
+                gx1 = int(math.floor((vx + q) * _INV_SPLIT_CELL))
+                gy0 = int(math.floor((vy - q) * _INV_SPLIT_CELL))
+                gy1 = int(math.floor((vy + q) * _INV_SPLIT_CELL))
+                seen_s: Set[int] = set()
                 for gx in range(gx0, gx1 + 1):
                     for gy in range(gy0, gy1 + 1):
-                        seg_buckets[(gx, gy)].append(i)
+                        for i in seg_buckets.get((gx, gy), ()):
+                            if i in seen_s:
+                                continue
+                            seen_s.add(i)
+                            sx0, sy0, _sx1, _sy1, dxi, dyi, L2i, hi, minxi, maxxi, minyi, maxyi = seg_geom[i]
+                            r = vr + hi + tol
+                            if vx < minxi - r or vx > maxxi + r or vy < minyi - r or vy > maxyi + r:
+                                continue
+                            t = ((vx - sx0) * dxi + (vy - sy0) * dyi) / L2i
+                            if 1e-4 < t < 1.0 - 1e-4:
+                                rx = vx - (sx0 + t * dxi)
+                                ry = vy - (sy0 + t * dyi)
+                                if math.hypot(rx, ry) <= r:
+                                    splits[i].append(t)
 
-        # Collect candidate same-layer segment pairs via spatial grid
-        cand_pairs: Set[Tuple[int, int]] = set()
-        for bucket in seg_buckets.values():
-            nb = len(bucket)
-            if nb < 2:
-                continue
-            for bi in range(nb):
-                ii = bucket[bi]
-                for bj in range(bi + 1, nb):
-                    jj = bucket[bj]
-                    if ii < jj:
-                        cand_pairs.add((ii, jj))
-                    elif jj < ii:
-                        cand_pairs.add((jj, ii))
-
-        for i, j in sorted(cand_pairs):
-            sx0, sy0, sx1, sy1, dxi, dyi, L2i, hi, minxi, maxxi, minyi, maxyi = seg_geom[i]
-            tx0, ty0, tx1, ty1, dxj, dyj, L2j, hj, minxj, maxxj, minyj, maxyj = seg_geom[j]
-            pad_m = hi + hj + tol
-            if maxxi + pad_m < minxj or maxxj + pad_m < minxi or maxyi + pad_m < minyj or maxyj + pad_m < minyi:
-                continue
-            # Check endpoints of sj landing on interior of si
-            thr_i = tol if tol >= hi + 0.02 else hi + 0.02
-            for px, py in ((tx0, ty0), (tx1, ty1)):
-                t = ((px - sx0) * dxi + (py - sy0) * dyi) / L2i
-                if 1e-4 < t < 1.0 - 1e-4:
-                    rx = px - (sx0 + t * dxi)
-                    ry = py - (sy0 + t * dyi)
-                    if math.hypot(rx, ry) <= thr_i:
-                        splits[i].append(t)
-            # Check endpoints of si landing on interior of sj
-            thr_j = tol if tol >= hj + 0.02 else hj + 0.02
-            for px, py in ((sx0, sy0), (sx1, sy1)):
-                u = ((px - tx0) * dxj + (py - ty0) * dyj) / L2j
-                if 1e-4 < u < 1.0 - 1e-4:
-                    rx = px - (tx0 + u * dxj)
-                    ry = py - (ty0 + u * dyj)
-                    if math.hypot(rx, ry) <= thr_j:
-                        splits[j].append(u)
-            # Check proper segment-segment crossing
-            hit = _seg_seg_intersection_t(sx0, sy0, sx1, sy1, tx0, ty0, tx1, ty1)
-            if hit is not None:
-                ti, uj = hit
-                if 1e-4 < ti < 1.0 - 1e-4:
-                    splits[i].append(ti)
-                if 1e-4 < uj < 1.0 - 1e-4:
-                    splits[j].append(uj)
-
-        # Split at vias on this layer (using seg_buckets)
-        for _v, vx, vy, vr, vls in via_info:
-            if layer not in vls:
-                continue
-            q = vr + tol + 0.05
-            gx0 = int(math.floor((vx - q) * _INV_SPLIT_CELL))
-            gx1 = int(math.floor((vx + q) * _INV_SPLIT_CELL))
-            gy0 = int(math.floor((vy - q) * _INV_SPLIT_CELL))
-            gy1 = int(math.floor((vy + q) * _INV_SPLIT_CELL))
-            seen_s: Set[int] = set()
-            for gx in range(gx0, gx1 + 1):
-                for gy in range(gy0, gy1 + 1):
-                    for i in seg_buckets.get((gx, gy), ()):
-                        if i in seen_s:
-                            continue
-                        seen_s.add(i)
-                        sx0, sy0, _sx1, _sy1, dxi, dyi, L2i, hi, minxi, maxxi, minyi, maxyi = seg_geom[i]
-                        r = vr + hi + tol
-                        if vx < minxi - r or vx > maxxi + r or vy < minyi - r or vy > maxyi + r:
-                            continue
-                        t = ((vx - sx0) * dxi + (vy - sy0) * dyi) / L2i
-                        if 1e-4 < t < 1.0 - 1e-4:
-                            rx = vx - (sx0 + t * dxi)
-                            ry = vy - (sy0 + t * dyi)
-                            if math.hypot(rx, ry) <= r:
-                                splits[i].append(t)
-
-        # Split at same-net pads on this layer (using seg_buckets + precomputed pad_meta)
-        for pad, px, py, _p_unfl, _p_fl, is_th, dr_r, _ca, _cb, _cr, pr in pad_meta:
+        _layer_pads_split = [
+            pm for pm in pad_meta
+            if (layer in pm[4]) or (layer in pm[3]) or (pm[5] and pm[6] > 0.0)
+        ]
+        if _layer_pads_split and seg_buckets is None:
+            seg_geom = []
+            seg_buckets = defaultdict(list)
+            for i, si in enumerate(lsegs):
+                sx0, sy0, sx1, sy1 = si.start_x, si.start_y, si.end_x, si.end_y
+                dxi, dyi = sx1 - sx0, sy1 - sy0
+                L2i = dxi * dxi + dyi * dyi
+                hi = (si.width or 0.0) * 0.5
+                minx = sx0 if sx0 <= sx1 else sx1
+                maxx = sx1 if sx0 <= sx1 else sx0
+                miny = sy0 if sy0 <= sy1 else sy1
+                maxy = sy1 if sy0 <= sy1 else sy0
+                seg_geom.append((sx0, sy0, sx1, sy1, dxi, dyi, L2i, hi, minx, maxx, miny, maxy))
+                if L2i >= 1e-12:
+                    exp = hi + tol
+                    gx0 = int(math.floor((minx - exp) * _INV_SPLIT_CELL))
+                    gx1 = int(math.floor((maxx + exp) * _INV_SPLIT_CELL))
+                    gy0 = int(math.floor((miny - exp) * _INV_SPLIT_CELL))
+                    gy1 = int(math.floor((maxy + exp) * _INV_SPLIT_CELL))
+                    for gx in range(gx0, gx1 + 1):
+                        for gy in range(gy0, gy1 + 1):
+                            seg_buckets[(gx, gy)].append(i)
+        for pad, px, py, _p_unfl, _p_fl, is_th, dr_r, _ca, _cb, _cr, pr in _layer_pads_split:
             _on_flashed = layer in _p_fl
-            _is_hole_only = (layer in _p_unfl) or ((not _on_flashed) and is_th and dr_r > 0.0)
-            if not _on_flashed and not _is_hole_only:
-                continue
             gx0 = int(math.floor((px - pr) * _INV_SPLIT_CELL))
             gx1 = int(math.floor((px + pr) * _INV_SPLIT_CELL))
             gy0 = int(math.floor((py - pr) * _INV_SPLIT_CELL))
@@ -322,101 +373,133 @@ def _build_net_topology(
         ep_xy_l.append((x0, y0, layer, hw))
         ep_xy_l.append((x1, y1, layer, hw))
 
-    ep_par = list(range(n_ep))
+    # Wave 63: Native Rust Pass 2a + Pass 2b endpoint clustering
+    _ep_rs = None
+    if _rust_topo_cluster_endpoints is not None and type(tol) in (int, float):
+        _lyr_to_id = {}
+        _rs_ex = []
+        _rs_ey = []
+        _rs_el = []
+        _rs_ehw = []
+        _rs_sl = []
+        _rs_ok2 = True
+        for x0, y0, x1, y1, layer, w in sub_segs:
+            if not (type(x0) in (int, float) and type(y0) in (int, float)
+                    and type(x1) in (int, float) and type(y1) in (int, float)
+                    and (w is None or type(w) in (int, float))):
+                _rs_ok2 = False
+                break
+            _lid = _lyr_to_id.get(layer)
+            if _lid is None:
+                _lid = len(_lyr_to_id)
+                _lyr_to_id[layer] = _lid
+            _hw = (w or 0.2) * 0.5
+            if type(_hw) is not float:
+                _rs_ok2 = False
+                break
+            _rs_ex.append(float(x0)); _rs_ex.append(float(x1))
+            _rs_ey.append(float(y0)); _rs_ey.append(float(y1))
+            _rs_el.append(_lid); _rs_el.append(_lid)
+            _rs_ehw.append(_hw); _rs_ehw.append(_hw)
+            _rs_sl.append(math.hypot(x1 - x0, y1 - y0))
+        if _rs_ok2:
+            _ep_rs = _rust_topo_cluster_endpoints(_rs_ex, _rs_ey, _rs_el, _rs_ehw, _rs_sl, float(tol))
 
-    def _ep_find(x: int) -> int:
-        while ep_par[x] != x:
-            ep_par[x] = ep_par[ep_par[x]]
-            x = ep_par[x]
-        return x
+    if _ep_rs is not None:
+        ep_par = _ep_rs
+        def _ep_find(x: int) -> int:
+            return ep_par[x]
+    else:
+        ep_par = list(range(n_ep))
 
-    def _ep_union(a: int, b: int) -> None:
-        ra, rb = _ep_find(a), _ep_find(b)
-        if ra != rb:
-            ep_par[ra] = rb
+        def _ep_find(x: int) -> int:
+            while ep_par[x] != x:
+                ep_par[x] = ep_par[ep_par[x]]
+                x = ep_par[x]
+            return x
 
-    cell = max(tol * 2.0, max_hw * 2.0 + tol, 0.25)
-    inv_cell = 1.0 / cell
-    buckets: Dict[Tuple[str, int, int], List[int]] = defaultdict(list)
-    for idx, (px, py, pl, _hw) in enumerate(ep_xy_l):
-        buckets[(pl, int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell)))].append(idx)
+        def _ep_union(a: int, b: int) -> None:
+            ra, rb = _ep_find(a), _ep_find(b)
+            if ra != rb:
+                ep_par[ra] = rb
 
-    # Pass 2a: exact geometric endpoint clustering (radius = tol)
-    for idx, (px, py, pl, _hwi) in enumerate(ep_xy_l):
-        seg_i = idx // 2
-        bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for j in buckets.get((pl, bx + dx, by + dy), ()):
-                    if j <= idx or (j // 2) == seg_i:
-                        continue
-                    qx, qy, _, _hwj = ep_xy_l[j]
-                    if math.hypot(px - qx, py - qy) <= tol:
-                        ra, rb = _ep_find(idx), _ep_find(j)
-                        if ra == rb:
+        cell = max(tol * 2.0, max_hw * 2.0 + tol, 0.25)
+        inv_cell = 1.0 / cell
+        buckets: Dict[Tuple[str, int, int], List[int]] = defaultdict(list)
+        for idx, (px, py, pl, _hw) in enumerate(ep_xy_l):
+            buckets[(pl, int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell)))].append(idx)
+
+        for idx, (px, py, pl, _hwi) in enumerate(ep_xy_l):
+            seg_i = idx // 2
+            bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j in buckets.get((pl, bx + dx, by + dy), ()):
+                        if j <= idx or (j // 2) == seg_i:
                             continue
-                        if _ep_find(idx ^ 1) == rb or _ep_find(j ^ 1) == ra:
-                            continue
-                        _ep_union(ra, rb)
+                        qx, qy, _, _hwj = ep_xy_l[j]
+                        if math.hypot(px - qx, py - qy) <= tol:
+                            ra, rb = _ep_find(idx), _ep_find(j)
+                            if ra == rb:
+                                continue
+                            if _ep_find(idx ^ 1) == rb or _ep_find(j ^ 1) == ra:
+                                continue
+                            _ep_union(ra, rb)
 
-    # Snapshot immutable Pass-2a vertex IDs and weighted adjacency so Pass-2b
-    # copper-width unions never mutate the reference graph mid-query (Codex Major 5).
-    p2a_rep = [_ep_find(k) for k in range(n_ep)]
-    exact_adj: Dict[int, List[Tuple[int, float]]] = defaultdict(list)
-    for _si, (_sx0, _sy0, _sx1, _sy1, _sl, _sw) in enumerate(sub_segs):
-        _u = p2a_rep[2 * _si]
-        _v = p2a_rep[2 * _si + 1]
-        if _u != _v:
-            _slen = math.hypot(_sx1 - _sx0, _sy1 - _sy0)
-            exact_adj[_u].append((_v, _slen))
-            exact_adj[_v].append((_u, _slen))
+        p2a_rep = [_ep_find(k) for k in range(n_ep)]
+        exact_adj: Dict[int, List[Tuple[int, float]]] = defaultdict(list)
+        for _si, (_sx0, _sy0, _sx1, _sy1, _sl, _sw) in enumerate(sub_segs):
+            _u = p2a_rep[2 * _si]
+            _v = p2a_rep[2 * _si + 1]
+            if _u != _v:
+                _slen = math.hypot(_sx1 - _sx0, _sy1 - _sy0)
+                exact_adj[_u].append((_v, _slen))
+                exact_adj[_v].append((_u, _slen))
 
-    def _close_in_exact_graph(u0: int, v0: int, max_path_len: float) -> bool:
-        if u0 == v0:
-            return True
-        if u0 not in exact_adj or v0 not in exact_adj:
-            return False
-        best_d = {u0: 0.0}
-        stack = [(0.0, u0)]
-        pops = 0
-        while stack and pops < 32:
-            d_cur, cur = stack.pop()
-            pops += 1
-            if d_cur > best_d.get(cur, 1e18) + 1e-9:
-                continue
-            for nb, w_e in exact_adj.get(cur, ()):
-                nd = d_cur + w_e
-                if nd > max_path_len + 1e-6:
+        def _close_in_exact_graph(u0: int, v0: int, max_path_len: float) -> bool:
+            if u0 == v0:
+                return True
+            if u0 not in exact_adj or v0 not in exact_adj:
+                return False
+            best_d = {u0: 0.0}
+            stack = [(0.0, u0)]
+            pops = 0
+            while stack and pops < 32:
+                d_cur, cur = stack.pop()
+                pops += 1
+                if d_cur > best_d.get(cur, 1e18) + 1e-9:
                     continue
-                if nb == v0:
-                    return True
-                if nd + 1e-6 < best_d.get(nb, 1e18):
-                    best_d[nb] = nd
-                    stack.append((nd, nb))
-        return False
-
-    # Pass 2b: copper-width physical overlap clustering (tol < d <= hwi + hwj)
-    # strictly for vertices not already close along the immutable Pass-2a path.
-    for idx, (px, py, pl, hwi) in enumerate(ep_xy_l):
-        seg_i = idx // 2
-        bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for j in buckets.get((pl, bx + dx, by + dy), ()):
-                    if j <= idx or (j // 2) == seg_i:
+                for nb, w_e in exact_adj.get(cur, ()):
+                    nd = d_cur + w_e
+                    if nd > max_path_len + 1e-6:
                         continue
-                    qx, qy, _, hwj = ep_xy_l[j]
-                    touch_r = max(tol, hwi + hwj)
-                    d_ij = math.hypot(px - qx, py - qy)
-                    if tol < d_ij <= touch_r:
-                        ra, rb = _ep_find(idx), _ep_find(j)
-                        if ra == rb:
+                    if nb == v0:
+                        return True
+                    if nd + 1e-6 < best_d.get(nb, 1e18):
+                        best_d[nb] = nd
+                        stack.append((nd, nb))
+            return False
+
+        for idx, (px, py, pl, hwi) in enumerate(ep_xy_l):
+            seg_i = idx // 2
+            bx, by = int(math.floor(px * inv_cell)), int(math.floor(py * inv_cell))
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j in buckets.get((pl, bx + dx, by + dy), ()):
+                        if j <= idx or (j // 2) == seg_i:
                             continue
-                        if _ep_find(idx ^ 1) == rb or _ep_find(j ^ 1) == ra:
-                            continue
-                        if _close_in_exact_graph(p2a_rep[idx], p2a_rep[j], max(touch_r * 2.6, 0.35)):
-                            continue
-                        _ep_union(ra, rb)
+                        qx, qy, _, hwj = ep_xy_l[j]
+                        touch_r = max(tol, hwi + hwj)
+                        d_ij = math.hypot(px - qx, py - qy)
+                        if tol < d_ij <= touch_r:
+                            ra, rb = _ep_find(idx), _ep_find(j)
+                            if ra == rb:
+                                continue
+                            if _ep_find(idx ^ 1) == rb or _ep_find(j ^ 1) == ra:
+                                continue
+                            if _close_in_exact_graph(p2a_rep[idx], p2a_rep[j], max(touch_r * 2.6, 0.35)):
+                                continue
+                            _ep_union(ra, rb)
 
     root_to_v: Dict[int, int] = {}
     _C_CELL = 2.0

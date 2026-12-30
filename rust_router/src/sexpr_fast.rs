@@ -655,6 +655,70 @@ pub fn strip_vias_fast(
     (out, removed, unmatched)
 }
 
+/// Wave 63: Fast zero-copy quote- and escape-aware paren matcher on a UTF-32-LE
+/// `bytes` buffer (4 bytes per Python `str` codepoint index). Enables native Rust
+/// matching on KiCad PCBs containing non-ASCII characters (e.g. `µF`, `Ω`, `°`,
+/// emoji) while remaining 100% bit-exact with Python `find_matching_paren`.
+#[pyfunction]
+pub fn find_matching_paren_utf32le_bytes(data: &[u8], open_idx: usize) -> PyResult<usize> {
+    if (data.len() & 3) != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "find_matching_paren_utf32le_bytes requires a UTF-32-LE buffer with byte length % 4 == 0",
+        ));
+    }
+    let n = data.len() >> 2;
+    if open_idx >= n {
+        return Ok(n);
+    }
+    #[inline(always)]
+    fn cp_at(data: &[u8], idx: usize) -> u32 {
+        let off = idx << 2;
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+    }
+    let mut depth: isize = 0;
+    let mut i = open_idx;
+    while i < n {
+        match cp_at(data, i) {
+            0x28 => {
+                depth = depth.checked_add(1).ok_or_else(|| {
+                    pyo3::exceptions::PyOverflowError::new_err("paren nesting depth overflow")
+                })?;
+                i += 1;
+            }
+            0x29 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i + 1);
+                }
+                i += 1;
+            }
+            0x22 => {
+                i += 1;
+                while i < n {
+                    if cp_at(data, i) == 0x22 {
+                        let mut nb = 0usize;
+                        let mut k = i;
+                        while k > 0 && cp_at(data, k - 1) == 0x5C {
+                            nb += 1;
+                            k -= 1;
+                        }
+                        i += 1;
+                        if (nb & 1) == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// Zero-copy string-aware matching-paren finder over ASCII `bytes`.
 /// Semantics match Python `kicad_parser.find_matching_paren(content, open_idx)`
 /// byte-for-byte on ASCII buffers without copying the whole buffer under
@@ -772,6 +836,20 @@ pub fn find_matching_paren_ascii_unchecked(data: &[u8], open_idx: usize) -> PyRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_matching_paren_utf32le_handles_non_ascii_escapes_and_errors() {
+        let sample = "(module \"10µF ±5% \\\"(Ω)\\\"\" (pad \"A°\" (at 1 2)))";
+        let buf: Vec<u8> = sample.chars().flat_map(|c| (c as u32).to_le_bytes()).collect();
+        let n_chars = sample.chars().count();
+        assert_eq!(find_matching_paren_utf32le_bytes(&buf, 0).unwrap(), n_chars);
+        let pad_idx = sample.chars().collect::<Vec<_>>().windows(4)
+            .position(|w| w == ['(', 'p', 'a', 'd']).unwrap();
+        assert_eq!(find_matching_paren_utf32le_bytes(&buf, pad_idx).unwrap(), n_chars - 1);
+        assert_eq!(find_matching_paren_utf32le_bytes(&buf, n_chars + 5).unwrap(), n_chars);
+        assert!(find_matching_paren_utf32le_bytes(&[1, 2, 3], 0).is_err());
+    }
+
 
     #[test]
     fn find_matching_paren_ascii_bytes_handles_strings_escapes_non_ascii() {

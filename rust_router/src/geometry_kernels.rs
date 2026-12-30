@@ -17,7 +17,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::mem::align_of;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use numpy::ndarray::Array2;
 use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
@@ -2066,6 +2066,455 @@ pub fn pad_blocked_spans_rel_rs<'py>(
     let arr = Array2::from_shape_vec((m, 3), out)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(Some(arr.into_pyarray(py)))
+}
+
+
+// ============================================================================
+// Wave 63: Exact Rust kernels for via_reduce._build_net_topology
+// ============================================================================
+
+/// Wave 63 Codex H2: Exact `hypot(x, y) <= thr` with 16-ULP ambiguity bailout.
+/// Returns `None` when `hypot(x, y)` is within 16 ULPs of `thr`, letting the
+/// caller fall back to CPython's exact `math.hypot` across all Python versions/libms.
+#[inline]
+fn hypot_le_exact_or_ambiguous(x: f64, y: f64, thr: f64) -> Option<bool> {
+    let d = x.hypot(y);
+    if !d.is_finite() {
+        return None;
+    }
+    let eps = 16.0 * f64::EPSILON * thr.abs().max(d).max(1.0);
+    if (d - thr).abs() <= eps {
+        None
+    } else {
+        Some(d <= thr)
+    }
+}
+
+#[inline]
+fn seg_seg_intersection_t_rs(
+    ax: f64, ay: f64, bx: f64, by: f64,
+    cx: f64, cy: f64, dx: f64, dy: f64,
+) -> Option<(f64, f64)> {
+    let rx = bx - ax;
+    let ry = by - ay;
+    let sx = dx - cx;
+    let sy = dy - cy;
+    let denom = rx * sy - ry * sx;
+    if denom.abs() < 1e-12 {
+        return None;
+    }
+    let qpx = cx - ax;
+    let qpy = cy - ay;
+    let t = (qpx * sy - qpy * sx) / denom;
+    let u = (qpx * ry - qpy * rx) / denom;
+    if (-1e-6..=1.0 + 1e-6).contains(&t) && (-1e-6..=1.0 + 1e-6).contains(&u) {
+        Some((t.clamp(0.0, 1.0), u.clamp(0.0, 1.0)))
+    } else {
+        None
+    }
+}
+
+/// Exact Rust port of `via_reduce._build_net_topology` same-layer segment T-junction,
+/// crossing, and via split detection. Returns `None` on non-finite or oversized inputs
+/// so the caller falls back cleanly to Python.
+#[pyfunction]
+pub fn topology_split_layer_segs_rs(
+    segs: Vec<(f64, f64, f64, f64, f64)>,
+    vias: Vec<(f64, f64, f64)>,
+    tol: f64,
+) -> Option<Vec<Vec<f64>>> {
+    if !tol.is_finite() || segs.len() > 200_000 || vias.len() > 200_000 {
+        return None;
+    }
+    let n = segs.len();
+    const SPLIT_CELL: f64 = 3.0;
+    const INV_SPLIT_CELL: f64 = 1.0 / SPLIT_CELL;
+    const MAX_BUCKET_CELLS: i64 = 2_000_000;
+
+    let mut seg_geom: Vec<(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64)> =
+        Vec::with_capacity(n);
+    let mut seg_buckets: FxHashMap<(i64, i64), Vec<usize>> = FxHashMap::default();
+    let mut total_cell_inserts: i64 = 0;
+
+    for (i, &(sx0, sy0, sx1, sy1, hi)) in segs.iter().enumerate() {
+        if !(sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite() && hi.is_finite()) {
+            return None;
+        }
+        let dxi = sx1 - sx0;
+        let dyi = sy1 - sy0;
+        let l2i = dxi * dxi + dyi * dyi;
+        let minx = if sx0 <= sx1 { sx0 } else { sx1 };
+        let maxx = if sx0 <= sx1 { sx1 } else { sx0 };
+        let miny = if sy0 <= sy1 { sy0 } else { sy1 };
+        let maxy = if sy0 <= sy1 { sy1 } else { sy0 };
+        seg_geom.push((sx0, sy0, sx1, sy1, dxi, dyi, l2i, hi, minx, maxx, miny, maxy));
+        if l2i >= 1e-12 {
+            let exp = hi + tol;
+            let gx0f = ((minx - exp) * INV_SPLIT_CELL).floor();
+            let gx1f = ((maxx + exp) * INV_SPLIT_CELL).floor();
+            let gy0f = ((miny - exp) * INV_SPLIT_CELL).floor();
+            let gy1f = ((maxy + exp) * INV_SPLIT_CELL).floor();
+            if !(gx0f.is_finite() && gx1f.is_finite() && gy0f.is_finite() && gy1f.is_finite())
+                || gx0f.abs() > 1e12 || gx1f.abs() > 1e12 || gy0f.abs() > 1e12 || gy1f.abs() > 1e12
+            {
+                return None;
+            }
+            let gx0 = gx0f as i64;
+            let gx1 = gx1f as i64;
+            let gy0 = gy0f as i64;
+            let gy1 = gy1f as i64;
+            let span_x = gx1.saturating_sub(gx0).saturating_add(1).max(0);
+            let span_y = gy1.saturating_sub(gy0).saturating_add(1).max(0);
+            total_cell_inserts = total_cell_inserts.saturating_add(span_x.saturating_mul(span_y));
+            if total_cell_inserts > MAX_BUCKET_CELLS {
+                return None;
+            }
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    seg_buckets.entry((gx, gy)).or_default().push(i);
+                }
+            }
+        }
+    }
+
+    // Codex M3: incremental hash-set deduplication + bounded pair work budget
+    const MAX_PAIR_PROBES: usize = 2_000_000;
+    const MAX_UNIQUE_PAIRS: usize = 1_000_000;
+    let mut cand_set: FxHashSet<(usize, usize)> = FxHashSet::default();
+    let mut pair_probes: usize = 0;
+    for bucket in seg_buckets.values() {
+        let nb = bucket.len();
+        if nb < 2 {
+            continue;
+        }
+        let bucket_pairs = nb.saturating_mul(nb - 1) / 2;
+        pair_probes = pair_probes.saturating_add(bucket_pairs);
+        if pair_probes > MAX_PAIR_PROBES {
+            return None;
+        }
+        for bi in 0..nb {
+            let ii = bucket[bi];
+            for bj in (bi + 1)..nb {
+                let jj = bucket[bj];
+                if ii < jj {
+                    cand_set.insert((ii, jj));
+                } else if jj < ii {
+                    cand_set.insert((jj, ii));
+                }
+            }
+        }
+        if cand_set.len() > MAX_UNIQUE_PAIRS {
+            return None;
+        }
+    }
+    let mut cand_pairs: Vec<(usize, usize)> = cand_set.into_iter().collect();
+    cand_pairs.sort_unstable();
+
+    let mut splits: Vec<Vec<f64>> = (0..n).map(|_| vec![0.0, 1.0]).collect();
+
+    for (i, j) in cand_pairs {
+        let (sx0, sy0, sx1, sy1, dxi, dyi, l2i, hi, minxi, maxxi, minyi, maxyi) = seg_geom[i];
+        let (tx0, ty0, tx1, ty1, dxj, dyj, l2j, hj, minxj, maxxj, minyj, maxyj) = seg_geom[j];
+        let pad_m = hi + hj + tol;
+        if maxxi + pad_m < minxj || maxxj + pad_m < minxi || maxyi + pad_m < minyj || maxyj + pad_m < minyi {
+            continue;
+        }
+        let thr_i = if tol >= hi + 0.02 { tol } else { hi + 0.02 };
+        for (px, py) in [(tx0, ty0), (tx1, ty1)] {
+            let t = ((px - sx0) * dxi + (py - sy0) * dyi) / l2i;
+            if t > 1e-4 && t < 1.0 - 1e-4 {
+                let rx = px - (sx0 + t * dxi);
+                let ry = py - (sy0 + t * dyi);
+                if hypot_le_exact_or_ambiguous(rx, ry, thr_i)? {
+                    splits[i].push(t);
+                }
+            }
+        }
+        let thr_j = if tol >= hj + 0.02 { tol } else { hj + 0.02 };
+        for (px, py) in [(sx0, sy0), (sx1, sy1)] {
+            let u = ((px - tx0) * dxj + (py - ty0) * dyj) / l2j;
+            if u > 1e-4 && u < 1.0 - 1e-4 {
+                let rx = px - (tx0 + u * dxj);
+                let ry = py - (ty0 + u * dyj);
+                if hypot_le_exact_or_ambiguous(rx, ry, thr_j)? {
+                    splits[j].push(u);
+                }
+            }
+        }
+        if let Some((ti, uj)) = seg_seg_intersection_t_rs(sx0, sy0, sx1, sy1, tx0, ty0, tx1, ty1) {
+            if ti > 1e-4 && ti < 1.0 - 1e-4 {
+                splits[i].push(ti);
+            }
+            if uj > 1e-4 && uj < 1.0 - 1e-4 {
+                splits[j].push(uj);
+            }
+        }
+    }
+
+    let mut seen_stamp: Vec<u32> = vec![0u32; n];
+    let mut cur_stamp: u32 = 0;
+    for &(vx, vy, vr) in &vias {
+        if !(vx.is_finite() && vy.is_finite() && vr.is_finite()) {
+            return None;
+        }
+        let q = vr + tol + 0.05;
+        let gx0f = ((vx - q) * INV_SPLIT_CELL).floor();
+        let gx1f = ((vx + q) * INV_SPLIT_CELL).floor();
+        let gy0f = ((vy - q) * INV_SPLIT_CELL).floor();
+        let gy1f = ((vy + q) * INV_SPLIT_CELL).floor();
+        if !(gx0f.is_finite() && gx1f.is_finite() && gy0f.is_finite() && gy1f.is_finite())
+            || gx0f.abs() > 1e12 || gx1f.abs() > 1e12 || gy0f.abs() > 1e12 || gy1f.abs() > 1e12
+        {
+            return None;
+        }
+        let gx0 = gx0f as i64;
+        let gx1 = gx1f as i64;
+        let gy0 = gy0f as i64;
+        let gy1 = gy1f as i64;
+        let span_x = gx1.saturating_sub(gx0).saturating_add(1).max(0);
+        let span_y = gy1.saturating_sub(gy0).saturating_add(1).max(0);
+        if span_x.saturating_mul(span_y) > 100_000 {
+            return None;
+        }
+        cur_stamp = cur_stamp.wrapping_add(1);
+        if cur_stamp == 0 {
+            seen_stamp.fill(0);
+            cur_stamp = 1;
+        }
+        for gx in gx0..=gx1 {
+            for gy in gy0..=gy1 {
+                if let Some(bkt) = seg_buckets.get(&(gx, gy)) {
+                    for &i in bkt {
+                        if seen_stamp[i] == cur_stamp {
+                            continue;
+                        }
+                        seen_stamp[i] = cur_stamp;
+                        let (sx0, sy0, _sx1, _sy1, dxi, dyi, l2i, hi, minxi, maxxi, minyi, maxyi) = seg_geom[i];
+                        let r = vr + hi + tol;
+                        if vx < minxi - r || vx > maxxi + r || vy < minyi - r || vy > maxyi + r {
+                            continue;
+                        }
+                        let t = ((vx - sx0) * dxi + (vy - sy0) * dyi) / l2i;
+                        if t > 1e-4 && t < 1.0 - 1e-4 {
+                            let rx = vx - (sx0 + t * dxi);
+                            let ry = vy - (sy0 + t * dyi);
+                            if hypot_le_exact_or_ambiguous(rx, ry, r)? {
+                                splits[i].push(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(splits)
+}
+
+/// Exact Rust port of `via_reduce._build_net_topology` Pass 2a + Pass 2b endpoint
+/// clustering (including immutable Pass-2a `exact_adj` and 32-pop LIFO DFS
+/// `_close_in_exact_graph`). Returns final DSU root representative for each endpoint,
+/// or `None` on non-finite/oversized inputs for Python fallback.
+#[pyfunction]
+pub fn topology_cluster_endpoints_rs(
+    ep_x: Vec<f64>,
+    ep_y: Vec<f64>,
+    ep_layer: Vec<i32>,
+    ep_hw: Vec<f64>,
+    sub_len: Vec<f64>,
+    tol: f64,
+) -> Option<Vec<usize>> {
+    let n_ep = ep_x.len();
+    if n_ep != ep_y.len() || n_ep != ep_layer.len() || n_ep != ep_hw.len()
+        || (n_ep & 1) != 0 || sub_len.len() != (n_ep >> 1)
+        || !tol.is_finite() || n_ep > 400_000
+    {
+        return None;
+    }
+    let mut max_hw = 0.1f64;
+    for i in 0..n_ep {
+        if !(ep_x[i].is_finite() && ep_y[i].is_finite() && ep_hw[i].is_finite()) {
+            return None;
+        }
+        if ep_hw[i] > max_hw {
+            max_hw = ep_hw[i];
+        }
+    }
+    for &sl in &sub_len {
+        if !sl.is_finite() {
+            return None;
+        }
+    }
+
+    let cell = (tol * 2.0).max(max_hw * 2.0 + tol).max(0.25);
+    if !cell.is_finite() || cell <= 0.0 {
+        return None;
+    }
+    let inv_cell = 1.0 / cell;
+
+    let mut ep_par: Vec<usize> = (0..n_ep).collect();
+    #[inline]
+    fn ep_find(par: &mut [usize], mut x: usize) -> usize {
+        while par[x] != x {
+            par[x] = par[par[x]];
+            x = par[x];
+        }
+        x
+    }
+    #[inline]
+    fn ep_union(par: &mut [usize], a: usize, b: usize) {
+        let ra = ep_find(par, a);
+        let rb = ep_find(par, b);
+        if ra != rb {
+            par[ra] = rb;
+        }
+    }
+
+    let mut buckets: FxHashMap<(i32, i64, i64), Vec<usize>> = FxHashMap::default();
+    let mut bx_arr: Vec<i64> = Vec::with_capacity(n_ep);
+    let mut by_arr: Vec<i64> = Vec::with_capacity(n_ep);
+    for idx in 0..n_ep {
+        let bxf = (ep_x[idx] * inv_cell).floor();
+        let byf = (ep_y[idx] * inv_cell).floor();
+        if !(bxf.is_finite() && byf.is_finite()) || bxf.abs() > 1e12 || byf.abs() > 1e12 {
+            return None;
+        }
+        let bx = bxf as i64;
+        let by = byf as i64;
+        bx_arr.push(bx);
+        by_arr.push(by);
+        buckets.entry((ep_layer[idx], bx, by)).or_default().push(idx);
+    }
+
+    for idx in 0..n_ep {
+        let seg_i = idx >> 1;
+        let px = ep_x[idx];
+        let py = ep_y[idx];
+        let pl = ep_layer[idx];
+        let bx = bx_arr[idx];
+        let by = by_arr[idx];
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bkt) = buckets.get(&(pl, bx + dx, by + dy)) {
+                    for &j in bkt {
+                        if j <= idx || (j >> 1) == seg_i {
+                            continue;
+                        }
+                        if hypot_le_exact_or_ambiguous(px - ep_x[j], py - ep_y[j], tol)? {
+                            let ra = ep_find(&mut ep_par, idx);
+                            let rb = ep_find(&mut ep_par, j);
+                            if ra == rb {
+                                continue;
+                            }
+                            if ep_find(&mut ep_par, idx ^ 1) == rb || ep_find(&mut ep_par, j ^ 1) == ra {
+                                continue;
+                            }
+                            ep_union(&mut ep_par, ra, rb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut p2a_rep: Vec<usize> = Vec::with_capacity(n_ep);
+    for k in 0..n_ep {
+        p2a_rep.push(ep_find(&mut ep_par, k));
+    }
+    let mut exact_adj: FxHashMap<usize, Vec<(usize, f64)>> = FxHashMap::default();
+    for (si, &slen) in sub_len.iter().enumerate() {
+        let u = p2a_rep[si << 1];
+        let v = p2a_rep[(si << 1) | 1];
+        if u != v {
+            exact_adj.entry(u).or_default().push((v, slen));
+            exact_adj.entry(v).or_default().push((u, slen));
+        }
+    }
+
+    let close_in_exact_graph = |u0: usize, v0: usize, max_path_len: f64| -> bool {
+        if u0 == v0 {
+            return true;
+        }
+        if !exact_adj.contains_key(&u0) || !exact_adj.contains_key(&v0) {
+            return false;
+        }
+        let mut best_d: FxHashMap<usize, f64> = FxHashMap::default();
+        best_d.insert(u0, 0.0);
+        let mut stack: Vec<(f64, usize)> = vec![(0.0, u0)];
+        let mut pops = 0usize;
+        while let Some((d_cur, cur)) = stack.pop() {
+            if pops >= 32 {
+                break;
+            }
+            pops += 1;
+            let best_cur = best_d.get(&cur).copied().unwrap_or(1e18);
+            if d_cur > best_cur + 1e-9 {
+                continue;
+            }
+            if let Some(nbs) = exact_adj.get(&cur) {
+                for &(nb, w_e) in nbs {
+                    let nd = d_cur + w_e;
+                    if nd > max_path_len + 1e-6 {
+                        continue;
+                    }
+                    if nb == v0 {
+                        return true;
+                    }
+                    let best_nb = best_d.get(&nb).copied().unwrap_or(1e18);
+                    if nd + 1e-6 < best_nb {
+                        best_d.insert(nb, nd);
+                        stack.push((nd, nb));
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    for idx in 0..n_ep {
+        let seg_i = idx >> 1;
+        let px = ep_x[idx];
+        let py = ep_y[idx];
+        let pl = ep_layer[idx];
+        let hwi = ep_hw[idx];
+        let bx = bx_arr[idx];
+        let by = by_arr[idx];
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bkt) = buckets.get(&(pl, bx + dx, by + dy)) {
+                    for &j in bkt {
+                        if j <= idx || (j >> 1) == seg_i {
+                            continue;
+                        }
+                        let touch_r = tol.max(hwi + ep_hw[j]);
+                        let dx_ep = px - ep_x[j];
+                        let dy_ep = py - ep_y[j];
+                        let gt_tol = !hypot_le_exact_or_ambiguous(dx_ep, dy_ep, tol)?;
+                        if gt_tol && hypot_le_exact_or_ambiguous(dx_ep, dy_ep, touch_r)? {
+                            let ra = ep_find(&mut ep_par, idx);
+                            let rb = ep_find(&mut ep_par, j);
+                            if ra == rb {
+                                continue;
+                            }
+                            if ep_find(&mut ep_par, idx ^ 1) == rb || ep_find(&mut ep_par, j ^ 1) == ra {
+                                continue;
+                            }
+                            if close_in_exact_graph(p2a_rep[idx], p2a_rep[j], (touch_r * 2.6).max(0.35)) {
+                                continue;
+                            }
+                            ep_union(&mut ep_par, ra, rb);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(n_ep);
+    for k in 0..n_ep {
+        out.push(ep_find(&mut ep_par, k));
+    }
+    Some(out)
 }
 
 #[cfg(test)]

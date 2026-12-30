@@ -2406,11 +2406,15 @@ def footprint_at_match(fp_text: str):
 
 try:
     from grid_router import find_matching_paren_ascii_unchecked as _rust_find_matching_paren_ascii_bytes
+    import grid_router as _gr_kp_mod
+    _rust_find_matching_paren_utf32le_bytes = getattr(_gr_kp_mod, 'find_matching_paren_utf32le_bytes', None)
 except Exception:
     _rust_find_matching_paren_ascii_bytes = None
+    _rust_find_matching_paren_utf32le_bytes = None
 
 
-_FMP_OUTSIDE_CACHE = (None, False)
+_FMP_OUTSIDE_CACHE = (None, 0, False)  # (content, mode: 0=none/1=ascii/2=utf32le, bytes)
+_FMP_UTF32_MAX_CHARS = 16_000_000
 
 
 def find_matching_paren(content: str, open_idx: int) -> int:
@@ -2426,33 +2430,48 @@ def find_matching_paren(content: str, open_idx: int) -> int:
     # Zero-copy Rust ASCII fast path: cache content.encode("ascii") ONCE per
     # string id inside _PARSE_MEMO (PyO3 abi3 &str copies the whole 2MB+ buffer
     # per call, whereas PyBytes::as_bytes is zero-copy).
-    if _rust_find_matching_paren_ascii_bytes is not None:
-        if _PARSE_MEMO is not None:
-            _ab = _PARSE_MEMO.setdefault("ascii_bytes", {})
+    if (_rust_find_matching_paren_ascii_bytes is not None
+            and type(content) is str and type(open_idx) is int
+            and 0 <= open_idx <= len(content)):
+        _memo = _PARSE_MEMO
+        if _memo is not None:
+            _ab = _memo.setdefault("ascii_bytes", {})
             _cid = id(content)
-            _raw = _ab.get(_cid)
-            if _raw is None:
+            _ent = _ab.get(_cid)
+            if _ent is None:
                 if content.isascii():
-                    _raw = content.encode("ascii")
-                    _PARSE_MEMO["live"][_cid] = content
+                    _ent = (1, content.encode("ascii"))
+                    _memo["live"][_cid] = content
+                elif (_rust_find_matching_paren_utf32le_bytes is not None
+                      and len(content) <= _FMP_UTF32_MAX_CHARS):
+                    _ent = (2, content.encode("utf-32-le", errors="surrogatepass"))
+                    _memo["live"][_cid] = content
                 else:
-                    _raw = False
-                _ab[_cid] = _raw
-            if _raw is not False:
+                    _ent = (0, False)
+                _ab[_cid] = _ent
+            _mode, _raw = _ent
+            if _mode == 1:
                 return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
-        elif (type(content) is str and type(open_idx) is int
-              and 0 <= open_idx <= len(content)):
-            # Wave 49: atomic single-slot identity-checked cache for callers outside
-            # _PARSE_MEMO (e.g. _block_end during board writeout). Exact `is` match
-            # prevents id() reuse hazards; exact str/int/bounds guard preserves full
-            # Python fallback parity on subclasses, bytes, __index__, and OOB indices.
+            if _mode == 2:
+                return _rust_find_matching_paren_utf32le_bytes(_raw, open_idx)
+        else:
+            # Wave 49/63: atomic single-slot identity-checked cache for callers outside
+            # _PARSE_MEMO (ASCII 1-byte or UTF-32-LE 4-byte zero-copy Rust path).
             global _FMP_OUTSIDE_CACHE
-            _cs, _raw = _FMP_OUTSIDE_CACHE
+            _cs, _mode, _raw = _FMP_OUTSIDE_CACHE
             if _cs is not content:
-                _raw = content.encode("ascii") if content.isascii() else False
-                _FMP_OUTSIDE_CACHE = (content, _raw)
-            if _raw is not False:
+                if content.isascii():
+                    _mode, _raw = 1, content.encode("ascii")
+                elif (_rust_find_matching_paren_utf32le_bytes is not None
+                      and len(content) <= _FMP_UTF32_MAX_CHARS):
+                    _mode, _raw = 2, content.encode("utf-32-le", errors="surrogatepass")
+                else:
+                    _mode, _raw = 0, False
+                _FMP_OUTSIDE_CACHE = (content, _mode, _raw)
+            if _mode == 1:
                 return _rust_find_matching_paren_ascii_bytes(_raw, open_idx)
+            if _mode == 2:
+                return _rust_find_matching_paren_utf32le_bytes(_raw, open_idx)
     depth = 0
     i = open_idx
     n = len(content)

@@ -6911,6 +6911,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::pad_blocked_offsets_rs, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::pad_blocked_spans_rel_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::topology_split_layer_segs_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::topology_cluster_endpoints_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_foreign_copper_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_domain_copper_digest, m)?)?;
@@ -6970,6 +6972,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(drill_via_spans, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::assert_balanced_sexpr_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_ascii_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_utf32le_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::find_matching_paren_str, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;

@@ -2116,18 +2116,32 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             _v_iter = vias_on_layer
                             _p_iter = _query_p_grid(_bb_x0, _bb_y0, _bb_x1, _bb_y1)
 
+                        _span_seg_bbs = chain_seg_bbs[i:j]
+                        _span_seg_ids = chain_seg_ids[i:j]
+                        _span_last_idx = j - i - 1
+                        _w0_h = _span_seg_bbs[0][5]
+                        _wN_h = _span_seg_bbs[_span_last_idx][5]
                         _span_blocked = False
                         _layer_vias = []
+                        _ei_x, _ei_y = _ep_i[0], _ep_i[1]
+                        _ej_x, _ej_y = _ep_j[0], _ep_j[1]
                         for _v, _vr in _v_iter:
-                            if _v.x + _vr < _bb_x0 or _v.x - _vr > _bb_x1 or _v.y + _vr < _bb_y0 or _v.y - _vr > _bb_y1:
+                            _vx, _vy = _v.x, _v.y
+                            if _vx + _vr < _bb_x0 or _vx - _vr > _bb_x1 or _vy + _vr < _bb_y0 or _vy - _vr > _bb_y1:
                                 continue
-                            _at_i = math.hypot(_v.x - _ep_i[0], _v.y - _ep_i[1]) <= _vr + (span_segs[0].width or w) / 2.0 - 1e-4
-                            _at_j = math.hypot(_v.x - _ep_j[0], _v.y - _ep_j[1]) <= _vr + (span_segs[-1].width or w) / 2.0 - 1e-4
+                            _at_i = math.hypot(_vx - _ei_x, _vy - _ei_y) <= _vr + _w0_h - 1e-4
+                            _at_j = math.hypot(_vx - _ej_x, _vy - _ej_y) <= _vr + _wN_h - 1e-4
                             _layer_vias.append((_v, _vr, _at_i, _at_j))
-                            for _idx_r, _rs in enumerate(span_segs):
-                                if (_at_i and _idx_r == 0) or (_at_j and _idx_r == len(span_segs) - 1):
+                            for _idx_r, (_rs, _rx0, _ry0, _rx1, _ry1, _rwh) in enumerate(_span_seg_bbs):
+                                if (_at_i and _idx_r == 0) or (_at_j and _idx_r == _span_last_idx):
                                     continue
-                                if _bj_pt_seg_d(_v.x, _v.y, _rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y) <= _vr + (_rs.width or w) / 2.0 + 0.025:
+                                _vlim = _vr + _rwh + 0.025
+                                # Codex H1: outward-rounded AABB cushion prevents 1-ULP false rejection
+                                # (e.g. 0.516 - 0.375 = 0.14100000000000001 > 0.141 while exact dist == 0.375).
+                                _vpad = _vlim + 1e-9 + (abs(_vx) + abs(_vy) + abs(_vlim)) * 1e-12
+                                if _vx + _vpad < _rx0 or _vx - _vpad > _rx1 or _vy + _vpad < _ry0 or _vy - _vpad > _ry1:
+                                    continue
+                                if _bj_pt_seg_d(_vx, _vy, _rs.start_x, _rs.start_y, _rs.end_x, _rs.end_y) <= _vlim:
                                     _span_blocked = True
                                     break
                             if _span_blocked:
@@ -2141,10 +2155,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         _term_rehit_pads = []
                         _ep_i_seg = None
                         _ep_j_seg = None
-                        _w_i_lim = (span_segs[0].width or w) * 0.5 + 1e-4
-                        _w_j_lim = (span_segs[-1].width or w) * 0.5 + 1e-4
-                        _ei_x, _ei_y = _ep_i[0], _ep_i[1]
-                        _ej_x, _ej_y = _ep_j[0], _ep_j[1]
+                        _w_i_lim = _w0_h + 1e-4
+                        _w_j_lim = _wN_h + 1e-4
                         for _p, (_px0, _py0, _px1, _py1) in _p_iter:
                             if _px1 < _bb_x0 or _px0 > _bb_x1 or _py1 < _bb_y0 or _py0 > _bb_y1:
                                 continue
@@ -2175,26 +2187,20 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _at_j = False
                             _hit_mid = False
                             _phys_mid = False
-                            for _idx_r, _rs in enumerate(span_segs):
-                                if (_at_i and _idx_r == 0) or (_at_j and _idx_r == len(span_segs) - 1):
+                            for _idx_r, (_rs, _rx0, _ry0, _rx1, _ry1, _rwh) in enumerate(_span_seg_bbs):
+                                if (_at_i and _idx_r == 0) or (_at_j and _idx_r == _span_last_idx):
                                     continue
-                                _rs_lim = (_rs.width or w) * 0.5 + 0.025
-                                _rx0 = _rs.start_x if _rs.start_x <= _rs.end_x else _rs.end_x
-                                _rx1 = _rs.end_x if _rs.start_x <= _rs.end_x else _rs.start_x
-                                if _rx1 + _rs_lim < _px0 or _rx0 - _rs_lim > _px1:
+                                _rs_lim = _rwh + 0.025
+                                if _rx1 + _rs_lim < _px0 or _rx0 - _rs_lim > _px1 or _ry1 + _rs_lim < _py0 or _ry0 - _rs_lim > _py1:
                                     continue
-                                _ry0 = _rs.start_y if _rs.start_y <= _rs.end_y else _rs.end_y
-                                _ry1 = _rs.end_y if _rs.start_y <= _rs.end_y else _rs.start_y
-                                if _ry1 + _rs_lim < _py0 or _ry0 - _rs_lim > _py1:
-                                    continue
-                                _sk_rp = (id(_rs), _pid)
+                                _sk_rp = (_span_seg_ids[_idx_r], _pid)
                                 _d_rp = _pass_seg_pad_d.get(_sk_rp)
                                 if _d_rp is None:
                                     _d_rp = _seg_pad_edge_dist_exact(_rs, _p, copper_layers=_bj_cu_layers)
                                     _pass_seg_pad_d[_sk_rp] = _d_rp
                                 if _d_rp <= _rs_lim:
                                     _hit_mid = True
-                                    if _d_rp <= (_rs.width or w) * 0.5 + 1e-4:
+                                    if _d_rp <= _rwh + 1e-4:
                                         _phys_mid = True
                             if _hit_mid:
                                 if _at_i or _at_j:
@@ -2296,9 +2302,6 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
                         _terminal_kept_tracks = []
                         _span_hw_max = w_max * 0.5 + 0.015
-                        _span_seg_bbs = chain_seg_bbs[i:j]
-                        _w0_h = (span_segs[0].width or w) * 0.5
-                        _wN_h = (span_segs[-1].width or w) * 0.5
                         for _ks, _ks_id, _kx0, _ky0, _kx1, _ky1, _kw in kept_same_layer_bb:
                             _pad_k = _kw + _span_hw_max
                             if _kx1 + _pad_k < _s_x0 or _kx0 - _pad_k > _s_x1 or _ky1 + _pad_k < _s_y0 or _ky0 - _pad_k > _s_y1:
@@ -2320,7 +2323,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _thr_kr = _kw + _rwh + 0.01
                                 if _kx1 + _thr_kr < _rx0 or _kx0 - _thr_kr > _rx1 or _ky1 + _thr_kr < _ry0 or _ky0 - _thr_kr > _ry1:
                                     continue
-                                _rs_id = id(_rs)
+                                _rs_id = _span_seg_ids[_idx_r]
                                 _ck_kr = (_ks_id, _rs_id)
                                 _sc_val = _pass_seg_closest.get(_ck_kr)
                                 if _sc_val is None:
