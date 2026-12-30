@@ -1266,87 +1266,297 @@ def _fast_net_cyclomatic(segs, vias, pads, tol: float = 0.02) -> int:
 
 
 def _pour_trial_views(pcb_data, nid, zones_nid, rem_id_set, add_list, ncache,
-                      base_segs_override=None):
+                      base_segs_override=None, need_base=True):
     """Return (base_pcb, trial_pcb) for a same-net trial of ``nid`` on poured nets.
 
-    Preserves 2-priority pour isolation: when ANY pour zone of ``nid`` has a
-    higher-priority foreign pour on its layer, returns fresh isolated CopperViews
-    reflecting the exact pre- and post-trial segment sets. When no zone of ``nid``
-    has a higher-priority foreign pour, foreign copper for ``nid``'s zones is
-    invariant across same-net trials, so a single isolated CopperView cached in
-    ``ncache['_cv']`` (invalidated on any foreign-net splice) is bit-exact and
-    eliminates redundant 1.5M-cell ZoneFillModel re-rasterizations.
+    Preserves multi-priority pour isolation while eliminating redundant full-board
+    ZoneFillModel rebuilds (Wave 81 / GitHub #52 + Codex audit fixes H2/M1-M5):
+      - Tracks exact board copper, zone, netclass, and hole-clearance signatures;
+        invalidating stale ``conn``/``conn_sf``/``_cv``/``_higher_pour_info`` and
+        forcing ``need_base=True`` whenever external mutations occur.
+      - Pre-warms real (non-isolated) ``pcb_data`` models once with ``register=False``
+        (zero global registry side effects; exception-guarded for minimal test boards).
+      - Computes exact transitive higher-priority pour bounding boxes per layer
+        (via ``_zone_foreign_bounds``); segments strictly outside every transitive
+        higher-priority pour's expanded bbox (and not net-0 / foreign / graphic /
+        ring / numeric-subclass) reuse ``_cv`` in O(1).
+      - Tracks ``_cv_hp_sig`` over ``base_segs_override`` so direct callers mutating
+        higher-pour overrides without resetting ``ncache`` never see stale ``_cv``.
     """
     from kicad_parser import pour_zones as _pv_pour_zones
     pours = _pv_pour_zones(zones_nid)
     if not pours or pcb_data is None:
         return pcb_data, pcb_data
+    import env_knobs as _pv_env
     from plane_fill_model import (
         CopperView as _pv_CopperView,
         _higher_pours as _pv_higher,
+        _zone_foreign_bounds as _pv_zfb,
+        _cached_model as _pv_cached_model,
+        _pin_pfm_copper_grid as _pv_pin_grid,
+        kicad_fill_hole_clearance as _pv_hole_clr,
+        _NC_ATTR as _PV_NC_ATTR,
+        _zone_sig as _pv_zone_sig,
+        _PFM_FAST_PADS_DIGEST as _PV_FAST_PADS_DIGEST,
+        _CACHE_ATTR as _PV_CACHE_ATTR,
+        _shallow_copy_model as _pv_shallow_copy,
     )
-    hp_layers = ncache.get('_higher_pour_layers') if ncache is not None else None
-    if hp_layers is None:
-        # H1/H2: layer-level scoping is unconditionally exact across arbitrary
-        # netclass clearances and transitive multi-priority chains on a layer,
-        # because a segment on layer L1 can never carve or alter a copper pour
-        # on layer L2 != L1.
-        hp_layers = frozenset(
-            z.layer for z in pours if _pv_higher(pcb_data, z)
-        )
+    _pcb_sig = (
+        id(pcb_data.segments), len(pcb_data.segments),
+        id(pcb_data.vias), len(pcb_data.vias),
+        getattr(pcb_data, '_copper_epoch', 0),
+        getattr(pcb_data, '_copper_trust_gen', 0),
+    )
+    _nc_cur = getattr(pcb_data, _PV_NC_ATTR, None)
+    _zones_all = getattr(pcb_data, 'zones', None) or ()
+    _pbn_cur = getattr(pcb_data, 'pads_by_net', None)
+    _pdig_cur = None
+    if _PV_FAST_PADS_DIGEST is not None and _pbn_cur is not None:
+        try:
+            _pdig_cur = _PV_FAST_PADS_DIGEST(_pbn_cur)
+        except Exception:
+            _pdig_cur = None
+    _rules_sig = (
+        tuple((id(z), _pv_zone_sig(z)) for z in _zones_all),
+        tuple(sorted(_nc_cur.items())) if _nc_cur else (),
+        _pv_env.NO_FILL_NETCLASS,
+        _pv_hole_clr(pcb_data),
+        _pdig_cur,
+    )
+    if ncache is not None:
+        _pcb_changed = (ncache.get('_pv_pcb_sig') != _pcb_sig)
+        _rules_changed = (ncache.get('_pv_rules_sig') != _rules_sig)
+        if _pcb_changed or _rules_changed:
+            ncache.pop('_cv', None)
+            ncache.pop('_cv_hp_sig', None)
+            ncache.pop('_prev_trial_view', None)
+            ncache.pop('_last_trial_view', None)
+            ncache.pop('_other_segs_cache', None)
+            ncache.pop('_warmed_base', None)
+            # M2: invalidate cached connectivity baseline on board/rule change
+            # and force base_v allocation so caller recomputes exact `before`.
+            if '_pv_pcb_sig' in ncache or '_pv_rules_sig' in ncache:
+                ncache.pop('conn', None)
+                ncache.pop('conn_sf', None)
+                need_base = True
+            ncache['_pv_pcb_sig'] = _pcb_sig
+        if _rules_changed:
+            ncache.pop('_higher_pour_info', None)
+            ncache.pop('_higher_pour_layers', None)
+            ncache.pop('_has_higher_pour', None)
+            ncache['_pv_rules_sig'] = _rules_sig
+
+    # Pre-warm a private isolated CopperView anchored on pcb_data (`_pv_warm_view`)
+    # so cross-layer and cross-pass trials share built models via O(1) shallow copy
+    # WITHOUT mutating `pcb_data._plane_fill_models` (test_wt10 R3 B1) or global
+    # `lookup_zone_model` registry (Codex M5).
+    _warm_parent = pcb_data
+    if (not getattr(pcb_data, '_isolated_fill', False)
+            and getattr(pcb_data, 'board_info', None) is not None):
+        _wv = getattr(pcb_data, '_pv_warm_view', None)
+        _wv_sig = (_pcb_sig, _rules_sig)
+        if _wv is None or getattr(_wv, '_pv_warm_sig', None) != _wv_sig:
+            _wv_new = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+            _wv_new._foreign_seg_arr_trust = True
+            _wv_new._copper_trust_gen = 1
+            _wv_new._pv_warm_sig = _wv_sig
+            # Carry forward previously warmed zone models into the new snapshot view
+            # via isolated shallow copies (preserving _foreign_fast_sig & _signature;
+            # _cached_model validates exact signatures before any reuse).
+            if _wv is not None:
+                _old_c = getattr(_wv, _PV_CACHE_ATTR, None)
+                if _old_c:
+                    _new_c = getattr(_wv_new, _PV_CACHE_ATTR)
+                    for _ck, _cm in _old_c.items():
+                        _cz = getattr(_cm, '_zone', None)
+                        if _cz is not None and getattr(_cm, 'ok', False):
+                            _sc = _pv_shallow_copy(_cm, _cz, getattr(_cm, '_signature', None))
+                            _ffs = getattr(_cm, '_foreign_fast_sig', None)
+                            if _ffs is not None:
+                                _sc._foreign_fast_sig = _ffs
+                            _new_c[_ck] = _sc
+            try:
+                with _pv_pin_grid(_wv_new):
+                    for _wz in pours:
+                        _pv_cached_model(_wv_new, _wz, register=False)
+            except Exception:
+                pass
+            try:
+                pcb_data._pv_warm_view = _wv_new
+            except Exception:
+                pass
+            _wv = _wv_new
+        elif ncache is None or not ncache.get('_warmed_base'):
+            try:
+                with _pv_pin_grid(_wv):
+                    for _wz in pours:
+                        _pv_cached_model(_wv, _wz, register=False)
+            except Exception:
+                pass
         if ncache is not None:
+            ncache['_warmed_base'] = True
+        _warm_parent = _wv
+
+    hp_info = ncache.get('_higher_pour_info') if ncache is not None else None
+    hp_layers = ncache.get('_higher_pour_layers') if ncache is not None else None
+    if hp_info is None:
+        hp_info = {}
+        for _z in pours:
+            _direct = _pv_higher(pcb_data, _z)
+            if not _direct:
+                continue
+            _lyr = _z.layer
+            _seen_o = {}
+            _pend = list(_direct)
+            while _pend:
+                _o = _pend.pop()
+                if id(_o) in _seen_o or getattr(_o, 'teardrop', False):
+                    continue
+                _seen_o[id(_o)] = _o
+                _pend.extend(_pv_higher(pcb_data, _o))
+            if not _seen_o:
+                continue
+            if hp_info.get(_lyr) == 'always':
+                continue
+            _boxes = list(hp_info.get(_lyr, ()))
+            _always = False
+            for _o in _seen_o.values():
+                # 3-tier same-net higher pour (nid prio 0 < foreign prio 1 < nid prio 2):
+                # same-net segments can anchor _o's kept_fill, so stay conservative.
+                if _o.net_id == nid:
+                    _always = True
+                    break
+                _zfb = _pv_zfb(pcb_data, _o)
+                if _zfb is None:
+                    _always = True
+                    break
+                _bx0, _by0, _bx1, _by1, _bm = _zfb
+                _pad = _bm + 1e-6
+                _boxes.append((_bx0 - _pad, _by0 - _pad, _bx1 + _pad, _by1 + _pad))
+            hp_info[_lyr] = 'always' if _always else tuple(_boxes)
+        hp_layers = frozenset(hp_info.keys())
+        if ncache is not None:
+            ncache['_higher_pour_info'] = hp_info
             ncache['_higher_pour_layers'] = hp_layers
             ncache['_has_higher_pour'] = bool(hp_layers)
-    touches_higher = False
-    if hp_layers:
-        src_segs = base_segs_override if base_segs_override is not None else pcb_data.segments
+
+    def _is_exact_num(v):
+        t = type(v)
+        return t is float or t is int
+
+    def _seg_touches_hp(seg):
+        _spec = hp_info.get(seg.layer)
+        if _spec is None:
+            return False
+        if _spec == 'always':
+            return True
+        if (getattr(seg, 'graphic', False)
+                or getattr(seg, 'graphic_filled', False)
+                or getattr(seg, 'graphic_ring', None) is not None
+                or getattr(seg, 'graphic_circle', None) is not None):
+            return True
+        sx, sy, ex, ey, sw = seg.start_x, seg.start_y, seg.end_x, seg.end_y, seg.width
+        if not (_is_exact_num(sx) and _is_exact_num(sy) and _is_exact_num(ex) and _is_exact_num(ey)
+                and (sw is None or _is_exact_num(sw))):
+            return True
+        _sr = max(0.0, (sw or 0.0) * 0.5)
+        _x0 = (sx if sx <= ex else ex) - _sr
+        _x1 = (ex if sx <= ex else sx) + _sr
+        _y0 = (sy if sy <= ey else ey) - _sr
+        _y1 = (ey if sy <= ey else sy) + _sr
+        if not (math.isfinite(_x0) and math.isfinite(_x1)
+                and math.isfinite(_y0) and math.isfinite(_y1)):
+            return True
+        for _fx0, _fy0, _fx1, _fy1 in _spec:
+            if _x1 >= _fx0 and _x0 <= _fx1 and _y1 >= _fy0 and _y0 <= _fy1:
+                return True
+        return False
+
+    # M4: net-0 zones treat even net-0 copper as foreign, and any foreign segment
+    # in rem_id_set / add_list invalidates same-net shared-view invariance.
+    touches_higher = (not nid)
+    src_segs = base_segs_override if base_segs_override is not None else pcb_data.segments
+    if not touches_higher and rem_id_set:
         for seg in src_segs:
-            if id(seg) in rem_id_set and seg.layer in hp_layers:
-                touches_higher = True
-                break
-        if not touches_higher and add_list:
-            for seg in add_list:
-                if seg.layer in hp_layers:
+            if id(seg) in rem_id_set:
+                if seg.net_id != nid or (hp_info and _seg_touches_hp(seg)):
                     touches_higher = True
                     break
+    if not touches_higher and add_list:
+        for seg in add_list:
+            if seg.net_id != nid or (hp_info and _seg_touches_hp(seg)):
+                touches_higher = True
+                break
+
+    def _get_other_segs():
+        if ncache is not None:
+            _os = ncache.get('_other_segs_cache')
+            if _os is not None:
+                return _os
+        _os = [s for s in pcb_data.segments if s.net_id != nid]
+        if ncache is not None:
+            ncache['_other_segs_cache'] = _os
+        return _os
+
+    def _mk_view(parent, segs_v, *, immutable=False):
+        v = _pv_CopperView(parent, segs_v, pcb_data.vias)
+        v._foreign_seg_arr_trust = True
+        v._copper_trust_gen = 1
+        if immutable:
+            v._pfm_immutable_view = True
+        return v
+
+    _parent_view = (ncache.get('_prev_trial_view') if ncache is not None else None) or _warm_parent
+
     if touches_higher:
         if ncache is not None:
             ncache['_last_trial_used_cv'] = False
-            ncache.pop('_cv', None)
         if base_segs_override is not None:
-            other_segs = [s for s in pcb_data.segments if s.net_id != nid]
-            base_v = _pv_CopperView(pcb_data, other_segs + list(base_segs_override), pcb_data.vias)
+            other_segs = _get_other_segs()
+            base_v = _mk_view(_parent_view, other_segs + list(base_segs_override)) if need_base else None
             trial_net = [s for s in base_segs_override if id(s) not in rem_id_set]
             if add_list:
                 trial_net.extend(add_list)
-            trial_v = _pv_CopperView(pcb_data, other_segs + trial_net, pcb_data.vias)
-            return base_v, trial_v
-        base_v = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
-        trial_segs = [s for s in pcb_data.segments if id(s) not in rem_id_set]
-        if add_list:
-            trial_segs.extend(add_list)
-        trial_v = _pv_CopperView(pcb_data, trial_segs, pcb_data.vias)
+            trial_v = _mk_view(_parent_view, other_segs + trial_net)
+        else:
+            base_v = _mk_view(_parent_view, pcb_data.segments) if need_base else None
+            trial_segs = [s for s in pcb_data.segments if id(s) not in rem_id_set]
+            if add_list:
+                trial_segs.extend(add_list)
+            trial_v = _mk_view(_parent_view, trial_segs)
+        if ncache is not None:
+            ncache['_last_trial_view'] = trial_v
         return base_v, trial_v
+
+    # M3b: If base_segs_override is supplied on a board with higher-priority pours,
+    # verify that its higher-pour-touching segments match what _cv was built with.
+    _cur_hp_sig = None
+    if base_segs_override is not None and hp_info:
+        _cur_hp_sig = tuple(
+            (id(s), s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.net_id)
+            for s in base_segs_override
+            if _seg_touches_hp(s)
+        )
+        if ncache is not None and ncache.get('_cv') is not None and ncache.get('_cv_hp_sig') != _cur_hp_sig:
+            ncache.pop('_cv', None)
+            ncache.pop('_cv_hp_sig', None)
+
     cv = ncache.get('_cv') if ncache is not None else None
     if cv is None:
         # H3: if base_segs_override was mutated by an earlier replay edit on an
         # hp_layer, construct _cv from the current override rather than stale pcb_data.segments.
         if base_segs_override is not None and hp_layers:
-            other_segs = [s for s in pcb_data.segments if s.net_id != nid]
-            cv = _pv_CopperView(pcb_data, other_segs + list(base_segs_override), pcb_data.vias)
+            other_segs = _get_other_segs()
+            cv = _mk_view(_parent_view, other_segs + list(base_segs_override), immutable=True)
         else:
-            cv = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
-        # Private cached CopperView is never mutated in place (any foreign edit
-        # pops ncache['_cv']), so trust-scoped digest/static-sig caching is exact.
-        cv._foreign_seg_arr_trust = True
-        cv._copper_trust_gen = 1
-        cv._pfm_immutable_view = True
+            cv = _mk_view(_parent_view, pcb_data.segments, immutable=True)
         if ncache is not None:
             ncache['_cv'] = cv
+            if _cur_hp_sig is not None:
+                ncache['_cv_hp_sig'] = _cur_hp_sig
     if ncache is not None:
         ncache['_last_trial_used_cv'] = True
     return cv, cv
-
 
 def _via_support_preserved(via_cache, rem_id_set, add_segs):
     """Return True iff replacing ``rem_id_set`` with ``add_segs`` keeps every
@@ -1537,6 +1747,9 @@ def beautify_stub_repair(pcb_data,
                 _oc.pop('conn', None)
                 _oc.pop('conn_sf', None)
                 _oc.pop('_cv', None)
+                _oc.pop('_prev_trial_view', None)
+                _oc.pop('_last_trial_view', None)
+                _oc.pop('_other_segs_cache', None)
         else:
             touched = set()
             for s in rem_list:
@@ -1553,6 +1766,9 @@ def beautify_stub_repair(pcb_data,
                 _oc.pop('conn', None)
                 _oc.pop('conn_sf', None)
                 _oc.pop('_cv', None)
+                _oc.pop('_prev_trial_view', None)
+                _oc.pop('_last_trial_view', None)
+                _oc.pop('_other_segs_cache', None)
 
     def clears(nid, x1, y1, x2, y2, layer, w, use_descended=False):
         try:
@@ -2799,7 +3015,8 @@ def beautify_stub_repair(pcb_data,
                         pads_nid, vias_nid, zones_nid, cu_layers,
                         pad_bbox_fn=_get_pad_bbox):
                     _bsr_base_pcb, _bsr_trial_pcb = _pour_trial_views(
-                        pcb_data, nid, zones_nid, rem_local_ids, nsegs, _ncache)
+                        pcb_data, nid, zones_nid, rem_local_ids, nsegs, _ncache,
+                        need_base=(_ncache.get('conn') is None))
                     before_conn = _ncache.get('conn')
                     if before_conn is None:
                         before_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_bsr_base_pcb)
@@ -3195,7 +3412,8 @@ def beautify_stub_repair(pcb_data,
                                 pads_nid, vias_nid, zones_nid, cu_layers,
                                 pad_bbox_fn=_get_pad_bbox):
                             _ts_bp, _ts_tp = _pour_trial_views(
-                                pcb_data, nid, zones_nid, _ts_rem_ids, _full_nsegs, _ncache)
+                                pcb_data, nid, zones_nid, _ts_rem_ids, _full_nsegs, _ncache,
+                                need_base=(_ncache.get('conn') is None))
                             _bc_ts = _ncache.get('conn')
                             if _bc_ts is None:
                                 _bc_ts = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_ts_bp)
@@ -3383,7 +3601,8 @@ def beautify_stub_repair(pcb_data,
                 if _spur_ok:
                     # Check BOTH pad components and strict-fragment copper components
                     _sp_base_pcb, _sp_trial_pcb = _pour_trial_views(
-                        pcb_data, nid, zones_nid, _spur_rem_ids, (), _ncache)
+                        pcb_data, nid, zones_nid, _spur_rem_ids, (), _ncache,
+                        need_base=(_ncache.get('conn_sf') is None))
                     _bc_sp = _ncache.get('conn_sf')
                     if _bc_sp is None:
                         _bc_sp = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid,
@@ -4888,6 +5107,9 @@ def beautify_t_junction_split(pcb_data,
             _oc.pop('conn', None)
             _oc.pop('conn_sf', None)
             _oc.pop('_cv', None)
+            _oc.pop('_prev_trial_view', None)
+            _oc.pop('_last_trial_view', None)
+            _oc.pop('_other_segs_cache', None)
         for ns in add_list:
             _segs_by_net[ns.net_id].append(ns)
         _np_ok = False
@@ -4962,7 +5184,8 @@ def beautify_t_junction_split(pcb_data,
                 (bseg, h), add_triple, layer, other_ls,
                 pads_nid, vias_nid, zones_nid, cu_layers):
             _tj_base_pcb, _tj_trial_pcb = _pour_trial_views(
-                pcb_data, nid, zones_nid, rem_pair, add_triple, _ncache)
+                pcb_data, nid, zones_nid, rem_pair, add_triple, _ncache,
+                need_base=(_ncache.get('conn') is None))
             b_conn = _ncache.get('conn')
             if b_conn is None:
                 b_conn = cnc(nid, net_segs_cur, vias_nid, pads_nid, zones_nid, pcb_data=_tj_base_pcb)

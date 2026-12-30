@@ -253,14 +253,21 @@ class TestWave11StubRepair(unittest.TestCase):
         self.assertIs(b1, b2)
         self.assertIs(b2, t2)
 
-        # 2-priority overlapping foreign pour: NEVER cache/reuse _cv (fresh isolated views every time!)
-        pcb_two = _make_pcb(segments=[s1], zones=[z1, z2_hi])
+        # 2-priority overlapping foreign pour:
+        # - Edit overlapping z2_hi's expanded foreign bounds -> fresh isolated views every time!
+        s_hit = Segment(start_x=3.0, start_y=3.0, end_x=5.0, end_y=3.0, width=0.2, layer="F.Cu", net_id=1)
+        s_hit2 = Segment(start_x=3.0, start_y=3.5, end_x=5.0, end_y=3.5, width=0.2, layer="F.Cu", net_id=1)
+        pcb_two = _make_pcb(segments=[s1, s_hit], zones=[z1, z2_hi])
         ncache_2 = {}
-        b3, t3 = _pour_trial_views(pcb_two, 1, [z1], {id(s1)}, [s2], ncache_2)
-        b4, t4 = _pour_trial_views(pcb_two, 1, [z1], {id(s1)}, [s2], ncache_2)
+        b3, t3 = _pour_trial_views(pcb_two, 1, [z1], {id(s_hit)}, [s_hit2], ncache_2)
+        b4, t4 = _pour_trial_views(pcb_two, 1, [z1], {id(s_hit)}, [s_hit2], ncache_2)
         self.assertIsNone(ncache_2.get("_cv"))
         self.assertIsNot(b3, b4)
         self.assertIsNot(b3, t3)
+        # - Edit strictly outside z2_hi's expanded foreign bounds -> safely reuses _cv (Wave 81)
+        b5, t5 = _pour_trial_views(pcb_two, 1, [z1], {id(s1)}, [s2], ncache_2)
+        self.assertIs(b5, t5)
+        self.assertTrue(ncache_2.get("_last_trial_used_cv"))
 
 
 class TestWave11PadEntryAndChannelCenter(unittest.TestCase):

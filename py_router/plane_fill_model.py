@@ -31,6 +31,7 @@ cheaper than the old per-query bucket scan.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -1824,8 +1825,19 @@ def kept_fill(pcb_data, zone, m):
         getattr(zone, 'island_removal_mode', 0), getattr(zone, 'island_area_min', 0))
     memo = getattr(m, '_kept_memo', None)
     if memo is None or memo[0] != anchors:
-        m._kept_memo = (anchors, _kept_fill(pcb_data, zone, m))
-        m._kept_version = object()
+        _kf_res = _kept_fill(pcb_data, zone, m)
+        if _kf_res is None:
+            m._kept_memo = (anchors, None)
+            m._kept_version = ('none', m.x0, m.y0, m.cell, m.nx, m.ny)
+        else:
+            _kf_ro = np.ascontiguousarray(_kf_res, dtype=np.bool_)
+            _kf_ro.setflags(write=False)
+            m._kept_memo = (anchors, _kf_ro)
+            m._kept_version = (
+                'mask', m.x0, m.y0, m.cell, m.nx, m.ny,
+                _kf_ro.shape,
+                hashlib.blake2b(memoryview(_kf_ro), digest_size=16).digest(),
+            )
         _zk_m = id(zone)
         with _MODEL_REGISTRY_LOCK:
             if _zk_m in _MODELS_BY_ZONE_ID:
@@ -2065,6 +2077,15 @@ try:
     from grid_router import fast_foreign_copper_digest as _PFM_FAST_FOREIGN_COPPER_DIGEST
 except Exception:
     _PFM_FAST_FOREIGN_COPPER_DIGEST = None
+_PFM_FFCD_SUPPORTS_BBOX = False
+if _PFM_FAST_FOREIGN_COPPER_DIGEST is not None:
+    try:
+        _PFM_FAST_FOREIGN_COPPER_DIGEST([], [], 0, '', None)
+        _PFM_FFCD_SUPPORTS_BBOX = True
+    except TypeError:
+        _PFM_FFCD_SUPPORTS_BBOX = False
+    except Exception:
+        _PFM_FFCD_SUPPORTS_BBOX = False
 
 
 def _pfm_copper_base_sig(pcb_data):
@@ -2355,7 +2376,7 @@ def _static_sig_legacy_unused(pcb_data, zone):
             tuple(sorted((getattr(pcb_data, _NC_ATTR, None) or {}).items())))
 
 
-def _resolve_higher(pcb_data, higher):
+def _resolve_higher(pcb_data, higher, *, register=True):
     """Build the transitive pour dependencies highest first, once per zone."""
     needed = {}
     pending = list(higher)
@@ -2368,12 +2389,12 @@ def _resolve_higher(pcb_data, higher):
     resolved = {}
     with _pin_pfm_copper_grid(pcb_data):
         for other in sorted(needed.values(), key=lambda z: z.priority, reverse=True):
-            model = _cached_model(pcb_data, other, resolved)
+            model = _cached_model(pcb_data, other, resolved, register=register)
             resolved[id(other)] = (model, kept_fill(pcb_data, other, model))
     return resolved
 
 
-def _cached_model(pcb_data, zone, resolved=None):
+def _cached_model(pcb_data, zone, resolved=None, *, register=True):
     cache = getattr(pcb_data, _CACHE_ATTR, None)
     if cache is None:
         cache = {}
@@ -2383,7 +2404,7 @@ def _cached_model(pcb_data, zone, resolved=None):
             pass
     higher = _higher_pours(pcb_data, zone)
     if higher and resolved is None:
-        resolved = _resolve_higher(pcb_data, higher)
+        resolved = _resolve_higher(pcb_data, higher, register=register)
     # A changed island/anchor can alter lower pours even if their own
     # foreign copper stayed put. Each new kept mask gets a new version.
     deps = tuple((_zone_sig(o), None if getattr(o, 'teardrop', False)
@@ -2409,6 +2430,7 @@ def _cached_model(pcb_data, zone, resolved=None):
     # _get_pfm_copper_grid + _foreign_copper + tuple(_copper_geo) on both PCBData and CopperView.
     # C1 guard: only enter for exact Python int net_ids in signed 64-bit range (or None -> 0);
     # never coerce non-int or >i64 net_ids.
+    _zfb = _zone_foreign_bounds(pcb_data, zone)
     _ff_sig = None
     if _PFM_FAST_FOREIGN_COPPER_DIGEST is not None:
         _raw_znid = zone.net_id
@@ -2420,9 +2442,24 @@ def _cached_model(pcb_data, zone, resolved=None):
             _znid = None
         _zlyr = zone.layer
         if _znid is not None and type(_zlyr) is str:
-            _fcd = _PFM_FAST_FOREIGN_COPPER_DIGEST(pcb_data.segments, pcb_data.vias, _znid, _zlyr)
+            if _PFM_FFCD_SUPPORTS_BBOX:
+                try:
+                    _fcd = _PFM_FAST_FOREIGN_COPPER_DIGEST(
+                        pcb_data.segments, pcb_data.vias, _znid, _zlyr, _zfb
+                    )
+                    _fcd_zfb = _zfb
+                except TypeError:
+                    _fcd = _PFM_FAST_FOREIGN_COPPER_DIGEST(
+                        pcb_data.segments, pcb_data.vias, _znid, _zlyr
+                    )
+                    _fcd_zfb = None
+            else:
+                _fcd = _PFM_FAST_FOREIGN_COPPER_DIGEST(
+                    pcb_data.segments, pcb_data.vias, _znid, _zlyr
+                )
+                _fcd_zfb = None
             if _fcd is not None:
-                _ff_sig = (_ssig, _fcd, deps)
+                _ff_sig = (_ssig, _fcd_zfb, _fcd, deps)
                 if model is not None and getattr(model, '_foreign_fast_sig', None) == _ff_sig:
                     if _fast_sig is not None:
                         model._fast_board_sig = _fast_sig
@@ -2445,7 +2482,6 @@ def _cached_model(pcb_data, zone, resolved=None):
                                 cache[key] = _reused
                                 return _reused
                         _cur = getattr(_cur, '_base', None)
-    _zfb = _zone_foreign_bounds(pcb_data, zone)
     if _zfb is not None:
         _fc_items = _foreign_copper(pcb_data, zone.net_id, zone.layer,
                                     bbox=_zfb[:4], margin=_zfb[4])
@@ -2501,10 +2537,11 @@ def _cached_model(pcb_data, zone, resolved=None):
                 model._foreign_fast_sig = _ff_sig
             model._zone = zone  # keep the registry's identity key valid
             cache[key] = model
-            with _MODEL_REGISTRY_LOCK:
-                _is_reg = (id(zone) in _MODELS_BY_ZONE_ID or id(zone) in _ZONE_OWNER_BY_ID)
-            if _is_reg:
-                _register_model(pcb_data, zone, model)
+            if register:
+                with _MODEL_REGISTRY_LOCK:
+                    _is_reg = (id(zone) in _MODELS_BY_ZONE_ID or id(zone) in _ZONE_OWNER_BY_ID)
+                if _is_reg:
+                    _register_model(pcb_data, zone, model)
     return model
 
 

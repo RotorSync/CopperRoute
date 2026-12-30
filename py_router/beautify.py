@@ -2354,7 +2354,8 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             if pour_on_layer:
                                 from beautify_stub_repair import _pour_trial_views as _cc_pour_views
                                 _base_pcb_cc, _trial_pcb_cc = _cc_pour_views(
-                                    pcb_data, nid, zones_nid, tri_ids, cand_segs, _tc)
+                                    pcb_data, nid, zones_nid, tri_ids, cand_segs, _tc,
+                                    need_base=(_tc.get('conn') is None))
                                 b_c = _tc.get('conn')
                                 if b_c is None:
                                     b_c = _cc_cnc(nid, _net_all_cc, vias_nid, pads_nid, zones_nid, pcb_data=_base_pcb_cc)
@@ -2382,6 +2383,9 @@ def beautify_channel_center(pcb_data, config=None, scope_net_ids=None,
                             for _other_tc in _cc_topo_cache.values():
                                 _other_tc.pop('conn', None)
                                 _other_tc.pop('_cv', None)
+                                _other_tc.pop('_prev_trial_view', None)
+                                _other_tc.pop('_last_trial_view', None)
+                                _other_tc.pop('_other_segs_cache', None)
                             cur_layer_segs = other_layer_segs + cand_segs
                             moved = True
                             pass_moved += 1

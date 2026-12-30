@@ -3797,13 +3797,26 @@ fn fast_thermal_copper_prefix_digest_rs(
 }
 
 #[pyfunction]
+#[pyo3(signature = (segs, vias, zone_net_id, zone_layer, bbox=None))]
 fn fast_foreign_copper_digest(
     py: Python<'_>,
     segs: &Bound<'_, PyAny>,
     vias: &Bound<'_, PyAny>,
     zone_net_id: i64,
     zone_layer: &Bound<'_, pyo3::types::PyString>,
+    bbox: Option<(f64, f64, f64, f64, f64)>,
 ) -> PyResult<Option<(u64, u64, usize, usize)>> {
+    let bbox_ok = match bbox {
+        Some((bx0, by0, bx1, by1, margin)) => {
+            if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()
+                && margin.is_finite() && margin >= 0.0)
+            {
+                return Ok(None);
+            }
+            Some((bx0, by0, bx1, by1, margin))
+        }
+        None => None,
+    };
     let zlayer_ptr = zone_layer.as_ptr();
     let k_nid = pyo3::intern!(py, "net_id").as_ptr();
     let k_sx = pyo3::intern!(py, "start_x").as_ptr();
@@ -3827,8 +3840,47 @@ fn fast_foreign_copper_digest(
 
     let mut h1: u64 = 0x5B3F_71C2_4E9A_8021;
     let mut h2: u64 = 0xC194_20DE_6B77_53F9;
+    if let Some((bx0, by0, bx1, by1, margin)) = bbox_ok {
+        mix128(&mut h1, &mut h2, 0xB0B0_1234_5678_9ABC);
+        for v in [bx0, by0, bx1, by1, margin] {
+            mix128(&mut h1, &mut h2, if v == 0.0 { 0u64 } else { v.to_bits() });
+        }
+    }
     let mut n_segs: usize = 0;
     let mut n_vias: usize = 0;
+
+    #[inline]
+    unsafe fn extract_finite_f64_ptr(val: *mut pyo3::ffi::PyObject) -> Option<f64> {
+        if val.is_null() {
+            return None;
+        }
+        if pyo3::ffi::PyFloat_CheckExact(val) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(val);
+            return if f.is_finite() { Some(f) } else { None };
+        }
+        if pyo3::ffi::PyLong_CheckExact(val) != 0 {
+            let f = pyo3::ffi::PyLong_AsDouble(val);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return None;
+            }
+            return if f.is_finite() { Some(f) } else { None };
+        }
+        None
+    }
+
+    #[inline]
+    unsafe fn is_none_or_false(obj: *mut pyo3::ffi::PyObject) -> bool {
+        obj.is_null()
+            || obj == pyo3::ffi::Py_None()
+            || obj == pyo3::ffi::Py_False()
+    }
+
+    #[inline]
+    fn mix_f64(f: f64, h1: &mut u64, h2: &mut u64) {
+        let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
+        mix128(h1, h2, bits);
+    }
 
     #[inline]
     unsafe fn py_str_eq(obj: *mut pyo3::ffi::PyObject, target_ptr: *mut pyo3::ffi::PyObject) -> Option<bool> {
@@ -3877,54 +3929,6 @@ fn fast_foreign_copper_digest(
         Ok(Some(OwnedPyRef(raw)))
     }
 
-    #[inline]
-    unsafe fn mix_finite_f64_ptr(
-        val: *mut pyo3::ffi::PyObject,
-        h1: &mut u64,
-        h2: &mut u64,
-    ) -> Option<bool> {
-        if val.is_null() {
-            return Some(false);
-        }
-        if pyo3::ffi::PyFloat_CheckExact(val) != 0 {
-            let f = pyo3::ffi::PyFloat_AsDouble(val);
-            if !f.is_finite() {
-                return Some(false);
-            }
-            let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
-            mix128(h1, h2, bits);
-            return Some(true);
-        }
-        if pyo3::ffi::PyLong_CheckExact(val) != 0 {
-            let f = pyo3::ffi::PyLong_AsDouble(val);
-            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
-                pyo3::ffi::PyErr_Clear();
-                return Some(false);
-            }
-            if !f.is_finite() {
-                return Some(false);
-            }
-            let bits = if f == 0.0 { 0u64 } else { f.to_bits() };
-            mix128(h1, h2, bits);
-            return Some(true);
-        }
-        Some(false)
-    }
-
-    #[inline]
-    unsafe fn mix_finite_f64_attr(
-        py: Python<'_>,
-        item: *mut pyo3::ffi::PyObject,
-        name: *mut pyo3::ffi::PyObject,
-        h1: &mut u64,
-        h2: &mut u64,
-    ) -> PyResult<bool> {
-        let Some(vref) = py_getattr_or_missing(py, item, name)? else {
-            return Ok(false);
-        };
-        Ok(mix_finite_f64_ptr(vref.as_ptr(), h1, h2).unwrap_or(false))
-    }
-
     // C4: Require exact PyList (list subclasses with custom __iter__ fall back cleanly to Python).
     if unsafe { pyo3::ffi::PyList_CheckExact(segs.as_ptr()) } == 0 {
         return Ok(None);
@@ -3963,18 +3967,41 @@ fn fast_foreign_copper_digest(
                         if zone_net_id != 0 && nid_v == zone_net_id {
                             continue;
                         }
+                        let Some(sx) = extract_finite_f64_ptr(sc.lookup(py, d, 0)?) else { return Ok(None); };
+                        let Some(sy) = extract_finite_f64_ptr(sc.lookup(py, d, 1)?) else { return Ok(None); };
+                        let Some(ex) = extract_finite_f64_ptr(sc.lookup(py, d, 2)?) else { return Ok(None); };
+                        let Some(ey) = extract_finite_f64_ptr(sc.lookup(py, d, 3)?) else { return Ok(None); };
+                        let Some(w) = extract_finite_f64_ptr(sc.lookup(py, d, 4)?) else { return Ok(None); };
+                        let g_ptr = sc.lookup(py, d, 7)?;
+                        let gf_ptr = sc.lookup(py, d, 8)?;
+                        let gr_ptr = sc.lookup(py, d, 9)?;
+                        let gc_ptr = sc.lookup(py, d, 11)?;
+                        if let Some((bx0, by0, bx1, by1, margin)) = bbox_ok {
+                            if is_none_or_false(g_ptr)
+                                && is_none_or_false(gf_ptr)
+                                && is_none_or_false(gr_ptr)
+                                && is_none_or_false(gc_ptr)
+                            {
+                                let sr = (w * 0.5).max(0.0) + margin + 1e-6;
+                                let (sx0, sx1) = if sx <= ex { (sx, ex) } else { (ex, sx) };
+                                let (sy0, sy1) = if sy <= ey { (sy, ey) } else { (ey, sy) };
+                                if sx1 + sr < bx0 || sx0 - sr > bx1 || sy1 + sr < by0 || sy0 - sr > by1 {
+                                    continue;
+                                }
+                            }
+                        }
                         n_segs += 1;
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 0)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 1)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 2)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 3)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 4)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        mix_f64(sx, &mut h1, &mut h2);
+                        mix_f64(sy, &mut h1, &mut h2);
+                        mix_f64(ex, &mut h1, &mut h2);
+                        mix_f64(ey, &mut h1, &mut h2);
+                        mix_f64(w, &mut h1, &mut h2);
                         mix128(&mut h1, &mut h2, nid_v as u64);
-                        if !mix_opt_borrowed(sc.lookup(py, d, 7)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
-                            || !mix_opt_borrowed(sc.lookup(py, d, 8)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
-                            || !mix_opt_borrowed(sc.lookup(py, d, 9)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                        if !mix_opt_borrowed(g_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(gf_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(gr_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                             || !mix_opt_borrowed(sc.lookup(py, d, 10)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
-                            || !mix_opt_borrowed(sc.lookup(py, d, 11)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                            || !mix_opt_borrowed(gc_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                             || !mix_opt_borrowed(sc.lookup(py, d, 12)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                         {
                             return Ok(None);
@@ -3993,18 +4020,50 @@ fn fast_foreign_copper_digest(
                 if zone_net_id != 0 && nid_v == zone_net_id {
                     continue;
                 }
+                let Some(sx_r) = py_getattr_or_missing(py, item, k_sx)? else { return Ok(None); };
+                let Some(sy_r) = py_getattr_or_missing(py, item, k_sy)? else { return Ok(None); };
+                let Some(ex_r) = py_getattr_or_missing(py, item, k_ex)? else { return Ok(None); };
+                let Some(ey_r) = py_getattr_or_missing(py, item, k_ey)? else { return Ok(None); };
+                let Some(w_r) = py_getattr_or_missing(py, item, k_w)? else { return Ok(None); };
+                let Some(sx) = extract_finite_f64_ptr(sx_r.as_ptr()) else { return Ok(None); };
+                let Some(sy) = extract_finite_f64_ptr(sy_r.as_ptr()) else { return Ok(None); };
+                let Some(ex) = extract_finite_f64_ptr(ex_r.as_ptr()) else { return Ok(None); };
+                let Some(ey) = extract_finite_f64_ptr(ey_r.as_ptr()) else { return Ok(None); };
+                let Some(w) = extract_finite_f64_ptr(w_r.as_ptr()) else { return Ok(None); };
+                let g_r = py_getattr_or_missing(py, item, k_g)?;
+                let gf_r = py_getattr_or_missing(py, item, k_gf)?;
+                let gr_r = py_getattr_or_missing(py, item, k_gr)?;
+                let gc_r = py_getattr_or_missing(py, item, k_gc)?;
+                let g_ptr = g_r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_ptr());
+                let gf_ptr = gf_r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_ptr());
+                let gr_ptr = gr_r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_ptr());
+                let gc_ptr = gc_r.as_ref().map_or(std::ptr::null_mut(), |r| r.as_ptr());
+                if let Some((bx0, by0, bx1, by1, margin)) = bbox_ok {
+                    if is_none_or_false(g_ptr)
+                        && is_none_or_false(gf_ptr)
+                        && is_none_or_false(gr_ptr)
+                        && is_none_or_false(gc_ptr)
+                    {
+                        let sr = (w * 0.5).max(0.0) + margin + 1e-6;
+                        let (sx0, sx1) = if sx <= ex { (sx, ex) } else { (ex, sx) };
+                        let (sy0, sy1) = if sy <= ey { (sy, ey) } else { (ey, sy) };
+                        if sx1 + sr < bx0 || sx0 - sr > bx1 || sy1 + sr < by0 || sy0 - sr > by1 {
+                            continue;
+                        }
+                    }
+                }
                 n_segs += 1;
-                if !mix_finite_f64_attr(py, item, k_sx, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_sy, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_ex, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_ey, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_w, &mut h1, &mut h2)? { return Ok(None); }
+                mix_f64(sx, &mut h1, &mut h2);
+                mix_f64(sy, &mut h1, &mut h2);
+                mix_f64(ex, &mut h1, &mut h2);
+                mix_f64(ey, &mut h1, &mut h2);
+                mix_f64(w, &mut h1, &mut h2);
                 mix128(&mut h1, &mut h2, nid_v as u64);
-                if !mix_opt_exact_attr(py, item, k_g, &mut h1, &mut h2)?
-                    || !mix_opt_exact_attr(py, item, k_gf, &mut h1, &mut h2)?
-                    || !mix_opt_exact_attr(py, item, k_gr, &mut h1, &mut h2)?
+                if !mix_opt_borrowed(g_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                    || !mix_opt_borrowed(gf_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
+                    || !mix_opt_borrowed(gr_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                     || !mix_opt_exact_attr(py, item, k_gk, &mut h1, &mut h2)?
-                    || !mix_opt_exact_attr(py, item, k_gc, &mut h1, &mut h2)?
+                    || !mix_opt_borrowed(gc_ptr, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                     || !mix_opt_exact_attr(py, item, k_or, &mut h1, &mut h2)?
                 {
                     return Ok(None);
@@ -4049,15 +4108,22 @@ fn fast_foreign_copper_digest(
                         if zone_net_id != 0 && nid_v == zone_net_id {
                             continue;
                         }
-                        n_vias += 1;
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 0)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 1)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
-                        if !mix_finite_f64_ptr(sc.lookup(py, d, 2)?, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        let Some(vx) = extract_finite_f64_ptr(sc.lookup(py, d, 0)?) else { return Ok(None); };
+                        let Some(vy) = extract_finite_f64_ptr(sc.lookup(py, d, 1)?) else { return Ok(None); };
+                        let Some(vsz) = extract_finite_f64_ptr(sc.lookup(py, d, 2)?) else { return Ok(None); };
                         let dr_ptr = sc.lookup(py, d, 3)?;
-                        if dr_ptr.is_null() {
-                            return Ok(None);
+                        let Some(vdr) = extract_finite_f64_ptr(dr_ptr) else { return Ok(None); };
+                        if let Some((bx0, by0, bx1, by1, margin)) = bbox_ok {
+                            let vr = vsz.max(vdr).max(0.0) * 0.5 + margin + 1e-6;
+                            if vx + vr < bx0 || vx - vr > bx1 || vy + vr < by0 || vy - vr > by1 {
+                                continue;
+                            }
                         }
-                        if !mix_finite_f64_ptr(dr_ptr, &mut h1, &mut h2).unwrap_or(false) { return Ok(None); }
+                        n_vias += 1;
+                        mix_f64(vx, &mut h1, &mut h2);
+                        mix_f64(vy, &mut h1, &mut h2);
+                        mix_f64(vsz, &mut h1, &mut h2);
+                        mix_f64(vdr, &mut h1, &mut h2);
                         mix128(&mut h1, &mut h2, nid_v as u64);
                         if !mix_opt_borrowed(sc.lookup(py, d, 5)?, 0xDEAD_BEEF_0000_0001, &mut h1, &mut h2)
                             || !mix_opt_borrowed(sc.lookup(py, d, 6)?, 0x7400_0001, &mut h1, &mut h2)
@@ -4072,11 +4138,25 @@ fn fast_foreign_copper_digest(
                 if zone_net_id != 0 && nid_v == zone_net_id {
                     continue;
                 }
+                let Some(vx_r) = py_getattr_or_missing(py, item, k_x)? else { return Ok(None); };
+                let Some(vy_r) = py_getattr_or_missing(py, item, k_y)? else { return Ok(None); };
+                let Some(vsz_r) = py_getattr_or_missing(py, item, k_sz)? else { return Ok(None); };
+                let Some(vdr_r) = py_getattr_or_missing(py, item, k_dr)? else { return Ok(None); };
+                let Some(vx) = extract_finite_f64_ptr(vx_r.as_ptr()) else { return Ok(None); };
+                let Some(vy) = extract_finite_f64_ptr(vy_r.as_ptr()) else { return Ok(None); };
+                let Some(vsz) = extract_finite_f64_ptr(vsz_r.as_ptr()) else { return Ok(None); };
+                let Some(vdr) = extract_finite_f64_ptr(vdr_r.as_ptr()) else { return Ok(None); };
+                if let Some((bx0, by0, bx1, by1, margin)) = bbox_ok {
+                    let vr = vsz.max(vdr).max(0.0) * 0.5 + margin + 1e-6;
+                    if vx + vr < bx0 || vx - vr > bx1 || vy + vr < by0 || vy - vr > by1 {
+                        continue;
+                    }
+                }
                 n_vias += 1;
-                if !mix_finite_f64_attr(py, item, k_x, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_y, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_sz, &mut h1, &mut h2)? { return Ok(None); }
-                if !mix_finite_f64_attr(py, item, k_dr, &mut h1, &mut h2)? { return Ok(None); }
+                mix_f64(vx, &mut h1, &mut h2);
+                mix_f64(vy, &mut h1, &mut h2);
+                mix_f64(vsz, &mut h1, &mut h2);
+                mix_f64(vdr, &mut h1, &mut h2);
                 mix128(&mut h1, &mut h2, nid_v as u64);
                 if !mix_opt_exact_attr(py, item, k_vt, &mut h1, &mut h2)?
                     || !mix_via_layers_attr_exact(py, item, k_ls, &mut h1, &mut h2)?

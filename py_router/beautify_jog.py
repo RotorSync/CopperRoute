@@ -1348,9 +1348,10 @@ def _net_gate_passes(nid,
 
     from check_connected import check_net_connectivity
     from beautify_stub_repair import _pour_trial_views as _ng_pour_views
+    _ng_need_base = (before_cache.get('conn') is None) if before_cache is not None else True
     _ng_pcb_base, _ng_pcb_trial = _ng_pour_views(
         pcb_data, nid, zones, net_removed_ids, net_added, before_cache,
-        base_segs_override=net_segs_all)
+        base_segs_override=net_segs_all, need_base=_ng_need_base)
     before = before_cache.get('conn') if before_cache is not None else None
     if before is None:
         before = check_net_connectivity(nid,
@@ -2997,14 +2998,26 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                 _la = _ng_cache.pop('_last_after', None)
                 _prev_hh = _ng_cache.get('_has_higher_pour')
                 _prev_hpl = _ng_cache.get('_higher_pour_layers')
+                _prev_hpi = _ng_cache.get('_higher_pour_info')
+                _prev_wb = _ng_cache.get('_warmed_base')
+                _prev_psig = _ng_cache.get('_pv_pcb_sig')
+                _prev_rsig = _ng_cache.get('_pv_rules_sig')
+                _prev_osc = _ng_cache.get('_other_segs_cache')
                 _prev_used_cv = bool(_ng_cache.get('_last_trial_used_cv', False))
                 _prev_cv = _ng_cache.get('_cv') if _prev_used_cv else None
+                _prev_cvhs = _ng_cache.get('_cv_hp_sig') if _prev_used_cv else None
+                _prev_tv = _ng_cache.get('_prev_trial_view')
+                if not _prev_used_cv:
+                    _ltv = _ng_cache.get('_last_trial_view')
+                    if _ltv is not None:
+                        _ltv._base = pcb_data
+                        _prev_tv = _ltv
                 _prev_pi = _ng_cache.get('_ng_pad_info')
                 _prev_vi = _ng_cache.get('_ng_via_info')
                 _prev_vl = _ng_cache.get('_ng_via_len')
                 if _la is not None:
                     _ng_cache = {'cyc': _la[1]}
-                    if not zones_nid or _prev_used_cv:
+                    if _la[0] is not None:
                         _ng_cache['conn'] = _la[0]
                     if _la[2] is not None:
                         _ng_cache['rank'] = _la[2]
@@ -3014,8 +3027,22 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                     _ng_cache['_has_higher_pour'] = _prev_hh
                 if _prev_hpl is not None:
                     _ng_cache['_higher_pour_layers'] = _prev_hpl
+                if _prev_hpi is not None:
+                    _ng_cache['_higher_pour_info'] = _prev_hpi
+                if _prev_wb is not None:
+                    _ng_cache['_warmed_base'] = _prev_wb
+                if _prev_psig is not None:
+                    _ng_cache['_pv_pcb_sig'] = _prev_psig
+                if _prev_rsig is not None:
+                    _ng_cache['_pv_rules_sig'] = _prev_rsig
+                if _prev_osc is not None:
+                    _ng_cache['_other_segs_cache'] = _prev_osc
                 if _prev_cv is not None:
                     _ng_cache['_cv'] = _prev_cv
+                if _prev_cvhs is not None:
+                    _ng_cache['_cv_hp_sig'] = _prev_cvhs
+                if _prev_tv is not None:
+                    _ng_cache['_prev_trial_view'] = _prev_tv
                 if _prev_pi is not None:
                     _ng_cache['_ng_pad_info'] = _prev_pi
                 if _prev_vi is not None:
@@ -3783,21 +3810,51 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                 _work_ids = (_work_ids - _er_ids) | {id(s) for s in _ea_list}
                 _la_rd = _ng_cache_rd.pop('_last_after', None)
                 _prev_hh_rd = _ng_cache_rd.get('_has_higher_pour')
-                _prev_cv_rd = _ng_cache_rd.get('_cv') if _prev_hh_rd is False else None
+                _prev_hpl_rd = _ng_cache_rd.get('_higher_pour_layers')
+                _prev_hpi_rd = _ng_cache_rd.get('_higher_pour_info')
+                _prev_wb_rd = _ng_cache_rd.get('_warmed_base')
+                _prev_psig_rd = _ng_cache_rd.get('_pv_pcb_sig')
+                _prev_rsig_rd = _ng_cache_rd.get('_pv_rules_sig')
+                _prev_osc_rd = _ng_cache_rd.get('_other_segs_cache')
+                _prev_used_cv_rd = bool(_ng_cache_rd.get('_last_trial_used_cv', False))
+                _prev_cv_rd = _ng_cache_rd.get('_cv') if _prev_used_cv_rd else None
+                _prev_cvhs_rd = _ng_cache_rd.get('_cv_hp_sig') if _prev_used_cv_rd else None
+                _prev_tv_rd = _ng_cache_rd.get('_prev_trial_view')
+                if not _prev_used_cv_rd:
+                    _ltv_rd = _ng_cache_rd.get('_last_trial_view')
+                    if _ltv_rd is not None:
+                        _ltv_rd._base = pcb_data
+                        _prev_tv_rd = _ltv_rd
                 _prev_pi_rd = _ng_cache_rd.get('_ng_pad_info')
                 _prev_vi_rd = _ng_cache_rd.get('_ng_via_info')
                 _prev_vl_rd = _ng_cache_rd.get('_ng_via_len')
                 _ng_cache_rd = {}
                 if _la_rd is not None:
                     _ng_cache_rd['cyc'] = _la_rd[1]
-                    if not zones:
+                    if _la_rd[0] is not None:
                         _ng_cache_rd['conn'] = _la_rd[0]
                     if _la_rd[2] is not None:
                         _ng_cache_rd['rank'] = _la_rd[2]
                 if _prev_hh_rd is not None:
                     _ng_cache_rd['_has_higher_pour'] = _prev_hh_rd
+                if _prev_hpl_rd is not None:
+                    _ng_cache_rd['_higher_pour_layers'] = _prev_hpl_rd
+                if _prev_hpi_rd is not None:
+                    _ng_cache_rd['_higher_pour_info'] = _prev_hpi_rd
+                if _prev_wb_rd is not None:
+                    _ng_cache_rd['_warmed_base'] = _prev_wb_rd
+                if _prev_psig_rd is not None:
+                    _ng_cache_rd['_pv_pcb_sig'] = _prev_psig_rd
+                if _prev_rsig_rd is not None:
+                    _ng_cache_rd['_pv_rules_sig'] = _prev_rsig_rd
+                if _prev_osc_rd is not None:
+                    _ng_cache_rd['_other_segs_cache'] = _prev_osc_rd
                 if _prev_cv_rd is not None:
                     _ng_cache_rd['_cv'] = _prev_cv_rd
+                if _prev_cvhs_rd is not None:
+                    _ng_cache_rd['_cv_hp_sig'] = _prev_cvhs_rd
+                if _prev_tv_rd is not None:
+                    _ng_cache_rd['_prev_trial_view'] = _prev_tv_rd
                 if _prev_pi_rd is not None:
                     _ng_cache_rd['_ng_pad_info'] = _prev_pi_rd
                 if _prev_vi_rd is not None:

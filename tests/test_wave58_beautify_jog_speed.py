@@ -160,20 +160,25 @@ class TestWave58BeautifyJogSpeed(unittest.TestCase):
         self.assertIs(b1, t1)
         self.assertTrue(ncache["_last_trial_used_cv"])
 
-        # 2. Editing ANY segment on In2.Cu (even far from z_hi -> safe for H1 netclass & H2 transitive!) -> fresh views & clears _cv!
-        b2, t2 = _pour_trial_views(pcb, 1, [z_own], {id(s_in2_far)}, [_seg(1.0, 1.0, 4.0, 2.0, layer="In2.Cu", net_id=1)], ncache)
+        # 2a. Wave 81: Editing a segment on In2.Cu strictly outside z_hi's expanded foreign bounds reuses _cv!
+        b2_far, t2_far = _pour_trial_views(pcb, 1, [z_own], {id(s_in2_far)}, [_seg(1.0, 1.0, 4.0, 2.0, layer="In2.Cu", net_id=1)], ncache)
+        self.assertIs(b2_far, t2_far)
+        self.assertTrue(ncache["_last_trial_used_cv"])
+
+        # 2b. Editing a segment inside z_hi's expanded foreign bounds -> fresh isolated views!
+        b2, t2 = _pour_trial_views(pcb, 1, [z_own], {id(s_in2_hit)}, [_seg(22.0, 22.0, 28.0, 23.0, layer="In2.Cu", net_id=1)], ncache)
         self.assertIsNot(b2, t2)
         self.assertFalse(ncache["_last_trial_used_cv"])
-        self.assertIsNone(ncache.get("_cv"))
 
-        # 3. H3: Subsequent edit on F.Cu with mutated base_segs_override constructs _cv from override (not stale pcb.segments)
-        mut_override = [s_fcu, _seg(1.0, 1.0, 4.0, 2.0, w=0.3, layer="In2.Cu", net_id=1)]
+        # 3. H3/M3b: Subsequent edit on F.Cu with mutated base_segs_override (touching z_hi) rebuilds _cv from override!
+        mut_override = [s_fcu, s_in2_far, _seg(22.0, 22.0, 28.0, 23.0, w=0.3, layer="In2.Cu", net_id=1)]
         b3, t3 = _pour_trial_views(
             pcb, 1, [z_own], {id(s_fcu)},
             [_seg(22.0, 22.0, 28.0, 24.0, layer="F.Cu", net_id=1)],
             ncache, base_segs_override=mut_override,
         )
         self.assertIs(b3, t3)
+        self.assertIsNot(b3, b1)
         self.assertEqual(len(b3.segments), len(mut_override))
 
     def test_m1_pad_exact_bbox_includes_trapezoid_layer_specs(self):
