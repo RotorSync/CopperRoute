@@ -2427,23 +2427,33 @@ def _identify_blocking_obstacles(
     if _gmemo is not None and _gmemo[0] == _gkey:
         segs_all, vias_all, pads_all = _gmemo[1], _gmemo[2], _gmemo[3]
     else:
-        seg_rows = []
-        for seg in pcb_data.segments:
-            li = layer_map.get(seg.layer)
-            if li is None:
-                continue
-            gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
-            gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-            seg_rows.append((gx1, gy1, gx2, gy2, li, seg.net_id))
-        segs_all = (np.asarray(seg_rows, dtype=np.int64) if seg_rows
-                    else np.empty((0, 6), dtype=np.int64))
+        _packed_cu = None
+        _pack_fn = getattr(grid_router, 'pack_blocking_copper_rs', None)
+        if _pack_fn is not None:
+            from kicad_parser import Segment as _IboSeg, Via as _IboVia
+            _packed_cu = _pack_fn(
+                pcb_data.segments, pcb_data.vias, _IboSeg, _IboVia, layer_map, coord.inv_step
+            )
+        if _packed_cu is not None:
+            segs_all, vias_all = _packed_cu
+        else:
+            seg_rows = []
+            for seg in pcb_data.segments:
+                li = layer_map.get(seg.layer)
+                if li is None:
+                    continue
+                gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
+                gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
+                seg_rows.append((gx1, gy1, gx2, gy2, li, seg.net_id))
+            segs_all = (np.asarray(seg_rows, dtype=np.int64) if seg_rows
+                        else np.empty((0, 6), dtype=np.int64))
 
-        via_rows = []
-        for via in pcb_data.vias:
-            gx, gy = coord.to_grid(via.x, via.y)
-            via_rows.append((gx, gy, via.net_id))
-        vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
-                    else np.empty((0, 3), dtype=np.int64))
+            via_rows = []
+            for via in pcb_data.vias:
+                gx, gy = coord.to_grid(via.x, via.y)
+                via_rows.append((gx, gy, via.net_id))
+            vias_all = (np.asarray(via_rows, dtype=np.int64) if via_rows
+                        else np.empty((0, 3), dtype=np.int64))
 
         _fp_fast_sig = None
         if hasattr(grid_router, 'fast_tap_window_items_digest'):
@@ -2491,40 +2501,52 @@ def _identify_blocking_obstacles(
                     ex_x = max(1, coord.to_grid_dist(pad_half_x + config.clearance + config.track_width / 2))
                     ex_y = max(1, coord.to_grid_dist(pad_half_y + config.clearance + config.track_width / 2))
                     if pad.drill and pad.drill > 0:
-                        mask = (1 << num_layers) - 1  # through-hole: all layers
+                        mask = (1 << min(num_layers, 64)) - 1  # through-hole: all layers up to 64-bit mask
                     else:
                         mask = 0
                         for layer_name in pad.layers:
                             if layer_name in layer_map:
-                                mask |= 1 << layer_map[layer_name]
+                                _li_p = layer_map[layer_name]
+                                if 0 <= _li_p < 64:
+                                    mask |= 1 << _li_p
                     if mask:
+                        # Rust interprets pad mask as u64 bits; wrap bit 63 into signed int64.
+                        if mask >= (1 << 63):
+                            mask -= (1 << 64)
                         pad_rows.append((gx, gy, ex_x, ex_y, pad.net_id, mask))
             pads_all = (np.asarray(pad_rows, dtype=np.int64) if pad_rows
                         else np.empty((0, 6), dtype=np.int64))
             pcb_data._blockid_pads_memo = (_pkey, pads_all)
         pcb_data._blockid_geom_memo = (_gkey, segs_all, vias_all, pads_all)
 
-    segs = segs_all[segs_all[:, 5] != current_net_id] if len(segs_all) \
-        else segs_all
-    vias = vias_all[vias_all[:, 2] != current_net_id] if len(vias_all) \
-        else vias_all
-    pads = pads_all[pads_all[:, 4] != current_net_id] if len(pads_all) \
-        else pads_all
+    # Wave 65: Single-pass Rust split scan (builds blocked bitset ONCE and
+    # filters current_net_id in Rust without 3 NumPy boolean mask copies).
+    _split_fn = getattr(grid_router, 'identify_blocking_obstacles_split_rs', None)
+    if (_split_fn is not None
+            and type(current_net_id) is int
+            and -(1 << 63) <= current_net_id < (1 << 63)):
+        counts_copper, counts_pads = _split_fn(
+            blocked, segs_all, vias_all, pads_all,
+            current_net_id, int(expansion_grid), int(via_expansion_grid),
+            int(num_layers),
+        )
+    else:
+        segs = segs_all[segs_all[:, 5] != current_net_id] if len(segs_all) \
+            else segs_all
+        vias = vias_all[vias_all[:, 2] != current_net_id] if len(vias_all) \
+            else vias_all
+        pads = pads_all[pads_all[:, 4] != current_net_id] if len(pads_all) \
+            else pads_all
 
-    # Two calls, split by obstacle KIND (run-6 fix): copper (segments+vias,
-    # rippable) versus pads (static). The merged count sent the operator on
-    # named-rip goose chases -- measured on test-board run 5: GPIO7 kept being
-    # cited AFTER its rip because the residue was its unrippable PAD, and the
-    # decisive 1-cell track wall ranked under big-perimeter bystanders.
-    _no_segs = np.empty((0, 6), dtype=np.int64)
-    _no_vias = np.empty((0, 3), dtype=np.int64)
-    _no_pads = np.empty((0, 6), dtype=np.int64)
-    counts_copper = rust_fn(blocked, segs, vias, _no_pads,
-                            int(expansion_grid), int(via_expansion_grid),
-                            int(num_layers))
-    counts_pads = rust_fn(blocked, _no_segs, _no_vias, pads,
-                          int(expansion_grid), int(via_expansion_grid),
-                          int(num_layers))
+        _no_segs = np.empty((0, 6), dtype=np.int64)
+        _no_vias = np.empty((0, 3), dtype=np.int64)
+        _no_pads = np.empty((0, 6), dtype=np.int64)
+        counts_copper = rust_fn(blocked, segs, vias, _no_pads,
+                                int(expansion_grid), int(via_expansion_grid),
+                                int(num_layers))
+        counts_pads = rust_fn(blocked, _no_segs, _no_vias, pads,
+                              int(expansion_grid), int(via_expansion_grid),
+                              int(num_layers))
     blockers: Dict[int, Tuple[str, int, int, int]] = {}
     for nid in set(counts_copper) | set(counts_pads):
         net_name = pcb_data.nets[nid].name if nid in pcb_data.nets else f"net_{nid}"

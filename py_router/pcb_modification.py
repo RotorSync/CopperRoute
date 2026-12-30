@@ -8530,26 +8530,47 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             return cur
         seg_grid = defaultdict(list)
         long_segs = defaultdict(list)
+        _floor = math.floor
         for _s_l in pcb_data.segments:
             _l_s = _s_l.layer
-            _gx0 = int(math.floor(min(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
-            _gx1 = int(math.floor(max(_s_l.start_x, _s_l.end_x) * _INV_LOC_CELL))
-            _gy0 = int(math.floor(min(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
-            _gy1 = int(math.floor(max(_s_l.start_y, _s_l.end_y) * _INV_LOC_CELL))
+            _sx0 = _s_l.start_x
+            _sy0 = _s_l.start_y
+            _sx1 = _s_l.end_x
+            _sy1 = _s_l.end_y
+            _minx = min(_sx0, _sx1)
+            _maxx = max(_sx0, _sx1)
+            _miny = min(_sy0, _sy1)
+            _maxy = max(_sy0, _sy1)
+            _gx0 = int(_floor(_minx * _INV_LOC_CELL))
+            _gx1 = int(_floor(_maxx * _INV_LOC_CELL))
+            _gy0 = int(_floor(_miny * _INV_LOC_CELL))
+            _gy1 = int(_floor(_maxy * _INV_LOC_CELL))
+            _sw_raw = _s_l.width
+            _shw_val = (_sw_raw * 0.5) if type(_sw_raw) in (float, int) else None
+            _srec = (id(_s_l), _s_l.net_id, _sx0, _sy0, _sx1, _sy1,
+                     _minx, _maxx, _miny, _maxy, _shw_val, _s_l)
             if (_gx1 - _gx0 + 1) * (_gy1 - _gy0 + 1) > 64:
-                long_segs[_l_s].append(_s_l)
+                long_segs[_l_s].append(_srec)
             else:
                 for _gx in range(_gx0, _gx1 + 1):
                     for _gy in range(_gy0, _gy1 + 1):
-                        seg_grid[(_l_s, _gx, _gy)].append(_s_l)
+                        seg_grid[(_l_s, _gx, _gy)].append(_srec)
         via_grid = defaultdict(list)
         for _v_l in pcb_data.vias:
-            via_grid[(int(math.floor(_v_l.x * _INV_LOC_CELL)),
-                      int(math.floor(_v_l.y * _INV_LOC_CELL)))].append(_v_l)
+            _vx = _v_l.x
+            _vy = _v_l.y
+            _vs_raw = _v_l.size
+            _vr_val = (_vs_raw * 0.5) if type(_vs_raw) in (float, int) else None
+            via_grid[(int(_floor(_vx * _INV_LOC_CELL)),
+                      int(_floor(_vy * _INV_LOC_CELL)))].append(
+                (_v_l.net_id, _vx, _vy, _vr_val, _v_l)
+            )
         cur = (seg_grid, long_segs, via_grid)
         _loc_copper_idx[0] = cur
         return cur
 
+    import heapq as _loc_heapq
+    import numpy as _loc_np
     try:
         from grid_router import (
             GridObstacleMap as _RustLocalOM,
@@ -8561,12 +8582,26 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         _RustLocalGR = None
         _rust_capsule_spans = None
 
+    _r_loc_shared = None
+    if _RustLocalGR is not None:
+        try:
+            _r_loc_shared = _RustLocalGR(
+                via_cost=100000,
+                h_weight=1.0,
+                turn_cost=50,
+                via_proximity_cost=0,
+                layer_costs=[1000],
+                direction_preference_cost=0,
+            )
+        except Exception:
+            _r_loc_shared = None
+
     def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len,
                                   src_poured=None, dst_poured=None, use_rust=True):
         """Fast bounded 8-direction octolinear A* on L_dst inside a tight local
         window around ptA..ptB. Every returned segment is still verified by the
         exact clears() kernel afterward."""
-        import heapq
+        heapq = _loc_heapq
         span = math.hypot(ptB[0] - ptA[0], ptB[1] - ptA[1])
         if span < 0.15 or span > 45.0:
             return None
@@ -8644,30 +8679,32 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         _slong = long_segs.get(L_dst)
         if _slong:
             _seg_cands.extend(_slong)
-        for s in _seg_cands:
-            if s.net_id == net_id:
-                continue
-            _sid = id(s)
-            if _sid in _seen_s:
+        _sx_lo = x0 - 1.5
+        _sx_hi = x1 + 1.5
+        _sy_lo = y0 - 1.5
+        _sy_hi = y1 + 1.5
+        for _sid, _snid, _ssx, _ssy, _sex, _sey, _sminx, _smaxx, _sminy, _smaxy, _shw, _sobj in _seg_cands:
+            if _snid == net_id or _sid in _seen_s:
                 continue
             _seen_s.add(_sid)
-            if (max(s.start_x, s.end_x) < x0 - 1.5 or min(s.start_x, s.end_x) > x1 + 1.5
-                    or max(s.start_y, s.end_y) < y0 - 1.5 or min(s.start_y, s.end_y) > y1 + 1.5):
+            if _smaxx < _sx_lo or _sminx > _sx_hi or _smaxy < _sy_lo or _sminy > _sy_hi:
                 continue
-            sc = max(base_clr, (net_clearances.get(s.net_id, base_clr) if net_clearances else base_clr))
-            loc_segs.append((s.start_x, s.start_y, s.end_x, s.end_y, sc + s.width * 0.5 + hw_w))
+            sc = max(base_clr, (net_clearances.get(_snid, base_clr) if net_clearances else base_clr))
+            _shw_use = (_sobj.width * 0.5) if _shw is None else _shw
+            loc_segs.append((_ssx, _ssy, _sex, _sey, sc + _shw_use + hw_w))
 
         # Local foreign vias (exact 1.5mm margin)
         loc_vias = []
         for _gx in range(_sx0, _sx1 + 1):
             for _gy in range(_sy0, _sy1 + 1):
-                for v in via_grid.get((_gx, _gy), ()):
-                    if v.net_id == net_id:
+                for _vnid, _vx, _vy, _vr, _vobj in via_grid.get((_gx, _gy), ()):
+                    if _vnid == net_id:
                         continue
-                    if v.x < x0 - 1.5 or v.x > x1 + 1.5 or v.y < y0 - 1.5 or v.y > y1 + 1.5:
+                    if _vx < _sx_lo or _vx > _sx_hi or _vy < _sy_lo or _vy > _sy_hi:
                         continue
-                    vc = max(base_clr, (net_clearances.get(v.net_id, base_clr) if net_clearances else base_clr))
-                    loc_vias.append((v.x, v.y, vc + v.size * 0.5 + hw_w))
+                    vc = max(base_clr, (net_clearances.get(_vnid, base_clr) if net_clearances else base_clr))
+                    _vr_use = (_vobj.size * 0.5) if _vr is None else _vr
+                    loc_vias.append((_vx, _vy, vc + _vr_use + hw_w))
 
         # Local NPTH pads (exact 2.0mm margin)
         _nx0 = int(math.floor((x0 - 2.0) * _INV_LOC_CELL))
@@ -8707,7 +8744,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                     pc = max(base_clr, (net_clearances.get(pnid, base_clr) if net_clearances else base_clr), lclr)
                     loc_pads.append((px, py, hsx + pc + hw_w, hsy + pc + hw_w))
 
-        import numpy as np
+        np = _loc_np
         inv_step = 1.0 / step
         max_exp = 4500 if down_cost else 3500
         def _clip_spans_to_win(sp_arr):
@@ -8762,7 +8799,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                 if not _rust_has_open_nb(sg, gg) or not _rust_has_open_nb(gg, sg):
                     return None
 
-                r_loc = _RustLocalGR(
+                r_loc = _r_loc_shared if _r_loc_shared is not None else _RustLocalGR(
                     via_cost=100000,
                     h_weight=1.0,
                     turn_cost=50,

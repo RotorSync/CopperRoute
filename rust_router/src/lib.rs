@@ -95,23 +95,27 @@ fn bitset_rect_hits(
     false
 }
 
-/// Core pure-Rust implementation of `identify_blocking_obstacles` so it can be
-/// unit-tested and fuzzed directly under `cargo test`.
-fn identify_blocking_obstacles_impl(
+/// Core pure-Rust split implementation of `identify_blocking_obstacles`
+/// (Wave 65): builds the blocked-cell bitset (or HashSet fallback) ONCE,
+/// skips any obstacle with `Some(net) == exclude_net_id`, and returns
+/// `(counts_copper, counts_pads)` in a single pass with zero NumPy boolean
+/// mask copies.
+fn identify_blocking_obstacles_split_impl(
     blocked: &[[i64; 3]],
     segments: &[[i64; 6]],
     vias: &[[i64; 3]],
     pads: &[[i64; 6]],
+    exclude_net_id: Option<i64>,
     expansion_grid: i64,
     via_expansion_grid: i64,
     num_layers: i64,
-) -> HashMap<i64, i64> {
-    let mut counts: HashMap<i64, i64> = HashMap::new();
+) -> (HashMap<i64, i64>, HashMap<i64, i64>) {
+    let mut counts_copper: HashMap<i64, i64> = HashMap::new();
+    let mut counts_pads: HashMap<i64, i64> = HashMap::new();
     if blocked.is_empty() {
-        return counts;
+        return (counts_copper, counts_pads);
     }
 
-    // Compute global bounding box and check whether fast bitset path applies.
     let mut gmin_x = i64::MAX;
     let mut gmax_x = i64::MIN;
     let mut gmin_y = i64::MAX;
@@ -140,7 +144,6 @@ fn identify_blocking_obstacles_impl(
         let nl = num_layers as usize;
         let row_words = ((gw as usize) + 63) >> 6;
         let words_per_layer = (gh as usize) * row_words;
-        // Layers 0..nl are per-layer bitsets; index `nl` is the union across all layers (for vias).
         let mut bits = vec![0u64; (nl + 1) * words_per_layer];
         let mut lbox = vec![(i64::MAX, i64::MIN, i64::MAX, i64::MIN); nl];
         let any_base = nl * words_per_layer;
@@ -160,11 +163,13 @@ fn identify_blocking_obstacles_impl(
             bits[any_base + w_off] |= bit;
         }
 
-        // Segments: per-layer bbox prefilter + Bresenham + word-level rect_hits.
         let e = expansion_grid;
         for seg in segments {
             let (gx1, gy1, gx2, gy2, layer, net) =
                 (seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]);
+            if exclude_net_id == Some(net) {
+                continue;
+            }
             if layer < 0 || layer >= num_layers {
                 continue;
             }
@@ -181,23 +186,205 @@ fn identify_blocking_obstacles_impl(
                 continue;
             }
             let layer_base = l * words_per_layer;
-            let dx = (gx2 - gx1).abs();
-            let dy = (gy2 - gy1).abs();
-            let sx = if gx1 < gx2 { 1 } else { -1 };
-            let sy = if gy1 < gy2 { 1 } else { -1 };
-            let mut err = dx - dy;
-            let (mut gx, mut gy) = (gx1, gy1);
+            let dx_u = (gx2 as i128 - gx1 as i128).unsigned_abs();
+            let dy_u = (gy2 as i128 - gy1 as i128).unsigned_abs();
             let mut hit = false;
-            loop {
+            if dx_u.max(dy_u) <= 16_384 {
+                let dx = dx_u as i64;
+                let dy = dy_u as i64;
+                let sx: i64 = if gx1 < gx2 { 1 } else { -1 };
+                let sy: i64 = if gy1 < gy2 { 1 } else { -1 };
+                let mut err = dx - dy;
+                let (mut gx, mut gy) = (gx1, gy1);
+                loop {
+                    if bitset_rect_hits(
+                        &bits, layer_base, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
+                        gx.saturating_sub(e), gx.saturating_add(e),
+                        gy.saturating_sub(e), gy.saturating_add(e),
+                    ) {
+                        hit = true;
+                        break;
+                    }
+                    if gx == gx2 && gy == gy2 {
+                        break;
+                    }
+                    let e2 = 2 * err;
+                    if e2 > -dy {
+                        err -= dy;
+                        gx += sx;
+                    }
+                    if e2 < dx {
+                        err += dx;
+                        gy += sy;
+                    }
+                }
+            } else {
+                // Extreme segment length (> 16,384 cells, e.g. i64::MIN..0):
+                // fast-forward exact Bresenham to the layer bbox window in O(1)
+                // using overflow-free i128/u128 arithmetic, or scan blocked cells
+                // directly if the expansion e itself is huge.
+                let x1 = gx1 as i128;
+                let y1 = gy1 as i128;
+                let ei = e as i128;
+                let sx: i128 = if gx1 < gx2 { 1 } else { -1 };
+                let sy: i128 = if gy1 < gy2 { 1 } else { -1 };
+                let (k_lo, k_hi) = if dx_u >= dy_u {
+                    let a = (lmin_x as i128 - ei - x1) * sx;
+                    let b = (lmax_x as i128 + ei - x1) * sx;
+                    (a.min(b).max(0), a.max(b).min(dx_u as i128))
+                } else {
+                    let a = (lmin_y as i128 - ei - y1) * sy;
+                    let b = (lmax_y as i128 + ei - y1) * sy;
+                    (a.min(b).max(0), a.max(b).min(dy_u as i128))
+                };
+                if k_lo <= k_hi {
+                    if k_hi - k_lo <= 16_384 {
+                        for k in k_lo..=k_hi {
+                            let (gx_i, gy_i) = if dx_u >= dy_u {
+                                let m = bresenham_minor_at_step(dx_u, dy_u, k as u128) as i128;
+                                (x1 + k * sx, y1 + m * sy)
+                            } else {
+                                let m = bresenham_minor_at_step(dy_u, dx_u, k as u128) as i128;
+                                (x1 + m * sx, y1 + k * sy)
+                            };
+                            let qx0 = (gx_i - ei).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                            let qx1 = (gx_i + ei).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                            let qy0 = (gy_i - ei).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                            let qy1 = (gy_i + ei).clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+                            if bitset_rect_hits(
+                                &bits, layer_base, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
+                                qx0, qx1, qy0, qy1,
+                            ) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        for b in blocked {
+                            if b[2] == layer
+                                && bresenham_segment_hits_point(gx1, gy1, gx2, gy2, e, b[0], b[1])
+                            {
+                                hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if hit {
+                *counts_copper.entry(net).or_insert(0) += 1;
+            }
+        }
+
+        let ve = via_expansion_grid;
+        for v in vias {
+            let (gx, gy, net) = (v[0], v[1], v[2]);
+            if exclude_net_id == Some(net) {
+                continue;
+            }
+            if bitset_rect_hits(
+                &bits, any_base, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
+                gx.saturating_sub(ve), gx.saturating_add(ve),
+                gy.saturating_sub(ve), gy.saturating_add(ve),
+            ) {
+                *counts_copper.entry(net).or_insert(0) += 1;
+            }
+        }
+
+        for p in pads {
+            let (gx, gy, ex_x, ex_y, net, mask) =
+                (p[0], p[1], p[2], p[3], p[4], p[5]);
+            if exclude_net_id == Some(net) {
+                continue;
+            }
+            if ex_x < 0 || ex_y < 0 {
+                continue;
+            }
+            let qx0 = gx.saturating_sub(ex_x);
+            let qx1 = gx.saturating_add(ex_x);
+            let qy0 = gy.saturating_sub(ex_y);
+            let qy1 = gy.saturating_add(ex_y);
+            if qx1 < gmin_x || qx0 > gmax_x || qy1 < gmin_y || qy0 > gmax_y {
+                continue;
+            }
+            let mut m = (mask as u64) & (if nl == 64 { u64::MAX } else { (1u64 << nl) - 1 });
+            let mut hit = false;
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let (lmin_x, lmax_x, lmin_y, lmax_y) = lbox[l];
+                if lmin_x > lmax_x || qx1 < lmin_x || qx0 > lmax_x || qy1 < lmin_y || qy0 > lmax_y {
+                    continue;
+                }
                 if bitset_rect_hits(
-                    &bits, layer_base, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
-                    gx.saturating_sub(e), gx.saturating_add(e),
-                    gy.saturating_sub(e), gy.saturating_add(e),
+                    &bits, l * words_per_layer, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
+                    qx0, qx1, qy0, qy1,
                 ) {
                     hit = true;
                     break;
                 }
-                if gx == gx2 && gy == gy2 {
+            }
+            if hit {
+                *counts_pads.entry(net).or_insert(0) += 1;
+            }
+        }
+        return (counts_copper, counts_pads);
+    }
+
+    // Fallback for huge spans (>4096 cells), >64 layers, or out-of-range layer ids.
+    let mut blocked_set: FxHashSet<(i64, i64, i64)> =
+        FxHashSet::with_capacity_and_hasher(blocked.len(), Default::default());
+    for b in blocked {
+        blocked_set.insert((b[0], b[1], b[2]));
+    }
+    let gmin_xi = gmin_x as i128;
+    let gmax_xi = gmax_x as i128;
+    let gmin_yi = gmin_y as i128;
+    let gmax_yi = gmax_y as i128;
+    let n_blocked_i128 = blocked.len() as i128;
+
+    let e = expansion_grid;
+    for seg in segments {
+        let (gx1, gy1, gx2, gy2, layer, net) =
+            (seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]);
+        if exclude_net_id == Some(net) {
+            continue;
+        }
+        if e < 0
+            || gx1.max(gx2).saturating_add(e) < gmin_x
+            || gx1.min(gx2).saturating_sub(e) > gmax_x
+            || gy1.max(gy2).saturating_add(e) < gmin_y
+            || gy1.min(gy2).saturating_sub(e) > gmax_y
+        {
+            continue;
+        }
+        let dx_u = (gx2 as i128 - gx1 as i128).unsigned_abs();
+        let dy_u = (gy2 as i128 - gy1 as i128).unsigned_abs();
+        let mut hit = false;
+        if dx_u.max(dy_u) <= 4_096 && e <= 8 {
+            let dx = dx_u as i64;
+            let dy = dy_u as i64;
+            let sx: i64 = if gx1 < gx2 { 1 } else { -1 };
+            let sy: i64 = if gy1 < gy2 { 1 } else { -1 };
+            let mut err = dx - dy;
+            let (mut gx, mut gy) = (gx1, gy1);
+            let ei = e as i128;
+            loop {
+                let x0 = (gx as i128 - ei).max(gmin_xi);
+                let x1 = (gx as i128 + ei).min(gmax_xi);
+                let y0 = (gy as i128 - ei).max(gmin_yi);
+                let y1 = (gy as i128 + ei).min(gmax_yi);
+                if x0 <= x1 && y0 <= y1 {
+                    'nb: for cx in (x0 as i64)..=(x1 as i64) {
+                        for cy in (y0 as i64)..=(y1 as i64) {
+                            if blocked_set.contains(&(cx, cy, layer)) {
+                                hit = true;
+                                break 'nb;
+                            }
+                        }
+                    }
+                }
+                if hit || (gx == gx2 && gy == gy2) {
                     break;
                 }
                 let e2 = 2 * err;
@@ -210,217 +397,333 @@ fn identify_blocking_obstacles_impl(
                     gy += sy;
                 }
             }
-            if hit {
-                *counts.entry(net).or_insert(0) += 1;
-            }
-        }
-
-        // Vias span all layers: single word-level rect check on `any_base`!
-        let ve = via_expansion_grid;
-        for v in vias {
-            let (gx, gy, net) = (v[0], v[1], v[2]);
-            if bitset_rect_hits(
-                &bits, any_base, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
-                gx.saturating_sub(ve), gx.saturating_add(ve),
-                gy.saturating_sub(ve), gy.saturating_add(ve),
-            ) {
-                *counts.entry(net).or_insert(0) += 1;
-            }
-        }
-
-        // Pads: per-pad expansion rect on layers in layer_mask.
-        for p in pads {
-            let (gx, gy, ex_x, ex_y, net, mask) =
-                (p[0], p[1], p[2], p[3], p[4], p[5]);
-            if ex_x < 0 || ex_y < 0 {
-                continue;
-            }
-            let qx0 = gx.saturating_sub(ex_x);
-            let qx1 = gx.saturating_add(ex_x);
-            let qy0 = gy.saturating_sub(ex_y);
-            let qy1 = gy.saturating_add(ex_y);
-            if qx1 < gmin_x || qx0 > gmax_x || qy1 < gmin_y || qy0 > gmax_y {
-                continue;
-            }
-            let mut hit = false;
-            for l in 0..nl {
-                if (mask >> l) & 1 == 0 {
-                    continue;
-                }
-                if lbox[l].0 > lbox[l].1 {
-                    continue;
-                }
-                if bitset_rect_hits(
-                    &bits, l * words_per_layer, row_words, gmin_x, gmax_x, gmin_y, gmax_y,
-                    qx0, qx1, qy0, qy1,
-                ) {
+        } else {
+            for b in blocked {
+                if b[2] == layer
+                    && bresenham_segment_hits_point(gx1, gy1, gx2, gy2, e, b[0], b[1])
+                {
                     hit = true;
                     break;
                 }
             }
-            if hit {
-                *counts.entry(net).or_insert(0) += 1;
-            }
-        }
-
-        return counts;
-    }
-
-    // Exact general fallback (extreme spans >4096 or unusual layers).
-    let mut blocked_set: FxHashSet<(i64, i64, i64)> =
-        FxHashSet::with_capacity_and_hasher(blocked.len(), Default::default());
-    for b in blocked {
-        blocked_set.insert((b[0], b[1], b[2]));
-    }
-
-    let e = expansion_grid;
-    for seg in segments {
-        let (gx1, gy1, gx2, gy2, layer, net) =
-            (seg[0], seg[1], seg[2], seg[3], seg[4], seg[5]);
-        if e < 0
-            || gx1.max(gx2).saturating_add(e) < gmin_x
-            || gx1.min(gx2).saturating_sub(e) > gmax_x
-            || gy1.max(gy2).saturating_add(e) < gmin_y
-            || gy1.min(gy2).saturating_sub(e) > gmax_y
-        {
-            continue;
-        }
-        let dx = (gx2 - gx1).abs();
-        let dy = (gy2 - gy1).abs();
-        let sx = if gx1 < gx2 { 1 } else { -1 };
-        let sy = if gy1 < gy2 { 1 } else { -1 };
-        let mut err = dx - dy;
-        let (mut gx, mut gy) = (gx1, gy1);
-        let mut hit = false;
-        loop {
-            'nb: for ex in -e..=e {
-                for ey in -e..=e {
-                    if blocked_set.contains(&(gx + ex, gy + ey, layer)) {
-                        hit = true;
-                        break 'nb;
-                    }
-                }
-            }
-            if hit || (gx == gx2 && gy == gy2) {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 > -dy {
-                err -= dy;
-                gx += sx;
-            }
-            if e2 < dx {
-                err += dx;
-                gy += sy;
-            }
         }
         if hit {
-            *counts.entry(net).or_insert(0) += 1;
+            *counts_copper.entry(net).or_insert(0) += 1;
         }
     }
 
     let ve = via_expansion_grid;
-    if ve >= 0 {
+    if ve >= 0 && num_layers > 0 {
+        let vei = ve as i128;
+        let nl_i128 = num_layers as i128;
         for v in vias {
             let (gx, gy, net) = (v[0], v[1], v[2]);
-            if gx.saturating_add(ve) < gmin_x
-                || gx.saturating_sub(ve) > gmax_x
-                || gy.saturating_add(ve) < gmin_y
-                || gy.saturating_sub(ve) > gmax_y
-            {
+            if exclude_net_id == Some(net) {
+                continue;
+            }
+            let x0 = (gx as i128 - vei).max(gmin_xi);
+            let x1 = (gx as i128 + vei).min(gmax_xi);
+            let y0 = (gy as i128 - vei).max(gmin_yi);
+            let y1 = (gy as i128 + vei).min(gmax_yi);
+            if x0 > x1 || y0 > y1 {
                 continue;
             }
             let mut hit = false;
-            'via: for layer in 0..num_layers {
-                for ex in -ve..=ve {
-                    for ey in -ve..=ve {
-                        if blocked_set.contains(&(gx + ex, gy + ey, layer)) {
-                            hit = true;
-                            break 'via;
+            let probes = (x1 - x0 + 1)
+                .saturating_mul(y1 - y0 + 1)
+                .saturating_mul(nl_i128);
+            if probes <= n_blocked_i128 {
+                'via: for layer in 0..num_layers {
+                    for cx in (x0 as i64)..=(x1 as i64) {
+                        for cy in (y0 as i64)..=(y1 as i64) {
+                            if blocked_set.contains(&(cx, cy, layer)) {
+                                hit = true;
+                                break 'via;
+                            }
                         }
+                    }
+                }
+            } else {
+                for b in blocked {
+                    if b[2] >= 0
+                        && b[2] < num_layers
+                        && (b[0] as i128) >= x0
+                        && (b[0] as i128) <= x1
+                        && (b[1] as i128) >= y0
+                        && (b[1] as i128) <= y1
+                    {
+                        hit = true;
+                        break;
                     }
                 }
             }
             if hit {
-                *counts.entry(net).or_insert(0) += 1;
+                *counts_copper.entry(net).or_insert(0) += 1;
             }
         }
     }
 
-    for p in pads {
-        let (gx, gy, ex_x, ex_y, net, mask) =
-            (p[0], p[1], p[2], p[3], p[4], p[5]);
-        if ex_x < 0 || ex_y < 0
-            || gx.saturating_add(ex_x) < gmin_x
-            || gx.saturating_sub(ex_x) > gmax_x
-            || gy.saturating_add(ex_y) < gmin_y
-            || gy.saturating_sub(ex_y) > gmax_y
-        {
-            continue;
-        }
-        let mut hit = false;
-        'pad: for layer in 0..num_layers.min(64) {
-            if (mask >> layer) & 1 == 0 {
+    let pad_nl = num_layers.min(64);
+    if pad_nl > 0 {
+        for p in pads {
+            let (gx, gy, ex_x, ex_y, net, mask) =
+                (p[0], p[1], p[2], p[3], p[4], p[5]);
+            if exclude_net_id == Some(net) {
                 continue;
             }
-            for ex in -ex_x..=ex_x {
-                for ey in -ex_y..=ex_y {
-                    if blocked_set.contains(&(gx + ex, gy + ey, layer)) {
+            if ex_x < 0 || ex_y < 0 {
+                continue;
+            }
+            let x0 = (gx as i128 - ex_x as i128).max(gmin_xi);
+            let x1 = (gx as i128 + ex_x as i128).min(gmax_xi);
+            let y0 = (gy as i128 - ex_y as i128).max(gmin_yi);
+            let y1 = (gy as i128 + ex_y as i128).min(gmax_yi);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+            let umask = (mask as u64)
+                & (if pad_nl == 64 { u64::MAX } else { (1u64 << (pad_nl as u32)) - 1 });
+            if umask == 0 {
+                continue;
+            }
+            let mut hit = false;
+            let probes = (x1 - x0 + 1)
+                .saturating_mul(y1 - y0 + 1)
+                .saturating_mul(umask.count_ones() as i128);
+            if probes <= n_blocked_i128 {
+                let mut m = umask;
+                'pad: while m != 0 {
+                    let layer = m.trailing_zeros() as i64;
+                    m &= m - 1;
+                    for cx in (x0 as i64)..=(x1 as i64) {
+                        for cy in (y0 as i64)..=(y1 as i64) {
+                            if blocked_set.contains(&(cx, cy, layer)) {
+                                hit = true;
+                                break 'pad;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for b in blocked {
+                    if b[2] >= 0
+                        && b[2] < pad_nl
+                        && ((umask >> (b[2] as u32)) & 1 != 0)
+                        && (b[0] as i128) >= x0
+                        && (b[0] as i128) <= x1
+                        && (b[1] as i128) >= y0
+                        && (b[1] as i128) <= y1
+                    {
                         hit = true;
-                        break 'pad;
+                        break;
                     }
                 }
             }
-        }
-        if hit {
-            *counts.entry(net).or_insert(0) += 1;
-        }
-    }
-
-    counts
-}
-
-/// Convert a 2D numpy i64 array with `K` columns into a `Vec<[i64; K]>` using a
-/// contiguous slice copy when possible.
-#[inline]
-fn to_fixed_rows<const K: usize>(arr: &numpy::ndarray::ArrayView2<'_, i64>) -> Vec<[i64; K]> {
-    let n = arr.nrows();
-    let mut out = Vec::with_capacity(n);
-    if n == 0 {
-        return out;
-    }
-    if let Some(sl) = arr.as_slice() {
-        if arr.ncols() == K {
-            for c in sl.chunks_exact(K) {
-                let mut row = [0i64; K];
-                row.copy_from_slice(c);
-                out.push(row);
+            if hit {
+                *counts_pads.entry(net).or_insert(0) += 1;
             }
-            return out;
         }
     }
-    for r in arr.rows() {
-        let mut row = [0i64; K];
-        for i in 0..K {
-            row[i] = r[i];
-        }
-        out.push(row);
-    }
-    out
+
+    (counts_copper, counts_pads)
 }
 
-/// Identify which nets' copper overlaps a set of blocked grid cells, returning
-/// net_id -> count (how many of the net's segments/vias/pads touch the blocked
-/// frontier). Rust port of single_ended_routing._identify_blocking_obstacles
-/// (the rip-up blocking analysis), which was a hot Python loop.
+/// Exact overflow-free Bresenham minor-axis step count at major-axis step `k`.
+/// Matches the canonical integer Bresenham recurrence (`err = dx - dy`;
+/// `if 2*err > -dy { err -= dy; gx += sx }`; `if 2*err < dx { err += dx; gy += sy }`)
+/// identically for both `dx >= dy` and `dy > dx` across all `i64` endpoints.
+#[inline]
+fn bresenham_minor_at_step(d_maj: u128, d_min: u128, k: u128) -> u128 {
+    if d_maj == 0 || k == 0 {
+        return 0;
+    }
+    let p = k * d_min;
+    let q = p / d_maj;
+    let rem = p % d_maj;
+    q + u128::from(2 * rem >= d_maj + 1)
+}
+
+/// Exact O(1) overflow-free hit test: does the integer Bresenham segment from
+/// `(gx1, gy1)` to `(gx2, gy2)` expanded by Chebyshev radius `e` cover `(bx, by)`?
+#[inline]
+fn bresenham_segment_hits_point(
+    gx1: i64,
+    gy1: i64,
+    gx2: i64,
+    gy2: i64,
+    e: i64,
+    bx: i64,
+    by: i64,
+) -> bool {
+    if e < 0 {
+        return false;
+    }
+    let x1 = gx1 as i128;
+    let y1 = gy1 as i128;
+    let x2 = gx2 as i128;
+    let y2 = gy2 as i128;
+    let ei = e as i128;
+    let bxi = bx as i128;
+    let byi = by as i128;
+    let dx = (x2 - x1).unsigned_abs();
+    let dy = (y2 - y1).unsigned_abs();
+    if dx == 0 && dy == 0 {
+        return (x1 - bxi).abs() <= ei && (y1 - byi).abs() <= ei;
+    }
+    let sx: i128 = if x1 < x2 { 1 } else { -1 };
+    let sy: i128 = if y1 < y2 { 1 } else { -1 };
+    if dx >= dy {
+        let center = (bxi - x1) * sx;
+        let k_lo = (center - ei).max(0);
+        let k_hi = (center + ei).min(dx as i128);
+        if k_lo > k_hi {
+            return false;
+        }
+        let m_lo = bresenham_minor_at_step(dx, dy, k_lo as u128) as i128;
+        let m_hi = bresenham_minor_at_step(dx, dy, k_hi as u128) as i128;
+        let ya = y1 + m_lo * sy;
+        let yb = y1 + m_hi * sy;
+        ya.max(yb) >= byi - ei && ya.min(yb) <= byi + ei
+    } else {
+        let center = (byi - y1) * sy;
+        let k_lo = (center - ei).max(0);
+        let k_hi = (center + ei).min(dy as i128);
+        if k_lo > k_hi {
+            return false;
+        }
+        let m_lo = bresenham_minor_at_step(dy, dx, k_lo as u128) as i128;
+        let m_hi = bresenham_minor_at_step(dy, dx, k_hi as u128) as i128;
+        let xa = x1 + m_lo * sx;
+        let xb = x1 + m_hi * sx;
+        xa.max(xb) >= bxi - ei && xa.min(xb) <= bxi + ei
+    }
+}
+
+/// Core pure-Rust implementation of `identify_blocking_obstacles` so it can be
+/// unit-tested and fuzzed directly under `cargo test`.
+fn identify_blocking_obstacles_impl(
+    blocked: &[[i64; 3]],
+    segments: &[[i64; 6]],
+    vias: &[[i64; 3]],
+    pads: &[[i64; 6]],
+    expansion_grid: i64,
+    via_expansion_grid: i64,
+    num_layers: i64,
+) -> HashMap<i64, i64> {
+    let (mut copper, pads_c) = identify_blocking_obstacles_split_impl(
+        blocked, segments, vias, pads, None, expansion_grid, via_expansion_grid, num_layers,
+    );
+    for (k, v) in pads_c {
+        *copper.entry(k).or_insert(0) += v;
+    }
+    copper
+}
+
+#[inline]
+fn validate_2d_cols(arr: &PyReadonlyArray2<i64>, expected: usize, name: &str) -> PyResult<()> {
+    use numpy::PyUntypedArrayMethods;
+    let shape = arr.shape();
+    if shape.len() != 2 || shape[1] != expected {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{} must have {} columns, got {}",
+            name,
+            expected,
+            shape.get(1).copied().unwrap_or(0)
+        )));
+    }
+    Ok(())
+}
+
+/// Zero-copy slice borrow for aligned C-contiguous `(N, K)` i64 NumPy arrays,
+/// with a byte-stride `ptr::read_unaligned` copy fallback that safely handles
+/// unaligned buffers, non-integral byte strides (e.g. `(25, 8)`), Fortran-order
+/// layouts, and reversed/negative strides without ever calling `.as_array()`.
+enum FixedRowsView<'a, const K: usize> {
+    Borrowed(&'a [[i64; K]]),
+    Owned(Vec<[i64; K]>),
+}
+
+impl<'a, const K: usize> FixedRowsView<'a, K> {
+    #[inline]
+    fn from_pyarray(arr: &'a PyReadonlyArray2<'a, i64>, name: &str) -> PyResult<Self> {
+        use numpy::PyUntypedArrayMethods;
+        validate_2d_cols(arr, K, name)?;
+        let n = arr.shape()[0];
+        if n == 0 {
+            return Ok(Self::Borrowed(&[]));
+        }
+        let arr_ptr = arr.as_array_ptr();
+        let raw_ptr = unsafe { (*arr_ptr).data as *const u8 };
+        if raw_ptr.is_null() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{} has null data pointer",
+                name
+            )));
+        }
+        let strides = arr.strides();
+        let item_sz = std::mem::size_of::<i64>() as isize;
+        let item_align = std::mem::align_of::<i64>();
+        let row_bytes = (K as isize) * item_sz;
+        if (raw_ptr as usize) % item_align == 0
+            && strides[1] == item_sz
+            && (n == 1 || strides[0] == row_bytes)
+        {
+            let total_bytes = n
+                .checked_mul(K)
+                .and_then(|v| v.checked_mul(std::mem::size_of::<i64>()));
+            if total_bytes.map_or(false, |b| b <= isize::MAX as usize) {
+                // SAFETY: `raw_ptr` is non-null, aligned to `align_of::<i64>()` (== `align_of::<[i64; K]>()`,
+                // C-contiguous across all `n * K` elements), and borrowed for `'a` under `PyReadonlyArray2`.
+                let slice = unsafe { std::slice::from_raw_parts(raw_ptr as *const [i64; K], n) };
+                return Ok(Self::Borrowed(slice));
+            }
+        }
+        let mut out: Vec<[i64; K]> = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| {
+            pyo3::exceptions::PyMemoryError::new_err(format!(
+                "failed to allocate {} rows for {}",
+                n, name
+            ))
+        })?;
+        let s0 = strides[0];
+        let s1 = strides[1];
+        for r in 0..n {
+            let r_off = (r as isize).checked_mul(s0).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!("{} row stride overflow", name))
+            })?;
+            let mut row = [0i64; K];
+            for c in 0..K {
+                let c_off = (c as isize).checked_mul(s1).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("{} col stride overflow", name))
+                })?;
+                let off = r_off.checked_add(c_off).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(format!("{} byte offset overflow", name))
+                })?;
+                row[c] = unsafe { std::ptr::read_unaligned(raw_ptr.offset(off) as *const i64) };
+            }
+            out.push(row);
+        }
+        Ok(Self::Owned(out))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[[i64; K]] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Fast Rust implementation of `identify_blocking_obstacles`.
 ///
-/// Inputs (all grid-integer; Python pre-computes grid coords / expansions):
-///   blocked:  N x 3  (gx, gy, layer)
-///   segments: M x 6  (gx1, gy1, gx2, gy2, layer, net_id)   foreign only
-///   vias:     V x 3  (gx, gy, net_id)                       foreign only
-///   pads:     P x 6  (gx, gy, exp_x, exp_y, net_id, layer_mask)  foreign, net!=0
-/// Each segment/via/pad contributes at most 1 to its net (first overlapping
-/// cell), matching the Python break-on-first-hit semantics exactly.
+/// Accepts pre-packed int64 numpy arrays:
+/// - `blocked`:  (B, 3) of [gx, gy, layer]
+/// - `segments`: (S, 6) of [gx1, gy1, gx2, gy2, layer, net_id]
+/// - `vias`:     (V, 3) of [gx, gy, net_id]
+/// - `pads`:     (P, 6) of [gx, gy, ex_x, ex_y, net_id, layer_mask]
+///
+/// Returns `{net_id: hit_count}` matching the Python loop semantics.
 #[pyfunction]
 fn identify_blocking_obstacles(
     blocked: PyReadonlyArray2<i64>,
@@ -430,23 +733,366 @@ fn identify_blocking_obstacles(
     expansion_grid: i64,
     via_expansion_grid: i64,
     num_layers: i64,
-) -> HashMap<i64, i64> {
-    let b_rows = to_fixed_rows::<3>(&blocked.as_array());
-    if b_rows.is_empty() {
-        return HashMap::new();
+) -> PyResult<HashMap<i64, i64>> {
+    validate_2d_cols(&blocked, 3, "blocked")?;
+    validate_2d_cols(&segments, 6, "segments")?;
+    validate_2d_cols(&vias, 3, "vias")?;
+    validate_2d_cols(&pads, 6, "pads")?;
+    let b_view = FixedRowsView::<3>::from_pyarray(&blocked, "blocked")?;
+    if b_view.as_slice().is_empty() {
+        return Ok(HashMap::new());
     }
-    let s_rows = to_fixed_rows::<6>(&segments.as_array());
-    let v_rows = to_fixed_rows::<3>(&vias.as_array());
-    let p_rows = to_fixed_rows::<6>(&pads.as_array());
-    identify_blocking_obstacles_impl(
-        &b_rows,
-        &s_rows,
-        &v_rows,
-        &p_rows,
+    let s_view = FixedRowsView::<6>::from_pyarray(&segments, "segments")?;
+    let v_view = FixedRowsView::<3>::from_pyarray(&vias, "vias")?;
+    let p_view = FixedRowsView::<6>::from_pyarray(&pads, "pads")?;
+    Ok(identify_blocking_obstacles_impl(
+        b_view.as_slice(),
+        s_view.as_slice(),
+        v_view.as_slice(),
+        p_view.as_slice(),
         expansion_grid,
         via_expansion_grid,
         num_layers,
-    )
+    ))
+}
+
+/// Single-pass split blocking obstacle analysis (Wave 65):
+/// accepts full-board `(segments, vias, pads)` arrays plus `exclude_net_id`,
+/// builds the blocked-cell bitset ONCE, skips `exclude_net_id` in Rust (zero
+/// NumPy boolean mask copies), and returns `(counts_copper, counts_pads)`.
+#[pyfunction]
+fn identify_blocking_obstacles_split_rs(
+    blocked: PyReadonlyArray2<i64>,
+    segments: PyReadonlyArray2<i64>,
+    vias: PyReadonlyArray2<i64>,
+    pads: PyReadonlyArray2<i64>,
+    exclude_net_id: i64,
+    expansion_grid: i64,
+    via_expansion_grid: i64,
+    num_layers: i64,
+) -> PyResult<(HashMap<i64, i64>, HashMap<i64, i64>)> {
+    validate_2d_cols(&blocked, 3, "blocked")?;
+    validate_2d_cols(&segments, 6, "segments")?;
+    validate_2d_cols(&vias, 3, "vias")?;
+    validate_2d_cols(&pads, 6, "pads")?;
+    let b_view = FixedRowsView::<3>::from_pyarray(&blocked, "blocked")?;
+    if b_view.as_slice().is_empty() {
+        return Ok((HashMap::new(), HashMap::new()));
+    }
+    let s_view = FixedRowsView::<6>::from_pyarray(&segments, "segments")?;
+    let v_view = FixedRowsView::<3>::from_pyarray(&vias, "vias")?;
+    let p_view = FixedRowsView::<6>::from_pyarray(&pads, "pads")?;
+    Ok(identify_blocking_obstacles_split_impl(
+        b_view.as_slice(),
+        s_view.as_slice(),
+        v_view.as_slice(),
+        p_view.as_slice(),
+        Some(exclude_net_id),
+        expansion_grid,
+        via_expansion_grid,
+        num_layers,
+    ))
+}
+
+#[inline]
+unsafe fn py_exact_real_to_grid(obj: *mut pyo3::ffi::PyObject, inv_step: f64) -> Option<i64> {
+    let val: f64 = if pyo3::ffi::PyFloat_CheckExact(obj) != 0 {
+        let f = pyo3::ffi::PyFloat_AsDouble(obj);
+        if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        f
+    } else if pyo3::ffi::PyLong_CheckExact(obj) != 0 && pyo3::ffi::PyBool_Check(obj) == 0 {
+        let mut overflow: std::os::raw::c_int = 0;
+        let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(obj, &mut overflow);
+        if overflow != 0 || (iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        if iv.unsigned_abs() > 1_000_000_000_000_000u64 {
+            return None;
+        }
+        iv as f64
+    } else {
+        return None;
+    };
+    if !val.is_finite() {
+        return None;
+    }
+    let prod = val * inv_step;
+    if !prod.is_finite() || prod.abs() >= 4_503_599_627_370_496.0 {
+        return None;
+    }
+    Some(prod.round_ties_even() as i64)
+}
+
+#[inline]
+unsafe fn py_exact_i64(obj: *mut pyo3::ffi::PyObject) -> Option<i64> {
+    if pyo3::ffi::PyLong_CheckExact(obj) == 0 || pyo3::ffi::PyBool_Check(obj) != 0 {
+        return None;
+    }
+    let mut overflow: std::os::raw::c_int = 0;
+    let iv = pyo3::ffi::PyLong_AsLongLongAndOverflow(obj, &mut overflow);
+    if overflow != 0 || (iv == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+        pyo3::ffi::PyErr_Clear();
+        return None;
+    }
+    Some(iv)
+}
+
+/// Fast C-speed abi3 packer for `_identify_blocking_obstacles`'s `(segs_all, vias_all)`
+/// int64 grid arrays (Wave 65). Reuses `VerifiedDictSchema` (rejecting custom
+/// metaclasses, `__getattribute__`/`__getattr__`, descriptors, and custom `__dict__`),
+/// pins list items with `OwnedPyRef::borrow_from_list`, snapshots `layer_map` into a
+/// private exact-str/exact-i64 dict, and converts each field immediately after lookup
+/// so no borrowed pointer ever spans a re-entrant operation. Returns `None` on any
+/// non-standard input so Python falls back seamlessly.
+#[pyfunction]
+fn pack_blocking_copper_rs<'py>(
+    py: Python<'py>,
+    segments: &Bound<'py, PyAny>,
+    vias: &Bound<'py, PyAny>,
+    seg_cls: &Bound<'py, PyAny>,
+    via_cls: &Bound<'py, PyAny>,
+    layer_map: &Bound<'py, PyAny>,
+    inv_step: &Bound<'py, PyAny>,
+) -> PyResult<Option<(Py<numpy::PyArray2<i64>>, Py<numpy::PyArray2<i64>>)>> {
+    use numpy::ndarray::Array2;
+    use numpy::IntoPyArray;
+
+    unsafe {
+        let segs_ptr = segments.as_ptr();
+        let vias_ptr = vias.as_ptr();
+        let seg_cls_ptr = seg_cls.as_ptr() as *mut pyo3::ffi::PyTypeObject;
+        let via_cls_ptr = via_cls.as_ptr() as *mut pyo3::ffi::PyTypeObject;
+        let lmap_ptr = layer_map.as_ptr();
+        let inv_ptr = inv_step.as_ptr();
+
+        if pyo3::ffi::PyList_CheckExact(segs_ptr) == 0
+            || pyo3::ffi::PyList_CheckExact(vias_ptr) == 0
+            || pyo3::ffi::PyType_Check(seg_cls.as_ptr()) == 0
+            || pyo3::ffi::PyType_Check(via_cls.as_ptr()) == 0
+            || pyo3::ffi::PyDict_CheckExact(lmap_ptr) == 0
+        {
+            return Ok(None);
+        }
+
+        let inv_f: f64 = if pyo3::ffi::PyFloat_CheckExact(inv_ptr) != 0 {
+            let f = pyo3::ffi::PyFloat_AsDouble(inv_ptr);
+            if f == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            f
+        } else if pyo3::ffi::PyLong_CheckExact(inv_ptr) != 0 && pyo3::ffi::PyBool_Check(inv_ptr) == 0 {
+            let Some(iv) = py_exact_i64(inv_ptr) else { return Ok(None); };
+            if iv.unsigned_abs() > 1_000_000_000_000_000u64 {
+                return Ok(None);
+            }
+            iv as f64
+        } else {
+            return Ok(None);
+        };
+        if !inv_f.is_finite() {
+            return Ok(None);
+        }
+
+        // Snapshot layer_map into a private Rust-owned dict containing ONLY exact
+        // str keys and exact i64 values so subsequent lookups cannot be mutated or
+        // trigger arbitrary Python __eq__/__hash__ callbacks.
+        let priv_lmap_raw = pyo3::ffi::PyDict_New();
+        if priv_lmap_raw.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let priv_lmap = OwnedPyRef(priv_lmap_raw);
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut k_ptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut v_ptr: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(lmap_ptr, &mut pos, &mut k_ptr, &mut v_ptr) != 0 {
+            if pyo3::ffi::PyUnicode_CheckExact(k_ptr) == 0 || py_exact_i64(v_ptr).is_none() {
+                return Ok(None);
+            }
+            if pyo3::ffi::PyDict_SetItem(priv_lmap.as_ptr(), k_ptr, v_ptr) != 0 {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+        }
+
+        let k_layer = pyo3::intern!(py, "layer").as_ptr();
+        let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+        let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+        let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+        let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+        let k_nid = pyo3::intern!(py, "net_id").as_ptr();
+        let k_vx = pyo3::intern!(py, "x").as_ptr();
+        let k_vy = pyo3::intern!(py, "y").as_ptr();
+
+        let n_segs_in = pyo3::ffi::PyList_Size(segs_ptr);
+        if n_segs_in < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        let n_segs_u = n_segs_in as usize;
+        let Some(seg_cap) = n_segs_u.checked_mul(6) else {
+            return Ok(None);
+        };
+        let mut seg_buf: Vec<i64> = Vec::new();
+        if seg_buf.try_reserve_exact(seg_cap).is_err() {
+            return Ok(None);
+        }
+
+        if n_segs_u > 0 {
+            let Some(first_seg) = OwnedPyRef::borrow_from_list(segs_ptr, 0) else {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            };
+            if pyo3::ffi::Py_TYPE(first_seg.as_ptr()) != seg_cls_ptr {
+                return Ok(None);
+            }
+            let Ok(Some(seg_schema)) = VerifiedDictSchema::try_for_item(
+                py,
+                first_seg.as_ptr(),
+                [k_layer, k_sx, k_sy, k_ex, k_ey, k_nid],
+            ) else {
+                return Ok(None);
+            };
+            drop(first_seg);
+
+            for i in 0..n_segs_u {
+                if pyo3::ffi::PyList_Size(segs_ptr) != n_segs_in {
+                    return Ok(None);
+                }
+                let Some(item) = OwnedPyRef::borrow_from_list(segs_ptr, i as pyo3::ffi::Py_ssize_t)
+                else {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                };
+                let Ok(Some(d_guard)) = seg_schema.get_instance_dict(py, item.as_ptr()) else {
+                    return Ok(None);
+                };
+                let d = d_guard.as_ptr();
+                // Convert each field immediately after its own lookup so no borrowed
+                // value pointer can ever be invalidated by a later dict lookup.
+                let Ok(o_layer) = seg_schema.lookup(py, d, 0) else {
+                    return Ok(None);
+                };
+                if o_layer.is_null() || pyo3::ffi::PyUnicode_CheckExact(o_layer) == 0 {
+                    return Ok(None);
+                }
+                let o_li = pyo3::ffi::PyDict_GetItem(priv_lmap.as_ptr(), o_layer);
+                if o_li.is_null() {
+                    continue;
+                }
+                let Some(li) = py_exact_i64(o_li) else {
+                    return Ok(None);
+                };
+                let Ok(o_sx) = seg_schema.lookup(py, d, 1) else { return Ok(None); };
+                if o_sx.is_null() { return Ok(None); }
+                let Some(gx1) = py_exact_real_to_grid(o_sx, inv_f) else { return Ok(None); };
+
+                let Ok(o_sy) = seg_schema.lookup(py, d, 2) else { return Ok(None); };
+                if o_sy.is_null() { return Ok(None); }
+                let Some(gy1) = py_exact_real_to_grid(o_sy, inv_f) else { return Ok(None); };
+
+                let Ok(o_ex) = seg_schema.lookup(py, d, 3) else { return Ok(None); };
+                if o_ex.is_null() { return Ok(None); }
+                let Some(gx2) = py_exact_real_to_grid(o_ex, inv_f) else { return Ok(None); };
+
+                let Ok(o_ey) = seg_schema.lookup(py, d, 4) else { return Ok(None); };
+                if o_ey.is_null() { return Ok(None); }
+                let Some(gy2) = py_exact_real_to_grid(o_ey, inv_f) else { return Ok(None); };
+
+                let Ok(o_nid) = seg_schema.lookup(py, d, 5) else { return Ok(None); };
+                if o_nid.is_null() { return Ok(None); }
+                let Some(nid) = py_exact_i64(o_nid) else { return Ok(None); };
+
+                seg_buf.push(gx1);
+                seg_buf.push(gy1);
+                seg_buf.push(gx2);
+                seg_buf.push(gy2);
+                seg_buf.push(li);
+                seg_buf.push(nid);
+            }
+            if pyo3::ffi::PyList_Size(segs_ptr) != n_segs_in {
+                return Ok(None);
+            }
+        }
+
+        let n_vias_in = pyo3::ffi::PyList_Size(vias_ptr);
+        if n_vias_in < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        let n_vias_u = n_vias_in as usize;
+        let Some(via_cap) = n_vias_u.checked_mul(3) else {
+            return Ok(None);
+        };
+        let mut via_buf: Vec<i64> = Vec::new();
+        if via_buf.try_reserve_exact(via_cap).is_err() {
+            return Ok(None);
+        }
+
+        if n_vias_u > 0 {
+            let Some(first_via) = OwnedPyRef::borrow_from_list(vias_ptr, 0) else {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            };
+            if pyo3::ffi::Py_TYPE(first_via.as_ptr()) != via_cls_ptr {
+                return Ok(None);
+            }
+            let Ok(Some(via_schema)) =
+                VerifiedDictSchema::try_for_item(py, first_via.as_ptr(), [k_vx, k_vy, k_nid])
+            else {
+                return Ok(None);
+            };
+            drop(first_via);
+
+            for i in 0..n_vias_u {
+                if pyo3::ffi::PyList_Size(vias_ptr) != n_vias_in {
+                    return Ok(None);
+                }
+                let Some(item) = OwnedPyRef::borrow_from_list(vias_ptr, i as pyo3::ffi::Py_ssize_t)
+                else {
+                    pyo3::ffi::PyErr_Clear();
+                    return Ok(None);
+                };
+                let Ok(Some(d_guard)) = via_schema.get_instance_dict(py, item.as_ptr()) else {
+                    return Ok(None);
+                };
+                let d = d_guard.as_ptr();
+                let Ok(o_x) = via_schema.lookup(py, d, 0) else { return Ok(None); };
+                if o_x.is_null() { return Ok(None); }
+                let Some(gx) = py_exact_real_to_grid(o_x, inv_f) else { return Ok(None); };
+
+                let Ok(o_y) = via_schema.lookup(py, d, 1) else { return Ok(None); };
+                if o_y.is_null() { return Ok(None); }
+                let Some(gy) = py_exact_real_to_grid(o_y, inv_f) else { return Ok(None); };
+
+                let Ok(o_nid) = via_schema.lookup(py, d, 2) else { return Ok(None); };
+                if o_nid.is_null() { return Ok(None); }
+                let Some(nid) = py_exact_i64(o_nid) else { return Ok(None); };
+
+                via_buf.push(gx);
+                via_buf.push(gy);
+                via_buf.push(nid);
+            }
+            if pyo3::ffi::PyList_Size(vias_ptr) != n_vias_in {
+                return Ok(None);
+            }
+        }
+
+        let n_segs_out = seg_buf.len() / 6;
+        let n_vias_out = via_buf.len() / 3;
+        let segs_arr = Array2::from_shape_vec((n_segs_out, 6), seg_buf)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        let vias_arr = Array2::from_shape_vec((n_vias_out, 3), via_buf)
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(Some((
+            segs_arr.into_pyarray(py).unbind(),
+            vias_arr.into_pyarray(py).unbind(),
+        )))
+    }
 }
 
 /// Fast single-pass C-speed digest of `(pcb_data.segments, pcb_data.vias)` for
@@ -6977,6 +7623,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_segments_fast, m)?)?;
     m.add_function(wrap_pyfunction!(sexpr_fast::strip_vias_fast, m)?)?;
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;
+    m.add_function(wrap_pyfunction!(identify_blocking_obstacles_split_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(pack_blocking_copper_rs, m)?)?;
     m.add_function(wrap_pyfunction!(lane_search::lane_search, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::capsule_spans, m)?)?;
@@ -7136,7 +7784,118 @@ mod tests {
             let fast = identify_blocking_obstacles_impl(&blocked, &segs, &vias, &pads, e, ve, nl);
             let slow = reference_identify(&blocked, &segs, &vias, &pads, e, ve, nl);
             assert_eq!(fast, slow, "mismatch on trial {}", trial);
+            let excl = range(1, 15);
+            let (sc, sp) = identify_blocking_obstacles_split_impl(
+                &blocked, &segs, &vias, &pads, Some(excl), e, ve, nl,
+            );
+            let f_segs: Vec<[i64; 6]> = segs.iter().copied().filter(|r| r[5] != excl).collect();
+            let f_vias: Vec<[i64; 3]> = vias.iter().copied().filter(|r| r[2] != excl).collect();
+            let f_pads: Vec<[i64; 6]> = pads.iter().copied().filter(|r| r[4] != excl).collect();
+            let ref_cu = reference_identify(&blocked, &f_segs, &f_vias, &[], e, ve, nl);
+            let ref_pd = reference_identify(&blocked, &[], &[], &f_pads, e, ve, nl);
+            assert_eq!(sc, ref_cu, "split copper mismatch on trial {}", trial);
+            assert_eq!(sp, ref_pd, "split pads mismatch on trial {}", trial);
         }
+    }
+
+    #[test]
+    fn bresenham_closed_form_matches_stepwise_and_handles_i64_extremes() {
+        let mut seed: u64 = 0x5EED_6565_CAFE_BABE;
+        let mut next_i64 = |lo: i64, hi: i64| -> i64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let span = (hi - lo + 1) as u64;
+            lo + ((seed >> 33) % span) as i64
+        };
+        for _ in 0..2000 {
+            let x1 = next_i64(-40, 40);
+            let y1 = next_i64(-40, 40);
+            let x2 = next_i64(-40, 40);
+            let y2 = next_i64(-40, 40);
+            let e = next_i64(-1, 4);
+            let bx = next_i64(-45, 45);
+            let by = next_i64(-45, 45);
+
+            let want = if e < 0 {
+                false
+            } else {
+                let dx = (x2 - x1).abs();
+                let dy = (y2 - y1).abs();
+                let sx = if x1 < x2 { 1 } else { -1 };
+                let sy = if y1 < y2 { 1 } else { -1 };
+                let mut err = dx - dy;
+                let (mut gx, mut gy) = (x1, y1);
+                let mut h = false;
+                loop {
+                    if (gx - bx).abs() <= e && (gy - by).abs() <= e {
+                        h = true;
+                        break;
+                    }
+                    if gx == x2 && gy == y2 {
+                        break;
+                    }
+                    let e2 = 2 * err;
+                    if e2 > -dy { err -= dy; gx += sx; }
+                    if e2 < dx { err += dx; gy += sy; }
+                }
+                h
+            };
+            let got = bresenham_segment_hits_point(x1, y1, x2, y2, e, bx, by);
+            assert_eq!(got, want, "mismatch seg=({},{})->({},{}) e={} pt=({},{})", x1, y1, x2, y2, e, bx, by);
+        }
+
+        // Codex M3: extreme i64::MIN..0 segment must terminate instantly without overflow.
+        let blocked_fast = vec![[0, 0, 0], [10, 0, 0]];
+        let segs_extreme = vec![[i64::MIN, 0, 0, 0, 0, 7]];
+        let (c_fast, p_fast) = identify_blocking_obstacles_split_impl(
+            &blocked_fast, &segs_extreme, &[], &[], None, 0, 0, 2,
+        );
+        assert_eq!(c_fast.get(&7).copied(), Some(1));
+        assert!(p_fast.is_empty());
+
+        // Codex M3: i64::MAX neighborhood must never wrap around to i64::MIN.
+        let blocked_fb = vec![[i64::MIN, 0, 0], [0, 0, 0]];
+        let segs_wrap = vec![[i64::MAX, 0, i64::MAX, 0, 0, 11]];
+        let vias_wrap = vec![[i64::MAX, 0, 12]];
+        let pads_wrap = vec![[i64::MAX, 0, 2, 2, 13, 1]];
+        let (c_fb, p_fb) = identify_blocking_obstacles_split_impl(
+            &blocked_fb, &segs_wrap, &vias_wrap, &pads_wrap, None, 2, 2, 2,
+        );
+        assert!(c_fb.is_empty(), "wrap-around false copper hit: {:?}", c_fb);
+        assert!(p_fb.is_empty(), "wrap-around false pad hit: {:?}", p_fb);
+
+        // Deterministic fallback fixtures: guaranteed hits, excluded net, duplicates,
+        // negative expansion, out-of-range layer id, and bit 63 set.
+        let blocked_det = vec![
+            [0, 0, 0],
+            [0, 0, 0],
+            [5000, 0, 0],
+            [5000, 10, 63],
+            [2500, 5, -1],
+        ];
+        let segs_det = vec![
+            [0, 0, 5, 0, 0, 1],
+            [0, 0, 5, 0, 0, 99],
+            [2500, 5, 2500, 5, -1, 2],
+        ];
+        let vias_det = vec![
+            [5000, 0, 3],
+            [5000, 0, 99],
+        ];
+        let pads_det = vec![
+            [5000, 10, 1, 1, 4, i64::MIN],
+            [5000, 10, 1, 1, 99, i64::MIN],
+            [5000, 10, -1, 1, 5, i64::MIN],
+        ];
+        let (cd, pd) = identify_blocking_obstacles_split_impl(
+            &blocked_det, &segs_det, &vias_det, &pads_det, Some(99), 1, 1, 64,
+        );
+        assert_eq!(cd.get(&1).copied(), Some(1));
+        assert_eq!(cd.get(&2).copied(), Some(1));
+        assert_eq!(cd.get(&3).copied(), Some(1));
+        assert!(!cd.contains_key(&99));
+        assert_eq!(pd.get(&4).copied(), Some(1));
+        assert!(!pd.contains_key(&5));
+        assert!(!pd.contains_key(&99));
     }
 
     #[test]
