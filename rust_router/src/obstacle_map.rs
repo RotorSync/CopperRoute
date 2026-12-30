@@ -589,33 +589,45 @@ impl TiledI32Map {
         }
     }
 
-    /// Tile-level max-merge from `other` into `self` (contiguous 256-cell loop).
+    /// Wave 50: Branchless, auto-vectorization-friendly tile-level max-merge from `other` into `self`.
+    /// Every cell in `TiledI32Map` is non-negative (`>= 0`), so `cur.max(v)` and
+    /// `((cur == 0) & (v > 0))` are bit-exact with the previous per-cell branch.
     pub fn merge_max_from(&mut self, other: &TiledI32Map) {
         if other.count == 0 {
             return;
         }
         for (ti, src_tile) in other.tiles.iter().enumerate() {
-            if !src_tile.iter().any(|&v| v > 0) {
-                continue;
-            }
             let (tx, ty) = other.tile_coords[ti];
-            let tkey = pack_xy(tx, ty);
-            let dst_idx = self.ensure_tile(tkey, tx, ty);
-            let dst_tile = &mut self.tiles[dst_idx];
-            let mut added = 0usize;
-            for s in 0..PROX_TILE_CELLS {
-                let v = src_tile[s];
-                if v > 0 {
+            if let Some(dst_idx_u32) = self.dir.get(tx, ty) {
+                let dst_tile = &mut self.tiles[dst_idx_u32 as usize];
+                let mut added = 0usize;
+                for s in 0..PROX_TILE_CELLS {
+                    let v = src_tile[s];
                     let cur = dst_tile[s];
-                    if cur == 0 {
-                        dst_tile[s] = v;
-                        added += 1;
-                    } else if v > cur {
-                        dst_tile[s] = v;
+                    added += ((cur == 0) & (v > 0)) as usize;
+                    dst_tile[s] = cur.max(v);
+                }
+                self.count += added;
+            } else {
+                let mut nz = 0usize;
+                for s in 0..PROX_TILE_CELLS {
+                    nz += (src_tile[s] > 0) as usize;
+                }
+                if nz > 0 {
+                    let idx = self.tiles.len() as u32;
+                    let mut copy = *src_tile;
+                    // Defensive clamp: TiledI32Map only stores >= 0, keep exact parity if any <= 0.
+                    for c in copy.iter_mut() {
+                        if *c < 0 {
+                            *c = 0;
+                        }
                     }
+                    self.tiles.push(copy);
+                    self.tile_coords.push((tx, ty));
+                    self.dir.insert(tx, ty, idx);
+                    self.count += nz;
                 }
             }
-            self.count += added;
         }
     }
 
@@ -660,30 +672,25 @@ impl TiledI32Map {
                 }
                 continue;
             }
-            // Fast path: tile is disjoint from exempt bbox.
+            // Fast path: tile is disjoint from exempt bbox (Wave 50 branchless SIMD).
             if let Some(dst_idx_u32) = self.dir.get(tx, ty) {
                 let dst_tile = &mut self.tiles[dst_idx_u32 as usize];
                 let mut added = 0usize;
+                let mut tile_stamped = 0usize;
                 for s in 0..PROX_TILE_CELLS {
                     let v = src_tile[s];
-                    if v > 0 {
-                        stamped += 1;
-                        let cur = dst_tile[s];
-                        if cur == 0 {
-                            dst_tile[s] = v;
-                            added += 1;
-                        } else if v > cur {
-                            dst_tile[s] = v;
-                        }
-                    }
+                    let pos = v > 0;
+                    let cur = dst_tile[s];
+                    tile_stamped += pos as usize;
+                    added += ((cur == 0) & pos) as usize;
+                    dst_tile[s] = cur.max(v);
                 }
                 self.count += added;
+                stamped += tile_stamped;
             } else {
                 let mut nz = 0usize;
-                for &v in src_tile.iter() {
-                    if v > 0 {
-                        nz += 1;
-                    }
+                for s in 0..PROX_TILE_CELLS {
+                    nz += (src_tile[s] > 0) as usize;
                 }
                 if nz > 0 {
                     let idx = self.tiles.len() as u32;
@@ -15470,5 +15477,85 @@ mod wave12_tests {
         let mut m_wrap = GridObstacleMap::new(1);
         m_wrap.set_bga_zone(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
         assert!(!m_wrap.has_unblocked_via_in_rect_excl_center(i32::MAX, 0, 1));
+    }
+
+    #[test]
+    fn wave50_simd_merge_max_and_exempt_parity() {
+        let mut a = TiledI32Map::new();
+        let mut b = TiledI32Map::new();
+        for x in -20i32..36 {
+            for y in -18..32 {
+                if (x + y).rem_euclid(3) == 0 {
+                    a.set_max(x, y, ((x * 7 + y * 13).abs() % 500) + 1);
+                }
+                if (x - y).rem_euclid(4) == 0 {
+                    b.set_max(x, y, ((x * 11 + y * 5).abs() % 500) + 1);
+                }
+            }
+        }
+        // Fresh positive tile present only in b (exercises fresh-tile copy branch)
+        b.set_max(305, 307, 421);
+        b.set_max(306, 307, 17);
+        // All-zero tile in b (cleared cell) must not inflate count
+        b.set_max(200, 200, 99);
+        b.set_exact(200, 200, 0);
+
+        let mut expected = std::collections::HashMap::new();
+        for x in -20i32..36 {
+            for y in -18..32 {
+                let m = a.get(x, y).max(b.get(x, y));
+                if m > 0 {
+                    expected.insert((x, y), m);
+                }
+            }
+        }
+        expected.insert((305, 307), 421);
+        expected.insert((306, 307), 17);
+
+        let mut a_ex = a.clone();
+        let mut a_with_ex = a.clone();
+        a.merge_max_from(&b);
+        assert_eq!(a.len(), expected.len());
+        for x in -20i32..36 {
+            for y in -18..32 {
+                assert_eq!(a.get(x, y), expected.get(&(x, y)).copied().unwrap_or(0));
+            }
+        }
+        assert_eq!(a.get(305, 307), 421);
+        assert_eq!(a.get(306, 307), 17);
+        assert_eq!(a.get(200, 200), 0);
+
+        // merge_max_from_exempt with None matches merge_max_from and returns exact nonzero count of b
+        let stamped = a_ex.merge_max_from_exempt(&b, None);
+        assert_eq!(stamped, b.len());
+        assert_eq!(a_ex.len(), a.len());
+        for x in -20i32..36 {
+            for y in -18..32 {
+                assert_eq!(a_ex.get(x, y), a.get(x, y));
+            }
+        }
+        assert_eq!(a_ex.get(305, 307), 421);
+        assert_eq!(a_ex.get(306, 307), 17);
+
+        // merge_max_from_exempt with actual exemptions skips exempted cells in both existing & fresh tiles
+        let orig_a_00 = a_with_ex.get(0, 0);
+        b.set_max(0, 0, orig_a_00 + 999);
+        let mut ex_set = rustc_hash::FxHashSet::default();
+        ex_set.insert((305, 307));
+        ex_set.insert((0, 0));
+        let lex = LayerExempt {
+            lidx: 0,
+            min_x: 0,
+            max_x: 305,
+            min_y: 0,
+            max_y: 307,
+            set: ex_set,
+        };
+        let stamped_ex = a_with_ex.merge_max_from_exempt(&b, Some(&lex));
+        let expected_exempted = ((b.get(305, 307) > 0) as usize) + ((b.get(0, 0) > 0) as usize);
+        assert_eq!(stamped_ex, b.len() - expected_exempted);
+        assert_eq!(a_with_ex.get(305, 307), 0);
+        assert_eq!(a_with_ex.get(306, 307), 17);
+        assert_eq!(a_with_ex.get(0, 0), orig_a_00);
     }
 }

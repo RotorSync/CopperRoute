@@ -15,6 +15,7 @@ are exempted so strong SI costs never block mandatory pin approaches.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 try:
     from grid_router import (
         rasterize_slot_field_rs as _rust_rasterize_slot_field,
@@ -543,16 +544,101 @@ def _filter_own_pad_exempt(arr: np.ndarray, pcb_data, config, net_id: int) -> np
 # Field computation + stamping entry points
 # ---------------------------------------------------------------------------
 
+_SI_OWN_PAD_EXEMPT_CACHE_MAX = 512
+_SI_OWN_PAD_EXEMPT_CELLS_MAX = 500_000
+_SCALAR_NUM_TYPES = (int, float, np.integer, np.floating)
+_SEQ_LAYER_TYPES = (list, tuple, set, frozenset)
+
+
+def _own_pad_exempt_signature(pads, config):
+    """Return an immutable signature capturing every field read by
+    `_own_pad_exempt_layer_cells`, or None when any pad uses non-standard
+    mutable/iterator/missing representations (fall back to uncached compute)."""
+    gs_raw = config.grid_step or 0.1
+    if not isinstance(gs_raw, _SCALAR_NUM_TYPES) or isinstance(gs_raw, bool):
+        return None
+    gs = float(gs_raw)
+    if math.isnan(gs):
+        return None
+    cfg_layers = getattr(config, 'layers', None)
+    if not isinstance(cfg_layers, _SEQ_LAYER_TYPES):
+        return None
+    layers_t = tuple(cfg_layers)
+    pad_sigs = []
+    for p in pads:
+        pl = getattr(p, 'layers', None)
+        if pl is not None and not isinstance(pl, _SEQ_LAYER_TYPES):
+            return None
+        gx = getattr(p, 'global_x', None)
+        gy = getattr(p, 'global_y', None)
+        sx = getattr(p, 'size_x', 0.0)
+        sy = getattr(p, 'size_y', 0.0)
+        if not (isinstance(gx, _SCALAR_NUM_TYPES) and isinstance(gy, _SCALAR_NUM_TYPES)
+                and isinstance(sx, _SCALAR_NUM_TYPES) and isinstance(sy, _SCALAR_NUM_TYPES)):
+            return None
+        fgx, fgy, fsx, fsy = float(gx), float(gy), float(sx), float(sy)
+        if math.isnan(fgx) or math.isnan(fgy) or math.isnan(fsx) or math.isnan(fsy):
+            return None
+        drill = getattr(p, 'drill', None)
+        if drill is not None:
+            if not isinstance(drill, _SCALAR_NUM_TYPES) or isinstance(drill, bool):
+                return None
+            drill = float(drill)
+            if math.isnan(drill):
+                return None
+        pad_sigs.append((
+            fgx,
+            fgy,
+            fsx,
+            fsy,
+            getattr(p, 'pad_type', ''),
+            drill,
+            tuple(pl) if pl else (),
+        ))
+    return (gs, layers_t, tuple(pad_sigs))
+
+
 def _own_pad_exempt_pairs(pcb_data, config, net_id: int) -> List[Tuple[int, np.ndarray]]:
     """Return [(layer_idx, contiguous (M, 2) int32 pts), ...] for Rust exempt stamping."""
-    exempt_by_layer = _own_pad_exempt_layer_cells(pcb_data, config, net_id)
-    if not exempt_by_layer:
+    pads = pcb_data.pads_by_net.get(net_id, ())
+    if not pads:
         return []
-    return [
+    use_cache = bool(env_knobs.CACHE_BY_NET)
+    sig = _own_pad_exempt_signature(pads, config) if use_cache else None
+    cache = None
+    if sig is not None:
+        cache = getattr(pcb_data, '_si_own_pad_exempt_cache', None)
+        if isinstance(cache, OrderedDict):
+            hit = cache.get(net_id)
+            if hit is not None and hit[0] == sig:
+                cache.move_to_end(net_id)
+                return list(hit[1])
+        else:
+            cache = OrderedDict()
+            try:
+                pcb_data._si_own_pad_exempt_cache = cache
+            except Exception:
+                pass
+    exempt_by_layer = _own_pad_exempt_layer_cells(pcb_data, config, net_id)
+    out = [
         (int(lidx), np.ascontiguousarray(ex_pts, dtype=np.int32))
         for lidx, ex_pts in exempt_by_layer.items()
         if len(ex_pts)
-    ]
+    ] if exempt_by_layer else []
+    if sig is not None and cache is not None:
+        entry_cells = sum(len(a) for _, a in out)
+        if entry_cells <= _SI_OWN_PAD_EXEMPT_CELLS_MAX:
+            for _, a in out:
+                a.flags.writeable = False
+            cache[net_id] = (sig, tuple(out), entry_cells)
+            cache.move_to_end(net_id)
+            total_cells = sum(v[2] for v in cache.values())
+            while len(cache) > _SI_OWN_PAD_EXEMPT_CACHE_MAX or (
+                len(cache) > 1 and total_cells > _SI_OWN_PAD_EXEMPT_CELLS_MAX
+            ):
+                _, ev = cache.popitem(last=False)
+                total_cells -= ev[2]
+    return out
 
 
 def _compute_victim_si_field_raw(pcb_data,
@@ -613,9 +699,12 @@ def compute_victim_si_field(pcb_data,
 
 
 _SI_NET_PF_CACHE_MAX = 2048
+_SI_BUCKET_PF_CACHE_MAX = 128
 _SI_UNION_PF_CACHE_MAX = 16
 _SI_LAST_FULL_CACHE_MAX = 8
 _SI_PF_CELLS_MAX = 4_000_000
+_SI_BUCKET_PF_CELLS_MAX = 8_000_000
+_SI_UNION_PF_CELLS_MAX = 8_000_000
 
 
 def _evict_si_pf_lru(cache, max_entries: int, max_cells: int, get_len) -> None:
@@ -865,13 +954,52 @@ def _compute_victim_si_pf(pcb_data, config, net_id: int, classes=None):
                             merged.merge_from(npf)
 
     if merged is None:
-        merged = _RustProximityField(n_layers)
-        for _, npf in included_pfs:
-            merged.merge_from(npf)
+        if len(included_pfs) >= 24:
+            # Wave 50: 16-net bucketed ProximityField merge (keyed by src_nid >> 4).
+            # Since tile max-merge is associative & commutative, merging cached
+            # 16-net bucket PFs is 100% bit-exact while cutting ~150-net rebuilds
+            # on same-interface exclusions to ~10 bucket merges.
+            bucket_cache = getattr(pcb_data, '_si_bucket_pf_cache', None)
+            if not isinstance(bucket_cache, OrderedDict):
+                bucket_cache = OrderedDict()
+                try:
+                    pcb_data._si_bucket_pf_cache = bucket_cache
+                except Exception:
+                    pass
+            buckets: Dict[int, List[Tuple[int, object]]] = {}
+            for src_nid, npf in included_pfs:
+                bid = (src_nid >> 4) if isinstance(src_nid, int) else (hash(src_nid) & 0xF)
+                bl = buckets.get(bid)
+                if bl is None:
+                    buckets[bid] = [(src_nid, npf)]
+                else:
+                    bl.append((src_nid, npf))
+            merged = _RustProximityField(n_layers)
+            for bid in sorted(buckets):
+                bl = buckets[bid]
+                if len(bl) == 1:
+                    merged.merge_from(bl[0][1])
+                    continue
+                bkey = (params_key, bid, tuple((nid, pf.state_token) for nid, pf in bl))
+                bpf = bucket_cache.get(bkey)
+                if bpf is not None:
+                    bucket_cache.move_to_end(bkey)
+                else:
+                    bpf = _RustProximityField(n_layers)
+                    for _, npf in bl:
+                        bpf.merge_from(npf)
+                    bucket_cache[bkey] = bpf
+                    bucket_cache.move_to_end(bkey)
+                    _evict_si_pf_lru(bucket_cache, _SI_BUCKET_PF_CACHE_MAX, _SI_BUCKET_PF_CELLS_MAX, lambda v: v.len())
+                merged.merge_from(bpf)
+        else:
+            merged = _RustProximityField(n_layers)
+            for _, npf in included_pfs:
+                merged.merge_from(npf)
 
     union_cache[ukey] = merged
     union_cache.move_to_end(ukey)
-    _evict_si_pf_lru(union_cache, _SI_UNION_PF_CACHE_MAX, _SI_PF_CELLS_MAX, lambda v: v.len())
+    _evict_si_pf_lru(union_cache, _SI_UNION_PF_CACHE_MAX, _SI_UNION_PF_CELLS_MAX, lambda v: v.len())
     if is_full_union:
         last_full[params_key] = (ukey, dict(tok_tuple), merged)
         last_full.move_to_end(params_key)

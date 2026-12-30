@@ -1548,7 +1548,6 @@ impl SearchHeuristic {
         self.estimate_slow(router, state)
     }
 
-    #[cold]
     #[inline(never)]
     fn estimate_slow(&self, router: &GridRouter, state: &GridState) -> i32 {
         let layer = state.layer as usize;
@@ -1688,7 +1687,6 @@ fn eval_prox_inline(
     }
 }
 
-#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn eval_prox_slow(
