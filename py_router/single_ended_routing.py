@@ -6963,6 +6963,7 @@ def _route_multipoint_main_impl(
     state=None,
     _stub_switch_round: bool = False,
     _deferred_main_edges: frozenset = frozenset(),
+    _thermal_retry: bool = False,
 ) -> Optional[dict]:
     """
     Route only the main (longest MST segment) connection of a multi-point net.
@@ -7575,7 +7576,8 @@ def _route_multipoint_main_impl(
                 pcb_data, net_id, config, obstacles, pad_info,
                 attraction_path=attraction_path, state=state,
                 _stub_switch_round=_stub_switch_round,
-                _deferred_main_edges=frozenset(_deferred))
+                _deferred_main_edges=frozenset(_deferred),
+                _thermal_retry=_thermal_retry)
             if retry is not None:
                 retry['iterations'] = retry.get('iterations', 0) + total_iterations
             return retry
@@ -7602,8 +7604,148 @@ def _route_multipoint_main_impl(
               f"the edge rather than shipping it{RESET}")
         return {'failed': True, 'iterations': total_iterations}
 
-    print(f"  Phase 1 routed in {total_iterations} iterations, {len(segments)} segments")
+    # Codex M6: finalize net-own via sizing BEFORE thermal scoring so both
+    # original and detour candidates are evaluated at their shipped via dimensions.
     _draw_at_own_via(vias, pcb_data, net_id, config, obstacles)
+
+    # GitHub #40/#51: extend thermal spoke / isolated-island guard to Phase 1
+    # multi-point main edges so signal vias or inner-layer tracks detour around
+    # foreign inner-layer thermal-relieved PTH pads.
+    if (not _thermal_retry
+            and not config.plan_probe
+            and os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') != '0'
+            and (vias or any(getattr(sg, 'layer', None) not in ('F.Cu', 'B.Cu') for sg in segments))):
+        from plane_fragility import (
+            find_starved_foreign_thermals_by_route as _p1_find_st,
+            hard_block_thermal_pad_collars as _p1_hb_collars,
+            thermal_geom_frozen as _p1_tgf,
+        )
+        _had_p1_ub = bool(main_unblock_vias or main_unblock_segments)
+        _has_p1_uv = hasattr(pcb_data, '_unblock_via_sizes')
+        _orig_p1_uv = (
+            dict(pcb_data._unblock_via_sizes)
+            if _has_p1_uv and getattr(pcb_data, '_unblock_via_sizes', None) is not None
+            else None
+        )
+        # Codex M5: snapshot unblock failure/blame caches before any collar-blocked retry
+        _has_p1_vuf = hasattr(pcb_data, '_via_unblock_failed')
+        _cur_p1_vuf = getattr(pcb_data, '_via_unblock_failed', None)
+        _orig_p1_vuf = set(_cur_p1_vuf) if _cur_p1_vuf is not None else None
+        _has_p1_vub = hasattr(pcb_data, '_via_unblock_blame')
+        _cur_p1_vub = getattr(pcb_data, '_via_unblock_blame', None)
+        _orig_p1_vub = None if _cur_p1_vub is None else dict(_cur_p1_vub)
+        if _had_p1_ub:
+            _uncommit_unblock_copper(pcb_data, main_unblock_vias, main_unblock_segments)
+            _uv_map = getattr(pcb_data, '_unblock_via_sizes', None)
+            if isinstance(_uv_map, dict) and main_unblock_vias:
+                for _uv in main_unblock_vias:
+                    _uv_map.pop(coord.to_grid(_uv.x, _uv.y), None)
+        _base_v_len = len(pcb_data.vias)
+        _base_s_len = len(pcb_data.segments)
+        _accepted_p1_det = False
+        try:
+            with _p1_tgf(pcb_data):
+                _p1_end = _p1_find_st(pcb_data, segments, vias, {net_id}, check_isolated_islands=True)
+                if _p1_end:
+                    def _p1_dmg(el):
+                        return (
+                            sum(1 for e in el if e.get('after_spokes', 0) == 0),
+                            len(el),
+                            sum(max(0, e.get('before_spokes', 0) - e.get('after_spokes', 0)) for e in el),
+                        )
+                    _orig_rank = _p1_dmg(_p1_end)
+                    _lmap_p1 = {lyr: idx for idx, lyr in enumerate(config.layers)}
+                    _d_obs = obstacles.clone_fresh()
+                    if (getattr(_d_obs, 'set_bga_ball_exempt_net', None) is not None
+                            and getattr(_d_obs, 'has_bga_ball_columns', lambda: False)()):
+                        _d_obs.set_bga_ball_exempt_net(int(net_id))
+                    _eff_w_p1 = max((float(sg.width or 0.0) for sg in segments), default=float(config.track_width))
+                    _p1_hb_collars(_d_obs, _p1_end, _lmap_p1, coord, config, _eff_w_p1)
+                    if (hasattr(_d_obs, 'is_free_via') and hasattr(_d_obs, 'clear_free_vias')
+                            and any(_d_obs.is_free_via(*coord.to_grid(v.x, v.y)) for v in vias)):
+                        _d_obs.clear_free_vias()
+                        if hasattr(_d_obs, 'add_free_via') and hasattr(_d_obs, 'is_via_blocked'):
+                            from kicad_parser import pad_is_plated_through as _p1_is_pth
+                            for _op in (pcb_data.pads_by_net.get(net_id) or ()):
+                                if _p1_is_pth(_op):
+                                    _ogx, _ogy = coord.to_grid(_op.global_x, _op.global_y)
+                                    if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                        _d_obs.add_free_via(_ogx, _ogy)
+                            for _ov in (pcb_data.vias or ()):
+                                if _ov.net_id == net_id:
+                                    _ogx, _ogy = coord.to_grid(_ov.x, _ov.y)
+                                    if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                        _d_obs.add_free_via(_ogx, _ogy)
+                    _det = _route_multipoint_main_impl(
+                        pcb_data, net_id, config, _d_obs, pad_info,
+                        attraction_path=attraction_path,
+                        state=None,
+                        _stub_switch_round=_stub_switch_round,
+                        _deferred_main_edges=_deferred_main_edges,
+                        _thermal_retry=True,
+                    )
+                    _det_extra_v = list(pcb_data.vias[_base_v_len:])
+                    _det_extra_s = list(pcb_data.segments[_base_s_len:])
+                    if _det_extra_v or _det_extra_s:
+                        _uncommit_unblock_copper(pcb_data, _det_extra_v, _det_extra_s)
+                    if _det and not _det.get('failed'):
+                        # _det already finalized via sizes inside _route_multipoint_main_impl (M6)
+                        _det_end = _p1_find_st(
+                            pcb_data, _det.get('new_segments') or (), _det.get('new_vias') or (),
+                            {net_id}, check_isolated_islands=True,
+                        )
+                        if _p1_dmg(_det_end) < _orig_rank:
+                            if _det_extra_v:
+                                pcb_data.vias.extend(_det_extra_v)
+                            if _det_extra_s:
+                                pcb_data.segments.extend(_det_extra_s)
+                            if _det_extra_v or _det_extra_s:
+                                pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                            # Codex H5: if original attempt registered main_unblock_vias as
+                            # free vias on `obstacles`, rebuild free vias so discarded unblock
+                            # cells never survive as phantom free vias!
+                            if main_unblock_vias and hasattr(obstacles, 'clear_free_vias'):
+                                obstacles.clear_free_vias()
+                                if hasattr(obstacles, 'add_free_via') and hasattr(obstacles, 'is_via_blocked'):
+                                    from kicad_parser import pad_is_plated_through as _p1_is_pth2
+                                    for _op in (pcb_data.pads_by_net.get(net_id) or ()):
+                                        if _p1_is_pth2(_op):
+                                            _ogx, _ogy = coord.to_grid(_op.global_x, _op.global_y)
+                                            if not obstacles.is_via_blocked(_ogx, _ogy):
+                                                obstacles.add_free_via(_ogx, _ogy)
+                                    for _ov in (pcb_data.vias or ()):
+                                        if _ov.net_id == net_id:
+                                            _ogx, _ogy = coord.to_grid(_ov.x, _ov.y)
+                                            obstacles.add_free_via(_ogx, _ogy)
+                            _det['iterations'] = total_iterations + int(_det.get('iterations', 0) or 0)
+                            _accepted_p1_det = True
+                            return _det
+        finally:
+            if not _accepted_p1_det:
+                _stray_v = list(pcb_data.vias[_base_v_len:])
+                _stray_s = list(pcb_data.segments[_base_s_len:])
+                if _stray_v or _stray_s:
+                    _uncommit_unblock_copper(pcb_data, _stray_v, _stray_s)
+                if _had_p1_ub:
+                    if main_unblock_vias:
+                        pcb_data.vias.extend(main_unblock_vias)
+                    if main_unblock_segments:
+                        pcb_data.segments.extend(main_unblock_segments)
+                    pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                if _has_p1_uv:
+                    pcb_data._unblock_via_sizes = _orig_p1_uv
+                elif hasattr(pcb_data, '_unblock_via_sizes'):
+                    delattr(pcb_data, '_unblock_via_sizes')
+                if _has_p1_vuf:
+                    pcb_data._via_unblock_failed = _orig_p1_vuf
+                elif hasattr(pcb_data, '_via_unblock_failed'):
+                    delattr(pcb_data, '_via_unblock_failed')
+                if _has_p1_vub:
+                    pcb_data._via_unblock_blame = _orig_p1_vub
+                elif hasattr(pcb_data, '_via_unblock_blame'):
+                    delattr(pcb_data, '_via_unblock_blame')
+
+    print(f"  Phase 1 routed in {total_iterations} iterations, {len(segments)} segments")
 
     return {
         'new_segments': segments,
@@ -8617,7 +8759,7 @@ def _route_multipoint_taps_impl(
         # passes rebuild widths and would otherwise restore a grazing terminal leg to
         # base/power width, undoing the graze-neck applied during conversion.
         _hard_tap = _neck_route_terminal_grazes(segments, path, coord,
-                                                (tap_x, tap_y), (tgt_x, tgt_y),
+                                                (tap_x, tap_y), (end_original[0], end_original[1]),
                                                 pcb_data, net_id, config)
         if _hard_tap:
             # Terminal-bridge SHORT gate (ux pf9: GND's tap edge into C61 --
@@ -8695,6 +8837,210 @@ def _route_multipoint_taps_impl(
             continue
         vias = list(vias) + unblock_vias
         segments = list(segments) + unblock_segments
+
+        # GitHub #40/#51: prevent a Phase 3 multi-point tap's vias or inner-layer
+        # tracks from starving or isolating a foreign inner-layer thermal-relieved
+        # PTH pad (e.g. J_SRV12.1, J_SS2.8, FH21.1). Evaluates cumulative uncommitted
+        # copper (`all_segments + segments`, `all_vias + vias`; Codex H7), retries
+        # this single tap edge once on a fresh obstacle clone with offending thermal
+        # collars hard-blocked, and cleanly restores obstacle/cache state (Codex H5/H6/M4/M5).
+        if (not config.plan_probe
+                and os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') != '0'
+                and (vias or any(getattr(sg, 'layer', None) not in ('F.Cu', 'B.Cu') for sg in segments))):
+            from plane_fragility import (
+                find_starved_foreign_thermals_by_route as _tap_find_st,
+                hard_block_thermal_pad_collars as _tap_hb_collars,
+                thermal_geom_frozen as _tap_tgf,
+            )
+            _had_tap_ub = bool(unblock_vias or unblock_segments)
+            _has_tap_uv = hasattr(pcb_data, '_unblock_via_sizes')
+            _orig_tap_uv = (
+                dict(pcb_data._unblock_via_sizes)
+                if _has_tap_uv and getattr(pcb_data, '_unblock_via_sizes', None) is not None
+                else None
+            )
+            _has_tap_vuf = hasattr(pcb_data, '_via_unblock_failed')
+            _cur_tap_vuf = getattr(pcb_data, '_via_unblock_failed', None)
+            _orig_tap_vuf = set(_cur_tap_vuf) if _cur_tap_vuf is not None else None
+            _has_tap_vub = hasattr(pcb_data, '_via_unblock_blame')
+            _cur_tap_vub = getattr(pcb_data, '_via_unblock_blame', None)
+            _orig_tap_vub = None if _cur_tap_vub is None else dict(_cur_tap_vub)
+            if _had_tap_ub:
+                _uncommit_unblock_copper(pcb_data, unblock_vias, unblock_segments)
+                _uv_map = getattr(pcb_data, '_unblock_via_sizes', None)
+                if isinstance(_uv_map, dict) and unblock_vias:
+                    for _uv in unblock_vias:
+                        _uv_map.pop(coord.to_grid(_uv.x, _uv.y), None)
+            _base_v_len = len(pcb_data.vias)
+            _base_s_len = len(pcb_data.segments)
+            _accepted_tap_det = False
+            try:
+                with _tap_tgf(pcb_data):
+                    _orig_cum_s = list(all_segments) + list(segments)
+                    _orig_cum_v = list(all_vias) + list(vias)
+                    _tap_end = _tap_find_st(pcb_data, _orig_cum_s, _orig_cum_v, {net_id}, check_isolated_islands=True)
+                    if _tap_end:
+                        def _tap_dmg(el):
+                            return (
+                                sum(1 for e in el if e.get('after_spokes', 0) == 0),
+                                len(el),
+                                sum(max(0, e.get('before_spokes', 0) - e.get('after_spokes', 0)) for e in el),
+                            )
+                        _orig_rank = _tap_dmg(_tap_end)
+                        _d_obs = obstacles.clone_fresh()
+                        if (getattr(_d_obs, 'set_bga_ball_exempt_net', None) is not None
+                                and getattr(_d_obs, 'has_bga_ball_columns', lambda: False)()):
+                            _d_obs.set_bga_ball_exempt_net(int(net_id))
+                        if hasattr(_d_obs, 'add_source_target_cell'):
+                            for _sgx, _sgy, _sl in sources + targets:
+                                _d_obs.add_source_target_cell(_sgx, _sgy, _sl)
+                        _eff_w_tap = max((float(sg.width or 0.0) for sg in segments), default=float(config.track_width))
+                        _lmap_tap = {lyr: idx for idx, lyr in enumerate(layer_names)}
+                        _tap_hb_collars(_d_obs, _tap_end, _lmap_tap, coord, config, _eff_w_tap)
+                        # Always strip original unblock_vias from _d_obs free vias too (Codex H5)
+                        if (hasattr(_d_obs, 'is_free_via') and hasattr(_d_obs, 'clear_free_vias')
+                                and (unblock_vias or any(_d_obs.is_free_via(*coord.to_grid(v.x, v.y)) for v in vias))):
+                            _d_obs.clear_free_vias()
+                            if hasattr(_d_obs, 'add_free_via') and hasattr(_d_obs, 'is_via_blocked'):
+                                from kicad_parser import pad_is_plated_through as _tap_is_pth
+                                for _op in (pcb_data.pads_by_net.get(net_id) or ()):
+                                    if _tap_is_pth(_op):
+                                        _ogx, _ogy = coord.to_grid(_op.global_x, _op.global_y)
+                                        if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                            _d_obs.add_free_via(_ogx, _ogy)
+                                for _ov in (list(pcb_data.vias or ()) + list(all_vias)):
+                                    if _ov.net_id == net_id:
+                                        _ogx, _ogy = coord.to_grid(_ov.x, _ov.y)
+                                        if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                            _d_obs.add_free_via(_ogx, _ogy)
+                        with deferred_diagnostics(config):
+                            (_d_path, _d_iters, _, _, _d_rev,
+                             _, _, _d_necked, _d_unif, _d_ub_v,
+                             _d_ub_s) = _route_with_via_unblock(
+                                router, _d_obs, config, sources, targets, track_margin,
+                                pcb_data, net_id, print_prefix="      ",
+                                direction_labels=("forward", "backward"),
+                                waypoints=waypoint_buckets.get(frozenset((src_idx, tgt_idx)), []),
+                                same_net_inprogress_vias=all_vias,
+                            )
+                        total_iterations += int(_d_iters or 0)
+                        _det_extra_v = list(pcb_data.vias[_base_v_len:])
+                        _det_extra_s = list(pcb_data.segments[_base_s_len:])
+                        if _det_extra_v or _det_extra_s:
+                            _uncommit_unblock_copper(pcb_data, _det_extra_v, _det_extra_s)
+                        if _d_path is not None:
+                            if _d_rev:
+                                _d_path = list(reversed(_d_path))
+                            _dps = _d_path[0]
+                            if _dps in tap_point_map:
+                                _dtx, _dty, _dtl = tap_point_map[_dps]
+                            else:
+                                _dtx, _dty = coord.to_float(_dps[0], _dps[1])
+                                _dtl = layer_names[_dps[2]]
+                            _dpel = layer_names[_d_path[-1][2]]
+                            if _d_path[-1] in _tgt_isl:
+                                _dex, _dey = _tgt_isl[_d_path[-1]]
+                                _d_end_orig = (_dex, _dey, _dpel)
+                            else:
+                                _d_end_orig = (tgt_x, tgt_y, _dpel)
+                            _d_path, _d_fe = _trim_after_fill_via(_d_path, coord, layer_names, pcb_data, net_id)
+                            if _d_fe is not None:
+                                _d_end_orig = _d_fe
+                            # Codex M4: include detour unblock via cells in through_hole_positions
+                            # so `_path_to_segments_vias` reuses them instead of emitting duplicate vias!
+                            _d_th_pos = (
+                                through_hole_positions | {coord.to_grid(_uv.x, _uv.y) for _uv in _d_ub_v}
+                                if _d_ub_v else through_hole_positions
+                            )
+                            _d_segs, _d_vias = _path_to_segments_vias(
+                                _d_path, coord, layer_names, net_id, config,
+                                (_dtx, _dty, _dtl), _d_end_orig,
+                                _d_th_pos, pcb_data,
+                            )
+                            _d_ns = _point_touches_own_pad(pcb_data, net_id, (_dtx, _dty, _dtl), routing_layers=layer_names)
+                            _d_ne = _point_touches_own_pad(pcb_data, net_id, _d_end_orig, routing_layers=layer_names)
+                            _d_segs = _assign_wide_route_widths(
+                                _d_segs, config, net_id, _d_obs, coord, layer_names,
+                                track_margin, _d_necked, _d_unif,
+                                neck_start=_d_ns, neck_end=_d_ne,
+                            )
+                            # Codex H6: pass actual `_d_end_orig[:2]`, not nominal `(tgt_x, tgt_y)`
+                            _d_hard = _neck_route_terminal_grazes(
+                                _d_segs, _d_path, coord, (_dtx, _dty), (_d_end_orig[0], _d_end_orig[1]),
+                                pcb_data, net_id, config,
+                            )
+                            # Deduplicate any coincident detour via already carried by `_d_ub_v` (Codex M4)
+                            _ub_v_keys = {(round(_v.x, 4), round(_v.y, 4)) for _v in _d_ub_v}
+                            _d_all_v = [
+                                _v for _v in _d_vias
+                                if (round(_v.x, 4), round(_v.y, 4)) not in _ub_v_keys
+                            ] + list(_d_ub_v)
+                            _d_all_s = list(_d_segs) + list(_d_ub_s)
+                            _d_h2h = (
+                                _same_net_via_drill_pairs(
+                                    _d_all_v,
+                                    all_vias + [_bv for _bv in pcb_data.vias if _bv.net_id == net_id],
+                                    config,
+                                )
+                                if not _d_hard else True
+                            )
+                            if not _d_hard and not _d_h2h:
+                                _det_end = _tap_find_st(
+                                    pcb_data,
+                                    list(all_segments) + _d_all_s,
+                                    list(all_vias) + _d_all_v,
+                                    {net_id}, check_isolated_islands=True,
+                                )
+                                if _tap_dmg(_det_end) < _orig_rank:
+                                    if _det_extra_v:
+                                        pcb_data.vias.extend(_det_extra_v)
+                                    if _det_extra_s:
+                                        pcb_data.segments.extend(_det_extra_s)
+                                    if _det_extra_v or _det_extra_s:
+                                        pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                                    # Codex H5: rebuild `obstacles` free vias when original unblock_vias
+                                    # were replaced so discarded unblock cells never remain free!
+                                    if unblock_vias and hasattr(obstacles, 'clear_free_vias'):
+                                        obstacles.clear_free_vias()
+                                        if hasattr(obstacles, 'add_free_via') and hasattr(obstacles, 'is_via_blocked'):
+                                            from kicad_parser import pad_is_plated_through as _tap_is_pth2
+                                            for _op in (pcb_data.pads_by_net.get(net_id) or ()):
+                                                if _tap_is_pth2(_op):
+                                                    _ogx, _ogy = coord.to_grid(_op.global_x, _op.global_y)
+                                                    if not obstacles.is_via_blocked(_ogx, _ogy):
+                                                        obstacles.add_free_via(_ogx, _ogy)
+                                            for _ov in (list(pcb_data.vias or ()) + list(all_vias) + _d_all_v):
+                                                if _ov.net_id == net_id:
+                                                    _ogx, _ogy = coord.to_grid(_ov.x, _ov.y)
+                                                    obstacles.add_free_via(_ogx, _ogy)
+                                    segments = _d_all_s
+                                    vias = _d_all_v
+                                    _accepted_tap_det = True
+            finally:
+                if not _accepted_tap_det:
+                    _stray_v = list(pcb_data.vias[_base_v_len:])
+                    _stray_s = list(pcb_data.segments[_base_s_len:])
+                    if _stray_v or _stray_s:
+                        _uncommit_unblock_copper(pcb_data, _stray_v, _stray_s)
+                    if _had_tap_ub:
+                        if unblock_vias:
+                            pcb_data.vias.extend(unblock_vias)
+                        if unblock_segments:
+                            pcb_data.segments.extend(unblock_segments)
+                        pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                    if _has_tap_uv:
+                        pcb_data._unblock_via_sizes = _orig_tap_uv
+                    elif hasattr(pcb_data, '_unblock_via_sizes'):
+                        delattr(pcb_data, '_unblock_via_sizes')
+                    if _has_tap_vuf:
+                        pcb_data._via_unblock_failed = _orig_tap_vuf
+                    elif hasattr(pcb_data, '_via_unblock_failed'):
+                        delattr(pcb_data, '_via_unblock_failed')
+                    if _has_tap_vub:
+                        pcb_data._via_unblock_blame = _orig_tap_vub
+                    elif hasattr(pcb_data, '_via_unblock_blame'):
+                        delattr(pcb_data, '_via_unblock_blame')
+
         # A tap edge that launches from an off-grid tap point an earlier edge
         # already bridged re-emits that edge's endpoint connector (path[0]
         # maps through tap_point_map back to the sampled copper's ORIGINAL

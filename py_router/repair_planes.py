@@ -3564,6 +3564,41 @@ def repair_planes(
             _strip_segments += file_strip_segments + file_strip_vias
         except Exception as _e:
             print(f"{RED}  in-memory plane cleanup failed: {_e}{RESET}")
+        # GitHub #51: reinforce any 1-spoke inner-layer starved_thermal PTH pads
+        # on processed plane nets with a short DRC-verified direct-connect track
+        # into the connected pour (runs after cleanup so dead-end/cycle pruning
+        # cannot remove it).
+        try:
+            from plane_fragility import reinforce_starved_thermals as _rf_st_gui
+            _rf_added_gui = _rf_st_gui(
+                pcb_data,
+                net_names=net_names,
+                config=config,
+                clearance=clearance,
+                track_width=track_width,
+                min_track_width=min_track_width,
+                net_clearances=getattr(config, 'net_clearances', None),
+                strict_sizes=(min_track_width >= track_width - 1e-6),
+                board_edge_clearance=getattr(config, 'board_edge_clearance', 0.0),
+                project_from=input_file,
+            )
+            if _rf_added_gui:
+                for _rec in _rf_added_gui:
+                    _rs = _rec['segment']
+                    all_new_segments.append({
+                        'start': (_rs.start_x, _rs.start_y),
+                        'end': (_rs.end_x, _rs.end_y),
+                        'width': _rs.width,
+                        'layer': _rs.layer,
+                        'net_id': _rs.net_id,
+                    })
+                _rf_lbls = ', '.join(
+                    f"{_r['ref']}.{_r['pad']} ({_r['net']}/{_r['layer']})"
+                    for _r in _rf_added_gui[:8]
+                )
+                print(f"  Reinforced {len(_rf_added_gui)} starved thermal pad(s): {_rf_lbls}")
+        except Exception as _rf_e:
+            print(f"  (starved-thermal reinforcement skipped: {_rf_e})")
         # The GUI deletes every returned net's old board copper before adding
         # all_new_*; partial nets' kept pieces ride the emissions, so include
         # them in the deletion set (strip-and-replace parity).
@@ -4449,6 +4484,46 @@ Examples:
             print(f"NOTE: {_orc.get('why', 'the oracle could not run')} -- "
                   f"the oracle reconnect pass did not run; output may differ "
                   f"from machines where it can (replay-determinism caveat).")
+
+    # GitHub #51: reinforce any remaining 1-spoke inner-layer starved_thermal
+    # PTH pads on processed plane nets (e.g. J_SS2.8 on In1.Cu) with a short
+    # DRC-verified direct-connect plane-layer track into the connected pour.
+    # Runs after clean_plane_copper + oracle_reconnect so no pruning pass can
+    # strip the reinforcement and the final audit/DRC sees 0 starved thermals.
+    if not args.dry_run and args.output_file and os.path.isfile(args.output_file):
+        try:
+            from plane_fragility import reinforce_starved_thermals_file as _rf_st_file
+            try:
+                from fix_kicad_drc_settings import effective_board_edge_clearance as _rf_eff_edge
+                _rf_edge = _rf_eff_edge(
+                    args.input_file, args.board_edge_clearance if _edge_given else 0.0
+                )
+            except Exception:
+                _rf_edge = float(args.board_edge_clearance or 0.0)
+            _rf_strict = bool(
+                getattr(args, 'strict_sizes', False)
+                or (getattr(args, 'min_track_width', 0.0) >= getattr(args, 'track_width', 0.0) - 1e-6)
+            )
+            _rf_added_cli = _rf_st_file(
+                args.output_file,
+                net_names=net_names,
+                clearance=args.clearance,
+                track_width=args.track_width,
+                min_track_width=args.min_track_width,
+                net_clearances_by_name=LAST_NET_CLEARANCES_BY_NAME,
+                hole_clearance=_in_st_hc,
+                strict_sizes=_rf_strict,
+                board_edge_clearance=_rf_edge,
+                project_from=args.input_file,
+            )
+            if _rf_added_cli:
+                _rf_lbls = ', '.join(
+                    f"{_r['ref']}.{_r['pad']} ({_r['net']}/{_r['layer']})"
+                    for _r in _rf_added_cli[:8]
+                )
+                print(f"  Reinforced {len(_rf_added_cli)} starved thermal pad(s): {_rf_lbls}")
+        except Exception as _rf_ce:
+            print(f"  (starved-thermal reinforcement skipped: {type(_rf_ce).__name__}: {_rf_ce})")
 
     # #962: declare Type VII on every via this run put in a pad or a paste
     # opening -- AFTER the oracle reconnect above, which lays vias of its own,
