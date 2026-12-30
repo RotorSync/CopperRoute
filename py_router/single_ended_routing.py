@@ -8876,9 +8876,16 @@ def _route_multipoint_taps_impl(
             _accepted_tap_det = False
             try:
                 with _tap_tgf(pcb_data):
-                    _orig_cum_s = list(all_segments) + list(segments)
-                    _orig_cum_v = list(all_vias) + list(vias)
-                    _tap_end = _tap_find_st(pcb_data, _orig_cum_s, _orig_cum_v, {net_id}, check_isolated_islands=True)
+                    # Wave 78 (GitHub #56): scan touched pads ONLY from this tap's
+                    # new copper while treating prior uncommitted taps of this net as
+                    # base copper (avoids repeated rasterization/re-blaming of distant
+                    # pads touched only by already-accepted earlier taps).
+                    _tap_end = _tap_find_st(
+                        pcb_data, segments, vias, {net_id},
+                        check_isolated_islands=True,
+                        extra_base_segs=all_segments,
+                        extra_base_vias=all_vias,
+                    )
                     if _tap_end:
                         def _tap_dmg(el):
                             return (
@@ -8987,9 +8994,11 @@ def _route_multipoint_taps_impl(
                             if not _d_hard and not _d_h2h:
                                 _det_end = _tap_find_st(
                                     pcb_data,
-                                    list(all_segments) + _d_all_s,
-                                    list(all_vias) + _d_all_v,
+                                    _d_all_s,
+                                    _d_all_v,
                                     {net_id}, check_isolated_islands=True,
+                                    extra_base_segs=all_segments,
+                                    extra_base_vias=all_vias,
                                 )
                                 if _tap_dmg(_det_end) < _orig_rank:
                                     if _det_extra_v:

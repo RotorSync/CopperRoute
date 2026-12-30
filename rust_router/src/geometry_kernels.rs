@@ -14,13 +14,13 @@
 //! ordinary aligned C-contiguous arrays zero-copy.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::mem::align_of;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use numpy::ndarray::Array2;
-use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
+use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_WRITEABLE};
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyUntypedArray, PyUntypedArrayMethods,
@@ -2710,6 +2710,472 @@ mod wt9_capsule_tests {
 }
 
 
+
+/// Wave 78 (GitHub #56): Cropped in-place rasterizer for thermal isolated-island
+/// obstacle/goal masks. Pre-validates every obstacle before mutating any cell (Codex M8),
+/// uses pre-squared thresholds for bit-exact `r ** 2` parity (Codex M6), clamps float
+/// grid bounds before integer conversion (Codex M4), and rejects subnormal steps (Codex L3).
+pub fn stamp_thermal_box_obstacles_impl(
+    data: &mut [u8],
+    n: usize,
+    gx: f64,
+    gy: f64,
+    step: f64,
+    half_n: usize,
+    segs: &[(f64, f64, f64, f64, f64, f64)],
+    circles: &[(f64, f64, f64, f64)],
+    strict_lt: bool,
+) -> Result<bool, &'static str> {
+    if !gx.is_finite() || !gy.is_finite() || !step.is_finite() || step < 1e-12 {
+        return Err("non-finite or subnormal grid parameters");
+    }
+    let expected_n = half_n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or("half_n overflow")?;
+    let expected_len = n.checked_mul(n).ok_or("grid size overflow")?;
+    if n != expected_n || data.len() != expected_len {
+        return Err("mask shape mismatch");
+    }
+    // Codex M8: pre-validate ALL inputs before mutating any mask cell
+    for &(x0, y0, x1, y1, r_eff, r2) in segs {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()
+             && r_eff.is_finite() && r2.is_finite())
+        {
+            return Err("non-finite segment parameter");
+        }
+    }
+    for &(cx, cy, r_eff, r2) in circles {
+        if !(cx.is_finite() && cy.is_finite() && r_eff.is_finite() && r2.is_finite()) {
+            return Err("non-finite circle parameter");
+        }
+    }
+    if n == 0 {
+        return Ok(false);
+    }
+    let hn_i = half_n as isize;
+    let hn_f = half_n as f64;
+    let n_max_f = (n - 1) as f64;
+    let mut ax = Vec::with_capacity(n);
+    let mut ay = Vec::with_capacity(n);
+    for k in 0..n {
+        let d = (k as isize - hn_i) as f64 * step;
+        let xv = gx + d;
+        let yv = gy + d;
+        if !(xv.is_finite() && yv.is_finite()) {
+            return Err("non-finite grid coordinate");
+        }
+        ax.push(xv);
+        ay.push(yv);
+    }
+    let x_lo_grid = ax[0] - step;
+    let x_hi_grid = ax[n - 1] + step;
+    let y_lo_grid = ay[0] - step;
+    let y_hi_grid = ay[n - 1] + step;
+    let inv_step = 1.0 / step;
+    if !inv_step.is_finite() {
+        return Err("non-finite inverse step");
+    }
+    let mut any_new = false;
+
+    for &(x0, y0, x1, y1, r_eff, r2) in segs {
+        if r_eff < 0.0 || r2 < 0.0 || (strict_lt && r2 == 0.0) {
+            continue;
+        }
+        let min_x = x0.min(x1) - r_eff;
+        let max_x = x0.max(x1) + r_eff;
+        let min_y = y0.min(y1) - r_eff;
+        let max_y = y0.max(y1) + r_eff;
+        if max_x < x_lo_grid || min_x > x_hi_grid || max_y < y_lo_grid || min_y > y_hi_grid {
+            continue;
+        }
+        // Codex M4: clamp float bounds before casting to usize (immune to 1e20 overflow)
+        let fi0 = ((min_x - gx) * inv_step).floor() + hn_f - 1.0;
+        let fi1 = ((max_x - gx) * inv_step).ceil() + hn_f + 1.0;
+        let fj0 = ((min_y - gy) * inv_step).floor() + hn_f - 1.0;
+        let fj1 = ((max_y - gy) * inv_step).ceil() + hn_f + 1.0;
+        let i0 = if fi0.is_nan() { 0 } else { fi0.clamp(0.0, n_max_f) as usize };
+        let i1 = if fi1.is_nan() { n - 1 } else { fi1.clamp(0.0, n_max_f) as usize };
+        let j0 = if fj0.is_nan() { 0 } else { fj0.clamp(0.0, n_max_f) as usize };
+        let j1 = if fj1.is_nan() { n - 1 } else { fj1.clamp(0.0, n_max_f) as usize };
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let l2 = vx * vx + vy * vy;
+        if l2 <= 1e-18 {
+            for j in j0..=j1 {
+                let dy = ay[j] - y0;
+                let dy2 = dy * dy;
+                let row = j * n;
+                for i in i0..=i1 {
+                    if data[row + i] != 0 {
+                        continue;
+                    }
+                    let dx = ax[i] - x0;
+                    let d2 = dx * dx + dy2;
+                    let hit = if strict_lt { d2 < r2 } else { d2 <= r2 };
+                    if hit {
+                        data[row + i] = 1;
+                        any_new = true;
+                    }
+                }
+            }
+        } else {
+            for j in j0..=j1 {
+                let y = ay[j];
+                let dy0 = y - y0;
+                let row = j * n;
+                for i in i0..=i1 {
+                    if data[row + i] != 0 {
+                        continue;
+                    }
+                    let x = ax[i];
+                    let mut t = ((x - x0) * vx + dy0 * vy) / l2;
+                    if t < 0.0 {
+                        t = 0.0;
+                    } else if t > 1.0 {
+                        t = 1.0;
+                    }
+                    let ex = x - (x0 + t * vx);
+                    let ey = y - (y0 + t * vy);
+                    let d2 = ex * ex + ey * ey;
+                    let hit = if strict_lt { d2 < r2 } else { d2 <= r2 };
+                    if hit {
+                        data[row + i] = 1;
+                        any_new = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for &(cx, cy, r_eff, r2) in circles {
+        if r_eff < 0.0 || r2 < 0.0 || (strict_lt && r2 == 0.0) {
+            continue;
+        }
+        let min_x = cx - r_eff;
+        let max_x = cx + r_eff;
+        let min_y = cy - r_eff;
+        let max_y = cy + r_eff;
+        if max_x < x_lo_grid || min_x > x_hi_grid || max_y < y_lo_grid || min_y > y_hi_grid {
+            continue;
+        }
+        let fi0 = ((min_x - gx) * inv_step).floor() + hn_f - 1.0;
+        let fi1 = ((max_x - gx) * inv_step).ceil() + hn_f + 1.0;
+        let fj0 = ((min_y - gy) * inv_step).floor() + hn_f - 1.0;
+        let fj1 = ((max_y - gy) * inv_step).ceil() + hn_f + 1.0;
+        let i0 = if fi0.is_nan() { 0 } else { fi0.clamp(0.0, n_max_f) as usize };
+        let i1 = if fi1.is_nan() { n - 1 } else { fi1.clamp(0.0, n_max_f) as usize };
+        let j0 = if fj0.is_nan() { 0 } else { fj0.clamp(0.0, n_max_f) as usize };
+        let j1 = if fj1.is_nan() { n - 1 } else { fj1.clamp(0.0, n_max_f) as usize };
+        for j in j0..=j1 {
+            let dy = ay[j] - cy;
+            let dy2 = dy * dy;
+            let row = j * n;
+            for i in i0..=i1 {
+                if data[row + i] != 0 {
+                    continue;
+                }
+                let dx = ax[i] - cx;
+                let d2 = dx * dx + dy2;
+                let hit = if strict_lt { d2 < r2 } else { d2 <= r2 };
+                if hit {
+                    data[row + i] = 1;
+                    any_new = true;
+                }
+            }
+        }
+    }
+
+    Ok(any_new)
+}
+
+#[pyfunction]
+pub fn stamp_thermal_box_obstacles_rs(
+    mask: &Bound<'_, PyAny>,
+    gx: f64,
+    gy: f64,
+    step: f64,
+    half_n: usize,
+    segs: Vec<(f64, f64, f64, f64, f64, f64)>,
+    circles: Vec<(f64, f64, f64, f64)>,
+    strict_lt: bool,
+) -> PyResult<bool> {
+    // Codex H1/M5/L1: validate C-contiguity, alignment, writeability, and shape via
+    // untyped NumPy flags BEFORE creating any Rust mutable slice (never panics on read-only).
+    let untyped = mask
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err("mask must be a 2D uint8 numpy array"))?;
+    let n = half_n
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(1))
+        .ok_or_else(|| PyValueError::new_err("half_n overflow"))?;
+    if untyped.ndim() != 2 || untyped.shape() != [n, n] {
+        return Err(PyValueError::new_err("mask must have shape (2*half_n+1, 2*half_n+1)"));
+    }
+    if !is_strictly_aligned_c::<u8>(untyped) {
+        return Err(PyValueError::new_err("mask must be aligned C-contiguous"));
+    }
+    let flags = unsafe { (*untyped.as_array_ptr()).flags };
+    if (flags & NPY_ARRAY_WRITEABLE) == 0 {
+        return Err(PyValueError::new_err("mask must be writeable"));
+    }
+    let typed = mask
+        .downcast::<PyArray2<u8>>()
+        .map_err(|_| PyValueError::new_err("mask must have dtype uint8"))?;
+    let total = n.checked_mul(n).ok_or_else(|| PyValueError::new_err("grid size overflow"))?;
+    if total == 0 {
+        return Ok(false);
+    }
+    let mut rw = typed
+        .try_readwrite()
+        .map_err(|_| PyValueError::new_err("mask cannot be borrowed mutably"))?;
+    let slice = rw
+        .as_slice_mut()
+        .map_err(|_| PyValueError::new_err("mask must be C-contiguous"))?;
+    stamp_thermal_box_obstacles_impl(slice, n, gx, gy, step, half_n, &segs, &circles, strict_lt)
+        .map_err(PyValueError::new_err)
+}
+
+/// Wave 78 (GitHub #56): Fast Rust 4-neighbor BFS for `_pad_spokes_on_isolated_island`.
+/// Bit-for-bit identical semantics to the Python deque BFS (shared `comp_id_grid`,
+/// early join to previously-escaped component, `goal` hit, boundary escape with
+/// optional `fm_grid_comp` + `_bc == 0` 8-neighbor fine-region check).
+pub fn thermal_island_bfs_impl(
+    n: usize,
+    blocked: &[u8],
+    foreign_blocked: &[u8],
+    goal: &[u8],
+    fm_grid_comp: Option<&[i32]>,
+    connected_comps: Option<&FxHashSet<i32>>,
+    seeds: &[(usize, usize)],
+) -> usize {
+    let Some(total) = n.checked_mul(n) else {
+        return 0;
+    };
+    if n == 0 || blocked.len() != total || foreign_blocked.len() != total || goal.len() != total {
+        return 0;
+    }
+    if let Some(fm) = fm_grid_comp {
+        if fm.len() != total {
+            return 0;
+        }
+    }
+    let mut comp_id_grid: Vec<u32> = vec![0; total];
+    let mut comp_escaped: Vec<bool> = vec![false]; // 1-indexed
+    let mut next_comp: u32 = 1;
+    let mut q: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut escaped_cnt: usize = 0;
+
+    for &(sj, si) in seeds {
+        if sj >= n || si >= n {
+            continue;
+        }
+        let sidx = sj * n + si;
+        let existing = comp_id_grid[sidx];
+        if existing > 0 {
+            if comp_escaped.get(existing as usize).copied().unwrap_or(false) {
+                escaped_cnt += 1;
+            }
+            continue;
+        }
+        let cid = next_comp;
+        next_comp += 1;
+        comp_id_grid[sidx] = cid;
+        q.clear();
+        q.push_back((sj, si));
+        let mut escaped = false;
+
+        while let Some((rj, ri)) = q.pop_front() {
+            let ridx = rj * n + ri;
+            if goal[ridx] != 0 {
+                escaped = true;
+                break;
+            }
+            if rj == 0 || rj + 1 == n || ri == 0 || ri + 1 == n {
+                match (fm_grid_comp, connected_comps) {
+                    (Some(fm), Some(conn)) => {
+                        let bc = fm[ridx];
+                        if conn.contains(&bc) {
+                            escaped = true;
+                            break;
+                        }
+                        if bc == 0 {
+                            let mut adj_ok = false;
+                            let j_lo = rj.saturating_sub(1);
+                            let j_hi = (rj + 1).min(n - 1);
+                            let i_lo = ri.saturating_sub(1);
+                            let i_hi = (ri + 1).min(n - 1);
+                            'adj: for nj in j_lo..=j_hi {
+                                let nrow = nj * n;
+                                for ni in i_lo..=i_hi {
+                                    if nj == rj && ni == ri {
+                                        continue;
+                                    }
+                                    if foreign_blocked[nrow + ni] == 0
+                                        && conn.contains(&fm[nrow + ni])
+                                    {
+                                        adj_ok = true;
+                                        break 'adj;
+                                    }
+                                }
+                            }
+                            if adj_ok {
+                                escaped = true;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        escaped = true;
+                        break;
+                    }
+                }
+            }
+            let nbs: [(isize, isize); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+            for (dj, di) in nbs {
+                let nj_i = rj as isize + dj;
+                let ni_i = ri as isize + di;
+                if nj_i < 0 || nj_i >= n as isize || ni_i < 0 || ni_i >= n as isize {
+                    continue;
+                }
+                let nj = nj_i as usize;
+                let ni = ni_i as usize;
+                let nidx = nj * n + ni;
+                if blocked[nidx] != 0 {
+                    continue;
+                }
+                let ncid = comp_id_grid[nidx];
+                if ncid != 0 {
+                    if ncid != cid && comp_escaped.get(ncid as usize).copied().unwrap_or(false) {
+                        escaped = true;
+                        break;
+                    }
+                    continue;
+                }
+                comp_id_grid[nidx] = cid;
+                q.push_back((nj, ni));
+            }
+            if escaped {
+                break;
+            }
+        }
+        comp_escaped.push(escaped);
+        if escaped {
+            escaped_cnt += 1;
+        }
+    }
+    escaped_cnt
+}
+
+fn as_strict_c_u8_2d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_n: usize,
+) -> PyResult<Option<PyReadonlyArray2<'py, u8>>> {
+    let untyped = obj
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected 2D uint8 array")))?;
+    if untyped.ndim() != 2 || untyped.shape() != [expected_n, expected_n] {
+        return Err(PyValueError::new_err(format!("{name}: shape mismatch")));
+    }
+    if expected_n == 0 {
+        return Ok(None);
+    }
+    if !is_strictly_aligned_c::<u8>(untyped) {
+        return Err(PyValueError::new_err(format!("{name}: must be aligned C-contiguous")));
+    }
+    let typed = obj
+        .downcast::<PyArray2<u8>>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected dtype uint8")))?;
+    Ok(Some(typed.readonly()))
+}
+
+fn as_strict_c_i32_2d<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    expected_n: usize,
+) -> PyResult<Option<PyReadonlyArray2<'py, i32>>> {
+    let untyped = obj
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected 2D int32 array")))?;
+    if untyped.ndim() != 2 || untyped.shape() != [expected_n, expected_n] {
+        return Err(PyValueError::new_err(format!("{name}: shape mismatch")));
+    }
+    if expected_n == 0 {
+        return Ok(None);
+    }
+    if !is_strictly_aligned_c::<i32>(untyped) {
+        return Err(PyValueError::new_err(format!("{name}: must be strictly aligned C-contiguous")));
+    }
+    let typed = obj
+        .downcast::<PyArray2<i32>>()
+        .map_err(|_| PyValueError::new_err(format!("{name}: expected dtype int32")))?;
+    Ok(Some(typed.readonly()))
+}
+
+#[pyfunction]
+#[pyo3(signature = (blocked, foreign_blocked, goal, seeds, fm_grid_comp=None, connected_comps=None))]
+pub fn thermal_island_bfs_rs(
+    blocked: &Bound<'_, PyAny>,
+    foreign_blocked: &Bound<'_, PyAny>,
+    goal: &Bound<'_, PyAny>,
+    seeds: Vec<(usize, usize)>,
+    fm_grid_comp: Option<&Bound<'_, PyAny>>,
+    connected_comps: Option<Vec<i32>>,
+) -> PyResult<usize> {
+    // Codex H1/M5: strictly check pointer alignment + C-contiguity + handle n==0 before slice construction.
+    let blk_u = blocked
+        .downcast::<PyUntypedArray>()
+        .map_err(|_| PyValueError::new_err("blocked must be a 2D uint8 array"))?;
+    let sh = blk_u.shape();
+    if sh.len() != 2 || sh[0] != sh[1] {
+        return Err(PyValueError::new_err("blocked must be a square 2D uint8 array"));
+    }
+    let n = sh[0];
+    let blk_ro = as_strict_c_u8_2d(blocked, "blocked", n)?;
+    let fblk_ro = as_strict_c_u8_2d(foreign_blocked, "foreign_blocked", n)?;
+    let goal_ro = as_strict_c_u8_2d(goal, "goal", n)?;
+    let fm_ro = match fm_grid_comp {
+        Some(obj) => as_strict_c_i32_2d(obj, "fm_grid_comp", n)?,
+        None => None,
+    };
+    if n == 0 {
+        return Ok(0);
+    }
+    let blk_s = blk_ro
+        .as_ref()
+        .unwrap()
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("blocked must be C-contiguous"))?;
+    let fblk_s = fblk_ro
+        .as_ref()
+        .unwrap()
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("foreign_blocked must be C-contiguous"))?;
+    let goal_s = goal_ro
+        .as_ref()
+        .unwrap()
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("goal must be C-contiguous"))?;
+    let fm_s = match fm_ro.as_ref() {
+        Some(arr) => Some(
+            arr.as_slice()
+                .map_err(|_| PyValueError::new_err("fm_grid_comp must be C-contiguous"))?,
+        ),
+        None => None,
+    };
+    let conn_set: Option<FxHashSet<i32>> = connected_comps.map(|v| v.into_iter().collect());
+    Ok(thermal_island_bfs_impl(
+        n,
+        blk_s,
+        fblk_s,
+        goal_s,
+        fm_s,
+        conn_set.as_ref(),
+        &seeds,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2807,4 +3273,98 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wave78_stamp_thermal_box_and_bfs_parity() {
+        let half_n = 20usize;
+        let n = 2 * half_n + 1;
+        let step = 0.05;
+        let gx = 10.0;
+        let gy = 20.0;
+        let mut mask = vec![0u8; n * n];
+        // Stamp a vertical wall segment at x=10.25 from y=19.0..21.0 with r=0.10
+        let changed1 = stamp_thermal_box_obstacles_impl(
+            &mut mask, n, gx, gy, step, half_n,
+            &[(10.25, 19.0, 10.25, 21.0, 0.10, 0.10 * 0.10)],
+            &[(9.6, 20.0, 0.15, 0.15 * 0.15)],
+            true,
+        ).unwrap();
+        assert!(changed1);
+        // Re-stamping identical obstacles must report any_new == false
+        let changed2 = stamp_thermal_box_obstacles_impl(
+            &mut mask, n, gx, gy, step, half_n,
+            &[(10.25, 19.0, 10.25, 21.0, 0.10, 0.10 * 0.10)],
+            &[(9.6, 20.0, 0.15, 0.15 * 0.15)],
+            true,
+        ).unwrap();
+        // Codex M4: extreme finite coord 1e20 must not overflow or drop cells
+        let mut mask_big = vec![0u8; 9];
+        let ch_big = stamp_thermal_box_obstacles_impl(
+            &mut mask_big, 3, 0.0, 0.0, 1.0, 1,
+            &[(0.0, 0.0, 1e20, 0.0, 0.1, 0.01)],
+            &[],
+            true,
+        ).unwrap();
+        assert!(ch_big && mask_big[1 * 3 + 1] == 1 && mask_big[1 * 3 + 2] == 1);
+        // Codex M8: non-finite second obstacle must NOT partially mutate mask
+        let mut mask_m8 = vec![0u8; 9];
+        let err_m8 = stamp_thermal_box_obstacles_impl(
+            &mut mask_m8, 3, 0.0, 0.0, 1.0, 1,
+            &[(0.0, 0.0, 1.0, 0.0, 0.2, 0.04), (0.0, 0.0, f64::NAN, 1.0, 0.2, 0.04)],
+            &[],
+            true,
+        );
+        assert!(err_m8.is_err());
+        assert!(mask_m8.iter().all(|&b| b == 0));
+        assert!(!changed2);
+        // Verify exact match against brute-force scan
+        let mut brute = vec![0u8; n * n];
+        for j in 0..n {
+            let y = gy + (j as isize - half_n as isize) as f64 * step;
+            for i in 0..n {
+                let x = gx + (i as isize - half_n as isize) as f64 * step;
+                let dy_c = y - 20.0;
+                let dx_c = x - 9.6;
+                let hit_c = dx_c * dx_c + dy_c * dy_c < 0.15 * 0.15;
+                let vy = 2.0;
+                let t = ((y - 19.0) * vy / 4.0).clamp(0.0, 1.0);
+                let ex = x - 10.25;
+                let ey = y - (19.0 + t * vy);
+                let hit_s = ex * ex + ey * ey < 0.10 * 0.10;
+                if hit_c || hit_s {
+                    brute[j * n + i] = 1;
+                }
+            }
+        }
+        assert_eq!(mask, brute);
+
+        // BFS test: box fully encloses center seed (half_n, half_n) -> 0 escaped
+        let mut blk = vec![0u8; n * n];
+        for k in 15..=25 {
+            blk[15 * n + k] = 1;
+            blk[25 * n + k] = 1;
+            blk[k * n + 15] = 1;
+            blk[k * n + 25] = 1;
+        }
+        let goal = vec![0u8; n * n];
+        let esc0 = thermal_island_bfs_impl(n, &blk, &blk, &goal, None, None, &[(20, 20), (21, 20)]);
+        assert_eq!(esc0, 0);
+        // Open one cell in wall -> both seeds escape via shared component
+        blk[15 * n + 20] = 0;
+        let esc2 = thermal_island_bfs_impl(n, &blk, &blk, &goal, None, None, &[(20, 20), (21, 20)]);
+        assert_eq!(esc2, 2);
+        // With fm_grid_comp rejecting boundary (comp 9 not in {1}) -> 0 escaped
+        let fm_rej = vec![9i32; n * n];
+        let mut conn = FxHashSet::default();
+        conn.insert(1i32);
+        let esc_fm0 = thermal_island_bfs_impl(n, &blk, &blk, &goal, Some(&fm_rej), Some(&conn), &[(20, 20)]);
+        assert_eq!(esc_fm0, 0);
+        // With boundary cell == 0 and unblocked 8-neighbor == 1 -> 1 escaped
+        let mut fm_edge = vec![9i32; n * n];
+        fm_edge[0 * n + 20] = 0;
+        fm_edge[1 * n + 20] = 1;
+        let esc_fm1 = thermal_island_bfs_impl(n, &blk, &blk, &goal, Some(&fm_edge), Some(&conn), &[(20, 20)]);
+        assert_eq!(esc_fm1, 1);
+    }
+
 }

@@ -927,7 +927,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_copper_spatial_index_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_copper_spatial_index_cache', '_thermal_pads_spatial_cache', '_thermal_iso_base_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
