@@ -1773,7 +1773,7 @@ def _build_connector_clear_index(pcb_data, net_clearances=None):
 
 
 def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
-                     net_clearances=None, _idx=None):
+                     net_clearances=None, _idx=None, ignore_foreign_zones=False):
     """True if a candidate connector segment keeps `clearance` from all OTHER
     nets' copper (segments on its layer, vias on any layer, pads on its layer)
     and the higher NPTH-to-track floor from copper-less drill holes.
@@ -1913,13 +1913,15 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
                         if segment_to_segment_distance(x1, y1, x2, y2, ax, ay, bx, by) - cr < _plim:
                             return False
 
-        # Foreign zones on `layer`
+        # Foreign zones on `layer` (teardrops are real copper and NEVER skipped)
         _zlist = _idx['zones_by_layer'].get(layer)
         if _zlist:
             from obstacle_map import point_in_polygon, point_to_polygon_edge_distance
             n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.05) + 1)
             for z, zx0, zy0, zx1, zy1 in _zlist:
                 if z.net_id == net_id:
+                    continue
+                if ignore_foreign_zones and not getattr(z, 'teardrop', False):
                     continue
                 _zlim = _req(z.net_id) + half
                 if zx1 < sx0 - _zlim or zx0 > sx1 + _zlim or zy1 < sy0 - _zlim or zy0 > sy1 + _zlim:
@@ -1980,6 +1982,8 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
         n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.05) + 1)
         for z in zones:
             if z.net_id == net_id or z.layer != layer or not z.polygon:
+                continue
+            if ignore_foreign_zones and not getattr(z, 'teardrop', False):
                 continue
             _zlim = _req(z.net_id) + half
             _zxs = [pt[0] for pt in z.polygon]

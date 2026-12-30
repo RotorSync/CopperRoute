@@ -262,7 +262,14 @@ class TestWave64Issues40And41AuditParity(unittest.TestCase):
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0]["ref"], "J_OLED")
         self.assertEqual(res[0]["kind"], "isolated_island")
-        self.assertTrue(res[0]["kicad_drc_expected"])
+        # Wave 80 (real KiCad 10 DRC verified): unconnected isolated island emits unconnected_items, not starved_thermal
+        self.assertFalse(res[0]["kicad_drc_expected"])
+        # Adding an F.Cu stub/track to an SMD/via causes KiCad to fire starved_thermal (kicad_drc_expected=True)
+        pcb_stub = _make_pcb([z], {1: [p_oled, p_main1, p_main2]}, segments=wall + [_seg(10.0, 10.0, 14.0, 10.0, w=0.25, layer="F.Cu", net_id=1)])
+        res_stub = audit_starved_thermals(pcb_stub, hole_clearance=0.25)
+        self.assertEqual(len(res_stub), 1)
+        self.assertEqual(res_stub[0]["kind"], "isolated_island")
+        self.assertTrue(res_stub[0]["kicad_drc_expected"])
 
     def test_mixed_spokes_one_main_three_trapped_pocket_flagged_starved(self):
         """#41: When 1 spoke connects to the main pour and the remaining spokes

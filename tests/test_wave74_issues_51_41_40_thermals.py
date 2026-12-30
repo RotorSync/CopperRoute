@@ -184,7 +184,8 @@ class TestWave74Thermals(unittest.TestCase):
         self.assertEqual(len(res), 1, f"Expected J_SRV12.1 isolated_island, got {res}")
         self.assertEqual(res[0]["ref"], "J_SRV12")
         self.assertEqual(res[0]["kind"], "isolated_island")
-        self.assertTrue(res[0]["kicad_drc_expected"])
+        # Wave 80 (KiCad 10 DRC verified): unconnected isolated island has kicad_drc_expected=False
+        self.assertFalse(res[0]["kicad_drc_expected"])
 
         # Placing a genuine GND via INSIDE J_SRV12.1's island (like repair_planes) clears it!
         inside_via = outside_via + [_via(13.0, 15.0, size=0.50, drill=0.25, net_id=1)]
@@ -576,7 +577,8 @@ class TestWave74CodexWitnesses(unittest.TestCase):
         )
         self.assertEqual(c_019, 0, f"0.19mm throat should be blocked under 0.20mm min_thickness, got {c_019}")
 
-        # M3: Split 2-segment F.Cu PTH-to-PTH track -> still kicad_drc_expected=False
+        # M3 (Wave 80 real KiCad 10 DRC verified): Split 2-segment F.Cu PTH-to-PTH track
+        # DOES trigger KiCad `starved_thermal` ("N spokes connected to isolated island")!
         split_fcu = ring[:4] + [
             _seg(15.0, 15.0, 25.0, 25.0, w=0.25, layer="F.Cu", net_id=1),
             _seg(25.0, 25.0, 35.0, 35.0, w=0.25, layer="F.Cu", net_id=1),
@@ -584,8 +586,8 @@ class TestWave74CodexWitnesses(unittest.TestCase):
         pcb_m3 = _make_pcb([z], {1: [p_iso, p_m1, p_m2]}, segments=split_fcu)
         res_m3 = audit_starved_thermals(pcb_m3, check_isolated_islands=True)
         self.assertEqual(len(res_m3), 1)
-        self.assertFalse(res_m3[0]["kicad_drc_expected"])
-        self.assertIn("not a KiCad starved_thermal DRC", format_starved_thermal_finding(res_m3[0]))
+        self.assertTrue(res_m3[0]["kicad_drc_expected"])
+        self.assertNotIn("not a KiCad starved_thermal DRC", format_starved_thermal_finding(res_m3[0]))
 
         # M3 formatter on via-only F.Cu (connected_other_layer=True, kicad_drc_expected=True)
         via_only_fcu = ring[:4] + [_seg(15.0, 15.0, 32.0, 35.0, w=0.25, layer="F.Cu", net_id=1)]

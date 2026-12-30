@@ -157,9 +157,19 @@ class TestWave57Issues40And41(unittest.TestCase):
         res_iso = audit_starved_thermals(pcb_iso, check_isolated_islands=True)
         self.assertEqual(len(res_iso), 1)
         self.assertEqual(res_iso[0]["kind"], "isolated_island")
-        self.assertTrue(res_iso[0]["kicad_drc_expected"])
+        # Wave 80 (real KiCad 10 DRC verified): unconnected isolated island emits unconnected_items, not starved_thermal
+        self.assertFalse(res_iso[0]["kicad_drc_expected"])
         self.assertEqual(res_iso[0]["spokes_clear"], 4)
         self.assertIn("isolated island", format_starved_thermal_finding(res_iso[0]))
+        # Adding an F.Cu stub flips kicad_drc_expected to True (matching KiCad 10 DRC)
+        pcb_iso_stub = SimpleNamespace(
+            zones=[z], pads_by_net={1: [pad]}, nets=pcb_iso.nets,
+            segments=ring + [_seg(15.0, 15.0, 18.0, 15.0, w=0.25, layer="F.Cu", net_id=1)],
+            vias=[], footprints={}, source_path="",
+        )
+        res_iso_stub = audit_starved_thermals(pcb_iso_stub, check_isolated_islands=True)
+        self.assertEqual(len(res_iso_stub), 1)
+        self.assertTrue(res_iso_stub[0]["kicad_drc_expected"])
 
         # Open a 1.4mm gap on the right side of the ring -> pour connects out -> clean!
         open_ring = [

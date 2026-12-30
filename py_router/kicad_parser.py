@@ -10285,7 +10285,7 @@ def _live_design_rules(board):
     try:
         from fix_kicad_drc_settings import live_declared_rules
         out = live_declared_rules(
-            board, ('min_track_width', 'min_connection', 'min_hole_clearance'))
+            board, ('min_track_width', 'min_connection', 'min_hole_clearance', 'min_copper_edge_clearance'))
     except Exception:
         return None
     return out or None
