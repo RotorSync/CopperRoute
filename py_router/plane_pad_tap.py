@@ -927,7 +927,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_copper_spatial_index_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
@@ -2493,7 +2493,121 @@ def try_tap_pad(
 
     via = {'x': via_pos[0], 'y': via_pos[1], 'size': via_size,
            'drill': via_drill, 'layers': ['F.Cu', 'B.Cu'], 'net_id': net_id}
-    return _gate(TapResult(success=True, via=via, segments=segments))
+    best_res = _gate(TapResult(success=True, via=via, segments=segments))
+
+    # GitHub #46: if this plane tap via/trace would starve or isolate a foreign
+    # inner-layer thermal-relieved PTH pad (e.g. PS_ISO1.2 or J_OLED.2), try up
+    # to 2 alternate via sites avoiding the offending position before accepting.
+    if (best_res.success and plane_tap and not _skip_find
+            and os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') != '0'):
+        from types import SimpleNamespace as _TapThNS
+        from plane_fragility import (
+            find_starved_foreign_thermals_by_route as _tap_find_st,
+            thermal_geom_frozen as _tap_tgf,
+        )
+
+        def _tap_thermal_endangered(tr):
+            c_segs = [
+                _TapThNS(
+                    start_x=sg['start'][0], start_y=sg['start'][1],
+                    end_x=sg['end'][0], end_y=sg['end'][1],
+                    width=sg['width'], layer=sg['layer'], net_id=sg['net_id'],
+                )
+                for sg in (tr.segments or ())
+            ]
+            c_vias = (
+                [_TapThNS(
+                    x=tr.via['x'], y=tr.via['y'], size=tr.via['size'],
+                    drill=tr.via['drill'], layers=tr.via.get('layers', ['F.Cu', 'B.Cu']),
+                    net_id=tr.via['net_id'],
+                )]
+                if tr.via is not None else []
+            )
+            return _tap_find_st(pcb_data, c_segs, c_vias, {net_id}, check_isolated_islands=True)
+
+        def _tap_dmg_rank(elist):
+            return (
+                sum(1 for e in elist if e.get('after_spokes', 0) == 0),
+                len(elist),
+                sum(max(0, e.get('before_spokes', 0) - e.get('after_spokes', 0)) for e in elist),
+            )
+
+        with _tap_tgf(pcb_data):
+            end0 = _tap_thermal_endangered(best_res)
+            if end0:
+                best_rank = _tap_dmg_rank(end0)
+                rejected_cells = set()
+                cur_vpos = via_pos
+                _ro_alt = _get_routing_obs() if (pad_layer and max_search_radius > 0) else routing_obs
+                for _ttry in range(2):
+                    rgx, rgy = coord.to_grid(cur_vpos[0], cur_vpos[1])
+                    # Pass the rejected center cell; find_via_position applies
+                    # its standard 2*via_size skip disk around each entry (M4).
+                    rejected_cells.add((rgx, rgy))
+                    alt_vpos = find_via_position(
+                        pad, obstacles, coord, max_search_radius,
+                        routing_obstacles=_ro_alt,
+                        config=config,
+                        pad_layer=pad_layer,
+                        net_id=net_id,
+                        verbose=verbose,
+                        failed_route_positions=rejected_cells,
+                        pending_pads=pending_pads,
+                        position_filter=zone_filter,
+                        position_preference=ghost_pref,
+                    )
+                    if alt_vpos is None:
+                        break
+                    alt_vpos, _alt_em = clamp_tap_via_to_edge(
+                        alt_vpos, pad, pcb_data, config, via_size)
+                    _agx, _agy = coord.to_grid(alt_vpos[0], alt_vpos[1])
+                    _afx, _afy = coord.to_float(_agx, _agy)
+                    _alt_off = (abs(alt_vpos[0] - _afx) > 1e-6
+                                or abs(alt_vpos[1] - _afy) > 1e-6)
+                    if not _tap_via_site_legal(
+                        alt_vpos, via_size, via_drill, net_id,
+                        local, config, check_copper=(_alt_em or _alt_off),
+                        pad=pad, zone_filter=zone_filter, board_pcb=pcb_data,
+                    ):
+                        cur_vpos = alt_vpos
+                        continue
+                    alt_segs = []
+                    alt_in_pad = point_in_pad_rect(alt_vpos[0], alt_vpos[1], pad, 1e-6)
+                    if pad_layer and not alt_in_pad:
+                        _ro_use = _get_routing_obs()
+                        alt_rr = route_via_to_pad(
+                            alt_vpos, pad, pad_layer, net_id,
+                            _ro_use, config, verbose=False, return_blocked_cells=True,
+                        )
+                        if not alt_rr.success:
+                            cur_vpos = alt_vpos
+                            continue
+                        alt_segs = alt_rr.segments
+                    # Mirror #1179 trace-only rule for alternate sites (Codex M5)
+                    if pad_layer and _net_zones and not _site_reaches_other_layer(
+                            alt_vpos, pad_layer, _net_zones):
+                        if not alt_segs:
+                            cur_vpos = alt_vpos
+                            continue
+                        alt_res = _gate(TapResult(
+                            success=True, via=None, segments=alt_segs,
+                            reused_via_pos=alt_vpos,
+                        ))
+                    else:
+                        alt_via = {'x': alt_vpos[0], 'y': alt_vpos[1], 'size': via_size,
+                                   'drill': via_drill, 'layers': ['F.Cu', 'B.Cu'], 'net_id': net_id}
+                        alt_res = _gate(TapResult(success=True, via=alt_via, segments=alt_segs))
+                    if not alt_res.success:
+                        cur_vpos = alt_vpos
+                        continue
+                    alt_end = _tap_thermal_endangered(alt_res)
+                    alt_rank = _tap_dmg_rank(alt_end)
+                    if alt_rank < best_rank:
+                        best_res, best_rank = alt_res, alt_rank
+                    if not alt_end:
+                        break
+                    cur_vpos = alt_vpos
+    return best_res
 
 
 def tap_pad_with_escalation(

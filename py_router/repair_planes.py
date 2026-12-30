@@ -3468,7 +3468,7 @@ def repair_planes(
     ]
     all_new_segments[:], _dropped_dup_segs = _deduplicate_exact_segments(
         all_new_segments, existing_segments=_kept_input_segs,
-        pcb_data=pcb_data)
+        pcb_data=pcb_data, strip_existing_out=file_strip_segments)
     if _dropped_dup_segs:
         print(f"  Deduplicated {_dropped_dup_segs} exact-geometry stacked segment(s)")
 
@@ -3578,7 +3578,7 @@ def repair_planes(
         ]
         all_new_segments[:], _ = _deduplicate_exact_segments(
             all_new_segments, existing_segments=_gui_kept_input,
-            pcb_data=pcb_data)
+            pcb_data=pcb_data, strip_existing_out=_strip_segments)
         if progress_callback:
             progress_callback(1, 1, "Plane repair complete")
         return (total_routes, total_regions, all_new_vias, all_new_segments,
@@ -3643,43 +3643,146 @@ def _exact_segment_key(net_id, layer, x1, y1, x2, y2, width):
     return (int(net_id), str(layer), lo, hi, round(float(width), 4))
 
 
-def _deduplicate_exact_segments(segments: List[Dict], existing_segments: List = None,
-                                pcb_data=None):
-    """Drop duplicate new segment dicts (and duplicates of kept input copper).
+def _coincident_segment_key(net_id, layer, x1, y1, x2, y2):
+    """Orientation-invariant 6-decimal endpoint key ignoring track width (GitHub #49)."""
+    fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+    if not (math.isfinite(fx1) and math.isfinite(fy1)
+            and math.isfinite(fx2) and math.isfinite(fy2)):
+        return None
+    a = (round(fx1, 6), round(fy1, 6))
+    b = (round(fx2, 6), round(fy2, 6))
+    lo, hi = (a, b) if a <= b else (b, a)
+    return (int(net_id), str(layer), lo, hi)
 
-    Also drops matching duplicate objects from ``pcb_data.segments`` when supplied
-    so the in-memory board model and written output stay in 1-to-1 parity.
+
+def _deduplicate_exact_segments(segments: List[Dict], existing_segments: List = None,
+                                pcb_data=None, strip_existing_out: List = None):
+    """Drop coincident same-net/same-layer segment duplicates (both exact-width
+    and different-width, keeping the widest segment; GitHub #11, #49).
+
+    Locked/graphic existing segments are never stripped. When a newly emitted
+    segment is strictly wider than non-locked kept input segment(s) at the same
+    endpoints, the narrower input segment(s) are appended to ``strip_existing_out``
+    (if provided) so the writer strips them instead of shipping both widths.
+    Also syncs ``pcb_data.segments`` when supplied so the in-memory board model
+    and written output stay in 1-to-1 parity without collapsing untouched
+    pre-existing input segments.
     """
-    seen = set()
+    from kicad_parser import is_immutable_copper as _is_imm_dedup
+
+    def _is_locked_or_graphic(seg_obj):
+        return bool(
+            getattr(seg_obj, 'locked', False)
+            or getattr(seg_obj, 'graphic', False)
+            or _is_imm_dedup(seg_obj)
+        )
+
+    existing_ids = set()
+    existing_max_w: Dict[tuple, float] = {}
+    existing_unlocked_by_key: Dict[tuple, List] = {}
     for s in (existing_segments or ()):
-        seen.add(_exact_segment_key(
-            s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width))
-    kept = []
-    dropped = 0
-    dropped_keys = set()
+        existing_ids.add(id(s))
+        ck = _coincident_segment_key(
+            s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y)
+        wf = float(s.width)
+        if ck is None or not math.isfinite(wf):
+            continue
+        w = round(wf, 6)
+        if w > existing_max_w.get(ck, -1.0):
+            existing_max_w[ck] = w
+        if not _is_locked_or_graphic(s):
+            existing_unlocked_by_key.setdefault(ck, []).append((s, w))
+
+    # Pre-scan max width across all candidates + existing copper per endpoint key
+    target_max_w: Dict[tuple, float] = dict(existing_max_w)
+    parsed_cands = []
     for seg in segments:
         sx1, sy1 = seg['start']
         sx2, sy2 = seg['end']
-        key = _exact_segment_key(
-            seg['net_id'], seg['layer'], sx1, sy1, sx2, sy2, seg['width'])
-        if key in seen:
-            dropped += 1
-            dropped_keys.add(key)
+        ck = _coincident_segment_key(seg['net_id'], seg['layer'], sx1, sy1, sx2, sy2)
+        wf = float(seg['width'])
+        if ck is None or not math.isfinite(wf):
+            parsed_cands.append((seg, None, None))
             continue
-        seen.add(key)
+        w = round(wf, 6)
+        parsed_cands.append((seg, ck, w))
+        if w > target_max_w.get(ck, -1.0):
+            target_max_w[ck] = w
+
+    kept = []
+    dropped = 0
+    emitted_keys: Dict[tuple, float] = {}
+    stripped_ids = {id(x) for x in strip_existing_out} if strip_existing_out is not None else set()
+    newly_stripped_ids = set()
+    dropped_new_exact = set()
+
+    for seg, ck, w in parsed_cands:
+        if ck is None or w is None or w <= 0.0:
+            dropped += 1
+            continue
+        # Drop if equal/narrower than already-emitted new seg or existing copper
+        if ck in emitted_keys and w <= emitted_keys[ck] + 1e-9:
+            dropped += 1
+            dropped_new_exact.add((ck, w))
+            continue
+        ex_w = existing_max_w.get(ck, -1.0)
+        if ex_w >= 0.0 and w <= ex_w + 1e-9:
+            dropped += 1
+            dropped_new_exact.add((ck, w))
+            continue
+        # Drop if strictly narrower than another new candidate at the same endpoints
+        if w < target_max_w.get(ck, -1.0) - 1e-9:
+            dropped += 1
+            dropped_new_exact.add((ck, w))
+            continue
+        # If replacing narrower non-locked input segment(s), queue them for strip
+        if strip_existing_out is not None and ck in existing_unlocked_by_key:
+            for ex_s, ex_sw in existing_unlocked_by_key[ck]:
+                if ex_sw < w - 1e-9 and id(ex_s) not in stripped_ids:
+                    strip_existing_out.append(ex_s)
+                    stripped_ids.add(id(ex_s))
+                    newly_stripped_ids.add(id(ex_s))
+        emitted_keys[ck] = w
         kept.append(seg)
+
     if pcb_data is not None and getattr(pcb_data, 'segments', None):
-        board_seen = set()
-        board_kept = []
-        for s in pcb_data.segments:
-            bkey = _exact_segment_key(
-                s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y, s.width)
-            if bkey in board_seen:
-                continue
-            board_seen.add(bkey)
-            board_kept.append(s)
-        if len(board_kept) != len(pcb_data.segments):
-            pcb_data.segments[:] = board_kept
+        # Sync pcb_data.segments ONLY for segments touched by this dedup pass:
+        # 1) remove pre-existing input objects explicitly queued for file strip;
+        # 2) remove duplicate/superseded newly-emitted objects (not untouched
+        #    pre-existing input segments, which remain in the file).
+        touched_keys = set(emitted_keys) | {ck for ck, _ in dropped_new_exact}
+        if newly_stripped_ids or touched_keys:
+            seen_new_key = set()
+            board_kept = []
+            for s in pcb_data.segments:
+                sid = id(s)
+                if sid in newly_stripped_ids:
+                    continue
+                if existing_segments is not None and sid in existing_ids:
+                    board_kept.append(s)
+                    continue
+                bk = _coincident_segment_key(
+                    s.net_id, s.layer, s.start_x, s.start_y, s.end_x, s.end_y)
+                bwf = float(s.width)
+                if bk is None or not math.isfinite(bwf) or bk not in touched_keys:
+                    board_kept.append(s)
+                    continue
+                bw = round(bwf, 6)
+                if _is_locked_or_graphic(s):
+                    board_kept.append(s)
+                    continue
+                if bk in emitted_keys:
+                    if abs(bw - emitted_keys[bk]) <= 1e-9 and bk not in seen_new_key:
+                        seen_new_key.add(bk)
+                        board_kept.append(s)
+                    continue
+                # Key had only dropped new candidates (existing copper already wider/equal)
+                if (bk, bw) in dropped_new_exact:
+                    continue
+                board_kept.append(s)
+            if len(board_kept) != len(pcb_data.segments):
+                pcb_data.segments[:] = board_kept
+                pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
     return kept, dropped
 
 
@@ -3715,7 +3818,7 @@ def _write_output(input_file: str, output_file: str, segments: List[Dict], vias:
     if removed_segments:
         from kicad_writer import remove_segments_from_content
         content, _nrs = remove_segments_from_content(
-            content, removed_segments, net_id_to_name=net_id_to_name)
+            content, removed_segments, net_id_to_name=net_id_to_name, match_width=True)
         if _nrs:
             print(f"  Stripped {_nrs} in-memory-removed input segment(s) from the output")
     if removed_vias:

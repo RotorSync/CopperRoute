@@ -86,6 +86,10 @@ REGISTRY = {
         CONSUMER_LIFTS, 'clones working_obstacles via clone_fresh() for each '
                         'branch/whole-net polish trial and hands the clone '
                         'directly to prepare_obstacles_inplace for lifting'),
+    ('py_router/single_ended_routing.py', '_route_net_with_obstacles_impl'): (
+        CONSUMER_LIFTS, 'clones the already-lifted single-net obstacles map '
+                        'via clone_fresh() for the #40 foreign thermal-spoke '
+                        'detour retry and routes only the same net_id'),
 
     # --- no copper is laid from this map ----------------------------------
     ('py_router/obstacle_map.py', 'build_base_obstacle_map'): (

@@ -4147,7 +4147,7 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
                               reverse_direction: bool = False,
                               bounds: Optional[Tuple[int, int, int, int]] = None,
                               sources_override: Optional[List[Tuple]] = None,
-                              targets_override: Optional[List[Tuple]] = None) -> Optional[dict]:
+                              targets_override: Optional[List[Tuple]] = None, _thermal_retry: bool = False) -> Optional[dict]:
     """Route a single net using pre-built obstacles (for incremental routing).
 
     Args:
@@ -4625,6 +4625,124 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
     new_vias = list(new_vias) + unblock_vias
     # #535 off-pad escape rung: the pad->via stub ships with its via.
     new_segments = list(new_segments) + unblock_segments
+
+    # GitHub #40: prevent a signal route's vias or inner-layer tracks from
+    # starving or isolating a foreign inner-layer thermal-relieved PTH pad
+    # (e.g. U45.49 or FH21.1). Inert when no inner thermal PTH pads exist or
+    # when the route touches no inner poured layer / via.
+    if (not _thermal_retry
+            and not config.plan_probe
+            and os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') != '0'
+            and (new_vias or any(getattr(sg, 'layer', None) not in ('F.Cu', 'B.Cu') for sg in new_segments))):
+        from plane_fragility import (
+            find_starved_foreign_thermals_by_route as _se_find_st,
+            hard_block_thermal_pad_collars as _se_hb_collars,
+            thermal_geom_frozen as _se_tgf,
+        )
+        # Evaluate both original and detour against the EXACT same baseline
+        # pcb_data (with this attempt's unblock copper uncommitted; Codex H7/M6).
+        _had_unblock = bool(unblock_vias or unblock_segments)
+        _has_uv_sizes = hasattr(pcb_data, '_unblock_via_sizes')
+        _orig_uv_sizes = (
+            dict(pcb_data._unblock_via_sizes)
+            if _has_uv_sizes and getattr(pcb_data, '_unblock_via_sizes', None) is not None
+            else None
+        )
+        if _had_unblock:
+            _uncommit_unblock_copper(pcb_data, unblock_vias, unblock_segments)
+            # Prune original unblock_vias' size registrations so an accepted detour
+            # never retains discarded via-size entries (Codex M6; restored on reject).
+            _uv_map = getattr(pcb_data, '_unblock_via_sizes', None)
+            if isinstance(_uv_map, dict) and unblock_vias:
+                for _uv in unblock_vias:
+                    _uv_map.pop(coord.to_grid(_uv.x, _uv.y), None)
+        _base_v_len = len(pcb_data.vias)
+        _base_s_len = len(pcb_data.segments)
+        _accepted_detour = False
+        try:
+            with _se_tgf(pcb_data):
+                _se_end = _se_find_st(pcb_data, new_segments, new_vias, {net_id}, check_isolated_islands=True)
+                if _se_end:
+                    def _se_dmg(el):
+                        return (
+                            sum(1 for e in el if e.get('after_spokes', 0) == 0),
+                            len(el),
+                            sum(max(0, e.get('before_spokes', 0) - e.get('after_spokes', 0)) for e in el),
+                        )
+                    _orig_rank = _se_dmg(_se_end)
+                    _lmap_se = {lyr: idx for idx, lyr in enumerate(config.layers)}
+                    _d_obs = obstacles.clone_fresh()
+                    # Preserve BGA ball column net exemption on detour clone (Codex M7)
+                    if (getattr(_d_obs, 'set_bga_ball_exempt_net', None) is not None
+                            and getattr(_d_obs, 'has_bga_ball_columns', lambda: False)()):
+                        _d_obs.set_bga_ball_exempt_net(int(net_id))
+                    _eff_w_se = max((float(sg.width or 0.0) for sg in new_segments), default=float(config.track_width))
+                    _se_hb_collars(_d_obs, _se_end, _lmap_se, coord, config, _eff_w_se)
+                    # If an offending via used a free-via override, clear free vias
+                    # on the detour clone and restore legitimate own-net free vias
+                    # outside the newly blocked collars (Codex M7).
+                    if (hasattr(_d_obs, 'is_free_via') and hasattr(_d_obs, 'clear_free_vias')
+                            and any(_d_obs.is_free_via(*coord.to_grid(v.x, v.y)) for v in new_vias)):
+                        _d_obs.clear_free_vias()
+                        if hasattr(_d_obs, 'add_free_via') and hasattr(_d_obs, 'is_via_blocked'):
+                            from kicad_parser import pad_is_plated_through as _se_is_pth
+                            for _op in (pcb_data.pads_by_net.get(net_id) or ()):
+                                if _se_is_pth(_op):
+                                    _ogx, _ogy = coord.to_grid(_op.global_x, _op.global_y)
+                                    if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                        _d_obs.add_free_via(_ogx, _ogy)
+                            for _ov in (pcb_data.vias or ()):
+                                if _ov.net_id == net_id:
+                                    _ogx, _ogy = coord.to_grid(_ov.x, _ov.y)
+                                    if not _d_obs.is_via_blocked(_ogx, _ogy):
+                                        _d_obs.add_free_via(_ogx, _ogy)
+                    _det = _route_net_with_obstacles_impl(
+                        pcb_data, net_id, config, _d_obs,
+                        attraction_path=attraction_path,
+                        reverse_direction=reverse_direction,
+                        bounds=bounds,
+                        sources_override=sources_override,
+                        targets_override=targets_override,
+                        _thermal_retry=True,
+                    )
+                    # Capture and temporarily uncommit any detour unblock copper
+                    # so _det is scored against the exact same baseline pcb_data.
+                    _det_extra_v = list(pcb_data.vias[_base_v_len:])
+                    _det_extra_s = list(pcb_data.segments[_base_s_len:])
+                    if _det_extra_v or _det_extra_s:
+                        _uncommit_unblock_copper(pcb_data, _det_extra_v, _det_extra_s)
+                    if _det and not _det.get('failed'):
+                        _det_end = _se_find_st(
+                            pcb_data, _det.get('new_segments') or (), _det.get('new_vias') or (),
+                            {net_id}, check_isolated_islands=True,
+                        )
+                        if _se_dmg(_det_end) < _orig_rank:
+                            if _det_extra_v:
+                                pcb_data.vias.extend(_det_extra_v)
+                            if _det_extra_s:
+                                pcb_data.segments.extend(_det_extra_s)
+                            if _det_extra_v or _det_extra_s:
+                                pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                            _det['iterations'] = total_iterations + int(_det.get('iterations', 0) or 0)
+                            _accepted_detour = True
+                            return _det
+        finally:
+            if not _accepted_detour:
+                # Roll back any stray detour copper (e.g. if an exception occurred)
+                _stray_v = list(pcb_data.vias[_base_v_len:])
+                _stray_s = list(pcb_data.segments[_base_s_len:])
+                if _stray_v or _stray_s:
+                    _uncommit_unblock_copper(pcb_data, _stray_v, _stray_s)
+                if _had_unblock:
+                    if unblock_vias:
+                        pcb_data.vias.extend(unblock_vias)
+                    if unblock_segments:
+                        pcb_data.segments.extend(unblock_segments)
+                    pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+                if _has_uv_sizes:
+                    pcb_data._unblock_via_sizes = _orig_uv_sizes
+                elif hasattr(pcb_data, '_unblock_via_sizes'):
+                    delattr(pcb_data, '_unblock_via_sizes')
 
     return {
         'new_segments': new_segments,

@@ -1575,6 +1575,7 @@ def widen_link_legs(route_points, used_width, pcb_data, net_id, config,
                         [_WLL_NS(start_x=a[0], start_y=a[1], end_x=b[0], end_y=b[1],
                                  width=_w, layer=_l, net_id=net_id)],
                         [], {net_id},
+                        check_isolated_islands=False,
                     ):
                         return False
                 return True
@@ -2406,6 +2407,148 @@ def _oracle_seg_key(net_id, layer, x1, y1, x2, y2, width):
     return (int(net_id), str(layer), lo, hi, round(float(width), 5))
 
 
+def _oracle_seg_endpoint_key(net_id, layer, x1, y1, x2, y2):
+    """Orientation-invariant 6-decimal endpoint key ignoring width (GitHub #49)."""
+    fx1, fy1, fx2, fy2 = float(x1), float(y1), float(x2), float(y2)
+    if not (math.isfinite(fx1) and math.isfinite(fy1)
+            and math.isfinite(fx2) and math.isfinite(fy2)):
+        return None
+    a = (round(fx1, 6), round(fy1, 6))
+    b = (round(fx2, 6), round(fy2, 6))
+    lo, hi = (a, b) if a <= b else (b, a)
+    return (int(net_id), str(layer), lo, hi)
+
+
+class _OracleSegDedup:
+    """Per-round width-ignoring endpoint deduplicator for oracle_reconnect (GitHub #49).
+
+    Prevents emitting coincident same-net/same-layer segments of different widths:
+    drops any candidate equal or narrower than an already-present segment at the
+    same endpoints, and when a wider candidate supersedes a narrower non-locked
+    segment, replaces the earlier new_sexprs entry (or schedules the narrower
+    segment for removal from board text). Tracks emitted_seg_ids across flushes
+    and rounds so superseding an earlier oracle-emitted segment removes it from
+    emitted_segments + board text without reporting it as a removed input segment.
+    """
+
+    def __init__(self, existing_segments, emitted_seg_ids=None, emitted_seg_counts=None):
+        self._emitted_seg_ids = emitted_seg_ids if emitted_seg_ids is not None else set()
+        # Value-keyed (ck, w_round6) counts survive parse_kicad_pcb reparses across rounds (Codex H3)
+        self._emitted_seg_counts = emitted_seg_counts if emitted_seg_counts is not None else {}
+        self.reset(existing_segments)
+
+    def reset(self, existing_segments):
+        from kicad_parser import is_immutable_copper as _is_imm
+        self._max_w = {}
+        self._existing_unlocked = {}
+        self._new_slot = {}  # key -> (sexpr_idx, seg_obj_or_None)
+        self.strip_existing = []      # pre-existing input segments to remove & report
+        self.strip_temp_only = []     # earlier-round oracle-emitted segments to strip from temp text only
+        self._strip_ids = set()
+        for _s in existing_segments:
+            ck = _oracle_seg_endpoint_key(
+                _s.net_id, _s.layer, _s.start_x, _s.start_y, _s.end_x, _s.end_y)
+            wf = float(_s.width)
+            if ck is None or not math.isfinite(wf):
+                continue
+            w = round(wf, 6)
+            if w > self._max_w.get(ck, -1.0):
+                self._max_w[ck] = w
+            if not (getattr(_s, 'locked', False) or getattr(_s, 'graphic', False) or _is_imm(_s)):
+                self._existing_unlocked.setdefault(ck, []).append((_s, w))
+
+    def try_emit(self, net_id, layer, x1, y1, x2, y2, width, sexpr,
+                 new_sexprs, pcb_data=None, emitted_segments=None, seg_obj=None) -> bool:
+        ck = _oracle_seg_endpoint_key(net_id, layer, x1, y1, x2, y2)
+        wf = float(width)
+        if ck is None or not math.isfinite(wf) or wf <= 0.0:
+            # Codex M11: never emit non-finite/non-positive segments
+            return False
+        w = round(wf, 6)
+        prev_w = self._max_w.get(ck, -1.0)
+        if prev_w >= 0.0 and w <= prev_w + 1e-9:
+            return False
+        # Strictly wider than any previously seen segment at these endpoints:
+        # replace earlier new_sexprs entry in place if present, and schedule any
+        # narrower non-locked board segments for removal.
+        _mutated_board = False
+        if ck in self._new_slot:
+            old_idx, old_obj = self._new_slot[ck]
+            if 0 <= old_idx < len(new_sexprs):
+                new_sexprs[old_idx] = sexpr
+            else:
+                old_idx = len(new_sexprs)
+                new_sexprs.append(sexpr)
+            if old_obj is not None:
+                self._emitted_seg_ids.discard(id(old_obj))
+                _old_vk = (ck, round(float(old_obj.width), 6))
+                if self._emitted_seg_counts.get(_old_vk, 0) > 0:
+                    self._emitted_seg_counts[_old_vk] -= 1
+                if pcb_data is not None:
+                    _prev_n = len(pcb_data.segments)
+                    pcb_data.segments[:] = [x for x in pcb_data.segments if x is not old_obj]
+                    if len(pcb_data.segments) != _prev_n:
+                        _mutated_board = True
+                if emitted_segments is not None:
+                    emitted_segments[:] = [x for x in emitted_segments if x is not old_obj]
+            self._new_slot[ck] = (old_idx, seg_obj)
+        else:
+            slot_idx = len(new_sexprs)
+            new_sexprs.append(sexpr)
+            self._new_slot[ck] = (slot_idx, seg_obj)
+        if seg_obj is not None:
+            self._emitted_seg_ids.add(id(seg_obj))
+        _new_vk = (ck, w)
+        self._emitted_seg_counts[_new_vk] = self._emitted_seg_counts.get(_new_vk, 0) + 1
+        if ck in self._existing_unlocked:
+            rem_ids = set()
+            rem_emitted_ids = set()
+            rem_emitted_vkeys = []
+            for ex_s, ex_w in self._existing_unlocked[ck]:
+                _eid = id(ex_s)
+                _evk = (ck, ex_w)
+                if ex_w < w - 1e-9 and _eid not in self._strip_ids:
+                    self._strip_ids.add(_eid)
+                    rem_ids.add(_eid)
+                    if _eid in self._emitted_seg_ids:
+                        self.strip_temp_only.append(ex_s)
+                        self._emitted_seg_ids.discard(_eid)
+                        if self._emitted_seg_counts.get(_evk, 0) > 0:
+                            self._emitted_seg_counts[_evk] -= 1
+                        rem_emitted_ids.add(_eid)
+                    elif self._emitted_seg_counts.get(_evk, 0) > 0:
+                        # Reparsed segment from an earlier oracle round (Codex H3)
+                        self.strip_temp_only.append(ex_s)
+                        self._emitted_seg_counts[_evk] -= 1
+                        rem_emitted_vkeys.append(_evk)
+                    else:
+                        self.strip_existing.append(ex_s)
+            if rem_ids and pcb_data is not None:
+                _prev_n = len(pcb_data.segments)
+                pcb_data.segments[:] = [x for x in pcb_data.segments if id(x) not in rem_ids]
+                if len(pcb_data.segments) != _prev_n:
+                    _mutated_board = True
+            if emitted_segments is not None:
+                if rem_emitted_ids:
+                    emitted_segments[:] = [x for x in emitted_segments if id(x) not in rem_emitted_ids]
+                for _rvk in rem_emitted_vkeys:
+                    for _ri in range(len(emitted_segments) - 1, -1, -1):
+                        _es = emitted_segments[_ri]
+                        _eck = _oracle_seg_endpoint_key(
+                            _es.net_id, _es.layer, _es.start_x, _es.start_y, _es.end_x, _es.end_y)
+                        if (_eck, round(float(_es.width), 6)) == _rvk:
+                            emitted_segments.pop(_ri)
+                            break
+            self._existing_unlocked[ck] = [
+                (ex_s, ex_w) for ex_s, ex_w in self._existing_unlocked[ck]
+                if id(ex_s) not in rem_ids
+            ]
+        if _mutated_board and pcb_data is not None:
+            pcb_data._copper_epoch = getattr(pcb_data, '_copper_epoch', 0) + 1
+        self._max_w[ck] = w
+        return True
+
+
 def oracle_reconnect(board_file: str, net_names, config,
                      track_via_clearance: float,
                      hole_to_hole_clearance: float,
@@ -2581,7 +2724,9 @@ def oracle_reconnect(board_file: str, net_names, config,
     # cancel): `remaining` may then be a STALE count from a previous round,
     # so remaining_links must report None ("unknown"), never [] ("none").
     _links_unavailable = False
-    emitted_segments = []  # parser objects, for callers that apply results
+    emitted_segments = []
+    _emitted_seg_ids = set()
+    _emitted_seg_counts = {}  # parser objects, for callers that apply results
     emitted_vias = []      # to a live board instead of reading the file
     # Stranded-fragment deletions (#508 findings 4+15): copper deleted from
     # pcb_data/the file that a live-board caller (planes_gui) must ALSO
@@ -2840,11 +2985,7 @@ def oracle_reconnect(board_file: str, net_names, config,
         # sites state the decision instead of relying on a default.
         _new_via_attrs = None
         new_sexprs = []
-        _seen_seg_keys = {
-            _oracle_seg_key(_s.net_id, _s.layer, _s.start_x, _s.start_y,
-                            _s.end_x, _s.end_y, _s.width)
-            for _s in pcb_data.segments
-        }
+        _seg_dedup = _OracleSegDedup(pcb_data.segments, emitted_seg_ids=_emitted_seg_ids, emitted_seg_counts=_emitted_seg_counts)
         content_dirty = False
         progress = False
 
@@ -3171,15 +3312,17 @@ def oracle_reconnect(board_file: str, net_names, config,
                                         site='oracle rescue')
                     _n_e2_new = 0
                     for _s in _e2segs:
-                        _sk = _oracle_seg_key(net_id, _s.layer, _s.start_x, _s.start_y,
-                                              _s.end_x, _s.end_y, _s.width)
-                        if _sk in _seen_seg_keys:
-                            continue
-                        _seen_seg_keys.add(_sk)
-                        new_sexprs.append(generate_segment_sexpr(
+                        _sexpr = generate_segment_sexpr(
                             (_s.start_x, _s.start_y), (_s.end_x, _s.end_y),
                             _s.width, _s.layer, net_id,
-                            net_name if v10 else None))
+                            net_name if v10 else None)
+                        if not _seg_dedup.try_emit(
+                            net_id, _s.layer, _s.start_x, _s.start_y,
+                            _s.end_x, _s.end_y, _s.width, _sexpr,
+                            new_sexprs, pcb_data=pcb_data,
+                            emitted_segments=emitted_segments, seg_obj=_s,
+                        ):
+                            continue
                         pcb_data.segments.append(_s)
                         emitted_segments.append(_s)
                         _n_e2_new += 1
@@ -3673,15 +3816,17 @@ def oracle_reconnect(board_file: str, net_names, config,
                                         site='oracle rescue')
                     _n_e1_new = 0
                     for _s in _esegs:
-                        _sk = _oracle_seg_key(net_id, _s.layer, _s.start_x, _s.start_y,
-                                              _s.end_x, _s.end_y, _s.width)
-                        if _sk in _seen_seg_keys:
-                            continue
-                        _seen_seg_keys.add(_sk)
-                        new_sexprs.append(generate_segment_sexpr(
+                        _sexpr = generate_segment_sexpr(
                             (_s.start_x, _s.start_y), (_s.end_x, _s.end_y),
                             _s.width, _s.layer, net_id,
-                            net_name if v10 else None))
+                            net_name if v10 else None)
+                        if not _seg_dedup.try_emit(
+                            net_id, _s.layer, _s.start_x, _s.start_y,
+                            _s.end_x, _s.end_y, _s.width, _sexpr,
+                            new_sexprs, pcb_data=pcb_data,
+                            emitted_segments=emitted_segments, seg_obj=_s,
+                        ):
+                            continue
                         pcb_data.segments.append(_s)
                         emitted_segments.append(_s)
                         _n_e1_new += 1
@@ -3751,11 +3896,27 @@ def oracle_reconnect(board_file: str, net_names, config,
                     _dv_ids = {id(x) for x in _dvias}
                     pcb_data.segments[:] = [s for s in pcb_data.segments
                                             if id(s) not in _ds_ids]
-                    _seen_seg_keys = {
-                        _oracle_seg_key(_s.net_id, _s.layer, _s.start_x, _s.start_y,
-                                        _s.end_x, _s.end_y, _s.width)
-                        for _s in pcb_data.segments
-                    }
+                    if _seg_dedup.strip_existing or _seg_dedup.strip_temp_only:
+                        _mid_net_map = {_nid: _n.name for _nid, _n in pcb_data.nets.items()} if v10 else None
+                        if _seg_dedup.strip_existing:
+                            _mid_unmatched = []
+                            content, _mid_n = remove_segments_from_content(
+                                content, _seg_dedup.strip_existing,
+                                net_id_to_name=_mid_net_map,
+                                unmatched_out=_mid_unmatched, match_width=True)
+                            if _mid_n:
+                                _mid_unm_ids = {id(x) for x in _mid_unmatched}
+                                removed_board_segments.extend(
+                                    x for x in _seg_dedup.strip_existing if id(x) not in _mid_unm_ids
+                                )
+                                content_dirty = True
+                        if _seg_dedup.strip_temp_only:
+                            content, _mid_nt = remove_segments_from_content(
+                                content, _seg_dedup.strip_temp_only,
+                                net_id_to_name=_mid_net_map, match_width=True)
+                            if _mid_nt:
+                                content_dirty = True
+                    _seg_dedup.reset(pcb_data.segments)
                     pcb_data.vias[:] = [v for v in pcb_data.vias
                                         if id(v) not in _dv_ids]
                     # Mirror the deletion into the RESULT emit lists too --
@@ -3923,28 +4084,34 @@ def oracle_reconnect(board_file: str, net_names, config,
             # #1169: wide where the net's own width fits, narrow at the pinch.
             _legs = widen_link_legs(route_points, used_width, pcb_data,
                                     net_id, config)
-            _emitted_legs = []
             for x1, y1, x2, y2, l1, _lw in _legs:
-                _sk = _oracle_seg_key(net_id, l1, x1, y1, x2, y2, _lw)
-                if _sk in _seen_seg_keys:
-                    continue
-                _seen_seg_keys.add(_sk)
-                _emitted_legs.append((x1, y1, x2, y2, l1, _lw))
-                new_sexprs.append(generate_segment_sexpr(
+                _sobj = _Seg(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                             width=_lw, layer=l1, net_id=net_id)
+                _sexpr = generate_segment_sexpr(
                     (x1, y1), (x2, y2), _lw, l1, net_id,
-                    net_name if v10 else None))
+                    net_name if v10 else None)
+                if not _seg_dedup.try_emit(
+                    net_id, l1, x1, y1, x2, y2, _lw, _sexpr,
+                    new_sexprs, pcb_data=pcb_data,
+                    emitted_segments=emitted_segments, seg_obj=_sobj,
+                ):
+                    continue
+                pcb_data.segments.append(_sobj)
+                emitted_segments.append(_sobj)
                 n_segs += 1
             for (p1, p2, _l) in _extra_conn:
-                _sk = _oracle_seg_key(net_id, _l, p1[0], p1[1], p2[0], p2[1], used_width)
-                if _sk in _seen_seg_keys:
-                    continue
-                _seen_seg_keys.add(_sk)
-                new_sexprs.append(generate_segment_sexpr(
-                    p1, p2, used_width, _l, net_id,
-                    net_name if v10 else None))
                 _cobj = _Seg(start_x=p1[0], start_y=p1[1],
                              end_x=p2[0], end_y=p2[1],
                              width=used_width, layer=_l, net_id=net_id)
+                _sexpr = generate_segment_sexpr(
+                    p1, p2, used_width, _l, net_id,
+                    net_name if v10 else None)
+                if not _seg_dedup.try_emit(
+                    net_id, _l, p1[0], p1[1], p2[0], p2[1], used_width, _sexpr,
+                    new_sexprs, pcb_data=pcb_data,
+                    emitted_segments=emitted_segments, seg_obj=_cobj,
+                ):
+                    continue
                 pcb_data.segments.append(_cobj)
                 emitted_segments.append(_cobj)
                 n_segs += 1
@@ -3969,11 +4136,7 @@ def oracle_reconnect(board_file: str, net_names, config,
             # this round rebuild their obstacle maps from pcb_data, so the
             # copper just routed must exist there -- two different-net links
             # squeezing through one congested pocket otherwise cross.
-            for x1, y1, x2, y2, l1, _lw in _emitted_legs:
-                _sobj = _Seg(start_x=x1, start_y=y1, end_x=x2, end_y=y2,
-                             width=_lw, layer=l1, net_id=net_id)
-                pcb_data.segments.append(_sobj)
-                emitted_segments.append(_sobj)
+            # (_legs objects appended inline above with _seg_dedup tracking)
             for vx, vy in via_positions:
                 _vobj = _Via(x=vx, y=vy, size=used_via_size,
                              drill=used_via_drill,
@@ -4011,6 +4174,27 @@ def oracle_reconnect(board_file: str, net_names, config,
             else:
                 failed += 1
 
+        if _seg_dedup.strip_existing or _seg_dedup.strip_temp_only:
+            from kicad_writer import remove_segments_from_content as _rm_segs_dedup
+            _end_net_map = {_nid: _n.name for _nid, _n in pcb_data.nets.items()} if v10 else None
+            if _seg_dedup.strip_existing:
+                _end_unmatched = []
+                content, _n_strip_dup = _rm_segs_dedup(
+                    content, _seg_dedup.strip_existing,
+                    net_id_to_name=_end_net_map,
+                    unmatched_out=_end_unmatched, match_width=True)
+                if _n_strip_dup:
+                    content_dirty = True
+                    _end_unm_ids = {id(x) for x in _end_unmatched}
+                    removed_board_segments.extend(
+                        x for x in _seg_dedup.strip_existing if id(x) not in _end_unm_ids
+                    )
+            if _seg_dedup.strip_temp_only:
+                content, _n_strip_tmp = _rm_segs_dedup(
+                    content, _seg_dedup.strip_temp_only,
+                    net_id_to_name=_end_net_map, match_width=True)
+                if _n_strip_tmp:
+                    content_dirty = True
         _note_net_names(pcb_data)   # #1133: this round's ids, by name
         if new_sexprs or content_dirty:
             if new_sexprs:

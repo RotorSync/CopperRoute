@@ -1367,29 +1367,79 @@ def run_kicad_oracle_on_live_board(board, net_names, *, clearance,
         _orc_rm = ((orc.get('removed_segments') or [])
                    + (orc.get('removed_vias') or []))
         if _orc_rm:
-            _rm_keys = set()
+            from collections import Counter as _OrcRmCounter
+
+            def _orc_item_uuid(_it):
+                _u = getattr(_it, 'm_Uuid', None)
+                if _u is not None and hasattr(_u, 'AsString'):
+                    try:
+                        return str(_u.AsString() or '')
+                    except Exception:
+                        pass
+                return ''
+
+            def _orc_seg_canon(x1, y1, x2, y2, lyr, net_id, w):
+                a = (round(float(x1), 3), round(float(y1), 3))
+                b = (round(float(x2), 3), round(float(y2), 3))
+                lo, hi = (a, b) if a <= b else (b, a)
+                rw = round(float(w), 4) if w is not None else None
+                return ('seg', str(lyr or ''), rw, lo, hi, int(net_id))
+
+            _rm_uuids = {}
+            _rm_counts = _OrcRmCounter()
+            _rm_locked = {}
             for s in _orc_rm:
+                _su = getattr(s, 'uuid', '') or ''
+                _slk = bool(getattr(s, 'locked', False))
+                if _su:
+                    _rm_uuids[_su] = _slk
+                    continue
                 if hasattr(s, 'start_x'):
-                    _rm_keys.add((round(s.start_x, 3), round(s.start_y, 3),
-                                  round(s.end_x, 3), round(s.end_y, 3),
-                                  s.net_id))
+                    _k = _orc_seg_canon(
+                        s.start_x, s.start_y, s.end_x, s.end_y,
+                        getattr(s, 'layer', ''), s.net_id, getattr(s, 'width', None),
+                    )
                 else:
-                    _rm_keys.add((round(s.x, 3), round(s.y, 3), s.net_id))
+                    _k = ('via', round(float(s.x), 3), round(float(s.y), 3), int(s.net_id))
+                _rm_counts[_k] += 1
+                if _slk:
+                    _rm_locked[_k] = True
             _n_orc_rm = 0
             for item in list(board.GetTracks()):
+                _it_locked = bool(item.IsLocked()) if hasattr(item, 'IsLocked') else False
+                _it_u = _orc_item_uuid(item)
+                if _it_u and _it_u in _rm_uuids:
+                    _ulk = _rm_uuids[_it_u]
+                    if not _it_locked or _ulk:
+                        _rm_uuids.pop(_it_u, None)
+                        board.RemoveNative(item)
+                        _n_orc_rm += 1
+                    continue
+                if not _rm_counts:
+                    continue
                 if item.Type() == pcbnew.PCB_VIA_T:
-                    k = (round(pcbnew.ToMM(item.GetPosition().x), 3),
-                         round(pcbnew.ToMM(item.GetPosition().y), 3),
-                         item.GetNetCode())
+                    _k = ('via',
+                          round(pcbnew.ToMM(item.GetPosition().x), 3),
+                          round(pcbnew.ToMM(item.GetPosition().y), 3),
+                          int(item.GetNetCode()))
+                    _k_any_w = None
                 else:
-                    k = (round(pcbnew.ToMM(item.GetStart().x), 3),
-                         round(pcbnew.ToMM(item.GetStart().y), 3),
-                         round(pcbnew.ToMM(item.GetEnd().x), 3),
-                         round(pcbnew.ToMM(item.GetEnd().y), 3),
-                         item.GetNetCode())
-                    if k not in _rm_keys:
-                        k = (k[2], k[3], k[0], k[1], k[4])
-                if k in _rm_keys:
+                    _lyr_name = (board.GetLayerName(item.GetLayer())
+                                 if hasattr(board, 'GetLayerName') and hasattr(item, 'GetLayer') else '')
+                    _w_mm = pcbnew.ToMM(item.GetWidth()) if hasattr(item, 'GetWidth') else None
+                    _k = _orc_seg_canon(
+                        pcbnew.ToMM(item.GetStart().x), pcbnew.ToMM(item.GetStart().y),
+                        pcbnew.ToMM(item.GetEnd().x), pcbnew.ToMM(item.GetEnd().y),
+                        _lyr_name, item.GetNetCode(), _w_mm,
+                    )
+                    _k_any_w = ('seg', _k[1], None, _k[3], _k[4], _k[5])
+                _hit = _k if _rm_counts.get(_k, 0) > 0 else (
+                    _k_any_w if (_k_any_w is not None and _rm_counts.get(_k_any_w, 0) > 0) else None
+                )
+                if _hit is not None:
+                    if _it_locked and not _rm_locked.get(_hit, False):
+                        continue
+                    _rm_counts[_hit] -= 1
                     board.RemoveNative(item)
                     _n_orc_rm += 1
             if _n_orc_rm:

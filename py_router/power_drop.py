@@ -75,7 +75,7 @@ def via_barrel_area_mm2(drill_mm: float, plating_mm: float) -> float:
 
 
 def _unescape_kicad_str(s: str) -> str:
-    """Decode KiCad s-expr quoted string escapes (`\"` -> `"`, `\\` -> `\`)."""
+    r"""Decode KiCad s-expr quoted string escapes (`\"` -> `"`, `\\` -> `\`)."""
     import re
     return re.sub(r'\\(.)', r'\1', s)
 

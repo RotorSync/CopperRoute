@@ -151,11 +151,29 @@ def find_via_position(
     # preferred exists anywhere.
     _inpad_fallback = None
 
+    # Skip radius: 2x via-size in grid units (applied consistently to in-pad
+    # and spiral sites so retrying a rejected via-in-pad position moves off it;
+    # GitHub #46 / Codex M4).
+    skip_radius_sq = 0
+    if failed_route_positions is not None and config:
+        skip_radius = coord.to_grid_dist(config.via_size * 2)
+        skip_radius_sq = skip_radius * skip_radius
+
+    def _is_failed_pos(_gx, _gy):
+        if not failed_route_positions:
+            return False
+        for _fgx, _fgy in failed_route_positions:
+            _dx = _gx - _fgx
+            _dy = _gy - _fgy
+            if _dx * _dx + _dy * _dy <= skip_radius_sq:
+                return True
+        return False
+
     def _pref_ok(_x, _y):
         return position_preference is None or position_preference(_x, _y)
 
     # Try pad center first - if not blocked, use it (no routing needed)
-    if not obstacles.is_via_blocked(pad_gx, pad_gy):
+    if not obstacles.is_via_blocked(pad_gx, pad_gy) and not _is_failed_pos(pad_gx, pad_gy):
         if position_filter is None or position_filter(pad.global_x, pad.global_y):
             if _pref_ok(pad.global_x, pad.global_y):
                 return (pad.global_x, pad.global_y)
@@ -201,7 +219,7 @@ def find_via_position(
                 bx = gx * _step_ip
                 for dy in dys:
                     gy = pad_gy + dy
-                    if obstacles.is_via_blocked(gx, gy):
+                    if obstacles.is_via_blocked(gx, gy) or _is_failed_pos(gx, gy):
                         continue
                     by = gy * _step_ip
                     if _rotated and not point_in_pad_rect(bx, by, pad):
@@ -216,11 +234,7 @@ def find_via_position(
     # Spiral search outward
     max_radius_grid = coord.to_grid_dist(max_search_radius)
 
-    # Skip radius: 2x via-size in grid units
-    skip_radius_sq = 0
-    if failed_route_positions is not None and config:
-        skip_radius = coord.to_grid_dist(config.via_size * 2)
-        skip_radius_sq = skip_radius * skip_radius
+    # (skip_radius_sq precomputed above before in-pad checks)
 
     # Precompute pending pad exclusion zones (rectangular, in grid coordinates)
     # Each zone ensures a route can still reach the pad from any direction

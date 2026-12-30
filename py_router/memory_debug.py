@@ -162,6 +162,8 @@ PCB_HEAVY_MAP_CACHE_KEYS = (
 )
 
 PCB_EPHEMERAL_CACHE_KEYS = (
+    '_thermal_copper_spatial_index_cache',
+    '_thermal_pad_spoke_index_cache',
     '_tap_map_cache',
     '_tap_bi_elem_memo',
     '_tap_spatial_index_cache',

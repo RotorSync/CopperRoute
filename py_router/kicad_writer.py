@@ -1593,7 +1593,8 @@ def assert_balanced_sexpr(text: str, label: str = 'board'):
 
 def remove_segments_from_content(content: str, segments: List,
                                  net_id_to_name: Dict = None,
-                                 unmatched_out: List = None) -> Tuple[str, int]:
+                                 unmatched_out: List = None,
+                                 match_width: bool = False) -> Tuple[str, int]:
     """Delete whole ``(segment ...)`` blocks matching the given segments.
 
     Used by the dead-end sweep (issue #84) to strip original input-file copper
@@ -1608,9 +1609,10 @@ def remove_segments_from_content(content: str, segments: List,
     if not segments:
         return content, 0
 
-    _has_locked_text = ('(locked' in content) or ('locked yes' in content)
+    _has_locked_text = 'locked' in content
     _has_target_uuid = any(bool(getattr(_s, 'uuid', '')) for _s in segments)
-    if _rust_strip_segments_fast is not None and not _has_locked_text and not _has_target_uuid:
+    if (_rust_strip_segments_fast is not None
+            and not _has_locked_text and not _has_target_uuid and not match_width):
         _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
                  if net_id_to_name else None)
         _targets = []
@@ -1666,7 +1668,7 @@ def remove_segments_from_content(content: str, segments: List,
     end_re = re.compile(r'\(end\s+([\d.-]+)\s+([\d.-]+)\)')
     width_re = re.compile(r'\(width\s+([\d.-]+)\)')
     uuid_re = re.compile(r'\((?:uuid|tstamp)\s+"?([^"\s)]+)"?\)')
-    locked_re = re.compile(r'\(locked(?:\s+yes)?\)')
+    locked_re = re.compile(r'\(locked(?:\s+(?:yes|true))?\s*\)|(?<=\s)locked(?=[\s)])')
     # Singular, or KiCad 9's mask-exposed (layers "F.Cu" "F.Mask"), which the
     # parser models on its copper layer (#1158) -- so the strip must find it.
     layer_re = re.compile(r'\(layer\s+"?([^")]+)"?\)|\(layers\s+"([^"]+\.Cu)"')
@@ -1743,6 +1745,9 @@ def remove_segments_from_content(content: str, segments: List,
                 for idx_c, cs in enumerate(cand_list):
                     if blk_locked and not getattr(cs, 'locked', False):
                         continue
+                    _csu0 = getattr(cs, 'uuid', '') or ''
+                    if blk_uuid and _csu0 and blk_uuid != _csu0:
+                        continue
                     _csw = getattr(cs, 'width', None)
                     if blk_w is not None and _csw is not None and abs(round(float(_csw), 4) - blk_w) <= 1e-4:
                         chosen = idx_c
@@ -1750,6 +1755,12 @@ def remove_segments_from_content(content: str, segments: List,
                 if chosen is None:
                     for idx_c, cs in enumerate(cand_list):
                         if blk_locked and not getattr(cs, 'locked', False):
+                            continue
+                        _csu0 = getattr(cs, 'uuid', '') or ''
+                        if blk_uuid and _csu0 and blk_uuid != _csu0:
+                            continue
+                        _csw = getattr(cs, 'width', None)
+                        if blk_w is not None and _csw is not None:
                             continue
                         chosen = idx_c
                         break

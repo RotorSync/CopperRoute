@@ -506,7 +506,7 @@ def write_plane_output(
     if removed_segments:
         from kicad_writer import remove_segments_from_content
         content, _nrs = remove_segments_from_content(
-            content, removed_segments, net_id_to_name=net_id_to_name)
+            content, removed_segments, net_id_to_name=net_id_to_name, match_width=True)
         if _nrs:
             print(f"  Stripped {_nrs} in-memory-removed input segment(s) "
                   f"from the output")
