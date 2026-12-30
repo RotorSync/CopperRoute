@@ -298,19 +298,76 @@ def find_via_position(
                 _direct_source_cells = [(gx, gy, 0) for gx, gy in _oc_arr.tolist()]
             elif position_filter is not None:
                 via_bin = _cand_bin if _raw_n > 4000 else 0
-                seen_bins = set()
                 _step = coord.grid_step
-                for gx, gy in _oc_arr.tolist():
-                    fx, fy = gx * _step, gy * _step
-                    if not position_filter(fx, fy):
-                        continue
-                    if via_bin:
-                        bin_key = (gx // via_bin, gy // via_bin)
-                        if bin_key in seen_bins:
+                _pf_batch = getattr(position_filter, '_batch_mask', None)
+                _zmask = None
+                _fxs = _fys = None
+                if _pf_batch is not None and len(_oc_arr) >= 16:
+                    try:
+                        _fxs = _oc_arr[:, 0].astype(np.float64) * _step
+                        _fys = _oc_arr[:, 1].astype(np.float64) * _step
+                        _cand_mask = _pf_batch(_fxs, _fys)
+                        if (isinstance(_cand_mask, np.ndarray)
+                                and _cand_mask.dtype == np.bool_
+                                and _cand_mask.shape == (len(_oc_arr),)):
+                            _zmask = _cand_mask
+                    except Exception:
+                        _zmask = None
+                if _zmask is not None:
+                    _kept = _oc_arr[_zmask]
+                    if len(_kept):
+                        _i32_safe = (
+                            -2147483648 <= pad_gx - max_radius_grid
+                            and pad_gx + max_radius_grid <= 2147483647
+                            and -2147483648 <= pad_gy - max_radius_grid
+                            and pad_gy + max_radius_grid <= 2147483647
+                        )
+                        if (via_bin == 0
+                                and position_preference is None
+                                and routing_obstacles is not None
+                                and config is not None
+                                and _inpad_fallback is None
+                                and _i32_safe):
+                            _direct_source_cells = [(gx, gy, 0) for gx, gy in _kept.tolist()]
+                        elif via_bin:
+                            seen_bins = set()
+                            for gx, gy in _kept.tolist():
+                                bin_key = (gx // via_bin, gy // via_bin)
+                                if bin_key in seen_bins:
+                                    continue
+                                seen_bins.add(bin_key)
+                                dx, dy = gx - pad_gx, gy - pad_gy
+                                valid_positions.append((dx * dx + dy * dy, (gx * _step, gy * _step), gx, gy))
+                        elif _i32_safe and abs(pad_gx) < (1 << 30) and abs(pad_gy) < (1 << 30) and max_radius_grid < (1 << 30):
+                            _sgx = _kept[:, 0].astype(np.int64)
+                            _sgy = _kept[:, 1].astype(np.int64)
+                            _dsq = (_sgx - pad_gx) ** 2 + (_sgy - pad_gy) ** 2
+                            _kfx = _fxs[_zmask]
+                            _kfy = _fys[_zmask]
+                            valid_positions.extend(
+                                (int(d), (float(x), float(y)), int(g), int(h))
+                                for d, x, y, g, h in zip(
+                                    _dsq.tolist(), _kfx.tolist(), _kfy.tolist(),
+                                    _sgx.tolist(), _sgy.tolist(),
+                                )
+                            )
+                        else:
+                            for gx, gy in _kept.tolist():
+                                dx, dy = gx - pad_gx, gy - pad_gy
+                                valid_positions.append((dx * dx + dy * dy, (gx * _step, gy * _step), gx, gy))
+                else:
+                    seen_bins = set()
+                    for gx, gy in _oc_arr.tolist():
+                        fx, fy = gx * _step, gy * _step
+                        if not position_filter(fx, fy):
                             continue
-                        seen_bins.add(bin_key)
-                    dx, dy = gx - pad_gx, gy - pad_gy
-                    valid_positions.append((dx * dx + dy * dy, (fx, fy), gx, gy))
+                        if via_bin:
+                            bin_key = (gx // via_bin, gy // via_bin)
+                            if bin_key in seen_bins:
+                                continue
+                            seen_bins.add(bin_key)
+                        dx, dy = gx - pad_gx, gy - pad_gy
+                        valid_positions.append((dx * dx + dy * dy, (fx, fy), gx, gy))
             else:
                 _sgx = _oc_arr[:, 0].astype(np.int64)
                 _sgy = _oc_arr[:, 1].astype(np.int64)

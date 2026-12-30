@@ -1444,6 +1444,10 @@ class SharedViaMaps:
 
     _REUSE_THRESHOLD = 3
     _MAX_MAPS = 6
+    # Grids exceeding 8M cells (e.g. 0.05mm fine escalation on 250x175mm = 17.5M cells)
+    # are >1,000x larger than a per-pad local window (~14k cells, <1ms via spatial index);
+    # skip whole-board builds to avoid 100+ MB RSS spikes and Belady LRU thrashing (Wave 77).
+    _MAX_WHOLE_BOARD_CELLS = 8_000_000.0
 
     def __init__(self, pcb_data: PCBData, exclude_net_id: int):
         self.pcb_data = pcb_data
@@ -1454,6 +1458,9 @@ class SharedViaMaps:
         self._tick = 0
         self._seg_count = len(pcb_data.segments)
         self._via_count = len(pcb_data.vias)
+        self._hard_corridor = (
+            os.environ.get('KICAD_PLANE_RIP_SOFTBLOCK', '').strip().lower() == 'hard'
+        )
 
     @staticmethod
     def _key(config: GridRouteConfig, same_net_pad_clearance: float) -> Tuple:
@@ -1465,9 +1472,14 @@ class SharedViaMaps:
               if getattr(config, 'track_clearances', None) else ())
         ncf = getattr(config, 'net_clearance_floor', None)
         hc = getattr(config, 'hole_clearance', None)
+        if same_net_pad_clearance is None or same_net_pad_clearance < 0:
+            _cfg_snpc = getattr(config, 'same_net_pad_clearance', -1.0)
+            eff_snpc = -1.0 if _cfg_snpc is None else float(_cfg_snpc)
+        else:
+            eff_snpc = float(same_net_pad_clearance)
         return (config.grid_step, config.clearance, config.via_size,
                 config.via_drill, config.hole_to_hole_clearance,
-                config.board_edge_clearance, same_net_pad_clearance,
+                config.board_edge_clearance, eff_snpc,
                 lc, nc, tc, ncf, hc)
 
     def get(self, config: GridRouteConfig, same_net_pad_clearance: float = -1.0):
@@ -1476,8 +1488,13 @@ class SharedViaMaps:
         if (len(self.pcb_data.segments) != self._seg_count or
                 len(self.pcb_data.vias) != self._via_count):
             # Copper changed without a notify -- cached maps are stale. Drop
-            # them all rather than risk querying a wrong map.
+            # them all rather than risk querying a wrong map, and clamp historical
+            # LFU counts to _REUSE_THRESHOLD so prior hot keys cannot starve new
+            # configs while still permitting immediate rebuild (Codex L1).
             self._maps.clear()
+            for _uk in list(self._use_counts.keys()):
+                if self._use_counts[_uk] > self._REUSE_THRESHOLD:
+                    self._use_counts[_uk] = self._REUSE_THRESHOLD
             self.resync()
         self._tick += 1
         key = self._key(config, same_net_pad_clearance)
@@ -1485,23 +1502,45 @@ class SharedViaMaps:
         entry = self._maps.get(key)
         if entry is not None:
             entry[3] = self._tick
+            self._use_counts[key] = self._use_counts.get(key, 0) + 1
             m_hit = entry[2]
             if eff_max <= 0:
                 self._maps.clear()
             else:
                 while len(self._maps) > eff_max:
-                    lru = min((k for k in self._maps if k != key), key=lambda k: self._maps[k][3])
+                    lru = min(
+                        (k for k in self._maps if k != key),
+                        key=lambda k: (self._use_counts.get(k, 0), self._maps[k][3]),
+                    )
                     del self._maps[lru]
             return m_hit
         n = self._use_counts.get(key, 0) + 1
         self._use_counts[key] = n
         if n < self._REUSE_THRESHOLD:
             return None
+        if (not self._hard_corridor
+                and self._board_grid_cells(config) > self._MAX_WHOLE_BOARD_CELLS):
+            return None
         if eff_max <= 0:
             self._maps.clear()
         else:
+            # Wave 77 LFU anti-thrash admission: when the cache is full, only
+            # evict the coldest resident if the incoming key is strictly hotter
+            # (prevents N > eff_max escalation rungs from Belady-thrashing
+            # whole-board maps on every failing pad; disabled in hard corridor mode
+            # where resident maps carry intentional ripped-copper reservations, Codex M5).
+            if not self._hard_corridor and len(self._maps) >= eff_max:
+                coldest = min(
+                    self._maps,
+                    key=lambda k: (self._use_counts.get(k, 0), self._maps[k][3]),
+                )
+                if n <= self._use_counts.get(coldest, 0):
+                    return None
             while len(self._maps) >= eff_max:
-                lru = min(self._maps, key=lambda k: self._maps[k][3])
+                lru = min(
+                    self._maps,
+                    key=lambda k: (self._use_counts.get(k, 0), self._maps[k][3]),
+                )
                 del self._maps[lru]
         m = build_via_obstacle_map(self.pcb_data, config, self.exclude_net_id,
                                    verbose=False,
@@ -1510,8 +1549,7 @@ class SharedViaMaps:
             self._maps[key] = [config, same_net_pad_clearance, m, self._tick]
         return m
 
-    def _effective_max_maps(self, config: GridRouteConfig) -> int:
-        """Cap whole-board SharedViaMaps to 2 on >2M-cell grids (GitHub #45)."""
+    def _board_grid_cells(self, config: GridRouteConfig) -> float:
         bb = getattr(getattr(self.pcb_data, 'board_info', None), 'board_bounds', None)
         if bb and len(bb) >= 4:
             try:
@@ -1519,10 +1557,15 @@ class SharedViaMaps:
                 dx = abs(float(bb[2]) - float(bb[0]))
                 dy = abs(float(bb[3]) - float(bb[1]))
                 if gs > 0.0 and math.isfinite(gs) and math.isfinite(dx) and math.isfinite(dy):
-                    if (dx / gs) * (dy / gs) > 2_000_000.0:
-                        return min(self._MAX_MAPS, 2)
+                    return (dx / gs) * (dy / gs)
             except (TypeError, ValueError):
                 pass
+        return 0.0
+
+    def _effective_max_maps(self, config: GridRouteConfig) -> int:
+        """Cap whole-board SharedViaMaps to 2 on >2M-cell grids (GitHub #45)."""
+        if self._board_grid_cells(config) > 2_000_000.0:
+            return min(self._MAX_MAPS, 2)
         return self._MAX_MAPS
 
     def clear(self) -> None:
@@ -2022,7 +2065,22 @@ def try_tap_pad(
         return res
 
     if max_search_radius > 0:
-        half_size = max_search_radius + _WINDOW_MARGIN
+        _max_clr_s = max(
+            [
+                config.clearance,
+                getattr(config, 'net_clearance_floor', 0.0) or 0.0,
+                getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0,
+                getattr(config, 'hole_clearance', 0.0) or 0.0,
+            ]
+            + list((getattr(config, 'net_clearances', None) or {}).values())
+            + list((getattr(config, 'layer_clearances', None) or {}).values())
+            + list((getattr(config, 'track_clearances', None) or {}).values())
+        )
+        # Codex H2: expand local window beyond default _WINDOW_MARGIN (3mm) when
+        # HV/net/layer clearances could allow foreign copper outside 3mm to block
+        # candidates inside max_search_radius. Identical to _WINDOW_MARGIN on normal boards.
+        _eff_win_margin = max(_WINDOW_MARGIN, _max_clr_s + via_size + 1.0)
+        half_size = max_search_radius + _eff_win_margin
     else:
         # Via-IN-pad only (no spiral): the window need only cover the pad plus a
         # via's clearance halo -- any foreign copper farther than that can't block
@@ -2245,10 +2303,106 @@ def try_tap_pad(
         if _main_polys:
             _net_zone_polys = _main_polys
     if _net_zone_polys:
-        from check_connected import point_in_polygon
+        from check_connected import point_in_polygon as _zf_pip_ref
+        # Wave 77 (Codex M3/M4/L6): Validate all vertices are finite 2D coordinates
+        # within safe range (<1e12) before indexing/batching; fall back to exact
+        # scalar `point_in_polygon` otherwise.
+        _zf_safe = True
+        _zf_indexed = []
+        _zf_raw_polys = []
+        for _poly in _net_zone_polys:
+            _pn = len(_poly)
+            if _pn < 3:
+                continue
+            _xs = []
+            _ys = []
+            for _pt in _poly:
+                if len(_pt) != 2:
+                    _zf_safe = False
+                    break
+                _vx, _vy = _pt[0], _pt[1]
+                if not (math.isfinite(_vx) and math.isfinite(_vy)
+                        and abs(_vx) < 1e12 and abs(_vy) < 1e12):
+                    _zf_safe = False
+                    break
+                _xs.append(_vx)
+                _ys.append(_vy)
+            if not _zf_safe:
+                break
+            _edges = []
+            _xj, _yj = _poly[-1]
+            for _xi, _yi in _poly:
+                if _yi != _yj:
+                    _edges.append((_xi, _yi, _xj - _xi, _yj - _yi, _yj))
+                _xj, _yj = _xi, _yi
+            if _edges:
+                _bx0, _bx1 = min(_xs), max(_xs)
+                _by0, _by1 = min(_ys), max(_ys)
+                _eps = max(1e-9, max(abs(_bx0), abs(_bx1), abs(_by0), abs(_by1)) * 1e-12)
+                _zf_indexed.append((
+                    _bx0 - _eps, _bx1 + _eps,
+                    _by0 - _eps, _by1 + _eps,
+                    _bx1, _eps,
+                    tuple(_edges),
+                ))
+                _zf_raw_polys.append(_poly)
+        if not _zf_safe:
+            def zone_filter(x, y, _raw=_net_zone_polys, _pip=_zf_pip_ref):
+                return any(_pip(x, y, _p) for _p in _raw)
+        elif _zf_indexed:
+            _zf_tuple = tuple(_zf_indexed)
 
-        def zone_filter(x, y):
-            return any(point_in_polygon(x, y, poly) for poly in _net_zone_polys)
+            def zone_filter(x, y, _polys=_zf_tuple, _isf=math.isfinite):
+                _fin = _isf(x) and _isf(y)
+                for _x0, _x1, _y0, _y1, _bx1, _eps, _edges in _polys:
+                    if _fin and (x < _x0 or x > _x1 or y < _y0 or y > _y1):
+                        continue
+                    inside = False
+                    for _xi, _yi, _dx, _dy, _yj in _edges:
+                        if ((_yi > y) != (_yj > y)) and (x < _dx * (y - _yi) / _dy + _xi):
+                            inside = not inside
+                    if inside:
+                        return True
+                return False
+
+            from check_connected import _RUST_PIPM as _ZF_RUST_PIPM
+            if _ZF_RUST_PIPM is not None:
+                import numpy as _np_zf
+                _zf_np_polys = [
+                    (_np_zf.ascontiguousarray(_p, dtype=_np_zf.float64), _idx[4], _idx[5])
+                    for _p, _idx in zip(_zf_raw_polys, _zf_tuple)
+                ]
+
+                def _zf_batch_mask(xs, ys, _rpip=_ZF_RUST_PIPM, _nps=_zf_np_polys,
+                                   _np=_np_zf, _scalar=zone_filter):
+                    if not xs.flags.c_contiguous or xs.dtype != _np.float64:
+                        xs = _np.ascontiguousarray(xs, dtype=_np.float64)
+                    if not ys.flags.c_contiguous or ys.dtype != _np.float64:
+                        ys = _np.ascontiguousarray(ys, dtype=_np.float64)
+                    mask = _rpip(xs, ys, _nps[0][0])
+                    if len(_nps) > 1:
+                        for _pa, _bx1, _eps in _nps[1:]:
+                            if mask.all():
+                                break
+                            mask |= _rpip(xs, ys, _pa)
+                    # Codex M3: points within 1-ULP/eps of any polygon's exact max_x
+                    # can round above max_x during scalar intersection while Rust's
+                    # unpadded `px > max_x` skips them. Re-evaluate only those rare
+                    # boundary points with exact scalar `zone_filter` for 100% parity.
+                    if not mask.all():
+                        _bnd = (~mask) & False
+                        for _pa, _bx1, _eps in _nps:
+                            _bnd |= (~mask) & (xs >= (_bx1 - _eps)) & (xs <= (_bx1 + _eps))
+                        if _bnd.any():
+                            for _bi in _np.flatnonzero(_bnd).tolist():
+                                if _scalar(float(xs[_bi]), float(ys[_bi])):
+                                    mask[_bi] = True
+                    return mask
+
+                zone_filter._batch_mask = _zf_batch_mask
+        else:
+            def zone_filter(x, y):
+                return False
 
     ghost_pref = None
     if corridor_ghosts is not None:
@@ -2372,10 +2526,27 @@ def try_tap_pad(
                 else:
                     _any_z = False
                     _gs_c = coord.grid_step
-                    for _ogx, _ogy in _oc_np.tolist():
+                    _n_oc = len(_oc_np)
+                    _head_n = 64 if _n_oc > 64 else _n_oc
+                    for _ogx, _ogy in _oc_np[:_head_n].tolist():
                         if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
                             _any_z = True
                             break
+                    if not _any_z and _n_oc > _head_n:
+                        _zbm = getattr(zone_filter, '_batch_mask', None)
+                        if _zbm is not None:
+                            import numpy as _np_oc
+                            _rest = _oc_np[_head_n:]
+                            _any_z = bool(_zbm(_rest[:, 0].astype(_np_oc.float64) * _gs_c,
+                                               _rest[:, 1].astype(_np_oc.float64) * _gs_c).any())
+                        else:
+                            for _off in range(_head_n, _n_oc, 64):
+                                for _ogx, _ogy in _oc_np[_off:_off + 64].tolist():
+                                    if zone_filter(_ogx * _gs_c, _ogy * _gs_c):
+                                        _any_z = True
+                                        break
+                                if _any_z:
+                                    break
                     if not _any_z:
                         _inpad_hit = _inpad_fb
                         _skip_find = True
