@@ -102,7 +102,8 @@ def find_via_position(
     pending_pads: Optional[List[Dict]] = None,
     router: Optional[GridRouter] = None,
     position_filter=None,
-    position_preference=None
+    position_preference=None,
+    _sealed_out=None,
 ) -> Optional[Tuple[float, float]]:
     """
     Find the closest valid position for a via near a pad.
@@ -240,6 +241,7 @@ def find_via_position(
     # Collect all valid via positions, sorted by distance
     valid_positions = []
     _direct_source_cells = None
+    _unbinned_complete = False
 
     # Open via cells within the search radius. The Rust obstacle map returns
     # every non-via-blocked cell nearest-first in one batched FFI call
@@ -268,6 +270,7 @@ def find_via_position(
             _skip_disks, int(skip_radius_sq), _skip_rects,
             4000, _cand_bin if position_filter is None else 0,
         )
+        _unbinned_complete = (_raw_n <= 4000)
         if len(_oc_arr):
             if (position_filter is None and position_preference is None
                     and routing_obstacles is not None and config is not None
@@ -322,6 +325,7 @@ def find_via_position(
         via_bin = 0
         if config is not None and len(open_cells) > 4000:
             via_bin = max(1, int(round(config.via_size / coord.grid_step / 2)))
+        _unbinned_complete = (via_bin == 0)
 
         if open_cells:
             _oc = np.asarray(open_cells, dtype=np.int64).reshape(-1, 2)
@@ -399,6 +403,8 @@ def find_via_position(
             return valid_positions[0][1]
         if _inpad_fallback is not None:
             return _inpad_fallback
+        if _sealed_out is not None:
+            _sealed_out[0] = True
         if verbose:
             print(f"\n    DEBUG: No valid via positions found (all blocked in obstacle map)")
             print(f"    DEBUG: Searched {max_radius_grid} grid steps ({max_search_radius}mm) from pad center")
@@ -426,10 +432,13 @@ def find_via_position(
         skipped_count = 0
 
     if not source_cells:
+        if _sealed_out is not None and _inpad_fallback is None:
+            _sealed_out[0] = True
         if verbose:
             print(f"[skipped {skipped_count}, no candidates left]", end=" ")
         return _inpad_fallback
 
+    _caller_supplied_router = router is not None
     if router is None:
         router = GridRouter(
             via_cost=config.via_cost_units(),
@@ -456,28 +465,42 @@ def find_via_position(
 
     path = None
     iterations = 0
-    _add_st_batch = getattr(routing_obstacles, 'add_source_target_cells_batch', None)
-    for phase_cells in phases:
-        if _add_st_batch is not None:
-            _add_st_batch(phase_cells)
-        else:
-            for gx, gy, _ in phase_cells:
-                routing_obstacles.add_source_target_cell(gx, gy, layer_idx)
-        routing_obstacles.add_source_target_cell(pad_gx, pad_gy, layer_idx)
-        # One search, seeded from all candidates; generous budget since it
-        # replaces K per-candidate searches.
-        ms_iters = max(10000, min(60000, len(phase_cells) * 4))
-        path, iterations, _ = router.route_with_frontier(
-            routing_obstacles, phase_cells, [(pad_gx, pad_gy, layer_idx)], ms_iters,
-            env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)
-            0,      # via_exclusion_radius
-            None,   # start_direction
-            None,   # end_direction
-            0       # direction_steps
-        )
+    _proven_layer0_sealed = False
+    _reach_fn = (
+        getattr(routing_obstacles, 'layer0_can_reach_any', None)
+        if not _caller_supplied_router else None
+    )
+    if _reach_fn is not None and not _reach_fn(pad_gx, pad_gy, source_cells, 512):
+        # Pad sits in a sealed finite component (<512 cells) on layer 0 containing
+        # zero candidate via cells: forward multi-source A* is guaranteed to fail.
+        # Still clear source_target_cells to preserve exact cleanup semantics (Codex MEDIUM #6).
         routing_obstacles.clear_source_target_cells()
-        if path:
-            break
+        _proven_layer0_sealed = True
+    else:
+        _add_st_batch = getattr(routing_obstacles, 'add_source_target_cells_batch', None)
+        for _pi, phase_cells in enumerate(phases):
+            if _add_st_batch is not None:
+                _add_st_batch(phase_cells)
+            else:
+                for gx, gy, _ in phase_cells:
+                    routing_obstacles.add_source_target_cell(gx, gy, layer_idx)
+            routing_obstacles.add_source_target_cell(pad_gx, pad_gy, layer_idx)
+            # One search, seeded from all candidates; generous budget since it
+            # replaces K per-candidate searches.
+            ms_iters = max(10000, min(60000, len(phase_cells) * 4))
+            path, iterations, _ = router.route_with_frontier(
+                routing_obstacles, phase_cells, [(pad_gx, pad_gy, layer_idx)], ms_iters,
+                env_knobs.COLLINEAR_VIAS,  # collinear_vias (#487: KICAD_COLLINEAR_VIAS=1)
+                0,      # via_exclusion_radius
+                None,   # start_direction
+                None,   # end_direction
+                0       # direction_steps
+            )
+            routing_obstacles.clear_source_target_cells()
+            if path:
+                break
+            if _pi == len(phases) - 1 and iterations < ms_iters:
+                _proven_layer0_sealed = True
 
     if path:
         # The via is the path endpoint that is one of our candidate sources
@@ -495,6 +518,8 @@ def find_via_position(
     if verbose:
         print(f"\n    DEBUG: {len(source_cells)} unblocked via positions, none routed to the "
               f"pad on {pad_layer} (multi-source, {iterations}it)", end=" ")
+    if _sealed_out is not None and _inpad_fallback is None and _proven_layer0_sealed and _unbinned_complete:
+        _sealed_out[0] = True
     return _inpad_fallback  # in-pad needs no route; None when absent
 
 

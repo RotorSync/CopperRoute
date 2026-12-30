@@ -1262,7 +1262,7 @@ def _tap_window_key(local: PCBData, parent: PCBData):
 
 
 def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
-                       net_id: int, *args, **kwargs):
+                       net_id: int, *args, _write_cache: bool = True, **kwargs):
     """builder(local, config, net_id, *args, **kwargs), memoized on the parent
     board by the window key from _tap_window_key. Returns a fresh clone."""
     if _TAP_MAP_CACHE_SIZE <= 0 or wkey is None:
@@ -1281,17 +1281,27 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
             clearance = getattr(config, 'same_net_pad_clearance', None)
         if clearance is not None and clearance > 0:
             paste = _window_key(paste_keepout_apertures(local, net_id))
+    # Include attached net_keepouts / pairwise_clearances / zones in key so
+    # post-hoc attachments cannot hit stale cached maps (Codex HIGH #3).
+    _nk = getattr(local, '_net_keepouts', None) or getattr(parent, '_net_keepouts', None)
+    _pw = getattr(local, '_pairwise_clearances', None) or getattr(parent, '_pairwise_clearances', None)
+    _zs = getattr(local, 'zones', None)
+    _nk_k = _window_key(_nk) if _nk else None
+    _pw_k = _window_key(_pw) if _pw else None
+    _zs_k = _window_key(_zs) if _zs else None
     key = (builder, wkey[0], _window_key(config), net_id, args,
            tuple(sorted(kwargs.items())), paste, resolve_hole_clearance(local, config),
-           defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN)
+           defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN,
+           _nk_k, _pw_k, _zs_k)
     hit = cache.get(key)
     if hit is not None:
         cache.move_to_end(key)
         return hit[0].clone()
     m = builder(local, config, net_id, *args, **kwargs)
-    cache[key] = (m.clone(), wkey[1])
-    if len(cache) > _TAP_MAP_CACHE_SIZE:
-        cache.popitem(last=False)
+    if _write_cache:
+        cache[key] = (m.clone(), wkey[1])
+        if len(cache) > _TAP_MAP_CACHE_SIZE:
+            cache.popitem(last=False)
     return m
 
 
@@ -1878,6 +1888,7 @@ def try_tap_pad(
     plane_tap: bool = False,
     _spatial_idx=None,
     _local_cache=None,
+    _monotone_probe=None,
 ) -> TapResult:
     """Attempt to connect one pad to the plane with the given parameters.
 
@@ -1996,9 +2007,11 @@ def try_tap_pad(
             _verify_shared_via_map(obstacles, local, config, net_id,
                                    same_net_pad_clearance, pad, max_search_radius,
                                    full_pcb_data=pcb_data)
+    _allow_cache_write = (_monotone_probe is None)
     if obstacles is None and not pour_trace_only:
         obstacles = _memo_window_build(
             pcb_data, build_via_obstacle_map, wkey, local, config, net_id,
+            _write_cache=_allow_cache_write,
             verbose=False, same_net_pad_clearance=same_net_pad_clearance)
     routing_obs = None
     _routing_obs_built = False
@@ -2043,7 +2056,8 @@ def try_tap_pad(
             routing_config = replace(config, **_rc_kw)
         ro = _memo_window_build(
             pcb_data, build_routing_obstacle_map, wkey, local, routing_config,
-            net_id, pad_layer, skip_pad_blocking=False, verbose=False)
+            net_id, pad_layer, _write_cache=_allow_cache_write,
+            skip_pad_blocking=False, verbose=False)
         if corridor_ghosts is not None:
             # #517 arm 2: steer this tap's trace away from OTHER rips'
             # vacated corridors (single-layer map: this layer is index 0).
@@ -2286,8 +2300,11 @@ def try_tap_pad(
                         _inpad_hit = _inpad_fb
                         _skip_find = True
 
+    _find_sealed = [False]
     if _inpad_hit is not None or _skip_find:
         via_pos = _inpad_hit
+        if via_pos is None and _skip_find:
+            _find_sealed[0] = True
     else:
         _ro_for_find = _get_routing_obs() if (pad_layer and max_search_radius > 0) else routing_obs
         via_pos = find_via_position(
@@ -2301,6 +2318,7 @@ def try_tap_pad(
             pending_pads=pending_pads,
             position_filter=zone_filter,
             position_preference=ghost_pref,
+            _sealed_out=_find_sealed if _monotone_probe is not None else None,
         )
     if via_pos is None:
         # No via site anywhere in the search radius. Before giving up, try
@@ -2320,6 +2338,20 @@ def try_tap_pad(
                     return gated
                 # oracle rejected a false success: report blocked placement
         # No via site anywhere in the search radius - via placement is blocked.
+        if (_monotone_probe is not None and _find_sealed[0]
+                and (disable_reuse or best is None)
+                and distant_trace_radius <= 0 and not pour_trace_only):
+            # Codex HIGH #1: override_pad_hole_track_cells activates when
+            # local_clearance > base_clearance, so lowering clearance can ADD
+            # a blocking hole annulus on a drilled pad with local_clearance > 0.
+            _has_override_hole = any(
+                (getattr(_p, 'drill', 0) or 0) > 0
+                and (getattr(_p, 'local_clearance', 0.0) or 0.0) > 0.0
+                for _plist in local.pads_by_net.values()
+                for _p in _plist
+            )
+            if not _has_override_hole:
+                _monotone_probe[0] = True
         return TapResult(success=False, via_blocked=True)
 
     # Board-edge clamp: a via-in-pad placed at the pad's true (off-grid) centre
@@ -2354,7 +2386,8 @@ def try_tap_pad(
         if routing_obs is None:
             routing_obs = _memo_window_build(
                 pcb_data, build_routing_obstacle_map, wkey, local, config,
-                net_id, pad_layer, skip_pad_blocking=False, verbose=False)
+                net_id, pad_layer, _write_cache=_allow_cache_write,
+                skip_pad_blocking=False, verbose=False)
             if plane_tap and pad_layer not in ('F.Cu', 'B.Cu'):
                 try:
                     from plane_fragility import stamp_foreign_thermal_spoke_guards
@@ -2506,12 +2539,102 @@ def tap_pad_with_escalation(
                 _warn_escalated_tap = True
         via_config = replace(config, via_size=fine_via_size, via_drill=fine_via_drill)
         _fine_local_cache = _local_cache if _local_cache is not None else {}
-        for fine_config in fine_tap_configs(via_config, pad, pcb_data):
+        _fine_cfgs = list(fine_tap_configs(via_config, pad, pcb_data))
+        _fine_search_r = min(max_search_radius, FINE_TAP_SEARCH_RADIUS)
+
+        def _finalize_fine_ok(fine_config, result):
+            if _warn_escalated_tap and result.via is not None:
+                warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
+            _shrunk_any = (
+                fine_config.track_width < config.track_width - 1e-9
+                or fine_config.clearance < config.clearance - 1e-9
+                or fine_via_size < via_size - 1e-9
+                or fine_via_drill < via_drill - 1e-9
+            )
+            result.params_label = 'fine' if _shrunk_any else 'fine grid'
+            result.clearance_used = fine_config.clearance
+            note_clearance_used(pcb_data, fine_config.clearance,
+                                net_id=getattr(pad, 'net_id', None),
+                                requested=config.clearance,
+                                site='fine-pitch plane tap')
+            return result
+
+        # Wave 55 monotone tightest-rung fail-fast certificate:
+        # All rungs in _fine_cfgs share identical (grid_step, track_width, via_size,
+        # via_drill) and the exact same local window when _fine_search_r > 0, differing
+        # ONLY by strictly decreasing clearance. If the tightest/most-permissive rung
+        # (_fine_cfgs[-1]) returns a provably monotone sealed failure (no open via site
+        # OR pad proven disconnected on layer 0 from all unbinned open via sites), no
+        # looser rung can succeed (skipping m-1 redundant map builds + A* searches).
+        # Otherwise, we still evaluate _fine_cfgs[:-1] in exact loosest-first order
+        # and reuse _fine_cfgs[-1]'s cached TapResult if none of them succeed.
+        _tight_res = None
+        _tight_narrowed = ()
+        _tight_fab_tier = ()
+        _can_probe_tight = (
+            len(_fine_cfgs) >= 2
+            and _fine_search_r > 0.0
+            and not pour_trace_only
+            and distant_trace_radius <= 0.0
+            and plane_oracle is None
+            and corridor_ghosts is None
+            and not pending_pads
+            and shared_via_maps is None
+            and not verbose
+            # Codex HIGH #2: pairwise clearance moats activate when required_clr > base_clr,
+            # so lowering clearance can introduce new obstacles (non-monotone).
+            and not getattr(pcb_data, '_pairwise_clearances', None)
+            and all(
+                c.grid_step == _fine_cfgs[-1].grid_step
+                and c.track_width == _fine_cfgs[-1].track_width
+                and c.via_size == _fine_cfgs[-1].via_size
+                and c.via_drill == _fine_cfgs[-1].via_drill
+                and c.clearance >= _fine_cfgs[-1].clearance
+                for c in _fine_cfgs[:-1]
+            )
+        )
+        if _can_probe_tight:
+            from fab_tiers import _LEDGER as _FT_LEDGER
+            _probe_sealed = [False]
+            _tight_cfg = _fine_cfgs[-1]
+            _ft_n0 = len(_FT_LEDGER['narrowed'])
+            _ft_t0 = len(_FT_LEDGER['fab_tier'])
+            try:
+                _tight_res = try_tap_pad(
+                    pad, pad_layer, net_id, pcb_data, _tight_cfg,
+                    _fine_search_r,
+                    fine_via_size, fine_via_drill, same_net_pad_clearance,
+                    pending_pads, extra_vias, extra_segments, verbose,
+                    routing_clearance_cushion=True,
+                    distant_trace_radius=distant_trace_radius, disable_reuse=disable_reuse,
+                    shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
+                    plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
+                    ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
+                    _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache,
+                    _monotone_probe=_probe_sealed)
+            finally:
+                # Codex MEDIUM #5: transactionally isolate narrowing records emitted
+                # during the speculative probe so discarded probes never double-count.
+                _tight_narrowed = _FT_LEDGER['narrowed'][_ft_n0:]
+                _tight_fab_tier = _FT_LEDGER['fab_tier'][_ft_t0:]
+                del _FT_LEDGER['narrowed'][_ft_n0:]
+                del _FT_LEDGER['fab_tier'][_ft_t0:]
+            if not _tight_res.success and _probe_sealed[0]:
+                if _tight_narrowed:
+                    _FT_LEDGER['narrowed'].extend(_tight_narrowed)
+                if _tight_fab_tier:
+                    _FT_LEDGER['fab_tier'].extend(_tight_fab_tier)
+                if _attempted_configs_out is not None:
+                    _attempted_configs_out.extend(_fine_cfgs)
+                return _tight_res
+
+        _loop_cfgs = _fine_cfgs[:-1] if _tight_res is not None else _fine_cfgs
+        for fine_config in _loop_cfgs:
             if _attempted_configs_out is not None:
                 _attempted_configs_out.append(fine_config)
             result = try_tap_pad(
                 pad, pad_layer, net_id, pcb_data, fine_config,
-                min(max_search_radius, FINE_TAP_SEARCH_RADIUS),
+                _fine_search_r,
                 fine_via_size, fine_via_drill, same_net_pad_clearance,
                 pending_pads, extra_vias, extra_segments, verbose,
                 routing_clearance_cushion=True,
@@ -2521,22 +2644,21 @@ def tap_pad_with_escalation(
                 ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
                 _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache)
             if result.success:
-                if _warn_escalated_tap and result.via is not None:
-                    warn_fab_escalation(f"plane tap {pad.component_ref}.{pad.pad_number}")
-                _shrunk_any = (
-                    fine_config.track_width < config.track_width - 1e-9
-                    or fine_config.clearance < config.clearance - 1e-9
-                    or fine_via_size < via_size - 1e-9
-                    or fine_via_drill < via_drill - 1e-9
-                )
-                result.params_label = 'fine' if _shrunk_any else 'fine grid'
-                result.clearance_used = fine_config.clearance
-                note_clearance_used(pcb_data, fine_config.clearance,
-                                    net_id=getattr(pad, 'net_id', None),
-                                    requested=config.clearance,
-                                    site='fine-pitch plane tap')
-                return result
+                return _finalize_fine_ok(fine_config, result)
             last_failure = result
+
+        if _tight_res is not None:
+            from fab_tiers import _LEDGER as _FT_LEDGER
+            if _tight_narrowed:
+                _FT_LEDGER['narrowed'].extend(_tight_narrowed)
+            if _tight_fab_tier:
+                _FT_LEDGER['fab_tier'].extend(_tight_fab_tier)
+            _tight_cfg = _fine_cfgs[-1]
+            if _attempted_configs_out is not None:
+                _attempted_configs_out.append(_tight_cfg)
+            if _tight_res.success:
+                return _finalize_fine_ok(_tight_cfg, _tight_res)
+            last_failure = _tight_res
 
     # Return the last failure so a rip-up caller sees its via_blocked /
     # blocked_cells diagnostics.

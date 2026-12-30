@@ -7873,6 +7873,97 @@ impl GridObstacleMap {
         }
     }
 
+    /// Fast bounded 8-connected BFS on layer 0 from `(start_x, start_y)` to any cell
+    /// in `targets` (ignoring diagonal corner-cutting so reachability is a strict
+    /// superset of legal single-layer A* paths).
+    /// Returns `false` ONLY when the BFS exhausts a finite sealed component
+    /// (`< max_expand` cells) containing zero target cells -- mathematically proving
+    /// `route_with_frontier` on layer 0 cannot find a path.
+    /// Returns `true` if any target is reached OR `max_expand` is hit (conservative).
+    pub fn layer0_can_reach_any(
+        &self,
+        start_x: i32,
+        start_y: i32,
+        targets: Vec<(i32, i32, usize)>,
+        max_expand: usize,
+    ) -> bool {
+        if self.num_layers == 0 || targets.is_empty() {
+            return false;
+        }
+        // Multi-layer maps can escape a layer-0 ring via layer changes: stay conservative.
+        if self.num_layers > 1 {
+            return true;
+        }
+        // Stay conservative outside signed 20-bit A* key range (Codex LOW #7).
+        const COORD_LIM: i32 = 1 << 19;
+        if start_x.saturating_abs() >= COORD_LIM || start_y.saturating_abs() >= COORD_LIM {
+            return true;
+        }
+        let mut target_set: FxHashSet<u64> =
+            FxHashSet::with_capacity_and_hasher(targets.len(), Default::default());
+        for (tx, ty, layer) in targets {
+            if layer == 0 {
+                if tx.saturating_abs() >= COORD_LIM || ty.saturating_abs() >= COORD_LIM {
+                    return true;
+                }
+                target_set.insert(pack_xy(tx, ty));
+            }
+        }
+        if target_set.is_empty() {
+            return false;
+        }
+        let start_key = pack_xy(start_x, start_y);
+        if target_set.contains(&start_key) {
+            return true;
+        }
+        // Count the start cell toward max_expand (Codex LOW #8).
+        if max_expand <= 1 {
+            return true;
+        }
+        let cap = max_expand.min(1024);
+        let mut visited: FxHashSet<u64> =
+            FxHashSet::with_capacity_and_hasher(cap, Default::default());
+        let mut queue: std::collections::VecDeque<(i32, i32)> =
+            std::collections::VecDeque::with_capacity(cap);
+        visited.insert(start_key);
+        queue.push_back((start_x, start_y));
+        let mut expanded: usize = 1;
+        const DIRS8: [(i32, i32); 8] = [
+            (1, 0), (-1, 0), (0, 1), (0, -1),
+            (1, 1), (1, -1), (-1, 1), (-1, -1),
+        ];
+        while let Some((cx, cy)) = queue.pop_front() {
+            for (dx, dy) in DIRS8 {
+                let Some(nx) = cx.checked_add(dx) else {
+                    return true;
+                };
+                let Some(ny) = cy.checked_add(dy) else {
+                    return true;
+                };
+                if nx.saturating_abs() >= COORD_LIM || ny.saturating_abs() >= COORD_LIM {
+                    return true;
+                }
+                let key = pack_xy(nx, ny);
+                if target_set.contains(&key) {
+                    return true;
+                }
+                if visited.contains(&key) {
+                    continue;
+                }
+                if self.is_blocked(nx, ny, 0) {
+                    continue;
+                }
+                visited.insert(key);
+                expanded += 1;
+                if expanded >= max_expand {
+                    return true;
+                }
+                queue.push_back((nx, ny));
+            }
+        }
+        false
+    }
+
     /// Check if cell is blocked
     #[inline]
     pub fn is_blocked(&self, gx: i32, gy: i32, layer: usize) -> bool {
@@ -15432,6 +15523,57 @@ mod wave12_tests {
         assert_eq!(m1.blocked_cells[1].len(), m2.blocked_cells[1].len());
         assert_eq!(m1.content_digest(), m2.content_digest());
         assert!(m1.is_blocked(10, 20, 1));
+    }
+
+    #[test]
+    fn wave55_layer0_can_reach_any_sealed_open_and_budget() {
+        let mut m = GridObstacleMap::new(1);
+        // Build a solid 5x5 wall ring around (10, 10) at radius 2 (x=8..=12, y=8..=12 border)
+        for d in -2..=2 {
+            m.add_blocked_cell(10 + d, 8, 0);
+            m.add_blocked_cell(10 + d, 12, 0);
+            m.add_blocked_cell(8, 10 + d, 0);
+            m.add_blocked_cell(12, 10 + d, 0);
+        }
+        // Target outside the sealed ring -> proven unreachable!
+        assert!(!m.layer0_can_reach_any(10, 10, vec![(15, 10, 0), (10, 15, 0)], 512));
+        // Even if start cell itself is blocked (pad center is a source_target_cell), still works
+        m.add_blocked_cell(10, 10, 0);
+        assert!(!m.layer0_can_reach_any(10, 10, vec![(15, 10, 0)], 512));
+        // Target inside the ring -> reachable
+        assert!(m.layer0_can_reach_any(10, 10, vec![(11, 11, 0)], 512));
+        // Target on the wall itself (source_target_cell target) -> reachable
+        assert!(m.layer0_can_reach_any(10, 10, vec![(12, 10, 0)], 512));
+        // Open a 1-cell diagonal gap in the ring -> reachable
+        let mut m2 = GridObstacleMap::new(1);
+        for d in -2..=2 {
+            for (gx, gy) in [(10 + d, 8), (10 + d, 12), (8, 10 + d), (12, 10 + d)] {
+                if (gx, gy) != (12, 12) {
+                    m2.add_blocked_cell(gx, gy, 0);
+                }
+            }
+        }
+        assert!(m2.layer0_can_reach_any(10, 10, vec![(15, 15, 0)], 512));
+        // Budget 0 is conservative (true)
+        let m_empty = GridObstacleMap::new(1);
+        assert!(m_empty.layer0_can_reach_any(0, 0, vec![(50, 50, 0)], 0));
+        // Small budget hit on open grid is conservative (true)
+        assert!(m_empty.layer0_can_reach_any(0, 0, vec![(50, 50, 0)], 10));
+        // Empty target list -> false
+        assert!(!m_empty.layer0_can_reach_any(0, 0, vec![], 512));
+        // Multi-layer map returns conservative true even when layer 0 is sealed (Codex MEDIUM #4)
+        let mut m2l = GridObstacleMap::new(2);
+        for d in -2..=2 {
+            m2l.add_blocked_cell(10 + d, 8, 0);
+            m2l.add_blocked_cell(10 + d, 12, 0);
+            m2l.add_blocked_cell(8, 10 + d, 0);
+            m2l.add_blocked_cell(12, 10 + d, 0);
+        }
+        assert!(m2l.layer0_can_reach_any(10, 10, vec![(15, 10, 0)], 512));
+        // Large coordinate >= 2^19 returns conservative true (Codex LOW #7)
+        assert!(m.layer0_can_reach_any(10, 10, vec![(1 << 20, 10, 0)], 512));
+        // Budget 1 counts the start cell and returns conservative true (Codex LOW #8)
+        assert!(m.layer0_can_reach_any(10, 10, vec![(15, 10, 0)], 1));
     }
 
     #[test]
