@@ -3783,6 +3783,16 @@ def _points_edge_distance(px, py, x1, y1, x2, y2):
 _SCANLINE_DENSE_MAX = 4_000_000
 
 
+try:
+    from grid_router import (
+        fill_scanline_inside_rows as _rust_fill_scanline_inside_rows,
+        fill_banded_edge_distance_rows as _rust_fill_banded_edge_distance_rows,
+    )
+except ImportError:
+    _rust_fill_scanline_inside_rows = None
+    _rust_fill_banded_edge_distance_rows = None
+
+
 def _scanline_inside_rows(px_axis, py_axis, x1, y1, x2, y2):
     """Even-odd inside test for a (rows x cols) cell grid, one scanline per
     row: O(rows x edges) instead of the dense (cells x edges) ray cast (#546
@@ -3796,9 +3806,27 @@ def _scanline_inside_rows(px_axis, py_axis, x1, y1, x2, y2):
     px_axis/py_axis must be ascending. Returns (ny, nx) bool."""
     nx = px_axis.size
     ny = py_axis.size
+    if nx == 0 or ny == 0 or x1.size == 0:
+        return np.zeros((ny, nx), dtype=bool)
+    if (_rust_fill_scanline_inside_rows is not None
+            and isinstance(px_axis, np.ndarray) and px_axis.ndim == 1 and px_axis.dtype == np.float64
+            and isinstance(py_axis, np.ndarray) and py_axis.ndim == 1 and py_axis.dtype == np.float64
+            and isinstance(x1, np.ndarray) and x1.ndim == 1 and x1.dtype == np.float64
+            and isinstance(y1, np.ndarray) and y1.ndim == 1 and y1.dtype == np.float64
+            and isinstance(x2, np.ndarray) and x2.ndim == 1 and x2.dtype == np.float64
+            and isinstance(y2, np.ndarray) and y2.ndim == 1 and y2.dtype == np.float64):
+        try:
+            return _rust_fill_scanline_inside_rows(
+                px_axis if px_axis.flags.c_contiguous else np.ascontiguousarray(px_axis),
+                py_axis if py_axis.flags.c_contiguous else np.ascontiguousarray(py_axis),
+                x1 if x1.flags.c_contiguous else np.ascontiguousarray(x1),
+                y1 if y1.flags.c_contiguous else np.ascontiguousarray(y1),
+                x2 if x2.flags.c_contiguous else np.ascontiguousarray(x2),
+                y2 if y2.flags.c_contiguous else np.ascontiguousarray(y2),
+            )
+        except (ValueError, TypeError):
+            pass
     out = np.zeros((ny, nx), dtype=bool)
-    if nx == 0 or x1.size == 0:
-        return out
     safe_dy = np.where(y2 - y1 == 0, 1.0, y2 - y1)
     if (ny * max(nx, x1.size) <= _SCANLINE_DENSE_MAX
             and (nx < 2 or not (px_axis[1:] < px_axis[:-1]).any())):
@@ -3849,9 +3877,29 @@ def _banded_edge_distance_rows(px_axis, py_axis, x1, y1, x2, y2, threshold):
     O(perimeter-band cells) instead of (cells x edges).
     px_axis/py_axis must be ascending. Returns (ny, nx) float64."""
     ny, nx = py_axis.size, px_axis.size
-    out_sq = np.full((ny, nx), np.inf)
     if nx == 0 or ny == 0 or x1.size == 0:
-        return out_sq
+        return np.full((ny, nx), np.inf)
+    if (_rust_fill_banded_edge_distance_rows is not None
+            and isinstance(px_axis, np.ndarray) and px_axis.ndim == 1 and px_axis.dtype == np.float64
+            and isinstance(py_axis, np.ndarray) and py_axis.ndim == 1 and py_axis.dtype == np.float64
+            and isinstance(x1, np.ndarray) and x1.ndim == 1 and x1.dtype == np.float64
+            and isinstance(y1, np.ndarray) and y1.ndim == 1 and y1.dtype == np.float64
+            and isinstance(x2, np.ndarray) and x2.ndim == 1 and x2.dtype == np.float64
+            and isinstance(y2, np.ndarray) and y2.ndim == 1 and y2.dtype == np.float64
+            and type(threshold) in (float, int, np.float64)):
+        try:
+            return _rust_fill_banded_edge_distance_rows(
+                px_axis if px_axis.flags.c_contiguous else np.ascontiguousarray(px_axis),
+                py_axis if py_axis.flags.c_contiguous else np.ascontiguousarray(py_axis),
+                x1 if x1.flags.c_contiguous else np.ascontiguousarray(x1),
+                y1 if y1.flags.c_contiguous else np.ascontiguousarray(y1),
+                x2 if x2.flags.c_contiguous else np.ascontiguousarray(x2),
+                y2 if y2.flags.c_contiguous else np.ascontiguousarray(y2),
+                float(threshold),
+            )
+        except (ValueError, TypeError):
+            pass
+    out_sq = np.full((ny, nx), np.inf)
     for k in range(x1.size):
         ex1, ey1, ex2, ey2 = x1[k], y1[k], x2[k], y2[k]
         i0 = int(np.searchsorted(px_axis, min(ex1, ex2) - threshold, side='left'))

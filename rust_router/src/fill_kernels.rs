@@ -15,10 +15,10 @@ use std::mem::align_of;
 use numpy::ndarray::Array2;
 use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS, NPY_ARRAY_WRITEABLE};
 use numpy::{
-    IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray2, PyUntypedArray,
+    IntoPyArray, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArray,
     PyUntypedArrayMethods,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use numpy::{dtype, PyArrayDescrMethods};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyIterator, PyList, PyString};
@@ -343,11 +343,33 @@ pub fn fill_carve_segments(
         ));
     }
     let seg_vec = extract_f64_2d_vec(py, segs, "segs", 5)?;
+    let fc_chk = cell / (sub as f64);
     for row in seg_vec.chunks_exact(5) {
-        if row[4] < 0.0 {
+        let (ax, ay, bx, by, r) = (row[0], row[1], row[2], row[3], row[4]);
+        if r < 0.0 {
             return Err(PyValueError::new_err(
                 "fill_carve_segments: negative segment radius",
             ));
+        }
+        let (bx0, bx1) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+        let (by0, by1) = if ay <= by { (ay, by) } else { (by, ay) };
+        if core.is_none() || sub > 1 {
+            check_win_1d_finite(bx0 - r, bx1 + r, x0, cell)
+                .map_err(|_| PyValueError::new_err("fill_carve_segments: window overflow"))?;
+            check_win_1d_finite(by0 - r, by1 + r, y0, cell)
+                .map_err(|_| PyValueError::new_err("fill_carve_segments: window overflow"))?;
+        }
+        if core.is_some() {
+            let rc = r + er;
+            if !rc.is_finite() {
+                return Err(PyValueError::new_err(
+                    "fill_carve_segments: eroded radius overflow",
+                ));
+            }
+            check_win_1d_finite(bx0 - rc, bx1 + rc, x0, fc_chk)
+                .map_err(|_| PyValueError::new_err("fill_carve_segments: fine window overflow"))?;
+            check_win_1d_finite(by0 - rc, by1 + rc, y0, fc_chk)
+                .map_err(|_| PyValueError::new_err("fill_carve_segments: fine window overflow"))?;
         }
     }
 
@@ -2572,6 +2594,647 @@ pub fn query_zone_components_batch_rs<'py>(
     Ok(numpy::PyArray1::from_vec(py, out))
 }
 
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillKernelErr {
+    Value(&'static str),
+    Memory(&'static str),
+}
+
+impl FillKernelErr {
+    fn into_py(self) -> PyErr {
+        match self {
+            FillKernelErr::Value(m) => PyValueError::new_err(m),
+            FillKernelErr::Memory(m) => PyMemoryError::new_err(m),
+        }
+    }
+}
+
+/// Upper bound (4 GiB) on any single Cartesian-grid allocation in fill kernels
+/// so pathological axes raise `MemoryError` immediately instead of triggering
+/// OS overcommit + OOM-killer during initialization.
+const MAX_KERNEL_ALLOC_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+#[inline]
+fn try_alloc_vec<T: Clone>(len: usize, val: T) -> Result<Vec<T>, FillKernelErr> {
+    let elem_sz = std::mem::size_of::<T>();
+    if elem_sz > 0 {
+        let bytes = len
+            .checked_mul(elem_sz)
+            .ok_or(FillKernelErr::Memory("allocation size overflow"))?;
+        if bytes > MAX_KERNEL_ALLOC_BYTES || bytes > isize::MAX as usize {
+            return Err(FillKernelErr::Memory("allocation exceeds safe kernel memory limit"));
+        }
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| FillKernelErr::Memory("out of memory allocating kernel buffer"))?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+#[inline]
+fn try_alloc_coords(len: usize, origin: f64, step: f64) -> Result<Vec<f64>, FillKernelErr> {
+    let bytes = len
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or(FillKernelErr::Memory("coordinate buffer size overflow"))?;
+    if bytes > MAX_KERNEL_ALLOC_BYTES || bytes > isize::MAX as usize {
+        return Err(FillKernelErr::Memory("coordinate buffer exceeds safe kernel memory limit"));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| FillKernelErr::Memory("out of memory allocating coordinate buffer"))?;
+    for i in 0..len {
+        v.push(origin + (i as f64 + 0.5) * step);
+    }
+    Ok(v)
+}
+
+#[inline(always)]
+fn check_win_1d_finite(lo: f64, hi: f64, origin: f64, step: f64) -> Result<(), FillKernelErr> {
+    if lo.is_finite()
+        && hi.is_finite()
+        && ((lo - origin) / step).is_finite()
+        && ((hi - origin) / step).is_finite()
+    {
+        Ok(())
+    } else {
+        Err(FillKernelErr::Value("window bound overflow"))
+    }
+}
+
+/// IEEE-754 `np.maximum(v, 0.0)` equivalent that propagates NaN.
+#[inline(always)]
+fn nan_max0(v: f64) -> f64 {
+    if v > 0.0 || v.is_nan() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Core bit-exact rect/rotated-rect knock-out kernel matching `ZoneFillModel._stamp_ko` + `_geom_d2('r', ...)`.
+/// Each row in `rects` is 11 f64s: `[px, py, hx, hy, ca, sa, bx0, by0, bx1, by1, R]`.
+#[allow(clippy::too_many_arguments)]
+fn fill_carve_rects_core(
+    free: &mut [u8],
+    nx: usize,
+    ny: usize,
+    mut core: Option<(&mut [u8], usize, usize)>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    sub: usize,
+    er: f64,
+    rects: &[f64],
+) -> Result<(), FillKernelErr> {
+    let cxs = try_alloc_coords(nx, x0, cell)?;
+    let cys = try_alloc_coords(ny, y0, cell)?;
+    let fc = cell / (sub as f64);
+    let (fxs, fys) = if let Some((_, fnx, fny)) = &core {
+        (
+            try_alloc_coords(*fnx, x0, fc)?,
+            try_alloc_coords(*fny, y0, fc)?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    for row in rects.chunks_exact(11) {
+        let (px, py, hx, hy, ca, sa) = (row[0], row[1], row[2], row[3], row[4], row[5]);
+        let (bx0, by0, bx1, by1, r) = (row[6], row[7], row[8], row[9], row[10]);
+        let r2 = r * r;
+        let axis_aligned = ca == 1.0 && sa == 0.0;
+
+        if core.is_none() || sub > 1 {
+            let (i0, i1) = win_1d(bx0 - r, bx1 + r, x0, cell, nx);
+            let (j0, j1) = win_1d(by0 - r, by1 + r, y0, cell, ny);
+            if i0 < i1 && j0 < j1 {
+                if axis_aligned {
+                    for i in i0..i1 {
+                        let ox = nan_max0((cxs[i] - px).abs() - hx);
+                        let ox2 = ox * ox;
+                        let row_off = i * ny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if free[idx] == 0 {
+                                continue;
+                            }
+                            let oy = nan_max0((cys[j] - py).abs() - hy);
+                            if !(ox2 + oy * oy >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    for i in i0..i1 {
+                        let dx = cxs[i] - px;
+                        let dx_ca = dx * ca;
+                        let neg_dx_sa = -dx * sa;
+                        let row_off = i * ny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if free[idx] == 0 {
+                                continue;
+                            }
+                            let dy = cys[j] - py;
+                            let ox = nan_max0((dx_ca + dy * sa).abs() - hx);
+                            let oy = nan_max0((neg_dx_sa + dy * ca).abs() - hy);
+                            if !(ox * ox + oy * oy >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((ref mut cbuf, fnx, fny)) = core {
+            let rc = r + er;
+            let rc2 = rc * rc;
+            let (i0, i1) = win_1d(bx0 - rc, bx1 + rc, x0, fc, fnx);
+            let (j0, j1) = win_1d(by0 - rc, by1 + rc, y0, fc, fny);
+            if i0 < i1 && j0 < j1 {
+                let also_free = sub == 1;
+                if axis_aligned {
+                    for i in i0..i1 {
+                        let ox = nan_max0((fxs[i] - px).abs() - hx);
+                        let ox2 = ox * ox;
+                        let row_off = i * fny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if cbuf[idx] == 0 && (!also_free || free[idx] == 0) {
+                                continue;
+                            }
+                            let oy = nan_max0((fys[j] - py).abs() - hy);
+                            let d2 = ox2 + oy * oy;
+                            if !(d2 >= rc2) {
+                                cbuf[idx] = 0;
+                            }
+                            if also_free && !(d2 >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                } else {
+                    for i in i0..i1 {
+                        let dx = fxs[i] - px;
+                        let dx_ca = dx * ca;
+                        let neg_dx_sa = -dx * sa;
+                        let row_off = i * fny;
+                        for j in j0..j1 {
+                            let idx = row_off + j;
+                            if cbuf[idx] == 0 && (!also_free || free[idx] == 0) {
+                                continue;
+                            }
+                            let dy = fys[j] - py;
+                            let ox = nan_max0((dx_ca + dy * sa).abs() - hx);
+                            let oy = nan_max0((neg_dx_sa + dy * ca).abs() - hy);
+                            let d2 = ox * ox + oy * oy;
+                            if !(d2 >= rc2) {
+                                cbuf[idx] = 0;
+                            }
+                            if also_free && !(d2 >= r2) {
+                                free[idx] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bit-exact Rust batch knock-out for rectangular / rotated-rectangular pads & keepouts.
+///
+/// Mutates `free` (and `core` if provided) in place.
+/// `rects`: `(N, 11)` float64 `[px, py, hx, hy, ca, sa, bx0, by0, bx1, by1, R]`.
+/// Contract: `hx >= 0`, `hy >= 0`, `bx0 <= bx1`, `by0 <= by1`, `R >= 0`, all finite,
+/// and all expanded window coordinates / normalized grid indices must be finite.
+#[pyfunction]
+#[pyo3(signature = (free, core, x0, y0, cell, sub, er, rects))]
+#[allow(clippy::too_many_arguments)]
+pub fn fill_carve_rects(
+    py: Python<'_>,
+    free: &Bound<'_, PyAny>,
+    core: Option<&Bound<'_, PyAny>>,
+    x0: f64,
+    y0: f64,
+    cell: f64,
+    sub: usize,
+    er: f64,
+    rects: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    if !x0.is_finite()
+        || !y0.is_finite()
+        || !cell.is_finite()
+        || cell <= 0.0
+        || !(1.0 / cell).is_finite()
+        || sub == 0
+        || sub > 16
+        || !er.is_finite()
+        || er < 0.0
+    {
+        return Err(PyValueError::new_err(
+            "fill_carve_rects: invalid grid parameters",
+        ));
+    }
+    let rect_vec = extract_f64_2d_vec(py, rects, "rects", 11)?;
+    let fc_chk = cell / (sub as f64);
+    for row in rect_vec.chunks_exact(11) {
+        let (hx, hy, bx0, by0, bx1, by1, r) =
+            (row[2], row[3], row[6], row[7], row[8], row[9], row[10]);
+        if hx < 0.0 || hy < 0.0 {
+            return Err(PyValueError::new_err(
+                "fill_carve_rects: negative rectangle half-extent",
+            ));
+        }
+        if bx0 > bx1 || by0 > by1 {
+            return Err(PyValueError::new_err(
+                "fill_carve_rects: inverted rectangle bounding box",
+            ));
+        }
+        if r < 0.0 {
+            return Err(PyValueError::new_err(
+                "fill_carve_rects: negative rectangle radius",
+            ));
+        }
+        if core.is_none() || sub > 1 {
+            check_win_1d_finite(bx0 - r, bx1 + r, x0, cell).map_err(FillKernelErr::into_py)?;
+            check_win_1d_finite(by0 - r, by1 + r, y0, cell).map_err(FillKernelErr::into_py)?;
+        }
+        if core.is_some() {
+            let rc = r + er;
+            if !rc.is_finite() {
+                return Err(PyValueError::new_err(
+                    "fill_carve_rects: eroded radius overflow",
+                ));
+            }
+            check_win_1d_finite(bx0 - rc, bx1 + rc, x0, fc_chk).map_err(FillKernelErr::into_py)?;
+            check_win_1d_finite(by0 - rc, by1 + rc, y0, fc_chk).map_err(FillKernelErr::into_py)?;
+        }
+    }
+
+    let free_typed = free
+        .downcast::<PyArray2<bool>>()
+        .map_err(|_| PyValueError::new_err("free: expected 2D bool NumPy array"))?;
+    if !is_c_writable_bool_2d(free_typed.as_untyped()) {
+        return Err(PyValueError::new_err(
+            "free: must be C-contiguous writable 2D bool array",
+        ));
+    }
+    let nx = free_typed.shape()[0];
+    let ny = free_typed.shape()[1];
+    let free_len = nx
+        .checked_mul(ny)
+        .ok_or_else(|| PyValueError::new_err("free: shape overflow"))?;
+    let free_ptr = unsafe { (*free_typed.as_array_ptr()).data as *mut u8 };
+
+    let core_info = if let Some(c_obj) = core {
+        let c_typed = c_obj
+            .downcast::<PyArray2<bool>>()
+            .map_err(|_| PyValueError::new_err("core: expected 2D bool NumPy array"))?;
+        if !is_c_writable_bool_2d(c_typed.as_untyped()) {
+            return Err(PyValueError::new_err(
+                "core: must be C-contiguous writable 2D bool array",
+            ));
+        }
+        let fnx = nx
+            .checked_mul(sub)
+            .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+        let fny = ny
+            .checked_mul(sub)
+            .ok_or_else(|| PyValueError::new_err("core: shape overflow"))?;
+        if c_typed.shape()[0] != fnx || c_typed.shape()[1] != fny {
+            return Err(PyValueError::new_err(format!(
+                "core: expected shape ({fnx}, {fny}), got ({}, {})",
+                c_typed.shape()[0],
+                c_typed.shape()[1]
+            )));
+        }
+        let c_len = fnx
+            .checked_mul(fny)
+            .ok_or_else(|| PyValueError::new_err("core: length overflow"))?;
+        let c_ptr = unsafe { (*c_typed.as_array_ptr()).data as *mut u8 };
+        if ptr_ranges_overlap(free_ptr as usize, free_len, c_ptr as usize, c_len) {
+            return Err(PyValueError::new_err(
+                "free and core must not alias overlapping memory",
+            ));
+        }
+        Some((c_ptr, fnx, fny, c_len))
+    } else {
+        None
+    };
+
+    if rect_vec.is_empty() || free_len == 0 {
+        return Ok(());
+    }
+
+    unsafe {
+        let free_slice = std::slice::from_raw_parts_mut(free_ptr, free_len);
+        let core_arg = core_info.map(|(cp, fnx, fny, c_len)| {
+            (std::slice::from_raw_parts_mut(cp, c_len), fnx, fny)
+        });
+        fill_carve_rects_core(
+            free_slice,
+            nx,
+            ny,
+            core_arg,
+            x0,
+            y0,
+            cell,
+            sub,
+            er,
+            &rect_vec,
+        )
+        .map_err(FillKernelErr::into_py)?;
+    }
+    Ok(())
+}
+
+/// Validate a 1D f64 NumPy array is strictly C-contiguous, aligned, and finite, returning its slice.
+fn read_1d_f64_finite<'a>(
+    arr: &'a PyReadonlyArray1<'_, f64>,
+    name: &str,
+) -> PyResult<&'a [f64]> {
+    let untyped = arr.as_untyped();
+    if !is_strictly_aligned_c::<f64>(untyped) {
+        return Err(PyValueError::new_err(format!("{name}: must be C-contiguous aligned float64")));
+    }
+    let sl = arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err(format!("{name}: non-contiguous float64")))?;
+    for &v in sl {
+        if !v.is_finite() {
+            return Err(PyValueError::new_err(format!("{name}: contains non-finite value")));
+        }
+    }
+    Ok(sl)
+}
+
+/// Core bit-exact scanline even-odd polygon-inside test matching `obstacle_map._scanline_inside_rows`.
+fn scanline_inside_rows_core(
+    px_axis: &[f64],
+    py_axis: &[f64],
+    x1: &[f64],
+    y1: &[f64],
+    x2: &[f64],
+    y2: &[f64],
+) -> Result<Vec<bool>, FillKernelErr> {
+    let nx = px_axis.len();
+    let ny = py_axis.len();
+    let n_edges = x1.len();
+    let total = ny
+        .checked_mul(nx)
+        .ok_or(FillKernelErr::Memory("grid size overflow"))?;
+    let mut out = try_alloc_vec(total, false)?;
+    if nx == 0 || ny == 0 || n_edges == 0 {
+        return Ok(out);
+    }
+
+    let mut px_asc = true;
+    for i in 1..nx {
+        if px_axis[i] < px_axis[i - 1] {
+            px_asc = false;
+            break;
+        }
+    }
+
+    let mut safe_dy = Vec::new();
+    safe_dy
+        .try_reserve_exact(n_edges)
+        .map_err(|_| FillKernelErr::Memory("out of memory allocating edge deltas"))?;
+    let mut dx_arr = Vec::new();
+    dx_arr
+        .try_reserve_exact(n_edges)
+        .map_err(|_| FillKernelErr::Memory("out of memory allocating edge deltas"))?;
+    for e in 0..n_edges {
+        let dy = y2[e] - y1[e];
+        let sdy = if dy == 0.0 { 1.0 } else { dy };
+        let dx = x2[e] - x1[e];
+        if !sdy.is_finite() || !dx.is_finite() {
+            return Err(FillKernelErr::Value("non-finite edge delta"));
+        }
+        safe_dy.push(sdy);
+        dx_arr.push(dx);
+    }
+
+    let mut xi: Vec<f64> = Vec::with_capacity(32);
+    for j in 0..ny {
+        let py = py_axis[j];
+        xi.clear();
+        for e in 0..n_edges {
+            if (y1[e] > py) != (y2[e] > py) {
+                let x = dx_arr[e] * (py - y1[e]) / safe_dy[e] + x1[e];
+                if !x.is_finite() {
+                    return Err(FillKernelErr::Value("non-finite scanline intercept"));
+                }
+                xi.push(x);
+            }
+        }
+        let m = xi.len();
+        if m == 0 {
+            continue;
+        }
+        xi.sort_unstable_by(f64::total_cmp);
+        let row = &mut out[j * nx..(j + 1) * nx];
+        if px_asc {
+            let mut k = 0usize;
+            for i in 0..nx {
+                let px = px_axis[i];
+                while k < m && xi[k] <= px {
+                    k += 1;
+                }
+                row[i] = ((m - k) & 1) != 0;
+            }
+        } else {
+            for i in 0..nx {
+                let px = px_axis[i];
+                let k = xi.partition_point(|&v| v <= px);
+                row[i] = ((m - k) & 1) != 0;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Wave 72B: Bit-exact Rust twin of `obstacle_map._scanline_inside_rows`.
+#[pyfunction]
+pub fn fill_scanline_inside_rows<'py>(
+    py: Python<'py>,
+    px_axis: PyReadonlyArray1<'py, f64>,
+    py_axis: PyReadonlyArray1<'py, f64>,
+    x1: PyReadonlyArray1<'py, f64>,
+    y1: PyReadonlyArray1<'py, f64>,
+    x2: PyReadonlyArray1<'py, f64>,
+    y2: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Py<PyArray2<bool>>> {
+    let pxs = read_1d_f64_finite(&px_axis, "px_axis")?;
+    let pys = read_1d_f64_finite(&py_axis, "py_axis")?;
+    let x1s = read_1d_f64_finite(&x1, "x1")?;
+    let y1s = read_1d_f64_finite(&y1, "y1")?;
+    let x2s = read_1d_f64_finite(&x2, "x2")?;
+    let y2s = read_1d_f64_finite(&y2, "y2")?;
+    let n = x1s.len();
+    if y1s.len() != n || x2s.len() != n || y2s.len() != n {
+        return Err(PyValueError::new_err("edge arrays must have equal length"));
+    }
+    let ny = pys.len();
+    let nx = pxs.len();
+    let out = scanline_inside_rows_core(pxs, pys, x1s, y1s, x2s, y2s)
+        .map_err(FillKernelErr::into_py)?;
+    let arr = Array2::from_shape_vec((ny, nx), out)
+        .map_err(|e| PyValueError::new_err(format!("shape error: {e}")))?;
+    Ok(arr.into_pyarray(py).unbind())
+}
+
+/// Core bit-exact banded edge-distance kernel matching `obstacle_map._banded_edge_distance_rows`.
+fn banded_edge_distance_rows_core(
+    px_axis: &[f64],
+    py_axis: &[f64],
+    x1: &[f64],
+    y1: &[f64],
+    x2: &[f64],
+    y2: &[f64],
+    threshold: f64,
+) -> Result<Vec<f64>, FillKernelErr> {
+    if !threshold.is_finite() || threshold < 0.0 {
+        return Err(FillKernelErr::Value(
+            "threshold must be finite and non-negative",
+        ));
+    }
+    let nx = px_axis.len();
+    let ny = py_axis.len();
+    let n_edges = x1.len();
+    let total = ny
+        .checked_mul(nx)
+        .ok_or(FillKernelErr::Memory("grid size overflow"))?;
+    // Require ascending axes (caller contract in _banded_edge_distance_rows).
+    for i in 1..nx {
+        if px_axis[i] < px_axis[i - 1] {
+            return Err(FillKernelErr::Value("px_axis must be ascending"));
+        }
+    }
+    for j in 1..ny {
+        if py_axis[j] < py_axis[j - 1] {
+            return Err(FillKernelErr::Value("py_axis must be ascending"));
+        }
+    }
+    let mut out_sq = try_alloc_vec(total, f64::INFINITY)?;
+    if nx == 0 || ny == 0 || n_edges == 0 {
+        return Ok(out_sq);
+    }
+
+    for k in 0..n_edges {
+        let (ex1, ey1, ex2, ey2) = (x1[k], y1[k], x2[k], y2[k]);
+        let lo_x = ex1.min(ex2) - threshold;
+        let hi_x = ex1.max(ex2) + threshold;
+        let lo_y = ey1.min(ey2) - threshold;
+        let hi_y = ey1.max(ey2) + threshold;
+        if !(lo_x.is_finite() && hi_x.is_finite() && lo_y.is_finite() && hi_y.is_finite()) {
+            return Err(FillKernelErr::Value("edge band overflow"));
+        }
+        let i0 = px_axis.partition_point(|&v| v < lo_x);
+        let i1 = px_axis.partition_point(|&v| v <= hi_x);
+        let j0 = py_axis.partition_point(|&v| v < lo_y);
+        let j1 = py_axis.partition_point(|&v| v <= hi_y);
+        if i0 >= i1 || j0 >= j1 {
+            continue;
+        }
+        let dx_e = ex2 - ex1;
+        let dy_e = ey2 - ey1;
+        let seg_len_sq = dx_e * dx_e + dy_e * dy_e;
+        if !seg_len_sq.is_finite() {
+            return Err(FillKernelErr::Value("seg_len_sq overflow"));
+        }
+        if seg_len_sq < 1e-10 {
+            for j in j0..j1 {
+                let ddy = py_axis[j] - ey1;
+                let ddy2 = ddy * ddy;
+                let row = &mut out_sq[j * nx..j * nx + nx];
+                for i in i0..i1 {
+                    let ddx = px_axis[i] - ex1;
+                    let d2 = ddx * ddx + ddy2;
+                    if d2.is_nan() {
+                        return Err(FillKernelErr::Value("distance produced NaN"));
+                    }
+                    if d2 < row[i] {
+                        row[i] = d2;
+                    }
+                }
+            }
+        } else {
+            for j in j0..j1 {
+                let py = py_axis[j];
+                let py_m = py - ey1;
+                let py_dot = py_m * dy_e;
+                let row = &mut out_sq[j * nx..j * nx + nx];
+                for i in i0..i1 {
+                    let px = px_axis[i];
+                    let t_raw = ((px - ex1) * dx_e + py_dot) / seg_len_sq;
+                    let t = if t_raw < 0.0 {
+                        0.0
+                    } else if t_raw > 1.0 {
+                        1.0
+                    } else {
+                        t_raw
+                    };
+                    let cx = ex1 + t * dx_e;
+                    let cy = ey1 + t * dy_e;
+                    let ddx = px - cx;
+                    let ddy = py - cy;
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2.is_nan() {
+                        return Err(FillKernelErr::Value("projection/distance produced NaN"));
+                    }
+                    if d2 < row[i] {
+                        row[i] = d2;
+                    }
+                }
+            }
+        }
+    }
+    for v in &mut out_sq {
+        if v.is_finite() {
+            *v = v.sqrt();
+        }
+    }
+    Ok(out_sq)
+}
+
+/// Wave 72B: Bit-exact Rust twin of `obstacle_map._banded_edge_distance_rows`.
+#[pyfunction]
+pub fn fill_banded_edge_distance_rows<'py>(
+    py: Python<'py>,
+    px_axis: PyReadonlyArray1<'py, f64>,
+    py_axis: PyReadonlyArray1<'py, f64>,
+    x1: PyReadonlyArray1<'py, f64>,
+    y1: PyReadonlyArray1<'py, f64>,
+    x2: PyReadonlyArray1<'py, f64>,
+    y2: PyReadonlyArray1<'py, f64>,
+    threshold: f64,
+) -> PyResult<Py<PyArray2<f64>>> {
+    let pxs = read_1d_f64_finite(&px_axis, "px_axis")?;
+    let pys = read_1d_f64_finite(&py_axis, "py_axis")?;
+    let x1s = read_1d_f64_finite(&x1, "x1")?;
+    let y1s = read_1d_f64_finite(&y1, "y1")?;
+    let x2s = read_1d_f64_finite(&x2, "x2")?;
+    let y2s = read_1d_f64_finite(&y2, "y2")?;
+    let n = x1s.len();
+    if y1s.len() != n || x2s.len() != n || y2s.len() != n {
+        return Err(PyValueError::new_err("edge arrays must have equal length"));
+    }
+    let ny = pys.len();
+    let nx = pxs.len();
+    let out = banded_edge_distance_rows_core(pxs, pys, x1s, y1s, x2s, y2s, threshold)
+        .map_err(FillKernelErr::into_py)?;
+    let arr = Array2::from_shape_vec((ny, nx), out)
+        .map_err(|e| PyValueError::new_err(format!("shape error: {e}")))?;
+    Ok(arr.into_pyarray(py).unbind())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2784,5 +3447,176 @@ mod tests {
             stamp_ref(&mut exp, gj - gy_off, gi - gx_off, r);
         }
         assert_eq!(got, exp);
+    }
+
+    #[test]
+    fn wave72b_scanline_and_banded_edge_distance_exact() {
+        // Concave polygon with horizontal, vertical, genuine diagonal, and zero-length edge
+        let poly = [
+            (0.0, 0.0), (10.0, 0.0), (10.0, 3.0), (6.0, 5.5), (4.0, 4.0),
+            (4.0, 4.0), // degenerate zero-length edge
+            (4.0, 10.0), (0.0, 10.0),
+        ];
+        let mut x1 = Vec::new();
+        let mut y1 = Vec::new();
+        let mut x2 = Vec::new();
+        let mut y2 = Vec::new();
+        for i in 0..poly.len() {
+            let (ax, ay) = poly[i];
+            let (bx, by) = poly[(i + 1) % poly.len()];
+            x1.push(ax); y1.push(ay); x2.push(bx); y2.push(by);
+        }
+        let pxs: Vec<f64> = (-10..=60).map(|k| k as f64 * 0.25).collect();
+        let pys: Vec<f64> = (-10..=60).map(|k| k as f64 * 0.25).collect();
+        let inside = scanline_inside_rows_core(&pxs, &pys, &x1, &y1, &x2, &y2).unwrap();
+        let nx = pxs.len();
+        // Exact reference check across all grid points (including across diagonal edges)
+        for (j, &py) in pys.iter().enumerate() {
+            for (i, &px) in pxs.iter().enumerate() {
+                let mut crossings = 0usize;
+                for e in 0..x1.len() {
+                    if (y1[e] > py) != (y2[e] > py) {
+                        let xi = (x2[e] - x1[e]) * (py - y1[e]) / (y2[e] - y1[e]) + x1[e];
+                        if px < xi {
+                            crossings += 1;
+                        }
+                    }
+                }
+                assert_eq!(inside[j * nx + i], (crossings & 1) == 1);
+            }
+        }
+        // Non-ascending px_axis matches ascending bit-for-bit
+        let pxs_rev: Vec<f64> = pxs.iter().copied().rev().collect();
+        let inside_rev = scanline_inside_rows_core(&pxs_rev, &pys, &x1, &y1, &x2, &y2).unwrap();
+        for j in 0..pys.len() {
+            for i in 0..nx {
+                assert_eq!(inside[j * nx + i], inside_rev[j * nx + (nx - 1 - i)]);
+            }
+        }
+        // Banded edge distance exact bit parity vs dense reference within threshold
+        let thr = 1.5;
+        let dist = banded_edge_distance_rows_core(&pxs, &pys, &x1, &y1, &x2, &y2, thr).unwrap();
+        for (j, &py) in pys.iter().enumerate() {
+            for (i, &px) in pxs.iter().enumerate() {
+                let mut best_sq = f64::INFINITY;
+                for e in 0..x1.len() {
+                    let (ex1, ey1, ex2, ey2) = (x1[e], y1[e], x2[e], y2[e]);
+                    let lo_x = ex1.min(ex2) - thr;
+                    let hi_x = ex1.max(ex2) + thr;
+                    let lo_y = ey1.min(ey2) - thr;
+                    let hi_y = ey1.max(ey2) + thr;
+                    if px < lo_x || px > hi_x || py < lo_y || py > hi_y {
+                        continue;
+                    }
+                    let (dx_e, dy_e) = (ex2 - ex1, ey2 - ey1);
+                    let sl2 = dx_e * dx_e + dy_e * dy_e;
+                    let d2 = if sl2 < 1e-10 {
+                        (px - ex1) * (px - ex1) + (py - ey1) * (py - ey1)
+                    } else {
+                        let t = (((px - ex1) * dx_e + (py - ey1) * dy_e) / sl2).clamp(0.0, 1.0);
+                        let (ddx, ddy) = (px - (ex1 + t * dx_e), py - (ey1 + t * dy_e));
+                        ddx * ddx + ddy * ddy
+                    };
+                    if d2 < best_sq {
+                        best_sq = d2;
+                    }
+                }
+                let exp = if best_sq.is_finite() { best_sq.sqrt() } else { f64::INFINITY };
+                assert_eq!(dist[j * nx + i].to_bits(), exp.to_bits());
+            }
+        }
+        // M3 witness: finite segment + extreme coords producing NaN projection returns Err
+        let err = banded_edge_distance_rows_core(
+            &[1e160], &[-1e160], &[0.0], &[0.0], &[1e150], &[1e150], 2e160,
+        );
+        assert_eq!(err, Err(FillKernelErr::Value("projection/distance produced NaN")));
+        // H1 witness: impossible allocation fails cleanly with FillKernelErr::Memory
+        assert_eq!(
+            try_alloc_vec::<f64>(usize::MAX / 4, 0.0),
+            Err(FillKernelErr::Memory("allocation size overflow"))
+        );
+    }
+
+    #[test]
+    fn wave72b_carve_rects_matches_reference() {
+        let (nx, ny) = (32usize, 28usize);
+        let (x0, y0, cell, er) = (-2.0f64, -1.5f64, 0.2f64, 0.1f64);
+        let ang = 33.0f64.to_radians();
+        let (ca, sa) = (ang.cos(), ang.sin());
+        let reach = 0.8f64.hypot(0.4f64);
+        let rects: Vec<f64> = vec![
+            1.0, 1.0, 0.6, 0.4, 1.0, 0.0, 0.4, 0.6, 1.6, 1.4, 0.25,
+            2.5, 2.0, 0.8, 0.4, ca, sa, 2.5 - reach, 2.0 - reach, 2.5 + reach, 2.0 + reach, 0.2,
+        ];
+        // Test all 3 grid modes: core=None (conservative), sub=1, sub=2
+        for (mode_sub, has_core) in [(1usize, false), (1usize, true), (2usize, true)] {
+            let mut free_rs = vec![1u8; nx * ny];
+            let mut core_rs = vec![1u8; nx * mode_sub * ny * mode_sub];
+            if has_core {
+                fill_carve_rects_core(
+                    &mut free_rs, nx, ny, Some((&mut core_rs, nx * mode_sub, ny * mode_sub)),
+                    x0, y0, cell, mode_sub, er, &rects,
+                ).unwrap();
+            } else {
+                fill_carve_rects_core(
+                    &mut free_rs, nx, ny, None,
+                    x0, y0, cell, mode_sub, er, &rects,
+                ).unwrap();
+            }
+            let mut free_ref = vec![1u8; nx * ny];
+            let mut core_ref = vec![1u8; nx * mode_sub * ny * mode_sub];
+            let fc = cell / mode_sub as f64;
+            for row in rects.chunks_exact(11) {
+                let (px, py, hx, hy, ca, sa, r) = (row[0], row[1], row[2], row[3], row[4], row[5], row[10]);
+                let rc = r + er;
+                for i in 0..nx {
+                    let x = x0 + (i as f64 + 0.5) * cell;
+                    for j in 0..ny {
+                        let y = y0 + (j as f64 + 0.5) * cell;
+                        let dx = x - px;
+                        let dy = y - py;
+                        let (ox, oy) = if ca == 1.0 && sa == 0.0 {
+                            (nan_max0(dx.abs() - hx), nan_max0(dy.abs() - hy))
+                        } else {
+                            (nan_max0((dx * ca + dy * sa).abs() - hx), nan_max0((-dx * sa + dy * ca).abs() - hy))
+                        };
+                        if !(ox * ox + oy * oy >= r * r) {
+                            free_ref[i * ny + j] = 0;
+                        }
+                    }
+                }
+                if has_core {
+                    for i in 0..(nx * mode_sub) {
+                        let x = x0 + (i as f64 + 0.5) * fc;
+                        for j in 0..(ny * mode_sub) {
+                            let y = y0 + (j as f64 + 0.5) * fc;
+                            let dx = x - px;
+                            let dy = y - py;
+                            let (ox, oy) = if ca == 1.0 && sa == 0.0 {
+                                (nan_max0(dx.abs() - hx), nan_max0(dy.abs() - hy))
+                            } else {
+                                (nan_max0((dx * ca + dy * sa).abs() - hx), nan_max0((-dx * sa + dy * ca).abs() - hy))
+                            };
+                            if !(ox * ox + oy * oy >= rc * rc) {
+                                core_ref[i * (ny * mode_sub) + j] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(free_rs, free_ref);
+            if has_core {
+                assert_eq!(core_rs, core_ref);
+            }
+        }
+        // L2 witness: NaN in rotated rectangle component clears cell via nan_max0
+        let c45 = std::f64::consts::FRAC_1_SQRT_2;
+        let mut f_nan = vec![1u8; 4];
+        let r_nan = vec![
+            -5e307, -5e307, 7e307, 7e307, c45, c45, -1e308, -1e308, 1e308, 1e308, 1.0,
+        ];
+        fill_carve_rects_core(&mut f_nan, 2, 2, None, 0.0, 0.0, 9e307, 1, 0.0, &r_nan).unwrap();
+        // Cell (1, 1) has dx = dy = 1.35e308 + 5e307 -> +inf -> (-dx*sa + dy*ca) = NaN -> cleared (0)
+        assert_eq!(f_nan[3], 0);
     }
 }

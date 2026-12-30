@@ -157,20 +157,28 @@ class TestRustFillKernels(unittest.TestCase):
         for z in pcb.zones:
             pfm._STATIC_BASE_CACHE.clear()
             m_rs = pfm.ZoneFillModel(pcb, z)
+            import obstacle_map as _om
             saved = {}
             for nm in (
-                "_rust_fill_carve_segments", "_rust_fill_and_fine",
-                "_rust_fill_dilate_disc", "_rust_fill_spread_labels",
-                "_rust_fill_label_components", "_rust_fill_find_round_pinch_bridges",
+                "_rust_fill_carve_segments", "_rust_fill_carve_rects",
+                "_rust_fill_and_fine", "_rust_fill_dilate_disc",
+                "_rust_fill_spread_labels", "_rust_fill_label_components",
+                "_rust_fill_find_round_pinch_bridges",
             ):
-                saved[nm] = getattr(pfm, nm)
+                saved[(pfm, nm)] = getattr(pfm, nm)
                 setattr(pfm, nm, None)
+            for nm in (
+                "_rust_fill_scanline_inside_rows",
+                "_rust_fill_banded_edge_distance_rows",
+            ):
+                saved[(_om, nm)] = getattr(_om, nm)
+                setattr(_om, nm, None)
             pfm._STATIC_BASE_CACHE.clear()
             try:
                 m_py = pfm.ZoneFillModel(pcb, z)
             finally:
-                for nm, fn in saved.items():
-                    setattr(pfm, nm, fn)
+                for (mod, nm), fn in saved.items():
+                    setattr(mod, nm, fn)
                 pfm._STATIC_BASE_CACHE.clear()
             self.assertEqual(m_rs._n, m_py._n)
             self.assertTrue(np.array_equal(m_rs.labels, m_py.labels))

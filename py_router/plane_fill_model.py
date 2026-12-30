@@ -70,6 +70,20 @@ except ImportError:
     _rust_fill_label_components = None
     _rust_fill_find_round_pinch_bridges = None
 
+try:
+    from grid_router import fill_carve_rects as _rust_fill_carve_rects
+except ImportError:
+    _rust_fill_carve_rects = None
+
+
+def _is_exact_f64_scalar(v) -> bool:
+    t = type(v)
+    return (
+        t is float
+        or t is np.float64
+        or (t is int and -9007199254740992 <= v <= 9007199254740992)
+    )
+
 _STATIC_BASE_CACHE_LIMIT = 192
 _STATIC_BASE_CACHE_MAX_BYTES = 256 * 1024 * 1024
 _STATIC_BASE_CACHE = OrderedDict()
@@ -921,6 +935,14 @@ class ZoneFillModel:
                     max(0, int((lo_y - y0) / step)),
                     min(n_y, int((hi_y - y0) / step) + 2))
 
+        _defer_stamps = False
+        _can_defer_grid = (
+            _is_exact_f64_scalar(x0) and _is_exact_f64_scalar(y0)
+            and _is_exact_f64_scalar(cell) and _is_exact_f64_scalar(_er)
+        )
+        _defer_seg_rows = []
+        _defer_rect_rows = []
+
         def _carve(geom, bx0, by0, bx1, by1, R):
             """Keep-out of the object `geom` (see _geom_dist), whose extent
             is the box bx0..bx1 x by0..by1: `free` loses the cells within R
@@ -931,6 +953,28 @@ class ZoneFillModel:
                 if (bx1 + m >= x0 and bx0 - m <= gx1
                         and by1 + m >= y0 and by0 - m <= gy1):
                     _carves.append((geom, bx0, by0, bx1, by1, R))
+            if _defer_stamps and _can_defer_grid and _is_exact_f64_scalar(R) and R >= 0.0 and math.isfinite(R):
+                _gk = geom[0]
+                if _gk == 's' and _rust_fill_carve_segments is not None:
+                    _g1, _g2, _g3, _g4 = geom[1], geom[2], geom[3], geom[4]
+                    if (_is_exact_f64_scalar(_g1) and _is_exact_f64_scalar(_g2)
+                            and _is_exact_f64_scalar(_g3) and _is_exact_f64_scalar(_g4)):
+                        _defer_seg_rows.append((_g1, _g2, _g3, _g4, R))
+                        return
+                if _gk == 'r' and _rust_fill_carve_rects is not None:
+                    _g1, _g2, _g3, _g4, _g5, _g6 = (
+                        geom[1], geom[2], geom[3], geom[4], geom[5], geom[6]
+                    )
+                    if (_is_exact_f64_scalar(_g1) and _is_exact_f64_scalar(_g2)
+                            and _is_exact_f64_scalar(_g3) and _is_exact_f64_scalar(_g4)
+                            and _is_exact_f64_scalar(_g5) and _is_exact_f64_scalar(_g6)
+                            and _is_exact_f64_scalar(bx0) and _is_exact_f64_scalar(by0)
+                            and _is_exact_f64_scalar(bx1) and _is_exact_f64_scalar(by1)):
+                        _defer_rect_rows.append((
+                            _g1, _g2, _g3, _g4, _g5, _g6,
+                            bx0, by0, bx1, by1, R,
+                        ))
+                        return
             _stamp_ko(geom, bx0, by0, bx1, by1, R)
 
         def _stamp_ko(geom, bx0, by0, bx1, by1, R, coarse=True, fine=True):
@@ -1246,6 +1290,7 @@ class ZoneFillModel:
             _clips = list(_s_clips)
             _outer_rings = list(_s_outer_rings)
         else:
+            _defer_stamps = (_rust_fill_carve_segments is not None or _rust_fill_carve_rects is not None)
             for plist in pcb_data.pads_by_net.values():
                 for p in plist:
                     if net_id and p.net_id == net_id:
@@ -1320,6 +1365,30 @@ class ZoneFillModel:
                     if len(_r) >= 3:
                         _stamp_ring_band(_r)
                 guard = guard_base
+
+            _defer_stamps = False
+            if _defer_seg_rows:
+                try:
+                    _rust_fill_carve_segments(
+                        free, core, float(x0), float(y0), float(cell),
+                        int(sub), float(_er), np.asarray(_defer_seg_rows, dtype=np.float64),
+                    )
+                except (ValueError, TypeError):
+                    for _ax, _ay, _bx, _by, _rr in _defer_seg_rows:
+                        _stamp_ko(('s', _ax, _ay, _bx, _by, True),
+                                  min(_ax, _bx), min(_ay, _by), max(_ax, _bx), max(_ay, _by), _rr)
+                _defer_seg_rows.clear()
+            if _defer_rect_rows:
+                try:
+                    _rust_fill_carve_rects(
+                        free, core, float(x0), float(y0), float(cell),
+                        int(sub), float(_er), np.asarray(_defer_rect_rows, dtype=np.float64),
+                    )
+                except (ValueError, TypeError):
+                    for _px, _py, _hx, _hy, _ca, _sa, _bx0, _by0, _bx1, _by1, _rr in _defer_rect_rows:
+                        _stamp_ko(('r', _px, _py, _hx, _hy, _ca, _sa),
+                                  _bx0, _by0, _bx1, _by1, _rr)
+                _defer_rect_rows.clear()
 
             global _STATIC_BASE_CACHE_BYTES
             _sb_val = (

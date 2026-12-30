@@ -7653,6 +7653,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(geometry_kernels::compute_mst_edges_rs, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::polylabel_radius_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_carve_segments, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_carve_rects, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_and_fine, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_dilate_disc, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_near_resample_dilate_and_rs, m)?)?;
@@ -7662,6 +7663,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fill_kernels::carve_fragility_window_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_spread_labels, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_label_components, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_scanline_inside_rows, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_kernels::fill_banded_edge_distance_rows, m)?)?;
     m.add_function(wrap_pyfunction!(fill_kernels::fill_find_round_pinch_bridges, m)?)?;
     m.add_function(wrap_pyfunction!(plan_search::plan_search, m)?)?;
     m.add_function(wrap_pyfunction!(lattice_route::lattice_route, m)?)?;
