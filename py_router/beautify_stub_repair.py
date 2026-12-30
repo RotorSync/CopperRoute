@@ -1226,13 +1226,38 @@ def _pour_trial_views(pcb_data, nid, zones_nid, rem_id_set, add_list, ncache,
     pours = _pv_pour_zones(zones_nid)
     if not pours or pcb_data is None:
         return pcb_data, pcb_data
-    from plane_fill_model import CopperView as _pv_CopperView, _higher_pours as _pv_higher
-    has_higher = ncache.get('_has_higher_pour') if ncache is not None else None
-    if has_higher is None:
-        has_higher = any(_pv_higher(pcb_data, z) for z in pours)
+    from plane_fill_model import (
+        CopperView as _pv_CopperView,
+        _higher_pours as _pv_higher,
+    )
+    hp_layers = ncache.get('_higher_pour_layers') if ncache is not None else None
+    if hp_layers is None:
+        # H1/H2: layer-level scoping is unconditionally exact across arbitrary
+        # netclass clearances and transitive multi-priority chains on a layer,
+        # because a segment on layer L1 can never carve or alter a copper pour
+        # on layer L2 != L1.
+        hp_layers = frozenset(
+            z.layer for z in pours if _pv_higher(pcb_data, z)
+        )
         if ncache is not None:
-            ncache['_has_higher_pour'] = has_higher
-    if has_higher:
+            ncache['_higher_pour_layers'] = hp_layers
+            ncache['_has_higher_pour'] = bool(hp_layers)
+    touches_higher = False
+    if hp_layers:
+        src_segs = base_segs_override if base_segs_override is not None else pcb_data.segments
+        for seg in src_segs:
+            if id(seg) in rem_id_set and seg.layer in hp_layers:
+                touches_higher = True
+                break
+        if not touches_higher and add_list:
+            for seg in add_list:
+                if seg.layer in hp_layers:
+                    touches_higher = True
+                    break
+    if touches_higher:
+        if ncache is not None:
+            ncache['_last_trial_used_cv'] = False
+            ncache.pop('_cv', None)
         if base_segs_override is not None:
             other_segs = [s for s in pcb_data.segments if s.net_id != nid]
             base_v = _pv_CopperView(pcb_data, other_segs + list(base_segs_override), pcb_data.vias)
@@ -1249,9 +1274,17 @@ def _pour_trial_views(pcb_data, nid, zones_nid, rem_id_set, add_list, ncache,
         return base_v, trial_v
     cv = ncache.get('_cv') if ncache is not None else None
     if cv is None:
-        cv = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
+        # H3: if base_segs_override was mutated by an earlier replay edit on an
+        # hp_layer, construct _cv from the current override rather than stale pcb_data.segments.
+        if base_segs_override is not None and hp_layers:
+            other_segs = [s for s in pcb_data.segments if s.net_id != nid]
+            cv = _pv_CopperView(pcb_data, other_segs + list(base_segs_override), pcb_data.vias)
+        else:
+            cv = _pv_CopperView(pcb_data, pcb_data.segments, pcb_data.vias)
         if ncache is not None:
             ncache['_cv'] = cv
+    if ncache is not None:
+        ncache['_last_trial_used_cv'] = True
     return cv, cv
 
 

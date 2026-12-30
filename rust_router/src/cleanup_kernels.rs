@@ -553,6 +553,465 @@ pub fn jog_deviations(
 // (dx, dy, length, angle modulo 180). Missing boundary edges have length 0.
 type Leg = (f64, f64, f64, f64);
 type Metrics = (usize, bool, usize, f64, bool);
+#[inline]
+fn py_round4(v: f64) -> f64 {
+    if !v.is_finite() {
+        return v;
+    }
+    let q = crate::sexpr_fast::quantize_coord(v, 4);
+    if q == 0 {
+        if v.is_sign_negative() { -0.0 } else { 0.0 }
+    } else {
+        (q as f64) / 10000.0
+    }
+}
+
+#[inline]
+fn add_key_coord(v: f64) -> i64 {
+    (v * 10000.0 + if v >= 0.0 { 0.5 } else { -0.5 }) as i64
+}
+
+fn eval_cand_metrics(
+    norm: &Norm<'_>,
+    pts: &[Pt],
+    prev: Leg,
+    next: Leg,
+) -> PyResult<Metrics> {
+    let mut bends = 0usize;
+    let mut hook = false;
+    let mut off = 0usize;
+    let mut turn = |a: Leg, b: Leg| {
+        let da = (a.3 - b.3).abs() % 180.0;
+        let da = da.min(180.0 - da);
+        bends += usize::from(da > 2.0);
+        let rem = da % 45.0;
+        off += usize::from(rem.min(45.0 - rem) > 1.0);
+        if a.2 > 1e-6 && b.2 > 1e-6 {
+            hook |= (a.0 * b.0 + a.1 * b.1) / (a.2 * b.2) < -0.10;
+        }
+    };
+    let mut first = prev;
+    let mut last = prev;
+    let mut length = 0.0;
+    for (k, w) in pts.windows(2).enumerate() {
+        let (dx, dy) = delta(w[0], w[1]);
+        let len = norm.length(dx, dy)?;
+        let leg = (dx, dy, len, dy.atan2(dx).to_degrees().rem_euclid(180.0));
+        length += len;
+        if k == 0 {
+            first = leg;
+        }
+        if k > 0 || (prev.2 > 1e-6 && len > 1e-6) {
+            turn(last, leg);
+        }
+        last = leg;
+    }
+    if next.2 > 1e-6 && last.2 > 1e-6 {
+        turn(last, next);
+    }
+    let right = pts.len() == 3
+        && (first.0 * last.0 + first.1 * last.1).abs() < 1e-4 * first.2 * last.2;
+    Ok((bends, hook, off, length, right))
+}
+
+#[inline]
+fn sum_py_compat(vals: impl Iterator<Item = f64>, compensated: bool) -> f64 {
+    if !compensated {
+        return vals.sum();
+    }
+    // Neumaier compensated summation matching CPython 3.12+ float sum()
+    let mut sum = 0.0f64;
+    let mut c = 0.0f64;
+    for x in vals {
+        let t = sum + x;
+        if sum.abs() >= x.abs() {
+            c += (sum - t) + x;
+        } else {
+            c += (x - t) + sum;
+        }
+        sum = t;
+    }
+    sum + c
+}
+
+#[inline]
+fn dedup_sorted_round4_preserving_sign(vals: impl Iterator<Item = f64>) -> Vec<f64> {
+    // Matches Python `sorted({round(v, 4) for v in vals})` including preserving
+    // the sign of the first-seen zero (-0.0 vs +0.0).
+    let mut uniq: Vec<f64> = Vec::new();
+    for v in vals {
+        let r = py_round4(v);
+        if !uniq.iter().any(|&u| u == r) {
+            uniq.push(r);
+        }
+    }
+    uniq.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    uniq
+}
+
+fn generate_pro_octolinear_inter(
+    norm: &Norm<'_>,
+    a: Pt,
+    b: Pt,
+    span_poly: &[Pt],
+    cur_bends: usize,
+    max_dev: f64,
+    prefer_face_corners: bool,
+    allow_micro_90: bool,
+    conservative: bool,
+    compensated_sum: bool,
+) -> PyResult<Vec<Vec<Pt>>> {
+    let (ax, ay) = a;
+    let (bx, by) = b;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let adx = dx.abs();
+    let ady = dy.abs();
+    let sx = if dx >= 0.0 { 1.0 } else { -1.0 };
+    let sy = if dy >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut out: Vec<Vec<Pt>> = Vec::with_capacity(16);
+    let mut seen: Vec<Vec<(i64, i64)>> = Vec::with_capacity(16);
+
+    let mut add = |pts_inter: Vec<Pt>| {
+        let key: Vec<(i64, i64)> = pts_inter
+            .iter()
+            .map(|p| (add_key_coord(p.0), add_key_coord(p.1)))
+            .collect();
+        if seen.iter().any(|k| *k == key) {
+            return;
+        }
+        let mut px0 = ax;
+        let mut py0 = ay;
+        for &(px1, py1) in &pts_inter {
+            let ddx = px1 - px0;
+            let ddy = py1 - py0;
+            if ddx * ddx + ddy * ddy < 1e-8 {
+                return;
+            }
+            px0 = px1;
+            py0 = py1;
+        }
+        let ddx = bx - px0;
+        let ddy = by - py0;
+        if ddx * ddx + ddy * ddy < 1e-8 {
+            return;
+        }
+        seen.push(key);
+        out.push(pts_inter);
+    };
+
+    // 0-bend & 1-bend candidates (_octolinear_intermediates)
+    if adx < 1e-9 || ady < 1e-9 || (adx - ady).abs() < 1e-6 {
+        add(Vec::new());
+    }
+    if adx >= ady {
+        add(vec![(py_round4(ax + sx * ady), py_round4(by))]);
+        add(vec![(py_round4(bx - sx * ady), py_round4(ay))]);
+    } else {
+        add(vec![(py_round4(bx), py_round4(ay + sy * adx))]);
+        add(vec![(py_round4(ax), py_round4(by - sy * adx))]);
+    }
+
+    // _poly_has_hook(span_poly)
+    let mut has_hook = false;
+    if span_poly.len() >= 3 {
+        for q in 1..(span_poly.len() - 1) {
+            let vx1 = span_poly[q].0 - span_poly[q - 1].0;
+            let vy1 = span_poly[q].1 - span_poly[q - 1].1;
+            let vx2 = span_poly[q + 1].0 - span_poly[q].0;
+            let vy2 = span_poly[q + 1].1 - span_poly[q].1;
+            let l1 = norm.length(vx1, vy1)?;
+            let l2 = norm.length(vx2, vy2)?;
+            if l1 > 1e-6 && l2 > 1e-6 && (vx1 * vx2 + vy1 * vy2) / (l1 * l2) < -0.10 {
+                has_hook = true;
+                break;
+            }
+        }
+    }
+
+    let mut has_micro_leg = false;
+    if allow_micro_90 && cur_bends >= 2 && !prefer_face_corners && !has_hook {
+        for qi in 0..span_poly.len().saturating_sub(1) {
+            let ldx = span_poly[qi + 1].0 - span_poly[qi].0;
+            let ldy = span_poly[qi + 1].1 - span_poly[qi].1;
+            if ldx * ldx + ldy * ldy < 0.2025 {
+                has_micro_leg = true;
+                break;
+            }
+        }
+    }
+    if (prefer_face_corners || has_hook || has_micro_leg)
+        && cur_bends >= 2
+        && adx > 0.04
+        && ady > 0.04
+    {
+        add(vec![(py_round4(ax), py_round4(by))]);
+        add(vec![(py_round4(bx), py_round4(ay))]);
+    }
+    if (cur_bends < 2 && !has_hook) || span_poly.len() < 4 {
+        return Ok(out);
+    }
+
+    let inter_verts = &span_poly[1..(span_poly.len() - 1)];
+
+    // A. Parallel-offset 45-chamfered trunk
+    let par_cap = if conservative { 0.30 } else if max_dev < 0.85 { max_dev } else { 0.85 };
+    if adx > 0.12 && ady <= par_cap && ady < 0.35 * adx {
+        if !inter_verts.is_empty() {
+            let mut mn = inter_verts[0].1;
+            let mut mx = mn;
+            for p in &inter_verts[1..] {
+                if p.1 < mn { mn = p.1; }
+                if p.1 > mx { mx = p.1; }
+            }
+            let mut yt_cands = Vec::with_capacity(4);
+            yt_cands.push(mn);
+            yt_cands.push(mx);
+            yt_cands.push(0.5 * (mn + mx));
+            if cur_bends >= 3 && inter_verts.len() >= 3 {
+                let s_ys = dedup_sorted_round4_preserving_sign(inter_verts.iter().map(|p| p.1));
+                if s_ys.len() >= 3 {
+                    yt_cands.push(s_ys[s_ys.len() / 2]);
+                }
+            }
+            for yt in yt_cands {
+                let d1 = (yt - ay).abs();
+                let d2 = (yt - by).abs();
+                if d1.max(d2) > max_dev || d1 + d2 >= adx - 0.02 {
+                    continue;
+                }
+                let mut inter_pts = Vec::with_capacity(2);
+                if d1 > 1e-4 {
+                    inter_pts.push((py_round4(ax + sx * d1), py_round4(yt)));
+                }
+                if d2 > 1e-4 {
+                    inter_pts.push((py_round4(bx - sx * d2), py_round4(yt)));
+                }
+                if !inter_pts.is_empty() {
+                    add(inter_pts);
+                }
+            }
+        }
+    } else if ady > 0.12 && adx <= par_cap && adx < 0.35 * ady {
+        if !inter_verts.is_empty() {
+            let mut mn = inter_verts[0].0;
+            let mut mx = mn;
+            for p in &inter_verts[1..] {
+                if p.0 < mn { mn = p.0; }
+                if p.0 > mx { mx = p.0; }
+            }
+            let mut xt_cands = Vec::with_capacity(4);
+            xt_cands.push(mn);
+            xt_cands.push(mx);
+            xt_cands.push(0.5 * (mn + mx));
+            if cur_bends >= 3 && inter_verts.len() >= 3 {
+                let s_xs = dedup_sorted_round4_preserving_sign(inter_verts.iter().map(|p| p.0));
+                if s_xs.len() >= 3 {
+                    xt_cands.push(s_xs[s_xs.len() / 2]);
+                }
+            }
+            for xt in xt_cands {
+                let d1 = (xt - ax).abs();
+                let d2 = (xt - bx).abs();
+                if d1.max(d2) > max_dev || d1 + d2 >= ady - 0.02 {
+                    continue;
+                }
+                let mut inter_pts = Vec::with_capacity(2);
+                if d1 > 1e-4 {
+                    inter_pts.push((py_round4(xt), py_round4(ay + sy * d1)));
+                }
+                if d2 > 1e-4 {
+                    inter_pts.push((py_round4(xt), py_round4(by - sy * d2)));
+                }
+                if !inter_pts.is_empty() {
+                    add(inter_pts);
+                }
+            }
+        }
+    } else if (adx - ady).abs() < 1e-3 && adx > 0.12 {
+        let inv_s2 = 0.7071067811865475f64;
+        let nx_v = -sy * inv_s2;
+        let ny_v = sx * inv_s2;
+        if !inter_verts.is_empty() {
+            let mut mn = (inter_verts[0].0 - ax) * nx_v + (inter_verts[0].1 - ay) * ny_v;
+            let mut mx = mn;
+            for p in &inter_verts[1..] {
+                let off = (p.0 - ax) * nx_v + (p.1 - ay) * ny_v;
+                if off < mn { mn = off; }
+                if off > mx { mx = off; }
+            }
+            for d in [mn, mx, 0.5 * (mn + mx)] {
+                if !(0.015 <= d.abs() && d.abs() <= max_dev) {
+                    continue;
+                }
+                let step = d.abs() * 1.4142135623730951f64;
+                if 2.0 * step >= adx - 0.02 {
+                    continue;
+                }
+                let (m1, m2) = if -sx * sy * d > 0.0 {
+                    (
+                        (py_round4(ax + sx * step), py_round4(ay)),
+                        (py_round4(bx), py_round4(by - sy * step)),
+                    )
+                } else {
+                    (
+                        (py_round4(ax), py_round4(ay + sy * step)),
+                        (py_round4(bx - sx * step), py_round4(by)),
+                    )
+                };
+                add(vec![m1, m2]);
+            }
+        }
+    }
+
+    // B. Midpoint & extreme-corridor Z-chords
+    if adx > 0.04 && ady > 0.04 && (adx - ady).abs() > 0.01 {
+        let mut mid_pts: Vec<Pt> = Vec::with_capacity(6);
+        mid_pts.push(span_poly[span_poly.len() / 2]);
+        if inter_verts.len() >= 2 {
+            let n_iv = inter_verts.len() as f64;
+            let cx = sum_py_compat(inter_verts.iter().map(|p| p.0), compensated_sum) / n_iv;
+            let cy = sum_py_compat(inter_verts.iter().map(|p| p.1), compensated_sum) / n_iv;
+            mid_pts.push((cx, cy));
+            let lo_x = ax.min(bx);
+            let hi_x = ax.max(bx);
+            let lo_y = ay.min(by);
+            let hi_y = ay.max(by);
+            let in_xs = dedup_sorted_round4_preserving_sign(
+                inter_verts
+                    .iter()
+                    .filter(|p| p.0 > lo_x + 0.015 && p.0 < hi_x - 0.015)
+                    .map(|p| p.0),
+            );
+            let in_ys = dedup_sorted_round4_preserving_sign(
+                inter_verts
+                    .iter()
+                    .filter(|p| p.1 > lo_y + 0.015 && p.1 < hi_y - 0.015)
+                    .map(|p| p.1),
+            );
+            if !in_xs.is_empty() {
+                mid_pts.push((in_xs[0], cy));
+                if in_xs.len() > 1 {
+                    mid_pts.push((*in_xs.last().unwrap(), cy));
+                }
+            }
+            if !in_ys.is_empty() {
+                mid_pts.push((cx, in_ys[0]));
+                if in_ys.len() > 1 {
+                    mid_pts.push((cx, *in_ys.last().unwrap()));
+                }
+            }
+        }
+        for (mx, my) in mid_pts {
+            if adx > ady {
+                let x1 = mx - sx * ady * 0.5;
+                let x2 = mx + sx * ady * 0.5;
+                if (x1 - ax) * sx > 0.02 && (bx - x2) * sx > 0.02 {
+                    add(vec![(py_round4(x1), py_round4(ay)), (py_round4(x2), py_round4(by))]);
+                }
+                let dy1 = my - ay;
+                let dy2 = by - my;
+                if dy1 * sy > 0.02 && dy2 * sy > 0.02 {
+                    let x1 = ax + sx * dy1.abs();
+                    let x2 = bx - sx * dy2.abs();
+                    if (x2 - x1) * sx > 0.02 {
+                        add(vec![(py_round4(x1), py_round4(my)), (py_round4(x2), py_round4(my))]);
+                    }
+                }
+            } else {
+                let y1 = my - sy * adx * 0.5;
+                let y2 = my + sy * adx * 0.5;
+                if (y1 - ay) * sy > 0.02 && (by - y2) * sy > 0.02 {
+                    add(vec![(py_round4(ax), py_round4(y1)), (py_round4(bx), py_round4(y2))]);
+                }
+                let dx1 = mx - ax;
+                let dx2 = bx - mx;
+                if dx1 * sx > 0.02 && dx2 * sx > 0.02 {
+                    let y1 = ay + sy * dx1.abs();
+                    let y2 = by - sy * dx2.abs();
+                    if (y2 - y1) * sy > 0.02 {
+                        add(vec![(py_round4(mx), py_round4(y1)), (py_round4(mx), py_round4(y2))]);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn jog_pro_candidates_and_metrics(
+    py: Python<'_>,
+    span_poly: Vec<Pt>,
+    cur_bends: usize,
+    max_dev: f64,
+    prefer_face_corners: bool,
+    allow_micro_90: bool,
+    conservative: bool,
+    straight_only: bool,
+    prev: Leg,
+    next: Leg,
+    orig_eff_bends: usize,
+    orig_has_hook: bool,
+) -> PyResult<Option<Vec<(Vec<Pt>, Metrics)>>> {
+    if span_poly.len() < 2 {
+        return Ok(Some(Vec::new()));
+    }
+    // Codex Low #1/#2/#4: cleanly defer nonfinite or astronomical coordinates
+    // to Python so exact NaN/Inf/Overflow/arbitrary-precision semantics hold.
+    const COORD_BOUND: f64 = 1e8;
+    if !max_dev.is_finite()
+        || !prev.0.is_finite() || !prev.1.is_finite() || !prev.2.is_finite() || !prev.3.is_finite()
+        || !next.0.is_finite() || !next.1.is_finite() || !next.2.is_finite() || !next.3.is_finite()
+        || span_poly.iter().any(|p| {
+            !p.0.is_finite() || !p.1.is_finite()
+                || p.0.abs() > COORD_BOUND || p.1.abs() > COORD_BOUND
+        })
+    {
+        return Ok(None);
+    }
+    let version = py.version_info();
+    let compensated_sum = (version.major, version.minor) >= (3, 12);
+    let norm = Norm::new(py)?;
+    let a = span_poly[0];
+    let b = *span_poly.last().unwrap();
+    let inters = generate_pro_octolinear_inter(
+        &norm,
+        a,
+        b,
+        &span_poly,
+        cur_bends,
+        max_dev,
+        prefer_face_corners,
+        allow_micro_90,
+        conservative,
+        compensated_sum,
+    )?;
+    let mut results: Vec<(Vec<Pt>, Metrics)> = Vec::with_capacity(inters.len());
+    for inter in inters {
+        if straight_only && !inter.is_empty() {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(inter.len() + 2);
+        pts.push(a);
+        pts.extend_from_slice(&inter);
+        pts.push(b);
+        let metric = eval_cand_metrics(&norm, &pts, prev, next)?;
+        let (cand_eff_bends, new_has_hook, _, _, _) = metric;
+        if cand_eff_bends > orig_eff_bends {
+            continue;
+        }
+        if new_has_hook && !(orig_has_hook && cand_eff_bends < orig_eff_bends) {
+            continue;
+        }
+        results.push((pts, metric));
+    }
+    Ok(Some(results))
+}
+
 #[pyfunction]
 pub fn jog_metrics(
     py: Python<'_>,
@@ -2686,5 +3145,27 @@ mod tests {
         // At k=0 (px=1.5, py=0.0): pos=1.0-0.125=0.875, neg=0.8-0.1=0.7
         assert!((res[0].0.unwrap() - 0.875).abs() < 1e-15);
         assert!((res[0].1.unwrap() - 0.7).abs() < 1e-15);
+    }
+
+    #[test]
+    fn wave58_py_round4_and_pro_candidates() {
+        assert_eq!(py_round4(1.23455), 1.2346);
+        assert_eq!(py_round4(0.00005), 0.0001);
+        assert_eq!(py_round4(-0.00001).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(py_round4(0.00001).to_bits(), (0.0f64).to_bits());
+        let norm = Norm(None);
+        let span = vec![(0.0, 0.0), (1.0, 0.0), (1.5, 0.5), (2.5, 0.5), (3.0, 0.0), (4.0, 0.0)];
+        let cands = generate_pro_octolinear_inter(
+            &norm, span[0], span[5], &span, 4, 1.2, false, true, false, true
+        ).unwrap();
+        assert!(!cands.is_empty());
+        assert!(cands[0].is_empty());
+        // Codex M2 witness: Neumaier compensated sum matches Python 3.12+ exact centroid 2.3827
+        let cx = sum_py_compat([1.0002, 3.0134, 3.1345].into_iter(), true) / 3.0;
+        assert_eq!(cx, 2.3827);
+        // Codex Low #3 witness: signed -0.0 preserved in deduped sorted median
+        let med = dedup_sorted_round4_preserving_sign([-0.25, -0.00001, 0.35].into_iter());
+        assert_eq!(med.len(), 3);
+        assert_eq!(med[1].to_bits(), (-0.0f64).to_bits());
     }
 }

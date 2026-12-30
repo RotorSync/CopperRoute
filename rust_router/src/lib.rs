@@ -6925,6 +6925,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cleanup_kernels::jog_direction, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::jog_deviations, m)?)?;
     m.add_function(wrap_pyfunction!(cleanup_kernels::jog_metrics, m)?)?;
+    m.add_function(wrap_pyfunction!(cleanup_kernels::jog_pro_candidates_and_metrics, m)?)?;
     m.add_class::<cleanup_kernels::JogForeignIndex>()?;
     m.add_class::<cleanup_kernels::ConnGraphFast>()?;
     m.add_class::<cleanup_kernels::CorridorObsFast>()?;
