@@ -171,8 +171,12 @@ struct BlockedTile {
 pub struct BlockedCellTracker {
     tiles: Vec<BlockedTile>,
     index: FxHashMap<u64, u32>,
-    last_key: u64,
-    last_tile: u32,
+    /// Wave 76D: Per-layer 8-slot hot tile cache eliminates cross-layer FxHashMap
+    /// thrashing when planar blocked cells (F.Cu) alternate with blocked via
+    /// destinations (In1.Cu/In2.Cu/B.Cu) on every FrontierSearch pop.
+    last_tx: [i32; 8],
+    last_ty: [i32; 8],
+    last_tile: [u32; 8],
 }
 
 impl BlockedCellTracker {
@@ -180,46 +184,67 @@ impl BlockedCellTracker {
         Self {
             tiles: Vec::new(),
             index: FxHashMap::default(),
-            last_key: u64::MAX,
-            last_tile: u32::MAX,
+            last_tx: [i32::MIN; 8],
+            last_ty: [i32::MIN; 8],
+            last_tile: [u32::MAX; 8],
         }
     }
 
-    #[inline]
-    fn tile_key(gx: i32, gy: i32, layer: u8) -> u64 {
-        let tx = ((gx >> 6) as u64) & 0x0FFF_FFFF;
-        let ty = ((gy >> 6) as u64) & 0x0FFF_FFFF;
-        (tx << 36) | (ty << 8) | (layer as u64)
+    #[inline(always)]
+    fn tile_key(tx: i32, ty: i32, layer: u8) -> u64 {
+        let ux = (tx as u64) & 0x0FFF_FFFF;
+        let uy = (ty as u64) & 0x0FFF_FFFF;
+        (ux << 36) | (uy << 8) | (layer as u64)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_or_insert_tile(&mut self, tx: i32, ty: i32, layer: u8) -> usize {
+        let key = Self::tile_key(tx, ty, layer);
+        let idx = match self.index.get(&key) {
+            Some(&t) => t,
+            None => {
+                let t = self.tiles.len() as u32;
+                self.tiles.push(BlockedTile {
+                    base_x: tx << 6,
+                    base_y: ty << 6,
+                    layer,
+                    bits: [0u64; 64],
+                });
+                self.index.insert(key, t);
+                t
+            }
+        };
+        let lu = layer as usize;
+        if lu < 8 {
+            self.last_tx[lu] = tx;
+            self.last_ty[lu] = ty;
+            self.last_tile[lu] = idx;
+        }
+        idx as usize
     }
 
     /// Track a blocked cell (sets 1 bit in its 64x64 tile).
-    #[inline]
+    #[inline(always)]
     pub fn track(&mut self, gx: i32, gy: i32, layer: u8) {
-        let key = Self::tile_key(gx, gy, layer);
-        let tile_idx = if key == self.last_key && self.last_tile != u32::MAX {
-            self.last_tile as usize
+        let tx = gx >> 6;
+        let ty = gy >> 6;
+        let lu = layer as usize;
+        let tile_idx = if lu < 8
+            && self.last_tile[lu] != u32::MAX
+            && self.last_tx[lu] == tx
+            && self.last_ty[lu] == ty
+        {
+            self.last_tile[lu] as usize
         } else {
-            let idx = match self.index.get(&key) {
-                Some(&t) => t,
-                None => {
-                    let t = self.tiles.len() as u32;
-                    self.tiles.push(BlockedTile {
-                        base_x: (gx >> 6) << 6,
-                        base_y: (gy >> 6) << 6,
-                        layer,
-                        bits: [0u64; 64],
-                    });
-                    self.index.insert(key, t);
-                    t
-                }
-            };
-            self.last_key = key;
-            self.last_tile = idx;
-            idx as usize
+            self.lookup_or_insert_tile(tx, ty, layer)
         };
         let lx = (gx & 63) as u32;
         let ly = (gy & 63) as usize;
-        self.tiles[tile_idx].bits[ly] |= 1u64 << lx;
+        debug_assert!(tile_idx < self.tiles.len() && ly < 64);
+        unsafe {
+            *self.tiles.get_unchecked_mut(tile_idx).bits.get_unchecked_mut(ly) |= 1u64 << lx;
+        }
     }
 
     /// Get blocked cells as (gx, gy, layer) tuples.
