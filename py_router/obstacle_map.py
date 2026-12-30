@@ -293,6 +293,8 @@ _BASE_MAP_CHEAP_SEEN_CAP = 64
 
 _PAD_CELLS_CACHE: Dict[tuple, "np.ndarray"] = {}
 _PAD_CELLS_CACHE_CAP = 65536
+_PAD_CELLS_CACHE_BYTES = 0
+_PAD_CELLS_CACHE_BYTE_CAP = 64 * 1024 * 1024
 _PAD_SPANS_CACHE: Dict[tuple, "np.ndarray"] = {}
 _PAD_SPANS_CACHE_CAP = 32768
 
@@ -300,6 +302,7 @@ _PAD_SPANS_CACHE_CAP = 32768
 def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
                               grid_step, corner_radius, corner_buffer,
                               off_x, off_y, rotation_deg):
+    global _PAD_CELLS_CACHE_BYTES
     key = (gx, gy, half_width, half_height, margin, grid_step,
            corner_radius, corner_buffer, off_x, off_y, rotation_deg)
     arr = _PAD_CELLS_CACHE.get(key)
@@ -308,9 +311,20 @@ def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
     arr = pad_blocked_cells_array(
         gx, gy, half_width, half_height, margin, grid_step,
         corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
-    if len(_PAD_CELLS_CACHE) >= _PAD_CELLS_CACHE_CAP:
-        _PAD_CELLS_CACHE.clear()
-    _PAD_CELLS_CACHE[key] = arr
+    _nb = int(getattr(arr, 'nbytes', 0))
+    # Codex L4/L6: reject oversized entries BEFORE deciding whether to flush
+    # existing cache contents, and keep _PAD_CELLS_CACHE_BYTES accurate on
+    # external clears or concurrent same-key inserts.
+    if not _PAD_CELLS_CACHE:
+        _PAD_CELLS_CACHE_BYTES = 0
+    if _nb <= _PAD_CELLS_CACHE_BYTE_CAP:
+        if key not in _PAD_CELLS_CACHE:
+            if (len(_PAD_CELLS_CACHE) >= _PAD_CELLS_CACHE_CAP
+                    or _PAD_CELLS_CACHE_BYTES + _nb > _PAD_CELLS_CACHE_BYTE_CAP):
+                _PAD_CELLS_CACHE.clear()
+                _PAD_CELLS_CACHE_BYTES = 0
+            _PAD_CELLS_CACHE[key] = arr
+            _PAD_CELLS_CACHE_BYTES += _nb
     return arr
 
 
@@ -887,7 +901,21 @@ def _build_or_clone_single_net_template(
     )
 
     cache = _BASE_MAP_WINDOW_TEMPLATE_CACHE if is_window else _BASE_MAP_TEMPLATE_CACHE
-    cache_cap = _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP if is_window else _BASE_MAP_TEMPLATE_CACHE_CAP
+    if is_window:
+        cache_cap = _BASE_MAP_WINDOW_TEMPLATE_CACHE_CAP
+    else:
+        _bb_tcap = getattr(getattr(pcb_data, 'board_info', None), 'board_bounds', None)
+        _bcells_tcap = 0.0
+        if _bb_tcap and len(_bb_tcap) >= 4:
+            try:
+                _gs_tcap = float(getattr(config, 'grid_step', 0.1) or 0.1)
+                _dx_tcap = abs(float(_bb_tcap[2]) - float(_bb_tcap[0]))
+                _dy_tcap = abs(float(_bb_tcap[3]) - float(_bb_tcap[1]))
+                if _gs_tcap > 0.0 and math.isfinite(_gs_tcap) and math.isfinite(_dx_tcap) and math.isfinite(_dy_tcap):
+                    _bcells_tcap = (_dx_tcap / _gs_tcap) * (_dy_tcap / _gs_tcap)
+            except (TypeError, ValueError):
+                _bcells_tcap = 0.0
+        cache_cap = 4 if _bcells_tcap > 2_000_000 else _BASE_MAP_TEMPLATE_CACHE_CAP
     entry = cache.get(tpl_key)
     _diff_nids = ()
     if entry is not None:
@@ -909,6 +937,9 @@ def _build_or_clone_single_net_template(
         else:
             _diff_nids = tuple(_diffs)
     if entry is None:
+        # Codex M3: evict down to cache_cap - 1 BEFORE allocating a new heavy template
+        while len(cache) >= cache_cap:
+            cache.popitem(last=False)
         # Record tpl_key in _BASE_MAP_SEEN_KEYS for observability; 2-touch
         # admission was already enforced by _BASE_MAP_CHEAP_SEEN above.
         if tpl_key not in _BASE_MAP_SEEN_KEYS:
@@ -1252,6 +1283,9 @@ def _build_or_clone_single_net_template(
         cache[tpl_key] = entry
     else:
         cache.move_to_end(tpl_key)
+        # Codex M3: enforce adaptive reduced cap on large-board hits as well
+        while len(cache) > cache_cap:
+            cache.popitem(last=False)
 
     tpl_map, per_net_remove, own_pad_lift, own_pad_via_lift, _c_nc_unused, _all_nids_unused, per_rung_remove = entry
     if window_gx_bbox is not None:

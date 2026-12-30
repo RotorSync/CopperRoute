@@ -1070,10 +1070,46 @@ def _pad_effective_zone_mode(
     return mode
 
 
+def _normalize_collar_extra(val, default: float = 0.35) -> float:
+    """Normalize collar_extra safely: non-numeric, NaN, and +-inf fall back to
+    `default`; negative values clamp to 0.0 (Wave 62 Codex L1/L2)."""
+    if val is None:
+        return default
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(v):
+        return default
+    return max(0.0, v)
+
+
+def _resolve_thermal_peak_mult(default_peak: float = 1.0) -> float:
+    """Resolve KICAD_THERMAL_SPOKE_GUARD_PEAK with caller-specific default
+    (1.0 for route.py signal routing, 1.5 for repair_planes.py region bridges),
+    honoring explicit env overrides cleanly (Wave 62 Codex M1/M2)."""
+    try:
+        d = float(default_peak)
+        if not math.isfinite(d):
+            d = 1.0
+    except (TypeError, ValueError):
+        d = 1.0
+    raw = os.environ.get('KICAD_THERMAL_SPOKE_GUARD_PEAK')
+    if raw is None or raw == '':
+        return d
+    try:
+        v = float(raw)
+    except ValueError:
+        return d
+    return v if math.isfinite(v) else d
+
+
 def compute_thermal_spoke_guard_rows(
     pcb_data: PCBData,
     config: GridRouteConfig,
     cost_mm: float = None,
+    collar_extra: float = 0.35,
+    default_peak: float = 1.0,
 ) -> Dict[int, np.ndarray]:
     """Build static per-pour-net thermal-spoke protection collars around plated
     through-hole pads belonging to thermal-relieved inner copper pours (Issue #30).
@@ -1083,17 +1119,19 @@ def compute_thermal_spoke_guard_rows(
     polygon minus its cutout holes, and respects per-layer clearance rules.
     Own-net copper is automatically exempted via `without_own_fragility`.
     Controlled by `KICAD_THERMAL_SPOKE_GUARD` (default '1') and
-    `KICAD_THERMAL_SPOKE_GUARD_PEAK` (default '1.5')."""
+    `KICAD_THERMAL_SPOKE_GUARD_PEAK` (default '1.0')."""
     if os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') == '0':
         return {}
     if cost_mm is None:
         cost_mm = fragility_cost_mm()
-    if cost_mm <= 0:
-        return {}
     try:
-        peak_mult = float(os.environ.get('KICAD_THERMAL_SPOKE_GUARD_PEAK', '1.5') or 1.5)
-    except ValueError:
-        peak_mult = 1.5
+        cost_mm = float(cost_mm)
+    except (TypeError, ValueError):
+        return {}
+    if not math.isfinite(cost_mm) or cost_mm <= 0.0:
+        return {}
+    peak_mult = _resolve_thermal_peak_mult(default_peak)
+    _eff_collar_extra = _normalize_collar_extra(collar_extra, 0.35)
     if peak_mult <= 0.0:
         return {}
 
@@ -1171,7 +1209,7 @@ def compute_thermal_spoke_guard_rows(
         peak_cost = config.cell_cost(cost_mm) * lscale * peak_mult
         if peak_cost < 1.0:
             continue
-        base_collar_extra = clr_eff + float(config.track_width) * 0.5 + 0.55
+        base_collar_extra = clr_eff + float(config.track_width) * 0.5 + _eff_collar_extra
 
         for pad in pads:
             if not pad_is_plated_through(pad):
@@ -1251,7 +1289,7 @@ def compute_thermal_spoke_guard_rows(
 
             d_sel = d_edge[jj[keep], ii[keep]]
             factor = np.clip((collar_outer - d_sel) / ramp, 0.0, 1.0)
-            costs = np.maximum(1, np.round(factor * peak_cost).astype(np.int32))
+            costs = np.clip(np.round(factor * peak_cost), 1.0, 2147483647.0).astype(np.int32)
             chunk = np.column_stack([
                 np.full(len(d_sel), li, dtype=np.int32),
                 c_gx[keep],
@@ -1333,6 +1371,8 @@ def stamp_foreign_thermal_spoke_guards(
     routing_layers: List[str],
     track_width: Optional[float] = None,
     cost_mult: float = 1.0,
+    collar_extra: float = 0.35,
+    default_peak: float = 1.0,
 ) -> int:
     """Stamp static thermal-spoke protection collars for all foreign inner
     thermal-relieved pour nets onto `obstacles` (GitHub #39).
@@ -1351,15 +1391,16 @@ def stamp_foreign_thermal_spoke_guards(
         return 0
 
     cost_mm = fragility_cost_mm()
-    if cost_mm <= 0:
+    if not math.isfinite(cost_mm) or cost_mm <= 0.0:
         return 0
+    peak_mult = _resolve_thermal_peak_mult(default_peak)
     try:
-        peak_mult = float(os.environ.get('KICAD_THERMAL_SPOKE_GUARD_PEAK', '1.5') or 1.5)
-    except ValueError:
-        peak_mult = 1.5
-    eff_mult = 1.0 if cost_mult is None else float(cost_mult)
-    if peak_mult <= 0.0 or eff_mult <= 0.0:
+        eff_mult = 1.0 if cost_mult is None else float(cost_mult)
+    except (TypeError, ValueError):
         return 0
+    if not math.isfinite(eff_mult) or eff_mult <= 0.0 or peak_mult <= 0.0:
+        return 0
+    eff_collar_extra = _normalize_collar_extra(collar_extra, 0.35)
 
     layers_t = tuple(routing_layers)
     step = float(getattr(config, 'grid_step', 0.1) or 0.1)
@@ -1373,7 +1414,7 @@ def stamp_foreign_thermal_spoke_guards(
     geom_sig = _thermal_geom_sig(pcb_data)
     cache_key = (
         step, layers_t, eff_tw, base_clr, inner_clrs,
-        float(cost_mm) * eff_mult, peak_mult, layer_scales, geom_sig,
+        float(cost_mm) * eff_mult, peak_mult, eff_collar_extra, layer_scales, geom_sig,
     )
 
     isolated = bool(getattr(pcb_data, '_isolated_fill', False))
@@ -1393,7 +1434,10 @@ def stamp_foreign_thermal_spoke_guards(
     if rows_by_net is None:
         from routing_config import fast_replace_config
         guard_cfg = fast_replace_config(config, layers=list(layers_t), track_width=eff_tw)
-        rows_by_net = compute_thermal_spoke_guard_rows(pcb_data, guard_cfg, cost_mm=float(cost_mm) * eff_mult)
+        rows_by_net = compute_thermal_spoke_guard_rows(
+            pcb_data, guard_cfg, cost_mm=float(cost_mm) * eff_mult,
+            collar_extra=eff_collar_extra, default_peak=default_peak,
+        )
         if cache is not None:
             if len(cache) >= 32:
                 cache.clear()
@@ -1442,11 +1486,8 @@ def _thermal_geom_sig(pcb_data: PCBData):
             getattr(z, 'thermal_bridge_angle', None),
             getattr(z, 'min_thickness', None),
             getattr(z, 'min_resolved_spokes', None),
-            len(poly),
-            poly[0] if poly else None,
-            poly[-1] if poly else None,
-            len(holes),
-            sum(len(h) for h in holes) if holes else 0,
+            tuple(tuple(pt) for pt in poly) if poly else (),
+            tuple(tuple(tuple(pt) for pt in h) for h in holes) if holes else (),
         ))
     p_sig = []
     for nid in sorted(pour_nets):

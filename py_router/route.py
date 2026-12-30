@@ -1989,6 +1989,63 @@ _RECONCILE_TX_RIP_NAMES: _contextvars.ContextVar = _contextvars.ContextVar(
 from net_rescue import _RECONCILE_DEADLINE
 
 
+def _release_cli_reconcile_caches(state=None, config=None, pcb_data=None, *,
+                                  clear_templates: bool = True,
+                                  clear_prox_caches: bool = True) -> None:
+    """Release heavy obstacle maps, fragility fields, and persistent proximity /
+    template caches between CLI reconciliation laps (GitHub #42, Codex H1/H2/L3).
+
+    Safe only when the caller no longer reads those caches (CLI reconciliation
+    re-parses `output_file` from disk inside each recursive `batch_route` lap).
+    """
+    if state is not None:
+        state.base_obstacles = None
+        state.working_obstacles = None
+        state.net_obstacles_cache = {}
+        state.track_proximity_cache = {}
+        state.ripped_route_layer_costs = {}
+    if config is not None and getattr(config, '_fragility_field', None) is not None:
+        _ff = config._fragility_field
+        try:
+            _ff.cache = {}
+        except Exception:
+            pass
+        config._fragility_field = None
+    _pdict = getattr(pcb_data, '__dict__', None) if pcb_data is not None else None
+    if isinstance(_pdict, dict):
+        for _ck in (
+            '_tap_map_cache', '_rescue_map_cache',
+            '_inc_rescue_templates', '_inc_rescue_seen_counts',
+            '_plane_fill_models', '_thermal_spoke_guard_cache',
+        ):
+            _pdict.pop(_ck, None)
+    if clear_templates:
+        try:
+            import obstacle_map as _om_rel
+            _om_rel._BASE_MAP_TEMPLATE_CACHE.clear()
+            _om_rel._BASE_MAP_WINDOW_TEMPLATE_CACHE.clear()
+        except Exception:
+            pass
+    if clear_prox_caches:
+        try:
+            import obstacle_costs as _oc_rel
+            _oc_rel._MERGE_MEMO.clear()
+            _oc_rel._SOURCE_PROX_CACHE.clear()
+            _oc_rel._BASE_PROX_CACHE.clear()
+            _oc_rel._LAST_BASE_BY_DICT.clear()
+            _oc_rel._FRAG_PROX_CACHE.clear()
+            _oc_rel._COMBINED_PROX_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            import routing_context as _rc_rel
+            _rc_rel._DERIVED_SOURCES.clear()
+        except Exception:
+            pass
+    import gc as _gc_rel
+    _gc_rel.collect()
+
+
 def _compute_default_reconcile_budget(elapsed_s: float, n_targets: int) -> float:
     """Default wall-clock budget (seconds) for final reconciliation.
 
@@ -9020,6 +9077,23 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                               f"(reached lap cap of 3)")
             else:
                 _rk.update(return_results=False)
+                # GitHub #42 (Codex H1/H2): CLI reconciliation re-parses
+                # output_file from disk inside each recursive batch_route() lap.
+                # Release ALL outer-pass obstacle maps, fragility fields, local
+                # references (_frag, _bga_cells), and persistent caches before
+                # entering the loop so first-pass and lap working sets do not
+                # double peak RSS on large 4L boards.
+                base_obstacles = None
+                working_obstacles = None
+                net_obstacles_cache = None
+                track_proximity_cache = None
+                _frag = None
+                _bga_cells = None
+                _release_cli_reconcile_caches(
+                    state=locals().get('state'),
+                    config=config,
+                    pcb_data=pcb_data,
+                )
                 # Bounded PROGRESS-LOOP (2026-08-06, Andy's step7-vs-step8
                 # observation): each retry reshuffles the board enough that
                 # the NEXT attempt can win -- the recorded chains' manual
@@ -9050,8 +9124,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             break
                     _lap_t0 = time.monotonic()
                     _sink_before_lap = len(_SUMMARY_SINK)
-                    _lrok, _lrfail, _lrt = batch_route(
-                        output_file, output_file, _rec_names, **_rk)
+                    try:
+                        _lrok, _lrfail, _lrt = batch_route(
+                            output_file, output_file, _rec_names, **_rk)
+                    finally:
+                        _release_cli_reconcile_caches(
+                            clear_templates=True,
+                            clear_prox_caches=True,
+                        )
                     _rok += _lrok
                     _rfail = _lrfail
                     _rt += _lrt

@@ -2083,7 +2083,7 @@ def try_tap_pad(
                 from plane_fragility import stamp_foreign_thermal_spoke_guards
                 stamp_foreign_thermal_spoke_guards(
                     ro, local, routing_config, {net_id}, [pad_layer],
-                    track_width=routing_config.track_width, cost_mult=4.0,
+                    track_width=routing_config.track_width, cost_mult=2.0,
                 )
             except Exception:
                 pass
@@ -2405,7 +2405,7 @@ def try_tap_pad(
                     from plane_fragility import stamp_foreign_thermal_spoke_guards
                     stamp_foreign_thermal_spoke_guards(
                         routing_obs, local, config, {net_id}, [pad_layer],
-                        track_width=config.track_width, cost_mult=4.0,
+                        track_width=config.track_width, cost_mult=2.0,
                     )
                 except Exception:
                     pass

@@ -4105,7 +4105,7 @@ def build_base_obstacles(
         )
         stamp_foreign_thermal_spoke_guards(
             obstacles, pcb_data, config, exclude_net_ids, routing_layers,
-            track_width=_gtw, cost_mult=4.0,
+            track_width=_gtw, cost_mult=4.0, collar_extra=0.55, default_peak=1.5,
         )
     except Exception:
         pass
