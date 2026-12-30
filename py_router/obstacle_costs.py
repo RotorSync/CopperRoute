@@ -526,6 +526,18 @@ _FRAG_PROX_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
 _FRAG_PROX_CACHE_MAX = 8
 _COMBINED_PROX_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
 _COMBINED_PROX_CACHE_MAX = 8
+# Wave 83A: 2-hit 16-bucket binary-tree ProximityField cache for leave-one-out
+# / leave-k-out subsets (Phase 3 / Reroute / Reconcile rotating net_id).
+_PROX_TREE_BUCKETS = 16
+_PROX_TREE_MIN_ITEMS = 32
+_BUCKET_PROX_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
+_BUCKET_PROX_CACHE_MAX = 32
+_BUCKET_PROX_CELLS_MAX = 8_000_000
+_PAIR_PROX_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
+_PAIR_PROX_CACHE_MAX = 32
+_PAIR_PROX_CELLS_MAX = 16_000_000
+_SEEN_BUCKET_SIGS: "OrderedDict[tuple, bool]" = OrderedDict()
+_SEEN_BUCKET_SIGS_MAX = 64
 
 
 def _evict_field_cache_budget(cache: OrderedDict, max_entries: int) -> None:
@@ -538,6 +550,11 @@ try:
     from grid_router import ProximityField as _RustProximityField
 except Exception:
     _RustProximityField = None
+_PROX_TREE_SUPPORTED = (
+    _RustProximityField is not None
+    and hasattr(_RustProximityField, 'state_token')
+    and hasattr(_RustProximityField, 'clone_field')
+)
 
 
 def _array_sig(arr: np.ndarray) -> tuple:
@@ -547,10 +564,14 @@ def _array_sig(arr: np.ndarray) -> tuple:
     full-buffer C-speed CRC32 (hardware accelerated on ARM64) so any in-place
     edit anywhere in the array immediately invalidates cached fields.
     """
-    if not arr.flags.writeable:
-        return (id(arr), arr.shape, None)
+    # Codex Wave 83 M3: Only trust identity-only keys for self-owned read-only
+    # arrays (`arr.base is None`); read-only views over a writable owner can be
+    # mutated through the owner and therefore require content hashing.
+    dt_str = str(arr.dtype)
+    if not arr.flags.writeable and arr.base is None:
+        return (id(arr), arr.shape, dt_str, None)
     buf = arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)
-    return (id(arr), arr.shape, zlib.crc32(memoryview(buf).cast('B')))
+    return (id(arr), arr.shape, dt_str, zlib.crc32(memoryview(buf).cast('B')))
 
 
 def _evict_base_cache_budget():
@@ -581,6 +602,141 @@ def _get_source_proximity_field(num_layers: int, arr: np.ndarray):
     while len(_SOURCE_PROX_CACHE) > _SOURCE_PROX_CACHE_MAX:
         _SOURCE_PROX_CACHE.popitem(last=False)
     return field
+
+
+_BUCKET_PINNED_BYTES_MAX = 512 * 1024 * 1024
+
+
+def _evict_bucket_cache_budget() -> None:
+    total_cells = sum(entry[0].len() for entry in _BUCKET_PROX_CACHE.values())
+    total_bytes = sum(entry[2] for entry in _BUCKET_PROX_CACHE.values())
+    while (len(_BUCKET_PROX_CACHE) > _BUCKET_PROX_CACHE_MAX
+           or total_cells > _BUCKET_PROX_CELLS_MAX
+           or total_bytes > _BUCKET_PINNED_BYTES_MAX):
+        _, evicted = _BUCKET_PROX_CACHE.popitem(last=False)
+        total_cells -= evicted[0].len()
+        total_bytes -= evicted[2]
+
+
+def _evict_pair_cache_budget() -> None:
+    total = sum(entry.len() for entry in _PAIR_PROX_CACHE.values())
+    while len(_PAIR_PROX_CACHE) > _PAIR_PROX_CACHE_MAX or total > _PAIR_PROX_CELLS_MAX:
+        _, evicted = _PAIR_PROX_CACHE.popitem(last=False)
+        total -= evicted.len()
+
+
+def _prox_key_bucket(k) -> int:
+    mask = _PROX_TREE_BUCKETS - 1
+    tk = type(k)
+    if tk is int:
+        return k & mask
+    if tk is str:
+        return zlib.crc32(k.encode('utf-8', 'surrogatepass')) & mask
+    try:
+        return zlib.crc32(repr(k).encode('utf-8', 'surrogatepass')) & mask
+    except Exception:
+        return hash(k) & mask
+
+
+def _build_bucketed_tree_proximity_field(num_layers: int, item_sigs: list):
+    """Wave 83A: Build `max` ProximityField across `item_sigs` via a 16-bucket
+    binary reduction tree with bounded bucket and pair caches.
+
+    For rotating leave-one-out / leave-k-out subsets (Phase 3 / Reroute /
+    Reconcile), unchanged leaf buckets and their cached internal pair merges
+    are reused via monotonic `state_token` keys, avoiding full re-rasterization
+    of all routed nets (bit-exact because per-cell max is associative and
+    commutative).
+
+    Invariant: No `ProximityField` admitted to `_BUCKET_PROX_CACHE` or
+    `_PAIR_PROX_CACHE` is ever mutated in place, and the returned `ProximityField`
+    is always an unshared wrapper (cloned via O(1) `clone_field()` if needed)
+    so downstream `_LAST_BASE_BY_DICT` incremental appends can never alias or
+    mutate cached tree nodes.
+    """
+    buckets = [[] for _ in range(_PROX_TREE_BUCKETS)]
+    for k, arr, asig in item_sigs:
+        buckets[_prox_key_bucket(k)].append((arr, asig))
+
+    level = []  # list of (ProximityField_or_None, is_cached_immutable)
+    for bitems in buckets:
+        if not bitems:
+            level.append((None, True))
+            continue
+        bsig = (num_layers, tuple(s for _, s in bitems))
+        hit = _BUCKET_PROX_CACHE.get(bsig)
+        if hit is not None:
+            _BUCKET_PROX_CACHE.move_to_end(bsig)
+            level.append((hit[0], True))
+            continue
+        pf = _RustProximityField(num_layers)
+        pinned_bytes = 0
+        for arr, _ in bitems:
+            pf.add_rows_batch(arr)
+            pinned_bytes += int(getattr(arr, 'nbytes', 0) or 0)
+        pf_cells = pf.len()
+        # Codex M5: reject individually oversized buckets before admission
+        admissible = (pf_cells <= _BUCKET_PROX_CELLS_MAX
+                      and pinned_bytes <= _BUCKET_PINNED_BYTES_MAX)
+        # 2-hit admission (or initial cold fill) reduces one-off leave-one-out
+        # churn on shared full-board buckets.
+        if admissible and (bsig in _SEEN_BUCKET_SIGS or len(_BUCKET_PROX_CACHE) < _PROX_TREE_BUCKETS):
+            _SEEN_BUCKET_SIGS.pop(bsig, None)
+            _BUCKET_PROX_CACHE[bsig] = (pf, tuple(a for a, _ in bitems), pinned_bytes)
+            _evict_bucket_cache_budget()
+            level.append((pf, True))
+        else:
+            if admissible:
+                _SEEN_BUCKET_SIGS[bsig] = True
+                while len(_SEEN_BUCKET_SIGS) > _SEEN_BUCKET_SIGS_MAX:
+                    _SEEN_BUCKET_SIGS.popitem(last=False)
+            level.append((pf, False))
+
+    while len(level) > 1:
+        nxt = []
+        is_root = (len(level) == 2)
+        for i in range(0, len(level), 2):
+            a, sa = level[i]
+            b_pf, sb = level[i + 1]
+            if a is None:
+                nxt.append((b_pf, sb))
+            elif b_pf is None:
+                nxt.append((a, sa))
+            elif is_root or not (sa and sb):
+                if not sa and sb:
+                    a.merge_from(b_pf)
+                    nxt.append((a, False))
+                elif sa and not sb:
+                    b_pf.merge_from(a)
+                    nxt.append((b_pf, False))
+                elif not sa and not sb:
+                    a.merge_from(b_pf)
+                    nxt.append((a, False))
+                else:
+                    pf = a.clone_field()
+                    pf.merge_from(b_pf)
+                    nxt.append((pf, False))
+            else:
+                pk = (num_layers, a.state_token, b_pf.state_token)
+                hit = _PAIR_PROX_CACHE.get(pk)
+                if hit is not None:
+                    _PAIR_PROX_CACHE.move_to_end(pk)
+                    nxt.append((hit, True))
+                else:
+                    pf = a.clone_field()
+                    pf.merge_from(b_pf)
+                    if pf.len() <= _PAIR_PROX_CELLS_MAX:
+                        _PAIR_PROX_CACHE[pk] = pf
+                        _evict_pair_cache_budget()
+                        nxt.append((pf, True))
+                    else:
+                        nxt.append((pf, False))
+        level = nxt
+
+    root_pf, root_cached = level[0]
+    if root_pf is None:
+        return _RustProximityField(num_layers)
+    return root_pf.clone_field() if root_cached else root_pf
 
 
 def _get_or_build_base_proximity_field(num_layers: int,
@@ -626,6 +782,9 @@ def _get_or_build_base_proximity_field(num_layers: int,
                                 _get_source_proximity_field(num_layers, arr))
                         else:
                             field.add_rows_batch(arr)
+
+    if field is None and _PROX_TREE_SUPPORTED and len(item_sigs) >= _PROX_TREE_MIN_ITEMS:
+        field = _build_bucketed_tree_proximity_field(num_layers, item_sigs)
 
     if field is None:
         field = _RustProximityField(num_layers)

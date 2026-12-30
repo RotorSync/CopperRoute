@@ -927,9 +927,31 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_copper_spatial_index_cache', '_thermal_pads_spatial_cache', '_thermal_iso_base_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_copper_spatial_index_cache', '_thermal_pads_spatial_cache', '_thermal_iso_base_cache', '_thermal_geom_frozen',
+                   '_paste_net_index', '_paste_shape_index', '_paste_own_pad_lift',
+                   '_paste_ap_id_to_nets', '_paste_parent_window', '_paste_net_index_parent'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
+
+    # Wave 83B: Record immediate parent provenance lazily (Codex M1-C: never skip
+    # an intermediate local window that may have been modified). When
+    # apertures_by_net(local) runs on an untouched child window, it copies the
+    # parent's validated index instead of re-scanning all board apertures.
+    _orig_lgsig = tuple(id(_sg) for _sg in local.segments if getattr(_sg, 'graphic', False))
+    _p_hit = getattr(pcb_data, '_paste_net_index', None)
+    _orig_pgsig = None
+    if (_p_hit is not None and len(_p_hit) >= 4
+            and _p_hit[0][1] is getattr(pcb_data, 'segments', None)
+            and len(pcb_data.segments) == _p_hit[1][2]):
+        _orig_pgsig = _p_hit[3]
+    local._paste_parent_window = (
+        pcb_data,
+        getattr(local, 'paste_apertures', None),
+        getattr(local, 'footprints', None),
+        _orig_lgsig,
+        _orig_pgsig,
+        getattr(pcb_data, '_paste_assoc_rev', 0),
+    )
 
     board_info = copy.copy(pcb_data.board_info)
     board_info.board_bounds = (min_x, min_y, max_x, max_y)

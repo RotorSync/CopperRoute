@@ -14840,6 +14840,8 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
         '_prc_pad_grid_cache',
         '_pfm_copper_grid_cache', '_moat_domain_grids', '_domain_sig_trust_cache',
         '_tap_bi_elem_memo',
+        '_paste_net_index', '_paste_shape_index', '_paste_own_pad_lift',
+        '_paste_ap_id_to_nets', '_paste_net_index_parent',
     ):
         if hasattr(pcb_data, _attr):
             try:
@@ -14848,6 +14850,25 @@ def swap_pad_nets_in_pcb_data(pcb_data: PCBData, pad_a, pad_b) -> None:
                 setattr(pcb_data, _attr, None)
     if '_copper_trust_gen' in getattr(pcb_data, '__dict__', ()):
         pcb_data._copper_trust_gen = pcb_data._copper_trust_gen + 1
+    try:
+        pcb_data._paste_assoc_rev = getattr(pcb_data, '_paste_assoc_rev', 0) + 1
+    except Exception:
+        pass
+    # Keep pad-backed PasteAperture.net_id synchronized with swapped pad ownership (Codex Wave 83 H2)
+    _paps = getattr(pcb_data, 'paste_apertures', None)
+    if _paps:
+        _swap_map = {
+            (getattr(pad_a, 'component_ref', ''), getattr(pad_a, 'pad_number', '')): pad_a.net_id,
+            (getattr(pad_b, 'component_ref', ''), getattr(pad_b, 'pad_number', '')): pad_b.net_id,
+        }
+        for _ap in _paps:
+            if getattr(_ap, 'source', None) == 'pad':
+                _ak = (getattr(_ap, 'owner_ref', ''), getattr(_ap, 'pad_number', ''))
+                if _ak in _swap_map:
+                    _ap.net_id = _swap_map[_ak]
+                    _sp = getattr(_ap, 'shape_pad', None)
+                    if _sp is not None and hasattr(_sp, 'net_id'):
+                        _sp.net_id = _swap_map[_ak]
     bump_copper_epoch(pcb_data)
 
 

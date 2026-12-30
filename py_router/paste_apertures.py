@@ -577,7 +577,7 @@ def _graphic_sig(segs):
     return tuple(id(sg) for sg in segs if getattr(sg, 'graphic', False))
 
 
-def _memo_sig(objs):
+def _memo_sig(objs, assoc_rev: int = 0):
     """Cheap signature of the containers a memo depends on.
 
     Each container is HELD by the memo entry, so its id cannot be reused while
@@ -590,7 +590,7 @@ def _memo_sig(objs):
     touches graphic copper, and a rebuild costs ~0.1 s.
     """
     aps, segs, fps = objs
-    return (len(aps), tuple(map(id, aps)), len(segs), len(fps))
+    return (len(aps), tuple(map(id, aps)), len(segs), len(fps), assoc_rev)
 
 
 def _memo_get(pcb_data, attr, objs):
@@ -602,10 +602,13 @@ def _memo_get(pcb_data, attr, objs):
     # cleanup steps without touching graphic copper, so verify via _graphic_sig.
     if hit[0][0] is not objs[0] or hit[0][2] is not objs[2]:
         return False, None
-    sig = _memo_sig(objs)
+    assoc_rev = getattr(pcb_data, '_paste_assoc_rev', 0)
+    sig = _memo_sig(objs, assoc_rev)
     if hit[0][1] is objs[1] and hit[1] == sig:
         return True, hit[2]
-    if hit[1][:2] == sig[:2] and hit[1][3] == sig[3] and hit[3] == _graphic_sig(objs[1]):
+    if (hit[1][:2] == sig[:2]
+            and hit[1][3:] == sig[3:]
+            and hit[3] == _graphic_sig(objs[1])):
         try:
             setattr(pcb_data, attr, (tuple(objs), sig, hit[2], hit[3]))
         except Exception:
@@ -615,8 +618,9 @@ def _memo_get(pcb_data, attr, objs):
 
 
 def _memo_put(pcb_data, attr, objs, value):
+    assoc_rev = getattr(pcb_data, '_paste_assoc_rev', 0)
     try:
-        setattr(pcb_data, attr, (tuple(objs), _memo_sig(objs), value,
+        setattr(pcb_data, attr, (tuple(objs), _memo_sig(objs, assoc_rev), value,
                                  _graphic_sig(objs[1])))
     except Exception:
         pass
@@ -662,12 +666,78 @@ def apertures_by_net(pcb_data) -> Dict[int, List[PasteAperture]]:
     objs = _memo_objs(pcb_data)
     ok, val = _memo_get(pcb_data, '_paste_net_index', objs)
     if ok:
-        return val
+        # Codex Wave 83 M1-A: If this memo entry was borrowed from a parent board,
+        # ensure parent's association rev and graphic copper haven't changed since.
+        bmeta = getattr(pcb_data, '_paste_net_index_parent', None)
+        if bmeta is None:
+            return val
+        b_parent, b_p_rev, b_p_gsig, b_p_idx_id = bmeta
+        p_hit = getattr(b_parent, '_paste_net_index', None)
+        if (getattr(b_parent, '_paste_assoc_rev', 0) == b_p_rev
+                and p_hit is not None
+                and id(p_hit[2]) == b_p_idx_id
+                and p_hit[3] == b_p_gsig
+                and p_hit[0][1] is getattr(b_parent, 'segments', None)
+                and len(b_parent.segments) == p_hit[1][2]):
+            return val
+        # Slow revalidation: check parent's actual current graphic sig & rev
+        if (getattr(b_parent, '_paste_assoc_rev', 0) == b_p_rev
+                and _graphic_sig(_memo_objs(b_parent)[1]) == b_p_gsig):
+            return val
+        try:
+            delattr(pcb_data, '_paste_net_index_parent')
+        except Exception:
+            pass
+    # Wave 83B: If `pcb_data` is an untouched cropped local window from
+    # `make_local_window`, copy the immediate parent's validated index instead
+    # of re-running aperture_nets() over all board apertures.
+    pw = getattr(pcb_data, '_paste_parent_window', None)
+    if pw is not None and len(pw) >= 6 and pw[0] is not pcb_data:
+        parent_pcb, orig_aps, orig_fps, orig_lgsig, orig_pgsig, orig_prev = pw[:6]
+        p_objs = _memo_objs(parent_pcb)
+        cur_prev = getattr(parent_pcb, '_paste_assoc_rev', 0)
+        if (cur_prev == orig_prev
+                and getattr(pcb_data, '_paste_assoc_rev', 0) == orig_prev
+                and objs[0] is orig_aps and objs[2] is orig_fps
+                and objs[0] is p_objs[0] and objs[2] is p_objs[2]):
+            local_gsig = _graphic_sig(objs[1])
+            if local_gsig == orig_lgsig:
+                # Re-validate parent's graphic copper matches the snapshot at
+                # make_local_window time (Codex M1-B); O(1) when parent memo is warm.
+                p_hit = getattr(parent_pcb, '_paste_net_index', None)
+                if (p_hit is not None
+                        and p_hit[0][1] is p_objs[1]
+                        and len(p_objs[1]) == p_hit[1][2]
+                        and p_hit[1][4] == cur_prev):
+                    cur_pgsig = p_hit[3]
+                else:
+                    cur_pgsig = _graphic_sig(p_objs[1])
+                pg_ok = (
+                    (orig_pgsig is not None and cur_pgsig == orig_pgsig)
+                    or (orig_pgsig is None and (not local_gsig or set(local_gsig).issubset(cur_pgsig)))
+                )
+                if pg_ok:
+                    parent_idx = apertures_by_net(parent_pcb)
+                    # Codex M2: deep-copy dict & lists so mutating child never corrupts parent/siblings
+                    local_idx = {nid: list(aps) for nid, aps in parent_idx.items()}
+                    _memo_put(pcb_data, '_paste_net_index', objs, local_idx)
+                    try:
+                        pcb_data._paste_net_index_parent = (
+                            parent_pcb, cur_prev, cur_pgsig, id(parent_idx),
+                        )
+                    except Exception:
+                        pass
+                    return local_idx
     index: Dict[int, List[PasteAperture]] = {}
     for ap in objs[0]:
         for nid in aperture_nets(pcb_data, ap):
             index.setdefault(nid, []).append(ap)
     _memo_put(pcb_data, '_paste_net_index', objs, index)
+    if hasattr(pcb_data, '_paste_net_index_parent'):
+        try:
+            delattr(pcb_data, '_paste_net_index_parent')
+        except Exception:
+            pass
     return index
 
 

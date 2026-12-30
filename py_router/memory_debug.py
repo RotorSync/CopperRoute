@@ -320,6 +320,12 @@ def release_ephemeral_caches(
             _oc_rel._BASE_PROX_CACHE.clear()
             _oc_rel._LAST_BASE_BY_DICT.clear()
             _oc_rel._FRAG_PROX_CACHE.clear()
+            if hasattr(_oc_rel, '_BUCKET_PROX_CACHE'):
+                _oc_rel._BUCKET_PROX_CACHE.clear()
+            if hasattr(_oc_rel, '_PAIR_PROX_CACHE'):
+                _oc_rel._PAIR_PROX_CACHE.clear()
+            if hasattr(_oc_rel, '_SEEN_BUCKET_SIGS'):
+                _oc_rel._SEEN_BUCKET_SIGS.clear()
             _oc_rel._COMBINED_PROX_CACHE.clear()
         except Exception:
             pass
