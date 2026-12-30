@@ -1034,6 +1034,39 @@ except ImportError:
 
 
 _MOD_CONN_PAD_PACK_CACHE = {}
+_CONN_LAYER_META_CACHE = {}
+_CONN_LAZY_HELPERS = [None]
+_ORIG_RUST_CONN_CAPS = {}
+for _orig_fn in (_rust_fast_net_connectivity, _rust_fast_net_connectivity_roots):
+    if _orig_fn is not None:
+        _orig_sig = getattr(_orig_fn, '__text_signature__', None) or ''
+        _ORIG_RUST_CONN_CAPS[id(_orig_fn)] = (
+            _orig_fn,
+            _orig_sig,
+            ('max_seg_width' in _orig_sig, 'pad_base_pid' in _orig_sig),
+        )
+
+
+def _get_conn_helpers():
+    h = _CONN_LAZY_HELPERS[0]
+    if h is None:
+        from geometry_utils import via_copper_layers as _via_cu, PARTIAL_VIA_TYPES as _partial_vt
+        from kicad_parser import Via as _ViaCls, pad_copper_polygons as _pcp, pad_drill_capsule as _pdc
+        from connectivity import pad_unflashed_layers as _pul, copper_reaches_pad_hole as _crph
+        h = (_via_cu, _partial_vt, _ViaCls, _pcp, _pdc, _pul, _crph)
+        _CONN_LAZY_HELPERS[0] = h
+    return h
+
+
+def _get_fn_caps(fn):
+    """Return (has_max_seg_width, has_pad_base_pid) safely (Codex M4):
+    only use cached flags when fn is the exact original native function AND its
+    __text_signature__ is unchanged; inspect fresh for mocks/replacements."""
+    ent = _ORIG_RUST_CONN_CAPS.get(id(fn))
+    sig = getattr(fn, '__text_signature__', None) or ''
+    if ent is not None and ent[0] is fn and ent[1] == sig:
+        return ent[2]
+    return ('max_seg_width' in sig, 'pad_base_pid' in sig)
 
 
 def _check_net_connectivity_rust(
@@ -1044,75 +1077,97 @@ def _check_net_connectivity_rust(
 ):
     """Rust-accelerated exact implementation of check_net_connectivity
     (non-verbose, <= 64 copper layers)."""
-    from geometry_utils import via_copper_layers as _via_cu
-    from kicad_parser import pad_copper_polygons, pad_drill_capsule
+    (_via_cu, _partial_vt, _ViaCls, pad_copper_polygons, pad_drill_capsule,
+     _pad_unflashed_fn, _copper_reaches_hole_fn) = _get_conn_helpers()
+    _gr_mod = sys.modules.get('grid_router')
+    _pack_cls = getattr(_gr_mod, 'ConnPadPack', None) if _gr_mod is not None else None
 
-    layer_to_idx = {l: i for i, l in enumerate(all_copper_layers)}
-    copper_layers = set(all_copper_layers)
+    # Codex M5: cache ONLY immutable layer metadata (frozenset + tuple of layer
+    # indices) and create a fresh shallow dict per call so replacement/mock
+    # kernels can never contaminate subsequent calls.
+    cu_tuple = tuple(all_copper_layers)
+    lmeta = _CONN_LAYER_META_CACHE.get(cu_tuple)
+    if lmeta is None:
+        _lmap_tmpl = tuple((l, i) for i, l in enumerate(cu_tuple))
+        copper_layers = frozenset(cu_tuple)
+        all_l_idxs = tuple(range(len(cu_tuple)))
+        lmeta = (_lmap_tmpl, copper_layers, all_l_idxs)
+        if len(_CONN_LAYER_META_CACHE) > 64:
+            _CONN_LAYER_META_CACHE.clear()
+        _CONN_LAYER_META_CACHE[cu_tuple] = lmeta
+    else:
+        _lmap_tmpl, copper_layers, all_l_idxs = lmeta
+    layer_to_idx = dict(_lmap_tmpl)
 
     point_id = len(segments) * 2
 
-    # Prepare vias
-    via_repr_id = {}
-    via_point_ids = {}
+    # Prepare vias (fast-path standard through Via without calling _via_cu;
+    # Codex L4: keep getattr(via, 'size', 0.6) fallback for missing size attr).
+    _need_full_maps = bool(return_graph or zones)
+    via_repr_id = {} if _need_full_maps else None
+    via_point_ids = {} if _need_full_maps else None
     vias_data = []
     for via_idx, via in enumerate(vias):
-        via_layers = _via_cu(via, all_copper_layers) or all_copper_layers
-        vsize = getattr(via, 'size', 0.6)
-        l_idxs = [layer_to_idx[l] for l in via_layers if l in layer_to_idx]
+        if type(via) is _ViaCls and getattr(via, 'via_type', 'through') not in _partial_vt:
+            l_idxs = all_l_idxs
+            vsize = getattr(via, 'size', 0.6)
+        else:
+            via_layers = _via_cu(via, all_copper_layers) or all_copper_layers
+            vsize = getattr(via, 'size', 0.6)
+            l_idxs = tuple(layer_to_idx[l] for l in via_layers if l in layer_to_idx)
         if l_idxs:
             first_pid = point_id
-            via_repr_id[via_idx] = first_pid
-            via_point_ids[via_idx] = list(range(first_pid, first_pid + len(l_idxs)))
+            n_li = len(l_idxs)
+            if _need_full_maps:
+                via_repr_id[via_idx] = first_pid
+                via_point_ids[via_idx] = list(range(first_pid, first_pid + n_li))
             vias_data.append((float(via.x), float(via.y), float(vsize), l_idxs, first_pid, via_idx))
-            point_id += len(l_idxs)
+            point_id += n_li
 
-    # Prepare pads (cached per immutable pad list on pcb_data — eliminates
-    # repeated expand_pad_layers / pad_copper_polygons / trig across 10k+ calls).
     if unflashed_hole_only:
-        from connectivity import pad_unflashed_layers, copper_reaches_pad_hole
+        pad_unflashed_layers = _pad_unflashed_fn
+        copper_reaches_pad_hole = _copper_reaches_hole_fn
     else:
         pad_unflashed_layers = None
         copper_reaches_pad_hole = None
 
     _pc_cache = pcb_data.__dict__.setdefault('_conn_pad_pack_cache', {}) if pcb_data is not None else _MOD_CONN_PAD_PACK_CACHE
-    # Fast pad signature: avoid 13x getattr() + tuple(p.layers) per pad on every
-    # check_net_connectivity call (18k+ calls on large boards), while still
-    # reading live pose/geometry attributes directly so any pad move or edit
-    # invalidates immediately.
+    # Live pad signature (Codex M7): read all geometry-affecting Pad fields
+    # directly on every call (including hole_x, hole_y, rotation, layers, drill,
+    # unconnected_layer_mode) so in-place pad edits immediately invalidate both
+    # ConnPadPack and cached pad-pair joins.
     _pad_sigs = []
     _pad_sigs_append = _pad_sigs.append
     for p in pads:
         if type(p) is Pad:
-            _ps = getattr(p, '_conn_pad_static_sig', None)
-            if _ps is None:
-                _ps = (
-                    getattr(p, 'shape', 'rect'),
-                    getattr(p, 'pad_type', ''),
-                    getattr(p, 'drill', 0.0) or 0.0,
-                    getattr(p, 'drill_w', 0.0) or 0.0,
-                    getattr(p, 'drill_h', 0.0) or 0.0,
-                    getattr(p, 'drill_offset_x', 0.0) or 0.0,
-                    getattr(p, 'drill_offset_y', 0.0) or 0.0,
-                    getattr(p, 'roundrect_rratio', 0.0) or 0.0,
-                    getattr(p, 'unconnected_layer_mode', 'keep_all'),
-                    p.component_ref,
-                    tuple(p.layers) if p.layers else (),
-                    bool(getattr(p, 'polygons', None)),
-                    bool(getattr(p, 'trapezoid_layer_specs', None)),
-                    bool(getattr(p, 'trapezoid_polygons', None)),
-                )
-                p._conn_pad_static_sig = _ps
-            _pad_sigs_append((p.global_x, p.global_y, p.size_x, p.size_y, p.rect_rotation or 0.0, _ps))
+            _pad_sigs_append((
+                p.global_x, p.global_y, p.size_x, p.size_y,
+                p.shape, p.pad_type,
+                p.rect_rotation or 0.0, p.rotation or 0.0,
+                p.drill or 0.0, p.drill_w or 0.0, p.drill_h or 0.0,
+                p.hole_x, p.hole_y,
+                getattr(p, 'drill_offset_x', 0.0) or 0.0,
+                getattr(p, 'drill_offset_y', 0.0) or 0.0,
+                p.roundrect_rratio or 0.0,
+                p.unconnected_layer_mode,
+                p.component_ref,
+                tuple(p.layers) if p.layers else (),
+                bool(p.polygons),
+                bool(getattr(p, 'trapezoid_layer_specs', None)),
+                bool(getattr(p, 'trapezoid_polygons', None)),
+            ))
         else:
             _pad_sigs_append((
                 p.global_x, p.global_y, p.size_x, p.size_y,
                 getattr(p, 'shape', 'rect'),
                 getattr(p, 'pad_type', ''),
                 getattr(p, 'rect_rotation', 0.0) or 0.0,
+                getattr(p, 'rotation', 0.0) or 0.0,
                 getattr(p, 'drill', 0.0) or 0.0,
                 getattr(p, 'drill_w', 0.0) or 0.0,
                 getattr(p, 'drill_h', 0.0) or 0.0,
+                getattr(p, 'hole_x', None),
+                getattr(p, 'hole_y', None),
                 getattr(p, 'drill_offset_x', 0.0) or 0.0,
                 getattr(p, 'drill_offset_y', 0.0) or 0.0,
                 getattr(p, 'roundrect_rratio', 0.0) or 0.0,
@@ -1187,22 +1242,26 @@ def _check_net_connectivity_rust(
                 l_idxs, ho_mask, has_custom, is_drilled, first_rel, pad_idx,
                 (float(drill_ax), float(drill_ay), float(drill_bx), float(drill_by), float(drill_r)),
             ))
+        _c_pad_pidxs = tuple(t[6] for t in _c_pads_tmpl)
+        if _pack_cls is not None:
+            _c_pad_pack = _pack_cls([
+                (geom, (l_idxs, ho_mask, has_custom, is_drilled, first_rel, pidx), drill)
+                for (geom, l_idxs, ho_mask, has_custom, is_drilled, first_rel, pidx, drill) in _c_pads_tmpl
+            ])
+        else:
+            _c_pad_pack = None
         _cached = (_rel_pid, _c_pad_locations, _c_pad_id_to_pidx, _c_pad_repr_rel,
-                   _c_pad_copper_layers, _c_pad_hole_only, _c_pads_tmpl, _c_has_any_custom)
+                   _c_pad_copper_layers, _c_pad_hole_only, _c_pads_tmpl, _c_has_any_custom,
+                   _c_pad_pidxs, _c_pad_pack)
         if _pc_cache is not None:
             if len(_pc_cache) > 1024:
                 _pc_cache.clear()
             _pc_cache[_pads_sig] = _cached
 
     (_rel_pid, pad_locations, pad_id_to_pidx, _c_pad_repr_rel,
-     pad_copper_layers, pad_hole_only, _c_pads_tmpl, has_any_custom) = _cached
+     pad_copper_layers, pad_hole_only, _c_pads_tmpl, has_any_custom,
+     _c_pad_pidxs, _c_pad_pack) = _cached
     base_pid = point_id
-    pad_ids = list(range(base_pid, base_pid + _rel_pid))
-    pad_repr_id = {pidx: base_pid + rel for pidx, rel in _c_pad_repr_rel.items()}
-    pads_data = [
-        (geom, (l_idxs, ho_mask, has_custom, is_drilled, base_pid + first_rel, pidx), drill)
-        for (geom, l_idxs, ho_mask, has_custom, is_drilled, first_rel, pidx, drill) in _c_pads_tmpl
-    ]
     point_id = base_pid + _rel_pid
 
     # Check if we need the full edge list back from Rust.
@@ -1214,13 +1273,39 @@ def _check_net_connectivity_rust(
         and _rust_fast_net_connectivity_roots is not None
     )
     emit_edges = bool(return_graph or ((zones or has_any_custom) and not use_roots_fast))
+    _need_full_maps_now = bool(emit_edges or use_roots_fast)
+    if _need_full_maps_now:
+        if via_repr_id is None:
+            via_repr_id = {v[5]: v[4] for v in vias_data}
+            via_point_ids = {v[5]: list(range(v[4], v[4] + len(v[3]))) for v in vias_data}
+        pad_ids = list(range(base_pid, base_pid + _rel_pid))
+        pad_repr_id = {pidx: base_pid + rel for pidx, rel in _c_pad_repr_rel.items()}
+    else:
+        pad_ids = None
+        pad_repr_id = None
+
+    _fn_target = _rust_fast_net_connectivity_roots if use_roots_fast else _rust_fast_net_connectivity
+    _has_mw_cap, _has_base_pid_cap = _get_fn_caps(_fn_target)
+    _use_pack = bool(
+        _c_pad_pack is not None
+        and _pack_cls is not None
+        and isinstance(_c_pad_pack, _pack_cls)
+        and _has_mw_cap
+        and _has_base_pid_cap
+    )
+    if _use_pack:
+        _pads_arg = _c_pad_pack
+    else:
+        _pads_arg = [
+            (geom, (l_idxs, ho_mask, has_custom, is_drilled, base_pid + first_rel, pidx), drill)
+            for (geom, l_idxs, ho_mask, has_custom, is_drilled, first_rel, pidx, drill) in _c_pads_tmpl
+        ]
+
     point_roots_arr = None
     _rust_segs = segments
     _pass_mw = False
     if max_seg_width is not None:
-        _fn_target = _rust_fast_net_connectivity_roots if use_roots_fast else _rust_fast_net_connectivity
-        _sig_txt = getattr(_fn_target, '__text_signature__', None) or ''
-        if 'max_seg_width' in _sig_txt:
+        if _has_mw_cap:
             _pass_mw = True
         else:
             import copy as _copy_legacy_mw
@@ -1231,77 +1316,134 @@ def _check_net_connectivity_rust(
                 _clamped_legacy.append(_c_lm)
             _rust_segs = _clamped_legacy
 
+    _mw_arg = float(max_seg_width) if _pass_mw else None
+    _vip_arg = None if via_in_pad_margin is None else float(via_in_pad_margin)
     if use_roots_fast:
-        (
-            rust_pad_roots,
-            pad_pad_cands,
-            custom_pad_via_cands,
-            custom_pad_ep_cands,
-            custom_pad_seg_cands,
-            point_roots_arr,
-        ) = (
-            _rust_fast_net_connectivity_roots(
+        if _use_pack:
+            (
+                rust_pad_roots,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+                point_roots_arr,
+            ) = _rust_fast_net_connectivity_roots(
                 _rust_segs,
                 layer_to_idx,
                 vias_data,
-                pads_data,
+                _pads_arg,
                 point_id,
                 float(tolerance),
                 bool(strict_fragments),
-                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                _vip_arg,
                 float(STRICT_JOINT_OVERLAP),
-                float(max_seg_width),
+                _mw_arg,
+                base_pid,
             )
-            if _pass_mw else
-            _rust_fast_net_connectivity_roots(
+        elif _pass_mw:
+            (
+                rust_pad_roots,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+                point_roots_arr,
+            ) = _rust_fast_net_connectivity_roots(
                 _rust_segs,
                 layer_to_idx,
                 vias_data,
-                pads_data,
+                _pads_arg,
                 point_id,
                 float(tolerance),
                 bool(strict_fragments),
-                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                _vip_arg,
+                float(STRICT_JOINT_OVERLAP),
+                _mw_arg,
+            )
+        else:
+            (
+                rust_pad_roots,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+                point_roots_arr,
+            ) = _rust_fast_net_connectivity_roots(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                _pads_arg,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                _vip_arg,
                 float(STRICT_JOINT_OVERLAP),
             )
-        )
         edges = []
     else:
-        (
-            rust_pad_roots,
-            edges,
-            pad_pad_cands,
-            custom_pad_via_cands,
-            custom_pad_ep_cands,
-            custom_pad_seg_cands,
-        ) = (
-            _rust_fast_net_connectivity(
+        if _use_pack:
+            (
+                rust_pad_roots,
+                edges,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+            ) = _rust_fast_net_connectivity(
                 _rust_segs,
                 layer_to_idx,
                 vias_data,
-                pads_data,
+                _pads_arg,
                 point_id,
                 float(tolerance),
                 bool(strict_fragments),
-                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                _vip_arg,
                 float(STRICT_JOINT_OVERLAP),
                 emit_edges,
-                float(max_seg_width),
+                _mw_arg,
+                base_pid,
             )
-            if _pass_mw else
-            _rust_fast_net_connectivity(
+        elif _pass_mw:
+            (
+                rust_pad_roots,
+                edges,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+            ) = _rust_fast_net_connectivity(
                 _rust_segs,
                 layer_to_idx,
                 vias_data,
-                pads_data,
+                _pads_arg,
                 point_id,
                 float(tolerance),
                 bool(strict_fragments),
-                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                _vip_arg,
+                float(STRICT_JOINT_OVERLAP),
+                emit_edges,
+                _mw_arg,
+            )
+        else:
+            (
+                rust_pad_roots,
+                edges,
+                pad_pad_cands,
+                custom_pad_via_cands,
+                custom_pad_ep_cands,
+                custom_pad_seg_cands,
+            ) = _rust_fast_net_connectivity(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                _pads_arg,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                _vip_arg,
                 float(STRICT_JOINT_OVERLAP),
                 emit_edges,
             )
-        )
 
     _zone_blob_fallback = False
     zone_repr_id = {}
@@ -1309,9 +1451,7 @@ def _check_net_connectivity_rust(
     if not emit_edges and not use_roots_fast:
         # Fast path: no zones, no custom pads, no return_graph!
         # Map pad_idx -> rust root, and apply any pad-pad overlaps directly on the small root map.
-        root_by_pidx = {}
-        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
-            root_by_pidx[pidx] = r
+        root_by_pidx = dict(zip(_c_pad_pidxs, rust_pad_roots))
         if pad_pad_cands:
             _ppj_key = ("ppj", _pads_sig, float(tolerance)) if (_pc_cache is not None and not has_any_custom) else None
             _joined_pairs = _pc_cache.get(_ppj_key) if _ppj_key is not None else None
@@ -1332,7 +1472,7 @@ def _check_net_connectivity_rust(
                     uf_p.union(root_by_pidx[pi], root_by_pidx[pj])
                 for pidx, r in list(root_by_pidx.items()):
                     root_by_pidx[pidx] = uf_p.find(r)
-        if not pad_ids:
+        if _rel_pid == 0:
             return {
                 'connected': True,
                 'num_components': 0,
@@ -1344,22 +1484,26 @@ def _check_net_connectivity_rust(
             }
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
         unique_roots = set(pad_roots)
-        root_counts = defaultdict(int)
-        for r in pad_roots:
-            root_counts[r] += 1
-        main_root = max(root_counts.keys(), key=lambda r: root_counts[r])
-        disconnected = []
-        seen_pads = set()
-        for r, loc in zip(pad_roots, pad_locations):
-            if r != main_root:
-                pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
-                if pad_key not in seen_pads:
-                    seen_pads.add(pad_key)
-                    disconnected.append(loc)
+        n_unique = len(unique_roots)
+        if n_unique == 1:
+            disconnected = []
+        else:
+            root_counts = defaultdict(int)
+            for r in pad_roots:
+                root_counts[r] += 1
+            main_root = max(root_counts.keys(), key=lambda r: root_counts[r])
+            disconnected = []
+            seen_pads = set()
+            for r, loc in zip(pad_roots, pad_locations):
+                if r != main_root:
+                    pad_key = (round(loc[0], 4), round(loc[1], 4), loc[3])
+                    if pad_key not in seen_pads:
+                        seen_pads.add(pad_key)
+                        disconnected.append(loc)
         return {
-            'connected': len(unique_roots) == 1,
-            'num_components': len(unique_roots),
-            'pad_components': {loc: r for r, loc in zip(pad_roots, pad_locations)},
+            'connected': n_unique == 1,
+            'num_components': n_unique,
+            'pad_components': dict(zip(pad_locations, pad_roots)),
             'disconnected_pads': disconnected,
             'message': None,
             'debug_info': None,
@@ -1417,7 +1561,8 @@ def _check_net_connectivity_rust(
                 if lst is not None:
                     lst.append((vx, vy, first_pid + k, vsize))
         pad_pt_size = 0.0 if strict_fragments else 0.4
-        for (gx, gy, _, _, _, _, _), (l_idxs, _, _, _, first_pid, _), _ in pads_data:
+        for (gx, gy, _, _, _, _, _), l_idxs, _, _, _, _first_rel, _, _ in _c_pads_tmpl:
+            first_pid = base_pid + _first_rel
             for k, li in enumerate(l_idxs):
                 lname = all_copper_layers[li]
                 lst = pts_by_layer.get(lname)
@@ -1542,7 +1687,7 @@ def _check_net_connectivity_rust(
 
     if not extra_edges:
         root_by_pidx = {}
-        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
+        for pidx, r in zip(_c_pad_pidxs, rust_pad_roots):
             root_by_pidx[pidx] = r
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
     elif use_roots_fast and point_roots_arr is not None:
@@ -1555,7 +1700,7 @@ def _check_net_connectivity_rust(
             if ra != rb:
                 uf2.union(ra, rb)
         root_by_pidx = {}
-        for (_, (_, _, _, _, _, pidx), _), r in zip(pads_data, rust_pad_roots):
+        for pidx, r in zip(_c_pad_pidxs, rust_pad_roots):
             root_by_pidx[pidx] = uf2.find(r)
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
     else:

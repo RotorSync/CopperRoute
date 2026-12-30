@@ -1426,6 +1426,34 @@ def _pad_exact_bbox(p):
     return x0, y0, x1, y1
 
 
+def _close_bend_pairs_fast(_p_loc, _jw_loc, _hypot=math.hypot, _atan2=math.atan2, _deg=math.degrees):
+    _m_loc = len(_p_loc)
+    if _m_loc < 4:
+        return 0
+    _cp = 0
+    _acc_l = 0.0
+    _last_bp = -1e18
+    _dx0 = _p_loc[1][0] - _p_loc[0][0]
+    _dy0 = _p_loc[1][1] - _p_loc[0][1]
+    _prev_l_loc = _hypot(_dx0, _dy0)
+    _prev_a_loc = _deg(_atan2(_dy0, _dx0)) % 180.0
+    for q in range(1, _m_loc - 1):
+        _acc_l += _prev_l_loc
+        _dxq = _p_loc[q + 1][0] - _p_loc[q][0]
+        _dyq = _p_loc[q + 1][1] - _p_loc[q][1]
+        _prev_l_loc = _hypot(_dxq, _dyq)
+        _cur_a_loc = _deg(_atan2(_dyq, _dxq)) % 180.0
+        _da_q = abs(_prev_a_loc - _cur_a_loc) % 180.0
+        if _da_q > 90.0:
+            _da_q = 180.0 - _da_q
+        if _da_q > 2.0:
+            if _acc_l - _last_bp <= _jw_loc:
+                _cp += 1
+            _last_bp = _acc_l
+        _prev_a_loc = _cur_a_loc
+    return _cp
+
+
 def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                skip_net_ids=None, readonly_seg_ids=None,
                                spatial_adapter=None, max_time_s=None,
@@ -1583,29 +1611,51 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
     from pcb_modification import (_enter_trust_foreign_caches as _bj_enter_trust,
                                   _exit_trust_foreign_caches as _bj_exit_trust)
+    _pad_entry_meta_cache = {}
+    _bj_hypot = math.hypot
+    _bj_atan2 = math.atan2
+    _bj_deg = math.degrees
+
+    def _get_pad_entry_meta(pad_obj):
+        pid = id(pad_obj)
+        m = _pad_entry_meta_cache.get(pid)
+        if m is not None:
+            return m
+        if getattr(pad_obj, 'shape', '') == 'circle':
+            m = (False, False, 0.0, 0.0)
+        else:
+            sx0 = getattr(pad_obj, 'size_x', 0.0) or 0.0
+            sy0 = getattr(pad_obj, 'size_y', 0.0) or 0.0
+            mn = min(sx0, sy0)
+            mx = max(sx0, sy0)
+            if mn > 0.0 and mx / mn < 1.2:
+                m = (False, False, 0.0, 0.0)
+            else:
+                la, fn = _pad_entry_info(pad_obj)
+                is_el = mn > 0.0 and mx / mn >= 1.2
+                m = (True, is_el, la, fn)
+        _pad_entry_meta_cache[pid] = m
+        return m
+
     def _entry_class(pad_obj, poly_from_pad):
         """Classify pad exit matching quality/score.py (first leg >=min_leg_mm
         or longest leg): 'face' (<=30 deg from face normal), 'axial'
         (<=15 deg from long axis), or None."""
-        if getattr(pad_obj, 'shape', '') == 'circle':
+        eligible, _, la, fn = _get_pad_entry_meta(pad_obj)
+        if not eligible:
             return None
-        sx0 = getattr(pad_obj, 'size_x', 0.0) or 0.0
-        sy0 = getattr(pad_obj, 'size_y', 0.0) or 0.0
-        if min(sx0, sy0) > 0 and max(sx0, sy0) / min(sx0, sy0) < 1.2:
-            return None
-        la, fn = _pad_entry_info(pad_obj)
         best_l = -1.0
         chosen_ed = None
         for qi in range(len(poly_from_pad) - 1):
             dxq = poly_from_pad[qi + 1][0] - poly_from_pad[qi][0]
             dyq = poly_from_pad[qi + 1][1] - poly_from_pad[qi][1]
-            lq = math.hypot(dxq, dyq)
+            lq = _bj_hypot(dxq, dyq)
             if lq >= 0.30:
-                chosen_ed = math.degrees(math.atan2(dyq, dxq)) % 180.0
+                chosen_ed = _bj_deg(_bj_atan2(dyq, dxq)) % 180.0
                 break
             if lq > best_l and lq > 1e-6:
                 best_l = lq
-                chosen_ed = math.degrees(math.atan2(dyq, dxq)) % 180.0
+                chosen_ed = _bj_deg(_bj_atan2(dyq, dxq)) % 180.0
         if chosen_ed is None:
             return None
         if _angle_between(chosen_ed, fn) <= 30.0:
@@ -1623,11 +1673,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
         return True
 
     def _is_elongated_pad(_po):
-        if getattr(_po, 'shape', '') == 'circle':
-            return False
-        _sx0 = getattr(_po, 'size_x', 0.0) or 0.0
-        _sy0 = getattr(_po, 'size_y', 0.0) or 0.0
-        return min(_sx0, _sy0) > 0.0 and max(_sx0, _sy0) / min(_sx0, _sy0) >= 1.2
+        return _get_pad_entry_meta(_po)[1]
 
     _bj_trust_tok = _bj_enter_trust(pcb_data)
     try:
@@ -2084,7 +2130,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                                 or _pbb_o[3] < _ib_y0 or _pbb_o[1] > _ib_y1)
                                     ]
 
-                        kept_same_layer = []
+                        kept_same_layer = None
                         kept_same_layer_bb = []
                         if _i_kept_bb is not None and (_vp_isf(_bb_x0) and _vp_isf(_bb_x1) and _vp_isf(_bb_y0) and _vp_isf(_bb_y1)):
                             for _rec in _i_kept_bb:
@@ -2093,7 +2139,6 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _rhw = _rec[6]
                                 if (_rec[4] + _rhw >= _bb_x0 and _rec[2] - _rhw <= _bb_x1
                                         and _rec[5] + _rhw >= _bb_y0 and _rec[3] - _rhw <= _bb_y1):
-                                    kept_same_layer.append(_rec[0])
                                     kept_same_layer_bb.append(_rec)
                             _v_iter = _i_vias
                             _p_iter = _i_pads
@@ -2105,13 +2150,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _rhw = _rec[6]
                                 if (_rec[4] + _rhw >= _bb_x0 and _rec[2] - _rhw <= _bb_x1
                                         and _rec[5] + _rhw >= _bb_y0 and _rec[3] - _rhw <= _bb_y1):
-                                    kept_same_layer.append(_rec[0])
                                     kept_same_layer_bb.append(_rec)
                             for _rec in pass_added_bb:
                                 _rhw = _rec[6]
                                 if (_rec[4] + _rhw >= _bb_x0 and _rec[2] - _rhw <= _bb_x1
                                         and _rec[5] + _rhw >= _bb_y0 and _rec[3] - _rhw <= _bb_y1):
-                                    kept_same_layer.append(_rec[0])
                                     kept_same_layer_bb.append(_rec)
                             _v_iter = vias_on_layer
                             _p_iter = _query_p_grid(_bb_x0, _bb_y0, _bb_x1, _bb_y1)
@@ -2408,32 +2451,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                         _math_atan2 = math.atan2
                         _math_degrees = math.degrees
 
-                        def _close_bend_pairs(_p_loc):
-                            _m_loc = len(_p_loc)
-                            if _m_loc < 4:
-                                return 0
-                            _cp = 0
-                            _acc_l = 0.0
-                            _last_bp = -1e18
-                            _dx0 = _p_loc[1][0] - _p_loc[0][0]
-                            _dy0 = _p_loc[1][1] - _p_loc[0][1]
-                            _prev_l_loc = _math_hypot(_dx0, _dy0)
-                            _prev_a_loc = _math_degrees(_math_atan2(_dy0, _dx0)) % 180.0
-                            for q in range(1, _m_loc - 1):
-                                _acc_l += _prev_l_loc
-                                _dxq = _p_loc[q + 1][0] - _p_loc[q][0]
-                                _dyq = _p_loc[q + 1][1] - _p_loc[q][1]
-                                _prev_l_loc = _math_hypot(_dxq, _dyq)
-                                _cur_a_loc = _math_degrees(_math_atan2(_dyq, _dxq)) % 180.0
-                                _da_q = abs(_prev_a_loc - _cur_a_loc) % 180.0
-                                if _da_q > 90.0:
-                                    _da_q = 180.0 - _da_q
-                                if _da_q > 2.0:
-                                    if _acc_l - _last_bp <= _jw_loc:
-                                        _cp += 1
-                                    _last_bp = _acc_l
-                                _prev_a_loc = _cur_a_loc
-                            return _cp
+
 
                         _straight_only = (_mid_pads or _term_rehit_hard_block
                                           or (conservative and _term_pad_rehit))
@@ -2491,8 +2509,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                     if ((not conservative) and (not new_has_hook) and (_fp_c <= _orig_face_pen)
                                             and (new_len <= orig_len + 0.15)):
                                         if _orig_close_bp is None:
-                                            _orig_close_bp = _close_bend_pairs(_ctx_lo_cached + span_poly + _ctx_hi_cached)
-                                        if _close_bend_pairs(_ctx_lo_cached + pts + _ctx_hi_cached) < _orig_close_bp:
+                                            _orig_close_bp = _close_bend_pairs_fast(_ctx_lo_cached + span_poly + _ctx_hi_cached, _jw_loc)
+                                        if _close_bend_pairs_fast(_ctx_lo_cached + pts + _ctx_hi_cached, _jw_loc) < _orig_close_bp:
                                             _clears_jog = True
                                     if not _clears_jog:
                                         continue
@@ -2500,8 +2518,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 # into a new jog cluster (window = max(2.0, 8*w_max))
                                 if _saves_len and not (_clears_hook or _fixes_off or _improves_face or _clears_jog):
                                     if _orig_close_bp is None:
-                                        _orig_close_bp = _close_bend_pairs(_ctx_lo_cached + span_poly + _ctx_hi_cached)
-                                    if _close_bend_pairs(_ctx_lo_cached + pts + _ctx_hi_cached) > _orig_close_bp:
+                                        _orig_close_bp = _close_bend_pairs_fast(_ctx_lo_cached + span_poly + _ctx_hi_cached, _jw_loc)
+                                    if _close_bend_pairs_fast(_ctx_lo_cached + pts + _ctx_hi_cached, _jw_loc) > _orig_close_bp:
                                         continue
                             # Cheap pad/via elbow & entry-preservation checks BEFORE polyline deviation
                             if len(pts) > 2 and (_layer_pads or _layer_vias):
@@ -2774,6 +2792,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                     if not geom_ok:
                                         continue
 
+                                    if kept_same_layer is None:
+                                        kept_same_layer = [_rec[0] for _rec in kept_same_layer_bb]
                                     if not _same_net_segments_clean(new_segs, kept_same_layer, (_ep_i, _ep_j)):
                                         continue
 

@@ -21,7 +21,6 @@ use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySequence};
 use rustc_hash::FxHashMap;
-use std::ffi::CString;
 
 // Point types matching Python `point_info[pid][0]`
 const PTYPE_SEG_END: u8 = 0; // segment_start or segment_end
@@ -80,6 +79,108 @@ struct PadRec {
     repr_id: u32,
     pad_idx: u32,
     bound_r: f64,
+}
+
+#[derive(Clone)]
+struct PadTemplate {
+    gx: f64,
+    gy: f64,
+    hx: f64,
+    hy: f64,
+    corner_r: f64,
+    cos_r: f64,
+    sin_r: f64,
+    layers: Vec<u8>,
+    layer_mask: u64,
+    hole_only_mask: u64,
+    has_custom: bool,
+    is_drilled: bool,
+    first_rel: u32,
+    pad_idx: u32,
+    drill_ax: f64,
+    drill_ay: f64,
+    drill_bx: f64,
+    drill_by: f64,
+    drill_r: f64,
+    bound_r: f64,
+}
+
+type LegacyPadTuple = (
+    (f64, f64, f64, f64, f64, f64, f64),
+    (Vec<u8>, u64, bool, bool, u32, u32),
+    (f64, f64, f64, f64, f64),
+);
+
+/// Wave 66: Pre-packed immutable Rust pad template table cached across repeated
+/// `fast_net_connectivity` calls for the same net/pad geometry (zero per-call
+/// Python tuple rebuild or PyO3 deserialization).
+#[pyclass(frozen)]
+pub struct ConnPadPack {
+    templates: Vec<PadTemplate>,
+}
+
+#[pymethods]
+impl ConnPadPack {
+    #[new]
+    fn new(pads_data: Vec<LegacyPadTuple>) -> PyResult<Self> {
+        let mut templates = Vec::with_capacity(pads_data.len());
+        for (
+            (gx, gy, hx, hy, corner_r, cos_r, sin_r),
+            (layers, hole_only_mask, has_custom, is_drilled, first_rel, pad_idx),
+            (drill_ax, drill_ay, drill_bx, drill_by, drill_r),
+        ) in pads_data
+        {
+            let mut layer_mask: u64 = 0;
+            for &l in &layers {
+                if l >= 64 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "pad layer index {} out of supported range 0..64",
+                        l
+                    )));
+                }
+                layer_mask |= 1u64 << l;
+            }
+            templates.push(PadTemplate {
+                gx,
+                gy,
+                hx,
+                hy,
+                corner_r,
+                cos_r,
+                sin_r,
+                layers,
+                layer_mask,
+                hole_only_mask,
+                has_custom,
+                is_drilled,
+                first_rel,
+                pad_idx,
+                drill_ax,
+                drill_ay,
+                drill_bx,
+                drill_by,
+                drill_r,
+                bound_r: hx.hypot(hy),
+            });
+        }
+        Ok(Self { templates })
+    }
+
+    fn __len__(&self) -> usize {
+        self.templates.len()
+    }
+
+    fn __copy__(&self) -> Self {
+        Self {
+            templates: self.templates.clone(),
+        }
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        Self {
+            templates: self.templates.clone(),
+        }
+    }
 }
 
 struct UnionFind {
@@ -897,15 +998,25 @@ unsafe fn get_f64_attr(obj: *mut ffi::PyObject, name: *mut ffi::PyObject) -> PyR
 }
 
 #[inline]
-unsafe fn get_bool_attr_default(obj: *mut ffi::PyObject, name: *mut ffi::PyObject) -> bool {
+unsafe fn get_bool_attr_default(
+    py: Python<'_>,
+    obj: *mut ffi::PyObject,
+    name: *mut ffi::PyObject,
+) -> PyResult<bool> {
     let val = ffi::PyObject_GetAttr(obj, name);
     if val.is_null() {
-        ffi::PyErr_Clear();
-        return false;
+        if ffi::PyErr_ExceptionMatches(ffi::PyExc_AttributeError) != 0 {
+            ffi::PyErr_Clear();
+            return Ok(false);
+        }
+        return Err(PyErr::fetch(py));
     }
-    let truth = ffi::PyObject_IsTrue(val) == 1;
-    ffi::Py_DECREF(val);
-    truth
+    let _val_guard = crate::OwnedPyRef(val);
+    let rc = ffi::PyObject_IsTrue(_val_guard.as_ptr());
+    if rc < 0 {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(rc != 0)
 }
 
 /// Fast Rust connectivity kernel called from `check_connected.py::check_net_connectivity`.
@@ -920,11 +1031,7 @@ fn fast_net_connectivity_inner(
     segments: &Bound<'_, PyAny>,
     layer_to_idx: &Bound<'_, PyDict>,
     vias_data: Vec<(f64, f64, f64, Vec<u8>, u32, u32)>,
-    pads_data: Vec<(
-        (f64, f64, f64, f64, f64, f64, f64),
-        (Vec<u8>, u64, bool, bool, u32, u32),
-        (f64, f64, f64, f64, f64),
-    )>,
+    pads_obj: &Bound<'_, PyAny>,
     num_points: usize,
     tolerance: f64,
     strict_fragments: bool,
@@ -933,6 +1040,7 @@ fn fast_net_connectivity_inner(
     emit_edges: bool,
     return_point_roots: bool,
     max_seg_width: Option<f64>,
+    pad_base_pid: u32,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -963,79 +1071,269 @@ fn fast_net_connectivity_inner(
     let mut all_points: Vec<PtRec> = Vec::with_capacity(num_points);
     let mut initial_edges: Vec<(u32, u32)> = Vec::with_capacity(num_points);
 
-    // Intern attribute names once per call
-    let c_sx = CString::new("start_x").unwrap();
-    let c_sy = CString::new("start_y").unwrap();
-    let c_ex = CString::new("end_x").unwrap();
-    let c_ey = CString::new("end_y").unwrap();
-    let c_w = CString::new("width").unwrap();
-    let c_l = CString::new("layer").unwrap();
-    let c_g = CString::new("graphic").unwrap();
+    let k_sx = pyo3::intern!(py, "start_x").as_ptr();
+    let k_sy = pyo3::intern!(py, "start_y").as_ptr();
+    let k_ex = pyo3::intern!(py, "end_x").as_ptr();
+    let k_ey = pyo3::intern!(py, "end_y").as_ptr();
+    let k_w = pyo3::intern!(py, "width").as_ptr();
+    let k_l = pyo3::intern!(py, "layer").as_ptr();
+    let k_g = pyo3::intern!(py, "graphic").as_ptr();
 
     unsafe {
-        let k_sx = ffi::PyUnicode_InternFromString(c_sx.as_ptr());
-        let k_sy = ffi::PyUnicode_InternFromString(c_sy.as_ptr());
-        let k_ex = ffi::PyUnicode_InternFromString(c_ex.as_ptr());
-        let k_ey = ffi::PyUnicode_InternFromString(c_ey.as_ptr());
-        let k_w = ffi::PyUnicode_InternFromString(c_w.as_ptr());
-        let k_l = ffi::PyUnicode_InternFromString(c_l.as_ptr());
-        let k_g = ffi::PyUnicode_InternFromString(c_g.as_ptr());
-
         let list_ptr = seg_list.as_ptr();
         let dict_ptr = layer_to_idx.as_ptr();
+
+        // Snapshot layer_to_idx into a private exact-str -> exact-u8 (0..64) dict
+        // when all entries are standard, and use ONE consistent mapping across
+        // both fast and fallback paths (Codex M1 + M3).
+        let mut priv_lmap: Option<crate::OwnedPyRef> = None;
+        if ffi::PyDict_CheckExact(dict_ptr) != 0 {
+            let raw_pm = ffi::PyDict_New();
+            if raw_pm.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let pm_guard = crate::OwnedPyRef(raw_pm);
+            let mut pos: ffi::Py_ssize_t = 0;
+            let mut kp: *mut ffi::PyObject = std::ptr::null_mut();
+            let mut vp: *mut ffi::PyObject = std::ptr::null_mut();
+            let mut all_clean = true;
+            while ffi::PyDict_Next(dict_ptr, &mut pos, &mut kp, &mut vp) != 0 {
+                if ffi::PyUnicode_CheckExact(kp) == 0
+                    || ffi::PyLong_CheckExact(vp) == 0
+                    || ffi::PyBool_Check(vp) != 0
+                {
+                    all_clean = false;
+                    break;
+                }
+                let mut ov: std::os::raw::c_int = 0;
+                let lv = ffi::PyLong_AsLongLongAndOverflow(vp, &mut ov);
+                if ov != 0 || !(0..64).contains(&lv) {
+                    all_clean = false;
+                    break;
+                }
+                if ffi::PyDict_SetItem(pm_guard.as_ptr(), kp, vp) != 0 {
+                    ffi::PyErr_Clear();
+                    all_clean = false;
+                    break;
+                }
+            }
+            if all_clean {
+                priv_lmap = Some(pm_guard);
+            }
+        }
+
+        let mut seg_schema = if n_segs > 0 && priv_lmap.is_some() {
+            if let Some(first_item) = crate::OwnedPyRef::borrow_from_list(list_ptr, 0) {
+                crate::VerifiedDictSchema::try_for_item(
+                    py,
+                    first_item.as_ptr(),
+                    [k_g, k_l, k_sx, k_sy, k_ex, k_ey, k_w],
+                )?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        #[inline]
+        unsafe fn exact_f64_or_none(obj: *mut ffi::PyObject) -> Option<f64> {
+            if obj.is_null() {
+                return None;
+            }
+            if ffi::PyFloat_CheckExact(obj) != 0
+                || (ffi::PyLong_CheckExact(obj) != 0 && ffi::PyBool_Check(obj) == 0)
+            {
+                let f = ffi::PyFloat_AsDouble(obj);
+                if f == -1.0 && !ffi::PyErr_Occurred().is_null() {
+                    ffi::PyErr_Clear();
+                    return None;
+                }
+                return Some(f);
+            }
+            None
+        }
+
+        #[inline]
+        unsafe fn extract_layer_u8_0_64(py: Python<'_>, val_obj: *mut ffi::PyObject) -> PyResult<u8> {
+            let mut ov: std::os::raw::c_int = 0;
+            let lv = ffi::PyLong_AsLongLongAndOverflow(val_obj, &mut ov);
+            if lv == -1 && !ffi::PyErr_Occurred().is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            if ov != 0 || !(0..64).contains(&lv) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "segment layer index {} out of supported range 0..64",
+                    lv
+                )));
+            }
+            Ok(lv as u8)
+        }
+
+        // Pin initial segment object pointers so any list shrink, grow, or
+        // in-place replacement during re-entrant Python callbacks is caught (Codex L2).
+        let mut pinned_ptrs: Vec<*mut ffi::PyObject> = Vec::with_capacity(n_segs);
         let mut extract_err: Option<PyErr> = None;
 
         for i in 0..n_segs {
-            let item = ffi::PyList_GetItem(list_ptr, i as ffi::Py_ssize_t);
-            if item.is_null() {
+            if ffi::PyList_Size(list_ptr) != n_segs as ffi::Py_ssize_t {
+                extract_err = Some(pyo3::exceptions::PyRuntimeError::new_err(
+                    "segments list mutated during connectivity extraction",
+                ));
+                break;
+            }
+            let Some(item_guard) = crate::OwnedPyRef::borrow_from_list(list_ptr, i as ffi::Py_ssize_t) else {
                 extract_err = Some(PyErr::fetch(py));
                 break;
-            }
-            ffi::Py_INCREF(item);
-            if get_bool_attr_default(item, k_g) {
-                ffi::Py_DECREF(item);
-                continue;
-            }
-            let l_obj = ffi::PyObject_GetAttr(item, k_l);
-            if l_obj.is_null() {
-                ffi::Py_DECREF(item);
-                extract_err = Some(PyErr::fetch(py));
-                break;
-            }
-            let l_val = ffi::PyDict_GetItem(dict_ptr, l_obj);
-            if l_val.is_null() {
-                ffi::Py_DECREF(l_obj);
-                ffi::Py_DECREF(item);
-                extract_err = Some(pyo3::exceptions::PyKeyError::new_err("segment layer absent from layer_to_idx"));
-                break;
-            }
-            let layer = ffi::PyLong_AsLong(l_val) as u8;
-            ffi::Py_DECREF(l_obj);
-            let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            let mut w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            if let Some(mw) = max_seg_width {
-                if mw < w {
-                    w = mw;
+            };
+            let item = item_guard.as_ptr();
+            pinned_ptrs.push(item);
+
+            // Fast verified-dict path for homogeneous Segment instances
+            let mut used_fast = false;
+            if let (Some(schema), Some(pm)) = (&seg_schema, &priv_lmap) {
+                if let Some(d_guard) = schema.get_instance_dict(py, item)? {
+                    let d = d_guard.as_ptr();
+                    let o_g = schema.lookup(py, d, 0)?;
+                    let g_fast = if o_g.is_null() || o_g == ffi::Py_False() {
+                        Some(false)
+                    } else if o_g == ffi::Py_True() {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    if let Some(is_graphic) = g_fast {
+                        if is_graphic {
+                            used_fast = true;
+                        } else {
+                            let o_l = schema.lookup(py, d, 1)?;
+                            if !o_l.is_null() && ffi::PyUnicode_CheckExact(o_l) != 0 {
+                                let l_val = ffi::PyDict_GetItem(pm.as_ptr(), o_l);
+                                if l_val.is_null() {
+                                    extract_err = Some(pyo3::exceptions::PyKeyError::new_err(
+                                        "segment layer absent from layer_to_idx",
+                                    ));
+                                    break;
+                                }
+                                let layer = ffi::PyLong_AsLong(l_val) as u8;
+                                let o_sx = schema.lookup(py, d, 2)?;
+                                if let Some(sx) = exact_f64_or_none(o_sx) {
+                                    let o_sy = schema.lookup(py, d, 3)?;
+                                    if let Some(sy) = exact_f64_or_none(o_sy) {
+                                        let o_ex = schema.lookup(py, d, 4)?;
+                                        if let Some(ex) = exact_f64_or_none(o_ex) {
+                                            let o_ey = schema.lookup(py, d, 5)?;
+                                            if let Some(ey) = exact_f64_or_none(o_ey) {
+                                                let o_w = schema.lookup(py, d, 6)?;
+                                                if let Some(mut w) = exact_f64_or_none(o_w) {
+                                                    if let Some(mw) = max_seg_width {
+                                                        if mw < w {
+                                                            w = mw;
+                                                        }
+                                                    }
+                                                    let start_id = (i * 2) as u32;
+                                                    all_points.push(PtRec { x: sx, y: sy, layer, pid: start_id, size: w, ptype: PTYPE_SEG_END });
+                                                    all_points.push(PtRec { x: ex, y: ey, layer, pid: start_id + 1, size: w, ptype: PTYPE_SEG_END });
+                                                    initial_edges.push((start_id, start_id + 1));
+                                                    segs.push(SegRec { x1: sx, y1: sy, x2: ex, y2: ey, width: w, layer, start_id });
+                                                    used_fast = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            ffi::Py_DECREF(item);
-            let start_id = (i * 2) as u32;
-            all_points.push(PtRec { x: sx, y: sy, layer, pid: start_id, size: w, ptype: PTYPE_SEG_END });
-            all_points.push(PtRec { x: ex, y: ey, layer, pid: start_id + 1, size: w, ptype: PTYPE_SEG_END });
-            initial_edges.push((start_id, start_id + 1));
-            segs.push(SegRec { x1: sx, y1: sy, x2: ex, y2: ey, width: w, layer, start_id });
+
+            if !used_fast {
+                // Once we enter legacy fallback, abandon the cached VerifiedDictSchema
+                // so any re-entrant class/descriptor mutation cannot go stale (Codex M2).
+                seg_schema = None;
+
+                let is_graphic = match get_bool_attr_default(py, item, k_g) {
+                    Ok(v) => v,
+                    Err(e) => { extract_err = Some(e); break; }
+                };
+                if !is_graphic {
+                    let l_obj_raw = ffi::PyObject_GetAttr(item, k_l);
+                    if l_obj_raw.is_null() {
+                        extract_err = Some(PyErr::fetch(py));
+                        break;
+                    }
+                    let l_obj_guard = crate::OwnedPyRef(l_obj_raw);
+                    // Codex M1: use the same mapping consistently (priv_lmap if snapshotted, else dict_ptr).
+                    let lookup_dict = match &priv_lmap {
+                        Some(pm) => pm.as_ptr(),
+                        None => dict_ptr,
+                    };
+                    let l_val_borrowed = ffi::PyDict_GetItemWithError(lookup_dict, l_obj_guard.as_ptr());
+                    if l_val_borrowed.is_null() {
+                        if !ffi::PyErr_Occurred().is_null() {
+                            extract_err = Some(PyErr::fetch(py));
+                        } else {
+                            extract_err = Some(pyo3::exceptions::PyKeyError::new_err(
+                                "segment layer absent from layer_to_idx",
+                            ));
+                        }
+                        break;
+                    }
+                    // Codex H1: INCREF borrowed l_val BEFORE releasing l_obj_guard!
+                    ffi::Py_INCREF(l_val_borrowed);
+                    let l_val_guard = crate::OwnedPyRef(l_val_borrowed);
+                    drop(l_obj_guard);
+                    let layer = match extract_layer_u8_0_64(py, l_val_guard.as_ptr()) {
+                        Ok(v) => v,
+                        Err(e) => { extract_err = Some(e); break; }
+                    };
+                    drop(l_val_guard);
+                    let sx = match get_f64_attr(item, k_sx) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+                    let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+                    let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+                    let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+                    let mut w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { extract_err = Some(e); break; } };
+                    if let Some(mw) = max_seg_width {
+                        if mw < w {
+                            w = mw;
+                        }
+                    }
+                    let start_id = (i * 2) as u32;
+                    all_points.push(PtRec { x: sx, y: sy, layer, pid: start_id, size: w, ptype: PTYPE_SEG_END });
+                    all_points.push(PtRec { x: ex, y: ey, layer, pid: start_id + 1, size: w, ptype: PTYPE_SEG_END });
+                    initial_edges.push((start_id, start_id + 1));
+                    segs.push(SegRec { x1: sx, y1: sy, x2: ex, y2: ey, width: w, layer, start_id });
+                }
+            }
+
+            // Codex L2: check mutation after each item (catches final-item removal, append, or replacement).
+            if ffi::PyList_Size(list_ptr) != n_segs as ffi::Py_ssize_t
+                || ffi::PyList_GetItem(list_ptr, i as ffi::Py_ssize_t) != item
+            {
+                extract_err = Some(pyo3::exceptions::PyRuntimeError::new_err(
+                    "segments list mutated during connectivity extraction",
+                ));
+                break;
+            }
         }
 
-        ffi::Py_DECREF(k_sx);
-        ffi::Py_DECREF(k_sy);
-        ffi::Py_DECREF(k_ex);
-        ffi::Py_DECREF(k_ey);
-        ffi::Py_DECREF(k_w);
-        ffi::Py_DECREF(k_l);
-        ffi::Py_DECREF(k_g);
+        if extract_err.is_none() {
+            if ffi::PyList_Size(list_ptr) != n_segs as ffi::Py_ssize_t {
+                extract_err = Some(pyo3::exceptions::PyRuntimeError::new_err(
+                    "segments list mutated during connectivity extraction",
+                ));
+            } else {
+                for (idx, &orig_ptr) in pinned_ptrs.iter().enumerate() {
+                    if ffi::PyList_GetItem(list_ptr, idx as ffi::Py_ssize_t) != orig_ptr {
+                        extract_err = Some(pyo3::exceptions::PyRuntimeError::new_err(
+                            "segments list mutated during connectivity extraction",
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
 
         if let Some(e) = extract_err {
             return Err(e);
@@ -1053,9 +1351,13 @@ fn fast_net_connectivity_inner(
         let mut mask: u64 = 0;
         let mut pid = first_pid;
         for (k, l) in layers.iter().copied().enumerate() {
-            if l < 64 {
-                mask |= 1u64 << l;
+            if l >= 64 {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "via layer index {} out of supported range 0..64",
+                    l
+                )));
             }
+            mask |= 1u64 << l;
             all_points.push(PtRec {
                 x,
                 y,
@@ -1081,61 +1383,122 @@ fn fast_net_connectivity_inner(
         }
     }
 
-    // Add pad points and intra-pad edges
+    // Add pad points and intra-pad edges (fast zero-copy ConnPadPack or legacy list)
     let pad_pt_size = if strict_fragments { 0.0 } else { 0.4 };
-    let mut pads: Vec<PadRec> = Vec::with_capacity(pads_data.len());
-    for (
-        (gx, gy, hx, hy, corner_r, cos_r, sin_r),
-        (layers, hole_only_mask, has_custom, is_drilled, first_pid, pad_idx),
-        (drill_ax, drill_ay, drill_bx, drill_by, drill_r),
-    ) in pads_data
-    {
-        if (first_pid as usize).saturating_add(layers.len()) > num_points {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "pad point IDs exceed num_points",
-            ));
+    let mut pads: Vec<PadRec>;
+    if let Ok(pack) = pads_obj.extract::<PyRef<'_, ConnPadPack>>() {
+        pads = Vec::with_capacity(pack.templates.len());
+        for tpl in &pack.templates {
+            let first_pid = pad_base_pid.checked_add(tpl.first_rel).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("pad point ID overflow")
+            })?;
+            if (first_pid as usize).saturating_add(tpl.layers.len()) > num_points {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "pad point IDs exceed num_points",
+                ));
+            }
+            let mut pid = first_pid;
+            for (k, &l) in tpl.layers.iter().enumerate() {
+                all_points.push(PtRec {
+                    x: tpl.gx,
+                    y: tpl.gy,
+                    layer: l,
+                    pid,
+                    size: pad_pt_size,
+                    ptype: PTYPE_PAD,
+                });
+                if k > 0 {
+                    initial_edges.push((first_pid, pid));
+                }
+                pid += 1;
+            }
+            if !tpl.layers.is_empty() {
+                pads.push(PadRec {
+                    gx: tpl.gx,
+                    gy: tpl.gy,
+                    hx: tpl.hx,
+                    hy: tpl.hy,
+                    corner_r: tpl.corner_r,
+                    cos_r: tpl.cos_r,
+                    sin_r: tpl.sin_r,
+                    layer_mask: tpl.layer_mask,
+                    hole_only_mask: tpl.hole_only_mask,
+                    has_custom: tpl.has_custom,
+                    is_drilled: tpl.is_drilled,
+                    drill_ax: tpl.drill_ax,
+                    drill_ay: tpl.drill_ay,
+                    drill_bx: tpl.drill_bx,
+                    drill_by: tpl.drill_by,
+                    drill_r: tpl.drill_r,
+                    repr_id: first_pid,
+                    pad_idx: tpl.pad_idx,
+                    bound_r: tpl.bound_r,
+                });
+            }
         }
-        let mut mask: u64 = 0;
-        let mut pid = first_pid;
-        for (k, l) in layers.iter().copied().enumerate() {
-            if l < 64 {
+    } else {
+        let pads_data: Vec<LegacyPadTuple> = pads_obj.extract()?;
+        pads = Vec::with_capacity(pads_data.len());
+        for (
+            (gx, gy, hx, hy, corner_r, cos_r, sin_r),
+            (layers, hole_only_mask, has_custom, is_drilled, first_rel, pad_idx),
+            (drill_ax, drill_ay, drill_bx, drill_by, drill_r),
+        ) in pads_data
+        {
+            let first_pid = pad_base_pid.checked_add(first_rel).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("pad point ID overflow")
+            })?;
+            if (first_pid as usize).saturating_add(layers.len()) > num_points {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "pad point IDs exceed num_points",
+                ));
+            }
+            let mut mask: u64 = 0;
+            let mut pid = first_pid;
+            for (k, l) in layers.iter().copied().enumerate() {
+                if l >= 64 {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "pad layer index {} out of supported range 0..64",
+                        l
+                    )));
+                }
                 mask |= 1u64 << l;
+                all_points.push(PtRec {
+                    x: gx,
+                    y: gy,
+                    layer: l,
+                    pid,
+                    size: pad_pt_size,
+                    ptype: PTYPE_PAD,
+                });
+                if k > 0 {
+                    initial_edges.push((first_pid, pid));
+                }
+                pid += 1;
             }
-            all_points.push(PtRec {
-                x: gx,
-                y: gy,
-                layer: l,
-                pid,
-                size: pad_pt_size,
-                ptype: PTYPE_PAD,
-            });
-            if k > 0 {
-                initial_edges.push((first_pid, pid));
+            if !layers.is_empty() {
+                pads.push(PadRec {
+                    gx,
+                    gy,
+                    hx,
+                    hy,
+                    corner_r,
+                    cos_r,
+                    sin_r,
+                    layer_mask: mask,
+                    hole_only_mask,
+                    has_custom,
+                    is_drilled,
+                    drill_ax,
+                    drill_ay,
+                    drill_bx,
+                    drill_by,
+                    drill_r,
+                    repr_id: first_pid,
+                    pad_idx,
+                    bound_r: hx.hypot(hy),
+                });
             }
-            pid += 1;
-        }
-        if !layers.is_empty() {
-            pads.push(PadRec {
-                gx,
-                gy,
-                hx,
-                hy,
-                corner_r,
-                cos_r,
-                sin_r,
-                layer_mask: mask,
-                hole_only_mask,
-                has_custom,
-                is_drilled,
-                drill_ax,
-                drill_ay,
-                drill_bx,
-                drill_by,
-                drill_r,
-                repr_id: first_pid,
-                pad_idx,
-                bound_r: hx.hypot(hy),
-            });
         }
     }
 
@@ -1167,7 +1530,8 @@ fn fast_net_connectivity_inner(
     via_in_pad_margin,
     strict_joint_overlap,
     emit_edges,
-    max_seg_width = None
+    max_seg_width = None,
+    pad_base_pid = 0
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fast_net_connectivity(
@@ -1175,11 +1539,7 @@ pub fn fast_net_connectivity(
     segments: &Bound<'_, PyAny>,
     layer_to_idx: &Bound<'_, PyDict>,
     vias_data: Vec<(f64, f64, f64, Vec<u8>, u32, u32)>,
-    pads_data: Vec<(
-        (f64, f64, f64, f64, f64, f64, f64),
-        (Vec<u8>, u64, bool, bool, u32, u32),
-        (f64, f64, f64, f64, f64),
-    )>,
+    pads_data: &Bound<'_, PyAny>,
     num_points: usize,
     tolerance: f64,
     strict_fragments: bool,
@@ -1187,6 +1547,7 @@ pub fn fast_net_connectivity(
     strict_joint_overlap: f64,
     emit_edges: bool,
     max_seg_width: Option<f64>,
+    pad_base_pid: u32,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -1209,6 +1570,7 @@ pub fn fast_net_connectivity(
         emit_edges,
         false,
         max_seg_width,
+        pad_base_pid,
     )?;
     Ok((pr, edges, pp, cpv, cpe, cps))
 }
@@ -1227,7 +1589,8 @@ pub fn fast_net_connectivity(
     strict_fragments,
     via_in_pad_margin,
     strict_joint_overlap,
-    max_seg_width = None
+    max_seg_width = None,
+    pad_base_pid = 0
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fast_net_connectivity_roots<'py>(
@@ -1235,17 +1598,14 @@ pub fn fast_net_connectivity_roots<'py>(
     segments: &Bound<'py, PyAny>,
     layer_to_idx: &Bound<'py, PyDict>,
     vias_data: Vec<(f64, f64, f64, Vec<u8>, u32, u32)>,
-    pads_data: Vec<(
-        (f64, f64, f64, f64, f64, f64, f64),
-        (Vec<u8>, u64, bool, bool, u32, u32),
-        (f64, f64, f64, f64, f64),
-    )>,
+    pads_data: &Bound<'py, PyAny>,
     num_points: usize,
     tolerance: f64,
     strict_fragments: bool,
     via_in_pad_margin: Option<f64>,
     strict_joint_overlap: f64,
     max_seg_width: Option<f64>,
+    pad_base_pid: u32,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -1268,6 +1628,7 @@ pub fn fast_net_connectivity_roots<'py>(
         false,
         true,
         max_seg_width,
+        pad_base_pid,
     )?;
     let pr_arr = numpy::PyArray1::from_vec(py, point_roots);
     Ok((pr, pp, cpv, cpe, cps, pr_arr))

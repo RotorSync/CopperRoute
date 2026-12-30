@@ -1721,9 +1721,8 @@ impl<const N: usize> VerifiedDictSchema<N> {
                 let k_bound = Bound::from_borrowed_ptr(py, keys[j]);
                 if cdict.contains(&k_bound)? {
                     let cv = cdict.get_item(&k_bound)?;
-                    if cv.hasattr("__get__")? || cv.hasattr("__set__")? || cv.hasattr("__delete__")? {
-                        return Ok(None);
-                    }
+                    // Check exact safe built-in immutable scalar FIRST (never invokes
+                    // Python __getattribute__/hasattr on arbitrary user objects, Codex M2).
                     if !is_safe_class_default(cv.as_ptr()) {
                         return Ok(None);
                     }
@@ -7569,6 +7568,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(scan_ref_slot_delta_rs, m)?)?;
     m.add_function(wrap_pyfunction!(filter_copper_in_box_rs, m)?)?;
     m.add_function(wrap_pyfunction!(chip_active_pads_rs, m)?)?;
+    m.add_class::<connectivity::ConnPadPack>()?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_connectivity_roots, m)?)?;
     m.add_function(wrap_pyfunction!(connectivity::fast_net_cyclomatic, m)?)?;

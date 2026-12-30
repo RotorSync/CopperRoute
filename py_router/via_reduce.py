@@ -3528,6 +3528,7 @@ def _steiner_zero_via_bridge_cut(
         return 0, 0, set(), 0.0
 
     import time as _time
+    import numpy as _np_sn
     from geometry_utils import point_to_segment_distance, via_copper_layers
     from check_drc import point_to_pad_distance, segment_pad_gap, pad_copper_layers
     from check_connected import check_net_connectivity
@@ -3568,6 +3569,7 @@ def _steiner_zero_via_bridge_cut(
     )
     gstep = 0.05 if (b_area_st <= 2200.0 and search_clr <= 0.20) else 0.1
     coord = GridCoord(gstep)
+    _sl_routers: Dict[int, object] = {}
 
     def _layer_eligible(L_dst: str, min_src_cost: float) -> bool:
         if L_dst not in allowed_set or L_dst not in layer_to_idx:
@@ -4281,9 +4283,24 @@ def _steiner_zero_via_bridge_cut(
                     if obs is None:
                         return None
 
+                    # Codex L5: resolve/construct per-layer GridRouter BEFORE
+                    # adding temporary obstacles so constructor failures cannot
+                    # bypass finally cleanup.
+                    r0 = _sl_routers.get(li)
+                    if r0 is None:
+                        sl_costs = [1000 if j == li else -1000 for j in range(len(copper_layers))]
+                        r0 = GridRouter(
+                            via_cost=100000,
+                            h_weight=1.6,
+                            turn_cost=600,
+                            via_proximity_cost=0,
+                            layer_costs=sl_costs,
+                            direction_preference_cost=0,
+                        )
+                        _sl_routers[li] = r0
+
                     sn_block_arr = None
                     if avoid_same_net_segs:
-                        import numpy as _np_sn
                         sn_pts = set()
                         terminal_halo = {
                             (c[0] + dx_h, c[1] + dy_h)
@@ -4311,19 +4328,11 @@ def _steiner_zero_via_bridge_cut(
                                 sn_pts.add((gx_s, gy_s, li))
                         if sn_pts:
                             sn_block_arr = _np_sn.asarray(list(sn_pts), dtype=_np_sn.int32)
-                            obs.add_blocked_cells_batch(sn_block_arr)
 
-                    sl_costs = [1000 if j == li else -1000 for j in range(len(copper_layers))]
-                    obs.set_source_target_cells_batch(s_list + d_list)
                     try:
-                        r0 = GridRouter(
-                            via_cost=100000,
-                            h_weight=1.6,
-                            turn_cost=600,
-                            via_proximity_cost=0,
-                            layer_costs=sl_costs,
-                            direction_preference_cost=0,
-                        )
+                        if sn_block_arr is not None:
+                            obs.add_blocked_cells_batch(sn_block_arr)
+                        obs.set_source_target_cells_batch(s_list + d_list)
                         if hasattr(r0, "route_path_only"):
                             path, _iters = r0.route_path_only(obs, s_list, d_list, max_iters)
                         else:
