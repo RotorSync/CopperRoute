@@ -927,7 +927,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_thermal_geom_frozen'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
@@ -2184,17 +2184,24 @@ def try_tap_pad(
             return corridor_ghosts.via_site_clear(x, y, via_size,
                                                   exclude_net_ids=_gx_ids)
         ghost_pref = _ghost_only
-    if plane_tap:
-        # GitHub #39: soft preference for plane-tap through-vias OUTSIDE foreign
-        # inner-layer thermal-relieved PTH pad collars (never hard-blocks).
-        from plane_fragility import thermal_spoke_via_site_clear as _ts_clear
-        _prev_pref = ghost_pref
-        if _prev_pref is not None:
-            def ghost_pref(x, y, _p=_prev_pref, _pcb=pcb_data, _vs=via_size, _nid=net_id):
-                return _p(x, y) and _ts_clear(_pcb, x, y, _vs, _nid)
-        else:
-            def ghost_pref(x, y, _pcb=pcb_data, _vs=via_size, _nid=net_id):
-                return _ts_clear(_pcb, x, y, _vs, _nid)
+    if plane_tap and os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') != '0':
+        # GitHub #39, #44: soft preference for plane-tap through-vias OUTSIDE
+        # foreign inner-layer thermal-relieved PTH pad collars (never hard-blocks).
+        # Pre-fetch the collar index ONCE per try_tap_pad call instead of
+        # rebuilding `_thermal_geom_sig` on every candidate via site (#44).
+        from plane_fragility import (
+            get_thermal_via_collar_index as _get_ts_idx,
+            thermal_spoke_via_site_clear as _ts_clear,
+        )
+        _ts_idx = _get_ts_idx(pcb_data)
+        if _ts_idx[1]:
+            _prev_pref = ghost_pref
+            if _prev_pref is not None:
+                def ghost_pref(x, y, _p=_prev_pref, _pcb=pcb_data, _vs=via_size, _nid=net_id, _idx=_ts_idx):
+                    return _p(x, y) and _ts_clear(_pcb, x, y, _vs, _nid, _collar_index=_idx)
+            else:
+                def ghost_pref(x, y, _pcb=pcb_data, _vs=via_size, _nid=net_id, _idx=_ts_idx):
+                    return _ts_clear(_pcb, x, y, _vs, _nid, _collar_index=_idx)
 
     # Lazy routing_obs gate: avoid building the expensive routing obstacle map
     # when either (a) no unblocked via cell exists anywhere inside the search
@@ -2481,6 +2488,60 @@ def tap_pad_with_escalation(
     handful of last-resort pads remain and small pads in congested
     fine-pitch neighborhoods also benefit from the fine parameters).
     """
+    from plane_fragility import thermal_geom_frozen as _thermal_geom_frozen
+    with _thermal_geom_frozen(pcb_data):
+        return _tap_pad_with_escalation_inner(
+            pad, pad_layer, net_id, pcb_data, config, max_search_radius,
+            via_size, via_drill,
+            same_net_pad_clearance=same_net_pad_clearance,
+            pending_pads=pending_pads,
+            extra_vias=extra_vias,
+            extra_segments=extra_segments,
+            verbose=verbose,
+            try_default=try_default,
+            fine_for_all=fine_for_all,
+            distant_trace_radius=distant_trace_radius,
+            disable_reuse=disable_reuse,
+            shared_via_maps=shared_via_maps,
+            pour_trace_only=pour_trace_only,
+            plane_oracle=plane_oracle,
+            corridor_ghosts=corridor_ghosts,
+            ghost_exclude_ids=ghost_exclude_ids,
+            plane_tap=plane_tap,
+            _attempted_configs_out=_attempted_configs_out,
+            _spatial_idx=_spatial_idx,
+            _local_cache=_local_cache,
+        )
+
+
+def _tap_pad_with_escalation_inner(
+    pad: Pad,
+    pad_layer: Optional[str],
+    net_id: int,
+    pcb_data: PCBData,
+    config: GridRouteConfig,
+    max_search_radius: float,
+    via_size: float,
+    via_drill: float,
+    same_net_pad_clearance: Optional[float] = None,
+    pending_pads: Optional[List[Dict]] = None,
+    extra_vias: Optional[List[Dict]] = None,
+    extra_segments: Optional[List[Dict]] = None,
+    verbose: bool = False,
+    try_default: bool = True,
+    fine_for_all: bool = False,
+    distant_trace_radius: float = 0.0,
+    disable_reuse: bool = False,
+    shared_via_maps: Optional[SharedViaMaps] = None,
+    pour_trace_only: bool = False,
+    plane_oracle=None,
+    corridor_ghosts=None,
+    ghost_exclude_ids=(),
+    plane_tap: bool = False,
+    _attempted_configs_out: Optional[List] = None,
+    _spatial_idx=None,
+    _local_cache=None,
+) -> TapResult:
     last_failure = TapResult(success=False)
     # Validated once across this mutation-free ladder (callers commit TapResult
     # after return; handle is local and never escapes this call).

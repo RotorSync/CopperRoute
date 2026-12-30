@@ -1608,7 +1608,9 @@ def remove_segments_from_content(content: str, segments: List,
     if not segments:
         return content, 0
 
-    if _rust_strip_segments_fast is not None:
+    _has_locked_text = ('(locked' in content) or ('locked yes' in content)
+    _has_target_uuid = any(bool(getattr(_s, 'uuid', '')) for _s in segments)
+    if _rust_strip_segments_fast is not None and not _has_locked_text and not _has_target_uuid:
         _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
                  if net_id_to_name else None)
         _targets = []
@@ -1650,14 +1652,21 @@ def remove_segments_from_content(content: str, segments: List,
     from collections import Counter
     targets = Counter()
     by_key = {}
+    target_by_uuid = {}
     for s in segments:
         k = seg_key(pos_key(s.start_x, s.start_y),
                     pos_key(s.end_x, s.end_y), s.layer, _canon(s.net_id))
         targets[k] += 1
         by_key.setdefault(k, []).append(s)
+        _su = getattr(s, 'uuid', '') or ''
+        if _su:
+            target_by_uuid[_su] = (k, s)
 
     start_re = re.compile(r'\(start\s+([\d.-]+)\s+([\d.-]+)\)')
     end_re = re.compile(r'\(end\s+([\d.-]+)\s+([\d.-]+)\)')
+    width_re = re.compile(r'\(width\s+([\d.-]+)\)')
+    uuid_re = re.compile(r'\((?:uuid|tstamp)\s+"?([^"\s)]+)"?\)')
+    locked_re = re.compile(r'\(locked(?:\s+yes)?\)')
     # Singular, or KiCad 9's mask-exposed (layers "F.Cu" "F.Mask"), which the
     # parser models on its copper layer (#1158) -- so the strip must find it.
     layer_re = re.compile(r'\(layer\s+"?([^")]+)"?\)|\(layers\s+"([^"]+\.Cu)"')
@@ -1714,10 +1723,44 @@ def remove_segments_from_content(content: str, segments: List,
             key = seg_key(pos_key(float(ms.group(1)), float(ms.group(2))),
                           pos_key(float(me.group(1)), float(me.group(2))),
                           ml.group(1) or ml.group(2), net_token)
-            if targets.get(key, 0) > 0:
-                targets[key] -= 1
-                keep = False
-                count += 1
+            mu = uuid_re.search(block)
+            blk_uuid = mu.group(1) if mu else ''
+            blk_locked = bool(locked_re.search(block))
+            mw = width_re.search(block)
+            blk_w = round(float(mw.group(1)), 4) if mw else None
+            if blk_uuid and blk_uuid in target_by_uuid:
+                uk, us = target_by_uuid.pop(blk_uuid)
+                if targets.get(uk, 0) > 0:
+                    targets[uk] -= 1
+                    lst = by_key.get(uk)
+                    if lst and us in lst:
+                        lst.remove(us)
+                    keep = False
+                    count += 1
+            elif targets.get(key, 0) > 0:
+                cand_list = by_key.get(key) or []
+                chosen = None
+                for idx_c, cs in enumerate(cand_list):
+                    if blk_locked and not getattr(cs, 'locked', False):
+                        continue
+                    _csw = getattr(cs, 'width', None)
+                    if blk_w is not None and _csw is not None and abs(round(float(_csw), 4) - blk_w) <= 1e-4:
+                        chosen = idx_c
+                        break
+                if chosen is None:
+                    for idx_c, cs in enumerate(cand_list):
+                        if blk_locked and not getattr(cs, 'locked', False):
+                            continue
+                        chosen = idx_c
+                        break
+                if chosen is not None:
+                    cs = cand_list.pop(chosen)
+                    _csu = getattr(cs, 'uuid', '') or ''
+                    if _csu:
+                        target_by_uuid.pop(_csu, None)
+                    targets[key] -= 1
+                    keep = False
+                    count += 1
         if keep:
             out.append(block)
         pos = k

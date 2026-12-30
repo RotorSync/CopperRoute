@@ -71,8 +71,10 @@ class TestWave57Issues40And41(unittest.TestCase):
         z = _zone(net_id=1, net_name="GND", layer="In1.Cu", clr=0.20, t_gap=0.50, t_bw=0.50)
         # Edge-grazing track on +X spoke (+Y side at y=10.42, width=0.20 -> clears y=9.80 bottom fiber!)
         s_graze = _seg(10.8, 10.42, 11.4, 10.42, w=0.20, layer="In1.Cu", net_id=2)
-        # Track just beyond t_gap on -X spoke (x=8.35 -> 0.35mm beyond spoke tip at 8.70; clear!)
-        s_far = _seg(8.28, 9.0, 8.28, 11.0, w=0.20, layer="In1.Cu", net_id=2)
+        # Track beyond t_gap + min_thickness on -X spoke (x=8.15 -> clearance edge at 8.45,
+        # leaving 0.25mm >= 0.20mm min_thickness of pour outside 8.70, while still inside
+        # c959a084's 8.00 overshoot!).
+        s_far = _seg(8.15, 9.0, 8.15, 11.0, w=0.20, layer="In1.Cu", net_id=2)
         # Completely block the two vertical spokes (+/-Y)
         s_top = _seg(9.0, 11.0, 11.0, 11.0, w=0.30, layer="In1.Cu", net_id=2)
         s_bot = _seg(9.0, 9.0, 11.0, 9.0, w=0.30, layer="In1.Cu", net_id=2)

@@ -161,8 +161,16 @@ def _compute_stale_input_copper(orig_by_net, scope_ids, final_copper,
         for c in final_copper:
             final.setdefault(c.net_id, set()).add(full_sig(c))
     emit = {}
+    emit_max_w = {}
     for c in emitted_copper:
-        emit.setdefault(c.net_id, set()).add(pos_sig(c))
+        ps = pos_sig(c)
+        emit.setdefault(c.net_id, set()).add(ps)
+        w = getattr(c, 'width', None)
+        if isinstance(w, (int, float)) and math.isfinite(w):
+            k_w = (c.net_id, ps)
+            rw = round(float(w), 6)
+            if rw > emit_max_w.get(k_w, -1.0):
+                emit_max_w[k_w] = rw
     stale = []
     for nid in scope_ids:
         nfinal = final.get(nid, ())
@@ -172,7 +180,16 @@ def _compute_stale_input_copper(orig_by_net, scope_ids, final_copper,
                 continue
             on_board = (id(c) in final_ids) if final_ids is not None \
                 else (full_sig(c) in nfinal)
-            if not on_board or pos_sig(c) in nemit:
+            if not on_board:
+                stale.append(c)
+                continue
+            ps = pos_sig(c)
+            if ps in nemit:
+                cw = getattr(c, 'width', None)
+                if isinstance(cw, (int, float)) and math.isfinite(cw):
+                    ew = emit_max_w.get((nid, ps))
+                    if ew is not None and ew < round(float(cw), 6) - 1e-6:
+                        continue
                 stale.append(c)
     return stale
 
@@ -352,6 +369,138 @@ from route_summary import (SUMMARY_SINK as _SUMMARY_SINK,          # noqa: E402
 # caller that forgets cannot reintroduce the recursion.
 _PLANE_FINALIZE_DEPTH = 0
 
+
+def _dedup_route_segments(
+    results: List[dict],
+    all_swap_segments: list,
+    orig_seg_by_net: Dict[int, list],
+    strip_seg_ids: set,
+    pcb_data: PCBData,
+) -> Tuple[list, list]:
+    """Drop redundant stacked same-net segments on the write model (GitHub #43;
+    Codex H4/M3/L3).
+
+    Mirrors VIA DEDUP using the writer's exact 6-decimal coordinate/width
+    precision (`kicad_writer` `%.6f`), with orientation-invariant endpoints
+    `(net_id, layer, lo, hi)`. Surviving input segments remain intact; among
+    newly emitted segments (`all_swap_segments` and `results[*]['new_segments']`)
+    at the exact same serialized endpoints, keeps the widest (first on ties) and
+    drops redundant equal-or-narrower copies. Syncs `pcb_data.segments` by exact
+    object-reference multiplicity and bumps `_copper_epoch`.
+    """
+    from collections import Counter
+
+    def _seg_dedup_key_and_w(s):
+        sx = getattr(s, 'start_x', None)
+        sy = getattr(s, 'start_y', None)
+        ex = getattr(s, 'end_x', None)
+        ey = getattr(s, 'end_y', None)
+        w = getattr(s, 'width', None)
+        if not (isinstance(sx, (int, float)) and isinstance(sy, (int, float))
+                and isinstance(ex, (int, float)) and isinstance(ey, (int, float))
+                and isinstance(w, (int, float))
+                and math.isfinite(sx) and math.isfinite(sy)
+                and math.isfinite(ex) and math.isfinite(ey)
+                and math.isfinite(w)):
+            return None, None
+        a = (round(float(sx), 6), round(float(sy), 6))
+        b = (round(float(ex), 6), round(float(ey), 6))
+        lo, hi = (a, b) if a <= b else (b, a)
+        return (s.net_id, s.layer, lo, hi), round(float(w), 6)
+
+    orig_seg_max_w: Dict[tuple, float] = {}
+    for _lst0 in orig_seg_by_net.values():
+        for _s0 in _lst0:
+            if id(_s0) not in strip_seg_ids:
+                _ks, _ws = _seg_dedup_key_and_w(_s0)
+                if _ks is not None and _ws > orig_seg_max_w.get(_ks, -1.0):
+                    orig_seg_max_w[_ks] = _ws
+
+    emit_seg_max_w: Dict[tuple, float] = dict(orig_seg_max_w)
+    for _s0 in all_swap_segments:
+        _ks, _ws = _seg_dedup_key_and_w(_s0)
+        if _ks is not None and _ws > emit_seg_max_w.get(_ks, -1.0):
+            emit_seg_max_w[_ks] = _ws
+    for _r0 in results:
+        for _s0 in (_r0.get('new_segments') or ()):
+            _ks, _ws = _seg_dedup_key_and_w(_s0)
+            if _ks is not None and _ws > emit_seg_max_w.get(_ks, -1.0):
+                emit_seg_max_w[_ks] = _ws
+
+    kept_seg_keys: Dict[tuple, float] = dict(orig_seg_max_w)
+    dropped = []
+
+    out_swap = all_swap_segments
+    if all_swap_segments:
+        _kept_sw = []
+        for _s0 in all_swap_segments:
+            _ks, _ws = _seg_dedup_key_and_w(_s0)
+            if _ks is None:
+                _kept_sw.append(_s0)
+                continue
+            if _ks in kept_seg_keys and _ws <= kept_seg_keys[_ks] + 1e-9:
+                dropped.append(_s0)
+                continue
+            if _ws < emit_seg_max_w.get(_ks, -1.0) - 1e-9:
+                dropped.append(_s0)
+                continue
+            kept_seg_keys[_ks] = _ws
+            _kept_sw.append(_s0)
+        if len(_kept_sw) != len(all_swap_segments):
+            out_swap = _kept_sw
+
+    for _r0 in results:
+        _ns0 = _r0.get('new_segments') or []
+        if not _ns0:
+            continue
+        _kept0 = []
+        for _s0 in _ns0:
+            _ks, _ws = _seg_dedup_key_and_w(_s0)
+            if _ks is None:
+                _kept0.append(_s0)
+                continue
+            if _ks in kept_seg_keys and _ws <= kept_seg_keys[_ks] + 1e-9:
+                dropped.append(_s0)
+                continue
+            if _ws < emit_seg_max_w.get(_ks, -1.0) - 1e-9:
+                dropped.append(_s0)
+                continue
+            kept_seg_keys[_ks] = _ws
+            _kept0.append(_s0)
+        if len(_kept0) != len(_ns0):
+            _r0['new_segments'] = _kept0
+
+    if dropped and pcb_data is not None:
+        kept_counts = Counter()
+        for _lst0 in orig_seg_by_net.values():
+            for _s0 in _lst0:
+                if id(_s0) not in strip_seg_ids:
+                    kept_counts[id(_s0)] += 1
+        for _s0 in out_swap:
+            kept_counts[id(_s0)] += 1
+        for _r0 in results:
+            for _s0 in (_r0.get('new_segments') or ()):
+                kept_counts[id(_s0)] += 1
+        drop_counts = Counter(id(_s0) for _s0 in dropped)
+        cur_counts = Counter(id(_s0) for _s0 in pcb_data.segments)
+        to_remove = {}
+        for oid, dcnt in drop_counts.items():
+            excess = cur_counts.get(oid, 0) - kept_counts.get(oid, 0)
+            if excess > 0:
+                to_remove[oid] = min(dcnt, excess)
+        if to_remove:
+            new_pcb_segs = []
+            for s in pcb_data.segments:
+                oid = id(s)
+                rem = to_remove.get(oid, 0)
+                if rem > 0:
+                    to_remove[oid] = rem - 1
+                    continue
+                new_pcb_segs.append(s)
+            pcb_data.segments = new_pcb_segs
+            bump_copper_epoch(pcb_data)
+
+    return out_swap, dropped
 
 def _finalize_depth(delta: int) -> None:
     global _PLANE_FINALIZE_DEPTH
@@ -2829,9 +2978,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 for _z in _pz_ta(getattr(pcb_data, 'zones', None))
             ):
                 from plane_fragility import audit_starved_thermals as _audit_st_rt_in
+                _st_nc_rt = net_clearances if isinstance(net_clearances, dict) else None
                 _thermal_audit_in_map = {
                     (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
-                    for d in _audit_st_rt_in(pcb_data, check_isolated_islands=True)
+                    for d in _audit_st_rt_in(
+                        pcb_data, check_isolated_islands=True, net_clearances=_st_nc_rt
+                    )
                 }
         except Exception:
             _thermal_audit_in_map = None
@@ -5799,7 +5951,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _live_emit_seg_ids = {
         id(_s) for _r in results if not _r.get('is_existing_route')
         for _s in (_r.get('new_segments') or ())
-    }
+    } | {id(_s) for _s in all_swap_segments}
     _stale_ids = {id(s) for s in _stale_input_segs} - _live_emit_seg_ids
     if _stale_ids:
         pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _stale_ids]
@@ -5935,6 +6087,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"Via dedup: dropped {len(_via_dup_dropped)} duplicate stacked "
               f"via(s) already present at the same position/span for the "
               f"same net")
+
+    # ---- SEGMENT DEDUP (GitHub #43) ----------------------------------------
+    _survive_seg_strip = ({id(s) for s in dead_end_input_segments}
+                          | {id(s) for s in _stale_input_segs})
+    all_swap_segments, _seg_dup_dropped = _dedup_route_segments(
+        results, all_swap_segments, _orig_seg_by_net, _survive_seg_strip, pcb_data
+    )
+    if _seg_dup_dropped:
+        print(f"Segment dedup: dropped {len(_seg_dup_dropped)} duplicate stacked "
+              f"segment(s) already present on the same net/layer")
 
     # Count total vias from results
     total_vias = sum(len(r.get('new_vias', [])) for r in results)
@@ -8973,7 +9135,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _last_lap_rok = _lrok
                     if _lap10 == 0:
                         _lap1_elapsed = time.monotonic() - _lap_t0
-                    _our_new_segs = set()
+                    _our_new_segs = {
+                        id(_s) for _s in (results_data.get('all_swap_segments') or ())
+                    }
                     for _r in results_data.get('results', []):
                         for _s in (_r.get('new_segments') or []):
                             _our_new_segs.add(id(_s))
@@ -8984,6 +9148,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         for _r in results_data.get('results', []):
                             _r['new_segments'] = [
                                 _s for _s in (_r.get('new_segments') or [])
+                                if id(_s) not in _strip_ours]
+                        if results_data.get('all_swap_segments'):
+                            results_data['all_swap_segments'] = [
+                                _s for _s in results_data['all_swap_segments']
                                 if id(_s) not in _strip_ours]
                     # #484 H2: mirror the segment "ours" de-dup for vias BEFORE
                     # appending inner results -- an inner partial-rip promotion
@@ -9821,7 +9989,19 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     from kicad_parser import parse_kicad_pcb as _pk_st_rt
                     _st_board = _pk_st_rt(output_file)
             if _st_board is not None:
-                _starved_thermals_rt = _audit_st_rt_out(_st_board, check_isolated_islands=True)
+                from plane_fragility import _remap_net_clearances_by_name as _remap_nc_rt
+                _st_nc_out = (
+                    _remap_nc_rt(pcb_data, _st_board, net_clearances)
+                    if isinstance(net_clearances, dict) else None
+                )
+                from plane_fill_model import kicad_fill_hole_clearance as _kfhc_rt
+                _st_hc_out = _kfhc_rt(pcb_data)
+                _starved_thermals_rt = _audit_st_rt_out(
+                    _st_board,
+                    check_isolated_islands=True,
+                    net_clearances=_st_nc_out,
+                    hole_clearance=_st_hc_out,
+                )
                 _new_starved_thermals_rt = _diff_st_rt(_thermal_audit_in_map, _starved_thermals_rt)
                 if _new_starved_thermals_rt:
                     _st_str = ", ".join(_fmt_st_rt(d) for d in _new_starved_thermals_rt[:8])
@@ -11501,7 +11681,7 @@ For differential pair routing, use route_diff.py:
     if args.preview:
         _ok, _fail, _t, _data = _preview_out
         _res = _data.get('results') or []
-        _segs = sum(len(r.get('new_segments', []) or []) for r in _res)
+        _segs = sum(len(r.get('new_segments', []) or []) for r in _res) + len(_data.get('all_swap_segments') or [])
         _vias = sum(len(r.get('new_vias', []) or []) for r in _res)
         print("")
         print("=== PREVIEW (no output file written) ===")

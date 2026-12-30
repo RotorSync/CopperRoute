@@ -4372,89 +4372,91 @@ def route_plane_connection_wide(
             from plane_fragility import (
                 find_starved_foreign_thermals_by_route as _find_st_by_route,
                 hard_block_thermal_pad_collars as _hb_thermal_collars,
+                thermal_geom_frozen as _thermal_geom_frozen_rc,
             )
-            eff_w = (
-                float(candidate_track_width)
-                if candidate_track_width is not None
-                else float(getattr(config, 'track_width', 0.2) or 0.2)
-            )
-            _vs = float(getattr(config, 'via_size', 0.45) or 0.45)
-            _vd = float(getattr(config, 'via_drill', 0.25) or 0.25)
-
-            def _eval_thermal_endangered(pts, vpos):
-                c_segs = [
-                    _TS_NS(
-                        start_x=pts[k][0], start_y=pts[k][1],
-                        end_x=pts[k + 1][0], end_y=pts[k + 1][1],
-                        width=eff_w, layer=pts[k][2], net_id=net_id,
-                    )
-                    for k in range(len(pts) - 1)
-                    if pts[k][2] == pts[k + 1][2]
-                ]
-                c_vias = [
-                    _TS_NS(
-                        x=vx, y=vy, size=_vs, drill=_vd,
-                        layers=['F.Cu', 'B.Cu'], net_id=net_id,
-                    )
-                    for vx, vy in vpos
-                ]
-                return _find_st_by_route(pcb_data, c_segs, c_vias, {net_id})
-
-            def _damage_rank(elist):
-                return (
-                    sum(1 for e in elist if e['after_spokes'] == 0),
-                    len(elist),
-                    sum(max(0, e['before_spokes'] - e['after_spokes']) for e in elist),
+            with _thermal_geom_frozen_rc(pcb_data):
+                eff_w = (
+                    float(candidate_track_width)
+                    if candidate_track_width is not None
+                    else float(getattr(config, 'track_width', 0.2) or 0.2)
                 )
+                _vs = float(getattr(config, 'via_size', 0.45) or 0.45)
+                _vd = float(getattr(config, 'via_drill', 0.25) or 0.25)
 
-            endangered = _eval_thermal_endangered(cleaned_points, new_via_positions)
-            if endangered:
-                best_res = (cleaned_points, new_via_positions)
-                best_rank = _damage_rank(endangered)
-                total_detour_iters = 0
+                def _eval_thermal_endangered(pts, vpos):
+                    c_segs = [
+                        _TS_NS(
+                            start_x=pts[k][0], start_y=pts[k][1],
+                            end_x=pts[k + 1][0], end_y=pts[k + 1][1],
+                            width=eff_w, layer=pts[k][2], net_id=net_id,
+                        )
+                        for k in range(len(pts) - 1)
+                        if pts[k][2] == pts[k + 1][2]
+                    ]
+                    c_vias = [
+                        _TS_NS(
+                            x=vx, y=vy, size=_vs, drill=_vd,
+                            layers=['F.Cu', 'B.Cu'], net_id=net_id,
+                        )
+                        for vx, vy in vpos
+                    ]
+                    return _find_st_by_route(pcb_data, c_segs, c_vias, {net_id})
 
-                seen_ep = {(e['layer'], e['znet'], id(e['pad'])) for e in endangered}
-                block_list = list(endangered)
-                for _attempt in range(2):
-                    d_obs = base_obstacles.clone_fresh()
-                    _hb_thermal_collars(
-                        d_obs, block_list, layer_name_to_idx, coord, config, eff_w,
+                def _damage_rank(elist):
+                    return (
+                        sum(1 for e in elist if e['after_spokes'] == 0),
+                        len(elist),
+                        sum(max(0, e['before_spokes'] - e['after_spokes']) for e in elist),
                     )
-                    d_res, d_iters = route_plane_connection_wide(
-                        source_points, target_points,
-                        plane_layer_idx=plane_layer_idx,
-                        routing_layers=routing_layers,
-                        base_obstacles=d_obs,
-                        config=config,
-                        net_vias=net_vias,
-                        track_margin=track_margin,
-                        max_iterations=max_iterations,
-                        verbose=verbose,
-                        router=router,
-                        pcb_data=pcb_data,
-                        net_id=net_id,
-                        candidate_track_width=eff_w,
-                        _thermal_retry=True,
-                    )
-                    total_detour_iters += d_iters
-                    if d_res is None:
-                        break
-                    d_end = _eval_thermal_endangered(d_res[0], d_res[1])
-                    d_rank = _damage_rank(d_end)
-                    if d_rank < best_rank:
-                        best_res, best_rank = d_res, d_rank
-                    if not d_end or _attempt >= 1:
-                        break
-                    added_new = False
-                    for e in d_end:
-                        ek = (e['layer'], e['znet'], id(e['pad']))
-                        if ek not in seen_ep:
-                            seen_ep.add(ek)
-                            block_list.append(e)
-                            added_new = True
-                    if not added_new:
-                        break
-                return best_res, iterations + total_detour_iters
+
+                endangered = _eval_thermal_endangered(cleaned_points, new_via_positions)
+                if endangered:
+                    best_res = (cleaned_points, new_via_positions)
+                    best_rank = _damage_rank(endangered)
+                    total_detour_iters = 0
+
+                    seen_ep = {(e['layer'], e['znet'], id(e['pad'])) for e in endangered}
+                    block_list = list(endangered)
+                    for _attempt in range(2):
+                        d_obs = base_obstacles.clone_fresh()
+                        _hb_thermal_collars(
+                            d_obs, block_list, layer_name_to_idx, coord, config, eff_w,
+                        )
+                        d_res, d_iters = route_plane_connection_wide(
+                            source_points, target_points,
+                            plane_layer_idx=plane_layer_idx,
+                            routing_layers=routing_layers,
+                            base_obstacles=d_obs,
+                            config=config,
+                            net_vias=net_vias,
+                            track_margin=track_margin,
+                            max_iterations=max_iterations,
+                            verbose=verbose,
+                            router=router,
+                            pcb_data=pcb_data,
+                            net_id=net_id,
+                            candidate_track_width=eff_w,
+                            _thermal_retry=True,
+                        )
+                        total_detour_iters += d_iters
+                        if d_res is None:
+                            break
+                        d_end = _eval_thermal_endangered(d_res[0], d_res[1])
+                        d_rank = _damage_rank(d_end)
+                        if d_rank < best_rank:
+                            best_res, best_rank = d_res, d_rank
+                        if not d_end or _attempt >= 1:
+                            break
+                        added_new = False
+                        for e in d_end:
+                            ek = (e['layer'], e['znet'], id(e['pad']))
+                            if ek not in seen_ep:
+                                seen_ep.add(ek)
+                                block_list.append(e)
+                                added_new = True
+                        if not added_new:
+                            break
+                    return best_res, iterations + total_detour_iters
         except Exception:
             pass
 

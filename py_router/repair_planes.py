@@ -4296,7 +4296,18 @@ Examples:
                 format_starved_thermal_finding as _fmt_st,
             )
             _out_pcb_post = parse_kicad_pcb(args.output_file)
-            _out_st = _audit_st(_out_pcb_post)
+            _rp_st_nc = None
+            _rp_st_hc = None
+            if _in_pcb_pre is not None:
+                from plane_fragility import (
+                    _remap_net_clearances_by_name as _remap_nc_rp,
+                    _resolve_audit_clearances as _rac_rp,
+                )
+                _rp_in_nc, _rp_st_hc = _rac_rp(_in_pcb_pre)
+                _rp_st_nc = _remap_nc_rp(_in_pcb_pre, _out_pcb_post, _rp_in_nc)
+            _out_st = _audit_st(
+                _out_pcb_post, net_clearances=_rp_st_nc, hole_clearance=_rp_st_hc
+            )
             if _in_st_map is None:
                 _in_st_pcb = _in_pcb_pre if _in_pcb_pre is not None else parse_kicad_pcb(args.input_file)
                 _in_st_map = {
