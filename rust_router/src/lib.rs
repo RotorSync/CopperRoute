@@ -6892,6 +6892,8 @@ fn chip_active_pads_rs(
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<GridObstacleMap>()?;
+    m.add_class::<obstacle_map::CopperDiffTracker>()?;
+    m.add_function(wrap_pyfunction!(obstacle_map::edge_pads_sig_rs, m)?)?;
     m.add_class::<ProximityField>()?;
     m.add_class::<SpatialClearanceIndex>()?;
     m.add_class::<GridRouter>()?;

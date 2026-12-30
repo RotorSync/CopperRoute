@@ -15248,6 +15248,918 @@ pub fn board_edge_blocked_spans_rs<'py>(
     Ok(arr.into_pyarray(py))
 }
 
+
+// ============================================================================
+// Wave 60: Rust CopperDiffTracker & lossless edge_pads_sig_rs
+// ============================================================================
+
+#[derive(Clone, PartialEq)]
+struct SegSnap {
+    net_id: i64,
+    start_x: f64,
+    start_y: f64,
+    end_x: f64,
+    end_y: f64,
+    width: f64,
+    layer: String,
+    graphic: bool,
+    owner_ref: String,
+    graphic_ring: Option<Vec<(f64, f64)>>,
+    graphic_circle: Option<(f64, f64, f64)>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ViaSnap {
+    net_id: i64,
+    x: f64,
+    y: f64,
+    size: f64,
+    drill: f64,
+    layers: Option<Vec<String>>,
+    via_type: String,
+}
+
+#[inline]
+unsafe fn w60_getattr_req<'py>(
+    py: Python<'py>,
+    obj: *mut pyo3::ffi::PyObject,
+    name: *mut pyo3::ffi::PyObject,
+) -> PyResult<Bound<'py, pyo3::types::PyAny>> {
+    let raw = pyo3::ffi::PyObject_GetAttr(obj, name);
+    if raw.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    Ok(Bound::from_owned_ptr(py, raw))
+}
+
+#[inline]
+unsafe fn w60_getattr_opt<'py>(
+    py: Python<'py>,
+    obj: *mut pyo3::ffi::PyObject,
+    name: *mut pyo3::ffi::PyObject,
+) -> PyResult<Option<Bound<'py, pyo3::types::PyAny>>> {
+    let raw = pyo3::ffi::PyObject_GetAttr(obj, name);
+    if raw.is_null() {
+        if pyo3::ffi::PyErr_ExceptionMatches(pyo3::ffi::PyExc_AttributeError) != 0 {
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        return Err(PyErr::fetch(py));
+    }
+    Ok(Some(Bound::from_owned_ptr(py, raw)))
+}
+
+#[inline]
+unsafe fn w60_extract_i64_exact(obj: &Bound<'_, pyo3::types::PyAny>) -> Option<i64> {
+    let ptr = obj.as_ptr();
+    if pyo3::ffi::PyLong_CheckExact(ptr) == 0 {
+        return None;
+    }
+    let mut overflow: std::os::raw::c_int = 0;
+    let v = pyo3::ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
+    if overflow != 0 || (v == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+        if !pyo3::ffi::PyErr_Occurred().is_null() {
+            pyo3::ffi::PyErr_Clear();
+        }
+        return None;
+    }
+    Some(v as i64)
+}
+
+/// Exact float extraction: accepts exact PyFloat, or exact PyLong within the
+/// lossless IEEE-754 double integer range [-2^53, 2^53] (Codex L4).
+#[inline]
+unsafe fn w60_extract_f64_exact(obj: &Bound<'_, pyo3::types::PyAny>) -> Option<f64> {
+    let ptr = obj.as_ptr();
+    if pyo3::ffi::PyFloat_CheckExact(ptr) != 0 {
+        return Some(pyo3::ffi::PyFloat_AsDouble(ptr));
+    }
+    if pyo3::ffi::PyLong_CheckExact(ptr) != 0 {
+        let mut overflow: std::os::raw::c_int = 0;
+        let v = pyo3::ffi::PyLong_AsLongLongAndOverflow(ptr, &mut overflow);
+        if overflow != 0 || (v == -1 && !pyo3::ffi::PyErr_Occurred().is_null()) {
+            if !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+            }
+            return None;
+        }
+        const MAX_EXACT_INT: i64 = 1i64 << 53;
+        if !(-MAX_EXACT_INT..=MAX_EXACT_INT).contains(&v) {
+            return None;
+        }
+        return Some(v as f64);
+    }
+    None
+}
+
+#[inline]
+unsafe fn w60_extract_str_cached(
+    obj: &Bound<'_, pyo3::types::PyAny>,
+    cache: &mut Vec<(crate::OwnedPyRef, String)>,
+) -> PyResult<Option<String>> {
+    let ptr = obj.as_ptr();
+    if pyo3::ffi::PyUnicode_CheckExact(ptr) == 0 {
+        return Ok(None);
+    }
+    for (k, v) in cache.iter() {
+        if k.as_ptr() == ptr {
+            return Ok(Some(v.clone()));
+        }
+    }
+    let s = obj.extract::<String>()?;
+    if cache.len() < 32 {
+        pyo3::ffi::Py_INCREF(ptr);
+        cache.push((crate::OwnedPyRef(ptr), s.clone()));
+    }
+    Ok(Some(s))
+}
+
+/// Snapshot an exact PyList into owned Py<PyAny> references in a single
+/// callback-free C loop (Codex H1: zero borrowed pointers across callbacks).
+#[inline]
+unsafe fn w60_snapshot_list(py: Python<'_>, obj: &Bound<'_, pyo3::types::PyAny>) -> Option<Vec<Py<PyAny>>> {
+    let ptr = obj.as_ptr();
+    if pyo3::ffi::PyList_CheckExact(ptr) == 0 {
+        return None;
+    }
+    let n = pyo3::ffi::PyList_Size(ptr);
+    if n < 0 {
+        pyo3::ffi::PyErr_Clear();
+        return None;
+    }
+    let n = n as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let item = pyo3::ffi::PyList_GetItem(ptr, i as isize);
+        if item.is_null() {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        pyo3::ffi::Py_INCREF(item);
+        out.push(Py::from_owned_ptr(py, item));
+    }
+    Some(out)
+}
+
+/// Snapshot an exact PyList or PyTuple into owned Py<PyAny> references.
+#[inline]
+unsafe fn w60_snapshot_seq(py: Python<'_>, obj: &Bound<'_, pyo3::types::PyAny>) -> Option<Vec<Py<PyAny>>> {
+    let ptr = obj.as_ptr();
+    if pyo3::ffi::PyList_CheckExact(ptr) != 0 {
+        let n = pyo3::ffi::PyList_Size(ptr);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        let n = n as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let item = pyo3::ffi::PyList_GetItem(ptr, i as isize);
+            if item.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return None;
+            }
+            pyo3::ffi::Py_INCREF(item);
+            out.push(Py::from_owned_ptr(py, item));
+        }
+        return Some(out);
+    }
+    if pyo3::ffi::PyTuple_CheckExact(ptr) != 0 {
+        let n = pyo3::ffi::PyTuple_Size(ptr);
+        if n < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return None;
+        }
+        let n = n as usize;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let item = pyo3::ffi::PyTuple_GetItem(ptr, i as isize);
+            if item.is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return None;
+            }
+            pyo3::ffi::Py_INCREF(item);
+            out.push(Py::from_owned_ptr(py, item));
+        }
+        return Some(out);
+    }
+    None
+}
+
+/// Extract exact graphic_ring (sequence of (x, y) pairs) or None if absent/empty.
+/// Returns Ok(None) on unsupported/non-exact structure so caller falls back safely.
+unsafe fn w60_extract_ring(
+    py: Python<'_>,
+    val: Option<Bound<'_, pyo3::types::PyAny>>,
+) -> PyResult<Option<Option<Vec<(f64, f64)>>>> {
+    let Some(v) = val else {
+        return Ok(Some(None));
+    };
+    if v.is_none() {
+        return Ok(Some(None));
+    }
+    let Some(items) = w60_snapshot_seq(py, &v) else {
+        return Ok(None);
+    };
+    if items.is_empty() {
+        return Ok(Some(None));
+    }
+    let mut pts = Vec::with_capacity(items.len());
+    for pt in items {
+        let Some(coords) = w60_snapshot_seq(py, pt.bind(py)) else {
+            return Ok(None);
+        };
+        if coords.len() != 2 {
+            return Ok(None);
+        }
+        let Some(x) = w60_extract_f64_exact(coords[0].bind(py)) else {
+            return Ok(None);
+        };
+        let Some(y) = w60_extract_f64_exact(coords[1].bind(py)) else {
+            return Ok(None);
+        };
+        pts.push((x, y));
+    }
+    Ok(Some(Some(pts)))
+}
+
+/// Extract exact graphic_circle (cx, cy, r) or None if absent/None.
+unsafe fn w60_extract_circle(
+    py: Python<'_>,
+    val: Option<Bound<'_, pyo3::types::PyAny>>,
+) -> PyResult<Option<Option<(f64, f64, f64)>>> {
+    let Some(v) = val else {
+        return Ok(Some(None));
+    };
+    if v.is_none() {
+        return Ok(Some(None));
+    }
+    let Some(coords) = w60_snapshot_seq(py, &v) else {
+        return Ok(None);
+    };
+    if coords.len() != 3 {
+        return Ok(None);
+    }
+    let Some(cx) = w60_extract_f64_exact(coords[0].bind(py)) else {
+        return Ok(None);
+    };
+    let Some(cy) = w60_extract_f64_exact(coords[1].bind(py)) else {
+        return Ok(None);
+    };
+    let Some(r) = w60_extract_f64_exact(coords[2].bind(py)) else {
+        return Ok(None);
+    };
+    Ok(Some(Some((cx, cy, r))))
+}
+
+struct SegInterns {
+    nid: *mut pyo3::ffi::PyObject,
+    sx: *mut pyo3::ffi::PyObject,
+    sy: *mut pyo3::ffi::PyObject,
+    ex: *mut pyo3::ffi::PyObject,
+    ey: *mut pyo3::ffi::PyObject,
+    w: *mut pyo3::ffi::PyObject,
+    l: *mut pyo3::ffi::PyObject,
+    g: *mut pyo3::ffi::PyObject,
+    or: *mut pyo3::ffi::PyObject,
+    gr: *mut pyo3::ffi::PyObject,
+    gc: *mut pyo3::ffi::PyObject,
+}
+
+impl SegInterns {
+    fn new(py: Python<'_>) -> Self {
+        Self {
+            nid: pyo3::intern!(py, "net_id").as_ptr(),
+            sx: pyo3::intern!(py, "start_x").as_ptr(),
+            sy: pyo3::intern!(py, "start_y").as_ptr(),
+            ex: pyo3::intern!(py, "end_x").as_ptr(),
+            ey: pyo3::intern!(py, "end_y").as_ptr(),
+            w: pyo3::intern!(py, "width").as_ptr(),
+            l: pyo3::intern!(py, "layer").as_ptr(),
+            g: pyo3::intern!(py, "graphic").as_ptr(),
+            or: pyo3::intern!(py, "owner_ref").as_ptr(),
+            gr: pyo3::intern!(py, "graphic_ring").as_ptr(),
+            gc: pyo3::intern!(py, "graphic_circle").as_ptr(),
+        }
+    }
+}
+
+struct ViaInterns {
+    nid: *mut pyo3::ffi::PyObject,
+    x: *mut pyo3::ffi::PyObject,
+    y: *mut pyo3::ffi::PyObject,
+    sz: *mut pyo3::ffi::PyObject,
+    dr: *mut pyo3::ffi::PyObject,
+    ly: *mut pyo3::ffi::PyObject,
+    vt: *mut pyo3::ffi::PyObject,
+}
+
+impl ViaInterns {
+    fn new(py: Python<'_>) -> Self {
+        Self {
+            nid: pyo3::intern!(py, "net_id").as_ptr(),
+            x: pyo3::intern!(py, "x").as_ptr(),
+            y: pyo3::intern!(py, "y").as_ptr(),
+            sz: pyo3::intern!(py, "size").as_ptr(),
+            dr: pyo3::intern!(py, "drill").as_ptr(),
+            ly: pyo3::intern!(py, "layers").as_ptr(),
+            vt: pyo3::intern!(py, "via_type").as_ptr(),
+        }
+    }
+}
+
+unsafe fn extract_seg_snap(
+    py: Python<'_>,
+    obj: &Py<PyAny>,
+    k: &SegInterns,
+    str_cache: &mut Vec<(crate::OwnedPyRef, String)>,
+) -> PyResult<Option<SegSnap>> {
+    let ptr = obj.as_ptr();
+    let Some(net_id) = w60_extract_i64_exact(&w60_getattr_req(py, ptr, k.nid)?) else {
+        return Ok(None);
+    };
+    let Some(start_x) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.sx)?) else {
+        return Ok(None);
+    };
+    let Some(start_y) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.sy)?) else {
+        return Ok(None);
+    };
+    let Some(end_x) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.ex)?) else {
+        return Ok(None);
+    };
+    let Some(end_y) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.ey)?) else {
+        return Ok(None);
+    };
+    let Some(width) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.w)?) else {
+        return Ok(None);
+    };
+    let Some(layer) = w60_extract_str_cached(&w60_getattr_req(py, ptr, k.l)?, str_cache)? else {
+        return Ok(None);
+    };
+    let graphic = match w60_getattr_opt(py, ptr, k.g)? {
+        Some(v) => v.is_truthy()?,
+        None => false,
+    };
+    let owner_ref = match w60_getattr_opt(py, ptr, k.or)? {
+        None => String::new(),
+        Some(v) => {
+            if v.is_none() {
+                String::new()
+            } else {
+                let Some(s) = w60_extract_str_cached(&v, str_cache)? else {
+                    return Ok(None);
+                };
+                s
+            }
+        }
+    };
+    let Some(graphic_ring) = w60_extract_ring(py, w60_getattr_opt(py, ptr, k.gr)?)? else {
+        return Ok(None);
+    };
+    let Some(graphic_circle) = w60_extract_circle(py, w60_getattr_opt(py, ptr, k.gc)?)? else {
+        return Ok(None);
+    };
+    Ok(Some(SegSnap {
+        net_id,
+        start_x,
+        start_y,
+        end_x,
+        end_y,
+        width,
+        layer,
+        graphic,
+        owner_ref,
+        graphic_ring,
+        graphic_circle,
+    }))
+}
+
+unsafe fn extract_via_snap(
+    py: Python<'_>,
+    obj: &Py<PyAny>,
+    k: &ViaInterns,
+    str_cache: &mut Vec<(crate::OwnedPyRef, String)>,
+) -> PyResult<Option<ViaSnap>> {
+    let ptr = obj.as_ptr();
+    let Some(net_id) = w60_extract_i64_exact(&w60_getattr_req(py, ptr, k.nid)?) else {
+        return Ok(None);
+    };
+    let Some(x) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.x)?) else {
+        return Ok(None);
+    };
+    let Some(y) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.y)?) else {
+        return Ok(None);
+    };
+    let Some(size) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.sz)?) else {
+        return Ok(None);
+    };
+    let Some(drill) = w60_extract_f64_exact(&w60_getattr_req(py, ptr, k.dr)?) else {
+        return Ok(None);
+    };
+    let layers = match w60_getattr_opt(py, ptr, k.ly)? {
+        None => None,
+        Some(v) => {
+            if v.is_none() {
+                None
+            } else {
+                let Some(items) = w60_snapshot_seq(py, &v) else {
+                    return Ok(None);
+                };
+                if items.is_empty() {
+                    None
+                } else {
+                    let mut out = Vec::with_capacity(items.len());
+                    for it in items {
+                        let Some(s) = w60_extract_str_cached(it.bind(py), str_cache)? else {
+                            return Ok(None);
+                        };
+                        out.push(s);
+                    }
+                    Some(out)
+                }
+            }
+        }
+    };
+    let via_type = match w60_getattr_opt(py, ptr, k.vt)? {
+        None => String::new(),
+        Some(v) => {
+            if v.is_none() {
+                String::new()
+            } else {
+                let Some(s) = w60_extract_str_cached(&v, str_cache)? else {
+                    return Ok(None);
+                };
+                s
+            }
+        }
+    };
+    Ok(Some(ViaSnap {
+        net_id,
+        x,
+        y,
+        size,
+        drill,
+        layers,
+        via_type,
+    }))
+}
+
+type SegSnapMap = FxHashMap<usize, (Py<PyAny>, SegSnap)>;
+type ViaSnapMap = FxHashMap<usize, (Py<PyAny>, ViaSnap)>;
+
+#[pyclass]
+pub struct CopperDiffTracker {
+    segs: SegSnapMap,
+    vias: ViaSnapMap,
+    pending: Option<(SegSnapMap, ViaSnapMap)>,
+}
+
+type CopperSyncOut = (
+    Vec<Py<PyAny>>,
+    Vec<Py<PyAny>>,
+    Vec<i64>,
+    Vec<Py<PyAny>>,
+    Vec<Py<PyAny>>,
+    Vec<i64>,
+    bool,
+    bool,
+);
+
+#[pymethods]
+impl CopperDiffTracker {
+    #[staticmethod]
+    pub fn build(
+        py: Python<'_>,
+        segments: &Bound<'_, pyo3::types::PyAny>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+    ) -> PyResult<Option<Self>> {
+        unsafe {
+            let Some(seg_objs) = w60_snapshot_list(py, segments) else {
+                return Ok(None);
+            };
+            let Some(via_objs) = w60_snapshot_list(py, vias) else {
+                return Ok(None);
+            };
+            let sk = SegInterns::new(py);
+            let vk = ViaInterns::new(py);
+            let mut str_cache: Vec<(crate::OwnedPyRef, String)> = Vec::with_capacity(16);
+            let mut seg_map: SegSnapMap =
+                FxHashMap::with_capacity_and_hasher(seg_objs.len(), Default::default());
+            for owned in seg_objs {
+                let sid = owned.as_ptr() as usize;
+                let Some(snap) = extract_seg_snap(py, &owned, &sk, &mut str_cache)? else {
+                    return Ok(None);
+                };
+                if seg_map.insert(sid, (owned, snap)).is_some() {
+                    return Ok(None);
+                }
+            }
+            let mut via_map: ViaSnapMap =
+                FxHashMap::with_capacity_and_hasher(via_objs.len(), Default::default());
+            for owned in via_objs {
+                let vid = owned.as_ptr() as usize;
+                let Some(snap) = extract_via_snap(py, &owned, &vk, &mut str_cache)? else {
+                    return Ok(None);
+                };
+                if via_map.insert(vid, (owned, snap)).is_some() {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Self {
+                segs: seg_map,
+                vias: via_map,
+                pending: None,
+            }))
+        }
+    }
+
+    pub fn seg_count(&self) -> usize {
+        self.segs.len()
+    }
+
+    pub fn via_count(&self) -> usize {
+        self.vias.len()
+    }
+
+    /// Two-phase transactional delta computation (Codex H7): prepares the next
+    /// snapshot in `self.pending` without advancing `self.segs`/`self.vias`.
+    /// Call `commit_sync()` ONLY after all obstacle-map updates succeed.
+    pub fn prepare_sync(
+        &mut self,
+        py: Python<'_>,
+        segments: &Bound<'_, pyo3::types::PyAny>,
+        vias: &Bound<'_, pyo3::types::PyAny>,
+    ) -> PyResult<Option<CopperSyncOut>> {
+        self.pending = None;
+        unsafe {
+            let Some(seg_objs) = w60_snapshot_list(py, segments) else {
+                return Ok(None);
+            };
+            let Some(via_objs) = w60_snapshot_list(py, vias) else {
+                return Ok(None);
+            };
+            let sk = SegInterns::new(py);
+            let vk = ViaInterns::new(py);
+            let mut str_cache: Vec<(crate::OwnedPyRef, String)> = Vec::with_capacity(16);
+
+            let old_seg_len = self.segs.len();
+            let mut new_segs: SegSnapMap =
+                FxHashMap::with_capacity_and_hasher(seg_objs.len(), Default::default());
+            let mut added_segs: Vec<Py<PyAny>> = Vec::new();
+            let mut touched_seg_nets: FxHashSet<i64> = FxHashSet::default();
+            let mut pure_append_segs = true;
+
+            for (idx, owned) in seg_objs.into_iter().enumerate() {
+                let sid = owned.as_ptr() as usize;
+                let Some(snap) = extract_seg_snap(py, &owned, &sk, &mut str_cache)? else {
+                    return Ok(None);
+                };
+                if let Some((prev_obj, prev_snap)) = self.segs.get(&sid) {
+                    if snap != *prev_snap {
+                        return Ok(None);
+                    }
+                    if new_segs
+                        .insert(sid, (prev_obj.clone_ref(py), prev_snap.clone()))
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                } else {
+                    if snap.graphic || snap.graphic_ring.is_some() || snap.graphic_circle.is_some() {
+                        return Ok(None);
+                    }
+                    if idx < old_seg_len {
+                        pure_append_segs = false;
+                    }
+                    added_segs.push(owned.clone_ref(py));
+                    touched_seg_nets.insert(snap.net_id);
+                    if new_segs.insert(sid, (owned, snap)).is_some() {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            let mut removed_segs: Vec<Py<PyAny>> = Vec::new();
+            if self.segs.len() + added_segs.len() != new_segs.len() {
+                pure_append_segs = false;
+                for (sid, (old_obj, old_snap)) in &self.segs {
+                    if !new_segs.contains_key(sid) {
+                        if old_snap.graphic
+                            || old_snap.graphic_ring.is_some()
+                            || old_snap.graphic_circle.is_some()
+                        {
+                            return Ok(None);
+                        }
+                        let Some(live) = extract_seg_snap(py, old_obj, &sk, &mut str_cache)? else {
+                            return Ok(None);
+                        };
+                        if live != *old_snap {
+                            return Ok(None);
+                        }
+                        removed_segs.push(old_obj.clone_ref(py));
+                        touched_seg_nets.insert(old_snap.net_id);
+                    }
+                }
+            }
+
+            let old_via_len = self.vias.len();
+            let mut new_vias: ViaSnapMap =
+                FxHashMap::with_capacity_and_hasher(via_objs.len(), Default::default());
+            let mut added_vias: Vec<Py<PyAny>> = Vec::new();
+            let mut touched_via_nets: FxHashSet<i64> = FxHashSet::default();
+            let mut pure_append_vias = true;
+
+            for (idx, owned) in via_objs.into_iter().enumerate() {
+                let vid = owned.as_ptr() as usize;
+                let Some(snap) = extract_via_snap(py, &owned, &vk, &mut str_cache)? else {
+                    return Ok(None);
+                };
+                if let Some((prev_obj, prev_snap)) = self.vias.get(&vid) {
+                    if snap != *prev_snap {
+                        return Ok(None);
+                    }
+                    if new_vias
+                        .insert(vid, (prev_obj.clone_ref(py), prev_snap.clone()))
+                        .is_some()
+                    {
+                        return Ok(None);
+                    }
+                } else {
+                    if idx < old_via_len {
+                        pure_append_vias = false;
+                    }
+                    added_vias.push(owned.clone_ref(py));
+                    touched_via_nets.insert(snap.net_id);
+                    if new_vias.insert(vid, (owned, snap)).is_some() {
+                        return Ok(None);
+                    }
+                }
+            }
+
+            let mut removed_vias: Vec<Py<PyAny>> = Vec::new();
+            if self.vias.len() + added_vias.len() != new_vias.len() {
+                pure_append_vias = false;
+                for (vid, (old_obj, old_snap)) in &self.vias {
+                    if !new_vias.contains_key(vid) {
+                        let Some(live) = extract_via_snap(py, old_obj, &vk, &mut str_cache)? else {
+                            return Ok(None);
+                        };
+                        if live != *old_snap {
+                            return Ok(None);
+                        }
+                        removed_vias.push(old_obj.clone_ref(py));
+                        touched_via_nets.insert(old_snap.net_id);
+                    }
+                }
+            }
+
+            self.pending = Some((new_segs, new_vias));
+            Ok(Some((
+                added_segs,
+                removed_segs,
+                touched_seg_nets.into_iter().collect(),
+                added_vias,
+                removed_vias,
+                touched_via_nets.into_iter().collect(),
+                pure_append_segs,
+                pure_append_vias,
+            )))
+        }
+    }
+
+    pub fn commit_sync(&mut self) -> bool {
+        if let Some((new_segs, new_vias)) = self.pending.take() {
+            self.segs = new_segs;
+            self.vias = new_vias;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn abort_sync(&mut self) {
+        self.pending = None;
+    }
+
+    fn __traverse__(&self, visit: pyo3::PyVisit<'_>) -> Result<(), pyo3::PyTraverseError> {
+        for (obj, _) in self.segs.values() {
+            visit.call(obj)?;
+        }
+        for (obj, _) in self.vias.values() {
+            visit.call(obj)?;
+        }
+        if let Some((ref ps, ref pv)) = self.pending {
+            for (obj, _) in ps.values() {
+                visit.call(obj)?;
+            }
+            for (obj, _) in pv.values() {
+                visit.call(obj)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.segs.clear();
+        self.vias.clear();
+        self.pending = None;
+    }
+}
+
+#[inline]
+fn w60_push_f64_canon(buf: &mut Vec<u8>, v: f64) {
+    let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
+    buf.extend_from_slice(&bits.to_le_bytes());
+}
+
+#[inline]
+fn w60_push_str(buf: &mut Vec<u8>, s: &str) -> bool {
+    let Ok(n) = u32::try_from(s.len()) else {
+        return false;
+    };
+    buf.extend_from_slice(&n.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    true
+}
+
+/// Lossless canonical byte encoding of standard edge-band pads plus the exact
+/// list of (ordinal, pad) pairs for custom/trapezoid/polygon pads so Python
+/// computes pad_copper_polygons only for those rare pads. Returns None on
+/// any non-standard container, non-finite value, or out-of-range integer so
+/// Python falls back cleanly.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn edge_pads_sig_rs<'py>(
+    py: Python<'py>,
+    footprints: &Bound<'py, pyo3::types::PyAny>,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    edge_clr: f64,
+    has_non_rect: bool,
+) -> PyResult<Option<(Bound<'py, pyo3::types::PyBytes>, Vec<(u32, Py<PyAny>)>)>> {
+    if !(min_x.is_finite()
+        && min_y.is_finite()
+        && max_x.is_finite()
+        && max_y.is_finite()
+        && edge_clr.is_finite())
+    {
+        return Ok(None);
+    }
+    let fp_ptr = footprints.as_ptr();
+    unsafe {
+        if pyo3::ffi::PyDict_CheckExact(fp_ptr) == 0 {
+            return Ok(None);
+        }
+        // Snapshot footprint values into owned references BEFORE any Python callback (Codex H1).
+        let n_fps = pyo3::ffi::PyDict_Size(fp_ptr);
+        if n_fps < 0 {
+            pyo3::ffi::PyErr_Clear();
+            return Ok(None);
+        }
+        let mut fp_vals: Vec<Py<PyAny>> = Vec::with_capacity(n_fps as usize);
+        let mut pos: pyo3::ffi::Py_ssize_t = 0;
+        let mut key: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        let mut val: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+        while pyo3::ffi::PyDict_Next(fp_ptr, &mut pos, &mut key, &mut val) != 0 {
+            pyo3::ffi::Py_INCREF(val);
+            fp_vals.push(Py::from_owned_ptr(py, val));
+        }
+
+        let k_pads = pyo3::intern!(py, "pads").as_ptr();
+        let k_ptype = pyo3::intern!(py, "pad_type").as_ptr();
+        let k_shape = pyo3::intern!(py, "shape").as_ptr();
+        let k_polys = pyo3::intern!(py, "polygons").as_ptr();
+        let k_tls = pyo3::intern!(py, "trapezoid_layer_specs").as_ptr();
+        let k_tpolys = pyo3::intern!(py, "trapezoid_polygons").as_ptr();
+        let k_gx = pyo3::intern!(py, "global_x").as_ptr();
+        let k_gy = pyo3::intern!(py, "global_y").as_ptr();
+        let k_sx = pyo3::intern!(py, "size_x").as_ptr();
+        let k_sy = pyo3::intern!(py, "size_y").as_ptr();
+        let k_layers = pyo3::intern!(py, "layers").as_ptr();
+        let k_rot = pyo3::intern!(py, "rect_rotation").as_ptr();
+        let k_rr = pyo3::intern!(py, "roundrect_rratio").as_ptr();
+
+        let mut str_cache: Vec<(crate::OwnedPyRef, String)> = Vec::with_capacity(16);
+        let mut buf: Vec<u8> = Vec::with_capacity(if has_non_rect { 4096 } else { 256 });
+        let mut custom_pads: Vec<(u32, Py<PyAny>)> = Vec::new();
+        let mut ord: u32 = 0;
+
+        for fp_obj in fp_vals {
+            let pads_obj = w60_getattr_req(py, fp_obj.as_ptr(), k_pads)?;
+            let Some(pad_objs) = w60_snapshot_seq(py, &pads_obj) else {
+                return Ok(None);
+            };
+            for pad_obj in pad_objs {
+                let pad_ptr = pad_obj.as_ptr();
+                if let Some(pt) = w60_getattr_opt(py, pad_ptr, k_ptype)? {
+                    if !pt.is_none() {
+                        let Some(pts) = w60_extract_str_cached(&pt, &mut str_cache)? else {
+                            return Ok(None);
+                        };
+                        if pts == "np_thru_hole" {
+                            continue;
+                        }
+                    }
+                }
+                let Some(next_ord) = ord.checked_add(1) else {
+                    return Ok(None);
+                };
+                ord = next_ord;
+
+                let shape_obj = w60_getattr_req(py, pad_ptr, k_shape)?;
+                let Some(shape) = w60_extract_str_cached(&shape_obj, &mut str_cache)? else {
+                    return Ok(None);
+                };
+                let has_polys = match w60_getattr_opt(py, pad_ptr, k_polys)? {
+                    Some(pv) => pv.is_truthy()?,
+                    None => false,
+                };
+                let has_tls = match w60_getattr_opt(py, pad_ptr, k_tls)? {
+                    Some(tv) => tv.is_truthy()?,
+                    None => false,
+                };
+                let has_tpolys = match w60_getattr_opt(py, pad_ptr, k_tpolys)? {
+                    Some(tv) => tv.is_truthy()?,
+                    None => false,
+                };
+                if shape == "custom" || shape == "trapezoid" || has_polys || has_tls || has_tpolys {
+                    custom_pads.push((ord, pad_obj));
+                    continue;
+                }
+
+                let Some(gx) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_gx)?) else {
+                    return Ok(None);
+                };
+                let Some(gy) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_gy)?) else {
+                    return Ok(None);
+                };
+                let Some(sx) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_sx)?) else {
+                    return Ok(None);
+                };
+                let Some(sy) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_sy)?) else {
+                    return Ok(None);
+                };
+                if !(gx.is_finite() && gy.is_finite() && sx.is_finite() && sy.is_finite()) {
+                    return Ok(None);
+                }
+
+                if !has_non_rect {
+                    // Conservative upper bound covering any 1-ULP libm vs Python math.hypot difference (Codex M1).
+                    let half = (sx * 0.5).hypot(sy * 0.5) * (1.0 + 1e-12) + 1e-9;
+                    if !(gx - half < min_x + edge_clr
+                        || gx + half > max_x - edge_clr
+                        || gy - half < min_y + edge_clr
+                        || gy + half > max_y - edge_clr)
+                    {
+                        continue;
+                    }
+                }
+
+                let Some(rot) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_rot)?) else {
+                    return Ok(None);
+                };
+                let Some(rr) = w60_extract_f64_exact(&w60_getattr_req(py, pad_ptr, k_rr)?) else {
+                    return Ok(None);
+                };
+                if !(rot.is_finite() && rr.is_finite()) {
+                    return Ok(None);
+                }
+
+                let ly_obj = w60_getattr_req(py, pad_ptr, k_layers)?;
+                let Some(ly_items) = w60_snapshot_seq(py, &ly_obj) else {
+                    return Ok(None);
+                };
+                let Ok(nly_u32) = u32::try_from(ly_items.len()) else {
+                    return Ok(None);
+                };
+
+                buf.extend_from_slice(&ord.to_le_bytes());
+                w60_push_f64_canon(&mut buf, gx);
+                w60_push_f64_canon(&mut buf, gy);
+                w60_push_f64_canon(&mut buf, sx);
+                w60_push_f64_canon(&mut buf, sy);
+                w60_push_f64_canon(&mut buf, rot);
+                w60_push_f64_canon(&mut buf, rr);
+                if !w60_push_str(&mut buf, &shape) {
+                    return Ok(None);
+                }
+                buf.extend_from_slice(&nly_u32.to_le_bytes());
+                for ly_it in ly_items {
+                    let Some(ls) = w60_extract_str_cached(ly_it.bind(py), &mut str_cache)? else {
+                        return Ok(None);
+                    };
+                    if !w60_push_str(&mut buf, &ls) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some((pyo3::types::PyBytes::new(py, &buf), custom_pads)))
+    }
+}
+
 #[cfg(test)]
 mod wave12_tests {
     use super::*;

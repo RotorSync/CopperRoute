@@ -2322,7 +2322,7 @@ def _copper_savepoint(board):
     with contextlib.ExitStack() as undo:
         for key in ('segments', 'vias', '_unblock_via_sizes', '_copper_epoch',
                     '_via_unblock_failed',
-                    '_rescue_map_cache', '_inc_rescue_templates', '_plane_fill_models',
+                    '_rescue_map_cache', '_inc_rescue_templates', '_inc_rescue_seen_counts', '_plane_fill_models',
                     '_nr_copper_buckets') + LIVE_COPPER_MEMOS:
             _save_attribute(undo, board, key)
         # Deep-copy nested mutable values in _via_unblock_blame (dict[int, set])
@@ -2343,7 +2343,7 @@ def _copper_savepoint(board):
                 undo.callback(_vub_orig.clear)
         # Rewinding the epoch must never make a trial map a future cache hit.
         # Isolate mutable derived caches from the checkpoint's objects.
-        for key in ('_rescue_map_cache', '_inc_rescue_templates', '_plane_fill_models',
+        for key in ('_rescue_map_cache', '_inc_rescue_templates', '_inc_rescue_seen_counts', '_plane_fill_models',
                     '_foreign_seg_arr_cache', '_foreign_via_arr_cache',
                     '_nr_copper_buckets',
                     '_wt4_ref_static_voids_pf',
