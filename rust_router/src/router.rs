@@ -659,6 +659,30 @@ impl NodeStore {
         (closed, tile.base_x + (s & TILE_MASK), tile.base_y + (s >> TILE_BITS), tile.layer)
     }
 
+    /// Wave 71A: Read `(raw_parent, steps, gx, gy, layer)` in one tile/slot lookup.
+    #[inline(always)]
+    fn peek_slot_and_coords(&self, idx: u32) -> (u32, i32, i32, i32, u8) {
+        let tile = unsafe { self.tiles.get_unchecked((idx >> 12) as usize) };
+        let pos = (idx & 4095) as usize;
+        let slot = unsafe { tile.slots.get_unchecked(pos) };
+        let s = pos as i32;
+        (slot.parent, slot.steps, tile.base_x + (s & TILE_MASK), tile.base_y + (s >> TILE_BITS), tile.layer)
+    }
+
+    /// Wave 71A: Mark `idx` closed and return `last_via` (only loaded when `track_last_via`).
+    #[inline(always)]
+    fn mark_closed_and_last_via(&mut self, idx: u32) -> (i32, i32) {
+        let tile = unsafe { self.tiles.get_unchecked_mut((idx >> 12) as usize) };
+        let pos = (idx & 4095) as usize;
+        unsafe { tile.slots.get_unchecked_mut(pos) }.parent |= CLOSED_BIT32;
+        self.closed_count += 1;
+        if self.track_last_via {
+            unsafe { *tile.last_via.get_unchecked(pos) }
+        } else {
+            NO_LAST_VIA
+        }
+    }
+
     /// Matches the old `closed.insert(key)`; count kept for RouteStats.
     #[inline]
     #[allow(dead_code)]
@@ -2030,6 +2054,7 @@ fn eval_prox_inline(
     p_ty: i32,
     cur_layer_u: usize,
     has_stub_prox: bool,
+    has_stub_exempt: bool,
     has_lprox: bool,
     bga_exempt_net: i32,
     ngx: i32,
@@ -2038,8 +2063,8 @@ fn eval_prox_inline(
     if prox_simple && (all_in_prox_tile || ((ngx >> 4) == p_tx && (ngy >> 4) == p_ty)) {
         let p_slot = (((ngy & 15) << 4) | (ngx & 15)) as usize;
         let stub_raw = cur_stub_tile.map_or(0, |t| t[p_slot]);
-        let stub_cost = if stub_raw == 0 {
-            0
+        let stub_cost = if stub_raw == 0 || !has_stub_exempt {
+            stub_raw
         } else {
             obstacles.apply_stub_exempt(ngx, ngy, stub_raw)
         };
@@ -2180,10 +2205,12 @@ pub(crate) struct GridSearch {
     target_set: FxHashSet<u64>,
     opts: SearchOptions,
     has_stub_prox: bool,
+    has_stub_exempt: bool,
     has_attr_field: bool,
     has_vert_attr: bool,
     has_bga: bool,
     has_static_blocked: bool,
+    has_static_via: bool,
     has_free_vias: bool,
     layer_prox_mask: u64,
     st_cells_mask: u64,
@@ -2465,10 +2492,12 @@ impl GridSearch {
             target_set,
             opts,
             has_stub_prox,
+            has_stub_exempt: obstacles.has_stub_exempt(),
             has_attr_field,
             has_vert_attr,
             has_bga,
             has_static_blocked: obstacles.has_static_blocked(),
+            has_static_via: obstacles.has_static_via(),
             has_free_vias: obstacles.has_free_vias(),
             layer_prox_mask,
             st_cells_mask,
@@ -2637,13 +2666,14 @@ impl GridSearch {
     // The caller guarantees a zero-margin 3x3 neighborhood wholly inside this
     // node tile. The two proximity closures specialize the same relaxation loop.
     #[inline]
-    fn expand_interior<S: SearchSink>(
+    fn expand_interior<S: SearchSink, const NONNEG_PROX: bool, const IS_PLAIN: bool>(
         &mut self,
         router: &GridRouter,
         sink: &mut S,
         current: &GridState,
         current_idx: u32,
         g: i32,
+        next_steps: i32,
         prev_oct: usize,
         blocked_dirs: u8,
         proximity: impl Fn(i32, i32) -> i64,
@@ -2658,7 +2688,7 @@ impl GridSearch {
         let interior_h = self.heuristic.interior_for_pop(router, current.gx, current.gy, current.layer);
         let tile = unsafe { self.store.tiles.get_unchecked_mut((current_idx >> 12) as usize) };
         let slots = &mut tile.slots;
-        let steps = unsafe { slots.get_unchecked(center as usize) }.steps + 1;
+        let steps = next_steps;
         for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
             let is_blk = (blocked_dirs & (1u8 << i)) != 0;
             if !S::RECORDS_BLOCKED && is_blk {
@@ -2676,17 +2706,37 @@ impl GridSearch {
                 sink.on_blocked(x, y, current.layer);
                 continue;
             }
-            if slot.g <= g {
-                continue;
-            }
-            // All terms derive from i32 inputs, including the layer scaling
-            // and the sum of two proximity fields. Their sum fits in i64.
-            let cost = (moves[i] + turns[i] + proximity(x, y) + penalties[i])
-                .clamp(moves[i] / 10, i32::MAX as i64);
-            let new_g = g.saturating_add(cost as i32);
-            if new_g >= slot.g {
-                continue;
-            }
+            // Wave 71A: Exact lower-bound g prune BEFORE reading proximity tiles.
+            let base = moves[i] + turns[i] + penalties[i];
+            let floor_cost = moves[i] / 10;
+            let new_g = if IS_PLAIN {
+                if slot.g <= g {
+                    continue;
+                }
+                let cost = base.clamp(floor_cost, i32::MAX as i64);
+                let ng = g.saturating_add(cost as i32);
+                if ng >= slot.g {
+                    continue;
+                }
+                ng
+            } else {
+                let min_cost = if NONNEG_PROX {
+                    base.clamp(floor_cost, i32::MAX as i64) as i32
+                } else {
+                    floor_cost.clamp(0, i32::MAX as i64) as i32
+                };
+                if g.saturating_add(min_cost) >= slot.g {
+                    continue;
+                }
+                // All terms derive from i32 inputs, including the layer scaling
+                // and the sum of two proximity fields. Their sum fits in i64.
+                let cost = (base + proximity(x, y)).clamp(floor_cost, i32::MAX as i64);
+                let ng = g.saturating_add(cost as i32);
+                if ng >= slot.g {
+                    continue;
+                }
+                ng
+            };
             if slot.g != i32::MAX {
                 sink.on_revisit();
             }
@@ -2812,7 +2862,7 @@ impl GridSearch {
             }
 
             let g = current_entry.g_score;
-            let (cur_parent, _steps, _last_via) = self.store.close_and_read(current_idx);
+            let (cur_parent, cur_steps, _last_via) = self.store.close_and_read(current_idx);
             let prev_oct = match cur_parent {
                 Some(parent_idx) => {
                     let (pdx, pdy) = if (parent_idx >> 12) == (current_idx >> 12) {
@@ -2841,7 +2891,7 @@ impl GridSearch {
                     }
                 }
             }
-            self.expand_interior(router, &mut sink, &current, current_idx, g, prev_oct, blocked_dirs, |_, _| 0);
+            self.expand_interior::<_, true, true>(router, &mut sink, &current, current_idx, g, cur_steps + 1, prev_oct, blocked_dirs, |_, _| 0);
         }
     }
 
@@ -2857,11 +2907,11 @@ impl GridSearch {
             None => return SearchStep::Exhausted,
         };
         let current_idx = current_entry.node_idx;
-        let (is_closed, cgx, cgy, clayer) = self.store.is_closed_and_coords(current_idx);
+        let (raw_parent, current_steps, cgx, cgy, clayer) = self.store.peek_slot_and_coords(current_idx);
         // Skip stale duplicate pops BEFORE spending iteration budget so the
         // iteration counter measures real expansions and a stale-only heap
         // drains cleanly to Exhausted instead of falsely reporting IterationCap.
-        if is_closed {
+        if raw_parent & CLOSED_BIT32 != 0 {
             self.open_set.pop_discard();
             sink.on_duplicate_skip();
             return SearchStep::Skipped;
@@ -2965,7 +3015,9 @@ impl GridSearch {
             return SearchStep::Skipped;
         }
 
-        let (cur_parent, current_steps, cur_last_via) = self.store.close_and_read(current_idx);
+        let cur_last_via = self.store.mark_closed_and_last_via(current_idx);
+        let rp = raw_parent & PARENT_MASK32;
+        let cur_parent = if rp != NO_PARENT32 { Some(rp) } else { None };
 
         // Via direction constraints for diff pair routing (collinear_vias mode):
         // 1. Just came through a via: must continue in the exact pre-via direction
@@ -3035,18 +3087,43 @@ impl GridSearch {
             let soft_dir_pen = self.opts.direction_soft_penalty as i64;
             let all_in_node_tile = ((current.gx & 63) as u32).wrapping_sub(1) < 62
                 && ((current.gy & 63) as u32).wrapping_sub(1) < 62;
+            let has_st_here = if cur_layer_u < 64 {
+                (self.st_cells_mask >> cur_layer_u) & 1 != 0
+            } else {
+                cur_layer_u < obstacles.source_target_cells.len()
+                    && !obstacles.source_target_cells[cur_layer_u].is_empty()
+            };
+            let mode = self.planar_mode[cur_layer_u];
+            let has_valid_layer = cur_layer_u < obstacles.num_layers;
+            let near_bga = self.has_bga && obstacles.is_near_bga_zone(current.gx, current.gy);
+            let neck_near_cur = self.neck_zone.active
+                && (current.gx as i64) >= (self.neck_zone.min_x as i64) - 1
+                && (current.gx as i64) <= (self.neck_zone.max_x as i64) + 1
+                && (current.gy as i64) >= (self.neck_zone.min_y as i64) - 1
+                && (current.gy as i64) <= (self.neck_zone.max_y as i64) + 1;
+            let end_dir_near_cur = self.opts.norm_end_dir.is_some()
+                && self.target_min_x <= self.target_max_x
+                && (current.gx as i64) >= (self.target_min_x as i64) - 1
+                && (current.gx as i64) <= (self.target_max_x as i64) + 1
+                && (current.gy as i64) >= (self.target_min_y as i64) - 1
+                && (current.gy as i64) <= (self.target_max_y as i64) + 1;
+            let start_dir_active = self.opts.norm_start_dir.is_some()
+                && current_steps < self.opts.direction_steps;
+            let hoisted_mask3x3: Option<u16> = if has_valid_layer
+                && !near_bga
+                && (!(layer_margin > 0.0) || (neck_near_cur && !(self.opts.neck_margin > 0.0)))
+            {
+                obstacles.hoist_blocked_3x3(current.gx, current.gy, cur_layer_u)
+            } else {
+                None
+            };
+
             let all_in_prox_tile = ((current.gx & 15) as u32).wrapping_sub(1) < 14
                 && ((current.gy & 15) as u32).wrapping_sub(1) < 14;
             let has_lprox = if cur_layer_u < 64 {
                 (self.layer_prox_mask >> cur_layer_u) & 1 != 0
             } else {
                 obstacles.has_layer_proximity(cur_layer_u)
-            };
-            let has_st_here = if cur_layer_u < 64 {
-                (self.st_cells_mask >> cur_layer_u) & 1 != 0
-            } else {
-                cur_layer_u < obstacles.source_target_cells.len()
-                    && !obstacles.source_target_cells[cur_layer_u].is_empty()
             };
             let cur_lprox_tile = if has_lprox && cur_layer_u < obstacles.layer_proximity_costs.len() {
                 obstacles.layer_proximity_costs[cur_layer_u].tile_slice(p_tx, p_ty)
@@ -3110,36 +3187,11 @@ impl GridSearch {
             } else {
                 None
             };
-            let has_valid_layer = cur_layer_u < obstacles.num_layers;
             let has_path_attr = !router.attraction_path.is_empty();
             let prev_oct = prev_oct_fast;
-            let near_bga = self.has_bga && obstacles.is_near_bga_zone(current.gx, current.gy);
-            let neck_near_cur = self.neck_zone.active
-                && (current.gx as i64) >= (self.neck_zone.min_x as i64) - 1
-                && (current.gx as i64) <= (self.neck_zone.max_x as i64) + 1
-                && (current.gy as i64) >= (self.neck_zone.min_y as i64) - 1
-                && (current.gy as i64) <= (self.neck_zone.max_y as i64) + 1;
-            let hoisted_mask3x3: Option<u16> = if has_valid_layer
-                && !near_bga
-                && (!(layer_margin > 0.0) || (neck_near_cur && !(self.opts.neck_margin > 0.0)))
-            {
-                obstacles.hoist_blocked_3x3(current.gx, current.gy, cur_layer_u)
-            } else {
-                None
-            };
             let has_stub_prox = self.has_stub_prox;
             let prox_simple = cur_ex_hoist.is_none() && cur_bga_col_tile.is_none();
             let cur_ex_ref = cur_ex_hoist.as_ref();
-
-            let end_dir_near_cur = self.opts.norm_end_dir.is_some()
-                && self.target_min_x <= self.target_max_x
-                && (current.gx as i64) >= (self.target_min_x as i64) - 1
-                && (current.gx as i64) <= (self.target_max_x as i64) + 1
-                && (current.gy as i64) >= (self.target_min_y as i64) - 1
-                && (current.gy as i64) <= (self.target_max_y as i64) + 1;
-            let start_dir_active = self.opts.norm_start_dir.is_some()
-                && current_steps < self.opts.direction_steps;
-            let mode = self.planar_mode[cur_layer_u];
             if all_in_node_tile
                 && mode != PlanarMode::General
                 && required_direction.is_none()
@@ -3161,42 +3213,88 @@ impl GridSearch {
                             }
                         }
                     }
+                    let next_steps = current_steps + 1;
+                    let has_stub_exempt = self.has_stub_exempt;
+                    let empty_prox_tile = prox_simple
+                        && all_in_prox_tile
+                        && cur_stub_tile.is_none()
+                        && cur_lprox_tile.is_none()
+                        && cur_base_lprox_tile.is_none();
                     match mode {
                         PlanarMode::Plain => {
-                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
+                            self.expand_interior::<_, true, true>(router, sink, &current, current_idx, g, next_steps, prev_oct,
                                                  blocked_dirs, |_, _| 0);
                         }
                         PlanarMode::Proximity => {
-                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
-                                                 blocked_dirs, |x, y| {
-                                eval_prox_inline(
-                                    obstacles, cur_stub_tile, cur_lprox_tile, cur_base_lprox_tile,
-                                    cur_bga_col_tile, cur_ex_ref, prox_simple, all_in_prox_tile,
-                                    p_tx, p_ty, cur_layer_u, has_stub_prox, has_lprox,
-                                    bga_exempt_net, x, y,
-                                ).1
-                            });
+                            if empty_prox_tile {
+                                self.expand_interior::<_, true, true>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                     blocked_dirs, |_, _| 0);
+                            } else if prox_simple && all_in_prox_tile && !has_stub_exempt {
+                                let stub_t = cur_stub_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                let lprox_t = cur_lprox_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                let base_t = cur_base_lprox_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                self.expand_interior::<_, true, false>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                     blocked_dirs, |x, y| {
+                                    let ps = (((y & 15) << 4) | (x & 15)) as usize;
+                                    (stub_t[ps] as i64) + (lprox_t[ps].max(base_t[ps]) as i64)
+                                });
+                            } else {
+                                self.expand_interior::<_, true, false>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                     blocked_dirs, |x, y| {
+                                    eval_prox_inline(
+                                        obstacles, cur_stub_tile, cur_lprox_tile, cur_base_lprox_tile,
+                                        cur_bga_col_tile, cur_ex_ref, prox_simple, all_in_prox_tile,
+                                        p_tx, p_ty, cur_layer_u, has_stub_prox, has_stub_exempt, has_lprox,
+                                        bga_exempt_net, x, y,
+                                    ).1
+                                });
+                            }
                         }
                         PlanarMode::ProxAttr => {
-                            self.expand_interior(router, sink, &current, current_idx, g, prev_oct,
-                                                 blocked_dirs, |x, y| {
-                                let (stub_raw, prox, same_ptile, p_slot) = eval_prox_inline(
-                                    obstacles, cur_stub_tile, cur_lprox_tile, cur_base_lprox_tile,
-                                    cur_bga_col_tile, cur_ex_ref, prox_simple, all_in_prox_tile,
-                                    p_tx, p_ty, cur_layer_u, has_stub_prox, has_lprox,
-                                    bga_exempt_net, x, y,
-                                );
-                                let attr = if stub_raw > 0 {
-                                    0i64
-                                } else if same_ptile {
-                                    cur_attr_tile.map_or(0, |t| t[p_slot]) as i64
-                                } else if cur_layer_u < obstacles.attraction_field.len() {
-                                    obstacles.attraction_field[cur_layer_u].get(x, y) as i64
+                            if empty_prox_tile && cur_attr_tile.is_none() {
+                                self.expand_interior::<_, true, true>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                     blocked_dirs, |_, _| 0);
+                            } else if prox_simple && all_in_prox_tile && !has_stub_exempt {
+                                let stub_t = cur_stub_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                let lprox_t = cur_lprox_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                let base_t = cur_base_lprox_tile.unwrap_or(&crate::obstacle_map::EMPTY_PROX_TILE);
+                                if let Some(attr_t) = cur_attr_tile {
+                                    self.expand_interior::<_, false, false>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                         blocked_dirs, |x, y| {
+                                        let ps = (((y & 15) << 4) | (x & 15)) as usize;
+                                        let stub_raw = stub_t[ps];
+                                        let prox = (stub_raw as i64) + (lprox_t[ps].max(base_t[ps]) as i64);
+                                        let attr = if stub_raw > 0 { 0i64 } else { attr_t[ps] as i64 };
+                                        prox - attr
+                                    });
                                 } else {
-                                    0i64
-                                };
-                                prox - attr
-                            });
+                                    self.expand_interior::<_, true, false>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                         blocked_dirs, |x, y| {
+                                        let ps = (((y & 15) << 4) | (x & 15)) as usize;
+                                        (stub_t[ps] as i64) + (lprox_t[ps].max(base_t[ps]) as i64)
+                                    });
+                                }
+                            } else {
+                                self.expand_interior::<_, false, false>(router, sink, &current, current_idx, g, next_steps, prev_oct,
+                                                     blocked_dirs, |x, y| {
+                                    let (stub_raw, prox, same_ptile, p_slot) = eval_prox_inline(
+                                        obstacles, cur_stub_tile, cur_lprox_tile, cur_base_lprox_tile,
+                                        cur_bga_col_tile, cur_ex_ref, prox_simple, all_in_prox_tile,
+                                        p_tx, p_ty, cur_layer_u, has_stub_prox, has_stub_exempt, has_lprox,
+                                        bga_exempt_net, x, y,
+                                    );
+                                    let attr = if stub_raw > 0 {
+                                        0i64
+                                    } else if same_ptile {
+                                        cur_attr_tile.map_or(0, |t| t[p_slot]) as i64
+                                    } else if cur_layer_u < obstacles.attraction_field.len() {
+                                        obstacles.attraction_field[cur_layer_u].get(x, y) as i64
+                                    } else {
+                                        0i64
+                                    };
+                                    prox - attr
+                                });
+                            }
                         }
                         PlanarMode::General => unreachable!(),
                     }
@@ -3375,7 +3473,7 @@ impl GridSearch {
                 let (stub_raw, proximity_cost, same_ptile, p_slot) = eval_prox_inline(
                     obstacles, cur_stub_tile, cur_lprox_tile, cur_base_lprox_tile,
                     cur_bga_col_tile, cur_ex_ref, prox_simple, all_in_prox_tile,
-                    p_tx, p_ty, cur_layer_u, has_stub_prox, has_lprox,
+                    p_tx, p_ty, cur_layer_u, has_stub_prox, self.has_stub_exempt, has_lprox,
                     bga_exempt_net, ngx, ngy,
                 );
                 // Attraction bonus for positions aligned with tracks on other layers
@@ -3501,7 +3599,9 @@ impl GridSearch {
 
         let free_here = self.has_free_vias && obstacles.is_free_via(current.gx, current.gy);
         if can_place_via && (!via_too_close || free_here)
-            && (!obstacles.is_via_blocked_rung(current.gx, current.gy, self.opts.via_rung) || free_here) {
+            && (free_here || !obstacles.is_via_blocked_rung_fast(
+                current.gx, current.gy, self.opts.via_rung, self.has_static_via, self.has_bga
+            )) {
             let in_neck_here = self.neck_zone.contains(current.gx, current.gy);
             // Soft short-dip via penalty: tax a 2nd non-free via placed within
             // `via_min_span_cells` Euclidean distance of the previous via on this path.
@@ -3543,9 +3643,8 @@ impl GridSearch {
             } else {
                 &self.paid_via_trans[cur_layer_u]
             };
-            let cell_probe = obstacles.cell_block_probe_fast(
-                current.gx, current.gy, self.has_bga, self.has_static_blocked,
-            );
+            let mut cell_probe_opt: Option<crate::obstacle_map::CellBlockProbe> = None;
+            let can_lb_via = !has_attr_pot && via_prox >= 0;
             self.store.prepare_col(cur_tx, cur_ty, obstacles.num_layers);
 
             for &layer in destinations {
@@ -3553,6 +3652,19 @@ impl GridSearch {
                 // Check closed set BEFORE destination-layer obstacle check (Codex #3.2)
                 let (existing_g, neighbor_closed) = self.store.g_closed_in_col(current.gx, current.gy, layer);
                 if neighbor_closed {
+                    continue;
+                }
+
+                let combined_via_cost = transitions[layer_u];
+                // Wave 71A: Exact lower-bound g prune for via transitions.
+                let min_via_edge = if can_lb_via {
+                    combined_via_cost
+                        .saturating_add(short_dip_pen as i64)
+                        .clamp(0, i32::MAX as i64) as i32
+                } else {
+                    0
+                };
+                if !S::RECORDS_BLOCKED && can_lb_via && g.saturating_add(min_via_edge) >= existing_g {
                     continue;
                 }
 
@@ -3564,7 +3676,7 @@ impl GridSearch {
                     base_m
                 };
 
-                // Check if destination layer is blocked at this position (hoisted probe for eff_m <= 0)
+                // Check if destination layer is blocked at this position (lazy hoisted probe for eff_m <= 0)
                 let via_dest_blocked = if !(eff_m > 0.0) {
                     let has_st_dest = if layer_u < 64 {
                         (self.st_cells_mask >> layer_u) & 1 != 0
@@ -3572,6 +3684,11 @@ impl GridSearch {
                         layer_u < obstacles.source_target_cells.len()
                             && !obstacles.source_target_cells[layer_u].is_empty()
                     };
+                    let cell_probe = cell_probe_opt.get_or_insert_with(|| {
+                        obstacles.cell_block_probe_fast(
+                            current.gx, current.gy, self.has_bga, self.has_static_blocked,
+                        )
+                    });
                     cell_probe.is_blocked_at(obstacles, layer_u, has_st_dest)
                 } else {
                     self.obs_view
@@ -3591,7 +3708,7 @@ impl GridSearch {
                     continue;
                 }
 
-                if existing_g <= g {
+                if existing_g <= g || (can_lb_via && g.saturating_add(min_via_edge) >= existing_g) {
                     continue;
                 }
                 let proximity_cost = if via_prox == 0 {
@@ -3609,7 +3726,6 @@ impl GridSearch {
                     };
                     (stub_prox_here + dest).saturating_mul(via_prox)
                 };
-                let combined_via_cost = transitions[layer_u];
                 let via_shaping = if has_attr_pot {
                     router.path_attraction_potential(current.gx, current.gy, layer) as i64 - cur_phi
                 } else { 0 };
@@ -7520,7 +7636,7 @@ mod tests {
                     let ny = cy + dy;
                     let fast = eval_prox_inline(
                         &obs, stub_t, lprox_t, base_t, bga_t, None,
-                        simple, all_in, p_tx, p_ty, l, true, true, -1, nx, ny,
+                        simple, all_in, p_tx, p_ty, l, true, obs.has_stub_exempt(), true, -1, nx, ny,
                     );
                     let slow = eval_prox_slow(
                         &obs, stub_t, lprox_t, base_t, bga_t, None,
@@ -7979,6 +8095,99 @@ mod tests {
             assert_eq!(slot.g_score, DUMMY_OPEN_ENTRY.g_score);
             assert_eq!(slot.node_idx, DUMMY_OPEN_ENTRY.node_idx);
         }
+    }
+
+    #[test]
+    fn wave71a_lower_bound_and_branchless_prox_parity() {
+        // Independent parity check (Codex L2): compare Wave 71A fast interior paths
+        // (Plain, Proximity, ProxAttr with empty-tile & branchless EMPTY_PROX_TILE
+        // closures, plus endpoint_exempt fallback) against independent PlanarMode::General
+        // (forced with `planar_mode = [General; 4]` directly on GridSearch) across BOTH
+        // NullSink and FrontierSink (verifying exact path, g, iterations, and FULL
+        // sorted blocked-cell set).
+        let mut obs = GridObstacleMap::new(4);
+        for y in 4..26 {
+            if y != 15 {
+                obs.add_blocked_cell(12, y, 0);
+                obs.add_blocked_cell(18, y, 1);
+            }
+        }
+        obs.add_blocked_via(10, 10);
+        obs.add_blocked_via(14, 15);
+        for x in 8..22 {
+            obs.set_stub_proximity(x, 12, 1800);
+            obs.set_layer_proximity(x, 14, 0, 900);
+            obs.set_layer_proximity(x, 14, 1, 700);
+            obs.add_cross_layer_track(x, 16, 2);
+        }
+        obs.build_attraction_field(2, 600);
+
+        let run_case = |router: &GridRouter, obs: &GridObstacleMap, force_general: bool| {
+            let mk_opts = || SearchOptions::new(false, 0, None, None, 0, TrackMarginArg::Scalar(0.0));
+            let srcs = vec![(5, 5, 0u8)];
+            let dsts = vec![(25, 25, 3u8)];
+
+            let mut null_sink = crate::types::NullSink;
+            let mut s_null = GridSearch::new(router, obs, srcs.clone(), dsts.clone(), 50_000, mk_opts(), None, &mut null_sink);
+            if force_general {
+                s_null.planar_mode.fill(PlanarMode::General);
+            }
+            let res_null = loop {
+                match s_null.step(router, obs, &mut null_sink) {
+                    SearchStep::Found(idx, g) => break Some((s_null.store.reconstruct_path(idx), g, s_null.iterations)),
+                    SearchStep::Exhausted | SearchStep::IterationCap => break None,
+                    SearchStep::Progress | SearchStep::Skipped => continue,
+                }
+            };
+
+            let mut fr_sink = crate::types::FrontierSink::new();
+            let mut s_fr = GridSearch::new(router, obs, srcs, dsts, 50_000, mk_opts(), None, &mut fr_sink);
+            if force_general {
+                s_fr.planar_mode.fill(PlanarMode::General);
+            }
+            let res_fr = loop {
+                match s_fr.step(router, obs, &mut fr_sink) {
+                    SearchStep::Found(idx, g) => break Some((s_fr.store.reconstruct_path(idx), g, s_fr.iterations)),
+                    SearchStep::Exhausted | SearchStep::IterationCap => break None,
+                    SearchStep::Progress | SearchStep::Skipped => continue,
+                }
+            };
+            assert_eq!(res_null, res_fr, "NullSink vs FrontierSink mismatch (force_general={force_general})");
+            let mut blk = fr_sink.tracker.get_blocked();
+            blk.sort_unstable();
+            (res_null, blk)
+        };
+
+        // 1. ProxAttr mode (exercises empty_prox_tile, branchless attr_t, branchless None attr_t)
+        let router_attr = GridRouter::new(
+            4500, 1.0, Some(350), Some(2), 2, 600,
+            Some(vec![1000, 1050, 1100, 1000]), Some(0), None, 0,
+            0, 0, 0, 0, 0, 0, None,
+        );
+        let (fast_a, blk_fast_a) = run_case(&router_attr, &obs, false);
+        let (gen_a, blk_gen_a) = run_case(&router_attr, &obs, true);
+        assert!(fast_a.is_some());
+        assert_eq!(fast_a, gen_a, "ProxAttr fast vs General path/g/iters mismatch");
+        assert_eq!(blk_fast_a, blk_gen_a, "ProxAttr fast vs General blocked-cell set mismatch");
+        assert!(!blk_fast_a.is_empty());
+
+        // 2. Proximity mode (no vertical attraction)
+        let router_prox = GridRouter::new(
+            4500, 1.0, Some(350), Some(2), 0, 0,
+            Some(vec![1000, 1050, 1100, 1000]), Some(0), None, 0,
+            0, 0, 0, 0, 0, 0, None,
+        );
+        let (fast_p, blk_fast_p) = run_case(&router_prox, &obs, false);
+        let (gen_p, blk_gen_p) = run_case(&router_prox, &obs, true);
+        assert_eq!(fast_p, gen_p, "Proximity fast vs General mismatch");
+        assert_eq!(blk_fast_p, blk_gen_p, "Proximity blocked-cell set mismatch");
+
+        // 3. endpoint_exempt enabled (exercises eval_prox_inline fallback + exemption parity)
+        obs.set_endpoint_exempt(vec![(12, 12)], 3);
+        let (fast_ex, blk_fast_ex) = run_case(&router_attr, &obs, false);
+        let (gen_ex, blk_gen_ex) = run_case(&router_attr, &obs, true);
+        assert_eq!(fast_ex, gen_ex, "endpoint_exempt fast vs General mismatch");
+        assert_eq!(blk_fast_ex, blk_gen_ex, "endpoint_exempt blocked-cell set mismatch");
     }
 
     #[test]

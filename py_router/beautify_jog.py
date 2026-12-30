@@ -2349,18 +2349,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                             _pad_k = _kw + _span_hw_max
                             if _kx1 + _pad_k < _s_x0 or _kx0 - _pad_k > _s_x1 or _ky1 + _pad_k < _s_y0 or _ky0 - _pad_k > _s_y1:
                                 continue
-                            _pk_i = (_ep_i[0], _ep_i[1], _ks_id)
-                            _dk_i = _pass_pt_seg_d.get(_pk_i)
-                            if _dk_i is None:
-                                _dk_i = _bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                _pass_pt_seg_d[_pk_i] = _dk_i
-                            _ks_at_i = _dk_i <= _kw + _w0_h - 1e-4
-                            _pk_j = (_ep_j[0], _ep_j[1], _ks_id)
-                            _dk_j = _pass_pt_seg_d.get(_pk_j)
-                            if _dk_j is None:
-                                _dk_j = _bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                _pass_pt_seg_d[_pk_j] = _dk_j
-                            _ks_at_j = _dk_j <= _kw + _wN_h - 1e-4
+                            _ks_at_i = None
+                            _ks_at_j = None
                             _touched_span = False
                             for _idx_r, (_rs, _rx0, _ry0, _rx1, _ry1, _rwh) in enumerate(_span_seg_bbs):
                                 _thr_kr = _kw + _rwh + 0.01
@@ -2379,13 +2369,26 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                 _d_kr, _pk, _pr = _sc_val
                                 if _d_kr <= _thr_kr:
                                     _touched_span = True
+                                    if _ks_at_i is None:
+                                        _pk_i = (_ei_x, _ei_y, _ks_id)
+                                        _dk_i = _pass_pt_seg_d.get(_pk_i)
+                                        if _dk_i is None:
+                                            _dk_i = _bj_pt_seg_d(_ei_x, _ei_y, _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                            _pass_pt_seg_d[_pk_i] = _dk_i
+                                        _ks_at_i = _dk_i <= _kw + _w0_h - 1e-4
+                                        _pk_j = (_ej_x, _ej_y, _ks_id)
+                                        _dk_j = _pass_pt_seg_d.get(_pk_j)
+                                        if _dk_j is None:
+                                            _dk_j = _bj_pt_seg_d(_ej_x, _ej_y, _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                            _pass_pt_seg_d[_pk_j] = _dk_j
+                                        _ks_at_j = _dk_j <= _kw + _wN_h - 1e-4
                                     _collar_i = (_ks_at_i and (
                                         _idx_r == 0
-                                        or math.hypot(_pk[0] - _ep_i[0], _pk[1] - _ep_i[1]) <= _kw + _rwh + 0.02
+                                        or _bj_hypot(_pk[0] - _ei_x, _pk[1] - _ei_y) <= _kw + _rwh + 0.02
                                     ))
                                     _collar_j = (_ks_at_j and (
-                                        _idx_r == len(span_segs) - 1
-                                        or math.hypot(_pk[0] - _ep_j[0], _pk[1] - _ep_j[1]) <= _kw + _rwh + 0.02
+                                        _idx_r == _span_last_idx
+                                        or _bj_hypot(_pk[0] - _ej_x, _pk[1] - _ej_y) <= _kw + _rwh + 0.02
                                     ))
                                     if not (_collar_i or _collar_j):
                                         _span_blocked = True
@@ -2752,16 +2755,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                     ]
                                     _n_new_s = len(new_segs)
                                     for _ks, _ks_id, _kx0, _ky0, _kx1, _ky1, _kw in kept_same_layer_bb:
-                                        _dk_i = _pass_pt_seg_d.get((_ep_i[0], _ep_i[1], _ks_id))
-                                        if _dk_i is None:
-                                            _dk_i = _bj_pt_seg_d(_ep_i[0], _ep_i[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                            _pass_pt_seg_d[(_ep_i[0], _ep_i[1], _ks_id)] = _dk_i
-                                        _ks_at_i = _dk_i <= _kw + _w0_h - 1e-4
-                                        _dk_j = _pass_pt_seg_d.get((_ep_j[0], _ep_j[1], _ks_id))
-                                        if _dk_j is None:
-                                            _dk_j = _bj_pt_seg_d(_ep_j[0], _ep_j[1], _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
-                                            _pass_pt_seg_d[(_ep_j[0], _ep_j[1], _ks_id)] = _dk_j
-                                        _ks_at_j = _dk_j <= _kw + _wN_h - 1e-4
+                                        _ks_at_i = None
+                                        _ks_at_j = None
                                         for _idx_n, (ns, _nx0, _ny0, _nx1, _ny1, _nw) in enumerate(_ns_bbs):
                                             _r_ov = _kw + _nw
                                             if _kx1 + _r_ov + 1e-5 < _nx0 or _kx0 - _r_ov - 1e-5 > _nx1 or _ky1 + _r_ov + 1e-5 < _ny0 or _ky0 - _r_ov - 1e-5 > _ny1:
@@ -2769,12 +2764,23 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                             if _bj_ss_d(_ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y,
                                                         ns.start_x, ns.start_y, ns.end_x, ns.end_y) >= _r_ov - 1e-5:
                                                 continue
+                                            if _ks_at_i is None:
+                                                _dk_i = _pass_pt_seg_d.get((_ei_x, _ei_y, _ks_id))
+                                                if _dk_i is None:
+                                                    _dk_i = _bj_pt_seg_d(_ei_x, _ei_y, _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                                    _pass_pt_seg_d[(_ei_x, _ei_y, _ks_id)] = _dk_i
+                                                _ks_at_i = _dk_i <= _kw + _w0_h - 1e-4
+                                                _dk_j = _pass_pt_seg_d.get((_ej_x, _ej_y, _ks_id))
+                                                if _dk_j is None:
+                                                    _dk_j = _bj_pt_seg_d(_ej_x, _ej_y, _ks.start_x, _ks.start_y, _ks.end_x, _ks.end_y)
+                                                    _pass_pt_seg_d[(_ej_x, _ej_y, _ks_id)] = _dk_j
+                                                _ks_at_j = _dk_j <= _kw + _wN_h - 1e-4
                                             if not ((_ks_at_i and _idx_n == 0) or (_ks_at_j and _idx_n == _n_new_s - 1)):
                                                 geom_ok = False
                                                 break
                                             _dx_n = ns.end_x - ns.start_x
                                             _dy_n = ns.end_y - ns.start_y
-                                            _ln = math.hypot(_dx_n, _dy_n)
+                                            _ln = _bj_hypot(_dx_n, _dy_n)
                                             if _ln > 1e-6:
                                                 _t_lo = min(1.0, (_r_ov + 0.02) / _ln) if (_ks_at_i and _idx_n == 0) else 0.0
                                                 _t_hi = max(0.0, 1.0 - (_r_ov + 0.02) / _ln) if (_ks_at_j and _idx_n == _n_new_s - 1) else 1.0

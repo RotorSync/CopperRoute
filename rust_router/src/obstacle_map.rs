@@ -10600,6 +10600,43 @@ impl GridObstacleMap {
         !self.free_via_positions.is_empty()
     }
 
+    #[inline]
+    pub(crate) fn has_static_via(&self) -> bool {
+        !self.static_via_bitmap.is_completely_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_stub_exempt(&self) -> bool {
+        self.endpoint_exempt_radius > 0 && !self.endpoint_exempt_positions.is_empty()
+    }
+
+    /// Wave 71A: Fast via-blocked check with hoisted `has_static_via` & `has_bga` flags.
+    #[inline(always)]
+    pub(crate) fn is_via_blocked_rung_fast(
+        &self,
+        gx: i32,
+        gy: i32,
+        rung: usize,
+        has_static_via: bool,
+        has_bga: bool,
+    ) -> bool {
+        if self.active_via_mask(rung).is_set(gx, gy) {
+            return true;
+        }
+        if has_static_via && self.static_via_bitmap.test(gx, gy, 0) {
+            return true;
+        }
+        if has_bga {
+            let key = pack_xy(gx, gy);
+            for (min_gx, min_gy, max_gx, max_gy) in &self.bga_zones {
+                if gx >= *min_gx && gx <= *max_gx && gy >= *min_gy && gy <= *max_gy {
+                    return !self.allowed_cells.contains(&key);
+                }
+            }
+        }
+        false
+    }
+
     /// Precompute position-only blocking coordinates once for multi-layer via
     /// fan-out at `(gx, gy)` (eliminates 7x repeated word_and_bit + BGA scans on 8L).
     #[inline]

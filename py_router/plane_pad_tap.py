@@ -1302,7 +1302,23 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
     _nk_k = _window_key(_nk) if _nk else None
     _pw_k = _window_key(_pw) if _pw else None
     _zs_k = _window_key(_zs) if _zs else None
-    key = (builder, wkey[0], _window_key(config), net_id, args,
+    _cfg_for_key = config
+    if (builder is build_routing_obstacle_map
+            and type(config) is GridRouteConfig
+            and not _nk
+            and not getattr(local, 'sense_branches', None)
+            and not getattr(parent, 'sense_branches', None)):
+        # Normalize via-only fields in the routing-map cache key ONLY when:
+        #  - no native rule areas / mask artwork keepouts (`routing_keepouts`),
+        #  - no `_net_keepouts` (keep-in wall depends on `config.via_size`, Codex H1),
+        #  - no `sense_branches` (zero-size branch vias fall back to `config.via_size`, Codex M1),
+        #  - no dynamically attached extra attributes on `config` (Codex L1).
+        _cfg_fields = getattr(GridRouteConfig, '__dataclass_fields__', None)
+        if _cfg_fields is not None and set(vars(config).keys()).issubset(_cfg_fields):
+            from mask_artwork import routing_keepouts as _rk_memo
+            if not _rk_memo(local):
+                _cfg_for_key = replace(config, via_size=0.0, via_drill=0.0, hole_to_hole_clearance=0.0)
+    key = (builder, wkey[0], _window_key(_cfg_for_key), net_id, args,
            tuple(sorted(kwargs.items())), paste, resolve_hole_clearance(local, config),
            defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN,
            _nk_k, _pw_k, _zs_k)
@@ -1949,6 +1965,7 @@ def try_tap_pad(
     _spatial_idx=None,
     _local_cache=None,
     _monotone_probe=None,
+    _cache_via_map: bool = True,
 ) -> TapResult:
     """Attempt to connect one pad to the plane with the given parameters.
 
@@ -2024,7 +2041,7 @@ def try_tap_pad(
     _lc_key = half_size if _local_cache is not None else None
     _lc_hit = _local_cache.get(_lc_key) if _lc_key is not None else None
     if _lc_hit is not None:
-        local, wkey = _lc_hit
+        local, _wkey_box = _lc_hit
     else:
         local = make_local_window(pcb_data, pad.global_x, pad.global_y, half_size, _spatial_idx=_spatial_idx)
 
@@ -2048,9 +2065,15 @@ def try_tap_pad(
                 if _segment_overlaps_window(seg, *bbx):
                     local.segments.append(seg)
 
-        wkey = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
+        _wkey_box = [False, None]
         if _lc_key is not None:
-            _local_cache[_lc_key] = (local, wkey)
+            _local_cache[_lc_key] = (local, _wkey_box)
+
+    def _get_wkey():
+        if not _wkey_box[0]:
+            _wkey_box[1] = _tap_window_key(local, pcb_data) if _TAP_MAP_CACHE_SIZE > 0 else None
+            _wkey_box[0] = True
+        return _wkey_box[1]
 
     # Cross-pad via-map reuse (#263): use the pass-shared whole-board map when
     # available. Equivalent to the per-pad window map for every cell this tap
@@ -2069,10 +2092,15 @@ def try_tap_pad(
                                    full_pcb_data=pcb_data)
     _allow_cache_write = (_monotone_probe is None)
     if obstacles is None and not pour_trace_only:
-        obstacles = _memo_window_build(
-            pcb_data, build_via_obstacle_map, wkey, local, config, net_id,
-            _write_cache=_allow_cache_write,
-            verbose=False, same_net_pad_clearance=same_net_pad_clearance)
+        if _cache_via_map:
+            obstacles = _memo_window_build(
+                pcb_data, build_via_obstacle_map, _get_wkey(), local, config, net_id,
+                _write_cache=_allow_cache_write,
+                verbose=False, same_net_pad_clearance=same_net_pad_clearance)
+        else:
+            obstacles = build_via_obstacle_map(
+                local, config, net_id,
+                verbose=False, same_net_pad_clearance=same_net_pad_clearance)
     routing_obs = None
     _routing_obs_built = False
 
@@ -2115,7 +2143,7 @@ def try_tap_pad(
                 }
             routing_config = replace(config, **_rc_kw)
         ro = _memo_window_build(
-            pcb_data, build_routing_obstacle_map, wkey, local, routing_config,
+            pcb_data, build_routing_obstacle_map, _get_wkey(), local, routing_config,
             net_id, pad_layer, _write_cache=_allow_cache_write,
             skip_pad_blocking=False, verbose=False)
         if corridor_ghosts is not None:
@@ -2452,7 +2480,7 @@ def try_tap_pad(
         # dereferencing None in route_via_to_pad.
         if routing_obs is None:
             routing_obs = _memo_window_build(
-                pcb_data, build_routing_obstacle_map, wkey, local, config,
+                pcb_data, build_routing_obstacle_map, _get_wkey(), local, config,
                 net_id, pad_layer, _write_cache=_allow_cache_write,
                 skip_pad_blocking=False, verbose=False)
             if plane_tap and pad_layer not in ('F.Cu', 'B.Cu'):
@@ -2637,6 +2665,7 @@ def tap_pad_with_escalation(
     _attempted_configs_out: Optional[List] = None,
     _spatial_idx=None,
     _local_cache=None,
+    _cache_via_map: bool = True,
 ) -> TapResult:
     """Tap a pad, escalating to scoped fine parameters for fine-pitch pads.
 
@@ -2673,6 +2702,7 @@ def tap_pad_with_escalation(
             _attempted_configs_out=_attempted_configs_out,
             _spatial_idx=_spatial_idx,
             _local_cache=_local_cache,
+            _cache_via_map=_cache_via_map,
         )
 
 
@@ -2703,6 +2733,7 @@ def _tap_pad_with_escalation_inner(
     _attempted_configs_out: Optional[List] = None,
     _spatial_idx=None,
     _local_cache=None,
+    _cache_via_map: bool = True,
 ) -> TapResult:
     last_failure = TapResult(success=False)
     # Validated once across this mutation-free ladder (callers commit TapResult
@@ -2722,7 +2753,7 @@ def _tap_pad_with_escalation_inner(
             shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
             plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
             ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
-            _spatial_idx=_ladder_sidx, _local_cache=_local_cache)
+            _spatial_idx=_ladder_sidx, _local_cache=_local_cache, _cache_via_map=_cache_via_map)
         if result.success:
             result.params_label = 'default'
             result.clearance_used = config.clearance
@@ -2845,7 +2876,7 @@ def _tap_pad_with_escalation_inner(
                     shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
                     plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
                     ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
-                    _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache,
+                    _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache, _cache_via_map=_cache_via_map,
                     _monotone_probe=_probe_sealed)
             finally:
                 # Codex MEDIUM #5: transactionally isolate narrowing records emitted
@@ -2877,7 +2908,7 @@ def _tap_pad_with_escalation_inner(
                 shared_via_maps=shared_via_maps, pour_trace_only=pour_trace_only,
                 plane_oracle=plane_oracle, corridor_ghosts=corridor_ghosts,
                 ghost_exclude_ids=ghost_exclude_ids, plane_tap=plane_tap,
-                _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache)
+                _spatial_idx=_ladder_sidx, _local_cache=_fine_local_cache, _cache_via_map=_cache_via_map)
             if result.success:
                 return _finalize_fine_ok(fine_config, result)
             last_failure = result
