@@ -121,7 +121,7 @@ def _seg_foreign_pad_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
     frc = rc_c[None, :]; frs = rs_c[None, :]
     lx1 = ddx1 * frc + ddy1 * frs; ly1 = -ddx1 * frs + ddy1 * frc
     lx2 = ddx2 * frc + ddy2 * frs; ly2 = -ddx2 * frs + ddy2 * frc
-    ihx = hx_c[None, :] - crr_c[None, :]; ihy = hy_c[None, :] - crr_c[None, :]
+    ihx = np.maximum(hx_c[None, :] - crr_c[None, :], 0.0); ihy = np.maximum(hy_c[None, :] - crr_c[None, :], 0.0)
 
     def _pt_seg(px_, py_):
         _dx = lx2 - lx1; _dy = ly2 - ly1

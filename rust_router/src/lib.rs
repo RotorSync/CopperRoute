@@ -4830,6 +4830,128 @@ fn py_max_f64(a: f64, b: f64) -> f64 {
 /// - `Ok(Some(Some(map)))` when all entries are exact int/float
 /// - `Ok(None)` when dict contains a non-exact key/value subclass or oversized int
 ///   so the Python caller can fall back cleanly without dropping any rule.
+/// Wave 79B: Validate an optional exact `PyDict` without iterating it.
+/// Returns `None` if `d` is a dict subclass (so caller falls back to Python),
+/// `Some(false)` if `None` or empty, `Some(true)` if non-empty exact dict.
+#[inline]
+fn py_dict_check_exact_nonempty(d: Option<&Bound<'_, PyDict>>) -> Option<bool> {
+    let Some(dict) = d else {
+        return Some(false);
+    };
+    unsafe {
+        let dp = dict.as_ptr();
+        if pyo3::ffi::PyDict_CheckExact(dp) == 0 {
+            return None;
+        }
+        Some(pyo3::ffi::PyDict_Size(dp) > 0)
+    }
+}
+
+/// Wave 79B (Codex M1/M2 fix): Pure-C, zero-callback check that EVERY key in an exact
+/// `PyDict` is a built-in `int`, `bool`, or `float`. When true, `PyDict_GetItemWithError`
+/// with a `PyLong` key is mathematically guaranteed never to invoke Python `__hash__` or
+/// `__eq__` callbacks — eliminating any risk of callback replay or mutation on fallback.
+#[inline]
+unsafe fn py_dict_all_keys_exact_num(dp: *mut pyo3::ffi::PyObject) -> bool {
+    let mut pos: pyo3::ffi::Py_ssize_t = 0;
+    let mut k: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    let mut v: *mut pyo3::ffi::PyObject = std::ptr::null_mut();
+    while pyo3::ffi::PyDict_Next(dp, &mut pos, &mut k, &mut v) != 0 {
+        if pyo3::ffi::PyLong_CheckExact(k) == 0
+            && pyo3::ffi::PyBool_Check(k) == 0
+            && pyo3::ffi::PyFloat_CheckExact(k) == 0
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Wave 79B (Codex H2 fix): Validate a 1D C-contiguous NumPy `bool_` array and return
+/// its raw bytes `&[u8]` without ever constructing a Rust `&[bool]` (which would be UB
+/// if a NumPy view contains a non-0/1 byte such as `0x02`).
+#[inline]
+fn try_aligned_c_1d_bool_bytes<'py>(obj: &Bound<'py, PyAny>) -> Option<&'py [u8]> {
+    use numpy::{PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods};
+    use numpy::npyffi::{NPY_ARRAY_ALIGNED, NPY_ARRAY_C_CONTIGUOUS};
+    let untyped = obj.downcast::<PyUntypedArray>().ok()?;
+    if untyped.ndim() != 1 {
+        return None;
+    }
+    let dt = untyped.dtype();
+    let kind = unsafe { (*dt.as_dtype_ptr()).kind as u8 };
+    if kind != b'b' || dt.itemsize() != 1 {
+        return None;
+    }
+    let arr_ptr = untyped.as_array_ptr();
+    let (flags, data) = unsafe { ((*arr_ptr).flags, (*arr_ptr).data as *const u8) };
+    if (flags & NPY_ARRAY_C_CONTIGUOUS) == 0 || (flags & NPY_ARRAY_ALIGNED) == 0 {
+        return None;
+    }
+    let len = untyped.shape()[0];
+    if len == 0 {
+        return Some(&[]);
+    }
+    if data.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+/// Wave 79B: Look up a single `i64` key in a validated exact `PyDict` strictly AFTER
+/// all NumPy borrows have been dropped (100% callback/re-entrancy safe).
+/// Returns `Ok(Some(v))` for exact float/int/bool (or `default` if absent),
+/// `Ok(None)` if value is a non-exact type (caller falls back to Python).
+#[inline]
+fn py_dict_lookup_i64_f64_exact(
+    py: Python<'_>,
+    d: Option<&Bound<'_, PyDict>>,
+    key: i64,
+    default: f64,
+) -> PyResult<Option<f64>> {
+    let Some(dict) = d else {
+        return Ok(Some(default));
+    };
+    unsafe {
+        let dp = dict.as_ptr();
+        if pyo3::ffi::PyDict_CheckExact(dp) == 0 {
+            return Ok(None);
+        }
+        if pyo3::ffi::PyDict_Size(dp) == 0 {
+            return Ok(Some(default));
+        }
+        let kobj = pyo3::ffi::PyLong_FromLongLong(key);
+        if kobj.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let v = pyo3::ffi::PyDict_GetItemWithError(dp, kobj);
+        pyo3::ffi::Py_DECREF(kobj);
+        if v.is_null() {
+            if !pyo3::ffi::PyErr_Occurred().is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            return Ok(Some(default));
+        }
+        if pyo3::ffi::PyFloat_CheckExact(v) != 0 {
+            let fv = pyo3::ffi::PyFloat_AsDouble(v);
+            if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            Ok(Some(fv))
+        } else if pyo3::ffi::PyLong_CheckExact(v) != 0 || pyo3::ffi::PyBool_Check(v) != 0 {
+            let fv = pyo3::ffi::PyLong_AsDouble(v);
+            if fv == -1.0 && !pyo3::ffi::PyErr_Occurred().is_null() {
+                pyo3::ffi::PyErr_Clear();
+                return Ok(None);
+            }
+            Ok(Some(fv))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 pub(crate) fn extract_i64_f64_dict_exact(
     d: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Option<Option<rustc_hash::FxHashMap<i64, f64>>>> {
@@ -4980,108 +5102,181 @@ pub(crate) fn extract_str_f64_dict_exact(
 #[pyo3(signature = (x1, y1, x2, y2, net_id, window, nid, fax, fay, fbx, fby, fhw, fminx, fmaxx, fminy, fmaxy, exempt, base_clearance, net_clearances=None, track_clearances=None))]
 #[allow(clippy::too_many_arguments)]
 fn seg_foreign_seg_min_dist(
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    net_id: i64,
-    window: f64,
-    nid: PyReadonlyArray1<i64>,
-    fax: PyReadonlyArray1<f64>,
-    fay: PyReadonlyArray1<f64>,
-    fbx: PyReadonlyArray1<f64>,
-    fby: PyReadonlyArray1<f64>,
-    fhw: PyReadonlyArray1<f64>,
-    fminx: PyReadonlyArray1<f64>,
-    fmaxx: PyReadonlyArray1<f64>,
-    fminy: PyReadonlyArray1<f64>,
-    fmaxy: PyReadonlyArray1<f64>,
-    exempt: PyReadonlyArray1<bool>,
-    base_clearance: f64,
-    net_clearances: Option<&Bound<'_, PyDict>>,
-    track_clearances: Option<&Bound<'_, PyDict>>,
+    py: Python<'_>,
+    x1: &Bound<'_, PyAny>,
+    y1: &Bound<'_, PyAny>,
+    x2: &Bound<'_, PyAny>,
+    y2: &Bound<'_, PyAny>,
+    net_id: &Bound<'_, PyAny>,
+    window: &Bound<'_, PyAny>,
+    nid: &Bound<'_, PyAny>,
+    fax: &Bound<'_, PyAny>,
+    fay: &Bound<'_, PyAny>,
+    fbx: &Bound<'_, PyAny>,
+    fby: &Bound<'_, PyAny>,
+    fhw: &Bound<'_, PyAny>,
+    fminx: &Bound<'_, PyAny>,
+    fmaxx: &Bound<'_, PyAny>,
+    fminy: &Bound<'_, PyAny>,
+    fmaxy: &Bound<'_, PyAny>,
+    exempt: &Bound<'_, PyAny>,
+    base_clearance: &Bound<'_, PyAny>,
+    net_clearances: Option<&Bound<'_, PyAny>>,
+    track_clearances: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<f64>> {
-    // Callback-free exact extraction BEFORE borrowing any NumPy slices!
-    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+    // Step 1: Callback-free exact scalar & dict-type validation BEFORE any NumPy borrow.
+    let Some(x1) = py_extract_exact_f64_ptr(x1.as_ptr()) else { return Ok(None); };
+    let Some(y1) = py_extract_exact_f64_ptr(y1.as_ptr()) else { return Ok(None); };
+    let Some(x2) = py_extract_exact_f64_ptr(x2.as_ptr()) else { return Ok(None); };
+    let Some(y2) = py_extract_exact_f64_ptr(y2.as_ptr()) else { return Ok(None); };
+    let Some(net_id) = py_extract_exact_i64_ptr(net_id.as_ptr()) else { return Ok(None); };
+    let Some(window) = py_extract_exact_f64_ptr(window.as_ptr()) else { return Ok(None); };
+    let Some(base_clearance) = py_extract_exact_f64_ptr(base_clearance.as_ptr()) else {
         return Ok(None);
     };
-    let Some(tc_owned) = extract_i64_f64_dict_exact(track_clearances)? else {
+
+    let nc_dict: Option<&Bound<'_, PyDict>> = match net_clearances {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
+            Some(d)
+        }
+    };
+    let tc_dict: Option<&Bound<'_, PyDict>> = match track_clearances {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
+            Some(d)
+        }
+    };
+    let Some(has_nc) = py_dict_check_exact_nonempty(nc_dict) else {
         return Ok(None);
     };
+    let Some(has_tc) = py_dict_check_exact_nonempty(tc_dict) else {
+        return Ok(None);
+    };
+    let has_clr = has_nc || has_tc;
 
-    let nid_s = nid.as_slice()?;
-    let n = nid_s.len();
-    if n == 0 {
-        return Ok(Some(1e9));
-    }
-    let ax_s = fax.as_slice()?;
-    let ay_s = fay.as_slice()?;
-    let bx_s = fbx.as_slice()?;
-    let by_s = fby.as_slice()?;
-    let hw_s = fhw.as_slice()?;
-    let minx_s = fminx.as_slice()?;
-    let maxx_s = fmaxx.as_slice()?;
-    let miny_s = fminy.as_slice()?;
-    let maxy_s = fmaxy.as_slice()?;
-    let ex_s = exempt.as_slice()?;
-    if ax_s.len() != n || ay_s.len() != n || bx_s.len() != n || by_s.len() != n
-        || hw_s.len() != n || minx_s.len() != n || maxx_s.len() != n
-        || miny_s.len() != n || maxy_s.len() != n || ex_s.len() != n
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
-    }
-
-    let qmin_x = x1.min(x2) - window;
-    let qmax_x = x1.max(x2) + window;
-    let qmin_y = y1.min(y2) - window;
-    let qmax_y = y1.max(y2) + window;
-    let ux = x2 - x1;
-    let uy = y2 - y1;
-    let ul2 = ux * ux + uy * uy;
-    let has_clr = nc_owned.is_some() || tc_owned.is_some();
-
+    let mut hits: Vec<(i64, f64)> = Vec::new();
     let mut best = f64::INFINITY;
     let mut any_hit = false;
+    let mut saw_nan = false;
 
-    for i in 0..n {
-        if !(maxx_s[i] >= qmin_x && minx_s[i] <= qmax_x && maxy_s[i] >= qmin_y && miny_s[i] <= qmax_y) {
-            continue;
+    // Step 2: Strict aligned/contiguous/dtype validation inside inner scope so all
+    // NumPy borrows drop before Phase 2.
+    {
+        let Some(nid_ro) = try_aligned_c_1d::<i64>(nid, b'i') else { return Ok(None); };
+        let Some(ax_ro) = try_aligned_c_1d::<f64>(fax, b'f') else { return Ok(None); };
+        let Some(ay_ro) = try_aligned_c_1d::<f64>(fay, b'f') else { return Ok(None); };
+        let Some(bx_ro) = try_aligned_c_1d::<f64>(fbx, b'f') else { return Ok(None); };
+        let Some(by_ro) = try_aligned_c_1d::<f64>(fby, b'f') else { return Ok(None); };
+        let Some(hw_ro) = try_aligned_c_1d::<f64>(fhw, b'f') else { return Ok(None); };
+        let Some(minx_ro) = try_aligned_c_1d::<f64>(fminx, b'f') else { return Ok(None); };
+        let Some(maxx_ro) = try_aligned_c_1d::<f64>(fmaxx, b'f') else { return Ok(None); };
+        let Some(miny_ro) = try_aligned_c_1d::<f64>(fminy, b'f') else { return Ok(None); };
+        let Some(maxy_ro) = try_aligned_c_1d::<f64>(fmaxy, b'f') else { return Ok(None); };
+        let Some(ex_s) = try_aligned_c_1d_bool_bytes(exempt) else { return Ok(None); };
+
+        let nid_s = nid_ro.as_slice().unwrap();
+        let ax_s = ax_ro.as_slice().unwrap();
+        let ay_s = ay_ro.as_slice().unwrap();
+        let bx_s = bx_ro.as_slice().unwrap();
+        let by_s = by_ro.as_slice().unwrap();
+        let hw_s = hw_ro.as_slice().unwrap();
+        let minx_s = minx_ro.as_slice().unwrap();
+        let maxx_s = maxx_ro.as_slice().unwrap();
+        let miny_s = miny_ro.as_slice().unwrap();
+        let maxy_s = maxy_ro.as_slice().unwrap();
+        let n = nid_s.len();
+        if ax_s.len() != n || ay_s.len() != n || bx_s.len() != n || by_s.len() != n
+            || hw_s.len() != n || minx_s.len() != n || maxx_s.len() != n
+            || miny_s.len() != n || maxy_s.len() != n || ex_s.len() != n
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
         }
-        let f_nid = nid_s[i];
-        if f_nid == net_id || ex_s[i] {
-            continue;
+        if n == 0 {
+            return Ok(Some(1e9));
         }
-        any_hit = true;
-        let d = exact_seg_to_seg_axis_dist(
-            x1, y1, x2, y2, ux, uy, ul2,
-            ax_s[i], ay_s[i], bx_s[i], by_s[i],
-        );
-        let mut dist = d - hw_s[i];
-        if has_clr {
-            let nc_val = nc_owned
-                .as_ref()
-                .and_then(|m| m.get(&f_nid).copied())
-                .unwrap_or(base_clearance);
-            let tc_val = tc_owned
-                .as_ref()
-                .and_then(|m| m.get(&f_nid).copied())
-                .unwrap_or(0.0);
-            let eff_clr = py_max_f64(nc_val, tc_val);
-            dist -= py_max_f64(0.0, eff_clr - base_clearance);
-        }
-        if dist.is_nan() {
-            return Ok(Some(f64::NAN));
-        }
-        if dist < best {
-            best = dist;
+
+        let sminx = x1.min(x2) - window;
+        let smaxx = x1.max(x2) + window;
+        let sminy = y1.min(y2) - window;
+        let smaxy = y1.max(y2) + window;
+        let ux = x2 - x1;
+        let uy = y2 - y1;
+        let ul2 = ux * ux + uy * uy;
+
+        for i in 0..n {
+            if !(maxx_s[i] >= sminx && minx_s[i] <= smaxx && maxy_s[i] >= sminy && miny_s[i] <= smaxy) {
+                continue;
+            }
+            let f_nid = nid_s[i];
+            if f_nid == net_id || ex_s[i] != 0 {
+                continue;
+            }
+            any_hit = true;
+            let d = exact_seg_to_seg_axis_dist(
+                x1, y1, x2, y2, ux, uy, ul2,
+                ax_s[i], ay_s[i], bx_s[i], by_s[i],
+            );
+            let dist = d - hw_s[i];
+            if has_clr {
+                hits.push((f_nid, dist));
+            } else {
+                if dist.is_nan() {
+                    saw_nan = true;
+                    break;
+                }
+                if dist < best {
+                    best = dist;
+                }
+            }
         }
     }
 
     if !any_hit {
-        Ok(Some(1e9))
-    } else {
-        Ok(Some(best))
+        return Ok(Some(1e9));
     }
+    if !has_clr {
+        return Ok(Some(if saw_nan { f64::NAN } else { best }));
+    }
+
+    // Step 3 (Phase 2): Verify all dict keys are exact built-in numerics (0 callbacks)
+    // before any PyDict_GetItemWithError lookup, and validate all hit lookups before NaN return.
+    if has_nc && !unsafe { py_dict_all_keys_exact_num(nc_dict.unwrap().as_ptr()) } {
+        return Ok(None);
+    }
+    if has_tc && !unsafe { py_dict_all_keys_exact_num(tc_dict.unwrap().as_ptr()) } {
+        return Ok(None);
+    }
+
+    for (f_nid, raw_dist) in hits {
+        let Some(nc_val) = (if has_nc {
+            py_dict_lookup_i64_f64_exact(py, nc_dict, f_nid, base_clearance)?
+        } else {
+            Some(base_clearance)
+        }) else {
+            return Ok(None);
+        };
+        let Some(tc_val) = (if has_tc {
+            py_dict_lookup_i64_f64_exact(py, tc_dict, f_nid, 0.0)?
+        } else {
+            Some(0.0)
+        }) else {
+            return Ok(None);
+        };
+        let eff_clr = py_max_f64(nc_val, tc_val);
+        let exc = py_max_f64(0.0, eff_clr - base_clearance);
+        let dist = raw_dist - exc;
+        if dist.is_nan() {
+            saw_nan = true;
+        } else if !saw_nan && dist < best {
+            best = dist;
+        }
+    }
+    Ok(Some(if saw_nan { f64::NAN } else { best }))
 }
 
 /// Compute BOTH adjusted (netclass/track-clearance excess subtracted) and raw
@@ -5090,126 +5285,189 @@ fn seg_foreign_seg_min_dist(
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (x1, y1, x2, y2, net_id, adj_window, raw_window, nid, fax, fay, fbx, fby, fhw, fminx, fmaxx, fminy, fmaxy, exempt, base_clearance, net_clearances=None, track_clearances=None))]
 fn seg_foreign_seg_min_dist_pair(
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    net_id: i64,
-    adj_window: f64,
-    raw_window: f64,
-    nid: PyReadonlyArray1<i64>,
-    fax: PyReadonlyArray1<f64>,
-    fay: PyReadonlyArray1<f64>,
-    fbx: PyReadonlyArray1<f64>,
-    fby: PyReadonlyArray1<f64>,
-    fhw: PyReadonlyArray1<f64>,
-    fminx: PyReadonlyArray1<f64>,
-    fmaxx: PyReadonlyArray1<f64>,
-    fminy: PyReadonlyArray1<f64>,
-    fmaxy: PyReadonlyArray1<f64>,
-    exempt: PyReadonlyArray1<bool>,
-    base_clearance: f64,
-    net_clearances: Option<&Bound<'_, PyDict>>,
-    track_clearances: Option<&Bound<'_, PyDict>>,
+    py: Python<'_>,
+    x1: &Bound<'_, PyAny>,
+    y1: &Bound<'_, PyAny>,
+    x2: &Bound<'_, PyAny>,
+    y2: &Bound<'_, PyAny>,
+    net_id: &Bound<'_, PyAny>,
+    adj_window: &Bound<'_, PyAny>,
+    raw_window: &Bound<'_, PyAny>,
+    nid: &Bound<'_, PyAny>,
+    fax: &Bound<'_, PyAny>,
+    fay: &Bound<'_, PyAny>,
+    fbx: &Bound<'_, PyAny>,
+    fby: &Bound<'_, PyAny>,
+    fhw: &Bound<'_, PyAny>,
+    fminx: &Bound<'_, PyAny>,
+    fmaxx: &Bound<'_, PyAny>,
+    fminy: &Bound<'_, PyAny>,
+    fmaxy: &Bound<'_, PyAny>,
+    exempt: &Bound<'_, PyAny>,
+    base_clearance: &Bound<'_, PyAny>,
+    net_clearances: Option<&Bound<'_, PyAny>>,
+    track_clearances: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<(f64, f64)>> {
-    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+    let Some(x1) = py_extract_exact_f64_ptr(x1.as_ptr()) else { return Ok(None); };
+    let Some(y1) = py_extract_exact_f64_ptr(y1.as_ptr()) else { return Ok(None); };
+    let Some(x2) = py_extract_exact_f64_ptr(x2.as_ptr()) else { return Ok(None); };
+    let Some(y2) = py_extract_exact_f64_ptr(y2.as_ptr()) else { return Ok(None); };
+    let Some(net_id) = py_extract_exact_i64_ptr(net_id.as_ptr()) else { return Ok(None); };
+    let Some(adj_window) = py_extract_exact_f64_ptr(adj_window.as_ptr()) else { return Ok(None); };
+    let Some(raw_window) = py_extract_exact_f64_ptr(raw_window.as_ptr()) else { return Ok(None); };
+    let Some(base_clearance) = py_extract_exact_f64_ptr(base_clearance.as_ptr()) else {
         return Ok(None);
     };
-    let Some(tc_owned) = extract_i64_f64_dict_exact(track_clearances)? else {
+
+    let nc_dict: Option<&Bound<'_, PyDict>> = match net_clearances {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
+            Some(d)
+        }
+    };
+    let tc_dict: Option<&Bound<'_, PyDict>> = match track_clearances {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
+            Some(d)
+        }
+    };
+    let Some(has_nc) = py_dict_check_exact_nonempty(nc_dict) else {
         return Ok(None);
     };
+    let Some(has_tc) = py_dict_check_exact_nonempty(tc_dict) else {
+        return Ok(None);
+    };
+    let has_clr = has_nc || has_tc;
 
-    let nid_s = nid.as_slice()?;
-    let n = nid_s.len();
-    if n == 0 {
-        return Ok(Some((1e9, 1e9)));
-    }
-    let ax_s = fax.as_slice()?;
-    let ay_s = fay.as_slice()?;
-    let bx_s = fbx.as_slice()?;
-    let by_s = fby.as_slice()?;
-    let hw_s = fhw.as_slice()?;
-    let minx_s = fminx.as_slice()?;
-    let maxx_s = fmaxx.as_slice()?;
-    let miny_s = fminy.as_slice()?;
-    let maxy_s = fmaxy.as_slice()?;
-    let ex_s = exempt.as_slice()?;
-    if ax_s.len() != n || ay_s.len() != n || bx_s.len() != n || by_s.len() != n
-        || hw_s.len() != n || minx_s.len() != n || maxx_s.len() != n
-        || miny_s.len() != n || maxy_s.len() != n || ex_s.len() != n
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
-    }
-
-    let s_minx = x1.min(x2);
-    let s_maxx = x1.max(x2);
-    let s_miny = y1.min(y2);
-    let s_maxy = y1.max(y2);
-    let u_win = adj_window.max(raw_window);
-    let umin_x = s_minx - u_win;
-    let umax_x = s_maxx + u_win;
-    let umin_y = s_miny - u_win;
-    let umax_y = s_maxy + u_win;
-    let amin_x = s_minx - adj_window;
-    let amax_x = s_maxx + adj_window;
-    let amin_y = s_miny - adj_window;
-    let amax_y = s_maxy + adj_window;
-    let rmin_x = s_minx - raw_window;
-    let rmax_x = s_maxx + raw_window;
-    let rmin_y = s_miny - raw_window;
-    let rmax_y = s_maxy + raw_window;
-
-    let ux = x2 - x1;
-    let uy = y2 - y1;
-    let ul2 = ux * ux + uy * uy;
-    let has_clr = nc_owned.is_some() || tc_owned.is_some();
-
+    let mut adj_hits: Vec<(i64, f64)> = Vec::new();
     let mut best_adj = f64::INFINITY;
     let mut best_raw = f64::INFINITY;
     let mut hit_adj = false;
     let mut hit_raw = false;
 
-    for i in 0..n {
-        if !(maxx_s[i] >= umin_x && minx_s[i] <= umax_x && maxy_s[i] >= umin_y && miny_s[i] <= umax_y) {
-            continue;
+    {
+        let Some(nid_ro) = try_aligned_c_1d::<i64>(nid, b'i') else { return Ok(None); };
+        let Some(ax_ro) = try_aligned_c_1d::<f64>(fax, b'f') else { return Ok(None); };
+        let Some(ay_ro) = try_aligned_c_1d::<f64>(fay, b'f') else { return Ok(None); };
+        let Some(bx_ro) = try_aligned_c_1d::<f64>(fbx, b'f') else { return Ok(None); };
+        let Some(by_ro) = try_aligned_c_1d::<f64>(fby, b'f') else { return Ok(None); };
+        let Some(hw_ro) = try_aligned_c_1d::<f64>(fhw, b'f') else { return Ok(None); };
+        let Some(minx_ro) = try_aligned_c_1d::<f64>(fminx, b'f') else { return Ok(None); };
+        let Some(maxx_ro) = try_aligned_c_1d::<f64>(fmaxx, b'f') else { return Ok(None); };
+        let Some(miny_ro) = try_aligned_c_1d::<f64>(fminy, b'f') else { return Ok(None); };
+        let Some(maxy_ro) = try_aligned_c_1d::<f64>(fmaxy, b'f') else { return Ok(None); };
+        let Some(ex_s) = try_aligned_c_1d_bool_bytes(exempt) else { return Ok(None); };
+
+        let nid_s = nid_ro.as_slice().unwrap();
+        let ax_s = ax_ro.as_slice().unwrap();
+        let ay_s = ay_ro.as_slice().unwrap();
+        let bx_s = bx_ro.as_slice().unwrap();
+        let by_s = by_ro.as_slice().unwrap();
+        let hw_s = hw_ro.as_slice().unwrap();
+        let minx_s = minx_ro.as_slice().unwrap();
+        let maxx_s = maxx_ro.as_slice().unwrap();
+        let miny_s = miny_ro.as_slice().unwrap();
+        let maxy_s = maxy_ro.as_slice().unwrap();
+        let n = nid_s.len();
+        if ax_s.len() != n || ay_s.len() != n || bx_s.len() != n || by_s.len() != n
+            || hw_s.len() != n || minx_s.len() != n || maxx_s.len() != n
+            || miny_s.len() != n || maxy_s.len() != n || ex_s.len() != n
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
         }
-        let f_nid = nid_s[i];
-        if f_nid == net_id || ex_s[i] {
-            continue;
+        if n == 0 {
+            return Ok(Some((1e9, 1e9)));
         }
-        let in_adj = maxx_s[i] >= amin_x && minx_s[i] <= amax_x && maxy_s[i] >= amin_y && miny_s[i] <= amax_y;
-        let in_raw = maxx_s[i] >= rmin_x && minx_s[i] <= rmax_x && maxy_s[i] >= rmin_y && miny_s[i] <= rmax_y;
-        if !in_adj && !in_raw {
-            continue;
-        }
-        let d = exact_seg_to_seg_axis_dist(
-            x1, y1, x2, y2, ux, uy, ul2,
-            ax_s[i], ay_s[i], bx_s[i], by_s[i],
-        );
-        let raw_d = d - hw_s[i];
-        if in_raw {
-            hit_raw = true;
-            if raw_d.is_nan() {
-                best_raw = f64::NAN;
-            } else if !best_raw.is_nan() && raw_d < best_raw {
-                best_raw = raw_d;
+
+        let s_minx = x1.min(x2);
+        let s_maxx = x1.max(x2);
+        let s_miny = y1.min(y2);
+        let s_maxy = y1.max(y2);
+        let u_win = adj_window.max(raw_window);
+        let umin_x = s_minx - u_win;
+        let umax_x = s_maxx + u_win;
+        let umin_y = s_miny - u_win;
+        let umax_y = s_maxy + u_win;
+        let amin_x = s_minx - adj_window;
+        let amax_x = s_maxx + adj_window;
+        let amin_y = s_miny - adj_window;
+        let amax_y = s_maxy + adj_window;
+        let rmin_x = s_minx - raw_window;
+        let rmax_x = s_maxx + raw_window;
+        let rmin_y = s_miny - raw_window;
+        let rmax_y = s_maxy + raw_window;
+        let ux = x2 - x1;
+        let uy = y2 - y1;
+        let ul2 = ux * ux + uy * uy;
+
+        for i in 0..n {
+            if !(maxx_s[i] >= umin_x && minx_s[i] <= umax_x && maxy_s[i] >= umin_y && miny_s[i] <= umax_y) {
+                continue;
+            }
+            let f_nid = nid_s[i];
+            if f_nid == net_id || ex_s[i] != 0 {
+                continue;
+            }
+            let in_adj = maxx_s[i] >= amin_x && minx_s[i] <= amax_x && maxy_s[i] >= amin_y && miny_s[i] <= amax_y;
+            let in_raw = maxx_s[i] >= rmin_x && minx_s[i] <= rmax_x && maxy_s[i] >= rmin_y && miny_s[i] <= rmax_y;
+            if !in_adj && !in_raw {
+                continue;
+            }
+            let d = exact_seg_to_seg_axis_dist(
+                x1, y1, x2, y2, ux, uy, ul2,
+                ax_s[i], ay_s[i], bx_s[i], by_s[i],
+            );
+            let raw_d = d - hw_s[i];
+            if in_raw {
+                hit_raw = true;
+                if raw_d.is_nan() {
+                    best_raw = f64::NAN;
+                } else if !best_raw.is_nan() && raw_d < best_raw {
+                    best_raw = raw_d;
+                }
+            }
+            if in_adj {
+                hit_adj = true;
+                if has_clr {
+                    adj_hits.push((f_nid, raw_d));
+                } else if raw_d.is_nan() {
+                    best_adj = f64::NAN;
+                } else if !best_adj.is_nan() && raw_d < best_adj {
+                    best_adj = raw_d;
+                }
             }
         }
-        if in_adj {
-            hit_adj = true;
-            let mut adj_d = raw_d;
-            if has_clr {
-                let nc_val = nc_owned
-                    .as_ref()
-                    .and_then(|m| m.get(&f_nid).copied())
-                    .unwrap_or(base_clearance);
-                let tc_val = tc_owned
-                    .as_ref()
-                    .and_then(|m| m.get(&f_nid).copied())
-                    .unwrap_or(0.0);
-                let eff_clr = py_max_f64(nc_val, tc_val);
-                adj_d -= py_max_f64(0.0, eff_clr - base_clearance);
-            }
+    }
+
+    if has_clr && hit_adj {
+        if has_nc && !unsafe { py_dict_all_keys_exact_num(nc_dict.unwrap().as_ptr()) } {
+            return Ok(None);
+        }
+        if has_tc && !unsafe { py_dict_all_keys_exact_num(tc_dict.unwrap().as_ptr()) } {
+            return Ok(None);
+        }
+        for (f_nid, raw_d) in adj_hits {
+            let Some(nc_val) = (if has_nc {
+                py_dict_lookup_i64_f64_exact(py, nc_dict, f_nid, base_clearance)?
+            } else {
+                Some(base_clearance)
+            }) else {
+                return Ok(None);
+            };
+            let Some(tc_val) = (if has_tc {
+                py_dict_lookup_i64_f64_exact(py, tc_dict, f_nid, 0.0)?
+            } else {
+                Some(0.0)
+            }) else {
+                return Ok(None);
+            };
+            let eff_clr = py_max_f64(nc_val, tc_val);
+            let exc = py_max_f64(0.0, eff_clr - base_clearance);
+            let adj_d = raw_d - exc;
             if adj_d.is_nan() {
                 best_adj = f64::NAN;
             } else if !best_adj.is_nan() && adj_d < best_adj {
@@ -5343,6 +5601,7 @@ fn py_max_f64_nan(a: f64, b: f64) -> f64 {
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (x1, y1, x2, y2, net_id, window, nids, cx, cy, rad, base_clearance=None, net_clearances=None))]
 fn seg_foreign_via_min_dist(
+    py: Python<'_>,
     x1: &Bound<'_, PyAny>,
     y1: &Bound<'_, PyAny>,
     x2: &Bound<'_, PyAny>,
@@ -5356,7 +5615,6 @@ fn seg_foreign_via_min_dist(
     base_clearance: Option<&Bound<'_, PyAny>>,
     net_clearances: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<f64>> {
-    // Step 1: Callback-free scalar & dict extraction BEFORE borrowing any NumPy array.
     let Some(x1) = py_extract_exact_f64_ptr(x1.as_ptr()) else { return Ok(None); };
     let Some(y1) = py_extract_exact_f64_ptr(y1.as_ptr()) else { return Ok(None); };
     let Some(x2) = py_extract_exact_f64_ptr(x2.as_ptr()) else { return Ok(None); };
@@ -5364,20 +5622,20 @@ fn seg_foreign_via_min_dist(
     let Some(net_id) = py_extract_exact_i64_ptr(net_id.as_ptr()) else { return Ok(None); };
     let Some(window) = py_extract_exact_f64_ptr(window.as_ptr()) else { return Ok(None); };
 
-    let nc_owned = match net_clearances {
+    let nc_dict: Option<&Bound<'_, PyDict>> = match net_clearances {
         None => None,
         Some(obj) if obj.is_none() => None,
         Some(obj) => {
             let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
-            let Some(m) = extract_i64_f64_dict_exact(Some(d))? else {
-                return Ok(None);
-            };
-            m
+            Some(d)
         }
     };
-    let bc_val: f64 = if nc_owned.is_some() {
+    let Some(has_nc) = py_dict_check_exact_nonempty(nc_dict) else {
+        return Ok(None);
+    };
+    let bc_val: f64 = if has_nc {
         match base_clearance {
-            None => 0.0,
+            None => return Ok(None),
             Some(obj) if obj.is_none() => return Ok(None),
             Some(obj) => {
                 let Some(v) = py_extract_exact_f64_ptr(obj.as_ptr()) else {
@@ -5390,74 +5648,96 @@ fn seg_foreign_via_min_dist(
         0.0
     };
 
-    // Step 2: Strict alignment/contiguity/dtype validation before creating any slice.
-    let Some(nids_ro) = try_aligned_c_1d::<i64>(nids, b'i') else { return Ok(None); };
-    let Some(cx_ro) = try_aligned_c_1d::<f64>(cx, b'f') else { return Ok(None); };
-    let Some(cy_ro) = try_aligned_c_1d::<f64>(cy, b'f') else { return Ok(None); };
-    let Some(rad_ro) = try_aligned_c_1d::<f64>(rad, b'f') else { return Ok(None); };
-
-    let nid_s = nids_ro.as_slice().unwrap();
-    let cx_s = cx_ro.as_slice().unwrap();
-    let cy_s = cy_ro.as_slice().unwrap();
-    let rad_s = rad_ro.as_slice().unwrap();
-    let n = nid_s.len();
-    if cx_s.len() != n || cy_s.len() != n || rad_s.len() != n {
-        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
-    }
-    if n == 0 {
-        return Ok(Some(1e9));
-    }
-
-    let mx = (x1 + x2) / 2.0;
-    let my = (y1 + y2) / 2.0;
-    let hx = window + (x2 - x1).abs() / 2.0;
-    let hy = window + (y2 - y1).abs() / 2.0;
-    let dx = x2 - x1;
-    let dy = y2 - y1;
-    let l2 = dx * dx + dy * dy;
-
+    let mut hits: Vec<(i64, f64)> = Vec::new();
     let mut best = f64::INFINITY;
     let mut any_hit = false;
+    let mut saw_nan = false;
 
-    for i in 0..n {
-        let f_nid = nid_s[i];
-        if f_nid == net_id {
-            continue;
+    {
+        let Some(nids_ro) = try_aligned_c_1d::<i64>(nids, b'i') else { return Ok(None); };
+        let Some(cx_ro) = try_aligned_c_1d::<f64>(cx, b'f') else { return Ok(None); };
+        let Some(cy_ro) = try_aligned_c_1d::<f64>(cy, b'f') else { return Ok(None); };
+        let Some(rad_ro) = try_aligned_c_1d::<f64>(rad, b'f') else { return Ok(None); };
+
+        let nid_s = nids_ro.as_slice().unwrap();
+        let cx_s = cx_ro.as_slice().unwrap();
+        let cy_s = cy_ro.as_slice().unwrap();
+        let rad_s = rad_ro.as_slice().unwrap();
+        let n = nid_s.len();
+        if cx_s.len() != n || cy_s.len() != n || rad_s.len() != n {
+            return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
         }
-        let r_i = rad_s[i];
-        let vcx = cx_s[i];
-        let vcy = cy_s[i];
-        if !((vcx - mx).abs() <= hx + r_i && (vcy - my).abs() <= hy + r_i) {
-            continue;
+        if n == 0 {
+            return Ok(Some(1e9));
         }
-        any_hit = true;
-        let mut d = if l2 <= 0.0 {
-            (vcx - x1).hypot(vcy - y1) - r_i
-        } else {
-            let mut t = ((vcx - x1) * dx + (vcy - y1) * dy) / l2;
-            if t < 0.0 {
-                t = 0.0;
-            } else if t > 1.0 {
-                t = 1.0;
+
+        let mx = (x1 + x2) / 2.0;
+        let my = (y1 + y2) / 2.0;
+        let hx = window + (x2 - x1).abs() / 2.0;
+        let hy = window + (y2 - y1).abs() / 2.0;
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let l2 = dx * dx + dy * dy;
+
+        for i in 0..n {
+            let f_nid = nid_s[i];
+            if f_nid == net_id {
+                continue;
             }
-            (vcx - (x1 + t * dx)).hypot(vcy - (y1 + t * dy)) - r_i
-        };
-        if let Some(ref nc_map) = nc_owned {
-            let nv = nc_map.get(&f_nid).copied().unwrap_or(bc_val);
-            let exc = py_max_f64(0.0, nv - bc_val);
-            d -= exc;
-        }
-        if d.is_nan() {
-            return Ok(Some(f64::NAN));
-        }
-        if d < best {
-            best = d;
+            let r_i = rad_s[i];
+            let vcx = cx_s[i];
+            let vcy = cy_s[i];
+            if !((vcx - mx).abs() <= hx + r_i && (vcy - my).abs() <= hy + r_i) {
+                continue;
+            }
+            any_hit = true;
+            let d = if l2 <= 0.0 {
+                (vcx - x1).hypot(vcy - y1) - r_i
+            } else {
+                let mut t = ((vcx - x1) * dx + (vcy - y1) * dy) / l2;
+                if t < 0.0 {
+                    t = 0.0;
+                } else if t > 1.0 {
+                    t = 1.0;
+                }
+                (vcx - (x1 + t * dx)).hypot(vcy - (y1 + t * dy)) - r_i
+            };
+            if has_nc {
+                hits.push((f_nid, d));
+            } else {
+                if d.is_nan() {
+                    saw_nan = true;
+                    break;
+                }
+                if d < best {
+                    best = d;
+                }
+            }
         }
     }
     if !any_hit {
         return Ok(Some(1e9));
     }
-    Ok(Some(best))
+    if !has_nc {
+        return Ok(Some(if saw_nan { f64::NAN } else { best }));
+    }
+
+    if !unsafe { py_dict_all_keys_exact_num(nc_dict.unwrap().as_ptr()) } {
+        return Ok(None);
+    }
+    for (f_nid, raw_d) in hits {
+        let Some(nv) = py_dict_lookup_i64_f64_exact(py, nc_dict, f_nid, bc_val)? else {
+            return Ok(None);
+        };
+        let exc = py_max_f64(0.0, nv - bc_val);
+        let d = raw_d - exc;
+        if d.is_nan() {
+            saw_nan = true;
+        } else if !saw_nan && d < best {
+            best = d;
+        }
+    }
+    Ok(Some(if saw_nan { f64::NAN } else { best }))
 }
 
 #[inline]
@@ -5845,100 +6125,164 @@ fn point_to_polys_distance_rs(
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (x1, y1, x2, y2, net_id, window, nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc, base_clearance=None, net_clearances=None))]
 fn seg_foreign_pad_min_dist(
-    x1: f64,
-    y1: f64,
-    x2: f64,
-    y2: f64,
-    net_id: i64,
-    window: f64,
-    nids: PyReadonlyArray1<i64>,
-    cx: PyReadonlyArray1<f64>,
-    cy: PyReadonlyArray1<f64>,
-    hx: PyReadonlyArray1<f64>,
-    hy: PyReadonlyArray1<f64>,
-    cr: PyReadonlyArray1<f64>,
-    rc: PyReadonlyArray1<f64>,
-    rs: PyReadonlyArray1<f64>,
-    ex: PyReadonlyArray1<f64>,
-    ey: PyReadonlyArray1<f64>,
-    plc: PyReadonlyArray1<f64>,
-    base_clearance: Option<f64>,
-    net_clearances: Option<&Bound<'_, PyDict>>,
+    py: Python<'_>,
+    x1: &Bound<'_, PyAny>,
+    y1: &Bound<'_, PyAny>,
+    x2: &Bound<'_, PyAny>,
+    y2: &Bound<'_, PyAny>,
+    net_id: &Bound<'_, PyAny>,
+    window: &Bound<'_, PyAny>,
+    nids: &Bound<'_, PyAny>,
+    cx: &Bound<'_, PyAny>,
+    cy: &Bound<'_, PyAny>,
+    hx: &Bound<'_, PyAny>,
+    hy: &Bound<'_, PyAny>,
+    cr: &Bound<'_, PyAny>,
+    rc: &Bound<'_, PyAny>,
+    rs: &Bound<'_, PyAny>,
+    ex: &Bound<'_, PyAny>,
+    ey: &Bound<'_, PyAny>,
+    plc: &Bound<'_, PyAny>,
+    base_clearance: Option<&Bound<'_, PyAny>>,
+    net_clearances: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Option<f64>> {
-    let Some(nc_owned) = extract_i64_f64_dict_exact(net_clearances)? else {
+    let Some(x1) = py_extract_exact_f64_ptr(x1.as_ptr()) else { return Ok(None); };
+    let Some(y1) = py_extract_exact_f64_ptr(y1.as_ptr()) else { return Ok(None); };
+    let Some(x2) = py_extract_exact_f64_ptr(x2.as_ptr()) else { return Ok(None); };
+    let Some(y2) = py_extract_exact_f64_ptr(y2.as_ptr()) else { return Ok(None); };
+    let Some(net_id) = py_extract_exact_i64_ptr(net_id.as_ptr()) else { return Ok(None); };
+    let Some(window) = py_extract_exact_f64_ptr(window.as_ptr()) else { return Ok(None); };
+
+    let bc_opt: Option<f64> = match base_clearance {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Some(v) = py_extract_exact_f64_ptr(obj.as_ptr()) else {
+                return Ok(None);
+            };
+            Some(v)
+        }
+    };
+    let nc_dict: Option<&Bound<'_, PyDict>> = match net_clearances {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let Ok(d) = obj.downcast::<PyDict>() else { return Ok(None); };
+            Some(d)
+        }
+    };
+    let Some(has_nc_raw) = py_dict_check_exact_nonempty(nc_dict) else {
         return Ok(None);
     };
+    let has_nc = has_nc_raw && bc_opt.is_some();
 
-    let nid_s = nids.as_slice()?;
-    let n = nid_s.len();
-    if n == 0 {
-        return Ok(Some(1e9));
-    }
-    let cx_s = cx.as_slice()?;
-    let cy_s = cy.as_slice()?;
-    let hx_s = hx.as_slice()?;
-    let hy_s = hy.as_slice()?;
-    let cr_s = cr.as_slice()?;
-    let rc_s = rc.as_slice()?;
-    let rs_s = rs.as_slice()?;
-    let ex_s = ex.as_slice()?;
-    let ey_s = ey.as_slice()?;
-    let plc_s = plc.as_slice()?;
-    if cx_s.len() != n || cy_s.len() != n || hx_s.len() != n || hy_s.len() != n
-        || cr_s.len() != n || rc_s.len() != n || rs_s.len() != n
-        || ex_s.len() != n || ey_s.len() != n || plc_s.len() != n
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
-    }
-
-    let sminx = x1.min(x2) - window;
-    let smaxx = x1.max(x2) + window;
-    let sminy = y1.min(y2) - window;
-    let smaxy = y1.max(y2) + window;
+    let mut hits: Vec<(i64, f64, f64)> = Vec::new();
     let mut best = f64::INFINITY;
     let mut any_hit = false;
+    let mut saw_nan = false;
 
-    for i in 0..n {
-        let f_nid = nid_s[i];
-        if f_nid == net_id {
-            continue;
-        }
-        if !(cx_s[i] + ex_s[i] >= sminx
-            && cx_s[i] - ex_s[i] <= smaxx
-            && cy_s[i] + ey_s[i] >= sminy
-            && cy_s[i] - ey_s[i] <= smaxy)
+    {
+        let Some(nids_ro) = try_aligned_c_1d::<i64>(nids, b'i') else { return Ok(None); };
+        let Some(cx_ro) = try_aligned_c_1d::<f64>(cx, b'f') else { return Ok(None); };
+        let Some(cy_ro) = try_aligned_c_1d::<f64>(cy, b'f') else { return Ok(None); };
+        let Some(hx_ro) = try_aligned_c_1d::<f64>(hx, b'f') else { return Ok(None); };
+        let Some(hy_ro) = try_aligned_c_1d::<f64>(hy, b'f') else { return Ok(None); };
+        let Some(cr_ro) = try_aligned_c_1d::<f64>(cr, b'f') else { return Ok(None); };
+        let Some(rc_ro) = try_aligned_c_1d::<f64>(rc, b'f') else { return Ok(None); };
+        let Some(rs_ro) = try_aligned_c_1d::<f64>(rs, b'f') else { return Ok(None); };
+        let Some(ex_ro) = try_aligned_c_1d::<f64>(ex, b'f') else { return Ok(None); };
+        let Some(ey_ro) = try_aligned_c_1d::<f64>(ey, b'f') else { return Ok(None); };
+        let Some(plc_ro) = try_aligned_c_1d::<f64>(plc, b'f') else { return Ok(None); };
+
+        let nid_s = nids_ro.as_slice().unwrap();
+        let cx_s = cx_ro.as_slice().unwrap();
+        let cy_s = cy_ro.as_slice().unwrap();
+        let hx_s = hx_ro.as_slice().unwrap();
+        let hy_s = hy_ro.as_slice().unwrap();
+        let cr_s = cr_ro.as_slice().unwrap();
+        let rc_s = rc_ro.as_slice().unwrap();
+        let rs_s = rs_ro.as_slice().unwrap();
+        let ex_s = ex_ro.as_slice().unwrap();
+        let ey_s = ey_ro.as_slice().unwrap();
+        let plc_s = plc_ro.as_slice().unwrap();
+        let n = nid_s.len();
+        if cx_s.len() != n || cy_s.len() != n || hx_s.len() != n || hy_s.len() != n
+            || cr_s.len() != n || rc_s.len() != n || rs_s.len() != n
+            || ex_s.len() != n || ey_s.len() != n || plc_s.len() != n
         {
-            continue;
+            return Err(pyo3::exceptions::PyValueError::new_err("array length mismatch"));
         }
-        any_hit = true;
-        let ihx = (hx_s[i] - cr_s[i]).max(0.0);
-        let ihy = (hy_s[i] - cr_s[i]).max(0.0);
-        let mut d = clearance_index::seg_to_rounded_rect_dist(
-            x1, y1, x2, y2,
-            cx_s[i], cy_s[i], ihx, ihy, cr_s[i], rc_s[i], rs_s[i],
-        );
-        if let Some(bc) = base_clearance {
-            let mut ex_c = py_max_f64(plc_s[i] - bc, 0.0);
-            if let Some(ref nc_map) = nc_owned {
-                let nv = nc_map.get(&f_nid).copied().unwrap_or(bc);
-                let nc_exc = py_max_f64(0.0, nv - bc);
-                ex_c = py_max_f64(ex_c, nc_exc);
+        if n == 0 {
+            return Ok(Some(1e9));
+        }
+
+        let sminx = x1.min(x2) - window;
+        let smaxx = x1.max(x2) + window;
+        let sminy = y1.min(y2) - window;
+        let smaxy = y1.max(y2) + window;
+
+        for i in 0..n {
+            let f_nid = nid_s[i];
+            if f_nid == net_id {
+                continue;
             }
-            d -= ex_c;
-        }
-        if d.is_nan() {
-            return Ok(Some(f64::NAN));
-        }
-        if d < best {
-            best = d;
+            if !(cx_s[i] + ex_s[i] >= sminx
+                && cx_s[i] - ex_s[i] <= smaxx
+                && cy_s[i] + ey_s[i] >= sminy
+                && cy_s[i] - ey_s[i] <= smaxy)
+            {
+                continue;
+            }
+            any_hit = true;
+            let ihx = (hx_s[i] - cr_s[i]).max(0.0);
+            let ihy = (hy_s[i] - cr_s[i]).max(0.0);
+            let mut d = clearance_index::seg_to_rounded_rect_dist(
+                x1, y1, x2, y2,
+                cx_s[i], cy_s[i], ihx, ihy, cr_s[i], rc_s[i], rs_s[i],
+            );
+            if has_nc {
+                hits.push((f_nid, d, plc_s[i]));
+            } else {
+                if let Some(bc) = bc_opt {
+                    d -= py_max_f64(plc_s[i] - bc, 0.0);
+                }
+                if d.is_nan() {
+                    saw_nan = true;
+                    break;
+                }
+                if d < best {
+                    best = d;
+                }
+            }
         }
     }
 
     if !any_hit {
-        Ok(Some(1e9))
-    } else {
-        Ok(Some(best))
+        return Ok(Some(1e9));
     }
+    if !has_nc {
+        return Ok(Some(if saw_nan { f64::NAN } else { best }));
+    }
+
+    if !unsafe { py_dict_all_keys_exact_num(nc_dict.unwrap().as_ptr()) } {
+        return Ok(None);
+    }
+
+    let bc = bc_opt.unwrap();
+    for (f_nid, raw_d, plc_i) in hits {
+        let Some(nv) = py_dict_lookup_i64_f64_exact(py, nc_dict, f_nid, bc)? else {
+            return Ok(None);
+        };
+        let nc_exc = py_max_f64(0.0, nv - bc);
+        let ex_c = py_max_f64(py_max_f64(plc_i - bc, 0.0), nc_exc);
+        let d = raw_d - ex_c;
+        if d.is_nan() {
+            saw_nan = true;
+        } else if !saw_nan && d < best {
+            best = d;
+        }
+    }
+    Ok(Some(if saw_nan { f64::NAN } else { best }))
 }
 
 

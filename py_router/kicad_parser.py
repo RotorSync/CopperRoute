@@ -667,6 +667,9 @@ class Segment:
 def is_immutable_copper(item) -> bool:
     """True for a track or via no pass may move, rewrite or remove: KiCad-
     locked copper (#1261) or copper a `sense:` group holds (#1279)."""
+    _t = type(item)
+    if _t is Segment or _t is Via:
+        return bool(item.locked or item.held_by)
     return bool(getattr(item, 'locked', False) or getattr(item, 'held_by', ''))
 
 

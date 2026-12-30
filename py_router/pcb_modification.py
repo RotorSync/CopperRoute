@@ -6948,8 +6948,8 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                                       net_clearances=net_clearances,
                                       window=win) < thr)
     import numpy as np
-    from single_ended_routing import (_foreign_pad_arrays, _custom_pad_min_dist,
-                                      _scan_window)
+    from single_ended_routing import (_foreign_pad_arrays, _custom_pad_seg_min_dist,
+                                      _scan_window, _seg_foreign_pad_min_dist as _rs_pad_min_dist)
     from clearance_batch import _seg_foreign_pad_dist_batch
     eff = base_clearance if base_clearance is not None else 0.1
     thr = eff + w / 2.0 - 1e-4
@@ -6971,15 +6971,32 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
             if _bx1 >= _sminx and _bx0 <= _smaxx and _by1 >= _sminy and _by0 <= _smaxy:
                 _near_custom.append(_ce)
         if _near_custom:
-            n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.02) + 1)
-            _t = np.linspace(0.0, 1.0, n + 1)
-            sx = x1 + (x2 - x1) * _t; sy = y1 + (y2 - y1) * _t
-            if _custom_pad_min_dist(
-                    _near_custom, net_id, list(zip(sx.tolist(), sy.tolist())),
-                    base_clearance, net_clearances=net_clearances, window=window) < thr:
+            if _custom_pad_seg_min_dist(
+                    _near_custom, net_id, x1, y1, x2, y2,
+                    base_clearance, net_clearances, window) < thr:
                 return True
     if cx.size == 0:
         return False
+    # Wave 79A: Delegate directly to the exact Rust `seg_foreign_pad_min_dist` kernel
+    # (same continuous rounded-rect geometry as `_seg_foreign_pad_dist`, eliminating
+    # ~60 per-call NumPy allocations and redundant custom-pad re-checks).
+    # Guard against non-finite query scalars so Rust's `f64::min/max` cannot drop NaN.
+    if (_rs_pad_min_dist is not None
+            and isinstance(x1, (int, float)) and isinstance(y1, (int, float))
+            and isinstance(x2, (int, float)) and isinstance(y2, (int, float))
+            and isinstance(thr, (int, float)) and isinstance(window, (int, float))
+            and math.isfinite(x1) and math.isfinite(y1)
+            and math.isfinite(x2) and math.isfinite(y2)
+            and math.isfinite(thr) and math.isfinite(window)):
+        _d_rs = _rs_pad_min_dist(
+            x1, y1, x2, y2,
+            net_id, window,
+            nids, cx, cy, hx, hy, crr_, rc_, rs_, ex_, ey_, plc_,
+            base_clearance,
+            net_clearances if net_clearances else None,
+        )
+        if _d_rs is not None:
+            return bool(_d_rs < thr)
     R = window
     near = ((cx + ex_ >= min(x1, x2) - R) & (cx - ex_ <= max(x1, x2) + R) &
             (cy + ey_ >= min(y1, y2) - R) & (cy - ey_ <= max(y1, y2) + R) &
@@ -6994,20 +7011,23 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     maxext = np.hypot(ex_[near], ey_[near])
     lb = d - maxext
     # Tight per-query excess bound: max over near pads of (local-clearance,
-    # netclass) excess above the moving net's floor -- the largest amount any
-    # near pad's adjusted distance can be reduced below its raw distance.
-    exc = np.maximum(plc_[near] - eff, 0.0)
-    if net_clearances:
-        fcls = np.array([max(0.0, net_clearances.get(int(f), eff) - eff)
-                         for f in nids[near]], dtype=float)
-        exc = np.maximum(exc, fcls)
-    eb = float(exc.max()) if exc.size else 0.0
+    # netclass) excess above the moving net's floor -- only applies when
+    # base_clearance is given (matches _seg_foreign_pad_dist_batch & Rust).
+    if base_clearance is not None:
+        exc = np.maximum(plc_[near] - base_clearance, 0.0)
+        if net_clearances:
+            fcls = np.array([max(0.0, net_clearances.get(int(f), base_clearance) - base_clearance)
+                             for f in nids[near]], dtype=float)
+            exc = np.maximum(exc, fcls)
+        eb = float(exc.max()) if exc.size else 0.0
+    else:
+        eb = 0.0
     surv = lb < thr + eb   # superset of pads with adjusted dist < thr
     if not surv.any():
         return False
     idx = np.where(near)[0][surv]
     arr = (nids[idx], cx[idx], cy[idx], hx[idx], hy[idx], crr_[idx], rc_[idx],
-           rs_[idx], ex_[idx], ey_[idx], plc_[idx], custom)
+           rs_[idx], ex_[idx], ey_[idx], plc_[idx], ())
     dmin = _seg_foreign_pad_dist_batch(
         pcb_data, [net_id], np.array([x1]), np.array([y1]),
         np.array([x2]), np.array([y2]), layer,
@@ -7966,11 +7986,21 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             return _live_radii_box[0][1], _live_radii_box[0][2]
         _segs_now = getattr(pcb_data, 'segments', None) or ()
         _vias_now = getattr(pcb_data, 'vias', None) or ()
+        _SegT = Segment
+        _ViaT = Via
         _seg_hw = max(
             _cfg_max_seg_hw,
-            max(((getattr(s, 'width', 0.0) or 0.0) for s in _segs_now), default=0.0) / 2.0,
+            max(
+                ((_s.width or 0.0) if type(_s) is _SegT else (getattr(_s, 'width', 0.0) or 0.0)
+                 for _s in _segs_now),
+                default=0.0,
+            ) / 2.0,
         )
-        _via_r = max(((getattr(v, 'size', 0.0) or 0.0) for v in _vias_now), default=0.0) / 2.0
+        _via_r = max(
+            ((_v.size or 0.0) if type(_v) is _ViaT else (getattr(_v, 'size', 0.0) or 0.0)
+             for _v in _vias_now),
+            default=0.0,
+        ) / 2.0
         _live_radii_box[0] = (_tok, _seg_hw, _via_r)
         return _seg_hw, _via_r
     # Pads whose local/footprint clearance override is raised by board_min

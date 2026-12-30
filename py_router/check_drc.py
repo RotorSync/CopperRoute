@@ -1350,9 +1350,11 @@ def _board_graphic_segments(pcb_data) -> tuple:
         if c_ep == ep and c_id == seg_id and n == c_len:
             if n == 0 or (segs[0] is c_first and segs[-1] is c_last):
                 return c_gsegs
+    _Seg = Segment
     gsegs = tuple(
         sg for sg in segs
-        if getattr(sg, 'graphic', False) or getattr(sg, 'graphic_ring', None)
+        if ((sg.graphic or sg.graphic_ring) if type(sg) is _Seg
+            else (getattr(sg, 'graphic', False) or getattr(sg, 'graphic_ring', None)))
     )
     try:
         pcb_data._graphic_segs_cache = (

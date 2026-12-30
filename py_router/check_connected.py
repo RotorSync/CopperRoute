@@ -1138,23 +1138,32 @@ def _check_net_connectivity_rust(
     # ConnPadPack and cached pad-pair joins.
     _pad_sigs = []
     _pad_sigs_append = _pad_sigs.append
+    _pad_cls_dict = Pad.__dict__
+    _pad_cls_has_drill_off = ('drill_offset_x' in _pad_cls_dict or 'drill_offset_y' in _pad_cls_dict)
     for p in pads:
         if type(p) is Pad:
+            if _pad_cls_has_drill_off:
+                _dox = getattr(p, 'drill_offset_x', 0.0) or 0.0
+                _doy = getattr(p, 'drill_offset_y', 0.0) or 0.0
+            else:
+                _pdict = p.__dict__
+                _dox = _pdict.get('drill_offset_x', 0.0) or 0.0
+                _doy = _pdict.get('drill_offset_y', 0.0) or 0.0
             _pad_sigs_append((
                 p.global_x, p.global_y, p.size_x, p.size_y,
                 p.shape, p.pad_type,
                 p.rect_rotation or 0.0, p.rotation or 0.0,
                 p.drill or 0.0, p.drill_w or 0.0, p.drill_h or 0.0,
                 p.hole_x, p.hole_y,
-                getattr(p, 'drill_offset_x', 0.0) or 0.0,
-                getattr(p, 'drill_offset_y', 0.0) or 0.0,
+                _dox,
+                _doy,
                 p.roundrect_rratio or 0.0,
                 p.unconnected_layer_mode,
                 p.component_ref,
                 tuple(p.layers) if p.layers else (),
                 bool(p.polygons),
-                bool(getattr(p, 'trapezoid_layer_specs', None)),
-                bool(getattr(p, 'trapezoid_polygons', None)),
+                bool(p.trapezoid_layer_specs),
+                bool(p.trapezoid_polygons),
             ))
         else:
             _pad_sigs_append((

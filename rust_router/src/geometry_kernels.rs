@@ -2078,6 +2078,17 @@ pub fn pad_blocked_spans_rel_rs<'py>(
 /// caller fall back to CPython's exact `math.hypot` across all Python versions/libms.
 #[inline]
 fn hypot_le_exact_or_ambiguous(x: f64, y: f64, thr: f64) -> Option<bool> {
+    // Wave 79C: When x == 0 or y == 0, IEEE-754 hypot(x, y) is bit-exact abs(other)
+    // with zero rounding error; avoids 35% Python fallbacks on grid-aligned segments.
+    if !thr.is_finite() {
+        return None;
+    }
+    if x == 0.0 {
+        return if y.is_finite() { Some(y.abs() <= thr) } else { None };
+    }
+    if y == 0.0 {
+        return if x.is_finite() { Some(x.abs() <= thr) } else { None };
+    }
     let d = x.hypot(y);
     if !d.is_finite() {
         return None;
