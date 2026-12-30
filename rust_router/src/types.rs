@@ -324,6 +324,10 @@ pub struct RouteStats {
 /// route_with_frontier, route_pose vs route_pose_with_frontier, plus the
 /// drifted visual_router fork -- B1 in #386).
 pub trait SearchSink {
+    /// True only for sinks whose `on_blocked` has side effects (FrontierSink).
+    /// Allows hot interior expansion to skip loading `NodeSlot` for blocked
+    /// neighbors when `false` (Wave 70).
+    const RECORDS_BLOCKED: bool = true;
     /// A node was pushed to the open set (including the initial sources).
     #[inline]
     fn on_push(&mut self) {}
@@ -344,7 +348,9 @@ pub trait SearchSink {
 /// Sink that ignores everything (route_pose, and any caller that wants the
 /// bare search result).
 pub struct NullSink;
-impl SearchSink for NullSink {}
+impl SearchSink for NullSink {
+    const RECORDS_BLOCKED: bool = false;
+}
 
 /// Sink that records blocked cells for the failure frontier
 /// (route_with_frontier / route_pose_with_frontier rip-up analysis).
@@ -372,6 +378,7 @@ pub struct StatsSink {
 }
 
 impl SearchSink for StatsSink {
+    const RECORDS_BLOCKED: bool = false;
     #[inline]
     fn on_push(&mut self) {
         self.stats.cells_pushed += 1;

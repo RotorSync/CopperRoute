@@ -41,8 +41,10 @@ impl PackedOpenEntry {
     }
 }
 
-const HEAP_ROOT: usize = 3;
+const HEAP_ROOT: usize = 7;
+const HEAP_SENTINEL_PAD: usize = 7;
 const DUMMY_OPEN_ENTRY: PackedOpenEntry = PackedOpenEntry { key: 0, g_score: 0, node_idx: 0 };
+const MAX_SENTINEL_ENTRY: PackedOpenEntry = PackedOpenEntry { key: u64::MAX, g_score: 0, node_idx: 0 };
 /// Aggregate per-thread heap-pool capacity cap: 1,048,576 entries * 16B = 16 MiB total
 /// across up to 4 retained vectors per thread.
 const HEAP_POOL_MAX_TOTAL_CAP: usize = 1_048_576;
@@ -52,18 +54,28 @@ std::thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Wave 39A+39B: 4-ary min-heap with 4-slot-aligned child groups relative to
-/// the `Vec` allocation base, Floyd's bottom-up sift-down, and thread-local
-/// buffer recycling.
+/// Wave 70: Sentinel-padded 8-ary min-heap with 8-slot-aligned (128-byte
+/// relative to the `Vec` allocation base; no soundness assumption on allocator
+/// alignment) child groups, Floyd's bottom-up sift-down, zero-tail branchless
+/// 8-way min tournament, and TLS buffer recycling.
 ///
-/// Storing 3 dummy slots at `[0..3]` places the root at index `3` so every
-/// 4-child group `[c0..c0+4]` starts at `c0 = (idx - 2) << 2` (a multiple of
-/// 4 * 16B = 64 bytes relative to the backing buffer base, minimizing line
-/// splits when the allocator returns 64B-aligned slabs; no soundness assumption
-/// is made on allocation alignment), and `parent(idx) = (idx >> 2) + 2`.
-/// Pop order matches the prior 4-ary heap (including duplicate packed keys).
+/// Bit-exact pop order vs the prior 4-ary heap holds for all searches with
+/// unique monotonic `counter` values in the low 32 bits of `PackedOpenEntry.key`
+/// (all production `GridSearch` and bidirectional searches).
+///
+/// Layout of `data`:
+/// - `[0..HEAP_ROOT]` (`[0..7]`): dummy alignment prefix (`DUMMY_OPEN_ENTRY`).
+/// - `[HEAP_ROOT..live_end]`: live heap entries, root at `HEAP_ROOT = 7`,
+///   children of `idx` at `c0 = (idx - 6) << 3` (`c0..c0+8`), parent `(idx >> 3) + 6`.
+/// - `[live_end..live_end + 7]`: `MAX_SENTINEL_ENTRY` (`key = u64::MAX`) tail pad.
+///
+/// Because `c0 < rem` guarantees slot `0` (`c0`) is a live entry and every
+/// out-of-range slot `j >= rem - c0` holds `key == u64::MAX`, strict `<` in the
+/// 8-way min tournament NEVER selects a sentinel (even when a live entry has
+/// `key == u64::MAX`), completely eliminating the partial-group tail branch!
 pub(crate) struct QuaternaryHeap {
     data: Vec<PackedOpenEntry>,
+    live_end: usize,
 }
 
 impl QuaternaryHeap {
@@ -76,97 +88,111 @@ impl QuaternaryHeap {
             .unwrap_or_else(|| Vec::with_capacity(2048));
         data.clear();
         data.resize(HEAP_ROOT, DUMMY_OPEN_ENTRY);
-        Self { data }
+        data.resize(HEAP_ROOT + HEAP_SENTINEL_PAD, MAX_SENTINEL_ENTRY);
+        Self { data, live_end: HEAP_ROOT }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.data.len().saturating_sub(HEAP_ROOT)
+        self.live_end.saturating_sub(HEAP_ROOT)
     }
 
     #[inline]
     pub(crate) fn peek(&self) -> Option<OpenEntry> {
-        if self.data.len() > HEAP_ROOT {
+        if self.live_end > HEAP_ROOT {
             Some(unsafe { *self.data.get_unchecked(HEAP_ROOT) }.to_open())
         } else {
             None
         }
     }
 
-    #[inline]
-    pub(crate) fn push(&mut self, item: OpenEntry) {
-        let packed = PackedOpenEntry::from_open(item);
-        let mut idx = self.data.len();
-        self.data.push(packed);
-        let ptr = self.data.as_mut_ptr();
-        while idx > HEAP_ROOT {
-            let parent = (idx >> 2) + 2;
-            let p_entry = unsafe { *ptr.add(parent) };
-            if packed.key < p_entry.key {
-                unsafe { *ptr.add(idx) = p_entry; }
-                idx = parent;
-            } else {
-                break;
-            }
-        }
-        unsafe { *ptr.add(idx) = packed; }
+    #[cold]
+    #[inline(never)]
+    fn grow_for_push(&mut self) {
+        self.data.reserve(1);
     }
 
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<OpenEntry> {
-        let n = self.data.len();
-        if n <= HEAP_ROOT {
-            return None;
+    pub(crate) fn push(&mut self, item: OpenEntry) {
+        let packed = PackedOpenEntry::from_open(item);
+        let end = self.live_end;
+        let new_vec_len = end + 1 + HEAP_SENTINEL_PAD;
+        if new_vec_len > self.data.capacity() {
+            self.grow_for_push();
         }
-        let top = unsafe { *self.data.get_unchecked(HEAP_ROOT) };
-        let last = self.data.pop().unwrap();
-        let rem = n - 1;
-        if rem > HEAP_ROOT {
-            let mut idx = HEAP_ROOT;
+        unsafe {
             let ptr = self.data.as_mut_ptr();
-            // Phase 1 (Floyd bottom-up): unconditionally promote the strict
-            // leftmost minimum child along a root-to-leaf path (zero `last.key`
-            // compare per internal level; 4-child groups start at 4-entry offsets).
-            loop {
-                let c0 = (idx - 2) << 2;
-                if c0 + 3 < rem {
-                    unsafe {
-                        let k0 = (*ptr.add(c0)).key;
-                        let k1 = (*ptr.add(c0 + 1)).key;
-                        let k2 = (*ptr.add(c0 + 2)).key;
-                        let k3 = (*ptr.add(c0 + 3)).key;
-                        let (a, ka) = if k1 < k0 { (1usize, k1) } else { (0usize, k0) };
-                        let (b, kb) = if k3 < k2 { (3usize, k3) } else { (2usize, k2) };
-                        let best = c0 + if kb < ka { b } else { a };
-                        *ptr.add(idx) = *ptr.add(best);
-                        idx = best;
-                    }
-                } else if c0 < rem {
-                    unsafe {
-                        let mut best = c0;
-                        let mut best_k = (*ptr.add(c0)).key;
-                        let mut ci = c0 + 1;
-                        while ci < rem {
-                            let ck = (*ptr.add(ci)).key;
-                            if ck < best_k {
-                                best_k = ck;
-                                best = ci;
-                            }
-                            ci += 1;
-                        }
-                        *ptr.add(idx) = *ptr.add(best);
-                        idx = best;
-                    }
-                    break;
+            // Extend sentinel tail by 1 slot at `end + HEAP_SENTINEL_PAD`.
+            *ptr.add(end + HEAP_SENTINEL_PAD) = MAX_SENTINEL_ENTRY;
+            self.data.set_len(new_vec_len);
+            let mut idx = end;
+            while idx > HEAP_ROOT {
+                let parent = (idx >> 3) + 6;
+                let p_entry = *ptr.add(parent);
+                if packed.key < p_entry.key {
+                    *ptr.add(idx) = p_entry;
+                    idx = parent;
                 } else {
                     break;
                 }
             }
-            // Phase 2: sift `last` up from leaf `idx` (avg ~0.33 steps on 4-ary heap).
-            // Use `<=` (not `<`) so identical packed keys place `last` above equal-key
-            // children, matching the prior top-down 4-ary heap's exact tie behavior.
+            *ptr.add(idx) = packed;
+        }
+        self.live_end = end + 1;
+    }
+
+    /// Remove the root entry without unpacking it (for callers that already
+    /// read it via `peek()`).
+    #[inline]
+    pub(crate) fn pop_discard(&mut self) {
+        let n = self.live_end;
+        if n <= HEAP_ROOT {
+            return;
+        }
+        let rem = n - 1;
+        self.live_end = rem;
+        let ptr = self.data.as_mut_ptr();
+        let last = unsafe {
+            let v = *ptr.add(rem);
+            // Overwrite vacated slot with sentinel so `[rem..rem+7]` stays padded.
+            *ptr.add(rem) = MAX_SENTINEL_ENTRY;
+            self.data.set_len(rem + HEAP_SENTINEL_PAD);
+            v
+        };
+        if rem > HEAP_ROOT {
+            let mut idx = HEAP_ROOT;
+            // Phase 1 (Floyd bottom-up): single branchless 8-way min loop across
+            // ALL levels including partial leaf groups (sentinel-padded).
+            loop {
+                let c0 = (idx - 6) << 3;
+                if c0 >= rem {
+                    break;
+                }
+                unsafe {
+                    let base = ptr.add(c0);
+                    let k0 = (*base).key;
+                    let k1 = (*base.add(1)).key;
+                    let k2 = (*base.add(2)).key;
+                    let k3 = (*base.add(3)).key;
+                    let k4 = (*base.add(4)).key;
+                    let k5 = (*base.add(5)).key;
+                    let k6 = (*base.add(6)).key;
+                    let k7 = (*base.add(7)).key;
+                    let (a0, ka0) = if k1 < k0 { (1usize, k1) } else { (0usize, k0) };
+                    let (a1, ka1) = if k3 < k2 { (3usize, k3) } else { (2usize, k2) };
+                    let (a2, ka2) = if k5 < k4 { (5usize, k5) } else { (4usize, k4) };
+                    let (a3, ka3) = if k7 < k6 { (7usize, k7) } else { (6usize, k6) };
+                    let (b0, kb0) = if ka1 < ka0 { (a1, ka1) } else { (a0, ka0) };
+                    let (b1, kb1) = if ka3 < ka2 { (a3, ka3) } else { (a2, ka2) };
+                    let best_off = if kb1 < kb0 { b1 } else { b0 };
+                    *ptr.add(idx) = *base.add(best_off);
+                    idx = c0 + best_off;
+                }
+            }
+            // Phase 2: sift `last` up from leaf `idx` (avg ~0.14 steps on 8-ary heap).
+            // Use `<=` so identical packed keys place `last` above equal-key children.
             while idx > HEAP_ROOT {
-                let parent = (idx >> 2) + 2;
+                let parent = (idx >> 3) + 6;
                 let p_entry = unsafe { *ptr.add(parent) };
                 if last.key <= p_entry.key {
                     unsafe { *ptr.add(idx) = p_entry; }
@@ -177,6 +203,15 @@ impl QuaternaryHeap {
             }
             unsafe { *ptr.add(idx) = last; }
         }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<OpenEntry> {
+        if self.live_end <= HEAP_ROOT {
+            return None;
+        }
+        let top = unsafe { *self.data.get_unchecked(HEAP_ROOT) };
+        self.pop_discard();
         Some(top.to_open())
     }
 }
@@ -213,6 +248,24 @@ fn octant_index(dx: i32, dy: i32) -> i32 {
         (0, -1) => 6,
         (1, -1) => 7,
         _ => 0,
+    }
+}
+
+const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
+
+/// Wave 70: 9-byte LUT mapping `(dx + 1) * 3 + (dy + 1)` for `dx, dy in {-1, 0, 1}`
+/// directly to `prev_oct` (0..7 or 8 for zero/via delta), using wrapping arithmetic
+/// so `i32::MIN`/`i32::MAX` safely fall back to `octant_index`.
+const DIR_TO_OCT: [u8; 9] = [5, 4, 3, 6, 8, 2, 7, 0, 1];
+
+#[inline(always)]
+fn prev_oct_from_delta(pdx: i32, pdy: i32) -> usize {
+    let ux = pdx.wrapping_add(1) as u32;
+    let uy = pdy.wrapping_add(1) as u32;
+    if ux <= 2 && uy <= 2 {
+        DIR_TO_OCT[(ux * 3 + uy) as usize] as usize
+    } else {
+        octant_index(pdx, pdy) as usize
     }
 }
 
@@ -594,6 +647,16 @@ impl NodeStore {
     #[inline]
     fn is_closed(&self, idx: u32) -> bool {
         self.slot(idx).parent & CLOSED_BIT32 != 0
+    }
+
+    /// Wave 70: Read `(is_closed, gx, gy, layer)` in one tile lookup.
+    #[inline(always)]
+    fn is_closed_and_coords(&self, idx: u32) -> (bool, i32, i32, u8) {
+        let tile = unsafe { self.tiles.get_unchecked((idx >> 12) as usize) };
+        let pos = (idx & 4095) as usize;
+        let closed = unsafe { tile.slots.get_unchecked(pos) }.parent & CLOSED_BIT32 != 0;
+        let s = pos as i32;
+        (closed, tile.base_x + (s & TILE_MASK), tile.base_y + (s >> TILE_BITS), tile.layer)
     }
 
     /// Matches the old `closed.insert(key)`; count kept for RouteStats.
@@ -2593,18 +2656,23 @@ impl GridSearch {
         let penalties = &self.dir_pen_tbl[layer];
         let center = (current_idx & 4095) as i32;
         let interior_h = self.heuristic.interior_for_pop(router, current.gx, current.gy, current.layer);
-        let tile = &mut self.store.tiles[(current_idx >> 12) as usize];
+        let tile = unsafe { self.store.tiles.get_unchecked_mut((current_idx >> 12) as usize) };
         let slots = &mut tile.slots;
-        let steps = slots[center as usize].steps + 1;
+        let steps = unsafe { slots.get_unchecked(center as usize) }.steps + 1;
         for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+            let is_blk = (blocked_dirs & (1u8 << i)) != 0;
+            if !S::RECORDS_BLOCKED && is_blk {
+                continue;
+            }
             let pos = (center + OFFSETS[i]) as usize;
-            let slot = &mut slots[pos];
+            debug_assert!(pos < TILE_CELLS as usize);
+            let slot = unsafe { slots.get_unchecked_mut(pos) };
             if slot.parent & CLOSED_BIT32 != 0 {
                 continue;
             }
             let x = current.gx + dx;
             let y = current.gy + dy;
-            if blocked_dirs & (1 << i) != 0 {
+            if is_blk {
                 sink.on_blocked(x, y, current.layer);
                 continue;
             }
@@ -2679,7 +2747,6 @@ impl GridSearch {
             return None;
         }
 
-        const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
         let has_st_here = if only_layer_u < 64 {
             (self.st_cells_mask >> only_layer_u) & 1 != 0
         } else {
@@ -2694,15 +2761,14 @@ impl GridSearch {
                 None => return Some((None, true)),
             };
             let current_idx = current_entry.node_idx;
-            if self.store.is_closed(current_idx) {
-                self.open_set.pop();
+            let (is_closed, cgx, cgy, clayer) = self.store.is_closed_and_coords(current_idx);
+            if is_closed {
+                self.open_set.pop_discard();
                 continue;
             }
             if self.iterations >= self.max_iterations {
                 return Some((None, false));
             }
-
-            let (cgx, cgy, clayer) = self.store.coords(current_idx);
             let all_in_node_tile = ((cgx & 63) as u32).wrapping_sub(1) < 62
                 && ((cgy & 63) as u32).wrapping_sub(1) < 62;
             if !all_in_node_tile {
@@ -2727,7 +2793,7 @@ impl GridSearch {
                 }
             };
 
-            self.open_set.pop();
+            self.open_set.pop_discard();
             self.iterations += 1;
 
             let current = GridState::new(cgx, cgy, clayer);
@@ -2758,11 +2824,7 @@ impl GridSearch {
                         let (px, py, _) = self.store.coords(parent_idx);
                         (cgx - px, cgy - py)
                     };
-                    if pdx == 0 && pdy == 0 {
-                        8
-                    } else {
-                        octant_index(pdx.signum(), pdy.signum()) as usize
-                    }
+                    prev_oct_from_delta(pdx, pdy)
                 }
                 None => 8,
             };
@@ -2795,11 +2857,12 @@ impl GridSearch {
             None => return SearchStep::Exhausted,
         };
         let current_idx = current_entry.node_idx;
+        let (is_closed, cgx, cgy, clayer) = self.store.is_closed_and_coords(current_idx);
         // Skip stale duplicate pops BEFORE spending iteration budget so the
         // iteration counter measures real expansions and a stale-only heap
         // drains cleanly to Exhausted instead of falsely reporting IterationCap.
-        if self.store.is_closed(current_idx) {
-            self.open_set.pop();
+        if is_closed {
+            self.open_set.pop_discard();
             sink.on_duplicate_skip();
             return SearchStep::Skipped;
         }
@@ -2808,7 +2871,7 @@ impl GridSearch {
         if self.iterations >= self.max_iterations && !self.extend_budget() {
             return SearchStep::IterationCap;
         }
-        self.open_set.pop();
+        self.open_set.pop_discard();
         self.iterations += 1;
         // Word-parallel 64x64 bidirectional reachability check once at >= 6,000 iters
         // (strictly after the 5,000-iter probe) on larger searches: provably detects
@@ -2845,7 +2908,6 @@ impl GridSearch {
             self.snapshot_at = u32::MAX;
         }
 
-        let (cgx, cgy, clayer) = self.store.coords(current_idx);
         let current = GridState::new(cgx, cgy, clayer);
         let current_key = current.as_key();
         let g = current_entry.g_score;
@@ -2929,19 +2991,21 @@ impl GridSearch {
         // Previous direction (parent -> current) for turn cost calculation.
         // Wave 43: Same-tile parent (~97% of pops) derives (pdx, pdy) directly
         // from node indices without loading `self.store.tiles[parent_tile]`.
-        let prev_direction: Option<(i32, i32)> = cur_parent.map(|parent_idx| {
-            let (pdx, pdy) = if (parent_idx >> 12) == (current_idx >> 12) {
-                (
-                    ((current_idx & 63) as i32) - ((parent_idx & 63) as i32),
-                    (((current_idx >> 6) & 63) as i32) - (((parent_idx >> 6) & 63) as i32),
-                )
-            } else {
-                let (px, py, _) = self.store.coords(parent_idx);
-                (current.gx - px, current.gy - py)
-            };
-            // Normalize to unit direction (vias produce a zero delta)
-            if pdx == 0 && pdy == 0 { (0, 0) } else { (pdx.signum(), pdy.signum()) }
-        });
+        let prev_oct_fast: usize = match cur_parent {
+            Some(parent_idx) => {
+                let (pdx, pdy) = if (parent_idx >> 12) == (current_idx >> 12) {
+                    (
+                        ((current_idx & 63) as i32) - ((parent_idx & 63) as i32),
+                        (((current_idx >> 6) & 63) as i32) - (((parent_idx >> 6) & 63) as i32),
+                    )
+                } else {
+                    let (px, py, _) = self.store.coords(parent_idx);
+                    (current.gx - px, current.gy - py)
+                };
+                prev_oct_from_delta(pdx, pdy)
+            }
+            None => 8,
+        };
 
         let cur_layer_u = current.layer as usize;
         let has_attr_pot = router.attraction_potential > 0;
@@ -3048,11 +3112,7 @@ impl GridSearch {
             };
             let has_valid_layer = cur_layer_u < obstacles.num_layers;
             let has_path_attr = !router.attraction_path.is_empty();
-            const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
-            let prev_oct = match prev_direction {
-                Some((dx, dy)) if dx != 0 || dy != 0 => octant_index(dx, dy) as usize,
-                _ => 8,
-            };
+            let prev_oct = prev_oct_fast;
             let near_bga = self.has_bga && obstacles.is_near_bga_zone(current.gx, current.gy);
             let neck_near_cur = self.neck_zone.active
                 && (current.gx as i64) >= (self.neck_zone.min_x as i64) - 1
@@ -6805,7 +6865,7 @@ mod tests {
             loop {
                 // Compare every pending (f, counter, g, node) before each pop,
                 // including stale entries and nodes still open at the goal.
-                let entries = |q: &QuaternaryHeap| q.data.iter()
+                let entries = |q: &QuaternaryHeap| q.data[..q.live_end].iter()
                     .map(|e| (e.key, e.g_score, e.node_idx)).collect::<Vec<_>>();
                 assert_eq!(entries(&search.open_set), entries(&reference.open_set), "case {case}");
                 let reference_step = reference.step(&router, &obs, &mut reference_sink);
@@ -7898,7 +7958,8 @@ mod tests {
             }
             assert_eq!(got, expected, "mismatch at heap size {}", sz);
             assert_eq!(q.len(), 0);
-            assert_eq!(q.data.len(), HEAP_ROOT);
+            assert_eq!(q.live_end, HEAP_ROOT);
+            assert_eq!(q.data.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
         }
 
         // Drop non-empty heap and verify recycled heap starts empty with 3 dummy slots
@@ -7910,12 +7971,78 @@ mod tests {
         }
         let fresh = QuaternaryHeap::new();
         assert_eq!(fresh.len(), 0);
-        assert_eq!(fresh.data.len(), HEAP_ROOT);
+        assert_eq!(fresh.live_end, HEAP_ROOT);
+        assert_eq!(fresh.data.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
         assert_eq!(fresh.peek(), None);
         for slot in &fresh.data[..HEAP_ROOT] {
             assert_eq!(slot.key, DUMMY_OPEN_ENTRY.key);
             assert_eq!(slot.g_score, DUMMY_OPEN_ENTRY.g_score);
             assert_eq!(slot.node_idx, DUMMY_OPEN_ENTRY.node_idx);
+        }
+    }
+
+    #[test]
+    fn wave70_sentinel_octary_heap_and_luts_exact() {
+        use std::collections::BinaryHeap;
+        // 1. Verify u64::MAX live key (f_score == i32::MAX, counter == u32::MAX)
+        //    never collides with MAX_SENTINEL_ENTRY across all boundary sizes 1..=65.
+        for sz in 1usize..=65 {
+            let mut h = QuaternaryHeap::new();
+            let mut bh = BinaryHeap::new();
+            for i in 0..sz {
+                let e = if i == sz - 1 {
+                    OpenEntry { f_score: i32::MAX, g_score: 999, node_idx: 777, counter: u32::MAX }
+                } else {
+                    OpenEntry { f_score: (i as i32) - 5, g_score: i as i32, node_idx: i as u32, counter: i as u32 }
+                };
+                h.push(e);
+                bh.push(e);
+            }
+            while let Some(exp) = bh.pop() {
+                assert_eq!(h.peek(), Some(exp));
+                if exp.node_idx % 2 == 0 {
+                    assert_eq!(h.pop(), Some(exp));
+                } else {
+                    h.pop_discard();
+                }
+            }
+            assert_eq!(h.len(), 0);
+            assert_eq!(h.peek(), None);
+            assert_eq!(h.pop(), None);
+        }
+
+        // 2. All-u64::MAX live heap + growth past initial 2048 capacity
+        {
+            let mut h = QuaternaryHeap::new();
+            for i in 0..25u32 {
+                h.push(OpenEntry { f_score: i32::MAX, g_score: i as i32, node_idx: i, counter: u32::MAX });
+            }
+            for _ in 0..25 {
+                let e = h.pop().expect("all-u64::MAX live entry must pop");
+                assert_eq!(e.f_score, i32::MAX);
+                assert_eq!(e.counter, u32::MAX);
+            }
+            assert_eq!(h.pop(), None);
+
+            let mut bh = BinaryHeap::new();
+            for i in 0..2_200u32 {
+                let f = ((i.wrapping_mul(2654435761)) as i32) % 10_000;
+                let e = OpenEntry { f_score: f, g_score: i as i32, node_idx: i, counter: i };
+                h.push(e);
+                bh.push(e);
+            }
+            while let Some(exp) = bh.pop() {
+                assert_eq!(h.pop(), Some(exp));
+            }
+            assert_eq!(h.len(), 0);
+        }
+
+        // 3. Verify prev_oct_from_delta / DIR_TO_OCT across unit deltas + i32::MIN/MAX
+        for &dx in &[i32::MIN, -2, -1, 0, 1, 2, i32::MAX] {
+            for &dy in &[i32::MIN, -2, -1, 0, 1, 2, i32::MAX] {
+                let exp = if dx == 0 && dy == 0 { 8 } else { octant_index(dx, dy) as usize };
+                assert_eq!(prev_oct_from_delta(dx, dy), exp, "delta ({dx}, {dy})");
+            }
         }
     }
 
