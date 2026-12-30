@@ -100,7 +100,7 @@ def _edit_reference_node(node: str, res) -> str:
     refs carry it; dropping it would mirror-flip every one). layer / uuid /
     tstamp / hide pass through untouched.
     """
-    at_m = re.search(r'\(at\s+' + AT_NUM + r'\s+' + AT_NUM + r'(?:\s+' + AT_NUM + r')?\)', node)
+    at_m = re.search(r'\(\s*at\s+' + AT_NUM + r'\s+' + AT_NUM + r'(?:\s+' + AT_NUM + r')?\s*\)', node)
     if not at_m:
         return node  # no (at ...): not a label the parser modelled; leave it
     rot = res.file_rotation % 360
@@ -211,8 +211,8 @@ def write_label_output(input_file: str, output_file: str,
     # that happens to carry that string. Reverse order so string indices stay
     # valid after replacements; the spans come from the string-aware block scan
     # (the same #113 hazard as above).
-    for start, end, fp_text, _raw_ref, key in reversed(
-            list(iter_footprint_blocks(content))):
+    replacements = []
+    for start, end, fp_text, _raw_ref, key in iter_footprint_blocks(content):
         res = by_ref.get(key)
         if res is None:
             continue
@@ -235,9 +235,18 @@ def write_label_output(input_file: str, output_file: str,
         new_node = _edit_reference_node(node, res)
         if new_node == node:
             continue
-        fp_text = fp_text[:ref_m.start()] + new_node + fp_text[node_end:]
-        content = content[:start] + fp_text + content[end:]
+        replacements.append((start + ref_m.start(), start + node_end, new_node))
         modified_count += 1
+
+    if replacements:
+        pieces = []
+        pos = 0
+        for r_start, r_end, r_text in replacements:
+            pieces.append(content[pos:r_start])
+            pieces.append(r_text)
+            pos = r_end
+        pieces.append(content[pos:])
+        content = ''.join(pieces)
 
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write(content)

@@ -119,7 +119,7 @@ class LabelsOptionsPanel(wx.Panel):
             "How far beyond the part's courtyard a label may be pushed.")
         self.label_include_hidden = wx.CheckBox(self, label="Include hidden labels")
         self.label_include_hidden.SetToolTip(
-            "Also place (and un-hide) labels that are currently hidden.")
+            "Also tidy hidden labels (they stay hidden; only their pose/size is updated).")
         self.label_skip_locked = wx.CheckBox(self, label="Skip locked parts")
         self.label_skip_locked.SetToolTip(
             "Leave the labels of KiCad-locked footprints untouched.")
@@ -1317,9 +1317,13 @@ class PlacementTab(wx.Panel):
                 pcb_data = build_pcb_data_from_board(board)
             else:
                 pcb_data = self.pcb_data  # headless tests
+            _last_prog = [0.0]
+
             def progress(current, total, label=""):
-                wx.CallAfter(self._update_progress, current, total, label)
-                time.sleep(0.01)  # let the main thread paint
+                now = time.monotonic()
+                if current == 0 or current >= total or (now - _last_prog[0]) >= 0.065:
+                    _last_prog[0] = now
+                    wx.CallAfter(self._update_progress, current, total, label)
             result = beautify_labels(
                 pcb_data, self.board_filename,
                 LabelConfig(**config),

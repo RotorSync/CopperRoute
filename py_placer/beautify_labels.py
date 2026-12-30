@@ -1,14 +1,15 @@
 """
-Beautify reference-designator silkscreen (#481).
+Beautify reference-designator silkscreen (#481, Wave 51 pro-PCB overhaul).
 
 Usage:
   python beautify_labels.py input.kicad_pcb [output.kicad_pcb] [options]
 
-Places every visible Reference label at a uniform font size and orientation,
-near its own part, avoiding pads, drill holes, other labels, and the board
-edge. Copper is byte-for-byte untouched -- only the Reference text sub-nodes
-are edited. A label that cannot be placed legally is left exactly as it was
-and reported with a reason.
+Places every visible silkscreen Reference label at a uniform font size and
+orientation, near its own part, avoiding pads, drill holes, exposed vias,
+other labels, visible Value / board silk text, drawn silkscreen graphics,
+and the board edge. Copper is byte-for-byte untouched -- only the Reference
+text sub-nodes are edited. A label that cannot be placed legally is left
+exactly as it was and reported with a reason.
 
 See placement/labels.py for the obstacle model and degradation ladder.
 """
@@ -74,7 +75,7 @@ Exit codes:
                              "(default: 0.2)")
     parser.add_argument("--silk-pad-clearance", type=float, default=0.15,
                         help="Min gap from label ink to pad copper / drill "
-                             "holes in mm (default: 0.15)")
+                             "holes / exposed vias in mm (default: 0.15)")
     parser.add_argument("--label-clearance", type=float, default=0.15,
                         help="Min gap between two labels in mm (default: 0.15)")
     parser.add_argument("--board-edge-clearance", type=float, default=None,
@@ -84,6 +85,20 @@ Exit codes:
     parser.add_argument("--include-hidden", action="store_true",
                         help="Also place hidden labels (they stay hidden; "
                              "only their pose/size is tidied)")
+    parser.add_argument("--include-non-silk", action="store_true",
+                        help="Also place Reference labels on non-silkscreen "
+                             "layers such as F.Fab/B.Fab (off by default)")
+    parser.add_argument("--no-avoid-vias", action="store_true",
+                        help="Ignore via locations when placing labels")
+    parser.add_argument("--avoid-tented-vias", action="store_true",
+                        help="Treat tented vias as hard obstacles (default: soft penalty)")
+    parser.add_argument("--no-avoid-silk-graphics", action="store_true",
+                        help="Skip checking footprint/board silkscreen graphics "
+                             "and visible Value text")
+    parser.add_argument("--no-align-banks", action="store_true",
+                        help="Disable passive row/column baseline alignment")
+    parser.add_argument("--ignore-project-floors", action="store_true",
+                        help="Ignore .kicad_pro min_text_height / min_text_thickness")
     parser.add_argument("--skip-locked", action="store_true",
                         help="Leave locked footprints' labels untouched "
                              "(off by default: a footprint lock pins the "
@@ -142,10 +157,20 @@ Exit codes:
         include_hidden=args.include_hidden,
         skip_locked=args.skip_locked,
         refs=args.refs,
+        silk_layers_only=not args.include_non_silk,
+        avoid_vias=not args.no_avoid_vias,
+        avoid_tented_vias=args.avoid_tented_vias,
+        avoid_silk_graphics=not args.no_avoid_silk_graphics,
+        align_passive_banks=not args.no_align_banks,
+        respect_project_floors=not args.ignore_project_floors,
     )
 
     summary = {'labels_total': 0}
-    out = beautify_labels(pcb_data, args.input_file, config)
+    try:
+        out = beautify_labels(pcb_data, args.input_file, config)
+    except ValueError as e:
+        print(f"ERROR: invalid label configuration: {e}", file=sys.stderr)
+        return 2
     results = out['results']
     summary.update(out['summary'])
 
@@ -168,12 +193,15 @@ Exit codes:
         for res in unplaced:
             print(f"  {res.reference}: {res.reason}")
 
-    # #1202: v1 models no silkscreen graphics (placement/labels.py), so a
-    # label may land on a neighbour's drawn silk. Say so where the count is
-    # read, not only in a module docstring.
-    print("silk graphics not checked: a label may overlap a neighbour's drawn "
-          "silk -- grade with KiCad's silk_overlap")
-    summary['silk_graphics_checked'] = False
+    if not summary.get('silk_graphics_checked'):
+        print("silk graphics not checked: a label may overlap a neighbour's drawn "
+              "silk -- grade with KiCad's silk_overlap")
+    else:
+        print(
+            f"silk graphics checked: {summary.get('audit_new_label_overlaps', 0)} new label overlap(s), "
+            f"{summary.get('audit_silk_graphic_overlaps', 0)} label(s) touching drawn silk, "
+            f"{summary.get('passive_banks_aligned', 0)} passive bank(s) aligned"
+        )
 
     if args.report_json:
         from dataclasses import asdict
@@ -184,9 +212,6 @@ Exit codes:
 
     print('JSON_SUMMARY: ' + json.dumps(summary, sort_keys=True, default=str),
           flush=True)
-    # Documented in the epilog: 4 = completed but >= 1 label unplaceable, so
-    # a caller can tell "tidy board" from "tidy board with leftovers" without
-    # parsing the summary.
     return 4 if unplaced else 0
 
 

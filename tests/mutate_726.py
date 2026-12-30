@@ -262,8 +262,8 @@ ROWS = [
      (T_AT,), 'KILLED'),
 
     ('the-label-editor-reads-no-exponent-again', 'w',
-     "    at_m = re.search(r'\\(at\\s+' + AT_NUM + r'\\s+' + AT_NUM + r'(?:\\s+' + AT_NUM + r')?\\)', node)",
-     "    at_m = re.search(r'\\(at\\s+[\\d.-]+\\s+[\\d.-]+(?:\\s+[\\d.-]+)?\\)', node)",
+     "    at_m = re.search(r'\\(\\s*at\\s+' + AT_NUM + r'\\s+' + AT_NUM + r'(?:\\s+' + AT_NUM + r')?\\s*\\)', node)",
+     "    at_m = re.search(r'\\(\\s*at\\s+[\\d.-]+\\s+[\\d.-]+(?:\\s+[\\d.-]+)?\\s*\\)', node)",
      (T_AT,), 'KILLED'),
 
     # Numbers spelled without an exponent: `1e-05`, which the writer's `:.6g`

@@ -135,10 +135,21 @@ def main():
                            encoding='utf-8', errors='replace')
         log = r.stdout + r.stderr
         summ = next((l for l in log.splitlines() if l.startswith('JSON_SUMMARY:')), '')
-        check('beautify_labels says silk graphics are not checked',
-              'silk graphics not checked' in log and summ
-              and json.loads(summ.split(':', 1)[1]).get('silk_graphics_checked') is False,
+        check('beautify_labels checks silk graphics by default',
+              'silk graphics checked' in log and summ
+              and json.loads(summ.split(':', 1)[1]).get('silk_graphics_checked') is True,
               log[-300:])
+        r_no_sg = subprocess.run([sys.executable, '-X', 'utf8', 'py_placer/beautify_labels.py',
+                                  ro, os.path.join(tmp, 'ro_lab_nosg.kicad_pcb'),
+                                  '--no-avoid-silk-graphics'],
+                                 cwd=ROOT, capture_output=True, text=True,
+                                 encoding='utf-8', errors='replace')
+        log_nosg = r_no_sg.stdout + r_no_sg.stderr
+        summ_nosg = next((l for l in log_nosg.splitlines() if l.startswith('JSON_SUMMARY:')), '')
+        check('beautify_labels --no-avoid-silk-graphics discloses unchecked silk',
+              'silk graphics not checked' in log_nosg and summ_nosg
+              and json.loads(summ_nosg.split(':', 1)[1]).get('silk_graphics_checked') is False,
+              log_nosg[-300:])
         check('no "Override with --allow-routed" from a tool that overrides',
               'Override with --allow-routed' not in log
               and 'proceeding with the copper left as it is' in log)

@@ -831,3 +831,260 @@ def warn_missing_courtyards(refs, label: str = 'placement',
     print(f"  WARNING [{label}]: {len(refs)} footprint(s) have no courtyard "
           f"(F/B.CrtYd) and fall back to their pad bounding box, which carries "
           f"no courtyard margin: {shown}")
+
+
+_SILK_PRIM_CACHE: Dict[tuple, dict] = {}
+_GR_ELEMENT_GAP = r'(?:(?!\(gr_|\(footprint\b|\(segment\b|\(via\b|\(zone\b|\(layers?\b)[\s\S])*?'
+_STROKE_W_RE = re.compile(r'\((?:stroke\s+\(width|width)\s+' + _NUM + r'\)')
+_FILL_YES_RE = re.compile(r'\(fill\s+(?:solid|yes)\)')
+_QUOTED_STR_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_HIDE_YES_RE = re.compile(r'\(hide\s+yes\)|(?<![A-Za-z0-9_(-])hide(?=[\s)])')
+_TEXT_AT_RE = re.compile(r'\(\s*at\s+' + _NUM + r'\s+' + _NUM + r'(?:\s+' + _NUM + r')?(?:\s+unlocked)?\s*\)')
+_FONT_SIZE_RE = re.compile(r'\(size\s+' + _NUM + r'\s+' + _NUM + r'\)')
+_FONT_THICK_RE = re.compile(r'\(thickness\s+' + _NUM + r'\)')
+_JUSTIFY_RE = re.compile(r'\(justify\s+([^)]*)\)')
+
+
+def _parse_stroke_half_w(elem_text: str) -> float:
+    m = _STROKE_W_RE.search(elem_text)
+    if m:
+        try:
+            return max(0.0, float(m.group(1)) * 0.5)
+        except ValueError:
+            pass
+    return 0.06  # KiCad default 0.12 mm silk stroke -> 0.06 mm half-width
+
+
+def _extract_silk_prims_from_text(text: str, prefix: str, gap_re: str) -> Dict[str, list]:
+    """Extract F/B.SilkS graphic primitives from a footprint block (`fp_`) or
+    board-level text (`gr_`).
+
+    Returns `{F: [...], B: [...]}` where each primitive tuple is one of:
+      (seg, x1, y1, x2, y2, half_w, is_marker)
+      (circle, cx, cy, r, half_w, filled, is_marker)
+      (rect, x0, y0, x1, y1, half_w, is_marker)
+    """
+    prims: Dict[str, list] = {}
+
+    def add(side, item):
+        prims.setdefault(side, []).append(item)
+
+    # lines and rects
+    for m in re.finditer(
+            r'\(' + prefix + r'(line|rect)\s+\(start\s+' + _NUM + r'\s+' + _NUM + r'\)\s+'
+            r'\(end\s+' + _NUM + r'\s+' + _NUM + r'\)' + gap_re
+            + _SILK_LAYER, text, re.DOTALL):
+        kind = m.group(1)
+        x1, y1, x2, y2 = (float(m.group(i)) for i in range(2, 6))
+        side = m.group(6)
+        end_idx = find_matching_paren(text, m.start())
+        blk = text[m.start():end_idx]
+        hw = _parse_stroke_half_w(blk)
+        if kind == 'line':
+            length = math.hypot(x2 - x1, y2 - y1)
+            # Short thick bars (e.g. diode cathode bar / pin-1 tick) get marker weight
+            is_marker = (0.0 < length <= 1.2 and hw >= 0.08)
+            add(side, ('seg', x1, y1, x2, y2, hw, is_marker))
+        else:
+            rx0, rx1 = (x1, x2) if x1 <= x2 else (x2, x1)
+            ry0, ry1 = (y1, y2) if y1 <= y2 else (y2, y1)
+            filled = bool(_FILL_YES_RE.search(blk))
+            diag = math.hypot(rx1 - rx0, ry1 - ry0)
+            is_marker = filled and diag <= 1.4
+            if filled:
+                add(side, ('rect', rx0, ry0, rx1, ry1, hw, is_marker))
+            else:
+                add(side, ('seg', rx0, ry0, rx1, ry0, hw, False))
+                add(side, ('seg', rx1, ry0, rx1, ry1, hw, False))
+                add(side, ('seg', rx1, ry1, rx0, ry1, hw, False))
+                add(side, ('seg', rx0, ry1, rx0, ry0, hw, False))
+
+    # arcs
+    for m in re.finditer(
+            r'\(' + prefix + r'arc\s+\(start\s+' + _NUM + r'\s+' + _NUM + r'\)\s+'
+            r'\(mid\s+' + _NUM + r'\s+' + _NUM + r'\)\s+'
+            r'\(end\s+' + _NUM + r'\s+' + _NUM + r'\)' + gap_re
+            + _SILK_LAYER, text, re.DOTALL):
+        sx, sy, mx, my, ex, ey = (float(m.group(i)) for i in range(1, 7))
+        side = m.group(7)
+        end_idx = find_matching_paren(text, m.start())
+        blk = text[m.start():end_idx]
+        hw = _parse_stroke_half_w(blk)
+        full_arc = _full_circle_arc(sx, sy, mx, my, ex, ey)
+        if full_arc is not None:
+            (cx, cy), r = full_arc
+            is_marker = (r <= 0.65)
+            add(side, ('circle', cx, cy, r, hw, False, is_marker))
+        else:
+            for (ax, ay), (bx, by) in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
+                add(side, ('seg', ax, ay, bx, by, hw, False))
+
+    # circles
+    for m in re.finditer(
+            r'\(' + prefix + r'circle\s+\(center\s+' + _NUM + r'\s+' + _NUM + r'\)\s+'
+            r'\(end\s+' + _NUM + r'\s+' + _NUM + r'\)' + gap_re
+            + _SILK_LAYER, text, re.DOTALL):
+        cx, cy, ex, ey = (float(m.group(i)) for i in range(1, 5))
+        side = m.group(5)
+        r = math.hypot(ex - cx, ey - cy)
+        end_idx = find_matching_paren(text, m.start())
+        blk = text[m.start():end_idx]
+        hw = _parse_stroke_half_w(blk)
+        filled = bool(_FILL_YES_RE.search(blk))
+        is_marker = (r <= 0.65)
+        add(side, ('circle', cx, cy, r, hw, filled, is_marker))
+
+    # polygons
+    for pm in re.finditer(r'\(' + prefix + r'poly\b', text):
+        end_idx = find_matching_paren(text, pm.start())
+        blk = text[pm.start():end_idx]
+        lm = re.search(_SILK_LAYER, blk)
+        if not lm:
+            continue
+        side = lm.group(1)
+        pts = [(float(xm.group(1)), float(xm.group(2)))
+               for xm in re.finditer(r'\(xy\s+' + _NUM + r'\s+' + _NUM + r'\)', blk)]
+        if not pts:
+            continue
+        hw = _parse_stroke_half_w(blk)
+        filled = bool(_FILL_YES_RE.search(blk))
+        x0, y0, x1, y1 = _bbox(pts)
+        diag = math.hypot(x1 - x0, y1 - y0)
+        is_marker = (diag <= 1.5)
+        if filled or len(pts) < 2 or diag <= 1.5:
+            add(side, ('rect', x0, y0, x1, y1, hw, is_marker))
+        else:
+            for idx in range(len(pts)):
+                a = pts[idx]
+                b = pts[(idx + 1) % len(pts)]
+                add(side, ('seg', a[0], a[1], b[0], b[1], hw, False))
+
+    return prims
+
+
+def _parse_silk_text_node(node: str, text_val: str):
+    """Parse a visible silkscreen text node; returns None if hidden or non-silk."""
+    lm = re.search(_SILK_LAYER, node)
+    if not lm:
+        return None
+    if not text_val or not text_val.strip():
+        return None
+    # Strip quoted strings before scanning tokens so literal text like
+    # "do not hide me" or "(at 0 0)" cannot fool attribute regexes.
+    unquoted = _QUOTED_STR_RE.sub('""', node)
+    unquoted_no_hide_no = re.sub(r'\(hide\s+no\)', '', unquoted)
+    if _HIDE_YES_RE.search(unquoted_no_hide_no):
+        return None
+    am = _TEXT_AT_RE.search(unquoted)
+    if not am:
+        return None
+    x = float(am.group(1))
+    y = float(am.group(2))
+    rot = float(am.group(3)) if am.group(3) else 0.0
+    sm = _FONT_SIZE_RE.search(unquoted)
+    size_h = float(sm.group(1)) if sm else 1.0
+    size_w = float(sm.group(2)) if sm else 1.0
+    tm = _FONT_THICK_RE.search(unquoted)
+    thick = float(tm.group(1)) if tm else 0.15
+    jm = _JUSTIFY_RE.search(unquoted)
+    just = jm.group(1).strip() if jm else ''
+    return (lm.group(1), x, y, rot % 360.0, text_val, size_h, size_w, thick, just)
+
+
+def _extract_fp_other_silk_texts(fp_text: str) -> list:
+    """Extract visible non-Reference silkscreen text nodes inside a footprint."""
+    out = []
+    if '.SilkS"' not in fp_text:
+        return out
+    # KiCad 8+ (property "Name" "Val" ...)
+    for m in re.finditer(r'\(property\s+"([^"]+)"\s+"((?:[^"\\]|\\.)*)"', fp_text):
+        prop_name = m.group(1)
+        if prop_name == 'Reference':
+            continue
+        node = fp_text[m.start():find_matching_paren(fp_text, m.start())]
+        val = m.group(2).replace('\\n', '\n').replace('\\"', '"')
+        parsed = _parse_silk_text_node(node, val)
+        if parsed is not None:
+            out.append(parsed)
+    # KiCad 6/7 (fp_text value|user "Val" ...)
+    for m in re.finditer(r'\(fp_text\s+(value|user)\s+"((?:[^"\\]|\\.)*)"', fp_text):
+        node = fp_text[m.start():find_matching_paren(fp_text, m.start())]
+        val = m.group(2).replace('\\n', '\n').replace('\\"', '"')
+        parsed = _parse_silk_text_node(node, val)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
+def extract_silk_primitives(pcb_file: str) -> Dict:
+    """Parse per-footprint and board-level F/B.SilkS drawn graphics and visible
+    non-Reference silkscreen text for the silkscreen organizer (Wave 51).
+
+    Cached per file version key. Returns:
+      {
+        'fp_silk': {ref: {'F': [...], 'B': [...]}},
+        'fp_texts': {ref: [(side, lx, ly, rot, text, sh, sw, th, just), ...]},
+        'board_silk': {'F': [...], 'B': [...]},
+        'board_texts': {'F': [(wx, wy, rot, text, sh, sw, th, just), ...], 'B': [...]},
+      }
+    """
+    vkey = _file_version_key(pcb_file)
+    if vkey is not None and vkey in _SILK_PRIM_CACHE:
+        return _SILK_PRIM_CACHE[vkey]
+
+    with open(pcb_file, 'r', encoding='utf-8') as f:
+        raw = strip_bare_shape_locks(upgrade_legacy_arcs(f.read()))
+
+    fp_silk: Dict[str, Dict[str, list]] = {}
+    fp_texts: Dict[str, list] = {}
+    fp_spans = []
+    for start, end, fp_text, _raw_ref, key in iter_footprint_blocks(raw):
+        fp_spans.append((start, end))
+        if '.SilkS"' not in fp_text:
+            continue
+        prims = _extract_silk_prims_from_text(fp_text, 'fp_', _FP_ELEMENT_GAP)
+        if prims:
+            fp_silk[key] = prims
+        texts = _extract_fp_other_silk_texts(fp_text)
+        if texts:
+            fp_texts[key] = texts
+
+    # Strip footprint blocks once to scan top-level board gr_* silk cleanly
+    if fp_spans:
+        parts = []
+        pos = 0
+        for s, e in fp_spans:
+            parts.append(raw[pos:s])
+            pos = e
+        parts.append(raw[pos:])
+        board_only = ''.join(parts)
+    else:
+        board_only = raw
+
+    board_silk: Dict[str, list] = {'F': [], 'B': []}
+    board_texts: Dict[str, list] = {'F': [], 'B': []}
+    if '.SilkS"' in board_only:
+        bs = _extract_silk_prims_from_text(board_only, 'gr_', _GR_ELEMENT_GAP)
+        for side in ('F', 'B'):
+            if side in bs:
+                board_silk[side] = bs[side]
+        for m in re.finditer(r'\(gr_text\s+"((?:[^"\\]|\\.)*)"', board_only):
+            node = board_only[m.start():find_matching_paren(board_only, m.start())]
+            val = m.group(1).replace('\\n', '\n').replace('\\"', '"')
+            parsed = _parse_silk_text_node(node, val)
+            if parsed is not None:
+                side = parsed[0]
+                board_texts[side].append(parsed[1:])
+
+    # Freeze nested lists to tuples so cached entries cannot be mutated by callers
+    out = {
+        'fp_silk': {r: {s: tuple(v) for s, v in d.items()} for r, d in fp_silk.items()},
+        'fp_texts': {r: tuple(v) for r, v in fp_texts.items()},
+        'board_silk': {s: tuple(v) for s, v in board_silk.items()},
+        'board_texts': {s: tuple(v) for s, v in board_texts.items()},
+    }
+    if vkey is not None:
+        if len(_SILK_PRIM_CACHE) > 16:
+            _SILK_PRIM_CACHE.clear()
+        _SILK_PRIM_CACHE[vkey] = out
+    return out
