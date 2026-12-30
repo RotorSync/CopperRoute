@@ -7533,6 +7533,22 @@ fn chip_active_pads_rs(
     Ok(Some(active))
 }
 
+extern "C" {
+    fn mi_collect(force: bool);
+}
+
+/// Best-effort calling-thread cleanup: releases this thread's Rust TLS span
+/// arenas and A* scratch pools and invokes `mi_collect(true)` on the calling
+/// thread's mimalloc heap (GitHub #42/#45).
+#[pyfunction]
+fn clear_thread_local_caches() {
+    obstacle_map::clear_obstacle_tls_caches();
+    router::clear_router_tls_caches();
+    unsafe {
+        mi_collect(true);
+    }
+}
+
 #[pymodule]
 fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -7625,6 +7641,7 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles, m)?)?;
     m.add_function(wrap_pyfunction!(identify_blocking_obstacles_split_rs, m)?)?;
     m.add_function(wrap_pyfunction!(pack_blocking_copper_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(clear_thread_local_caches, m)?)?;
     m.add_function(wrap_pyfunction!(lane_search::lane_search, m)?)?;
     m.add_function(wrap_pyfunction!(pair_search::pair_search, m)?)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::capsule_spans, m)?)?;
@@ -7917,5 +7934,25 @@ mod tests {
         assert!(py_max_f64_nan(0.0, f64::NAN).is_nan());
         assert!(py_max_f64_nan(f64::NAN, 0.0).is_nan());
         assert_eq!(py_max_f64_nan(0.0, 0.5), 0.5);
+    }
+
+    #[test]
+    fn wave67_clear_tls_caches_and_mi_collect() {
+        // Populate router heap pool + obstacle map TLS arena, clear twice, verify reuse.
+        {
+            let mut h = router::QuaternaryHeap::new();
+            h.push(types::OpenEntry { f_score: 10, g_score: 5, counter: 0, node_idx: 0 });
+            let _ = h.pop();
+            let mut m = obstacle_map::GridObstacleMap::new(2);
+            m.add_blocked_via(1, 2);
+            assert!(m.is_via_blocked(1, 2));
+        }
+        clear_thread_local_caches();
+        clear_thread_local_caches();
+        let mut h2 = router::QuaternaryHeap::new();
+        h2.push(types::OpenEntry { f_score: 42, g_score: 7, counter: 1, node_idx: 1 });
+        let top = h2.pop().expect("heap pop after clear");
+        assert_eq!(top.f_score, 42);
+        assert_eq!(top.g_score, 7);
     }
 }

@@ -2417,6 +2417,12 @@ _FMP_OUTSIDE_CACHE = (None, 0, False)  # (content, mode: 0=none/1=ascii/2=utf32l
 _FMP_UTF32_MAX_CHARS = 16_000_000
 
 
+def clear_fmp_cache() -> None:
+    """Release the cached whole-file buffer in find_matching_paren (GitHub #42/#45)."""
+    global _FMP_OUTSIDE_CACHE
+    _FMP_OUTSIDE_CACHE = (None, 0, False)
+
+
 def find_matching_paren(content: str, open_idx: int) -> int:
     """Return the index just past the ``)`` matching the ``(`` at ``open_idx``.
 

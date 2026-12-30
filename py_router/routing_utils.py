@@ -517,6 +517,19 @@ _SQUARE_OFFSETS_CACHE: Dict[int, "np.ndarray"] = {}
 _CIRCLE_OFFSETS_CACHE: Dict[Tuple[int, float], "np.ndarray"] = {}
 
 
+def clear_raster_caches() -> None:
+    """Clear module-level segment/pad rasterization caches (GitHub #42/#45)."""
+    global _SEG_SPAN_ROWS, _SEG_CAPSULE_ROWS, _PAD_OFFSETS_ROWS
+    _SEG_SPAN_CACHE.clear()
+    _SEG_SPAN_ROWS = 0
+    _SEG_CAPSULE_CACHE.clear()
+    _SEG_CAPSULE_ROWS = 0
+    _PAD_OFFSETS_CACHE.clear()
+    _PAD_OFFSETS_ROWS = 0
+    _CIRCLE_OFFSETS_CACHE.clear()
+    _SQUARE_OFFSETS_CACHE.clear()
+
+
 # Tie epsilon for every grid keep-out boundary (mm). A cell centre whose
 # distance to the blocking geometry is within this of the threshold is treated
 # as OPEN. Shared by the capsule (here), the polygon rasterizer's consumers and

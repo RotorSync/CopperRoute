@@ -1001,6 +1001,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
 # window attributes -- plus config, net and arguments, and hands back a clone
 # of the stored map, so callers may mutate the result (corridor ghosts do).
 # KRT_TAP_MAP_CACHE sets the number of maps kept (0 disables the memo).
+_TAP_MAP_CACHE_ENV_SET = 'KRT_TAP_MAP_CACHE' in os.environ
 _TAP_MAP_CACHE_SIZE = int(os.environ.get('KRT_TAP_MAP_CACHE', '96'))
 
 
@@ -1305,14 +1306,29 @@ def _memo_window_build(parent: PCBData, builder, wkey, local: PCBData, config,
            tuple(sorted(kwargs.items())), paste, resolve_hole_clearance(local, config),
            defaults.NPTH_TO_TRACK_CLEARANCE, defaults.DIAGONAL_MARGIN,
            _nk_k, _pw_k, _zs_k)
+    _eff_tap_cap = _TAP_MAP_CACHE_SIZE
+    if not _TAP_MAP_CACHE_ENV_SET:
+        _pbb_tc = getattr(getattr(parent, 'board_info', None), 'board_bounds', None)
+        if _pbb_tc and len(_pbb_tc) >= 4:
+            try:
+                _area_tc = abs(float(_pbb_tc[2]) - float(_pbb_tc[0])) * abs(float(_pbb_tc[3]) - float(_pbb_tc[1]))
+                if math.isfinite(_area_tc) and _area_tc > 20_000.0:
+                    _eff_tap_cap = min(_TAP_MAP_CACHE_SIZE, 24)
+            except (TypeError, ValueError):
+                pass
     hit = cache.get(key)
     if hit is not None:
         cache.move_to_end(key)
+        while len(cache) > _eff_tap_cap:
+            cache.popitem(last=False)
         return hit[0].clone()
+    if _write_cache and _eff_tap_cap > 0:
+        while len(cache) >= _eff_tap_cap:
+            cache.popitem(last=False)
     m = builder(local, config, net_id, *args, **kwargs)
-    if _write_cache:
+    if _write_cache and _eff_tap_cap > 0:
         cache[key] = (m.clone(), wkey[1])
-        if len(cache) > _TAP_MAP_CACHE_SIZE:
+        while len(cache) > _eff_tap_cap:
             cache.popitem(last=False)
     return m
 
@@ -1449,22 +1465,54 @@ class SharedViaMaps:
             self.resync()
         self._tick += 1
         key = self._key(config, same_net_pad_clearance)
+        eff_max = self._effective_max_maps(config)
         entry = self._maps.get(key)
         if entry is not None:
             entry[3] = self._tick
-            return entry[2]
+            m_hit = entry[2]
+            if eff_max <= 0:
+                self._maps.clear()
+            else:
+                while len(self._maps) > eff_max:
+                    lru = min((k for k in self._maps if k != key), key=lambda k: self._maps[k][3])
+                    del self._maps[lru]
+            return m_hit
         n = self._use_counts.get(key, 0) + 1
         self._use_counts[key] = n
         if n < self._REUSE_THRESHOLD:
             return None
-        if len(self._maps) >= self._MAX_MAPS:
-            lru = min(self._maps, key=lambda k: self._maps[k][3])
-            del self._maps[lru]
+        if eff_max <= 0:
+            self._maps.clear()
+        else:
+            while len(self._maps) >= eff_max:
+                lru = min(self._maps, key=lambda k: self._maps[k][3])
+                del self._maps[lru]
         m = build_via_obstacle_map(self.pcb_data, config, self.exclude_net_id,
                                    verbose=False,
                                    same_net_pad_clearance=same_net_pad_clearance)
-        self._maps[key] = [config, same_net_pad_clearance, m, self._tick]
+        if eff_max > 0:
+            self._maps[key] = [config, same_net_pad_clearance, m, self._tick]
         return m
+
+    def _effective_max_maps(self, config: GridRouteConfig) -> int:
+        """Cap whole-board SharedViaMaps to 2 on >2M-cell grids (GitHub #45)."""
+        bb = getattr(getattr(self.pcb_data, 'board_info', None), 'board_bounds', None)
+        if bb and len(bb) >= 4:
+            try:
+                gs = float(getattr(config, 'grid_step', 0.1) or 0.1)
+                dx = abs(float(bb[2]) - float(bb[0]))
+                dy = abs(float(bb[3]) - float(bb[1]))
+                if gs > 0.0 and math.isfinite(gs) and math.isfinite(dx) and math.isfinite(dy):
+                    if (dx / gs) * (dy / gs) > 2_000_000.0:
+                        return min(self._MAX_MAPS, 2)
+            except (TypeError, ValueError):
+                pass
+        return self._MAX_MAPS
+
+    def clear(self) -> None:
+        """Explicitly release all cached whole-board via obstacle maps."""
+        self._maps.clear()
+        self._use_counts.clear()
 
     def resync(self):
         """Record the current pcb_data copper counts as the notified state."""

@@ -3010,6 +3010,7 @@ def oracle_reconnect(board_file: str, net_names, config,
             _obs_key = (net_id, len(pcb_data.segments), len(pcb_data.vias))
             base_obstacles = _obs_memo.get(_obs_key)
             if base_obstacles is None:
+                rung_obstacles = None
                 _obs_memo.clear()   # keep exactly one map alive
                 base_obstacles, _ = build_base_obstacles(
                     exclude_net_ids={net_id},
@@ -3386,6 +3387,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     replace(_pw_cfg, via_size=vs, via_drill=vd)
                 rung_obstacles = base_obstacles
                 if vs != config.via_size:
+                    rung_obstacles = None
                     rung_obstacles, _ = build_base_obstacles(
                         exclude_net_ids={net_id},
                         routing_layers=routing_layers,
@@ -3407,6 +3409,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     pcb_data=pcb_data,
                     net_id=net_id,
                     candidate_track_width=rung_cfg.track_width)
+                rung_obstacles = None
                 if result:
                     used_via_size, used_via_drill = vs, vd
                     break

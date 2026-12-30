@@ -297,6 +297,8 @@ _PAD_CELLS_CACHE_BYTES = 0
 _PAD_CELLS_CACHE_BYTE_CAP = 64 * 1024 * 1024
 _PAD_SPANS_CACHE: Dict[tuple, "np.ndarray"] = {}
 _PAD_SPANS_CACHE_CAP = 32768
+_PAD_SPANS_CACHE_BYTES = 0
+_PAD_SPANS_CACHE_BYTE_CAP = 64 * 1024 * 1024
 
 
 def _pad_blocked_cells_cached(gx, gy, half_width, half_height, margin,
@@ -333,6 +335,7 @@ def _pad_blocked_spans_rel_cached(half_width, half_height, margin,
                                   off_x, off_y, rotation_deg):
     """Cached `(M, 3)` int32 relative vertical spans `(dx, dy_lo, dy_hi)` for
     `pad_blocked_cells_array(0, 0, ...)`, bit-identical under integer `(gx, gy)` shift."""
+    global _PAD_SPANS_CACHE_BYTES
     if corner_buffer is None:
         corner_buffer = grid_step / 2
     off_x = round(off_x, 9)
@@ -381,10 +384,43 @@ def _pad_blocked_spans_rel_cached(half_width, half_height, margin,
             corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
         sp = _rust_points_to_vertical_spans(rel)
     sp.setflags(write=False)
-    if len(_PAD_SPANS_CACHE) >= _PAD_SPANS_CACHE_CAP:
-        _PAD_SPANS_CACHE.clear()
-    _PAD_SPANS_CACHE[key] = sp
+    _nb_sp = int(getattr(sp, 'nbytes', 0))
+    if not _PAD_SPANS_CACHE:
+        _PAD_SPANS_CACHE_BYTES = 0
+    if _nb_sp <= _PAD_SPANS_CACHE_BYTE_CAP:
+        if key not in _PAD_SPANS_CACHE:
+            if (len(_PAD_SPANS_CACHE) >= _PAD_SPANS_CACHE_CAP
+                    or _PAD_SPANS_CACHE_BYTES + _nb_sp > _PAD_SPANS_CACHE_BYTE_CAP):
+                _PAD_SPANS_CACHE.clear()
+                _PAD_SPANS_CACHE_BYTES = 0
+            _PAD_SPANS_CACHE[key] = sp
+            _PAD_SPANS_CACHE_BYTES += _nb_sp
     return sp
+
+
+def clear_obstacle_map_caches(*, clear_templates: bool = True, clear_pad_caches: bool = False) -> None:
+    """Clear module-level obstacle_map template and raster caches (GitHub #42/#45, Codex M6)."""
+    global _PAD_CELLS_CACHE_BYTES, _PAD_SPANS_CACHE_BYTES, _POLY_RASTER_BYTES
+    global _POLY_PAD_CELLS_BYTES, _POLY_TRACK_MORE_BYTES, _INTERIOR_RUNS_ROWS
+    if clear_templates:
+        _BASE_MAP_TEMPLATE_CACHE.clear()
+        _BASE_MAP_WINDOW_TEMPLATE_CACHE.clear()
+        _EDGE_KEEPOUT_CACHE.clear()
+        _BASE_MAP_SEEN_KEYS.clear()
+        _BASE_MAP_CHEAP_SEEN.clear()
+    if clear_pad_caches:
+        _PAD_CELLS_CACHE.clear()
+        _PAD_CELLS_CACHE_BYTES = 0
+        _PAD_SPANS_CACHE.clear()
+        _PAD_SPANS_CACHE_BYTES = 0
+        _POLY_RASTER_CACHE.clear()
+        _POLY_RASTER_BYTES = 0
+        _POLY_PAD_CELLS_CACHE.clear()
+        _POLY_PAD_CELLS_BYTES = 0
+        _POLY_TRACK_MORE.clear()
+        _POLY_TRACK_MORE_BYTES = 0
+        _INTERIOR_RUNS.clear()
+        _INTERIOR_RUNS_ROWS = 0
 
 
 def _poly_sig(poly):
@@ -915,7 +951,7 @@ def _build_or_clone_single_net_template(
                     _bcells_tcap = (_dx_tcap / _gs_tcap) * (_dy_tcap / _gs_tcap)
             except (TypeError, ValueError):
                 _bcells_tcap = 0.0
-        cache_cap = 4 if _bcells_tcap > 2_000_000 else _BASE_MAP_TEMPLATE_CACHE_CAP
+        cache_cap = 2 if _bcells_tcap > 2_000_000 else _BASE_MAP_TEMPLATE_CACHE_CAP
     entry = cache.get(tpl_key)
     _diff_nids = ()
     if entry is not None:
@@ -1592,6 +1628,46 @@ def _obstacle_progress_reporter(progress_callback):
 _INC_RESCUE_TPL_CAP = 12
 _INC_RESCUE_PROMOTE_HITS = 3
 _INC_RESCUE_SEEN_CAP = 64
+
+
+def _inc_rescue_tpl_cap(board_cells: float, board_area_mm2: Optional[float] = None) -> int:
+    """Adaptive incremental rescue template cap bounded for large boards (GitHub #42/#45).
+
+    Compact boards (<= 10,000 mm^2, e.g. 35x44mm) have sparse tiled maps even on
+    0.025mm fine escalation rungs (~1-3 MB/template), so keeping the full cap avoids
+    LRU thrashing across rungs while still capping large boards (> 10,000 mm^2, e.g.
+    176x97mm or 250x175mm where each template holds 25-100 MB of dense tiles).
+    """
+    base_cap = max(0, int(_INC_RESCUE_TPL_CAP))
+    try:
+        bc = float(board_cells)
+    except (TypeError, ValueError):
+        return min(base_cap, 2)
+    if not math.isfinite(bc):
+        return min(base_cap, 2)
+    if board_area_mm2 is not None:
+        try:
+            area = float(board_area_mm2)
+        except (TypeError, ValueError):
+            return min(base_cap, 2)
+        if not math.isfinite(area):
+            return min(base_cap, 2)
+        if area > 20_000.0 and bc > 1_500_000.0:
+            return min(base_cap, 2)
+        if area > 10_000.0:
+            if bc > 2_000_000.0:
+                return min(base_cap, 2)
+            if bc > 1_200_000.0:
+                return min(base_cap, 4)
+            return base_cap
+        if bc > 4_000_000.0:
+            return min(base_cap, 6)
+        return base_cap
+    if bc > 2_000_000.0:
+        return min(base_cap, 2)
+    if bc > 1_200_000.0:
+        return min(base_cap, 6)
+    return base_cap
 
 
 def _apply_drill_via_spans(obstacles, holes_list, via_drill: float,
@@ -2600,6 +2676,7 @@ def build_incremental_rescue_window_map(
     pbb = getattr(getattr(parent_pcb, 'board_info', None), 'board_bounds', None)
     if not pbb or len(pbb) != 4:
         return None
+    _board_area_mm2 = abs(pbb[2] - pbb[0]) * abs(pbb[3] - pbb[1])
     _board_cells = (abs(pbb[2] - pbb[0]) / config.grid_step) * (abs(pbb[3] - pbb[1]) / config.grid_step)
     if _board_cells > 6_000_000:
         return None
@@ -2705,6 +2782,7 @@ def build_incremental_rescue_window_map(
         except Exception:
             return None
 
+    _inc_cap = _inc_rescue_tpl_cap(_board_cells, board_area_mm2=_board_area_mm2)
     tpl = store.get(gkey)
     if tpl is not None:
         try:
@@ -2717,6 +2795,8 @@ def build_incremental_rescue_window_map(
             tpl = None
         else:
             store.move_to_end(gkey)
+            while len(store) > _inc_cap:
+                store.popitem(last=False)
     if tpl is None:
         # Codex M6 & M7: small boards (<=500k cells) promote on first hit; fine-grid
         # full-board maps require _INC_RESCUE_PROMOTE_HITS using a bounded lightweight key.
@@ -2742,6 +2822,13 @@ def build_incremental_rescue_window_map(
                     seen_cnt.popitem(last=False)
             if _hits < _min_hits:
                 return None
+        # Evict BEFORE allocating a new heavy full-board template so transient
+        # RSS never peaks at (_inc_cap + 1) full-board maps (GitHub #42/#45, Codex L1).
+        if _inc_cap <= 0:
+            store.clear()
+            return None
+        while len(store) >= _inc_cap:
+            store.popitem(last=False)
         # Build template using only the canonical foreign clearances (> eff_clr) so
         # every net k != excluded_nid has exact clearance max(eff_clr, nc.get(k, cfg.clearance))
         # and excluded_nid itself is stamped & unstamped with the exact same dict.
@@ -2753,7 +2840,7 @@ def build_incremental_rescue_window_map(
         if tpl.invalidated:
             return None
         store[gkey] = tpl
-        while len(store) > _INC_RESCUE_TPL_CAP:
+        while len(store) > _inc_cap:
             store.popitem(last=False)
 
     return tpl.clone_window_for_net(wbb, excluded_nid)

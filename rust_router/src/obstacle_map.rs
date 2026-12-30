@@ -803,8 +803,8 @@ impl<K: Eq + std::hash::Hash + Copy> PlaneSpanArena<K> {
     fn new() -> Self {
         Self {
             map: FxHashMap::default(),
-            arena: Vec::with_capacity(65536),
-            scratch: Vec::with_capacity(256),
+            arena: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -825,6 +825,12 @@ impl<K: Eq + std::hash::Hash + Copy> PlaneSpanArena<K> {
         if self.scratch.capacity() > 16384 {
             self.scratch = Vec::with_capacity(256);
         }
+    }
+
+    fn clear(&mut self) {
+        self.map = FxHashMap::default();
+        self.arena = Vec::new();
+        self.scratch = Vec::new();
     }
 
     /// Look up `key`, or compute spans via `fill(&mut scratch)`.
@@ -870,11 +876,104 @@ impl<K: Eq + std::hash::Hash + Copy> PlaneSpanArena<K> {
     }
 }
 
+const MAX_SINGLE_CACHE_SPANS: usize = 8192;
+
+struct SpanArenaCache {
+    map: FxHashMap<[u64; 7], (u32, u32)>,
+    arena: Vec<[i32; 3]>,
+    scratch: Vec<[i32; 3]>,
+}
+
+impl SpanArenaCache {
+    fn new() -> Self {
+        Self {
+            map: FxHashMap::default(),
+            arena: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn get_or_compute(
+        &mut self,
+        x1: f64, y1: f64, x2: f64, y2: f64,
+        margin: f64, grid_step: f64, tie_eps: f64,
+    ) -> PyResult<&[[i32; 3]]> {
+        if self.scratch.capacity() > 16384 {
+            self.scratch = Vec::with_capacity(256);
+        }
+        let key = [
+            x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
+            margin.to_bits(), grid_step.to_bits(), tie_eps.to_bits(),
+        ];
+        if let Some(&(s, e)) = self.map.get(&key) {
+            return Ok(&self.arena[s as usize..e as usize]);
+        }
+        self.scratch.clear();
+        crate::geometry_kernels::for_each_capsule_span(
+            x1, y1, x2, y2, margin, grid_step, tie_eps,
+            |gx, lo, hi| {
+                self.scratch.push([gx, lo, hi]);
+            },
+        )?;
+        if self.scratch.len() > MAX_SINGLE_CACHE_SPANS {
+            // Huge single miss: serve from scratch without poisoning TLS arena.
+            return Ok(&self.scratch);
+        }
+        if self.arena.len().saturating_add(self.scratch.len()) >= 4_000_000
+            || self.arena.capacity() > 8_000_000
+            || self.map.len() >= 524_288
+        {
+            self.map = FxHashMap::default();
+            self.arena = Vec::with_capacity(65536);
+        }
+        let start = self.arena.len() as u32;
+        self.arena.extend_from_slice(&self.scratch);
+        let end = self.arena.len() as u32;
+        self.map.insert(key, (start, end));
+        Ok(&self.arena[start as usize..end as usize])
+    }
+
+    fn trim_scratch(&mut self) {
+        if self.scratch.capacity() > 16384 {
+            self.scratch = Vec::with_capacity(256);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map = FxHashMap::default();
+        self.arena = Vec::new();
+        self.scratch = Vec::new();
+    }
+}
+
 thread_local! {
     static PLANE_CAPSULE_ARENA: std::cell::RefCell<PlaneSpanArena<[u64; 7]>> =
         std::cell::RefCell::new(PlaneSpanArena::new());
     static PLANE_PAD_ARENA: std::cell::RefCell<PlaneSpanArena<[u64; 10]>> =
         std::cell::RefCell::new(PlaneSpanArena::new());
+    static CAPSULE_SPAN_ARENA: std::cell::RefCell<SpanArenaCache> =
+        std::cell::RefCell::new(SpanArenaCache::new());
+}
+
+/// Drop all thread-local span arenas so phase/reconcile boundaries return
+/// their memory to the allocator (GitHub #42/#45).
+pub(crate) fn clear_obstacle_tls_caches() {
+    let _ = PLANE_CAPSULE_ARENA.try_with(|c| {
+        if let Ok(mut a) = c.try_borrow_mut() {
+            a.clear();
+        }
+    });
+    let _ = PLANE_PAD_ARENA.try_with(|c| {
+        if let Ok(mut a) = c.try_borrow_mut() {
+            a.clear();
+        }
+    });
+    let _ = CAPSULE_SPAN_ARENA.try_with(|c| {
+        if let Ok(mut a) = c.try_borrow_mut() {
+            a.clear();
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -9570,70 +9669,7 @@ impl GridObstacleMap {
         let bm_rw = bm.row_words;
         let bm_wpl = bm.words_per_layer;
 
-        const MAX_SINGLE_CACHE_SPANS: usize = 8192;
-        struct SpanArenaCache {
-            map: FxHashMap<[u64; 7], (u32, u32)>,
-            arena: Vec<[i32; 3]>,
-            scratch: Vec<[i32; 3]>,
-        }
-        impl SpanArenaCache {
-            fn new() -> Self {
-                Self {
-                    map: FxHashMap::default(),
-                    arena: Vec::with_capacity(65536),
-                    scratch: Vec::with_capacity(256),
-                }
-            }
-            #[inline]
-            fn get_or_compute(
-                &mut self,
-                x1: f64, y1: f64, x2: f64, y2: f64,
-                margin: f64, grid_step: f64, tie_eps: f64,
-            ) -> PyResult<&[[i32; 3]]> {
-                if self.scratch.capacity() > 16384 {
-                    self.scratch = Vec::with_capacity(256);
-                }
-                let key = [
-                    x1.to_bits(), y1.to_bits(), x2.to_bits(), y2.to_bits(),
-                    margin.to_bits(), grid_step.to_bits(), tie_eps.to_bits(),
-                ];
-                if let Some(&(s, e)) = self.map.get(&key) {
-                    return Ok(&self.arena[s as usize..e as usize]);
-                }
-                self.scratch.clear();
-                crate::geometry_kernels::for_each_capsule_span(
-                    x1, y1, x2, y2, margin, grid_step, tie_eps,
-                    |gx, lo, hi| {
-                        self.scratch.push([gx, lo, hi]);
-                    },
-                )?;
-                if self.scratch.len() > MAX_SINGLE_CACHE_SPANS {
-                    // Huge single miss: serve from scratch without poisoning TLS arena.
-                    return Ok(&self.scratch);
-                }
-                if self.arena.len().saturating_add(self.scratch.len()) >= 4_000_000
-                    || self.arena.capacity() > 8_000_000
-                    || self.map.len() >= 524_288
-                {
-                    self.map = FxHashMap::default();
-                    self.arena = Vec::with_capacity(65536);
-                }
-                let start = self.arena.len() as u32;
-                self.arena.extend_from_slice(&self.scratch);
-                let end = self.arena.len() as u32;
-                self.map.insert(key, (start, end));
-                Ok(&self.arena[start as usize..end as usize])
-            }
-            fn trim_scratch(&mut self) {
-                if self.scratch.capacity() > 16384 {
-                    self.scratch = Vec::with_capacity(256);
-                }
-            }
-        }
-        thread_local! {
-            static CAPSULE_SPAN_ARENA: std::cell::RefCell<SpanArenaCache> =
-                std::cell::RefCell::new(SpanArenaCache::new());
-        }
+        // Uses module-level CAPSULE_SPAN_ARENA (clearable at phase boundaries).
 
         CAPSULE_SPAN_ARENA.with(|cell| -> PyResult<()> {
             let mut cache = cell.borrow_mut();

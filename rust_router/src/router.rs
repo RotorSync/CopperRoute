@@ -303,6 +303,20 @@ std::thread_local! {
         const { std::cell::RefCell::new(NodeScratchPool::new()) };
 }
 
+/// Drop thread-local A* heap and tile scratch pools at phase/reconcile boundaries (GitHub #42/#45).
+pub(crate) fn clear_router_tls_caches() {
+    let _ = HEAP_VEC_POOL.try_with(|pool| {
+        if let Ok(mut p) = pool.try_borrow_mut() {
+            *p = Vec::new();
+        }
+    });
+    let _ = NODE_SCRATCH_POOL.try_with(|pool| {
+        if let Ok(mut p) = pool.try_borrow_mut() {
+            *p = NodeScratchPool::new();
+        }
+    });
+}
+
 impl Drop for NodeStore {
     fn drop(&mut self) {
         let mut tiles = std::mem::take(&mut self.tiles);

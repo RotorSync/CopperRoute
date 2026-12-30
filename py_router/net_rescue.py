@@ -854,6 +854,44 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
     epoch = getattr(parent_pcb, '_copper_epoch', 0)
     key = (net_id, scope_key, cfg.grid_step, cfg.clearance,
            cfg.track_width, cfg.via_size, cfg.via_drill)
+    # Adaptive caps on large boards (>2M cells), enforced on both hits and
+    # misses with pre-build eviction (GitHub #42/#45, Codex L1/L2).
+    _bb_rm = getattr(getattr(parent_pcb, 'board_info', None), 'board_bounds', None)
+    _bcells_rm = 0.0
+    if _bb_rm and len(_bb_rm) >= 4:
+        try:
+            _gs_rm = float(getattr(cfg, 'grid_step', 0.1) or 0.1)
+            _dx_rm = abs(float(_bb_rm[2]) - float(_bb_rm[0]))
+            _dy_rm = abs(float(_bb_rm[3]) - float(_bb_rm[1]))
+            if _gs_rm > 0.0 and math.isfinite(_gs_rm) and math.isfinite(_dx_rm) and math.isfinite(_dy_rm):
+                _bcells_rm = (_dx_rm / _gs_rm) * (_dy_rm / _gs_rm)
+        except (TypeError, ValueError):
+            _bcells_rm = 0.0
+    _max_win = 16 if _bcells_rm > 2_000_000.0 else 32
+    _max_full = 2 if _bcells_rm > 2_000_000.0 else 4
+
+    def _trim_rescue_cache(win_limit, full_limit, preserve_key=None):
+        _nw = sum(1 for _ck in cache if _ck[1] and _ck[1][0] in ('win', 'win_int'))
+        _nf = len(cache) - _nw
+        if _nw > win_limit:
+            for _ck in list(cache.keys()):
+                if _ck == preserve_key:
+                    continue
+                if _ck[1] and _ck[1][0] in ('win', 'win_int'):
+                    del cache[_ck]
+                    _nw -= 1
+                    if _nw <= win_limit:
+                        break
+        if _nf > full_limit:
+            for _ck in list(cache.keys()):
+                if _ck == preserve_key:
+                    continue
+                if not (_ck[1] and _ck[1][0] in ('win', 'win_int')):
+                    del cache[_ck]
+                    _nf -= 1
+                    if _nf <= full_limit:
+                        break
+
     entry = cache.get(key)
     if entry is not None:
         pristine, _op_cells, _op_vias, c_epoch, c_seg_map, c_via_map = entry
@@ -862,8 +900,8 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
                 _synced = sync_pristine_window_map_incremental(
                     pristine, c_seg_map, c_via_map, board, cfg, net_id,
                     net_clearances=net_clearances,
-                        via_rungs_unnormalized=bool(getattr(board, '_skip_single_net_template', False)),
-                    )
+                    via_rungs_unnormalized=bool(getattr(board, '_skip_single_net_template', False)),
+                )
                 if _synced is not None:
                     entry = (pristine, _op_cells, _op_vias, epoch, _synced[0], _synced[1])
                     cache[key] = entry
@@ -874,9 +912,23 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
             else:
                 del cache[key]
                 entry = None
+            if entry is None:
+                # Codex L2: release unpacked map/copper references BEFORE
+                # build_base_obstacle_map allocates the replacement map.
+                pristine = None
+                _op_cells = None
+                _op_vias = None
+                c_seg_map = None
+                c_via_map = None
         else:
             cache.move_to_end(key)
+        if entry is not None:
+            _trim_rescue_cache(_max_win, _max_full, preserve_key=key)
     if entry is None:
+        _trim_rescue_cache(
+            max(0, _max_win - 1) if _is_win_scope else _max_win,
+            max(0, _max_full - 1) if not _is_win_scope else _max_full,
+        )
         pristine = build_base_obstacle_map(board, cfg, [net_id],
                                            net_clearances=net_clearances)
         _op_cells = (getattr(board, '_graphic_own_pad_lift', None) or {}).get(net_id)
@@ -885,23 +937,7 @@ def _pristine_rescue_map(board, parent_pcb, cfg, net_id, net_clearances,
                         if (_op_cells is None and _op_vias is None) else (None, None))
         entry = (pristine, _op_cells, _op_vias, epoch, _smap, _vmap)
         cache[key] = entry
-        # Enforce bounded caps separately: 32 for small windowed maps, 4 for board-global maps.
-        _n_win = sum(1 for _ck in cache if _ck[1] and _ck[1][0] in ('win', 'win_int'))
-        _n_full = len(cache) - _n_win
-        if _is_win_scope and _n_win > 32:
-            for _ck in list(cache.keys()):
-                if _ck[1] and _ck[1][0] in ('win', 'win_int'):
-                    del cache[_ck]
-                    _n_win -= 1
-                    if _n_win <= 32:
-                        break
-        elif (not _is_win_scope) and _n_full > 4:
-            for _ck in list(cache.keys()):
-                if not (_ck[1] and _ck[1][0] in ('win', 'win_int')):
-                    del cache[_ck]
-                    _n_full -= 1
-                    if _n_full <= 4:
-                        break
+        _trim_rescue_cache(_max_win, _max_full, preserve_key=key)
     pristine, _op_cells, _op_vias, _, _, _ = entry
     obstacles = pristine.clone_fresh()
     # No restore: the clone is this attempt's own map and is discarded with it.

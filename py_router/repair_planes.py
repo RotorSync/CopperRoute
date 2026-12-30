@@ -1574,14 +1574,24 @@ def repair_planes(
                         corridor_ghosts.drop_net(_nid)
                     print(f"    (#517 ordering: {pcb_data.nets[_nid].name} "
                           f"reconnected in place)")
-            # The reconnect mutated copper; _cached_model keys each zone by its
-            # exact per-layer _foreign_copper and deps, and kept_fill keys by
-            # same-net anchors, so untouched-layer fill models stay valid and
-            # changed-layer models automatically rebuild on next query.
         except Exception as _e:
             print(f"{RED}    immediate reconnect failed: {_e}{RESET}")
+        finally:
+            # The reconnect may have allocated rescue/base templates even if it
+            # raised partway through (GitHub #45 / Codex M7). _cached_model keys
+            # each zone by exact per-layer foreign copper, so untouched-layer
+            # fill models stay valid and changed-layer models rebuild on demand.
+            from memory_debug import release_ephemeral_caches as _rel_imm
+            _rel_imm(pcb_data, clear_templates=True, clear_prox_caches=True,
+                     clear_fill_models=False, clear_pcb_caches=False,
+                     clear_pcb_heavy_maps_only=True, trim=True)
 
     for net_id, (net_name, net_zone_layers) in unique_nets.items():
+        shared_maps = None
+        plane_oracle = None
+        base_obstacles = None
+        layer_map = None
+        _mbl612 = None
         if cancel_check and cancel_check():
             print("\nPlane repair cancelled")
             break
@@ -1616,6 +1626,8 @@ def repair_planes(
                     primary_layer = _modeled[0]
         except Exception:
             pass
+        finally:
+            _mbl612 = None
 
         layers_str = ", ".join(sorted(net_zone_layers))
         clearances_str = ", ".join(f"{l}={zone_clearances.get(l, zone_clearance)}mm" for l in sorted(net_zone_layers))
@@ -1803,6 +1815,17 @@ def repair_planes(
                         if _uncoupled:
                             _reconnect_ripped_now(_uncoupled)
 
+        # Release per-net pad-repair whole-board SharedViaMaps and tap map cache
+        # before building the region-join obstacle map (GitHub #45).
+        if 'shared_maps' in locals() and shared_maps is not None:
+            shared_maps.clear()
+            shared_maps = None
+        if 'plane_oracle' in locals():
+            plane_oracle = None
+        if isinstance(getattr(pcb_data, '__dict__', None), dict):
+            pcb_data.__dict__.pop('_tap_map_cache', None)
+            pcb_data.__dict__.pop('_tap_bi_elem_memo', None)
+
         # Build obstacle map for this net
         if progress_callback:
             progress_callback(0, 0, f"{net_name}: building obstacle map...")
@@ -1942,6 +1965,10 @@ def repair_planes(
                 split_report=False)
             if _fadd > 0:
                 _absorb_join(_fsegs, _fvias, _fadd, _fpaths)
+        # Drop this net's whole-board obstacle map before the next net or
+        # post-loop phases allocate their own maps (GitHub #45 / Codex M2).
+        base_obstacles = None
+        layer_map = None
 
     # Partial restores: emit kept pieces as new copper and strip the nets'
     # input copper (replacement semantics -- same as route_planes b2557cd).
@@ -2182,6 +2209,13 @@ def repair_planes(
                           f"{RESET}")
             except Exception as _e:
                 print(f"{RED}  ripped-net reconnect pass failed: {_e}{RESET}")
+            finally:
+                # Always release nested batch_route caches even on exception
+                # (GitHub #45 / Codex M7).
+                from memory_debug import release_ephemeral_caches as _rel_cas
+                _rel_cas(pcb_data, clear_templates=True, clear_prox_caches=True,
+                         clear_fill_models=True, clear_fill_static_base=False,
+                         clear_pcb_caches=False, clear_pcb_heavy_maps_only=True, trim=True)
 
             # RESTORE-ON-FAILURE custody (#88 for the repair front): a ripped
             # net whose reconnect failed must get its ORIGINAL copper back --
@@ -2589,27 +2623,31 @@ def repair_planes(
                 track_width=min_track_width,
                 track_via_clearance=track_via_clearance,
                 hole_to_hole_clearance=hole_to_hole_clearance)
-            _rsegs, _rvias, _radd, _rpaths, _ = route_disconnected_regions(
-                net_id=_nid,
-                net_name=_ctx['net_name'],
-                plane_layer=_ctx['primary_layer'],
-                zone_bounds=_ctx['zone_bounds'],
-                pcb_data=pcb_data,
-                config=config,
-                base_obstacles=_b2,
-                layer_map=_lm2,
-                zone_clearance=_ctx['max_zone_clearance'],
-                max_track_width=max_track_width,
-                min_track_width=min_track_width,
-                track_via_clearance=track_via_clearance,
-                hole_to_hole_clearance=hole_to_hole_clearance,
-                analysis_grid_step=analysis_grid_step,
-                max_iterations=max_iterations,
-                verbose=verbose,
-                zone_layers=_ctx['net_zone_layers'],
-                zone_clearances=_ctx['zone_clearances'],
-                progress_callback=progress_callback,
-                cancel_check=cancel_check)
+            try:
+                _rsegs, _rvias, _radd, _rpaths, _ = route_disconnected_regions(
+                    net_id=_nid,
+                    net_name=_ctx['net_name'],
+                    plane_layer=_ctx['primary_layer'],
+                    zone_bounds=_ctx['zone_bounds'],
+                    pcb_data=pcb_data,
+                    config=config,
+                    base_obstacles=_b2,
+                    layer_map=_lm2,
+                    zone_clearance=_ctx['max_zone_clearance'],
+                    max_track_width=max_track_width,
+                    min_track_width=min_track_width,
+                    track_via_clearance=track_via_clearance,
+                    hole_to_hole_clearance=hole_to_hole_clearance,
+                    analysis_grid_step=analysis_grid_step,
+                    max_iterations=max_iterations,
+                    verbose=verbose,
+                    zone_layers=_ctx['net_zone_layers'],
+                    zone_clearances=_ctx['zone_clearances'],
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check)
+            finally:
+                _b2 = None
+                _lm2 = None
             if _radd > 0:
                 all_new_segments.extend(_rsegs)
                 all_new_vias.extend(_rvias)
@@ -2833,6 +2871,7 @@ def repair_planes(
             if progress_callback:
                 progress_callback(0, 0, f"{_nname}: joining remaining gaps...")
             try:
+                _gate_rel_done = False
                 from route import batch_route
                 _edge3 = _reconnect_edge()
                 # The repair edited pcb_data's copper in place: invalidate what was
@@ -2916,6 +2955,11 @@ def repair_planes(
                               f"writer cannot mirror -- board/file may "
                               f"diverge here{RESET}")
                 _consume_inner_strips(_rdata3, "gate")
+                from memory_debug import release_ephemeral_caches as _rel_gate
+                _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
+                          clear_fill_models=False, clear_pcb_caches=False,
+                          clear_pcb_heavy_maps_only=True, trim=True)
+                _gate_rel_done = True
                 _gate_oracle_links[0] = None   # state changed; re-query for later nets
                 _r3b = _check3()
                 if _r3b.get('connected'):
@@ -2927,6 +2971,12 @@ def repair_planes(
                           f"still disconnected -- ships incomplete{RESET}")
             except Exception as _e:
                 print(f"  {RED}[{_nname}] guaranteed-join gate failed: {_e}{RESET}")
+            finally:
+                if not _gate_rel_done:
+                    from memory_debug import release_ephemeral_caches as _rel_gate
+                    _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
+                              clear_fill_models=False, clear_pcb_caches=False,
+                              clear_pcb_heavy_maps_only=True, trim=True)
 
 
     # Final fill-aware verification (glasgow U30 U1.27 +3V3). The per-pad check
@@ -3005,229 +3055,242 @@ def repair_planes(
             # Cross-pad via-map reuse for this net's forced-via sweep (#263). A
             # fresh instance (not the repair pass's): region-connect copper was
             # added since, and this pass's edge-relaxed config keys differ anyway.
-            shared_maps = SharedViaMaps(pcb_data, net_id)
-            # Fresh T6 oracle for the same reason (copper changed since the
-            # repair pass): forces the last-resort via into a MAIN zone outline
-            # and keeps the #373 track fallback off floating same-net copper.
-            sweep_oracle = PlaneComponentOracle(pcb_data, net_id)
-            reported = False
-            # Custody baseline (#494): the pad's floating-entry count from
-            # the most recent authoritative verdict, advanced as repairs
-            # are accepted. A repair is kept only if it STRICTLY reduces
-            # this pad's count -- see pad_repair_made_progress.
-            _cur_dp = res.get('disconnected_pads') or []
-            _sweep_pads = res.get('disconnected_pads', [])
-            _tried_sweep_pads = set()
-            for _sw_idx, (fx, fy, _flayer, fref) in enumerate(_sweep_pads):
-                if cancel_check and cancel_check():
-                    print("    (cancelled)")
-                    break
-                pp = pad_by_key.get((round(fx, 3), round(fy, 3), fref))
-                if pp is None:
-                    continue
-                pad, pad_cands = pp
-                # Issue #24: a multi-layer/TH pad can appear once per disconnected
-                # layer in disconnected_pads, but `for _cand in pad_cands:` already
-                # tries every candidate layer on the first visit -- skip duplicates.
-                if id(pad) in _tried_sweep_pads:
-                    continue
-                _tried_sweep_pads.add(id(pad))
-                # #527: the via ladder below (sizes x layers x full-radius
-                # searches) can take many seconds per pad -- report each one.
-                if progress_callback:
-                    progress_callback(_sw_idx + 1, len(_sweep_pads),
-                                      f"{net_name}: forcing via "
-                                      f"{pad.component_ref}.{pad.pad_number}")
-                # #494: the old guard also skipped PLATED barrels, on the
-                # premise "plated barrels are already plane-tied by the
-                # fill". That cannot hold here -- this loop iterates
-                # res['disconnected_pads'], i.e. pads the fill-aware check
-                # JUST reported still floating (see the banner below), so
-                # for exactly these pads the fill did not reach the barrel.
-                # NPTH still skips: it has no copper at all (#328).
-                if not pad_cands:
-                    continue
-                pad_layer = pad_cands[0]
-                name = f"{pad.component_ref}.{pad.pad_number} ({net_name})"
-                if not reported:
-                    print(f"\n[{net_name}] fill-aware re-check: pad(s) reported tapped but "
-                          f"still floating (reached an island, not the plane) -- forcing a via:")
-                    reported = True
-                print(f"    Pad {pad.component_ref}.{pad.pad_number} ({pad_layer})...",
-                      end=" ", flush=True)
-                # Try each fab-legal via (largest first): a fine-pitch pad flanked
-                # by other-net copper often cannot take the nominal via but fits a
-                # smaller fab-floor one. Search the full max_search_radius so a pad
-                # whose only open via site is farther out is still reached (the
-                # batched grid_router query keeps the wide search cheap). Skip the
-                # distant-trace fallback - we want a real via, nearest-first.
-                # #438: the last-resort tap may place a via inside this edge pad
-                # (fab-acceptable -- no closer to the edge than the pad already
-                # is), but its connecting TRACKS must not run CLOSER to the board
-                # edge than the pad. Cap the tap's edge clearance at the pad's own
-                # edge distance instead of the blanket 0.0 that let a #373 track
-                # fallback graze the outline (ulx3s GND on In2.Cu at 0.0mm).
-                _pad_edge = 0.0
-                _bb = getattr(pcb_data.board_info, 'board_bounds', None)
-                if _bb:
-                    _mnx, _mny, _mxx, _mxy = _bb
-                    _pad_edge = max(0.0, min(pad.global_x - _mnx, _mxx - pad.global_x,
-                                             pad.global_y - _mny, _mxy - pad.global_y)
-                                    - max(pad.size_x, pad.size_y) / 2.0)
-                # A plated barrel can launch from any copper layer, so run
-                # the whole via ladder per candidate layer and take the
-                # first that lands a via (#494). An SMD pad has exactly one
-                # candidate, so this is the old single pass for it.
-                result = None
-                for _cand in pad_cands:
-                    for vtry, dtry in via_pairs:
-                        result = tap_pad_with_escalation(
-                            pad, _cand, net_id, pcb_data,
-                            replace(tap_config, via_size=vtry, via_drill=dtry,
-                                    board_edge_clearance=_pad_edge),
-                            max_search_radius=max_search_radius, via_size=vtry,
-                            via_drill=dtry, verbose=verbose, fine_for_all=True,
-                            distant_trace_radius=0.0, disable_reuse=True,
-                            shared_via_maps=shared_maps,
-                            plane_oracle=sweep_oracle,
-                            corridor_ghosts=corridor_ghosts,
-                            plane_tap=True)  # #1179
-                        if result.success and result.via is not None:
-                            if (vtry, dtry) in _escalated_pairs:
-                                warn_fab_escalation(
-                                    f"last-resort plane via for net "
-                                    f"{net_id} ({vtry}/{dtry}mm)")
-                            note_narrowing(net_id, 'via_diameter', via_size, vtry,
-                                           'last-resort plane via')
-                            break
-                    if result is not None and result.success \
-                            and result.via is not None:
-                        pad_layer = _cand
+            shared_maps = None
+            sweep_oracle = None
+            try:
+                shared_maps = SharedViaMaps(pcb_data, net_id)
+                # Fresh T6 oracle for the same reason (copper changed since the
+                # repair pass): forces the last-resort via into a MAIN zone outline
+                # and keeps the #373 track fallback off floating same-net copper.
+                sweep_oracle = PlaneComponentOracle(pcb_data, net_id)
+                reported = False
+                # Custody baseline (#494): the pad's floating-entry count from
+                # the most recent authoritative verdict, advanced as repairs
+                # are accepted. A repair is kept only if it STRICTLY reduces
+                # this pad's count -- see pad_repair_made_progress.
+                _cur_dp = res.get('disconnected_pads') or []
+                _sweep_pads = res.get('disconnected_pads', [])
+                _tried_sweep_pads = set()
+                for _sw_idx, (fx, fy, _flayer, fref) in enumerate(_sweep_pads):
+                    if cancel_check and cancel_check():
+                        print("    (cancelled)")
                         break
-                if result.success and result.via is not None:
-                    new_via_obj = Via(
-                        x=result.via['x'], y=result.via['y'], size=result.via['size'],
-                        drill=result.via['drill'], layers=['F.Cu', 'B.Cu'], net_id=net_id)
-                    pcb_data.vias.append(new_via_obj)
-                    new_seg_objs = []
-                    for s in result.segments:
-                        seg_obj = Segment(
-                            start_x=s['start'][0], start_y=s['start'][1],
-                            end_x=s['end'][0], end_y=s['end'][1],
-                            width=s['width'], layer=s['layer'], net_id=s['net_id'])
-                        new_seg_objs.append(seg_obj)
-                        pcb_data.segments.append(seg_obj)
-                    # VERIFY the forced via actually joins this pad to the plane
-                    # (issue #287, neptune): a "successful" via can land in the
-                    # gap between Voronoi cells -- DRC-clean, touching no fill --
-                    # so re-run the fill-aware union-find for the pad before
-                    # claiming success, and UNDO the via if it is still floating.
-                    _v_segs = [s for s in pcb_data.segments if s.net_id == net_id]
-                    _v_vias = [v for v in pcb_data.vias if v.net_id == net_id]
-                    _v_res = check_net_connectivity(net_id, _v_segs, _v_vias, net_pads,
-                                                    zones_by_net.get(net_id, []),
-                                                    pcb_data=pcb_data)
-                    # Custody by PROGRESS (#494) -- see
-                    # pad_repair_made_progress.
-                    _dp_after = _v_res.get('disconnected_pads')
-                    if pad_repair_rejected(_cur_dp, _dp_after, pad,
-                                           legacy=_no_plated):
-                        pcb_data.vias.remove(new_via_obj)
-                        for seg_obj in new_seg_objs:
-                            pcb_data.segments.remove(seg_obj)
-                        if name not in failed_repair_pads:
-                            failed_repair_pads.append(name)
-                            total_pads_repaired = max(0, total_pads_repaired - 1)
-                        LAST_FORCED_VIA_REMOVED.append({
-                            "net": net_name,
-                            "pad": name,
-                            "x": round(float(result.via['x']), 4),
-                            "y": round(float(result.via['y']), 4),
-                        })
-                        print(f"{RED}STILL FLOATING (forced via at "
-                              f"({result.via['x']:.2f}, {result.via['y']:.2f}) reaches "
-                              f"no plane copper - removed){RESET}")
+                    pp = pad_by_key.get((round(fx, 3), round(fy, 3), fref))
+                    if pp is None:
                         continue
-                    _cur_dp = _dp_after   # accepted: advance the baseline
-                    all_new_vias.append(result.via)
-                    total_vias += 1
-                    for s in result.segments:
-                        all_new_segments.append(s)
-                    shared_maps.note_pass_copper([new_via_obj], new_seg_objs)
-                    sweep_oracle.note_tap_committed(pad, [new_via_obj], new_seg_objs)
-                    if name in failed_repair_pads:
-                        failed_repair_pads.remove(name)
-                        total_pads_repaired += 1
-                    print(f"{GREEN}forced via at ({result.via['x']:.2f}, "
-                          f"{result.via['y']:.2f}){RESET}")
-                else:
-                    # #373 last resort: no via could tie this pad to the plane
-                    # (boxed-in pocket, fine-pitch WLCSP, deep-layer pour). Route
-                    # a plain track from the pad to the nearest same-net copper /
-                    # its own pour on the pad's layer -- the via-or-nothing ladder
-                    # otherwise abandons a pad a short trace would connect. The
-                    # island-join fill test validates the target; re-run the SAME
-                    # fill-aware check and UNDO the track if still floating.
-                    # Per candidate launch layer, same as the via ladder
-                    # above (#494); one candidate for an SMD pad.
-                    connected = False
+                    pad, pad_cands = pp
+                    # Issue #24: a multi-layer/TH pad can appear once per disconnected
+                    # layer in disconnected_pads, but `for _cand in pad_cands:` already
+                    # tries every candidate layer on the first visit -- skip duplicates.
+                    if id(pad) in _tried_sweep_pads:
+                        continue
+                    _tried_sweep_pads.add(id(pad))
+                    # #527: the via ladder below (sizes x layers x full-radius
+                    # searches) can take many seconds per pad -- report each one.
+                    if progress_callback:
+                        progress_callback(_sw_idx + 1, len(_sweep_pads),
+                                          f"{net_name}: forcing via "
+                                          f"{pad.component_ref}.{pad.pad_number}")
+                    # #494: the old guard also skipped PLATED barrels, on the
+                    # premise "plated barrels are already plane-tied by the
+                    # fill". That cannot hold here -- this loop iterates
+                    # res['disconnected_pads'], i.e. pads the fill-aware check
+                    # JUST reported still floating (see the banner below), so
+                    # for exactly these pads the fill did not reach the barrel.
+                    # NPTH still skips: it has no copper at all (#328).
+                    if not pad_cands:
+                        continue
+                    pad_layer = pad_cands[0]
+                    name = f"{pad.component_ref}.{pad.pad_number} ({net_name})"
+                    if not reported:
+                        print(f"\n[{net_name}] fill-aware re-check: pad(s) reported tapped but "
+                              f"still floating (reached an island, not the plane) -- forcing a via:")
+                        reported = True
+                    print(f"    Pad {pad.component_ref}.{pad.pad_number} ({pad_layer})...",
+                          end=" ", flush=True)
+                    # Try each fab-legal via (largest first): a fine-pitch pad flanked
+                    # by other-net copper often cannot take the nominal via but fits a
+                    # smaller fab-floor one. Search the full max_search_radius so a pad
+                    # whose only open via site is farther out is still reached (the
+                    # batched grid_router query keeps the wide search cheap). Skip the
+                    # distant-trace fallback - we want a real via, nearest-first.
+                    # #438: the last-resort tap may place a via inside this edge pad
+                    # (fab-acceptable -- no closer to the edge than the pad already
+                    # is), but its connecting TRACKS must not run CLOSER to the board
+                    # edge than the pad. Cap the tap's edge clearance at the pad's own
+                    # edge distance instead of the blanket 0.0 that let a #373 track
+                    # fallback graze the outline (ulx3s GND on In2.Cu at 0.0mm).
+                    _pad_edge = 0.0
+                    _bb = getattr(pcb_data.board_info, 'board_bounds', None)
+                    if _bb:
+                        _mnx, _mny, _mxx, _mxy = _bb
+                        _pad_edge = max(0.0, min(pad.global_x - _mnx, _mxx - pad.global_x,
+                                                 pad.global_y - _mny, _mxy - pad.global_y)
+                                        - max(pad.size_x, pad.size_y) / 2.0)
+                    # A plated barrel can launch from any copper layer, so run
+                    # the whole via ladder per candidate layer and take the
+                    # first that lands a via (#494). An SMD pad has exactly one
+                    # candidate, so this is the old single pass for it.
+                    result = None
                     for _cand in pad_cands:
-                        track_res = tap_pad_with_escalation(
-                            pad, _cand, net_id, pcb_data,
-                            # #438/#441: the #373 last-resort track must not run CLOSER
-                            # to the board edge than the pad it connects. The blanket
-                            # tap_config board_edge_clearance=0.0 falls back to
-                            # config.clearance in the edge keep-out, letting the fallback
-                            # trace graze the outline sub-fab (ulx3s In2.Cu at 0.0). Cap
-                            # it at the pad's own edge distance, as the via tap above does.
-                            replace(tap_config, via_size=via_size, via_drill=via_drill,
-                                    board_edge_clearance=_pad_edge),
-                            max_search_radius=max_search_radius,
-                            via_size=via_size, via_drill=via_drill,
-                            verbose=verbose, fine_for_all=True, pour_trace_only=True,
-                            distant_trace_radius=max_search_radius, disable_reuse=True,
-                            plane_oracle=sweep_oracle,
-                            corridor_ghosts=corridor_ghosts,
-                            plane_tap=True)  # #1179
-                        if not (track_res.success and track_res.segments):
-                            continue
+                        for vtry, dtry in via_pairs:
+                            result = tap_pad_with_escalation(
+                                pad, _cand, net_id, pcb_data,
+                                replace(tap_config, via_size=vtry, via_drill=dtry,
+                                        board_edge_clearance=_pad_edge),
+                                max_search_radius=max_search_radius, via_size=vtry,
+                                via_drill=dtry, verbose=verbose, fine_for_all=True,
+                                distant_trace_radius=0.0, disable_reuse=True,
+                                shared_via_maps=shared_maps,
+                                plane_oracle=sweep_oracle,
+                                corridor_ghosts=corridor_ghosts,
+                                plane_tap=True)  # #1179
+                            if result.success and result.via is not None:
+                                if (vtry, dtry) in _escalated_pairs:
+                                    warn_fab_escalation(
+                                        f"last-resort plane via for net "
+                                        f"{net_id} ({vtry}/{dtry}mm)")
+                                note_narrowing(net_id, 'via_diameter', via_size, vtry,
+                                               'last-resort plane via')
+                                break
+                        if result is not None and result.success \
+                                and result.via is not None:
+                            pad_layer = _cand
+                            break
+                    if result.success and result.via is not None:
+                        new_via_obj = Via(
+                            x=result.via['x'], y=result.via['y'], size=result.via['size'],
+                            drill=result.via['drill'], layers=['F.Cu', 'B.Cu'], net_id=net_id)
+                        pcb_data.vias.append(new_via_obj)
                         new_seg_objs = []
-                        for s in track_res.segments:
+                        for s in result.segments:
                             seg_obj = Segment(
                                 start_x=s['start'][0], start_y=s['start'][1],
                                 end_x=s['end'][0], end_y=s['end'][1],
                                 width=s['width'], layer=s['layer'], net_id=s['net_id'])
                             new_seg_objs.append(seg_obj)
                             pcb_data.segments.append(seg_obj)
-                        _t_segs = [s for s in pcb_data.segments if s.net_id == net_id]
-                        _t_vias = [v for v in pcb_data.vias if v.net_id == net_id]
-                        _t_res = check_net_connectivity(net_id, _t_segs, _t_vias, net_pads,
+                        # VERIFY the forced via actually joins this pad to the plane
+                        # (issue #287, neptune): a "successful" via can land in the
+                        # gap between Voronoi cells -- DRC-clean, touching no fill --
+                        # so re-run the fill-aware union-find for the pad before
+                        # claiming success, and UNDO the via if it is still floating.
+                        _v_segs = [s for s in pcb_data.segments if s.net_id == net_id]
+                        _v_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+                        _v_res = check_net_connectivity(net_id, _v_segs, _v_vias, net_pads,
                                                         zones_by_net.get(net_id, []),
                                                         pcb_data=pcb_data)
-                        # Custody by PROGRESS (#494).
-                        _dp_after = _t_res.get('disconnected_pads')
+                        # Custody by PROGRESS (#494) -- see
+                        # pad_repair_made_progress.
+                        _dp_after = _v_res.get('disconnected_pads')
                         if pad_repair_rejected(_cur_dp, _dp_after, pad,
                                                legacy=_no_plated):
+                            pcb_data.vias.remove(new_via_obj)
                             for seg_obj in new_seg_objs:
                                 pcb_data.segments.remove(seg_obj)
+                            if name not in failed_repair_pads:
+                                failed_repair_pads.append(name)
+                                total_pads_repaired = max(0, total_pads_repaired - 1)
+                            LAST_FORCED_VIA_REMOVED.append({
+                                "net": net_name,
+                                "pad": name,
+                                "x": round(float(result.via['x']), 4),
+                                "y": round(float(result.via['y']), 4),
+                            })
+                            print(f"{RED}STILL FLOATING (forced via at "
+                                  f"({result.via['x']:.2f}, {result.via['y']:.2f}) reaches "
+                                  f"no plane copper - removed){RESET}")
                             continue
                         _cur_dp = _dp_after   # accepted: advance the baseline
-                        connected = True
-                        for s in track_res.segments:
+                        all_new_vias.append(result.via)
+                        total_vias += 1
+                        for s in result.segments:
                             all_new_segments.append(s)
-                        shared_maps.note_pass_copper([], new_seg_objs)
-                        sweep_oracle.note_tap_committed(pad, [], new_seg_objs)
+                        shared_maps.note_pass_copper([new_via_obj], new_seg_objs)
+                        sweep_oracle.note_tap_committed(pad, [new_via_obj], new_seg_objs)
                         if name in failed_repair_pads:
                             failed_repair_pads.remove(name)
                             total_pads_repaired += 1
-                        print(f"{GREEN}connected by track to same-net copper "
-                              f"on {_cand}{RESET}")
-                        break
-                    if not connected:
-                        if name not in failed_repair_pads:
-                            failed_repair_pads.append(name)
-                            total_pads_repaired = max(0, total_pads_repaired - 1)
-                        print(f"{RED}STILL FLOATING{RESET}")
+                        print(f"{GREEN}forced via at ({result.via['x']:.2f}, "
+                              f"{result.via['y']:.2f}){RESET}")
+                    else:
+                        # #373 last resort: no via could tie this pad to the plane
+                        # (boxed-in pocket, fine-pitch WLCSP, deep-layer pour). Route
+                        # a plain track from the pad to the nearest same-net copper /
+                        # its own pour on the pad's layer -- the via-or-nothing ladder
+                        # otherwise abandons a pad a short trace would connect. The
+                        # island-join fill test validates the target; re-run the SAME
+                        # fill-aware check and UNDO the track if still floating.
+                        # Per candidate launch layer, same as the via ladder
+                        # above (#494); one candidate for an SMD pad.
+                        connected = False
+                        for _cand in pad_cands:
+                            track_res = tap_pad_with_escalation(
+                                pad, _cand, net_id, pcb_data,
+                                # #438/#441: the #373 last-resort track must not run CLOSER
+                                # to the board edge than the pad it connects. The blanket
+                                # tap_config board_edge_clearance=0.0 falls back to
+                                # config.clearance in the edge keep-out, letting the fallback
+                                # trace graze the outline sub-fab (ulx3s In2.Cu at 0.0). Cap
+                                # it at the pad's own edge distance, as the via tap above does.
+                                replace(tap_config, via_size=via_size, via_drill=via_drill,
+                                        board_edge_clearance=_pad_edge),
+                                max_search_radius=max_search_radius,
+                                via_size=via_size, via_drill=via_drill,
+                                verbose=verbose, fine_for_all=True, pour_trace_only=True,
+                                distant_trace_radius=max_search_radius, disable_reuse=True,
+                                plane_oracle=sweep_oracle,
+                                corridor_ghosts=corridor_ghosts,
+                                plane_tap=True)  # #1179
+                            if not (track_res.success and track_res.segments):
+                                continue
+                            new_seg_objs = []
+                            for s in track_res.segments:
+                                seg_obj = Segment(
+                                    start_x=s['start'][0], start_y=s['start'][1],
+                                    end_x=s['end'][0], end_y=s['end'][1],
+                                    width=s['width'], layer=s['layer'], net_id=s['net_id'])
+                                new_seg_objs.append(seg_obj)
+                                pcb_data.segments.append(seg_obj)
+                            _t_segs = [s for s in pcb_data.segments if s.net_id == net_id]
+                            _t_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+                            _t_res = check_net_connectivity(net_id, _t_segs, _t_vias, net_pads,
+                                                            zones_by_net.get(net_id, []),
+                                                            pcb_data=pcb_data)
+                            # Custody by PROGRESS (#494).
+                            _dp_after = _t_res.get('disconnected_pads')
+                            if pad_repair_rejected(_cur_dp, _dp_after, pad,
+                                                   legacy=_no_plated):
+                                for seg_obj in new_seg_objs:
+                                    pcb_data.segments.remove(seg_obj)
+                                continue
+                            _cur_dp = _dp_after   # accepted: advance the baseline
+                            connected = True
+                            for s in track_res.segments:
+                                all_new_segments.append(s)
+                            shared_maps.note_pass_copper([], new_seg_objs)
+                            sweep_oracle.note_tap_committed(pad, [], new_seg_objs)
+                            if name in failed_repair_pads:
+                                failed_repair_pads.remove(name)
+                                total_pads_repaired += 1
+                            print(f"{GREEN}connected by track to same-net copper "
+                                  f"on {_cand}{RESET}")
+                            break
+                        if not connected:
+                            if name not in failed_repair_pads:
+                                failed_repair_pads.append(name)
+                                total_pads_repaired = max(0, total_pads_repaired - 1)
+                            print(f"{RED}STILL FLOATING{RESET}")
+            finally:
+                if shared_maps is not None:
+                    shared_maps.clear()
+                shared_maps = None
+                sweep_oracle = None
+                if isinstance(getattr(pcb_data, '__dict__', None), dict):
+                    pcb_data.__dict__.pop('_tap_map_cache', None)
+                    pcb_data.__dict__.pop('_tap_bi_elem_memo', None)
+                from memory_debug import trim_process_memory as _trim_sw
+                _trim_sw()
 
     # Drop a redundant plane-repair tap that grazes a foreign pad below clearance,
     # or re-bend a load-bearing one around the pad (#224). A tap that merely bridges
@@ -4020,22 +4083,95 @@ Examples:
         for net, layer in zone_pairs:
             print(f"  {net} on {layer}")
 
-    # GitHub #39: capture pre-repair input board snapshot BEFORE repair_planes
-    # writes output_file (essential for --overwrite / input==output, and reused
-    # below to avoid redundant full-board re-parses).
+    # GitHub #39 / #45 (Codex H1, M1, M8): capture compact pre-repair snapshots
+    # BEFORE repair_planes writes output_file (essential for --overwrite where
+    # input_file == output_file), then drop the full pre-repair PCBData +
+    # ZoneFillModels before repair_planes() allocates its working board.
+    _same_in_out = False
+    if args.input_file and args.output_file:
+        try:
+            _same_in_out = os.path.abspath(args.input_file) == os.path.abspath(args.output_file)
+            if (not _same_in_out and os.path.exists(args.input_file)
+                    and os.path.exists(args.output_file)):
+                _same_in_out = os.path.samefile(args.input_file, args.output_file)
+        except Exception:
+            _same_in_out = False
     _in_pcb_pre = None
+    _in_via_snap962 = None
+    _in_via_snap962_failed = False
     _in_st_map = None
+    _in_st_nc_by_name = None
+    _in_st_hc = None
+    _in_st_failed = False
+    _in_pw1282 = None
+    _in_pw1282_failed = False
     if not args.dry_run and args.input_file and os.path.isfile(args.input_file):
         try:
             _in_pcb_pre = parse_kicad_pcb(args.input_file)
-            from plane_fragility import audit_starved_thermals as _audit_st_pre
-            _in_st_pre = _audit_st_pre(_in_pcb_pre)
-            _in_st_map = {
-                (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
-                for d in _in_st_pre
-            }
-        except Exception as _ste_pre:                           # noqa: BLE001
-            print(f"  (pre-repair starved-thermal baseline skipped: {type(_ste_pre).__name__}: {_ste_pre})")
+            try:
+                from fab_notes import via_snapshot as _vs962_pre
+                _in_via_snap962 = _vs962_pre(_in_pcb_pre.vias, _in_pcb_pre)
+            except Exception:
+                _in_via_snap962 = None
+                _in_via_snap962_failed = True
+            if args.power_nets and args.power_nets_widths:
+                try:
+                    from routing_common import segment_identity as _seg_id1282_pre
+                    _req_pre = {_nm: max(_w, args.track_width or 0.0)
+                                for _nm, _w in zip(args.power_nets,
+                                                   args.power_nets_widths)}
+                    _inn_pre = {_n: _nn.name for _n, _nn in _in_pcb_pre.nets.items()}
+                    _ids_pre = {_nm: _n for _n, _nm in _inn_pre.items()
+                                if _nm in _req_pre}
+                    _orig_keys_pre = {
+                        _seg_id1282_pre(_s, _inn_pre[_s.net_id])
+                        for _s in _in_pcb_pre.segments if _s.net_id in _inn_pre
+                    }
+                    _in_pw1282 = (_req_pre, _ids_pre, _orig_keys_pre)
+                except Exception:
+                    _in_pw1282 = None
+                    _in_pw1282_failed = True
+            try:
+                from plane_fragility import (
+                    audit_starved_thermals as _audit_st_pre,
+                    _resolve_audit_clearances as _rac_rp_pre,
+                )
+                _rp_in_nc_pre, _in_st_hc = _rac_rp_pre(_in_pcb_pre)
+                if _rp_in_nc_pre is not None:
+                    _in_nets_pre = getattr(_in_pcb_pre, 'nets', None) or {}
+                    _in_st_nc_by_name = {
+                        getattr(_in_nets_pre[_nid], 'name', None): _clr
+                        for _nid, _clr in _rp_in_nc_pre.items()
+                        if _nid in _in_nets_pre and getattr(_in_nets_pre[_nid], 'name', None)
+                    }
+                _in_st_pre = _audit_st_pre(
+                    _in_pcb_pre, net_clearances=_rp_in_nc_pre, hole_clearance=_in_st_hc
+                )
+                _in_st_map = {
+                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
+                    for d in _in_st_pre
+                }
+            except Exception as _ste_pre:                       # noqa: BLE001
+                _in_st_failed = True
+                print(f"  (pre-repair starved-thermal baseline skipped: {type(_ste_pre).__name__}: {_ste_pre})")
+        except Exception as _pre_parse_err:                     # noqa: BLE001
+            _in_via_snap962_failed = True
+            _in_st_failed = True
+            _in_pw1282_failed = True
+            print(f"  (pre-repair input snapshot skipped: {type(_pre_parse_err).__name__}: {_pre_parse_err})")
+        finally:
+            # Drop the full pre-repair PCBData + ZoneFillModels before repair_planes()
+            # allocates its own board, SharedViaMaps, and sub-run caches (GitHub #45).
+            _in_pcb_pre = None
+            from memory_debug import release_ephemeral_caches as _rel_pre
+            _rel_pre(
+                clear_templates=False,
+                clear_prox_caches=False,
+                clear_fill_models=True,
+                clear_fill_static_base=False,
+                clear_fmp_cache=True,
+                trim=True,
+            )
 
     # The engine's cooperative `cancel_check` / `progress_callback` are the
     # GUI's (the planes tab's Cancel button); the CLI passes neither. There is
@@ -4080,6 +4216,18 @@ Examples:
         same_net_pad_clearance=args.same_net_pad_clearance
     )
 
+    from memory_debug import release_ephemeral_caches as _rel_rp_main
+    _rel_rp_main(
+        clear_templates=True,
+        clear_prox_caches=True,
+        clear_fill_models=True,
+        clear_fill_static_base=True,
+        clear_raster_caches=True,
+        clear_pob_caches=True,
+        clear_fmp_cache=True,
+        trim=True,
+    )
+
     # Dead-end sweep + gap-snap on the repaired plane copper (issue #84), gated
     # against connectivity + pours so it never breaks a net.
     if not args.dry_run:
@@ -4101,6 +4249,17 @@ Examples:
                 retract_castellated_landings(args.output_file, _edge)
         except Exception as e:
             print(f"  (skipped castellated-landing retract: {e})")
+
+    _rel_rp_main(
+        clear_templates=True,
+        clear_prox_caches=True,
+        clear_fill_models=True,
+        clear_fill_static_base=True,
+        clear_raster_caches=True,
+        clear_pob_caches=True,
+        clear_fmp_cache=True,
+        trim=True,
+    )
 
     # KiCad-oracle recheck (#217): our fill model over-credits, so gaps
     # KiCad's REAL fill produces can survive every model-based pass (castor
@@ -4198,9 +4357,16 @@ Examples:
         try:
             from kicad_parser import parse_kicad_pcb as _parse962
             from fab_notes import via_snapshot, ship_via_protection_file
-            _in962 = _in_pcb_pre if _in_pcb_pre is not None else _parse962(args.input_file)
+            if _in_via_snap962 is not None:
+                _snap962 = _in_via_snap962
+            elif _in_via_snap962_failed and _same_in_out:
+                raise RuntimeError("pre-repair input via snapshot unavailable under --overwrite")
+            else:
+                _in962 = _parse962(args.input_file)
+                _snap962 = via_snapshot(_in962.vias, _in962)  # #1171
+                del _in962
             _rec962 = ship_via_protection_file(
-                args.output_file, via_snapshot(_in962.vias, _in962),  # #1171
+                args.output_file, _snap962,
                 'repair_planes')
             if _rec962 and _rec962.get('count'):
                 import json as _json962
@@ -4297,7 +4463,7 @@ Examples:
             )
             _out_pcb_post = parse_kicad_pcb(args.output_file)
             _rp_st_nc = None
-            _rp_st_hc = None
+            _rp_st_hc = _in_st_hc
             if _in_pcb_pre is not None:
                 from plane_fragility import (
                     _remap_net_clearances_by_name as _remap_nc_rp,
@@ -4305,16 +4471,29 @@ Examples:
                 )
                 _rp_in_nc, _rp_st_hc = _rac_rp(_in_pcb_pre)
                 _rp_st_nc = _remap_nc_rp(_in_pcb_pre, _out_pcb_post, _rp_in_nc)
+            elif _in_st_nc_by_name is not None:
+                _out_nets_st = getattr(_out_pcb_post, 'nets', None) or {}
+                _rp_st_nc = {
+                    _dnid: _in_st_nc_by_name[_dnm]
+                    for _dnid, _dnobj in _out_nets_st.items()
+                    for _dnm in (getattr(_dnobj, 'name', None),)
+                    if _dnm and _dnm in _in_st_nc_by_name
+                }
             _out_st = _audit_st(
                 _out_pcb_post, net_clearances=_rp_st_nc, hole_clearance=_rp_st_hc
             )
             if _in_st_map is None:
-                _in_st_pcb = _in_pcb_pre if _in_pcb_pre is not None else parse_kicad_pcb(args.input_file)
-                _in_st_map = {
-                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
-                    for d in _audit_st(_in_st_pcb)
-                }
-            _new_st = _diff_st(_in_st_map, _out_st)
+                if _in_st_failed and _same_in_out:
+                    _new_st = []
+                else:
+                    _in_st_pcb = _in_pcb_pre if _in_pcb_pre is not None else parse_kicad_pcb(args.input_file)
+                    _in_st_map = {
+                        (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]): d
+                        for d in _audit_st(_in_st_pcb)
+                    }
+                    _new_st = _diff_st(_in_st_map, _out_st)
+            else:
+                _new_st = _diff_st(_in_st_map, _out_st)
             if _out_st:
                 _summary["starved_thermals"] = _out_st
             if _new_st:
@@ -4356,20 +4535,26 @@ Examples:
             from routing_common import (new_copper_width_shortfall,
                                         segment_identity)
             from fab_tiers import replace_track_rows
-            _in1282 = _in_pcb_pre if _in_pcb_pre is not None else _pk1282(args.input_file)
             _out1282 = _out_pcb_post if '_out_pcb_post' in locals() and _out_pcb_post is not None else _pk1282(args.output_file)
-            _req1282 = {_nm: max(_w, args.track_width or 0.0)
-                        for _nm, _w in zip(args.power_nets,
-                                           args.power_nets_widths)}
-            _inn1282 = {_n: _nn.name for _n, _nn in _in1282.nets.items()}
             _outn1282 = {_n: _nn.name for _n, _nn in _out1282.nets.items()}
-            # the ledger keys on the engine's net ids: its parse of the input
-            _ids1282 = {_nm: _n for _n, _nm in _inn1282.items()
-                        if _nm in _req1282}
+            if _in_pw1282 is not None:
+                _req1282, _ids1282, _orig_keys1282 = _in_pw1282
+            elif _in_pw1282_failed and _same_in_out:
+                raise RuntimeError("pre-repair power-width snapshot unavailable under --overwrite")
+            else:
+                _in1282 = _in_pcb_pre if _in_pcb_pre is not None else _pk1282(args.input_file)
+                _req1282 = {_nm: max(_w, args.track_width or 0.0)
+                            for _nm, _w in zip(args.power_nets,
+                                               args.power_nets_widths)}
+                _inn1282 = {_n: _nn.name for _n, _nn in _in1282.nets.items()}
+                # the ledger keys on the engine's net ids: its parse of the input
+                _ids1282 = {_nm: _n for _n, _nm in _inn1282.items()
+                            if _nm in _req1282}
+                _orig_keys1282 = {segment_identity(_s, _inn1282[_s.net_id])
+                                  for _s in _in1282.segments if _s.net_id in _inn1282}
             _short1282 = new_copper_width_shortfall(
                 _out1282.segments, lambda _n: _outn1282.get(_n, f"Net {_n}"),
-                {segment_identity(_s, _inn1282[_s.net_id])
-                 for _s in _in1282.segments if _s.net_id in _inn1282},
+                _orig_keys1282,
                 lambda _nm, _ly: _req1282.get(_nm))
             replace_track_rows(
                 set(_ids1282.values()),

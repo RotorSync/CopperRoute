@@ -2140,9 +2140,18 @@ from net_rescue import _RECONCILE_DEADLINE
 
 def _release_cli_reconcile_caches(state=None, config=None, pcb_data=None, *,
                                   clear_templates: bool = True,
-                                  clear_prox_caches: bool = True) -> None:
-    """Release heavy obstacle maps, fragility fields, and persistent proximity /
-    template caches between CLI reconciliation laps (GitHub #42, Codex H1/H2/L3).
+                                  clear_prox_caches: bool = True,
+                                  clear_fill_models: bool = True,
+                                  clear_fill_static_base: bool = True,
+                                  clear_raster_caches: bool = True,
+                                  clear_pob_caches: bool = True,
+                                  clear_fmp_cache: bool = True,
+                                  clear_pcb_caches: bool = True,
+                                  clear_pcb_heavy_maps_only: bool = False,
+                                  clear_state_paths: bool = False) -> None:
+    """Release heavy obstacle maps, fragility fields, fill models, raster /
+    template / proximity caches, and Rust TLS pools between CLI phases and
+    reconciliation laps (GitHub #42/#45).
 
     Safe only when the caller no longer reads those caches (CLI reconciliation
     re-parses `output_file` from disk inside each recursive `batch_route` lap).
@@ -2153,46 +2162,48 @@ def _release_cli_reconcile_caches(state=None, config=None, pcb_data=None, *,
         state.net_obstacles_cache = {}
         state.track_proximity_cache = {}
         state.ripped_route_layer_costs = {}
+        if clear_state_paths:
+            # Codex M3: clear in-place so local aliases (`routed_net_paths`)
+            # in batch_route release the path entries before allocator trim.
+            _rnp = getattr(state, 'routed_net_paths', None)
+            if isinstance(_rnp, dict):
+                _rnp.clear()
+            state.routed_net_paths = {}
     if config is not None and getattr(config, '_fragility_field', None) is not None:
         _ff = config._fragility_field
         try:
             _ff.cache = {}
+            _sts = getattr(_ff, 'states', None)
+            if isinstance(_sts, (list, dict)):
+                _sts.clear()
+            _sf = getattr(_ff, '_state_fields', None)
+            if isinstance(_sf, dict):
+                _sf.clear()
+            _sfb = getattr(_ff, '_static_fields_by_net', None)
+            if isinstance(_sfb, dict):
+                _sfb.clear()
+            _sr = getattr(_ff, '_static_rows_by_net', None)
+            if isinstance(_sr, dict):
+                _sr.clear()
         except Exception:
             pass
         config._fragility_field = None
-    _pdict = getattr(pcb_data, '__dict__', None) if pcb_data is not None else None
-    if isinstance(_pdict, dict):
-        for _ck in (
-            '_tap_map_cache', '_rescue_map_cache',
-            '_inc_rescue_templates', '_inc_rescue_seen_counts',
-            '_plane_fill_models', '_thermal_spoke_guard_cache',
-        ):
-            _pdict.pop(_ck, None)
-    if clear_templates:
-        try:
-            import obstacle_map as _om_rel
-            _om_rel._BASE_MAP_TEMPLATE_CACHE.clear()
-            _om_rel._BASE_MAP_WINDOW_TEMPLATE_CACHE.clear()
-        except Exception:
-            pass
-    if clear_prox_caches:
-        try:
-            import obstacle_costs as _oc_rel
-            _oc_rel._MERGE_MEMO.clear()
-            _oc_rel._SOURCE_PROX_CACHE.clear()
-            _oc_rel._BASE_PROX_CACHE.clear()
-            _oc_rel._LAST_BASE_BY_DICT.clear()
-            _oc_rel._FRAG_PROX_CACHE.clear()
-            _oc_rel._COMBINED_PROX_CACHE.clear()
-        except Exception:
-            pass
-        try:
-            import routing_context as _rc_rel
-            _rc_rel._DERIVED_SOURCES.clear()
-        except Exception:
-            pass
-    import gc as _gc_rel
-    _gc_rel.collect()
+        _ff = _sts = _sf = _sfb = _sr = None  # Codex M3: drop all local refs BEFORE trim
+    from memory_debug import release_ephemeral_caches as _rel_eph
+    _rel_eph(
+        pcb_data=pcb_data,
+        clear_templates=clear_templates,
+        clear_prox_caches=clear_prox_caches,
+        clear_fill_models=clear_fill_models,
+        clear_fill_static_base=clear_fill_static_base,
+        clear_raster_caches=clear_raster_caches,
+        clear_pob_caches=clear_pob_caches,
+        clear_fmp_cache=clear_fmp_cache,
+        clear_pcb_caches=clear_pcb_caches,
+        clear_pcb_heavy_maps_only=clear_pcb_heavy_maps_only,
+        clear_rust_tls=True,
+        trim=True,
+    )
 
 
 def _compute_default_reconcile_budget(elapsed_s: float, n_targets: int) -> float:
@@ -5761,6 +5772,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             if nid not in routed_results}
     _protect_unfinished |= set(remaining_net_ids)
     _phase_times['polish_s'] = round(time.monotonic() - _t_pol, 2)
+    if not return_results:
+        # Release rescue templates, proximity caches, and Rust TLS arenas before
+        # cleanup allocates ZoneFillModels (keeps working_obstacles/net_obstacles_cache
+        # intact for post-cleanup refresh & OBSTACLE_AUDIT; GitHub #42).
+        from memory_debug import release_ephemeral_caches as _rel_pre_cln
+        _rel_pre_cln(
+            pcb_data=pcb_data,
+            clear_templates=True,
+            clear_prox_caches=True,
+            clear_fill_models=False,
+            clear_fill_static_base=False,
+            clear_raster_caches=False,
+            clear_pob_caches=False,
+            clear_fmp_cache=False,
+            clear_pcb_caches=False,
+            clear_pcb_heavy_maps_only=True,
+            clear_rust_tls=True,
+            trim=True,
+        )
     _t_cln = time.monotonic()
     _cleanup = None if (_ckpt_stop and not _ckpt_cleanup) else run_post_route_cleanup(
         results, pcb_data, sweep_scope_ids, config,
@@ -7745,6 +7775,33 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                            state.net_obstacles_cache,
                            pcb_data=pcb_data, config=config)
 
+    if final_reconcile and not return_results:
+        # Release heavy routing maps and fragility field before plane_finalize
+        # and CLI reconciliation (nothing after OBSTACLE_AUDIT reads them;
+        # keep pcb_data._plane_fill_models warm for live plane_finalize).
+        base_obstacles = None
+        working_obstacles = None
+        net_obstacles_cache = None
+        track_proximity_cache = None
+        routed_net_paths = {}
+        _frag = None
+        _bga_cells = None
+        _release_cli_reconcile_caches(
+            state=locals().get('state'),
+            config=config,
+            pcb_data=pcb_data,
+            clear_templates=True,
+            clear_prox_caches=True,
+            clear_fill_models=False,
+            clear_fill_static_base=False,
+            clear_raster_caches=False,
+            clear_pob_caches=False,
+            clear_fmp_cache=False,
+            clear_pcb_caches=False,
+            clear_pcb_heavy_maps_only=True,
+            clear_state_paths=True,
+        )
+
     # #348 (glasgow /SCL): END-OF-RUN RECONCILIATION. Mid-run rip churn can
     # leave a victim net partially connected whose gap is trivially routable
     # in the FINAL board state -- /SCL shipped with 6 pads open after a rip
@@ -9255,12 +9312,14 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 working_obstacles = None
                 net_obstacles_cache = None
                 track_proximity_cache = None
+                routed_net_paths = {}
                 _frag = None
                 _bga_cells = None
                 _release_cli_reconcile_caches(
                     state=locals().get('state'),
                     config=config,
                     pcb_data=pcb_data,
+                    clear_state_paths=True,
                 )
                 # Bounded PROGRESS-LOOP (2026-08-06, Andy's step7-vs-step8
                 # observation): each retry reshuffles the board enough that

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import weakref
 from collections import OrderedDict
 from typing import Optional
@@ -114,7 +115,73 @@ _NC_ATTR = '_plane_fill_net_clearances'
 # (grader, oracle, skip gate, repair) has built the model for that board.
 # Entries are ordered by most recent registration or zone-only lookup.
 _MODEL_REGISTRY_LIMIT = 256
+_MODEL_REGISTRY_MAX_BYTES = 256 * 1024 * 1024
+_ZONE_OWNER_LIMIT = 4096
+_MODEL_REGISTRY_LOCK = threading.RLock()
 _MODELS_BY_ZONE_ID = OrderedDict()
+# Lightweight zone-identity -> (zone_weakref_or_none, board_weakref_or_obj)
+# association kept independently of the heavy-model byte LRU (Codex H2):
+# evicting or clearing heavy ZoneFillModel arrays never causes zone-only
+# consumers (`lookup_zone_model`) to fall back to permissive polygon-outline
+# credit while the owning board is still alive.
+_ZONE_OWNER_BY_ID = OrderedDict()
+
+
+def _model_entry_bytes(model) -> int:
+    total = 0
+    labels = getattr(model, 'labels', None)
+    if labels is not None:
+        total += int(getattr(labels, 'nbytes', 0))
+    km = getattr(model, '_kept_memo', None)
+    if isinstance(km, tuple) and len(km) >= 2 and km[1] is not None:
+        total += int(getattr(km[1], 'nbytes', 0))
+    return total
+
+
+def _enforce_model_registry_budget_locked(keep_key=None) -> None:
+    """Prune dead weakref owners first, then enforce entry and byte caps (M4/M5)."""
+    for old_key, (owner, _) in list(_MODELS_BY_ZONE_ID.items()):
+        if old_key == keep_key:
+            continue
+        _owner_dead = isinstance(owner, weakref.ReferenceType) and owner() is None
+        _z_ent = _ZONE_OWNER_BY_ID.get(old_key)
+        _z_dead = (
+            _z_ent is not None
+            and isinstance(_z_ent[0], weakref.ReferenceType)
+            and _z_ent[0]() is None
+        )
+        if _owner_dead or _z_dead:
+            _MODELS_BY_ZONE_ID.pop(old_key, None)
+            if _owner_dead or _z_dead:
+                _ZONE_OWNER_BY_ID.pop(old_key, None)
+    while len(_MODELS_BY_ZONE_ID) > _MODEL_REGISTRY_LIMIT:
+        _MODELS_BY_ZONE_ID.popitem(last=False)
+    if len(_MODELS_BY_ZONE_ID) > 1:
+        _total_bytes = sum(_model_entry_bytes(_m) for _, _m in _MODELS_BY_ZONE_ID.values())
+        while len(_MODELS_BY_ZONE_ID) > 1 and _total_bytes > _MODEL_REGISTRY_MAX_BYTES:
+            _ek, (_, _em) = _MODELS_BY_ZONE_ID.popitem(last=False)
+            _total_bytes -= _model_entry_bytes(_em)
+
+
+def clear_fill_model_caches(*, clear_static_base: bool = True) -> None:
+    """Clear heavy module-level ZoneFillModel arrays and intermediate caches
+    while retaining lightweight live-board owner links for zone-only readers
+    (GitHub #42/#45, Codex H2/M5)."""
+    global _STATIC_BASE_CACHE_BYTES, _GIVE_WAY_CACHE_BYTES, _RING_NEAR_CACHE_BYTES
+    with _MODEL_REGISTRY_LOCK:
+        _MODELS_BY_ZONE_ID.clear()
+        for _zk, (_zref, _bref) in list(_ZONE_OWNER_BY_ID.items()):
+            _z_dead = isinstance(_zref, weakref.ReferenceType) and _zref() is None
+            _b_dead = isinstance(_bref, weakref.ReferenceType) and _bref() is None
+            if _z_dead or _b_dead:
+                _ZONE_OWNER_BY_ID.pop(_zk, None)
+    _GIVE_WAY_CACHE.clear()
+    _GIVE_WAY_CACHE_BYTES = 0
+    _RING_NEAR_CACHE.clear()
+    _RING_NEAR_CACHE_BYTES = 0
+    if clear_static_base:
+        _STATIC_BASE_CACHE.clear()
+        _STATIC_BASE_CACHE_BYTES = 0
 
 
 def _label_components(free, eight=False):
@@ -1690,6 +1757,11 @@ def kept_fill(pcb_data, zone, m):
     if memo is None or memo[0] != anchors:
         m._kept_memo = (anchors, _kept_fill(pcb_data, zone, m))
         m._kept_version = object()
+        _zk_m = id(zone)
+        with _MODEL_REGISTRY_LOCK:
+            if _zk_m in _MODELS_BY_ZONE_ID:
+                _MODELS_BY_ZONE_ID.move_to_end(_zk_m)
+                _enforce_model_registry_budget_locked(keep_key=_zk_m)
     return m._kept_memo[1]
 
 
@@ -1875,10 +1947,15 @@ def set_board_net_clearances(pcb_data, net_clearances):
     except (AttributeError, TypeError):
         pass
     if not getattr(pcb_data, '_isolated_fill', False):
-        for key, (owner, _) in list(_MODELS_BY_ZONE_ID.items()):
-            if owner is pcb_data or (isinstance(owner, weakref.ReferenceType)
-                                     and owner() is pcb_data):
-                del _MODELS_BY_ZONE_ID[key]
+        with _MODEL_REGISTRY_LOCK:
+            for key, (owner, _) in list(_MODELS_BY_ZONE_ID.items()):
+                if owner is pcb_data or (isinstance(owner, weakref.ReferenceType)
+                                         and owner() is pcb_data):
+                    _MODELS_BY_ZONE_ID.pop(key, None)
+            for key, (_zref, owner) in list(_ZONE_OWNER_BY_ID.items()):
+                if owner is pcb_data or (isinstance(owner, weakref.ReferenceType)
+                                         and owner() is pcb_data):
+                    _ZONE_OWNER_BY_ID.pop(key, None)
 
 
 _PFM_GRID_CELL = 4.0
@@ -2339,7 +2416,9 @@ def _cached_model(pcb_data, zone, resolved=None):
                 model._foreign_fast_sig = _ff_sig
             model._zone = zone  # keep the registry's identity key valid
             cache[key] = model
-            if id(zone) in _MODELS_BY_ZONE_ID:
+            with _MODEL_REGISTRY_LOCK:
+                _is_reg = (id(zone) in _MODELS_BY_ZONE_ID or id(zone) in _ZONE_OWNER_BY_ID)
+            if _is_reg:
                 _register_model(pcb_data, zone, model)
     return model
 
@@ -2424,15 +2503,26 @@ def _register_model(pcb_data, zone, model):
         # Lightweight board adapters (e.g. SimpleNamespace) cannot be weak-referenced;
         # hold a bounded LRU reference so lookup_zone_model still refreshes on edits.
         board_ref = pcb_data
+    try:
+        zone_ref = weakref.ref(zone)
+    except TypeError:
+        zone_ref = None
     key = id(zone)
-    _MODELS_BY_ZONE_ID[key] = (board_ref, model)
-    _MODELS_BY_ZONE_ID.move_to_end(key)
-    if len(_MODELS_BY_ZONE_ID) > _MODEL_REGISTRY_LIMIT:
-        for old_key, (owner, _) in list(_MODELS_BY_ZONE_ID.items()):
-            if isinstance(owner, weakref.ReferenceType) and owner() is None:
-                del _MODELS_BY_ZONE_ID[old_key]
-        while len(_MODELS_BY_ZONE_ID) > _MODEL_REGISTRY_LIMIT:
-            _MODELS_BY_ZONE_ID.popitem(last=False)
+    with _MODEL_REGISTRY_LOCK:
+        _ZONE_OWNER_BY_ID[key] = (zone_ref, board_ref)
+        _ZONE_OWNER_BY_ID.move_to_end(key)
+        if len(_ZONE_OWNER_BY_ID) > _ZONE_OWNER_LIMIT:
+            for _zk, (_zr, _br) in list(_ZONE_OWNER_BY_ID.items()):
+                if _zk == key:
+                    continue
+                if ((isinstance(_zr, weakref.ReferenceType) and _zr() is None)
+                        or (isinstance(_br, weakref.ReferenceType) and _br() is None)):
+                    _ZONE_OWNER_BY_ID.pop(_zk, None)
+            while len(_ZONE_OWNER_BY_ID) > _ZONE_OWNER_LIMIT:
+                _ZONE_OWNER_BY_ID.popitem(last=False)
+        _MODELS_BY_ZONE_ID[key] = (board_ref, model)
+        _MODELS_BY_ZONE_ID.move_to_end(key)
+        _enforce_model_registry_budget_locked(keep_key=key)
 
 
 def get_zone_model(pcb_data, zone):
@@ -2494,14 +2584,40 @@ def channel_fill_model(pcb_data, zone, margin):
 
 
 def lookup_zone_model(zone):
-    """Read a registered zone, refreshing its model while its board is live."""
-    entry = _MODELS_BY_ZONE_ID.get(id(zone))
-    if entry is None:
+    """Read a registered zone, refreshing or rebuilding its model while its
+    owning board is live even after heavy-model eviction/clearing (Codex H2/M5)."""
+    key = id(zone)
+    board_ref = None
+    model = None
+    with _MODEL_REGISTRY_LOCK:
+        entry = _MODELS_BY_ZONE_ID.get(key)
+        if entry is not None:
+            board_ref, model = entry
+            _MODELS_BY_ZONE_ID.move_to_end(key)
+        else:
+            owner_ent = _ZONE_OWNER_BY_ID.get(key)
+            if owner_ent is not None:
+                zref, bref = owner_ent
+                if isinstance(zref, weakref.ReferenceType):
+                    if zref() is zone:
+                        board_ref = bref
+                        _ZONE_OWNER_BY_ID.move_to_end(key)
+                    else:
+                        _ZONE_OWNER_BY_ID.pop(key, None)
+                else:
+                    cand_board = bref() if isinstance(bref, weakref.ReferenceType) else bref
+                    if cand_board is not None and any(
+                        z is zone for z in (getattr(cand_board, 'zones', None) or ())
+                    ):
+                        board_ref = bref
+                        _ZONE_OWNER_BY_ID.move_to_end(key)
+                    elif cand_board is None:
+                        _ZONE_OWNER_BY_ID.pop(key, None)
+    if board_ref is None and model is None:
         return None
-    board_ref, model = entry
-    _MODELS_BY_ZONE_ID.move_to_end(id(zone))
     board = board_ref() if isinstance(board_ref, weakref.ReferenceType) else board_ref
     if board is not None:
         with _pin_pfm_copper_grid(board):
             model = _cached_model(board, zone)
-    return model if model.ok else None
+            _register_model(board, zone, model)
+    return model if (model is not None and model.ok) else None

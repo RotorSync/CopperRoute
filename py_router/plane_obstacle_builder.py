@@ -1133,6 +1133,14 @@ _GLOBAL_CUTOUT_SPANS_MAX = 64
 _GLOBAL_CUTOUT_SPANS_MAX_BYTES = 16 * 1024 * 1024
 
 
+def clear_pob_caches() -> None:
+    """Clear module-level plane_obstacle_builder geometry/span caches (GitHub #42/#45)."""
+    _CUSTOM_PAD_POLY_CACHE.clear()
+    _CUSTOM_PAD_POLY_CACHE_BYTES[0] = 0
+    _GLOBAL_EDGE_SPANS_LRU.clear()
+    _GLOBAL_CUTOUT_SPANS_LRU.clear()
+
+
 def _bounded_span_lru_put(cache: dict, key, arr, max_entries: int, max_bytes: int):
     if arr is not None:
         arr.setflags(write=False)
