@@ -111,6 +111,10 @@ from connectivity import (COINCIDENCE_TOL, endpoint_reaches_pad, strict_joint_ro
                           endpoint_reaches_via, lands_on_interior,
                           via_copper_layers)
 from routing_constants import SOFT_JOINT_MIN_GAP
+try:
+    from grid_router import via_support_seg_hits_rs as _RUST_VIA_SUPPORT_SEGS
+except Exception:
+    _RUST_VIA_SUPPORT_SEGS = None
 from pcb_modification import (_point_anchored, _prune_net_cycles, _pt_seg_dist,
                               _restore_soft_joint_bridges,
                               StrictRemovalModel, strict_removable_segments,
@@ -758,33 +762,128 @@ def via_support_parts_batch(vias, net_segs, net_pads, net_zones, copper_layers):
     pad-contact invariant and exact exception/layer ordering), and `by_seg` keys
     are emitted in exact ascending segment-index order.
     """
-    if not (isinstance(vias, (list, tuple))
-            and isinstance(net_segs, (list, tuple))
-            and isinstance(net_pads, (list, tuple))
-            and isinstance(net_zones, (list, tuple))
-            and isinstance(copper_layers, (list, tuple))):
+    if not (type(vias) in (list, tuple)
+            and type(net_segs) in (list, tuple)
+            and type(net_pads) in (list, tuple)
+            and type(net_zones) in (list, tuple)
+            and type(copper_layers) in (list, tuple)):
         return [via_support_parts(v, net_segs, net_pads, net_zones, copper_layers) for v in vias]
-    if len(vias) < 4 or (len(net_segs) < 16 and len(net_pads) < 16):
+    if not vias:
+        return []
+    _use_rust_vss = (_RUST_VIA_SUPPORT_SEGS is not None and 0 < len(copper_layers) <= 64)
+    if not _use_rust_vss and (len(vias) < 4 or (len(net_segs) < 16 and len(net_pads) < 16)):
         return [via_support_parts(v, net_segs, net_pads, net_zones, copper_layers) for v in vias]
 
-    # Validate vias and collect spans + max radius
+    # Validate vias and collect spans + max radius (preserving via_support_parts
+    # span-first order and falling back cleanly on non-numeric via sizes).
     via_meta = []
     max_r = 0.0
     max_pad_margin = COINCIDENCE_TOL
     for v in vias:
+        span = _via_span(v, copper_layers)
+        _raw_sz = getattr(v, 'size', 0.6)
+        if _raw_sz is not None and type(_raw_sz) not in (int, float):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        if type(_raw_sz) is int and (_raw_sz < 0 or _raw_sz > 20000):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
+        r = (_raw_sz or 0.6) / 2.0
+        if not (type(r) is float and 0.0 <= r < 1e4):
+            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
         vx, vy = v.x, v.y
         if not (type(vx) is float and type(vy) is float and -1e5 < vx < 1e5 and -1e5 < vy < 1e5):
-            return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
-        r = (getattr(v, 'size', 0.6) or 0.6) / 2.0
-        if not (type(r) is float and 0.0 <= r < 1e4):
             return [via_support_parts(vv, net_segs, net_pads, net_zones, copper_layers) for vv in vias]
         if r > max_r:
             max_r = r
         pm = max(r - 1e-6, COINCIDENCE_TOL)
         if pm > max_pad_margin:
             max_pad_margin = pm
-        span = _via_span(v, copper_layers)
         via_meta.append((v, vx, vy, r, pm, span))
+
+    # Wave 59: Native Rust segment-to-via barrel contact scan for all batch sizes.
+    # Pad/zone contact remains strictly in Python via `via_support_parts` (#722).
+    if _use_rust_vss:
+        _l2i = {}
+        _v_xyrm = []
+        for _v, vx, vy, r, _pm, span in via_meta:
+            _m = 0
+            for L in span:
+                _li = _l2i.get(L)
+                if _li is None:
+                    _li = len(_l2i)
+                    if _li >= 64:
+                        _use_rust_vss = False
+                        break
+                    _l2i[L] = _li
+                _m |= (1 << _li)
+            if not _use_rust_vss:
+                break
+            _v_xyrm.append((vx, vy, r, _m))
+        _rust_hits = (
+            (_RUST_VIA_SUPPORT_SEGS(_v_xyrm, net_segs, _l2i) if (net_segs and _l2i) else [[] for _ in via_meta])
+            if _use_rust_vss else None
+        )
+        if _rust_hits is not None:
+            _use_pad_grid = bool(net_pads) and len(vias) >= 4 and len(net_pads) >= 16
+            _pad_grid_r = None
+            _large_pads_r = None
+            if _use_pad_grid:
+                _inv_r = 0.5
+                _floor_r = math.floor
+                _pad_grid_r = {}
+                _large_pads_r = []
+                for pi, p in enumerate(net_pads):
+                    if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                        continue
+                    psx, psy = p.size_x, p.size_y
+                    pgx, pgy = p.global_x, p.global_y
+                    if not (type(p.layers) in (list, tuple, set, frozenset, type(None))
+                            and type(psx) in (int, float) and type(psy) in (int, float)
+                            and type(pgx) in (int, float) and type(pgy) in (int, float)
+                            and -1e5 < pgx < 1e5 and -1e5 < pgy < 1e5
+                            and 0.0 <= psx < 1e4 and 0.0 <= psy < 1e4):
+                        _use_pad_grid = False
+                        break
+                    half_max_sz = (psy if psy > psx else psx) * 0.5
+                    pad_rad = (half_max_sz + max_pad_margin) * 1.415 + 1e-3
+                    gx0 = int(_floor_r((pgx - pad_rad) * _inv_r)); gx1 = int(_floor_r((pgx + pad_rad) * _inv_r))
+                    gy0 = int(_floor_r((pgy - pad_rad) * _inv_r)); gy1 = int(_floor_r((pgy + pad_rad) * _inv_r))
+                    prec = (pi, p)
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 24:
+                        _large_pads_r.append(prec)
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                bkt = _pad_grid_r.get((gx, gy))
+                                if bkt is None:
+                                    _pad_grid_r[(gx, gy)] = [prec]
+                                else:
+                                    bkt.append(prec)
+            out_r = []
+            for (_v, vx, vy, r, pm, span), hits in zip(via_meta, _rust_hits):
+                by_seg = {si: net_segs[si].layer for si, _li in hits}
+                if not net_pads and not net_zones:
+                    fixed = set()
+                elif _use_pad_grid:
+                    ck = (int(math.floor(vx * 0.5)), int(math.floor(vy * 0.5)))
+                    pbkt = _pad_grid_r.get(ck)
+                    if pbkt or _large_pads_r or net_zones:
+                        if pbkt and _large_pads_r:
+                            cand_pads = [p for _, p in sorted(pbkt + _large_pads_r)]
+                        elif pbkt:
+                            cand_pads = [p for _, p in pbkt]
+                        elif _large_pads_r:
+                            cand_pads = [p for _, p in _large_pads_r]
+                        else:
+                            cand_pads = ()
+                        _, fixed, _ = via_support_parts(_v, (), cand_pads, net_zones, copper_layers)
+                    else:
+                        fixed = set()
+                else:
+                    _, fixed, _ = via_support_parts(_v, (), net_pads, net_zones, copper_layers)
+                out_r.append((span, fixed, by_seg))
+            return out_r
+    if len(vias) < 4 or (len(net_segs) < 16 and len(net_pads) < 16):
+        return [via_support_parts(v, net_segs, net_pads, net_zones, copper_layers) for v in vias]
 
     # Build per-layer 2.0mm segment grid (each seg inserted into all cells within max_r + sw/2 + 1e-3)
     _inv = 0.5

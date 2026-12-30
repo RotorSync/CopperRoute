@@ -1040,6 +1040,7 @@ def _check_net_connectivity_rust(
     net_id, segments, vias, pads, zones, all_copper_layers,
     tolerance, return_graph, zone_credit_validator, pcb_data,
     strict_fragments, via_in_pad_margin, unflashed_hole_only,
+    max_seg_width=None,
 ):
     """Rust-accelerated exact implementation of check_net_connectivity
     (non-verbose, <= 64 copper layers)."""
@@ -1214,6 +1215,22 @@ def _check_net_connectivity_rust(
     )
     emit_edges = bool(return_graph or ((zones or has_any_custom) and not use_roots_fast))
     point_roots_arr = None
+    _rust_segs = segments
+    _pass_mw = False
+    if max_seg_width is not None:
+        _fn_target = _rust_fast_net_connectivity_roots if use_roots_fast else _rust_fast_net_connectivity
+        _sig_txt = getattr(_fn_target, '__text_signature__', None) or ''
+        if 'max_seg_width' in _sig_txt:
+            _pass_mw = True
+        else:
+            import copy as _copy_legacy_mw
+            _clamped_legacy = []
+            for _s_lm in segments:
+                _c_lm = _copy_legacy_mw.copy(_s_lm)
+                _c_lm.width = min(_c_lm.width, max_seg_width)
+                _clamped_legacy.append(_c_lm)
+            _rust_segs = _clamped_legacy
+
     if use_roots_fast:
         (
             rust_pad_roots,
@@ -1222,16 +1239,31 @@ def _check_net_connectivity_rust(
             custom_pad_ep_cands,
             custom_pad_seg_cands,
             point_roots_arr,
-        ) = _rust_fast_net_connectivity_roots(
-            segments,
-            layer_to_idx,
-            vias_data,
-            pads_data,
-            point_id,
-            float(tolerance),
-            bool(strict_fragments),
-            None if via_in_pad_margin is None else float(via_in_pad_margin),
-            float(STRICT_JOINT_OVERLAP),
+        ) = (
+            _rust_fast_net_connectivity_roots(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                pads_data,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                float(STRICT_JOINT_OVERLAP),
+                float(max_seg_width),
+            )
+            if _pass_mw else
+            _rust_fast_net_connectivity_roots(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                pads_data,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                float(STRICT_JOINT_OVERLAP),
+            )
         )
         edges = []
     else:
@@ -1242,17 +1274,33 @@ def _check_net_connectivity_rust(
             custom_pad_via_cands,
             custom_pad_ep_cands,
             custom_pad_seg_cands,
-        ) = _rust_fast_net_connectivity(
-            segments,
-            layer_to_idx,
-            vias_data,
-            pads_data,
-            point_id,
-            float(tolerance),
-            bool(strict_fragments),
-            None if via_in_pad_margin is None else float(via_in_pad_margin),
-            float(STRICT_JOINT_OVERLAP),
-            emit_edges,
+        ) = (
+            _rust_fast_net_connectivity(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                pads_data,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                float(STRICT_JOINT_OVERLAP),
+                emit_edges,
+                float(max_seg_width),
+            )
+            if _pass_mw else
+            _rust_fast_net_connectivity(
+                _rust_segs,
+                layer_to_idx,
+                vias_data,
+                pads_data,
+                point_id,
+                float(tolerance),
+                bool(strict_fragments),
+                None if via_in_pad_margin is None else float(via_in_pad_margin),
+                float(STRICT_JOINT_OVERLAP),
+                emit_edges,
+            )
         )
 
     _zone_blob_fallback = False
@@ -1340,8 +1388,13 @@ def _check_net_connectivity_rust(
                 extra_edges.append((pad_repr_id[pidx], eid))
 
     if custom_pad_seg_cands:
+        import copy as _copy_cs
         for pidx, sidx in custom_pad_seg_cands:
-            if track_reaches_pad(segments[sidx], pads[pidx], tolerance):
+            _cseg = segments[sidx]
+            if max_seg_width is not None and max_seg_width < _cseg.width:
+                _cseg = _copy_cs.copy(_cseg)
+                _cseg.width = max_seg_width
+            if track_reaches_pad(_cseg, pads[pidx], tolerance):
                 extra_edges.append((pad_repr_id[pidx], sidx * 2))
 
     if zones:
@@ -1354,8 +1407,9 @@ def _check_net_connectivity_rust(
             lst = pts_by_layer.get(seg.layer)
             if lst is not None:
                 sid = seg_idx * 2
-                lst.append((seg.start_x, seg.start_y, sid, seg.width))
-                lst.append((seg.end_x, seg.end_y, sid + 1, seg.width))
+                _sw_z = max_seg_width if (max_seg_width is not None and max_seg_width < seg.width) else seg.width
+                lst.append((seg.start_x, seg.start_y, sid, _sw_z))
+                lst.append((seg.end_x, seg.end_y, sid + 1, _sw_z))
         for vx, vy, vsize, l_idxs, first_pid, _ in vias_data:
             for k, li in enumerate(l_idxs):
                 lname = all_copper_layers[li]
@@ -1561,7 +1615,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                            pcb_data=None,
                            strict_fragments: bool = False,
                            via_in_pad_margin: Optional[float] = None,
-                           unflashed_hole_only: bool = False) -> Dict:
+                           unflashed_hole_only: bool = False,
+                           max_seg_width: Optional[float] = None) -> Dict:
     """Check connectivity for a single net.
 
     Args:
@@ -1696,7 +1751,16 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
             net_id, segments, vias, pads, zones, all_copper_layers,
             tolerance, return_graph, zone_credit_validator, pcb_data,
             strict_fragments, via_in_pad_margin, unflashed_hole_only,
+            max_seg_width=max_seg_width,
         )
+    if max_seg_width is not None:
+        import copy as _copy_mw
+        _clamped_segs = []
+        for _s_mw in segments:
+            _cs_mw = _copy_mw.copy(_s_mw)
+            _cs_mw.width = min(_cs_mw.width, max_seg_width)
+            _clamped_segs.append(_cs_mw)
+        segments = _clamped_segs
 
     # Collect all points with their actual coordinates and size info
     # Each point: (x, y, layer, point_id, size, type, extra_info)

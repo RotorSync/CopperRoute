@@ -932,6 +932,7 @@ fn fast_net_connectivity_inner(
     strict_joint_overlap: f64,
     emit_edges: bool,
     return_point_roots: bool,
+    max_seg_width: Option<f64>,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -1014,7 +1015,12 @@ fn fast_net_connectivity_inner(
             let sy = match get_f64_attr(item, k_sy) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
             let ex = match get_f64_attr(item, k_ex) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
             let ey = match get_f64_attr(item, k_ey) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
-            let w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            let mut w = match get_f64_attr(item, k_w) { Ok(v) => v, Err(e) => { ffi::Py_DECREF(item); extract_err = Some(e); break; } };
+            if let Some(mw) = max_seg_width {
+                if mw < w {
+                    w = mw;
+                }
+            }
             ffi::Py_DECREF(item);
             let start_id = (i * 2) as u32;
             all_points.push(PtRec { x: sx, y: sy, layer, pid: start_id, size: w, ptype: PTYPE_SEG_END });
@@ -1160,7 +1166,8 @@ fn fast_net_connectivity_inner(
     strict_fragments,
     via_in_pad_margin,
     strict_joint_overlap,
-    emit_edges
+    emit_edges,
+    max_seg_width = None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fast_net_connectivity(
@@ -1179,6 +1186,7 @@ pub fn fast_net_connectivity(
     via_in_pad_margin: Option<f64>,
     strict_joint_overlap: f64,
     emit_edges: bool,
+    max_seg_width: Option<f64>,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -1200,6 +1208,7 @@ pub fn fast_net_connectivity(
         strict_joint_overlap,
         emit_edges,
         false,
+        max_seg_width,
     )?;
     Ok((pr, edges, pp, cpv, cpe, cps))
 }
@@ -1217,7 +1226,8 @@ pub fn fast_net_connectivity(
     tolerance,
     strict_fragments,
     via_in_pad_margin,
-    strict_joint_overlap
+    strict_joint_overlap,
+    max_seg_width = None
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn fast_net_connectivity_roots<'py>(
@@ -1235,6 +1245,7 @@ pub fn fast_net_connectivity_roots<'py>(
     strict_fragments: bool,
     via_in_pad_margin: Option<f64>,
     strict_joint_overlap: f64,
+    max_seg_width: Option<f64>,
 ) -> PyResult<(
     Vec<u32>,
     Vec<(u32, u32)>,
@@ -1256,6 +1267,7 @@ pub fn fast_net_connectivity_roots<'py>(
         strict_joint_overlap,
         false,
         true,
+        max_seg_width,
     )?;
     let pr_arr = numpy::PyArray1::from_vec(py, point_roots);
     Ok((pr, pp, cpv, cpe, cps, pr_arr))

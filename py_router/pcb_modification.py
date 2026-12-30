@@ -3023,39 +3023,34 @@ class StrictRemovalModel:
             return
 
         tol = COINCIDENCE_TOL
-        clamped = []
-        for s in self.segs:
-            c = _copy.copy(s)
-            c.width = min(c.width, tol)
-            clamped.append(c)
-        r = check_net_connectivity(net_id, clamped, self.vias, self.pads, [],
-                                   return_graph=True, via_in_pad_margin=tol,
-                                   unflashed_hole_only=True)
-        g = r.get('graph')
-        if not g or not g.get('pad_ids'):
-            return
-        base = analyze_conn_excluding(g, ())
         rp = check_net_connectivity(net_id, self.segs, self.vias, self.pads, [],
                                     return_graph=True, unflashed_hole_only=True)
         gp = rp.get('graph')
-        if not gp:
+        if not gp or not gp.get('pad_ids'):
             return
-        base_p = analyze_conn_excluding(gp, ())
-        if base_p['num_components'] != 1 or base_p['disconnected_pads']:
+        if rp['num_components'] != 1 or rp['disconnected_pads']:
             return
+        r = check_net_connectivity(net_id, self.segs, self.vias, self.pads, [],
+                                   return_graph=True, via_in_pad_margin=tol,
+                                   unflashed_hole_only=True, max_seg_width=tol)
+        g = r.get('graph')
+        if not g or not g.get('pad_ids'):
+            return
+        if isinstance(g, dict):
+            g["_edges_immutable"] = True
+            g["_pad_locs_immutable"] = True
+        if isinstance(gp, dict):
+            gp["_edges_immutable"] = True
+            gp["_pad_locs_immutable"] = True
+        base = analyze_conn_excluding(g, ())
         self._g, self._gp = g, gp
-        if isinstance(self._g, dict):
-            self._g["_edges_immutable"] = True
-            self._g["_pad_locs_immutable"] = True
-        if isinstance(self._gp, dict):
-            self._gp["_edges_immutable"] = True
-            self._gp["_pad_locs_immutable"] = True
         self._analyze = analyze_conn_excluding
+        self._default_analyze = analyze_conn_excluding
         self._base_strict_comps = base['num_components']
         self._base_strict_disc = frozenset(base['disconnected_pads'])
         self._base_copper = base.get('num_copper_components', 1)
-        self._base_phys_comps = base_p['num_components']
-        self._base_phys_disc = len(base_p['disconnected_pads'])
+        self._base_phys_comps = 1
+        self._base_phys_disc = 0
 
         # --- via grading: check_weird.via_support_parts, the checker's model --
         dropp = set(droppable_via_ids or ())
@@ -3367,20 +3362,65 @@ class StrictRemovalModel:
                         return False
         return True
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for _gk in ('_g', '_gp'):
+            _gd = state.get(_gk)
+            if isinstance(_gd, dict) and '_rust_conn_eval' in _gd:
+                _gd2 = _gd.copy()
+                _gd2.pop('_rust_conn_eval', None)
+                state[_gk] = _gd2
+        return state
+
+    def _live_cg(self, g, lazy_init=False):
+        if not (isinstance(g, dict) and g.get('_edges_immutable', False)):
+            return None
+        _cg = g.get('_rust_conn_eval')
+        if _cg is None and lazy_init:
+            self._analyze(g, ())
+            _cg = g.get('_rust_conn_eval')
+        return _cg if (_cg and hasattr(_cg, 'eval_strict_ok')) else None
+
     # ---- the predicate ------------------------------------------------------
     def _trial_checked(self, prev_E, prev_D, E, D):
-        t = self._analyze(self._g, E, D)
-        if t['num_components'] > self._base_strict_comps:
-            return False, prev_E, prev_D
-        _td = t['disconnected_pads']
-        if _td and (not self._base_strict_disc or not self._base_strict_disc.issuperset(_td)):
-            return False, prev_E, prev_D
-        if t.get('num_copper_components', 1) > self._base_copper:
-            return False, prev_E, prev_D
-        tp = self._analyze(self._gp, E, D)
-        if (tp['num_components'] > self._base_phys_comps
-                or len(tp['disconnected_pads']) > self._base_phys_disc):
-            return False, prev_E, prev_D
+        _cg_g = (self._live_cg(self._g)
+                 if (self._analyze is self._default_analyze
+                     and all(type(i) is int for i in E)
+                     and all(type(j) is int for j in D))
+                 else None)
+        if _cg_g is not None:
+            _el = list(E) if E else []
+            _dl = list(D) if D else []
+            _st = _cg_g.eval_strict_ok(_el, _dl, self._base_strict_comps, self._base_copper, True)
+            if _st == 0:
+                return False, prev_E, prev_D
+            if _st == 2:
+                t = self._analyze(self._g, E, D)
+                _td = t['disconnected_pads']
+                if _td and (not self._base_strict_disc or not self._base_strict_disc.issuperset(_td)):
+                    return False, prev_E, prev_D
+            _cg_gp = self._live_cg(self._gp, lazy_init=True)
+            if _cg_gp is not None:
+                if _cg_gp.eval_strict_ok(_el, _dl, 1, 0, False) != 1:
+                    return False, prev_E, prev_D
+            else:
+                tp = self._analyze(self._gp, E, D)
+                if (tp['num_components'] > self._base_phys_comps
+                        or len(tp['disconnected_pads']) > self._base_phys_disc):
+                    return False, prev_E, prev_D
+        else:
+            t = self._analyze(self._g, E, D)
+            if t['num_components'] > self._base_strict_comps:
+                return False, prev_E, prev_D
+            _td = t['disconnected_pads']
+            if _td and (not self._base_strict_disc or not self._base_strict_disc.issuperset(_td)):
+                return False, prev_E, prev_D
+            if t.get('num_copper_components', 1) > self._base_copper:
+                return False, prev_E, prev_D
+            tp = self._analyze(self._gp, E, D)
+            if (tp['num_components'] > self._base_phys_comps
+                    or len(tp['disconnected_pads']) > self._base_phys_disc):
+                return False, prev_E, prev_D
         if not self._dangle_ok(E, D, prev_E, prev_D):
             return False, prev_E, prev_D
         if self._has_new_soft_joint(E, D):
@@ -3708,7 +3748,10 @@ class StrictRemovalModel:
                 else:
                     vias = tuple(j for j in u_vias if j not in D)
                 E_cand = E | frozenset(segs) if E else frozenset(segs)
-                worse, blocked = self._worsened_vias(E_cand, E, _delta=segs)
+                if not self._seg_vias or (len(segs) == 1 and segs[0] not in self._seg_vias):
+                    worse, blocked = (), False
+                else:
+                    worse, blocked = self._worsened_vias(E_cand, E, _delta=segs)
                 if blocked:
                     continue
                 if worse and vias:
@@ -3733,6 +3776,18 @@ class StrictRemovalModel:
                             tie_k = tk
                 pending.append(((-n_freed, neg_len, tie_k), segs, vias, worse, E_cand))
             pending.sort(key=lambda t: t[0])
+            _cut_rej = None
+            _cg_g = self._live_cg(self._g) if self._analyze is self._default_analyze else None
+            if (_cg_g is not None and len(pending) >= 4
+                    and all(type(i) is int for i in round_E)
+                    and all(type(j) is int for j in D)
+                    and hasattr(_cg_g, 'prepare_single_seg_cut_reject')):
+                _cut_rej = _cg_g.prepare_single_seg_cut_reject(
+                    list(round_E) if round_E else [],
+                    list(D) if D else [],
+                    self._base_strict_comps,
+                    self._base_copper,
+                )
             progress = False
             for _key, segs, vias, pre_worse, pre_E_cand in pending:
                 if E is round_E:
@@ -3740,7 +3795,10 @@ class StrictRemovalModel:
                     # `round_E` with `blocked=False`; verify cand/droppable and check
                     # connectivity directly without recomputing `_worsened_vias`.
                     if len(segs) == 1:
-                        if segs[0] not in cand_set:
+                        _s0 = segs[0]
+                        if _s0 not in cand_set:
+                            continue
+                        if _cut_rej is not None and not pre_worse and not vias and _cut_rej[_s0]:
                             continue
                     elif any(i not in cand_set for i in segs):
                         continue

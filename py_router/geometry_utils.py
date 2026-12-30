@@ -709,6 +709,11 @@ def via_copper_layers(via, copper_layers):
     via join" should read -- a via's stored pair is NOT its span (found
     reviewing #1268: an untyped via is through to KiCad, and a typed one also
     joins the layers BETWEEN its ends)."""
+    if type(copper_layers) in (list, tuple):
+        if not copper_layers:
+            return []
+        if _via_field(via, "via_type", "through") not in PARTIAL_VIA_TYPES:
+            return list(copper_layers)
     return [layer for layer in copper_layers if via_on_layer(via, layer)]
 
 

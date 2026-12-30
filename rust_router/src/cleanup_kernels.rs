@@ -1397,6 +1397,417 @@ impl ConnGraphFast {
         }
         (num_pad_comps, num_copper, disconn)
     }
+
+    /// Wave 59: Fast strict-removal gate check without constructing disconnected-pad lists.
+    /// Returns:
+    ///   0 => REJECT (num_pad_comps > max_pad_comps or check_copper && num_copper > max_cu_comps)
+    ///   1 => PASS (passes count limits AND num_pad_comps <= 1 so disconnected_pads is empty)
+    ///   2 => NEED_DISC_CHECK (1 < num_pad_comps <= max_pad_comps; caller checks base_disc superset)
+    pub fn eval_strict_ok(
+        &mut self,
+        excluded_segs: Vec<i64>,
+        excluded_vias: Vec<i64>,
+        max_pad_comps: usize,
+        max_cu_comps: usize,
+        check_copper: bool,
+    ) -> u8 {
+        if self.pad_ids.is_empty() {
+            return 1;
+        }
+        let np = self.num_points;
+        self.stamp_gen = self.stamp_gen.wrapping_add(1);
+        if self.stamp_gen == 0 {
+            self.excl_stamp.fill(0);
+            self.root_count_stamp.fill(0);
+            self.copper_stamp.fill(0);
+            self.stamp_gen = 1;
+        }
+        let gen = self.stamp_gen;
+
+        for (i, slot) in self.parent.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
+
+        for &s in &excluded_segs {
+            if s >= 0 {
+                let p0 = (s as usize).saturating_mul(2);
+                if p0 < np {
+                    self.excl_stamp[p0] = gen;
+                }
+                if p0 + 1 < np {
+                    self.excl_stamp[p0 + 1] = gen;
+                }
+            }
+        }
+        let has_excl_vias = !excluded_vias.is_empty();
+        if has_excl_vias {
+            for &vj in &excluded_vias {
+                if let Some(pts) = self.via_point_ids.get(&vj) {
+                    for &pt in pts {
+                        self.excl_stamp[pt as usize] = gen;
+                    }
+                }
+            }
+        }
+
+        for &(a, b) in &self.edges {
+            if self.excl_stamp[a as usize] == gen || self.excl_stamp[b as usize] == gen {
+                continue;
+            }
+            let ra = find_root(&mut self.parent, a);
+            let rb = find_root(&mut self.parent, b);
+            if ra != rb {
+                self.parent[rb as usize] = ra;
+            }
+        }
+
+        let mut num_pad_comps: usize = 0;
+        let mut num_copper: usize = 0;
+        for &pid in &self.pad_ids {
+            let ru = find_root(&mut self.parent, pid) as usize;
+            if self.root_count_stamp[ru] != gen {
+                self.root_count_stamp[ru] = gen;
+                num_pad_comps += 1;
+                if num_pad_comps > max_pad_comps {
+                    return 0;
+                }
+            }
+            if check_copper && self.copper_stamp[ru] != gen {
+                self.copper_stamp[ru] = gen;
+                num_copper += 1;
+                if num_copper > max_cu_comps {
+                    return 0;
+                }
+            }
+        }
+
+        if check_copper {
+            for &(j, vid) in &self.via_index_repr {
+                if has_excl_vias && excluded_vias.contains(&j) {
+                    continue;
+                }
+                let r = find_root(&mut self.parent, vid) as usize;
+                if self.copper_stamp[r] != gen {
+                    self.copper_stamp[r] = gen;
+                    num_copper += 1;
+                    if num_copper > max_cu_comps {
+                        return 0;
+                    }
+                }
+            }
+            for i in 0..self.num_segments {
+                let p0 = 2 * i;
+                if p0 < np && self.excl_stamp[p0] == gen {
+                    continue;
+                }
+                if p0 < np {
+                    let r = find_root(&mut self.parent, p0 as u32) as usize;
+                    if self.copper_stamp[r] != gen {
+                        self.copper_stamp[r] = gen;
+                        num_copper += 1;
+                        if num_copper > max_cu_comps {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if num_pad_comps <= 1 { 1 } else { 2 }
+    }
+
+    /// Wave 59: O(V + E) iterative Tarjan articulation-point prefilter over the
+    /// segment-contracted active graph G_c(prev_segs, prev_vias).
+    /// Returns `reject[i] == 1` ONLY when removing single segment `i` alone
+    /// (on top of prev_segs, prev_vias with no additional dropped vias) is
+    /// mathematically proven to exceed `max_pad_comps` or `max_cu_comps`.
+    pub fn prepare_single_seg_cut_reject(
+        &mut self,
+        prev_segs: Vec<i64>,
+        prev_vias: Vec<i64>,
+        max_pad_comps: usize,
+        max_cu_comps: usize,
+    ) -> Vec<u8> {
+        let ns = self.num_segments;
+        let mut reject = vec![0u8; ns];
+        if ns == 0 || self.pad_ids.is_empty() {
+            return reject;
+        }
+        let np = self.num_points;
+
+        // Mark excluded points from prev_segs and prev_vias
+        let mut excl = vec![false; np];
+        let mut seg_excl = vec![false; ns];
+        for &s in &prev_segs {
+            if s >= 0 {
+                let su = s as usize;
+                if su < ns {
+                    seg_excl[su] = true;
+                }
+                let p0 = su.saturating_mul(2);
+                if p0 < np {
+                    excl[p0] = true;
+                }
+                if p0 + 1 < np {
+                    excl[p0 + 1] = true;
+                }
+            }
+        }
+        let mut via_excl_set: Set<i64> = Set::default();
+        for &vj in &prev_vias {
+            via_excl_set.insert(vj);
+            if let Some(pts) = self.via_point_ids.get(&vj) {
+                for &pt in pts {
+                    excl[pt as usize] = true;
+                }
+            }
+        }
+
+        // Identify non-segment point IDs (pads, via points, via reprs).
+        // If any pad or non-excluded via repr is already marked excluded (synthetic
+        // overlapping IDs), bail conservatively so exact eval() handles it.
+        let mut non_seg_pt = vec![false; np];
+        for &pid in &self.pad_ids {
+            let pu = pid as usize;
+            if excl[pu] {
+                return reject;
+            }
+            non_seg_pt[pu] = true;
+        }
+        for &(j, vid) in &self.via_index_repr {
+            let vu = vid as usize;
+            if !via_excl_set.contains(&j) && excl[vu] {
+                return reject;
+            }
+            non_seg_pt[vu] = true;
+        }
+        for pts in self.via_point_ids.values() {
+            for &pt in pts {
+                non_seg_pt[pt as usize] = true;
+            }
+        }
+
+        // Segment i is contractible iff active, 2*i+1 < np, neither endpoint is a
+        // pad/via point, and edge (2*i, 2*i+1) exists in self.edges.
+        let mut has_self_edge = vec![false; ns];
+        for &(a, b) in &self.edges {
+            let au = a as usize;
+            let bu = b as usize;
+            if (au ^ 1) == bu {
+                let si = au >> 1;
+                if si < ns {
+                    has_self_edge[si] = true;
+                }
+            }
+        }
+        let mut contractible = vec![false; ns];
+        let mut node_of = vec![u32::MAX; np];
+        let mut n_nodes: usize = 0;
+        for i in 0..ns {
+            let p0 = 2 * i;
+            let p1 = p0 + 1;
+            if !seg_excl[i]
+                && p1 < np
+                && !excl[p0]
+                && !excl[p1]
+                && has_self_edge[i]
+                && !non_seg_pt[p0]
+                && !non_seg_pt[p1]
+            {
+                contractible[i] = true;
+                let nid = n_nodes as u32;
+                n_nodes += 1;
+                node_of[p0] = nid;
+                node_of[p1] = nid;
+            }
+        }
+        for p in 0..np {
+            if !excl[p] && node_of[p] == u32::MAX {
+                node_of[p] = n_nodes as u32;
+                n_nodes += 1;
+            }
+        }
+        if n_nodes == 0 {
+            return reject;
+        }
+
+        // Mark copper and pad flags on contracted vertices
+        let mut is_copper = vec![0u32; n_nodes];
+        let mut has_pad = vec![0u32; n_nodes];
+        for &pid in &self.pad_ids {
+            let u = node_of[pid as usize] as usize;
+            is_copper[u] = 1;
+            has_pad[u] = 1;
+        }
+        for &(j, vid) in &self.via_index_repr {
+            if !via_excl_set.contains(&j) {
+                let u = node_of[vid as usize] as usize;
+                is_copper[u] = 1;
+            }
+        }
+        for i in 0..ns {
+            let p0 = 2 * i;
+            if p0 < np && !excl[p0] {
+                let u = node_of[p0] as usize;
+                is_copper[u] = 1;
+            }
+        }
+
+        // Map contracted node -> contractible segment index (if any)
+        let mut node_to_seg = vec![u32::MAX; n_nodes];
+        for i in 0..ns {
+            if contractible[i] {
+                node_to_seg[node_of[2 * i] as usize] = i as u32;
+            }
+        }
+
+        // Build CSR adjacency list of G_c
+        let mut deg = vec![0usize; n_nodes];
+        for &(a, b) in &self.edges {
+            let au = a as usize;
+            let bu = b as usize;
+            if excl[au] || excl[bu] {
+                continue;
+            }
+            let na = node_of[au] as usize;
+            let nb = node_of[bu] as usize;
+            if na != nb {
+                deg[na] += 1;
+                deg[nb] += 1;
+            }
+        }
+        let mut head = vec![0usize; n_nodes + 1];
+        for u in 0..n_nodes {
+            head[u + 1] = head[u] + deg[u];
+        }
+        let mut adj = vec![0u32; head[n_nodes]];
+        let mut cur = head[..n_nodes].to_vec();
+        for &(a, b) in &self.edges {
+            let au = a as usize;
+            let bu = b as usize;
+            if excl[au] || excl[bu] {
+                continue;
+            }
+            let na = node_of[au] as usize;
+            let nb = node_of[bu] as usize;
+            if na != nb {
+                adj[cur[na]] = nb as u32;
+                cur[na] += 1;
+                adj[cur[nb]] = na as u32;
+                cur[nb] += 1;
+            }
+        }
+
+        // Iterative Tarjan articulation-point DFS over all components of G_c
+        let mut tin = vec![0u32; n_nodes];
+        let mut low = vec![0u32; n_nodes];
+        let mut sub_cu = vec![0u32; n_nodes];
+        let mut sub_pad = vec![0u32; n_nodes];
+        let mut cut_cu_pieces = vec![0u32; n_nodes];
+        let mut cut_cu_total = vec![0u32; n_nodes];
+        let mut cut_pad_pieces = vec![0u32; n_nodes];
+        let mut cut_pad_total = vec![0u32; n_nodes];
+        let mut seg_stats: Vec<(usize, usize, usize, bool)> = Vec::new();
+        let mut cur_copper_comps: usize = 0;
+        let mut cur_pad_comps: usize = 0;
+        let mut timer: u32 = 0;
+        let mut comp_nodes: Vec<usize> = Vec::new();
+        let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+        const NONE_PARENT: usize = usize::MAX;
+
+        for start in 0..n_nodes {
+            if tin[start] != 0 {
+                continue;
+            }
+            comp_nodes.clear();
+            timer += 1;
+            tin[start] = timer;
+            low[start] = timer;
+            sub_cu[start] = is_copper[start];
+            sub_pad[start] = has_pad[start];
+            comp_nodes.push(start);
+            stack.push((start, NONE_PARENT, head[start]));
+
+            while let Some((u, parent, mut ei)) = stack.pop() {
+                let end_e = head[u + 1];
+                let mut pushed_child = false;
+                while ei < end_e {
+                    let v = adj[ei] as usize;
+                    ei += 1;
+                    if v == parent {
+                        continue;
+                    }
+                    if tin[v] == 0 {
+                        stack.push((u, parent, ei));
+                        timer += 1;
+                        tin[v] = timer;
+                        low[v] = timer;
+                        sub_cu[v] = is_copper[v];
+                        sub_pad[v] = has_pad[v];
+                        comp_nodes.push(v);
+                        stack.push((v, u, head[v]));
+                        pushed_child = true;
+                        break;
+                    } else if tin[v] < low[u] {
+                        low[u] = tin[v];
+                    }
+                }
+                if !pushed_child && parent != NONE_PARENT {
+                    if low[u] < low[parent] {
+                        low[parent] = low[u];
+                    }
+                    sub_cu[parent] += sub_cu[u];
+                    sub_pad[parent] += sub_pad[u];
+                    if parent == start || low[u] >= tin[parent] {
+                        if sub_cu[u] > 0 {
+                            cut_cu_pieces[parent] += 1;
+                            cut_cu_total[parent] += sub_cu[u];
+                        }
+                        if sub_pad[u] > 0 {
+                            cut_pad_pieces[parent] += 1;
+                            cut_pad_total[parent] += sub_pad[u];
+                        }
+                    }
+                }
+            }
+
+            let comp_cu = sub_cu[start];
+            let comp_pad = sub_pad[start];
+            if comp_cu > 0 {
+                cur_copper_comps += 1;
+            }
+            if comp_pad > 0 {
+                cur_pad_comps += 1;
+            }
+            let comp_has_pad = comp_pad > 0;
+            for &u in &comp_nodes {
+                let si_u32 = node_to_seg[u];
+                if si_u32 == u32::MAX {
+                    continue;
+                }
+                let (m_cu, m_pad) = if u == start {
+                    (cut_cu_pieces[u] as usize, cut_pad_pieces[u] as usize)
+                } else {
+                    let parent_cu = comp_cu.saturating_sub(cut_cu_total[u] + is_copper[u]);
+                    let parent_pad = comp_pad.saturating_sub(cut_pad_total[u] + has_pad[u]);
+                    (
+                        cut_cu_pieces[u] as usize + usize::from(parent_cu > 0),
+                        cut_pad_pieces[u] as usize + usize::from(parent_pad > 0),
+                    )
+                };
+                seg_stats.push((si_u32 as usize, m_cu, m_pad, comp_has_pad));
+            }
+        }
+
+        for (si, m_cu, m_pad, comp_has_pad) in seg_stats {
+            let new_cu = cur_copper_comps - 1 + m_cu;
+            let new_pad = cur_pad_comps - usize::from(comp_has_pad) + m_pad;
+            if new_cu > max_cu_comps || new_pad > max_pad_comps {
+                reject[si] = 1;
+            }
+        }
+        reject
+    }
 }
 
 
@@ -2854,6 +3265,327 @@ pub fn paint_domain_halo_rs<'py>(
     Ok(out.into_pyarray(py))
 }
 
+/// Wave 59: Fast Rust segment-to-via barrel contact scan for `check_weird.via_support_parts_batch`.
+/// Extracts segment coordinates directly via PyO3 FFI, validates identical numeric/subnormal bounds
+/// (returning None to trigger exact Python fallback on any edge value), uses a 2.0mm spatial grid
+/// when worthwhile, and matches `_pt_seg_dist(vx, vy, sx, sy, ex, ey) < r + sw * 0.5 - 1e-6` bit-for-bit.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+pub fn via_support_seg_hits_rs<'py>(
+    py: Python<'py>,
+    vias_xyrm: Vec<(f64, f64, f64, u64)>,
+    segs: &Bound<'py, PyAny>,
+    layer_to_idx: &Bound<'py, pyo3::types::PyDict>,
+) -> PyResult<Option<Vec<Vec<(usize, u8)>>>> {
+    use pyo3::ffi;
+    use pyo3::types::{PyList, PySequence};
+    use std::ffi::CString;
+
+    let n_vias = vias_xyrm.len();
+    if n_vias == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let mut max_r: f64 = 0.0;
+    for &(vx, vy, r, _) in &vias_xyrm {
+        if !(vx > -1e5 && vx < 1e5 && vy > -1e5 && vy < 1e5 && r >= 0.0 && r < 1e4) {
+            return Ok(None);
+        }
+        if r > max_r {
+            max_r = r;
+        }
+    }
+
+    let seg_list_owned;
+    let seg_list: &Bound<'_, PyList> = if let Ok(lst) = segs.downcast::<PyList>() {
+        lst
+    } else if let Ok(seq) = segs.downcast::<PySequence>() {
+        seg_list_owned = seq.to_list()?;
+        &seg_list_owned
+    } else {
+        return Ok(None);
+    };
+    let n_segs = seg_list.len();
+    if n_segs == 0 {
+        return Ok(Some(vec![Vec::new(); n_vias]));
+    }
+
+    #[derive(Clone, Copy)]
+    struct VSeg {
+        idx: usize,
+        layer: u8,
+        sx: f64,
+        sy: f64,
+        ex: f64,
+        ey: f64,
+        hw: f64,
+        minx: f64,
+        maxx: f64,
+        miny: f64,
+        maxy: f64,
+    }
+
+    let mut seg_recs: Vec<VSeg> = Vec::with_capacity(n_segs);
+    let c_sx = CString::new("start_x").unwrap();
+    let c_sy = CString::new("start_y").unwrap();
+    let c_ex = CString::new("end_x").unwrap();
+    let c_ey = CString::new("end_y").unwrap();
+    let c_w = CString::new("width").unwrap();
+    let c_l = CString::new("layer").unwrap();
+    let mut fallback = false;
+    let mut py_err: Option<PyErr> = None;
+
+    unsafe {
+        let k_sx = ffi::PyUnicode_InternFromString(c_sx.as_ptr());
+        let k_sy = ffi::PyUnicode_InternFromString(c_sy.as_ptr());
+        let k_ex = ffi::PyUnicode_InternFromString(c_ex.as_ptr());
+        let k_ey = ffi::PyUnicode_InternFromString(c_ey.as_ptr());
+        let k_w = ffi::PyUnicode_InternFromString(c_w.as_ptr());
+        let k_l = ffi::PyUnicode_InternFromString(c_l.as_ptr());
+        let list_ptr = seg_list.as_ptr();
+        let dict_ptr = layer_to_idx.as_ptr();
+
+        let get_exact_float = |item: *mut ffi::PyObject, key: *mut ffi::PyObject| -> PyResult<Option<f64>> {
+            let obj = ffi::PyObject_GetAttr(item, key);
+            if obj.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let ok = ffi::PyFloat_CheckExact(obj) != 0;
+            let val = if ok { Some(ffi::PyFloat_AsDouble(obj)) } else { None };
+            ffi::Py_DECREF(obj);
+            Ok(val)
+        };
+        let get_num_float = |item: *mut ffi::PyObject, key: *mut ffi::PyObject| -> PyResult<Option<f64>> {
+            let obj = ffi::PyObject_GetAttr(item, key);
+            if obj.is_null() {
+                return Err(PyErr::fetch(py));
+            }
+            let val = if ffi::PyFloat_CheckExact(obj) != 0 {
+                Some(ffi::PyFloat_AsDouble(obj))
+            } else if ffi::PyLong_CheckExact(obj) != 0 {
+                let v = ffi::PyLong_AsDouble(obj);
+                if v == -1.0 && !ffi::PyErr_Occurred().is_null() {
+                    ffi::PyErr_Clear();
+                    None
+                } else {
+                    Some(v)
+                }
+            } else {
+                None
+            };
+            ffi::Py_DECREF(obj);
+            Ok(val)
+        };
+
+        for i in 0..n_segs {
+            let item = ffi::PyList_GetItem(list_ptr, i as ffi::Py_ssize_t);
+            if item.is_null() {
+                py_err = Some(PyErr::fetch(py));
+                break;
+            }
+            ffi::Py_INCREF(item);
+            let l_obj = ffi::PyObject_GetAttr(item, k_l);
+            if l_obj.is_null() {
+                ffi::Py_DECREF(item);
+                py_err = Some(PyErr::fetch(py));
+                break;
+            }
+            let l_val = ffi::PyDict_GetItemWithError(dict_ptr, l_obj);
+            ffi::Py_DECREF(l_obj);
+            if l_val.is_null() {
+                if !ffi::PyErr_Occurred().is_null() {
+                    ffi::Py_DECREF(item);
+                    py_err = Some(PyErr::fetch(py));
+                    break;
+                }
+                ffi::Py_DECREF(item);
+                continue;
+            }
+            if ffi::PyLong_CheckExact(l_val) == 0 {
+                ffi::Py_DECREF(item);
+                fallback = true;
+                break;
+            }
+            let l_raw = ffi::PyLong_AsLong(l_val);
+            if (l_raw == -1 && !ffi::PyErr_Occurred().is_null()) || !(0..64).contains(&l_raw) {
+                if !ffi::PyErr_Occurred().is_null() {
+                    ffi::PyErr_Clear();
+                }
+                ffi::Py_DECREF(item);
+                fallback = true;
+                break;
+            }
+            let layer = l_raw as u8;
+            let sx = match get_exact_float(item, k_sx) {
+                Ok(Some(v)) => v,
+                Ok(None) => { ffi::Py_DECREF(item); fallback = true; break; }
+                Err(e) => { ffi::Py_DECREF(item); py_err = Some(e); break; }
+            };
+            let sy = match get_exact_float(item, k_sy) {
+                Ok(Some(v)) => v,
+                Ok(None) => { ffi::Py_DECREF(item); fallback = true; break; }
+                Err(e) => { ffi::Py_DECREF(item); py_err = Some(e); break; }
+            };
+            let ex = match get_exact_float(item, k_ex) {
+                Ok(Some(v)) => v,
+                Ok(None) => { ffi::Py_DECREF(item); fallback = true; break; }
+                Err(e) => { ffi::Py_DECREF(item); py_err = Some(e); break; }
+            };
+            let ey = match get_exact_float(item, k_ey) {
+                Ok(Some(v)) => v,
+                Ok(None) => { ffi::Py_DECREF(item); fallback = true; break; }
+                Err(e) => { ffi::Py_DECREF(item); py_err = Some(e); break; }
+            };
+            let sw = match get_num_float(item, k_w) {
+                Ok(Some(v)) => v,
+                Ok(None) => { ffi::Py_DECREF(item); fallback = true; break; }
+                Err(e) => { ffi::Py_DECREF(item); py_err = Some(e); break; }
+            };
+            ffi::Py_DECREF(item);
+            if !(sx > -1e5 && sx < 1e5 && sy > -1e5 && sy < 1e5
+                && ex > -1e5 && ex < 1e5 && ey > -1e5 && ey < 1e5
+                && sw >= 0.0 && sw < 1e4)
+            {
+                fallback = true;
+                break;
+            }
+            if (sx != ex || sy != ey)
+                && (ex - sx) > -1e-100 && (ex - sx) < 1e-100
+                && (ey - sy) > -1e-100 && (ey - sy) < 1e-100
+            {
+                fallback = true;
+                break;
+            }
+            seg_recs.push(VSeg {
+                idx: i,
+                layer,
+                sx,
+                sy,
+                ex,
+                ey,
+                hw: sw * 0.5,
+                minx: sx.min(ex),
+                maxx: sx.max(ex),
+                miny: sy.min(ey),
+                maxy: sy.max(ey),
+            });
+        }
+
+        ffi::Py_DECREF(k_sx);
+        ffi::Py_DECREF(k_sy);
+        ffi::Py_DECREF(k_ex);
+        ffi::Py_DECREF(k_ey);
+        ffi::Py_DECREF(k_w);
+        ffi::Py_DECREF(k_l);
+    }
+
+    if let Some(e) = py_err {
+        return Err(e);
+    }
+    if fallback {
+        return Ok(None);
+    }
+
+    let mut norm_lazy: Option<Norm<'py>> = None;
+    let check_hit = |vx: f64, vy: f64, r: f64, s: &VSeg, norm_slot: &mut Option<Norm<'py>>| -> PyResult<bool> {
+        let lim = r + s.hw - 1e-6;
+        let lbb = lim + 1e-4;
+        if vx < s.minx - lbb || vx > s.maxx + lbb || vy < s.miny - lbb || vy > s.maxy + lbb {
+            return Ok(false);
+        }
+        let dx = s.ex - s.sx;
+        let dy = s.ey - s.sy;
+        let (rx, ry) = if dx == 0.0 && dy == 0.0 {
+            (vx - s.sx, vy - s.sy)
+        } else {
+            let mut t = ((vx - s.sx) * dx + (vy - s.sy) * dy) / (dx * dx + dy * dy);
+            if t < 0.0 {
+                t = 0.0;
+            } else if t > 1.0 {
+                t = 1.0;
+            }
+            (vx - (s.sx + t * dx), vy - (s.sy + t * dy))
+        };
+        let d_fast = rx.hypot(ry);
+        if (d_fast - lim).abs() > 1e-11 {
+            return Ok(d_fast < lim);
+        }
+        if norm_slot.is_none() {
+            *norm_slot = Some(Norm::new(py)?);
+        }
+        let d_exact = norm_slot.as_ref().unwrap().length(rx, ry)?;
+        Ok(d_exact < lim)
+    };
+
+    let mut out: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n_vias];
+
+    if n_vias.saturating_mul(seg_recs.len()) <= 256 {
+        for (vi, &(vx, vy, r, mask)) in vias_xyrm.iter().enumerate() {
+            let hits = &mut out[vi];
+            for s in &seg_recs {
+                if s.layer >= 64 || ((mask >> s.layer) & 1) == 0 {
+                    continue;
+                }
+                if check_hit(vx, vy, r, s, &mut norm_lazy)? {
+                    hits.push((s.idx, s.layer));
+                }
+            }
+        }
+        return Ok(Some(out));
+    }
+
+    let mut grid: FxHashMap<(u8, i32, i32), Vec<usize>> = FxHashMap::default();
+    let mut large_by_layer: FxHashMap<u8, Vec<usize>> = FxHashMap::default();
+    for (ri, s) in seg_recs.iter().enumerate() {
+        let pad_s = max_r + s.hw + 1e-3;
+        let gx0 = ((s.minx - pad_s) * 0.5).floor() as i32;
+        let gx1 = ((s.maxx + pad_s) * 0.5).floor() as i32;
+        let gy0 = ((s.miny - pad_s) * 0.5).floor() as i32;
+        let gy1 = ((s.maxy + pad_s) * 0.5).floor() as i32;
+        let ncells = (gx1 as i64 - gx0 as i64 + 1) * (gy1 as i64 - gy0 as i64 + 1);
+        if ncells > 24 {
+            large_by_layer.entry(s.layer).or_default().push(ri);
+        } else {
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    grid.entry((s.layer, gx, gy)).or_default().push(ri);
+                }
+            }
+        }
+    }
+
+    for (vi, &(vx, vy, r, mask)) in vias_xyrm.iter().enumerate() {
+        let gx = (vx * 0.5).floor() as i32;
+        let gy = (vy * 0.5).floor() as i32;
+        let hits = &mut out[vi];
+        let mut m = mask;
+        while m != 0 {
+            let l = m.trailing_zeros() as u8;
+            m &= m - 1;
+            if let Some(bkt) = grid.get(&(l, gx, gy)) {
+                for &ri in bkt {
+                    let s = &seg_recs[ri];
+                    if check_hit(vx, vy, r, s, &mut norm_lazy)? {
+                        hits.push((s.idx, s.layer));
+                    }
+                }
+            }
+            if let Some(lbkt) = large_by_layer.get(&l) {
+                for &ri in lbkt {
+                    let s = &seg_recs[ri];
+                    if check_hit(vx, vy, r, s, &mut norm_lazy)? {
+                        hits.push((s.idx, s.layer));
+                    }
+                }
+            }
+        }
+        if hits.len() > 1 {
+            hits.sort_unstable_by_key(|&(idx, _)| idx);
+        }
+    }
+
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3167,5 +3899,90 @@ mod tests {
         let med = dedup_sorted_round4_preserving_sign([-0.25, -0.00001, 0.35].into_iter());
         assert_eq!(med.len(), 3);
         assert_eq!(med[1].to_bits(), (-0.0f64).to_bits());
+    }
+
+    #[test]
+    fn wave59_conn_graph_cut_reject_and_eval_strict_ok_exact() {
+        let edges2 = vec![
+            (0, 1), (2, 3), (4, 5), (6, 7),
+            (8, 0), (1, 2), (3, 4), (5, 9),
+            (1, 6), (7, 4),
+        ];
+        let mut cg = ConnGraphFast::new(10, edges2, vec![8, 9], vec![], vec![], 4).unwrap();
+        let rej = cg.prepare_single_seg_cut_reject(vec![], vec![], 1, 1);
+        assert_eq!(rej, vec![1, 0, 1, 0]);
+        for i in 0..4 {
+            let (pc, cc, _) = cg.eval(vec![i as i64], vec![]);
+            let exact_bad = pc > 1 || cc > 1;
+            assert_eq!(rej[i] == 1, exact_bad, "seg {i} mismatch");
+            let st = cg.eval_strict_ok(vec![i as i64], vec![], 1, 1, true);
+            assert_eq!(st == 0, exact_bad, "eval_strict_ok seg {i}");
+        }
+        let rej2 = cg.prepare_single_seg_cut_reject(vec![3], vec![], 1, 1);
+        assert_eq!(rej2, vec![1, 1, 1, 0]);
+
+        let edges_island = vec![
+            (0, 1), (2, 3), (4, 5), (6, 7),
+            (8, 0), (1, 9), (1, 2), (3, 6),
+        ];
+        let mut cg2 = ConnGraphFast::new(10, edges_island, vec![8, 9], vec![], vec![], 4).unwrap();
+        let r_base = cg2.prepare_single_seg_cut_reject(vec![], vec![], 1, 2);
+        assert_eq!(r_base, vec![1, 1, 0, 0]);
+        let r_after_island = cg2.prepare_single_seg_cut_reject(vec![2], vec![], 1, 2);
+        assert_eq!(r_after_island, vec![1, 0, 0, 0]);
+        for i in [0usize, 1, 3] {
+            let (pc, cc, _) = cg2.eval(vec![2, i as i64], vec![]);
+            assert_eq!(r_after_island[i] == 1, pc > 1 || cc > 2, "island seg {i}");
+        }
+
+        let mut seed: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..40 {
+            let ns = (next() % 10 + 2) as usize;
+            let n_pads = (next() % 4 + 2) as usize;
+            let np = 2 * ns + n_pads;
+            let mut es = Vec::new();
+            for i in 0..ns {
+                if next() % 7 != 0 {
+                    es.push(((2 * i) as i64, (2 * i + 1) as i64));
+                }
+            }
+            let n_extra = (next() % (ns * 3) as u64 + 1) as usize;
+            for _ in 0..n_extra {
+                let a = (next() as usize % np) as i64;
+                let b = (next() as usize % np) as i64;
+                es.push((a, b));
+            }
+            let pids: Vec<i64> = ((2 * ns)..np).map(|x| x as i64).collect();
+            let mut g = ConnGraphFast::new(np, es, pids, vec![], vec![], ns).unwrap();
+            let (b_pc, b_cc, _) = g.eval(vec![], vec![]);
+            let max_pc = b_pc;
+            let max_cc = b_cc;
+            let prev_s = if next() % 3 == 0 { vec![(next() as usize % ns) as i64] } else { vec![] };
+            let cut = g.prepare_single_seg_cut_reject(prev_s.clone(), vec![], max_pc, max_cc);
+            for i in 0..ns {
+                if prev_s.contains(&(i as i64)) {
+                    assert_eq!(cut[i], 0);
+                    continue;
+                }
+                let mut ex = prev_s.clone();
+                ex.push(i as i64);
+                let (pc, cc, _) = g.eval(ex.clone(), vec![]);
+                let exact_fail = pc > max_pc || cc > max_cc;
+                if cut[i] == 1 {
+                    assert!(exact_fail, "FALSE POSITIVE cut reject on seg {i}: pc={pc}>{max_pc}, cc={cc}>{max_cc}");
+                }
+                let st = g.eval_strict_ok(ex, vec![], max_pc, max_cc, true);
+                assert_eq!(st == 0, exact_fail, "eval_strict_ok mismatch on seg {i}");
+                if !exact_fail {
+                    assert_eq!(st, if pc <= 1 { 1 } else { 2 });
+                }
+            }
+        }
     }
 }

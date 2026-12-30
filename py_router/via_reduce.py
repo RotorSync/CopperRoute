@@ -1473,11 +1473,13 @@ def consolidate_close_same_net_vias(
                     base_dangles = dangling_end_count_fn(net_segs, net_vias, net_pads)
                     base_cyc, base_cu_comps = _build_net_topology(
                         net_segs, net_vias, net_pads, copper_layers, tol)
-                    base_sup_round = {}
-                    for _vv_r in net_vias:
-                        _, _fx_r, _bs_r = via_support_parts(
-                            _vv_r, net_segs, net_pads, [], copper_layers)
-                        base_sup_round[id(_vv_r)] = len(set(_fx_r) | set(_bs_r.values()))
+                    from check_weird import via_support_parts_batch as _vsp_batch_vr
+                    base_sup_round = {
+                        id(_vv_r): len(set(_fx_r) | set(_bs_r.values()))
+                        for _vv_r, (_, _fx_r, _bs_r) in zip(
+                            net_vias, _vsp_batch_vr(net_vias, net_segs, net_pads, [], copper_layers)
+                        )
+                    }
 
                 _layers_union = sorted(set(via_layers[id(va)]) | set(via_layers[id(vb)]))
                 c_min_ab = min(float(lc_map.get(L, 1.0)) for L in _layers_union)
@@ -1743,12 +1745,22 @@ def consolidate_close_same_net_vias(
                     if _test_trial([]):
                         chosen_extra = []
                     else:
-                        # Try dropping a single direct link between v_drop and v_keep
-                        links = {L: _removable_direct_link(L) for L in drop_layers}
-                        for L in drop_layers:
-                            if links[L] and _test_trial([], links[L]):
-                                chosen_extra, chosen_drop = [], links[L]
-                                break
+                        # Lazily compute direct links per layer and skip removal-only link
+                        # trials whenever dropping v_drop alone already broke pad connectivity.
+                        _links_cache: Dict[str, List[Segment]] = {}
+                        def _get_link(L_q: str) -> List[Segment]:
+                            res_l = _links_cache.get(L_q)
+                            if res_l is None:
+                                res_l = _removable_direct_link(L_q)
+                                _links_cache[L_q] = res_l
+                            return res_l
+
+                        if _con_bare_drop_conn.get(id(v_drop)) is not False:
+                            for L in drop_layers:
+                                _lnk = _get_link(L)
+                                if _lnk and _test_trial([], _lnk):
+                                    chosen_extra, chosen_drop = [], _lnk
+                                    break
                         if chosen_extra is None:
                             bridges: Dict[str, Optional[List[Segment]]] = {}
                             # Try single-layer bridges (cheapest layer first), skipping
@@ -1769,9 +1781,11 @@ def consolidate_close_same_net_vias(
                                     chosen_extra = br
                                     break
                                 for L2 in drop_layers:
-                                    if L2 != L and links[L2] and _test_trial(br, links[L2]):
-                                        chosen_extra, chosen_drop = br, links[L2]
-                                        break
+                                    if L2 != L:
+                                        _lnk2 = _get_link(L2)
+                                        if _lnk2 and _test_trial(br, _lnk2):
+                                            chosen_extra, chosen_drop = br, _lnk2
+                                            break
                                 if chosen_extra is not None:
                                     break
                             # Fallback: pair of bridges on two layers
