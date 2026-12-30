@@ -172,7 +172,10 @@ def _pad_geom_sig(pbn):
             (id(pad), pad.global_x, pad.global_y, pad.size_x, pad.size_y,
              getattr(pad, 'shape', None), tuple(pad.layers or ()),
              getattr(pad, 'rotation', 0.0), getattr(pad, 'rect_rotation', 0.0),
-             getattr(pad, 'drill', 0.0), getattr(pad, 'roundrect_rratio', 0.0),
+             getattr(pad, 'drill', 0.0), getattr(pad, 'drill_w', 0.0),
+             getattr(pad, 'drill_h', 0.0), getattr(pad, 'hole_x', 0.0),
+             getattr(pad, 'hole_y', 0.0), getattr(pad, 'pad_type', None),
+             getattr(pad, 'roundrect_rratio', 0.0),
              getattr(pad, 'local_clearance', 0.0),
              tuple(tuple((pt[0], pt[1]) for pt in poly)
                    for poly in (getattr(pad, 'polygons', None) or ())))
@@ -951,10 +954,29 @@ def _foreign_seg_exempt(pcb_data, layer, net_id, n_rows, validated=False):
     if hit is not None and len(hit) == n_rows:
         return hit
     rows, nets = per_layer.get((layer, 'giftrows'), ([], []))
+    if not rows:
+        ekey = (layer, 'empty_exempt')
+        emask = per_layer.get(ekey)
+        if emask is None or len(emask) != n_rows:
+            emask = np.zeros(n_rows, dtype=bool)
+            emask.setflags(write=False)
+            per_layer[ekey] = emask
+        per_layer[key] = emask
+        return emask
+    matched = [_i for _i, _lift in zip(rows, nets) if _i < n_rows and net_id in _lift]
+    if not matched:
+        ekey = (layer, 'empty_exempt')
+        emask = per_layer.get(ekey)
+        if emask is None or len(emask) != n_rows:
+            emask = np.zeros(n_rows, dtype=bool)
+            emask.setflags(write=False)
+            per_layer[ekey] = emask
+        per_layer[key] = emask
+        return emask
     mask = np.zeros(n_rows, dtype=bool)
-    for _i, _lift in zip(rows, nets):
-        if _i < n_rows and net_id in _lift:
-            mask[_i] = True
+    for _i in matched:
+        mask[_i] = True
+    mask.setflags(write=False)
     per_layer[key] = mask
     return mask
 
@@ -1188,34 +1210,56 @@ def _foreign_hole_capsules(pcb_data):
     AUDIO1, drill 1.700, override 0.400 vs the 0.20 floor). Callers opt in via
     `_seg_foreign_hole_dist(..., base_clearance=...)`; the array is inert for
     the 0.0 that every other corpus NPTH pad carries."""
+    pbn = pcb_data.pads_by_net
+    cache = getattr(pcb_data, '_foreign_hole_cap_cache', None)
+    trust = getattr(pcb_data, '_foreign_pad_arr_trust', False)
+    pad_rev = (getattr(pcb_data, '_paste_assoc_rev', 0), getattr(pcb_data, '_pad_geom_rev', 0))
+    trust_key = None
+    if trust:
+        _meta = getattr(pcb_data, '_board_pad_bounds_meta', None)
+        if isinstance(_meta, tuple) and isinstance(_meta[0], tuple) and _meta[0][0] == id(pbn):
+            trust_key = (_meta[0], pad_rev)
+            if (cache is not None and len(cache) == 4
+                    and cache[2] is pbn and cache[1] == trust_key):
+                return cache[3]
+    sig = (sum(len(p) for p in pbn.values()), pad_rev, getattr(pcb_data, '_copper_epoch', 0))
+    # Codex Wave 84 M1/L5: require identical pbn container (prevents id() reuse),
+    # and NEVER promote stale arrays when a validated trust_key differs!
+    if (cache is not None and len(cache) == 4
+            and cache[2] is pbn and cache[0] == sig
+            and (trust_key is None or cache[1] is None or cache[1] == trust_key)):
+        if trust_key is not None and cache[1] is None:
+            # Verify live pad geometry matches trust_key before sealing
+            if _pad_geom_sig(pbn) == trust_key[0]:
+                pcb_data._foreign_hole_cap_cache = (sig, trust_key, pbn, cache[3])
+                return cache[3]
+        else:
+            return cache[3]
     from check_drc import _pad_has_no_copper
     from kicad_parser import pad_drill_capsule
-    sig = (sum(len(p) for p in pcb_data.pads_by_net.values()), getattr(pcb_data, '_copper_epoch', 0))
-    cache = getattr(pcb_data, '_foreign_hole_cap_cache', None)
-    if cache is None or cache[0] != sig:
-        nid, ax, ay, bx, by, r, lc = [], [], [], [], [], [], []
-        for pad_net, pads in pcb_data.pads_by_net.items():
-            for pad in pads:
-                if (getattr(pad, 'drill', 0) or 0) <= 0:
-                    continue
-                # #441: ring-uncovered PLATED pads join the no-copper ones --
-                # same test add_drill_hole_obstacles and check_drc use, so the
-                # map, the grader and the movers agree on what an exposed drill
-                # is.
-                if not (_pad_has_no_copper(pad)
-                        or max(pad.size_x, pad.size_y) < pad.drill):
-                    continue
-                (p1x, p1y), (p2x, p2y), hr = pad_drill_capsule(pad)
-                nid.append(pad_net)
-                ax.append(p1x); ay.append(p1y); bx.append(p2x); by.append(p2y)
-                r.append(hr)
-                lc.append(getattr(pad, 'local_clearance', 0.0) or 0.0)
-        cache = (sig, (np.asarray(nid, dtype=np.int64), np.asarray(ax, dtype=float),
-                       np.asarray(ay, dtype=float), np.asarray(bx, dtype=float),
-                       np.asarray(by, dtype=float), np.asarray(r, dtype=float),
-                       np.asarray(lc, dtype=float)))
-        pcb_data._foreign_hole_cap_cache = cache
-    return cache[1]
+    nid, ax, ay, bx, by, r, lc = [], [], [], [], [], [], []
+    for pad_net, pads in pbn.items():
+        for pad in pads:
+            if (getattr(pad, 'drill', 0) or 0) <= 0:
+                continue
+            # #441: ring-uncovered PLATED pads join the no-copper ones --
+            # same test add_drill_hole_obstacles and check_drc use, so the
+            # map, the grader and the movers agree on what an exposed drill
+            # is.
+            if not (_pad_has_no_copper(pad)
+                    or max(pad.size_x, pad.size_y) < pad.drill):
+                continue
+            (p1x, p1y), (p2x, p2y), hr = pad_drill_capsule(pad)
+            nid.append(pad_net)
+            ax.append(p1x); ay.append(p1y); bx.append(p2x); by.append(p2y)
+            r.append(hr)
+            lc.append(getattr(pad, 'local_clearance', 0.0) or 0.0)
+    arrays = (np.asarray(nid, dtype=np.int64), np.asarray(ax, dtype=float),
+              np.asarray(ay, dtype=float), np.asarray(bx, dtype=float),
+              np.asarray(by, dtype=float), np.asarray(r, dtype=float),
+              np.asarray(lc, dtype=float))
+    pcb_data._foreign_hole_cap_cache = (sig, trust_key, pbn, arrays)
+    return arrays
 
 
 def _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,

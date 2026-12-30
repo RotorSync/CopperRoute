@@ -7762,22 +7762,42 @@ def _seg_cross_point(ax, ay, bx, by, cx, cy, dx, dy):
 from contextlib import contextmanager as _contextmanager
 
 
+from kicad_parser import Pad as _PCB_PAD_CLS
+
+
 def _pad_copper_bbox(pad):
     """Conservative board-frame (x0, y0, x1, y1) covering a pad's copper,
     rotated outline, custom/trapezoid/padstack polygons, and offset/slot drill capsule."""
+    if type(pad) is _PCB_PAD_CLS:
+        gx = float(pad.global_x or 0.0)
+        gy = float(pad.global_y or 0.0)
+        sx = float(pad.size_x or 0.0)
+        sy = float(pad.size_y or 0.0)
+        rot = pad.rect_rotation or pad.rotation or 0.0
+        if rot:
+            r_ext = math.hypot(sx, sy) * 0.5
+            x0, y0, x1, y1 = gx - r_ext, gy - r_ext, gx + r_ext, gy + r_ext
+        else:
+            hx, hy = sx * 0.5, sy * 0.5
+            x0, y0, x1, y1 = gx - hx, gy - hy, gx + hx, gy + hy
+        if (not pad.polygons and not pad.trapezoid_layer_specs
+                and not pad.trapezoid_polygons
+                and not pad.drill and not pad.drill_w and not pad.drill_h):
+            return (x0, y0, x1, y1)
+    else:
+        gx = float(getattr(pad, 'global_x', getattr(pad, 'x', 0.0)) or 0.0)
+        gy = float(getattr(pad, 'global_y', getattr(pad, 'y', 0.0)) or 0.0)
+        sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
+        sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
+        rot = (getattr(pad, 'rect_rotation', 0.0) or 0.0) or (getattr(pad, 'rotation', 0.0) or 0.0)
+        if rot:
+            r_ext = math.hypot(sx, sy) * 0.5
+            x0, y0, x1, y1 = gx - r_ext, gy - r_ext, gx + r_ext, gy + r_ext
+        else:
+            hx, hy = sx * 0.5, sy * 0.5
+            x0, y0, x1, y1 = gx - hx, gy - hy, gx + hx, gy + hy
     from check_drc import pad_copper_polygons as _pcb_pad_polys
     from kicad_parser import pad_drill_capsule as _pcb_drill_cap
-    gx = float(getattr(pad, 'global_x', getattr(pad, 'x', 0.0)) or 0.0)
-    gy = float(getattr(pad, 'global_y', getattr(pad, 'y', 0.0)) or 0.0)
-    sx = float(getattr(pad, 'size_x', 0.0) or 0.0)
-    sy = float(getattr(pad, 'size_y', 0.0) or 0.0)
-    rot = (getattr(pad, 'rect_rotation', 0.0) or 0.0) or (getattr(pad, 'rotation', 0.0) or 0.0)
-    if rot:
-        r_ext = math.hypot(sx, sy) * 0.5
-        x0, y0, x1, y1 = gx - r_ext, gy - r_ext, gx + r_ext, gy + r_ext
-    else:
-        hx, hy = sx * 0.5, sy * 0.5
-        x0, y0, x1, y1 = gx - hx, gy - hy, gx + hx, gy + hy
     polys = _pcb_pad_polys(pad, layer=None)
     if polys:
         for poly in polys:
@@ -8617,75 +8637,155 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
     # Per-layer pour polygons (+ optional holes) with bboxes for exact geometric
     # pour checks (replaces blanket layer-name veto so a small local pour on L_dst
     # does not block collapsing an unrelated 2-via hop in open space on L_dst).
+    def _build_ring_edges_meta(ring):
+        rxs = [pt[0] for pt in ring]
+        rys = [pt[1] for pt in ring]
+        n_v = len(ring)
+        edges = []
+        for k in range(n_v):
+            ax, ay = ring[k]
+            bx, by = ring[(k + 1) % n_v]
+            edges.append((
+                ax, ay, bx, by,
+                ax if ax < bx else bx, ay if ay < by else by,
+                bx if ax < bx else ax, by if ay < by else ay,
+            ))
+        return (min(rxs), min(rys), max(rxs), max(rys)), edges
+
+    def _is_axis_aligned_rect(poly, px0, py0, px1, py1):
+        if (len(poly) != 4
+                or not (math.isfinite(px0) and math.isfinite(py0)
+                        and math.isfinite(px1) and math.isfinite(py1))
+                or px0 >= px1 or py0 >= py1):
+            return False
+        corners = set()
+        for k in range(4):
+            ax, ay = poly[k]
+            bx, by = poly[(k + 1) & 3]
+            if (ax != px0 and ax != px1) or (ay != py0 and ay != py1):
+                return False
+            if ax != bx and ay != by:
+                return False
+            corners.add((ax, ay))
+        return len(corners) == 4
+
     pour_polys_by_layer = defaultdict(list)
     for z in pour_zones(getattr(pcb_data, 'zones', None)):
         zl = getattr(z, 'layer', None)
         poly = getattr(z, 'polygon', None) or []
         if zl and len(poly) >= 3:
-            xs = [pt[0] for pt in poly]
-            ys = [pt[1] for pt in poly]
+            pbbox, pedges = _build_ring_edges_meta(poly)
+            px0, py0, px1, py1 = pbbox
             holes = [h for h in (getattr(z, 'holes', None) or ()) if len(h) >= 3]
+            hole_meta = [(h, *_build_ring_edges_meta(h)) for h in holes]
+            ring_meta = [(pbbox, pedges)] + [(hb, he) for _, hb, he in hole_meta]
+            is_rect = (not holes) and _is_axis_aligned_rect(poly, px0, py0, px1, py1)
             z_clr = float(getattr(z, 'clearance', 0.0) or 0.0)
             z_nid = getattr(z, 'net_id', None)
-            pour_polys_by_layer[zl].append((poly, holes, (min(xs), min(ys), max(xs), max(ys)), z_clr, z_nid))
+            pour_polys_by_layer[zl].append(
+                (poly, holes, pbbox, z_clr, z_nid, is_rect, ring_meta, hole_meta)
+            )
 
-    def _pt_in_filled_zone(x, y, poly, holes):
+    def _pt_in_filled_zone(x, y, poly, holes, is_rect=False, pbbox=None, hole_meta=None):
+        if is_rect and pbbox is not None:
+            px0, py0, px1, py1 = pbbox
+            if px0 < x < px1 and py0 < y < py1:
+                return True
+            if x < px0 or x > px1 or y < py0 or y > py1:
+                return False
         if not _pip(x, y, poly):
             return False
-        for h in holes:
-            if _pip(x, y, h):
-                return False
+        if hole_meta is not None:
+            for h, (hx0, hy0, hx1, hy1), _ in hole_meta:
+                if (hx0 - 1e-9 <= x <= hx1 + 1e-9
+                        and hy0 - 1e-9 <= y <= hy1 + 1e-9
+                        and _pip(x, y, h)):
+                    return False
+        else:
+            for h in holes:
+                if _pip(x, y, h):
+                    return False
         return True
+
+    _rules_pour = getattr(config, 'rules', None) if config is not None else None
+    _has_rules_pour = (
+        _rules_pour is not None
+        and hasattr(_rules_pour, 'resolve')
+        and hasattr(_rules_pour, 'item_for_net')
+    )
+    _has_layer_clr_cfg = config is not None and hasattr(config, 'layer_clearance')
+    _POUR_REQ_MISS = object()
+    _pour_rule_cache = {}  # (s_net_id, layer, z_nid) -> float (successful rule min only; never caches exceptions)
 
     def _seg_overlaps_pour(s, layer):
         polys = pour_polys_by_layer.get(layer)
         if not polys:
             return False
-        sx0, sx1 = min(s.start_x, s.end_x), max(s.start_x, s.end_x)
-        sy0, sy1 = min(s.start_y, s.end_y), max(s.start_y, s.end_y)
-        s_nc = float((net_clearances or {}).get(s.net_id, clearance) or clearance)
+        x1, y1, x2, y2 = s.start_x, s.start_y, s.end_x, s.end_y
+        if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
+            return True
+        sx0 = x1 if x1 < x2 else x2
+        sx1 = x2 if x1 < x2 else x1
+        sy0 = y1 if y1 < y2 else y2
+        sy1 = y2 if y1 < y2 else y1
+        hw = (s.width or 0.0) * 0.5
+        snid = s.net_id
+        s_nc = float((net_clearances or {}).get(snid, clearance) or clearance)
         s_req = max(clearance, s_nc)
-        if config is not None and hasattr(config, 'layer_clearance'):
+        if _has_layer_clr_cfg:
             s_req = max(s_req, float(config.layer_clearance(layer, s_req) or s_req))
-        _rules_pour = getattr(config, 'rules', None) if config is not None else None
-        for poly, holes, (px0, py0, px1, py1), z_clr, z_nid in polys:
+        for poly, holes, pbbox, z_clr, z_nid, is_rect, ring_meta, hole_meta in polys:
             z_nc = (
                 float((net_clearances or {}).get(z_nid, clearance) or clearance)
                 if z_nid is not None else clearance
             )
             _req_p = max(s_req, z_clr, z_nc)
-            if (_rules_pour is not None and z_nid is not None
-                    and hasattr(_rules_pour, 'resolve') and hasattr(_rules_pour, 'item_for_net')):
-                try:
-                    _zr_c = _rules_pour.resolve(
-                        'clearance',
-                        _rules_pour.item_for_net(s.net_id, 'track', layer),
-                        _rules_pour.item_for_net(z_nid, 'zone', layer),
-                        layer,
-                    )
-                    if _zr_c is not None and _zr_c.min is not None:
-                        _req_p = max(_req_p, float(_zr_c.min))
-                except Exception:
-                    return True
-            pad_m = (s.width or 0.0) / 2.0 + _req_p
-            if sx1 + pad_m < px0 or sx0 - pad_m > px1 or sy1 + pad_m < py0 or sy0 - pad_m > py1:
+            if _has_rules_pour and z_nid is not None:
+                _rk = (snid, layer, z_nid)
+                _rv = _pour_rule_cache.get(_rk, _POUR_REQ_MISS)
+                if _rv is _POUR_REQ_MISS:
+                    try:
+                        _zr_c = _rules_pour.resolve(
+                            'clearance',
+                            _rules_pour.item_for_net(snid, 'track', layer),
+                            _rules_pour.item_for_net(z_nid, 'zone', layer),
+                            layer,
+                        )
+                        _rv = float(_zr_c.min) if (_zr_c is not None and _zr_c.min is not None) else None
+                    except Exception:
+                        return True
+                    _pour_rule_cache[_rk] = _rv
+                if _rv is not None:
+                    _req_p = max(_req_p, _rv)
+            pad_m = hw + _req_p
+            if not math.isfinite(pad_m):
+                return True
+            _bbox_pad = (pad_m if pad_m > 0.0 else 0.0) + 1e-9
+            px0, py0, px1, py1 = pbbox
+            if sx1 + _bbox_pad < px0 or sx0 - _bbox_pad > px1 or sy1 + _bbox_pad < py0 or sy0 - _bbox_pad > py1:
                 continue
-            if (_pt_in_filled_zone(s.start_x, s.start_y, poly, holes)
-                    or _pt_in_filled_zone(s.end_x, s.end_y, poly, holes)
-                    or _pt_in_filled_zone(0.5 * (s.start_x + s.end_x), 0.5 * (s.start_y + s.end_y), poly, holes)):
+            if (_pt_in_filled_zone(x1, y1, poly, holes, is_rect, pbbox, hole_meta)
+                    or _pt_in_filled_zone(x2, y2, poly, holes, is_rect, pbbox, hole_meta)
+                    or _pt_in_filled_zone(0.5 * (x1 + x2), 0.5 * (y1 + y2), poly, holes, is_rect, pbbox, hole_meta)):
                 return True
             # Check swept track capsule against outer boundary edges and hole edges
-            rings = [poly] + holes
-            for ring in rings:
-                n_v = len(ring)
-                for k in range(n_v):
-                    a = ring[k]
-                    b = ring[(k + 1) % n_v]
-                    if (_hop_segs_intersect(s.start_x, s.start_y, s.end_x, s.end_y,
-                                            a[0], a[1], b[0], b[1])
-                            or _seg_seg_min_dist(s.start_x, s.start_y, s.end_x, s.end_y,
-                                                 a[0], a[1], b[0], b[1]) < pad_m):
-                        return True
+            sx0_m = sx0 - _bbox_pad
+            sx1_m = sx1 + _bbox_pad
+            sy0_m = sy0 - _bbox_pad
+            sy1_m = sy1 + _bbox_pad
+            _need_isect = (pad_m <= 0.0)
+            for (rx0, ry0, rx1, ry1), edges in ring_meta:
+                if sx1_m < rx0 or sx0_m > rx1 or sy1_m < ry0 or sy0_m > ry1:
+                    continue
+                for ax, ay, bx, by, ex0, ey0, ex1, ey1 in edges:
+                    if sx1_m < ex0 or sx0_m > ex1 or sy1_m < ey0 or sy0_m > ey1:
+                        continue
+                    if _need_isect:
+                        if _hop_segs_intersect(x1, y1, x2, y2, ax, ay, bx, by):
+                            return True
+                    else:
+                        if _seg_seg_min_dist(x1, y1, x2, y2, ax, ay, bx, by) < pad_m:
+                            return True
         return False
 
     def _segs_overlap_pour(segs, layer):
@@ -8697,10 +8797,11 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         polys = pour_polys_by_layer.get(layer)
         if not polys:
             return False
-        for poly, holes, (px0, py0, px1, py1), _zc, _zn in polys:
+        for poly, holes, pbbox, _zc, _zn, is_rect, _rm, hole_meta in polys:
+            px0, py0, px1, py1 = pbbox
             if x < px0 or x > px1 or y < py0 or y > py1:
                 continue
-            if _pt_in_filled_zone(x, y, poly, holes):
+            if _pt_in_filled_zone(x, y, poly, holes, is_rect, pbbox, hole_meta):
                 return True
         return False
 

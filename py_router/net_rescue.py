@@ -2334,6 +2334,11 @@ def _caps_at_relocation(pcb_data, moves):
             fp.x, fp.y = x, y
             for p, gx, gy in pads:
                 p.global_x, p.global_y = gx, gy
+        if saved:
+            pcb_data._pad_geom_rev = getattr(pcb_data, '_pad_geom_rev', 0) + 1
+            for _pa in ('_foreign_hole_cap_cache', '_foreign_pad_arr_cache', '_board_pad_bounds_meta'):
+                if hasattr(pcb_data, _pa):
+                    setattr(pcb_data, _pa, None)
 
 
 def mirror_cap_moves(pcb_data, moves) -> list:
@@ -2358,6 +2363,11 @@ def mirror_cap_moves(pcb_data, moves) -> list:
         for p in fp.pads:
             p.global_x += dx
             p.global_y += dy
+    if moves:
+        pcb_data._pad_geom_rev = getattr(pcb_data, '_pad_geom_rev', 0) + 1
+        for _pa in ('_foreign_hole_cap_cache', '_foreign_pad_arr_cache', '_board_pad_bounds_meta'):
+            if hasattr(pcb_data, _pa):
+                setattr(pcb_data, _pa, None)
     return _cap_move_net_names(pcb_data, moves)
 
 

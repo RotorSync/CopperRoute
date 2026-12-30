@@ -967,6 +967,17 @@ def apply_single_swap(
         if p2_pair.n_net_id in pcb_data.pads_by_net:
             pcb_data.pads_by_net[p2_pair.n_net_id] = [p for p in pcb_data.pads_by_net[p2_pair.n_net_id] if p is not p2_n_pad]
         pcb_data.pads_by_net.setdefault(p1_pair.n_net_id, []).append(p2_n_pad)
+    if (p1_p_pad and p2_p_pad) or (p1_n_pad and p2_n_pad):
+        pcb_data._pad_geom_rev = getattr(pcb_data, '_pad_geom_rev', 0) + 1
+        pcb_data._paste_assoc_rev = getattr(pcb_data, '_paste_assoc_rev', 0) + 1
+        for _pa in ('_foreign_hole_cap_cache', '_foreign_pad_arr_cache', '_board_pad_bounds_meta',
+                    '_paste_net_index', '_paste_shape_index', '_paste_own_pad_lift',
+                    '_paste_ap_id_to_nets', '_paste_net_index_parent'):
+            if hasattr(pcb_data, _pa):
+                try:
+                    delattr(pcb_data, _pa)
+                except Exception:
+                    setattr(pcb_data, _pa, None)
 
     # Store swap info for output file writing. Positions are now whole-
     # component (no layer filter in the writer either), so ALWAYS exclude

@@ -150,17 +150,28 @@ def _dangling_endpoints_layered(pcb_data, tol: float = _STUB_TOL, scope_net_ids=
         _nl_tindex_cache[nl_k] = ti
         return ti
 
+    _grid_get = grid.get
+    _NB_OFFSETS = ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1))
+
     def count_near(px, py, net_id, layer):
         c = 0
         kx = int(_floor(px / cell))
         ky = int(_floor(py / cell))
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for (qx, qy) in grid.get((net_id, layer, kx + dx, ky + dy), ()):
-                    if _hypot(px - qx, py - qy) <= tol:
-                        c += 1
-                        if c >= 2:
-                            return c
+        for dx, dy in _NB_OFFSETS:
+            bkt = _grid_get((net_id, layer, kx + dx, ky + dy))
+            if not bkt:
+                continue
+            for (qx, qy) in bkt:
+                adx = px - qx
+                if adx < -tol or adx > tol:
+                    continue
+                ady = py - qy
+                if ady < -tol or ady > tol:
+                    continue
+                if _hypot(adx, ady) <= tol:
+                    c += 1
+                    if c >= 2:
+                        return c
         tg, tl = _get_nl_tindex(net_id, layer)
         tkx, tky = int(_floor(px / tcell)), int(_floor(py / tcell))
         for o in tg.get((tkx, tky), ()):
