@@ -8540,6 +8540,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         )
         _tx_tok = _RECONCILE_TX_RIP_NAMES.set(_outer_tx_set)
         _dl_tokens = []
+        _rec_wall_t0 = time.monotonic()
         try:
             _env_rec_b_outer = os.environ.get('KICAD_RECONCILE_BUDGET_S')
             _default_rec_budget = _compute_default_reconcile_budget(
@@ -8707,13 +8708,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 Also prunes links of LANDED nets from the next lap's
                 oracle_links: a welded net must neither re-bypass the
                 model-credit skip nor re-route (duplicate) its strap."""
-                _landed = set(getattr(batch_route, '_forced_link_landed',
-                                      None) or [])
-                if _landed and _rk.get('oracle_links'):
-                    _kept572 = [l for l in _rk['oracle_links']
-                                if l and l[0] not in _landed]
-                    if len(_kept572) != len(_rk['oracle_links']):
-                        _rk['oracle_links'] = _kept572
+                _prune_landed_oracle_links572()
                 _flh = dict(getattr(batch_route, '_forced_link_hints',
                                     None) or {})
                 # #651's kill switch has to cover THIS self-grant too (audit
@@ -8742,6 +8737,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                       f"{', '.join(_fresh)} -- one more lap")
                 return True
 
+            def _prune_landed_oracle_links572() -> None:
+                """#572 + Wave 52: prune landed forced links unconditionally
+                after every lap (even when _lrfail == 0 and a casualty-only
+                continuation schedules another lap)."""
+                _landed = set(getattr(batch_route, '_forced_link_landed',
+                                      None) or [])
+                if _landed and _rk.get('oracle_links'):
+                    _kept572 = [l for l in _rk['oracle_links']
+                                if l and l[0] not in _landed]
+                    if len(_kept572) != len(_rk['oracle_links']):
+                        _rk['oracle_links'] = _kept572
+
             if not _esc_on and _hinted:
                 print(f"  Reconciliation rip-escalation DISABLED "
                       f"(KICAD_RECONCILE_RIP_ESCALATION=0): dropping "
@@ -8762,14 +8769,19 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # input snapshot) via the power-width channel; an explicit
             # --power-nets entry for the net still wins.
             from routing_common import dominant_net_widths as _dnw5
+            from net_queries import matches_net_filter as _mnf5
             _orig_w5 = _dnw5(_s for _lst in _orig_seg_by_net.values()
                              for _s in _lst)
-            _pn5 = list(_rk.get('power_nets') or [])
-            _pw5 = list(_rk.get('power_nets_widths') or [])
-            if len(_pn5) == len(_pw5):
-                from net_queries import matches_net_filter as _mnf5
+            _name_to_nid5 = {net.name: nid for nid, net in pcb_data.nets.items()}
+
+            def _preserve_reconciled_widths5(_target_nids) -> None:
+                _pn5 = list(_rk.get('power_nets') or [])
+                _pw5 = list(_rk.get('power_nets_widths') or [])
+                if len(_pn5) != len(_pw5):
+                    return
                 _tw5 = _rk.get('track_width') or config.track_width
-                for _nid5 in _rec_ids:
+                _added5 = False
+                for _nid5 in _target_nids:
                     _w5 = _orig_w5.get(_nid5, 0.0)
                     _nm5 = (pcb_data.nets[_nid5].name
                             if _nid5 in pcb_data.nets else None)
@@ -8779,12 +8791,45 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         continue  # explicit power width wins
                     _pn5.append(_nm5)
                     _pw5.append(_w5)
+                    _added5 = True
                     print(f"  Preserving routed width {_w5}mm for reconciled "
                           f"net {_nm5} (original copper was wider than this "
                           f"run's {_tw5}mm default)")
-                if _pn5:
+                if _added5:
                     _rk['power_nets'] = _pn5
                     _rk['power_nets_widths'] = _pw5
+
+            _preserve_reconciled_widths5(_rec_ids)
+
+            def _harvest_lap_rip_casualties(_sink_before: int):
+                """GitHub #35/#38: inspect only summaries pushed during the
+                just-finished reconciliation lap (`_SUMMARY_SINK[_sink_before:]`)
+                for out-of-scope ripped-open / coverage-gate casualties.
+                Enrolls newly seen casualties into `_rec_names` + `_rec_ids`
+                and preserves their original dominant track widths."""
+                if len(_SUMMARY_SINK) <= _sink_before:
+                    return [], []
+                _cas = []
+                for _lap_s in _SUMMARY_SINK[_sink_before:]:
+                    if not isinstance(_lap_s, dict):
+                        continue
+                    for _ck in ('ripped_open', 'coverage_gate_nets'):
+                        for _cn in (_lap_s.get(_ck) or ()):
+                            if isinstance(_cn, str) and _cn and _cn not in _cas:
+                                _cas.append(_cn)
+                _existing = set(_rec_names)
+                _enrolled = [n for n in _cas if n not in _existing]
+                if _enrolled:
+                    _rec_names.extend(_enrolled)
+                    _new_nids = []
+                    for _en in _enrolled:
+                        _enid = _name_to_nid5.get(_en)
+                        if _enid is not None and _enid not in _rec_ids:
+                            _rec_ids.add(_enid)
+                            _new_nids.append(_enid)
+                    if _new_nids:
+                        _preserve_reconciled_widths5(_new_nids)
+                return _cas, _enrolled
             if return_results:
                 # Bounded PROGRESS-LOOP -- GUI leg (2026-08-06): SAME laps
                 # as the CLI branch below, entirely in-memory (no temp
@@ -8844,6 +8889,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         print(f"  Reconciliation: snapped {_snapped} in-memory "
                               f"coordinate(s) onto the nm grid (CLI-file parity).")
                     _rk.update(return_results=True, pcb_data=pcb_data)
+                    _sink_before_lap = len(_SUMMARY_SINK)
                     _lrok, _lrfail, _lrt, _rdata = batch_route(
                         input_file, "", _rec_names, **_rk)
                     _rok += _lrok
@@ -8919,9 +8965,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     # next lap re-parses; here the next lap routes on this
                     # model, so apply them now.
                     _cap_moves_in_run666('reconciliation lap')
-                    # #572: same lap-authority rule as the CLI leg below.
+                    # #572 + #35/#38: prune landed forced links unconditionally,
+                    # then harvest forced-link hints and any ripped-open casualties.
+                    _prune_landed_oracle_links572()
+                    _rip_cas, _rip_enrolled = _harvest_lap_rip_casualties(_sink_before_lap)
+                    _rip_note = (f" (+{len(_rip_cas)} ripped-open: {', '.join(_rip_cas[:6])})"
+                                 if _rip_cas else "")
                     _granted572 = bool(_lrfail) and _harvest_lap_authority572()
-                    if not (_lrfail and (_lrok or _granted572)):
+                    _has_remaining = bool(_lrfail or _rip_cas)
+                    if not (_has_remaining and (_lrok or _granted572 or _rip_enrolled)):
                         break
                     if _lap10 + 1 < 3:
                         _elapsed_now = time.monotonic() - _rec_t0
@@ -8931,17 +8983,22 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                     _elapsed_now, _lrok, _lap1_elapsed) <= 0.0):
                             print(f"  Reconciliation progress-loop: lap "
                                   f"{_lap10 + 1} recovered {_lrok} with "
-                                  f"{_lrfail} still failed -- stopping "
+                                  f"{_lrfail} still failed{_rip_note} -- stopping "
                                   f"(reconciliation budget {_rec_budget_s:.0f}s reached)")
                             break
+                        if _rip_enrolled:
+                            print(f"  Reconciliation casualty recovery (#35): enrolling "
+                                  f"{len(_rip_enrolled)} ripped-open net(s) into next lap: "
+                                  f"{', '.join(_rip_enrolled[:10])}"
+                                  f"{' ...' if len(_rip_enrolled) > 10 else ''}")
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with "
-                              f"{_lrfail} still failed -- one more lap on "
+                              f"{_lrfail} still failed{_rip_note} -- one more lap on "
                               f"the updated board")
                     else:
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with "
-                              f"{_lrfail} still failed -- stopping "
+                              f"{_lrfail} still failed{_rip_note} -- stopping "
                               f"(reached lap cap of 3)")
             else:
                 _rk.update(return_results=False)
@@ -8974,6 +9031,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             print(f"  Reconciliation budget ({_rec_budget_s:.0f}s) reached after lap {_lap10}; stopping")
                             break
                     _lap_t0 = time.monotonic()
+                    _sink_before_lap = len(_SUMMARY_SINK)
                     _lrok, _lrfail, _lrt = batch_route(
                         output_file, output_file, _rec_names, **_rk)
                     _rok += _lrok
@@ -8982,11 +9040,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _last_lap_rok = _lrok
                     if _lap10 == 0:
                         _lap1_elapsed = time.monotonic() - _lap_t0
-                    # #572: fresh forced-link blocker hints justify a lap
-                    # even without recoveries -- lap N failed against a
-                    # named pre-existing wall this authority now opens.
+                    # #572 + #35/#38: prune landed forced links unconditionally,
+                    # then harvest forced-link hints and any ripped-open casualties.
+                    _prune_landed_oracle_links572()
+                    _rip_cas, _rip_enrolled = _harvest_lap_rip_casualties(_sink_before_lap)
+                    _rip_note = (f" (+{len(_rip_cas)} ripped-open: {', '.join(_rip_cas[:6])})"
+                                 if _rip_cas else "")
                     _granted572 = bool(_lrfail) and _harvest_lap_authority572()
-                    if not (_lrfail and (_lrok or _granted572)):
+                    _has_remaining = bool(_lrfail or _rip_cas)
+                    if not (_has_remaining and (_lrok or _granted572 or _rip_enrolled)):
                         break
                     if _lap10 + 1 < 3:
                         _elapsed_now = time.monotonic() - _rec_t0
@@ -8996,17 +9058,22 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                     _elapsed_now, _lrok, _lap1_elapsed) <= 0.0):
                             print(f"  Reconciliation progress-loop: lap "
                                   f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
-                                  f"still failed -- stopping "
+                                  f"still failed{_rip_note} -- stopping "
                                   f"(reconciliation budget {_rec_budget_s:.0f}s reached)")
                             break
+                        if _rip_enrolled:
+                            print(f"  Reconciliation casualty recovery (#35): enrolling "
+                                  f"{len(_rip_enrolled)} ripped-open net(s) into next lap: "
+                                  f"{', '.join(_rip_enrolled[:10])}"
+                                  f"{' ...' if len(_rip_enrolled) > 10 else ''}")
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
-                              f"still failed -- one more lap on the updated "
+                              f"still failed{_rip_note} -- one more lap on the updated "
                               f"board")
                     else:
                         print(f"  Reconciliation progress-loop: lap "
                               f"{_lap10 + 1} recovered {_lrok} with {_lrfail} "
-                              f"still failed -- stopping "
+                              f"still failed{_rip_note} -- stopping "
                               f"(reached lap cap of 3)")
             print("Note: the JSON_SUMMARY above covers only the "
                   "reconciliation subset (it carries scope="
@@ -9021,6 +9088,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
         finally:
+            _phase_times['reconcile_s'] = round(
+                _phase_times.get('reconcile_s', 0.0) + (time.monotonic() - _rec_wall_t0), 2
+            )
             for _tok in reversed(_dl_tokens):
                 _RECONCILE_DEADLINE.reset(_tok)
             _RECONCILE_TX_RIP_NAMES.reset(_tx_tok)
@@ -9657,21 +9727,43 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # Per-net story dump (KICAD_NET_STORY=1): the complete journey of every
     # net -- bus membership, ordering, failures with named blockers, rips,
     # rescues, Phase-3 tap order, costs -- assembled from state.
+    _final_wall_s = None
+    _final_pt = None
+    if final_reconcile:
+        _final_wall_s = round(time.monotonic() - _wall_t0, 2)
+        _final_pt = dict(_phase_times)
+        if isinstance(_FINAL_REGRADE[0], dict) and _FINAL_REGRADE[0].get('seconds') is not None:
+            _final_pt['regrade_s'] = round(float(_FINAL_REGRADE[0]['seconds']), 2)
+        _accounted = sum(_final_pt.values())
+        _final_pt['post_and_save_s'] = round(max(0.0, _final_wall_s - _accounted), 2)
+        for _sm_wt in _SUMMARY_SINK:
+            if isinstance(_sm_wt, dict):
+                _sm_wt['wall_time_s'] = _final_wall_s
+                _sm_wt['total_time'] = _final_wall_s
+                _sm_wt['phase_times_s'] = dict(_final_pt)
+        if _SUMMARY_SINK:
+            print("JSON_TIMING: " + json.dumps({
+                'wall_time_s': _final_wall_s,
+                'total_time': _final_wall_s,
+                'phase_times_s': _final_pt,
+            }, sort_keys=True))
+
     _json_doc1173 = None
     if json_out:
         try:
             from route_summary import merge_summaries, write_summary_file
-            _final_wall_s = round(time.monotonic() - _wall_t0, 2)
-            _final_pt = dict(_phase_times)
-            if isinstance(_FINAL_REGRADE[0], dict) and _FINAL_REGRADE[0].get('seconds') is not None:
-                _final_pt['regrade_s'] = round(float(_FINAL_REGRADE[0]['seconds']), 2)
-            _accounted = sum(_final_pt.values())
-            _final_pt['post_and_save_s'] = round(max(0.0, _final_wall_s - _accounted), 2)
-            for _sm_wt in _SUMMARY_SINK:
-                if isinstance(_sm_wt, dict):
-                    _sm_wt['wall_time_s'] = _final_wall_s
-                    _sm_wt['total_time'] = _final_wall_s
-                    _sm_wt['phase_times_s'] = dict(_final_pt)
+            if _final_wall_s is None:
+                _final_wall_s = round(time.monotonic() - _wall_t0, 2)
+                _final_pt = dict(_phase_times)
+                if isinstance(_FINAL_REGRADE[0], dict) and _FINAL_REGRADE[0].get('seconds') is not None:
+                    _final_pt['regrade_s'] = round(float(_FINAL_REGRADE[0]['seconds']), 2)
+                _accounted = sum(_final_pt.values())
+                _final_pt['post_and_save_s'] = round(max(0.0, _final_wall_s - _accounted), 2)
+                for _sm_wt in _SUMMARY_SINK:
+                    if isinstance(_sm_wt, dict):
+                        _sm_wt['wall_time_s'] = _final_wall_s
+                        _sm_wt['total_time'] = _final_wall_s
+                        _sm_wt['phase_times_s'] = dict(_final_pt)
             _merged = merge_summaries(list(_SUMMARY_SINK), _RECONCILE_RAISED[0],
                                       _FINAL_REGRADE[0])
             if _merged is not None:
@@ -9989,10 +10081,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # DRC-floor writeback reports after this, so read the log for the line,
     # do not tail it.
     if final_reconcile:
-        _final_wall_min = round(time.monotonic() - _wall_t0, 2)
-        for _sm_wt in _SUMMARY_SINK:
-            if isinstance(_sm_wt, dict):
-                _sm_wt['wall_time_s'] = _final_wall_min
+        if _final_wall_s is None:
+            _final_wall_min = round(time.monotonic() - _wall_t0, 2)
+            for _sm_wt in _SUMMARY_SINK:
+                if isinstance(_sm_wt, dict):
+                    _sm_wt['wall_time_s'] = _final_wall_min
         _emit_summary_min(_gate_report, pour_cuts=_pour_cuts)
 
     if return_results:

@@ -2886,7 +2886,7 @@ def route_disconnected_regions(
         via_cost=config.via_cost_units(),
         h_weight=config.heuristic_weight,
         turn_cost=config.turn_cost,
-        via_proximity_cost=0,
+        via_proximity_cost=1,
         # One cost per layer_map index, by NAME (#1185).
         layer_costs=config.layer_costs_for(routing_layers),
         proximity_heuristic_cost=config.get_proximity_heuristic_cost()
@@ -3760,7 +3760,8 @@ def build_base_obstacles(
     track_via_clearance: float,
     hole_to_hole_clearance: float = 0.3,
     proximity_radius: float = 3.0,
-    proximity_cost: float = 2.0
+    proximity_cost: float = 2.0,
+    guard_track_width: Optional[float] = None,
 ) -> Tuple[GridObstacleMap, Dict[str, int]]:
     """
     Build base obstacle map with all static obstacles, excluding specified nets.
@@ -4062,6 +4063,22 @@ def build_base_obstacles(
         stamp_plane_obstacles(obstacles, pcb_data, config, _nid, routing_layers,
                               tracks=True, vias=True, extra_clearance=cushion)
 
+    # GitHub #39: protect foreign inner-layer thermal-relieved PTH pad collars
+    # so plane repair bridges do not starve another plane net's thermal spokes.
+    try:
+        from plane_fragility import stamp_foreign_thermal_spoke_guards
+        _gtw = max(
+            float(guard_track_width or 0.0),
+            float(track_width or 0.0),
+            float(getattr(config, 'track_width', 0.0) or 0.0),
+        )
+        stamp_foreign_thermal_spoke_guards(
+            obstacles, pcb_data, config, exclude_net_ids, routing_layers,
+            track_width=_gtw,
+        )
+    except Exception:
+        pass
+
     return obstacles, layer_map
 
 
@@ -4234,7 +4251,7 @@ def route_plane_connection_wide(
                 via_cost=config.via_cost_units(),
                 h_weight=config.heuristic_weight,
                 turn_cost=config.turn_cost,
-                via_proximity_cost=0,
+                via_proximity_cost=1,
                 # One cost per routing_layers index, by NAME (#1185).
                 layer_costs=config.layer_costs_for(routing_layers),
                 proximity_heuristic_cost=config.get_proximity_heuristic_cost()

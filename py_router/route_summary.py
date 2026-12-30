@@ -50,6 +50,7 @@ REGRADE_RE = re.compile(r'JSON_REGRADE: (\{.*\})')
 # #1173: the outermost run's improvement-gate verdict, printed once after every
 # JSON_SUMMARY of that run. route.py publishes it on --json-out as well.
 GATE_RE = re.compile(r'JSON_IMPROVEMENT_GATE: (\{.*\})')
+TIMING_RE = re.compile(r'JSON_TIMING: (\{.*\})')
 # The floor and design-rule ledger the outermost run SHIPS, printed once after
 # every JSON_SUMMARY of that run when they differ from what a printed summary
 # carried (see restamp_shipped_rules).
@@ -402,6 +403,7 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
         return False
 
     _gate_all: List[str] = []
+    _ripped_all: List[str] = []
     _tr_merged: Dict = {}
     for _i, _s in enumerate(_use):
         _later: set = set()
@@ -411,6 +413,13 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
                    + list(_s.get('ripped_open_uncounted') or [])):
             if _n not in _gate_all and not _flag_is_redundant(_n, _i):
                 _gate_all.append(_n)
+        for _n in (_s.get('ripped_open') or ()):
+            _later_routed = any(
+                _classify(_use[_j]).get(_n) == 'routed'
+                for _j in range(_i + 1, len(_use))
+            )
+            if _n not in _ripped_all and not _later_routed:
+                _ripped_all.append(_n)
         _own_routed = set(_s.get('routed_single') or [])
         for _n, _v in (_s.get('terminal_restores') or {}).items():
             if _v == 'full' or (_n not in _later
@@ -418,6 +427,8 @@ def merge_summaries(summaries: List[Dict], aborted: bool = False,
                 _tr_merged[_n] = _v
     if _gate_all or 'coverage_gate_nets' in merged:
         merged['coverage_gate_nets'] = _gate_all
+    if _ripped_all or 'ripped_open' in merged:
+        merged['ripped_open'] = _ripped_all
     if _tr_merged or 'terminal_restores' in merged:
         merged['terminal_restores'] = _tr_merged
 
@@ -659,10 +670,33 @@ def _apply_regrade(merged: Dict, regrade: Dict, summaries: List[Dict]) -> None:
     broken = (set(merged.get('failed_single') or [])
               | set(merged.get('open_single') or [])
               | {_fm_name(d) for d in (merged.get('failed_multipoint') or [])})
-    # Disclosure lists keep their meaning, narrowed to what still ships broken.
-    for k in ('coverage_gate_nets', 'ripped_open', 'ripped_open_uncounted'):
-        if k in merged:
-            merged[k] = [n for n in (merged.get(k) or []) if n in broken]
+    # Disclosure lists keep their meaning across ALL laps, narrowed to what
+    # still ships broken (GitHub #35/#38: earlier-lap rip casualties that a
+    # later lap classified as failed_single must keep their ripped_open tag).
+    _cg_union: List[str] = []
+    _cg_seen = 'coverage_gate_nets' in merged
+    _ro_union: List[str] = []
+    _ro_seen = 'ripped_open' in merged
+    for _s in summaries:
+        if 'coverage_gate_nets' in _s or 'ripped_open_uncounted' in _s:
+            _cg_seen = True
+        for _n in (list(_s.get('coverage_gate_nets') or [])
+                   + list(_s.get('ripped_open_uncounted') or [])):
+            if _n in broken and _n not in _cg_union:
+                _cg_union.append(_n)
+        if 'ripped_open' in _s:
+            _ro_seen = True
+        for _n in (_s.get('ripped_open') or ()):
+            if _n in broken and _n not in _ro_union:
+                _ro_union.append(_n)
+    if _cg_seen:
+        merged['coverage_gate_nets'] = _cg_union
+    if _ro_seen:
+        merged['ripped_open'] = _ro_union
+    # Whole-board re-grade counts EVERY net in `broken` inside `failed`, so no
+    # ripped-open casualty remains uncounted once re-grade has run (GitHub #35).
+    if 'ripped_open_uncounted' in merged:
+        merged['ripped_open_uncounted'] = []
     if merged.get('terminal_restores'):
         merged['terminal_restores'] = {
             n: v for n, v in merged['terminal_restores'].items()
@@ -731,6 +765,14 @@ def merge_route_summaries(log: str) -> Optional[Dict]:
     vip = VIA_IN_PAD_RE.findall(log)
     if merged is not None and vip:
         merged['via_in_pad'] = json.loads(vip[-1])
+    # GitHub #37: final wall clock + phase breakdown (incl. reconcile_s),
+    # when emitted after the run's last summary.
+    tm = list(TIMING_RE.finditer(log))
+    if merged is not None and tm and tm[-1].start() > log.rfind(raw[-1]):
+        _tdoc = json.loads(tm[-1].group(1))
+        for _tk in ('wall_time_s', 'total_time', 'phase_times_s'):
+            if _tk in _tdoc:
+                merged[_tk] = _tdoc[_tk]
     # #1173: the gate's verdict, when it follows the run's last summary.
     gt = list(GATE_RE.finditer(log))
     if gt and gt[-1].start() > log.rfind(raw[-1]):
@@ -797,6 +839,9 @@ def summary_min(merged: Dict, name_cap: int = 20) -> Dict:
     }
     if merged.get('wall_time_s') is not None:
         out['wall_time_s'] = merged.get('wall_time_s')
+    if (isinstance(merged.get('phase_times_s'), dict)
+            and merged['phase_times_s'].get('reconcile_s') is not None):
+        out['reconcile_s'] = merged['phase_times_s']['reconcile_s']
     if merged.get('finalize_excluded_nets'):
         out['finalize_excluded_nets'] = _names(
             merged['finalize_excluded_nets'])

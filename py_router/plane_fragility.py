@@ -62,7 +62,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Dict
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -1026,6 +1026,50 @@ def _compute_cells_and_states(pcb_data: PCBData, config: GridRouteConfig,
     return _dedup_max(np.vstack(rows)), states, geometry, rows_by_net
 
 
+def _load_zone_connection_maps(pcb_data) -> Tuple[Dict, Dict, Dict, Dict]:
+    """Load KiCad `(zone_connect N)` metadata via `power_drop._pad_occ_map`."""
+    fp_modes: Dict = {}
+    pad_modes_occ: Dict = {}
+    pad_modes_uuid: Dict = {}
+    pad_occ: Dict = {}
+    try:
+        from power_drop import _zone_connection_metadata, _pad_occ_map
+        _, fp_modes, pad_modes_occ, pad_modes_uuid = _zone_connection_metadata(pcb_data)
+        if pad_modes_occ:
+            pad_occ = _pad_occ_map(pcb_data)
+    except Exception:
+        pass
+    return fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ
+
+
+def _pad_effective_zone_mode(
+    pad,
+    zone_connect_pads: str,
+    fp_modes: Dict,
+    pad_modes_occ: Dict,
+    pad_modes_uuid: Dict,
+    pad_occ: Dict,
+) -> str:
+    """Resolve KiCad pad -> footprint -> zone `(connect_pads)` precedence.
+
+    Matches `power_drop._pad_joins_zone`: `'thru_hole_only'` resolves to
+    `'thermal'` for plated through-hole pads and `'solid'` for SMD pads.
+    """
+    p_uuid = getattr(pad, 'uuid', '') or ''
+    occ_key = pad_occ.get(id(pad)) if pad_occ else None
+    fp_key = occ_key[0] if occ_key else getattr(pad, 'component_ref', '')
+    pad_zc = (
+        getattr(pad, 'zone_connection', None)
+        or (pad_modes_uuid.get(p_uuid) if p_uuid else None)
+        or (pad_modes_occ.get(occ_key) if occ_key else None)
+        or fp_modes.get(fp_key)
+    )
+    mode = pad_zc or zone_connect_pads or 'thermal'
+    if mode == 'thru_hole_only':
+        mode = 'thermal' if getattr(pad, 'pad_type', '') == 'thru_hole' else 'solid'
+    return mode
+
+
 def compute_thermal_spoke_guard_rows(
     pcb_data: PCBData,
     config: GridRouteConfig,
@@ -1075,17 +1119,7 @@ def compute_thermal_spoke_guard_rows(
         return {}
 
     # Optional pad/footprint `(zone_connect N)` metadata (from power_drop, cached on pcb_data)
-    fp_modes = {}
-    pad_modes_occ = {}
-    pad_modes_uuid = {}
-    pad_occ = {}
-    try:
-        from power_drop import _zone_connection_metadata, _pad_occurrence_index
-        _, fp_modes, pad_modes_occ, pad_modes_uuid = _zone_connection_metadata(pcb_data)
-        if pad_modes_occ:
-            pad_occ = _pad_occurrence_index(pcb_data)
-    except Exception:
-        pass
+    fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ = _load_zone_connection_maps(pcb_data)
 
     def _mask_in_poly(xs_arr, ys_arr, poly_pts):
         if _pip_mask_rs is not None:
@@ -1143,17 +1177,9 @@ def compute_thermal_spoke_guard_rows(
             if not pad_is_plated_through(pad):
                 continue
             # Resolve KiCad pad -> footprint -> zone connection mode precedence (#30 HIGH #2)
-            p_uuid = getattr(pad, 'uuid', '') or ''
-            occ_key = pad_occ.get(id(pad)) if pad_occ else None
-            fp_key = occ_key[0] if occ_key else getattr(pad, 'component_ref', '')
-            pad_zc = (
-                getattr(pad, 'zone_connection', None)
-                or (pad_modes_uuid.get(p_uuid) if p_uuid else None)
-                or (pad_modes_occ.get(occ_key) if occ_key else None)
-                or fp_modes.get(fp_key)
-            )
-            eff_mode = pad_zc or z_cp
-            if eff_mode not in ('thermal', 'thru_hole_only'):
+            if _pad_effective_zone_mode(
+                pad, z_cp, fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ
+            ) != 'thermal':
                 continue
 
             gx_mm = float(pad.global_x)
@@ -1167,7 +1193,7 @@ def compute_thermal_spoke_guard_rows(
 
             hw = float(pad.size_x) * 0.5
             hh = float(pad.size_y) * 0.5
-            rot_deg = float(getattr(pad, 'rotation', 0.0) or 0.0)
+            rot_deg = float(getattr(pad, 'rect_rotation', 0.0) or 0.0)
             shape = getattr(pad, 'shape', 'circle') or 'circle'
             if shape in ('circle', 'oval'):
                 cr = min(hw, hh)
@@ -1295,3 +1321,549 @@ def register_plane_fragility(pcb_data: PCBData, config: GridRouteConfig,
     print(f"Plane fragility field: {len(cells)} cells near the edges of "
           f"{n_zones} pour(s){_tg_note} (KICAD_PLANE_FRAGILITY_COST="
           f"{fragility_cost_mm()}mm-equiv, {mode})")
+
+
+def stamp_foreign_thermal_spoke_guards(
+    obstacles,
+    pcb_data: PCBData,
+    config: GridRouteConfig,
+    exclude_net_ids,
+    routing_layers: List[str],
+    track_width: Optional[float] = None,
+) -> int:
+    """Stamp static thermal-spoke protection collars for all foreign inner
+    thermal-relieved pour nets onto `obstacles` (GitHub #39).
+
+    Reuses `compute_thermal_spoke_guard_rows` cached on `pcb_data` keyed by all
+    geometry/clearance/cost parameters so plane repair pays the collar
+    rasterization cost at most once per parameter tuple.
+    Returns total proximity cells stamped.
+    """
+    if os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') == '0':
+        return 0
+    if not getattr(pcb_data, 'zones', None) or not routing_layers:
+        return 0
+    inner_layers = tuple(l for l in routing_layers if l not in ('F.Cu', 'B.Cu'))
+    if not inner_layers:
+        return 0
+
+    cost_mm = fragility_cost_mm()
+    if cost_mm <= 0:
+        return 0
+    try:
+        peak_mult = float(os.environ.get('KICAD_THERMAL_SPOKE_GUARD_PEAK', '1.0') or 1.0)
+    except ValueError:
+        peak_mult = 1.0
+    if peak_mult <= 0.0:
+        return 0
+
+    layers_t = tuple(routing_layers)
+    step = float(getattr(config, 'grid_step', 0.1) or 0.1)
+    base_clr = float(getattr(config, 'clearance', 0.2) or 0.2)
+    eff_tw = float(track_width if track_width is not None else getattr(config, 'track_width', 0.25) or 0.25)
+    inner_clrs = tuple(
+        float(config.layer_clearance(l, base_clr)) if hasattr(config, 'layer_clearance') else base_clr
+        for l in inner_layers
+    )
+    layer_scales = tuple(float(fragility_layer_scale(l)) for l in inner_layers)
+    zones = getattr(pcb_data, 'zones', None) or ()
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    copper_gen = getattr(pcb_data, '_copper_trust_gen', 0)
+    geom_sig = (copper_gen, len(zones), sum(len(v) for v in pads_by_net.values()))
+    cache_key = (
+        step, layers_t, eff_tw, base_clr, inner_clrs,
+        float(cost_mm), peak_mult, layer_scales, geom_sig,
+    )
+
+    isolated = bool(getattr(pcb_data, '_isolated_fill', False))
+    rows_by_net = None
+    cache = None
+    if not isolated:
+        cache = pcb_data.__dict__.get('_thermal_spoke_guard_cache')
+        if not isinstance(cache, dict):
+            cache = {}
+            try:
+                pcb_data._thermal_spoke_guard_cache = cache
+            except Exception:
+                cache = None
+        if cache is not None:
+            rows_by_net = cache.get(cache_key)
+
+    if rows_by_net is None:
+        from routing_config import fast_replace_config
+        guard_cfg = fast_replace_config(config, layers=list(layers_t), track_width=eff_tw)
+        rows_by_net = compute_thermal_spoke_guard_rows(pcb_data, guard_cfg, cost_mm=cost_mm)
+        if cache is not None:
+            if len(cache) >= 32:
+                cache.clear()
+            cache[cache_key] = rows_by_net
+    if not rows_by_net:
+        return 0
+
+    excl = set(exclude_net_ids or ())
+    chunks = [arr for nid, arr in rows_by_net.items()
+              if nid not in excl and arr is not None and len(arr) > 0]
+    if not chunks:
+        return 0
+    merged = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
+    if hasattr(obstacles, 'set_layer_proximity_batch'):
+        obstacles.set_layer_proximity_batch(np.ascontiguousarray(merged, dtype=np.int32))
+    else:
+        # Scalar Rust API signature: set_layer_proximity(gx, gy, layer, cost)
+        for row in merged:
+            obstacles.set_layer_proximity(int(row[1]), int(row[2]), int(row[0]), int(row[3]))
+    return int(len(merged))
+
+
+def _thermal_via_collar_index(pcb_data: PCBData):
+    """Cached spatial index of inner-layer thermal-relieved PTH pad collars
+    for soft via-site steering in `plane_pad_tap` (GitHub #39)."""
+    zones = getattr(pcb_data, 'zones', None) or ()
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    sig = (getattr(pcb_data, '_copper_trust_gen', 0), len(zones),
+           sum(len(v) for v in pads_by_net.values()))
+    cached = pcb_data.__dict__.get('_thermal_via_collar_index_cache')
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    from kicad_parser import pad_is_plated_through, pour_zones
+    from obstacle_map import point_in_polygon
+
+    pours = pour_zones(zones)
+    grid: Dict[Tuple[int, int], list] = {}
+    cell = 4.0
+    if pours:
+        fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ = _load_zone_connection_maps(pcb_data)
+        for z in pours:
+            zlayer = getattr(z, 'layer', None)
+            if not zlayer or zlayer in ('F.Cu', 'B.Cu'):
+                continue
+            znet = getattr(z, 'net_id', None)
+            if not znet or znet <= 0:
+                continue
+            poly = getattr(z, 'polygon', None)
+            if not poly or len(poly) < 3:
+                continue
+            holes = getattr(z, 'holes', None) or ()
+            z_cp = getattr(z, 'connect_pads', 'thermal') or 'thermal'
+            t_gap = float(z.thermal_gap) if getattr(z, 'thermal_gap', None) is not None else 0.50
+            z_clr = float(z.clearance) if getattr(z, 'clearance', None) is not None else 0.20
+            xs = [pt[0] for pt in poly]
+            ys = [pt[1] for pt in poly]
+            px0, px1, py0, py1 = min(xs), max(xs), min(ys), max(ys)
+            for p in pads_by_net.get(znet, ()):
+                if not pad_is_plated_through(p):
+                    continue
+                if _pad_effective_zone_mode(
+                    p, z_cp, fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ
+                ) != 'thermal':
+                    continue
+                gx, gy = float(p.global_x), float(p.global_y)
+                if not (px0 <= gx <= px1 and py0 <= gy <= py1):
+                    continue
+                if not point_in_polygon(gx, gy, poly):
+                    continue
+                if holes and any(point_in_polygon(gx, gy, h) for h in holes):
+                    continue
+                pr = max(float(p.size_x or 0.0), float(p.size_y or 0.0), float(p.drill or 0.0)) * 0.5
+                collar_r = pr + t_gap + z_clr + 0.25
+                entry = (znet, gx, gy, collar_r)
+                ix0 = int(math.floor((gx - collar_r - 1.0) / cell))
+                ix1 = int(math.floor((gx + collar_r + 1.0) / cell))
+                iy0 = int(math.floor((gy - collar_r - 1.0) / cell))
+                iy1 = int(math.floor((gy + collar_r + 1.0) / cell))
+                for ix in range(ix0, ix1 + 1):
+                    for iy in range(iy0, iy1 + 1):
+                        grid.setdefault((ix, iy), []).append(entry)
+
+    result = (cell, grid)
+    if not getattr(pcb_data, '_isolated_fill', False):
+        try:
+            pcb_data._thermal_via_collar_index_cache = (sig, result)
+        except Exception:
+            pass
+    return result
+
+
+def thermal_spoke_via_site_clear(
+    pcb_data: PCBData,
+    x: float,
+    y: float,
+    via_size: float,
+    exclude_net_id: int,
+) -> bool:
+    """Soft preference predicate for plane-tap via placement: True when a
+    through-via at `(x, y)` lies outside every foreign inner-layer
+    thermal-relieved PTH pad's spoke collar (GitHub #39)."""
+    if os.environ.get('KICAD_THERMAL_SPOKE_GUARD', '1') == '0':
+        return True
+    cell, grid = _thermal_via_collar_index(pcb_data)
+    if not grid:
+        return True
+    bucket = grid.get((int(math.floor(x / cell)), int(math.floor(y / cell))))
+    if not bucket:
+        return True
+    vr = float(via_size or 0.0) * 0.5
+    for znet, gx, gy, collar_r in bucket:
+        if znet == exclude_net_id:
+            continue
+        lim = collar_r + vr
+        dx = x - gx
+        dy = y - gy
+        if dx * dx + dy * dy < lim * lim:
+            return False
+    return True
+
+
+def _pt_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    vx, vy = bx - ax, by - ay
+    l2 = vx * vx + vy * vy
+    if l2 <= 1e-18:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / l2))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def _seg_seg_dist(ax: float, ay: float, bx: float, by: float,
+                  cx: float, cy: float, dx: float, dy: float) -> float:
+    o1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    o2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
+    o3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
+    o4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
+    if ((o1 > 0.0 and o2 < 0.0) or (o1 < 0.0 and o2 > 0.0)) and (
+        (o3 > 0.0 and o4 < 0.0) or (o3 < 0.0 and o4 > 0.0)
+    ):
+        return 0.0
+    return min(
+        _pt_seg_dist(ax, ay, cx, cy, dx, dy),
+        _pt_seg_dist(bx, by, cx, cy, dx, dy),
+        _pt_seg_dist(cx, cy, ax, ay, bx, by),
+        _pt_seg_dist(dx, dy, ax, ay, bx, by),
+    )
+
+
+def _seg_to_aabb_dist(ax: float, ay: float, bx: float, by: float,
+                      hx: float, hy: float) -> float:
+    """Exact Euclidean distance from segment (ax,ay)-(bx,by) to [-hx,hx]x[-hy,hy]."""
+    if (-hx <= ax <= hx and -hy <= ay <= hy) or (-hx <= bx <= hx and -hy <= by <= hy):
+        return 0.0
+    dx = bx - ax
+    dy = by - ay
+    tmin, tmax = 0.0, 1.0
+    for p0, d, h in ((ax, dx, hx), (ay, dy, hy)):
+        if abs(d) <= 1e-18:
+            if p0 < -h or p0 > h:
+                tmin = 2.0
+                break
+        else:
+            t1 = (-h - p0) / d
+            t2 = (h - p0) / d
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                break
+    if tmin <= tmax:
+        return 0.0
+    return min(
+        _seg_seg_dist(ax, ay, bx, by, -hx, -hy, hx, -hy),
+        _seg_seg_dist(ax, ay, bx, by, hx, -hy, hx, hy),
+        _seg_seg_dist(ax, ay, bx, by, hx, hy, -hx, hy),
+        _seg_seg_dist(ax, ay, bx, by, -hx, hy, -hx, -hy),
+    )
+
+
+def _seg_to_pad_dist(ax: float, ay: float, bx: float, by: float, op) -> float:
+    """Exact distance from segment (ax,ay)-(bx,by) to foreign PTH pad copper."""
+    cx = float(op.global_x)
+    cy = float(op.global_y)
+    sx = max(float(op.size_x or 0.0), float(op.drill or 0.0))
+    sy = max(float(op.size_y or 0.0), float(op.drill or 0.0))
+    hx, hy = sx * 0.5, sy * 0.5
+    shape = getattr(op, 'shape', 'circle') or 'circle'
+    if shape == 'circle' or (shape == 'oval' and abs(hx - hy) <= 1e-6):
+        return max(0.0, _pt_seg_dist(cx, cy, ax, ay, bx, by) - max(hx, hy))
+    rot = float(getattr(op, 'rect_rotation', 0.0) or 0.0)
+    adx, ady = ax - cx, ay - cy
+    bdx, bdy = bx - cx, by - cy
+    if abs(rot) > 1e-9:
+        rad = math.radians(rot)
+        rc, rs = math.cos(rad), math.sin(rad)
+        lax = adx * rc + ady * rs
+        lay = -adx * rs + ady * rc
+        lbx = bdx * rc + bdy * rs
+        lby = -bdx * rs + bdy * rc
+    else:
+        lax, lay, lbx, lby = adx, ady, bdx, bdy
+    if shape == 'oval':
+        cr = min(hx, hy)
+    elif shape == 'roundrect':
+        rr = float(getattr(op, 'roundrect_rratio', 0.25) or 0.0)
+        cr = min(hx, hy, rr * min(sx, sy))
+    else:
+        cr = 0.0
+    if cr > 0.0:
+        d_core = _seg_to_aabb_dist(lax, lay, lbx, lby, max(0.0, hx - cr), max(0.0, hy - cr))
+        return max(0.0, d_core - cr)
+    return _seg_to_aabb_dist(lax, lay, lbx, lby, hx, hy)
+
+
+def audit_starved_thermals(
+    pcb_data: PCBData,
+    net_names=None,
+    min_spokes: int = 2,
+) -> List[Dict]:
+    """Fast spatial-indexed geometric audit for inner-layer thermal-relieved
+    PTH pads whose pour thermal spokes are starved by foreign copper (GitHub #39).
+
+    Honors KiCad pad -> footprint -> zone connection precedence (including
+    `thru_hole_only`), zone cutouts (`z.holes`), circular 45-degree thermal
+    spokes vs pad-aligned orthogonal spokes (with `pad.rect_rotation`),
+    blind/buried via spans (`via_on_layer`), physical pad identity, and exact
+    oriented foreign pad shapes.
+    """
+    from geometry_utils import via_on_layer
+    from kicad_parser import pad_is_plated_through, pour_zones
+    from obstacle_map import point_in_polygon
+
+    pours = pour_zones(getattr(pcb_data, 'zones', None))
+    if not pours:
+        return []
+    nets_map = getattr(pcb_data, 'nets', None) or {}
+    wanted = set(net_names) if net_names else None
+    pads_by_net = getattr(pcb_data, 'pads_by_net', None) or {}
+    segs = getattr(pcb_data, 'segments', None) or ()
+    vias = getattr(pcb_data, 'vias', None) or ()
+
+    cell = 4.0
+    inv_cell = 1.0 / cell
+
+    seg_grids: Dict[str, Dict[Tuple[int, int], list]] = {}
+    for idx, s in enumerate(segs):
+        sl = s.layer
+        if sl in ('F.Cu', 'B.Cu'):
+            continue
+        r = float(s.width or 0.0) * 0.5
+        x0 = min(s.start_x, s.end_x) - r
+        x1 = max(s.start_x, s.end_x) + r
+        y0 = min(s.start_y, s.end_y) - r
+        y1 = max(s.start_y, s.end_y) + r
+        g = seg_grids.setdefault(sl, {})
+        entry = (idx, s)
+        for ix in range(int(math.floor(x0 * inv_cell)), int(math.floor(x1 * inv_cell)) + 1):
+            for iy in range(int(math.floor(y0 * inv_cell)), int(math.floor(y1 * inv_cell)) + 1):
+                g.setdefault((ix, iy), []).append(entry)
+
+    pad_grid: Dict[Tuple[int, int], list] = {}
+    pad_seq = 0
+    for nid, plist in pads_by_net.items():
+        for p in plist:
+            if not pad_is_plated_through(p):
+                continue
+            r = math.hypot(
+                max(float(p.size_x or 0.0), float(p.drill or 0.0)) * 0.5,
+                max(float(p.size_y or 0.0), float(p.drill or 0.0)) * 0.5,
+            )
+            entry = (pad_seq, nid, p)
+            pad_seq += 1
+            for ix in range(int(math.floor((p.global_x - r) * inv_cell)),
+                            int(math.floor((p.global_x + r) * inv_cell)) + 1):
+                for iy in range(int(math.floor((p.global_y - r) * inv_cell)),
+                                int(math.floor((p.global_y + r) * inv_cell)) + 1):
+                    pad_grid.setdefault((ix, iy), []).append(entry)
+
+    via_grids: Dict[str, Dict[Tuple[int, int], list]] = {}
+
+    def _get_via_grid(layer_name: str):
+        vg = via_grids.get(layer_name)
+        if vg is not None:
+            return vg
+        vg = {}
+        for idx, v in enumerate(vias):
+            if not via_on_layer(v, layer_name):
+                continue
+            vr = max(float(v.size or 0.0), float(v.drill or 0.0)) * 0.5
+            entry = (idx, v, vr)
+            for ix in range(int(math.floor((v.x - vr) * inv_cell)),
+                            int(math.floor((v.x + vr) * inv_cell)) + 1):
+                for iy in range(int(math.floor((v.y - vr) * inv_cell)),
+                                int(math.floor((v.y + vr) * inv_cell)) + 1):
+                    vg.setdefault((ix, iy), []).append(entry)
+        via_grids[layer_name] = vg
+        return vg
+
+    fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ = _load_zone_connection_maps(pcb_data)
+
+    findings: List[Dict] = []
+    seen = set()
+    inv_sqrt2 = math.sqrt(0.5)
+
+    for z in pours:
+        zlayer = getattr(z, 'layer', None)
+        if not zlayer or zlayer in ('F.Cu', 'B.Cu'):
+            continue
+        znet = getattr(z, 'net_id', None)
+        if not znet or znet <= 0:
+            continue
+        zname = getattr(nets_map.get(znet), 'name', None) or getattr(z, 'net_name', '')
+        if wanted is not None and zname not in wanted:
+            continue
+        z_cp = getattr(z, 'connect_pads', 'thermal') or 'thermal'
+        poly = getattr(z, 'polygon', None)
+        if not poly or len(poly) < 3:
+            continue
+        holes = getattr(z, 'holes', None) or ()
+        xs = [pt[0] for pt in poly]
+        ys = [pt[1] for pt in poly]
+        px0, px1, py0, py1 = min(xs), max(xs), min(ys), max(ys)
+
+        z_clr = max(0.0, float(z.clearance)) if getattr(z, 'clearance', None) is not None else 0.20
+        t_gap = max(0.0, float(z.thermal_gap)) if getattr(z, 'thermal_gap', None) is not None else 0.50
+        t_bw = max(0.0, float(z.thermal_bridge_width)) if getattr(z, 'thermal_bridge_width', None) is not None else 0.50
+        req_spokes = max(1, int(getattr(z, 'min_resolved_spokes', min_spokes) or min_spokes))
+        seg_grid = seg_grids.get(zlayer, {})
+        via_grid = _get_via_grid(zlayer)
+        z_angle = getattr(z, 'thermal_bridge_angle', None)
+
+        for p in pads_by_net.get(znet, ()):
+            if not pad_is_plated_through(p):
+                continue
+            key = (zlayer, znet, id(p))
+            if key in seen:
+                continue
+            if _pad_effective_zone_mode(
+                p, z_cp, fp_modes, pad_modes_occ, pad_modes_uuid, pad_occ
+            ) != 'thermal':
+                continue
+            gx, gy = float(p.global_x), float(p.global_y)
+            if not (px0 <= gx <= px1 and py0 <= gy <= py1):
+                continue
+            if not point_in_polygon(gx, gy, poly):
+                continue
+            if holes and any(point_in_polygon(gx, gy, h) for h in holes):
+                continue
+            seen.add(key)
+
+            pr_x = max(float(p.size_x or 0.0), float(p.drill or 0.0)) * 0.5
+            pr_y = max(float(p.size_y or 0.0), float(p.drill or 0.0)) * 0.5
+            spoke_len = t_gap + z_clr * 0.75
+            spoke_half = t_bw * 0.5
+            shape = getattr(p, 'shape', 'circle') or 'circle'
+            rot = float(getattr(p, 'rect_rotation', 0.0) or 0.0)
+
+            if shape == 'circle':
+                r_pad = max(pr_x, pr_y)
+                ang_deg = 45.0 if z_angle is None else (float(z_angle) % 90.0)
+                if abs(ang_deg - 45.0) <= 1e-6:
+                    unit_dirs = (
+                        (inv_sqrt2, inv_sqrt2),
+                        (-inv_sqrt2, inv_sqrt2),
+                        (-inv_sqrt2, -inv_sqrt2),
+                        (inv_sqrt2, -inv_sqrt2),
+                    )
+                else:
+                    a0 = math.radians(ang_deg)
+                    unit_dirs = tuple(
+                        (math.cos(a0 + k * math.pi * 0.5), math.sin(a0 + k * math.pi * 0.5))
+                        for k in range(4)
+                    )
+                dirs = tuple(
+                    (gx + ux * r_pad, gy + uy * r_pad,
+                     gx + ux * (r_pad + spoke_len), gy + uy * (r_pad + spoke_len))
+                    for ux, uy in unit_dirs
+                )
+            else:
+                local_dirs = (
+                    (pr_x, 0.0, pr_x + spoke_len, 0.0),
+                    (-pr_x, 0.0, -(pr_x + spoke_len), 0.0),
+                    (0.0, pr_y, 0.0, pr_y + spoke_len),
+                    (0.0, -pr_y, 0.0, -(pr_y + spoke_len)),
+                )
+                if abs(rot) > 1e-9:
+                    rad = math.radians(rot)
+                    rc, rs = math.cos(rad), math.sin(rad)
+                    dirs = tuple(
+                        (gx + ax * rc - ay * rs, gy + ax * rs + ay * rc,
+                         gx + bx * rc - by * rs, gy + bx * rs + by * rc)
+                        for ax, ay, bx, by in local_dirs
+                    )
+                else:
+                    dirs = tuple(
+                        (gx + ax, gy + ay, gx + bx, gy + by)
+                        for ax, ay, bx, by in local_dirs
+                    )
+
+            q_r = max(pr_x, pr_y) + spoke_len + spoke_half + z_clr + 1e-6
+            ix0 = int(math.floor((gx - q_r) * inv_cell))
+            ix1 = int(math.floor((gx + q_r) * inv_cell))
+            iy0 = int(math.floor((gy - q_r) * inv_cell))
+            iy1 = int(math.floor((gy + q_r) * inv_cell))
+
+            near_segs = []
+            seen_s = set()
+            near_vias = []
+            seen_v = set()
+            near_pads = []
+            seen_p = set()
+            for ix in range(ix0, ix1 + 1):
+                for iy in range(iy0, iy1 + 1):
+                    cell_k = (ix, iy)
+                    for idx, s in seg_grid.get(cell_k, ()):
+                        if idx not in seen_s:
+                            seen_s.add(idx)
+                            if s.net_id != znet:
+                                near_segs.append(s)
+                    for idx, v, vr in via_grid.get(cell_k, ()):
+                        if idx not in seen_v:
+                            seen_v.add(idx)
+                            if v.net_id != znet:
+                                near_vias.append((v, vr))
+                    for idx, onid, op in pad_grid.get(cell_k, ()):
+                        if idx not in seen_p:
+                            seen_p.add(idx)
+                            if onid != znet:
+                                near_pads.append(op)
+
+            clear_spokes = 0
+            for ax, ay, bx, by in dirs:
+                mx, my = (ax + bx) * 0.5, (ay + by) * 0.5
+                if not (point_in_polygon(bx, by, poly) and point_in_polygon(mx, my, poly)):
+                    continue
+                if holes and any(
+                    point_in_polygon(bx, by, h) or point_in_polygon(mx, my, h)
+                    for h in holes
+                ):
+                    continue
+                blocked = False
+                for s in near_segs:
+                    if _seg_seg_dist(ax, ay, bx, by, s.start_x, s.start_y,
+                                     s.end_x, s.end_y) < spoke_half + float(s.width or 0.0) * 0.5 + z_clr:
+                        blocked = True
+                        break
+                if not blocked:
+                    for v, vr in near_vias:
+                        if _pt_seg_dist(v.x, v.y, ax, ay, bx, by) < spoke_half + vr + z_clr:
+                            blocked = True
+                            break
+                if not blocked:
+                    for op in near_pads:
+                        if _seg_to_pad_dist(ax, ay, bx, by, op) < spoke_half + z_clr:
+                            blocked = True
+                            break
+                if not blocked:
+                    clear_spokes += 1
+
+            if clear_spokes < req_spokes:
+                findings.append({
+                    'ref': p.component_ref,
+                    'pad': str(p.pad_number),
+                    'net': zname,
+                    'layer': zlayer,
+                    'x': round(gx, 4),
+                    'y': round(gy, 4),
+                    'spokes_clear': clear_spokes,
+                    'min_spokes': req_spokes,
+                })
+    findings.sort(key=lambda d: (d['net'], d['layer'], d['ref'], d['pad'], d['x'], d['y']))
+    return findings

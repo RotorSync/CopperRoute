@@ -916,7 +916,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache'):
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
@@ -2050,6 +2050,17 @@ def try_tap_pad(
             corridor_ghosts.merge_into_routing_map(
                 ro, routing_config, {pad_layer: 0},
                 exclude_net_ids=ghost_exclude_ids)
+        if plane_tap and pad_layer not in ('F.Cu', 'B.Cu'):
+            # GitHub #39: steer inner-layer plane tap traces away from foreign
+            # thermal-relieved PTH pad spoke collars.
+            try:
+                from plane_fragility import stamp_foreign_thermal_spoke_guards
+                stamp_foreign_thermal_spoke_guards(
+                    ro, local, routing_config, {net_id}, [pad_layer],
+                    track_width=routing_config.track_width,
+                )
+            except Exception:
+                pass
         routing_obs = ro
         return ro
 
@@ -2143,9 +2154,21 @@ def try_tap_pad(
         # corridors (never excludes -- find_via_position's contract).
         _gx_ids = ghost_exclude_ids
 
-        def ghost_pref(x, y):
+        def _ghost_only(x, y):
             return corridor_ghosts.via_site_clear(x, y, via_size,
                                                   exclude_net_ids=_gx_ids)
+        ghost_pref = _ghost_only
+    if plane_tap:
+        # GitHub #39: soft preference for plane-tap through-vias OUTSIDE foreign
+        # inner-layer thermal-relieved PTH pad collars (never hard-blocks).
+        from plane_fragility import thermal_spoke_via_site_clear as _ts_clear
+        _prev_pref = ghost_pref
+        if _prev_pref is not None:
+            def ghost_pref(x, y, _p=_prev_pref, _pcb=pcb_data, _vs=via_size, _nid=net_id):
+                return _p(x, y) and _ts_clear(_pcb, x, y, _vs, _nid)
+        else:
+            def ghost_pref(x, y, _pcb=pcb_data, _vs=via_size, _nid=net_id):
+                return _ts_clear(_pcb, x, y, _vs, _nid)
 
     # Lazy routing_obs gate: avoid building the expensive routing obstacle map
     # when either (a) no unblocked via cell exists anywhere inside the search
@@ -2332,6 +2355,15 @@ def try_tap_pad(
             routing_obs = _memo_window_build(
                 pcb_data, build_routing_obstacle_map, wkey, local, config,
                 net_id, pad_layer, skip_pad_blocking=False, verbose=False)
+            if plane_tap and pad_layer not in ('F.Cu', 'B.Cu'):
+                try:
+                    from plane_fragility import stamp_foreign_thermal_spoke_guards
+                    stamp_foreign_thermal_spoke_guards(
+                        routing_obs, local, config, {net_id}, [pad_layer],
+                        track_width=config.track_width,
+                    )
+                except Exception:
+                    pass
         # Capture the search frontier on failure so a caller doing rip-up can
         # identify which net is blocking the via->pad trace (route_disconnected_
         # planes --rip-blocker-nets).

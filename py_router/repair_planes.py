@@ -1818,7 +1818,8 @@ def repair_planes(
             # 0.4mm) connection's diagonal no longer grazes foreign copper.
             track_width=min_track_width,
             track_via_clearance=track_via_clearance,
-            hole_to_hole_clearance=hole_to_hole_clearance
+            hole_to_hole_clearance=hole_to_hole_clearance,
+            guard_track_width=max_track_width,
         )
         print("done")
         if corridor_ghosts is not None:
@@ -4019,6 +4020,23 @@ Examples:
         for net, layer in zone_pairs:
             print(f"  {net} on {layer}")
 
+    # GitHub #39: capture pre-repair input board snapshot BEFORE repair_planes
+    # writes output_file (essential for --overwrite / input==output, and reused
+    # below to avoid redundant full-board re-parses).
+    _in_pcb_pre = None
+    _in_st_keys = None
+    if not args.dry_run and args.input_file and os.path.isfile(args.input_file):
+        try:
+            _in_pcb_pre = parse_kicad_pcb(args.input_file)
+            from plane_fragility import audit_starved_thermals as _audit_st_pre
+            _in_st_pre = _audit_st_pre(_in_pcb_pre)
+            _in_st_keys = {
+                (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"])
+                for d in _in_st_pre
+            }
+        except Exception as _ste_pre:                           # noqa: BLE001
+            print(f"  (pre-repair starved-thermal baseline skipped: {type(_ste_pre).__name__}: {_ste_pre})")
+
     # The engine's cooperative `cancel_check` / `progress_callback` are the
     # GUI's (the planes tab's Cancel button); the CLI passes neither. There is
     # deliberately no wall-clock budget -- no result this tool produces may
@@ -4180,7 +4198,7 @@ Examples:
         try:
             from kicad_parser import parse_kicad_pcb as _parse962
             from fab_notes import via_snapshot, ship_via_protection_file
-            _in962 = _parse962(args.input_file)
+            _in962 = _in_pcb_pre if _in_pcb_pre is not None else _parse962(args.input_file)
             _rec962 = ship_via_protection_file(
                 args.output_file, via_snapshot(_in962.vias, _in962),  # #1171
                 'repair_planes')
@@ -4268,6 +4286,34 @@ Examples:
                 _summary["sense_branches"] = _sense
         except Exception as _se:                                # noqa: BLE001
             print(f"  (sense-branch summary skipped: {type(_se).__name__}: {_se})")
+        # GitHub #39: audit inner-layer thermal-relieved PTH pads for starved
+        # thermal spokes on the written board vs pre-repair baseline.
+        _out_pcb_post = None
+        try:
+            from plane_fragility import audit_starved_thermals as _audit_st
+            _out_pcb_post = parse_kicad_pcb(args.output_file)
+            _out_st = _audit_st(_out_pcb_post)
+            if _in_st_keys is None:
+                _in_st_pcb = _in_pcb_pre if _in_pcb_pre is not None else parse_kicad_pcb(args.input_file)
+                _in_st_keys = {
+                    (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"])
+                    for d in _audit_st(_in_st_pcb)
+                }
+            _new_st = [d for d in _out_st
+                       if (d["layer"], d["ref"], d["pad"], d["net"], d["x"], d["y"]) not in _in_st_keys]
+            if _out_st:
+                _summary["starved_thermals"] = _out_st
+            if _new_st:
+                _summary["new_starved_thermals"] = _new_st
+                _names_st = ", ".join(
+                    f"{d['ref']}.{d['pad']} ({d['net']}, {d['layer']}: "
+                    f"{d['spokes_clear']}/{d['min_spokes']} spokes)"
+                    for d in _new_st[:8]
+                )
+                print(f"{YELLOW}WARNING: plane repair left {len(_new_st)} new "
+                      f"starved-thermal risk(s): {_names_st}{RESET}")
+        except Exception as _ste:                               # noqa: BLE001
+            print(f"  (starved-thermal audit skipped: {type(_ste).__name__}: {_ste})")
     # `complete` keeps its route_summary meaning: the run FINISHED (it is never
     # a partial tally -- the CLI has no cancel source, so it finished or
     # raised). Whether the plane pads are connected is `status` and the
@@ -4293,8 +4339,8 @@ Examples:
             from routing_common import (new_copper_width_shortfall,
                                         segment_identity)
             from fab_tiers import replace_track_rows
-            _in1282 = _pk1282(args.input_file)
-            _out1282 = _pk1282(args.output_file)
+            _in1282 = _in_pcb_pre if _in_pcb_pre is not None else _pk1282(args.input_file)
+            _out1282 = _out_pcb_post if '_out_pcb_post' in locals() and _out_pcb_post is not None else _pk1282(args.output_file)
             _req1282 = {_nm: max(_w, args.track_width or 0.0)
                         for _nm, _w in zip(args.power_nets,
                                            args.power_nets_widths)}
