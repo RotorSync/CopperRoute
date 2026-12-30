@@ -6909,6 +6909,8 @@ fn grid_router(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fast_pads_by_net_geom_digest, m)?)?;
     m.add("PADS_DIGEST_V2", true)?;
     m.add_function(wrap_pyfunction!(geometry_kernels::points_to_vertical_spans, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::pad_blocked_offsets_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(geometry_kernels::pad_blocked_spans_rel_rs, m)?)?;
     m.add_function(wrap_pyfunction!(fast_copper_geom_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_foreign_copper_digest, m)?)?;
     m.add_function(wrap_pyfunction!(fast_domain_copper_digest, m)?)?;

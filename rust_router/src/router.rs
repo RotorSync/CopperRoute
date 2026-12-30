@@ -1629,6 +1629,310 @@ impl PlanarHeuristic {
     }
 }
 
+
+/// Wave 61: Stack-allocated triangle-inequality active-box cache computed ONCE per
+/// popped node `(cx, cy)` on `layer` for all 8 planar neighbors in `expand_interior`.
+///
+/// Exact Lipschitz proof: for `0 <= u_orth_p <= u_diag_p <= 2 * u_orth_p`, moving
+/// 1 grid step `(dx, dy) in {-1, 0, 1}^2` changes any box's octile distance by at
+/// most `u_diag_p`. Therefore any box `b` whose center cost `h_c(b)` exceeds
+/// `min_c + 2 * u_diag_p` is strictly worse than the center-minimizing box for
+/// EVERY one of the 8 neighbors and cannot affect the minimum. Bit-for-bit
+/// identical to `MultiBoxTargetHint::heuristic` + `SearchHeuristic::estimate_slow`.
+#[derive(Clone, Copy)]
+struct ActiveBoxEntry {
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    base_off: i64,
+}
+
+#[derive(Clone, Copy)]
+struct PlanarMultiBoxCache {
+    boxes: [ActiveBoxEntry; 8],
+    len: usize,
+    u_diag_p: i64,
+    u_orth_p: i64,
+    h_weight_f64: f64,
+    is_unit_weight: bool,
+}
+
+impl PlanarMultiBoxCache {
+    #[inline(always)]
+    fn eval(&self, gx: i32, gy: i32) -> i32 {
+        let gx = gx as i64;
+        let gy = gy as i64;
+        let u_diag_p = self.u_diag_p;
+        let u_orth_p = self.u_orth_p;
+        let mut min_h = i64::MAX;
+        for b in &self.boxes[..self.len] {
+            let dx = if gx < b.min_x {
+                b.min_x - gx
+            } else if gx > b.max_x {
+                gx - b.max_x
+            } else {
+                0
+            };
+            let dy = if gy < b.min_y {
+                b.min_y - gy
+            } else if gy > b.max_y {
+                gy - b.max_y
+            } else {
+                0
+            };
+            let (diag, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+            let orth = max_d - diag;
+            let h = b
+                .base_off
+                .saturating_add(diag.saturating_mul(u_diag_p))
+                .saturating_add(orth.saturating_mul(u_orth_p));
+            if h < min_h {
+                min_h = h;
+            }
+        }
+        if min_h == i64::MAX {
+            return 0;
+        }
+        let raw = min_h.clamp(0, i32::MAX as i64) as i32;
+        if self.is_unit_weight {
+            raw
+        } else {
+            (raw as f64 * self.h_weight_f64).clamp(0.0, i32::MAX as f64) as i32
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InteriorHeuristic {
+    Single(PlanarHeuristic),
+    MultiBox(PlanarMultiBoxCache),
+    Slow,
+}
+
+impl SearchHeuristic {
+    /// Build a per-pop inline heuristic evaluator for the 8 neighbors of `(cx, cy, layer)`.
+    #[inline]
+    fn interior_for_pop(&self, router: &GridRouter, cx: i32, cy: i32, layer: u8) -> InteriorHeuristic {
+        if let Some(ph) = self.planar_fast(router, layer) {
+            return InteriorHeuristic::Single(ph);
+        }
+        let Some(groups) = &self.grouped else {
+            return InteriorHeuristic::Slow;
+        };
+        if self.free_vias.mode == FreeViaMode::ActiveExact {
+            return InteriorHeuristic::Slow;
+        }
+        let prox_h = if router.proximity_heuristic_cost > 0 {
+            router.proximity_heuristic_cost as i64
+        } else {
+            0i64
+        };
+        let u_diag_p = self.unit_diag.saturating_add(prox_h);
+        let u_orth_p = self.unit_orth.saturating_add(prox_h);
+        // Lipschitz condition: 0 <= u_orth_p <= u_diag_p <= 2 * u_orth_p, no overflow on 2*u_diag_p.
+        if u_orth_p < 0
+            || u_diag_p < u_orth_p
+            || u_diag_p > u_orth_p.saturating_mul(2)
+            || u_diag_p > (i64::MAX / 8)
+        {
+            return InteriorHeuristic::Slow;
+        }
+        let layer_u = layer as usize;
+        let n_spans = groups.layer_spans.len();
+        let offset = layer_u.saturating_mul(n_spans);
+        if offset.saturating_add(n_spans) > self.bounds.len() {
+            return InteriorHeuristic::Slow;
+        }
+
+        let cx64 = cx as i64;
+        let cy64 = cy as i64;
+        // Fast path: 1..=8 total boxes across all spans and no cross-layer span
+        // (or few total boxes): skip two-pass pruning entirely if total boxes <= 4.
+        let total_boxes = groups.boxes.len();
+        if total_boxes == 0 {
+            return InteriorHeuristic::Slow;
+        }
+        let dummy = ActiveBoxEntry { min_x: 0, max_x: 0, min_y: 0, max_y: 0, base_off: 0 };
+        if total_boxes <= 4 {
+            let mut active = [dummy; 8];
+            let mut len = 0usize;
+            for (si, sp) in groups.layer_spans.iter().enumerate() {
+                let base_off = if sp.layer == layer {
+                    0i64
+                } else {
+                    let bnd = self.bounds[offset + si];
+                    match self.free_vias.mode {
+                        FreeViaMode::Inactive => bnd.paid,
+                        FreeViaMode::ActiveEmpty => bnd.free,
+                        FreeViaMode::ActiveExact => unreachable!(),
+                    }
+                };
+                for b in &groups.boxes[sp.start as usize..sp.end as usize] {
+                    active[len] = ActiveBoxEntry {
+                        min_x: b.min_x as i64,
+                        max_x: b.max_x as i64,
+                        min_y: b.min_y as i64,
+                        max_y: b.max_y as i64,
+                        base_off,
+                    };
+                    len += 1;
+                }
+            }
+            return InteriorHeuristic::MultiBox(PlanarMultiBoxCache {
+                boxes: active,
+                len,
+                u_diag_p,
+                u_orth_p,
+                h_weight_f64: self.h_weight_f64,
+                is_unit_weight: self.is_unit_weight,
+            });
+        }
+
+        // General multi-box (5..=32 boxes): compute exact center cost once per box
+        // and retain only boxes within `min_c + 2 * u_diag_p`.
+        let mut center_h = [i64::MAX; 32];
+        let mut box_base = [0i64; 32];
+        if total_boxes > 32 {
+            return InteriorHeuristic::Slow;
+        }
+        let mut min_c = i64::MAX;
+        // Pass 1: same-layer span first so min_c is tight before scanning cross-layer spans.
+        for sp in &groups.layer_spans {
+            if sp.layer != layer {
+                continue;
+            }
+            for bi in sp.start as usize..sp.end as usize {
+                let b = &groups.boxes[bi];
+                let dx = if cx64 < b.min_x as i64 {
+                    b.min_x as i64 - cx64
+                } else if cx64 > b.max_x as i64 {
+                    cx64 - b.max_x as i64
+                } else {
+                    0
+                };
+                let dy = if cy64 < b.min_y as i64 {
+                    b.min_y as i64 - cy64
+                } else if cy64 > b.max_y as i64 {
+                    cy64 - b.max_y as i64
+                } else {
+                    0
+                };
+                let (diag, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+                let orth = max_d - diag;
+                let h = diag
+                    .saturating_mul(u_diag_p)
+                    .saturating_add(orth.saturating_mul(u_orth_p));
+                center_h[bi] = h;
+                box_base[bi] = 0;
+                if h < min_c {
+                    min_c = h;
+                }
+            }
+            break;
+        }
+        // Pass 2: cross-layer spans with span-level lower-bound pruning.
+        for (si, sp) in groups.layer_spans.iter().enumerate() {
+            if sp.layer == layer {
+                continue;
+            }
+            let bnd = self.bounds[offset + si];
+            let base_off = match self.free_vias.mode {
+                FreeViaMode::Inactive => bnd.paid,
+                FreeViaMode::ActiveEmpty => bnd.free,
+                FreeViaMode::ActiveExact => unreachable!(),
+            };
+            if min_c < (i64::MAX / 2) {
+                if base_off > min_c + 2 * u_diag_p {
+                    continue;
+                }
+                let ldx = if cx64 < sp.min_x as i64 {
+                    sp.min_x as i64 - cx64
+                } else if cx64 > sp.max_x as i64 {
+                    cx64 - sp.max_x as i64
+                } else {
+                    0
+                };
+                let ldy = if cy64 < sp.min_y as i64 {
+                    sp.min_y as i64 - cy64
+                } else if cy64 > sp.max_y as i64 {
+                    cy64 - sp.max_y as i64
+                } else {
+                    0
+                };
+                let (ldiag, lmax) = if ldx < ldy { (ldx, ldy) } else { (ldy, ldx) };
+                let lorth = lmax - ldiag;
+                let span_lb = base_off
+                    .saturating_add(ldiag.saturating_mul(u_diag_p))
+                    .saturating_add(lorth.saturating_mul(u_orth_p));
+                if span_lb > min_c + 2 * u_diag_p {
+                    continue;
+                }
+            }
+            for bi in sp.start as usize..sp.end as usize {
+                let b = &groups.boxes[bi];
+                let dx = if cx64 < b.min_x as i64 {
+                    b.min_x as i64 - cx64
+                } else if cx64 > b.max_x as i64 {
+                    cx64 - b.max_x as i64
+                } else {
+                    0
+                };
+                let dy = if cy64 < b.min_y as i64 {
+                    b.min_y as i64 - cy64
+                } else if cy64 > b.max_y as i64 {
+                    cy64 - b.max_y as i64
+                } else {
+                    0
+                };
+                let (diag, max_d) = if dx < dy { (dx, dy) } else { (dy, dx) };
+                let orth = max_d - diag;
+                let h = base_off
+                    .saturating_add(diag.saturating_mul(u_diag_p))
+                    .saturating_add(orth.saturating_mul(u_orth_p));
+                center_h[bi] = h;
+                box_base[bi] = base_off;
+                if h < min_c {
+                    min_c = h;
+                }
+            }
+        }
+        if min_c >= (i64::MAX / 2) {
+            return InteriorHeuristic::Slow;
+        }
+        let cutoff = min_c + 2 * u_diag_p;
+        let mut active = [dummy; 8];
+        let mut len = 0usize;
+        for bi in 0..total_boxes {
+            if center_h[bi] <= cutoff {
+                if len == 8 {
+                    return InteriorHeuristic::Slow;
+                }
+                let b = &groups.boxes[bi];
+                active[len] = ActiveBoxEntry {
+                    min_x: b.min_x as i64,
+                    max_x: b.max_x as i64,
+                    min_y: b.min_y as i64,
+                    max_y: b.max_y as i64,
+                    base_off: box_base[bi],
+                };
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return InteriorHeuristic::Slow;
+        }
+        InteriorHeuristic::MultiBox(PlanarMultiBoxCache {
+            boxes: active,
+            len,
+            u_diag_p,
+            u_orth_p,
+            h_weight_f64: self.h_weight_f64,
+            is_unit_weight: self.is_unit_weight,
+        })
+    }
+}
+
 type ExHoist<'a> = ([(&'a [i32; 256], Option<&'a [u64; 4]>); 12], u8, bool);
 
 /// Wave 43: Compact inline proximity evaluator for the common in-tile non-exempt
@@ -2274,7 +2578,7 @@ impl GridSearch {
         let turns = &self.turn_cost_tbl[prev_oct];
         let penalties = &self.dir_pen_tbl[layer];
         let center = (current_idx & 4095) as i32;
-        let planar_h = self.heuristic.planar_fast(router, current.layer);
+        let interior_h = self.heuristic.interior_for_pop(router, current.gx, current.gy, current.layer);
         let tile = &mut self.store.tiles[(current_idx >> 12) as usize];
         let slots = &mut tile.slots;
         let steps = slots[center as usize].steps + 1;
@@ -2308,9 +2612,10 @@ impl GridSearch {
             if self.store.track_last_via {
                 tile.last_via[pos] = tile.last_via[center as usize];
             }
-            let h = match planar_h {
-                Some(ph) => ph.eval(x, y),
-                None => self.heuristic.estimate_slow(router, &GridState::new(x, y, current.layer)),
+            let h = match interior_h {
+                InteriorHeuristic::Single(ph) => ph.eval(x, y),
+                InteriorHeuristic::MultiBox(ref mb) => mb.eval(x, y),
+                InteriorHeuristic::Slow => self.heuristic.estimate_slow(router, &GridState::new(x, y, current.layer)),
             };
             self.open_set.push(OpenEntry {
                 f_score: new_g.saturating_add(h),
@@ -2320,6 +2625,147 @@ impl GridSearch {
             });
             self.counter += 1;
             sink.on_push();
+        }
+    }
+
+    /// Wave 61: Tight single-layer plain-mode loop for `route_path_only`.
+    /// Handles 97% of pops (in-tile interior cells) directly without per-pop
+    /// disabled-feature branches or enum dispatch, delegating tile-border pops
+    /// to `self.step()` for 100% bit-exact path, iteration count, and exhaustion parity.
+    fn try_run_plain_single_layer_only(
+        &mut self,
+        router: &GridRouter,
+        obstacles: &GridObstacleMap,
+    ) -> Option<(Option<Vec<(i32, i32, u8)>>, bool)> {
+        if self.trace
+            || self.base_iterations >= 30_000
+            || self.iteration_ceiling > self.max_iterations
+            || self.rate_window > 0
+            || self.opts.collinear_vias
+            || self.opts.via_exclusion_radius > 0
+            || self.opts.norm_start_dir.is_some()
+            || self.opts.norm_end_dir.is_some()
+            || self.has_bga
+            || self.neck_zone.active
+            || self.source_coords.is_empty()
+        {
+            return None;
+        }
+        let only_layer = self.source_coords[0].2;
+        let only_layer_u = only_layer as usize;
+        if only_layer_u >= obstacles.num_layers
+            || router.layer_forbidden(only_layer_u)
+            || !self.via_destinations[only_layer_u].is_empty()
+            || self.planar_mode[only_layer_u] != PlanarMode::Plain
+            || self.opts.track_margin.at(only_layer_u) > 0.0
+        {
+            return None;
+        }
+        if !self.source_coords.iter().all(|&(_, _, l)| l == only_layer) {
+            return None;
+        }
+
+        const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
+        let has_st_here = if only_layer_u < 64 {
+            (self.st_cells_mask >> only_layer_u) & 1 != 0
+        } else {
+            only_layer_u < obstacles.source_target_cells.len()
+                && !obstacles.source_target_cells[only_layer_u].is_empty()
+        };
+        let mut sink = crate::types::NullSink;
+
+        loop {
+            let current_entry = match self.open_set.peek() {
+                Some(e) => e,
+                None => return Some((None, true)),
+            };
+            let current_idx = current_entry.node_idx;
+            if self.store.is_closed(current_idx) {
+                self.open_set.pop();
+                continue;
+            }
+            if self.iterations >= self.max_iterations {
+                return Some((None, false));
+            }
+
+            let (cgx, cgy, clayer) = self.store.coords(current_idx);
+            let all_in_node_tile = ((cgx & 63) as u32).wrapping_sub(1) < 62
+                && ((cgy & 63) as u32).wrapping_sub(1) < 62;
+            if !all_in_node_tile {
+                match self.step(router, obstacles, &mut sink) {
+                    SearchStep::Found(goal_idx, _g) => {
+                        return Some((Some(self.store.reconstruct_path(goal_idx)), false));
+                    }
+                    SearchStep::Exhausted => return Some((None, true)),
+                    SearchStep::IterationCap => return Some((None, false)),
+                    SearchStep::Progress | SearchStep::Skipped => continue,
+                }
+            }
+
+            let Some(mask) = obstacles.hoist_blocked_3x3(cgx, cgy, only_layer_u) else {
+                match self.step(router, obstacles, &mut sink) {
+                    SearchStep::Found(goal_idx, _g) => {
+                        return Some((Some(self.store.reconstruct_path(goal_idx)), false));
+                    }
+                    SearchStep::Exhausted => return Some((None, true)),
+                    SearchStep::IterationCap => return Some((None, false)),
+                    SearchStep::Progress | SearchStep::Skipped => continue,
+                }
+            };
+
+            self.open_set.pop();
+            self.iterations += 1;
+
+            let current = GridState::new(cgx, cgy, clayer);
+            let current_key = current.as_key();
+            let is_target = if self.single_target_key != u64::MAX {
+                current_key == self.single_target_key
+            } else {
+                cgx >= self.target_min_x
+                    && cgx <= self.target_max_x
+                    && cgy >= self.target_min_y
+                    && cgy <= self.target_max_y
+                    && self.target_set.contains(&current_key)
+            };
+            if is_target {
+                return Some((Some(self.store.reconstruct_path(current_idx)), false));
+            }
+
+            let g = current_entry.g_score;
+            let (cur_parent, _steps, _last_via) = self.store.close_and_read(current_idx);
+            let prev_oct = match cur_parent {
+                Some(parent_idx) => {
+                    let (pdx, pdy) = if (parent_idx >> 12) == (current_idx >> 12) {
+                        (
+                            ((current_idx & 63) as i32) - ((parent_idx & 63) as i32),
+                            (((current_idx >> 6) & 63) as i32) - (((parent_idx >> 6) & 63) as i32),
+                        )
+                    } else {
+                        let (px, py, _) = self.store.coords(parent_idx);
+                        (cgx - px, cgy - py)
+                    };
+                    if pdx == 0 && pdy == 0 {
+                        8
+                    } else {
+                        octant_index(pdx.signum(), pdy.signum()) as usize
+                    }
+                }
+                None => 8,
+            };
+
+            let mut blocked_dirs = 0u8;
+            if mask != 0 {
+                for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+                    if mask & (1 << DIR_MASK3X3_BIT[i]) != 0
+                        && !(has_st_here
+                            && obstacles.source_target_cells[only_layer_u]
+                                .contains(&pack_xy(cgx + dx, cgy + dy)))
+                    {
+                        blocked_dirs |= 1 << i;
+                    }
+                }
+            }
+            self.expand_interior(router, &mut sink, &current, current_idx, g, prev_oct, blocked_dirs, |_, _| 0);
         }
     }
 
@@ -4096,6 +4542,10 @@ impl GridRouter {
         let mut search = GridSearch::new(self, obstacles, sources, targets, max_iterations, opts, neck_anchors, &mut sink);
         search.set_iteration_ceiling(max_iterations_ceiling, quantum_cells, quantum_pct, grace_tranches, fruitless_pct, rate_window, rate_cells, rate_pct);
 
+        if let Some((path_opt, ex)) = search.try_run_plain_single_layer_only(self, obstacles) {
+            self.last_exhausted.store(ex, AtomicOrdering::Relaxed);
+            return (path_opt, search.iterations);
+        }
         let mut exhausted = false;
         loop {
             match search.step(self, obstacles, &mut sink) {
@@ -7602,5 +8052,113 @@ mod tests {
         assert_eq!(tot, 0);
         assert!(blk.is_empty());
         assert!(!exh);
+    }
+
+    #[test]
+    fn wave61_multibox_saturated_i64_max_returns_zero_codex_m1() {
+        let router = GridRouter::new(
+            10000, 1.0, Some(600), Some(0),
+            0, 0, None, Some(i32::MAX),
+            None, 0, 0, 0, 0, 0, 0, 0, None,
+        );
+        let obs = GridObstacleMap::new(1);
+        let sources = vec![(-2_147_483_600, 12, 0u8), (2_147_483_499, 12, 0u8)];
+        let targets = vec![(2_147_483_500, 12, 0u8), (2_147_483_501, 12, 0u8)];
+        let target_states: Vec<GridState> = targets.iter().map(|&(x, y, l)| GridState::new(x, y, l)).collect();
+        let hint = TargetHint::from_states(&target_states);
+        let sh = SearchHeuristic::new(
+            &router, 1, 1000, None, hint.multi_box,
+            FreeViaHint { mode: FreeViaMode::Inactive, points: Vec::new(), fv_to_target: Vec::new() },
+        );
+        let ih = sh.interior_for_pop(&router, -2_147_483_600, 12, 0);
+        for &(dx, dy) in &DIRECTIONS {
+            let nx = -2_147_483_600 + dx;
+            let ny = 12 + dy;
+            let ref_h = sh.estimate_slow(&router, &GridState::new(nx, ny, 0));
+            let fast_h = match ih {
+                InteriorHeuristic::Single(ph) => ph.eval(nx, ny),
+                InteriorHeuristic::MultiBox(ref mb) => mb.eval(nx, ny),
+                InteriorHeuristic::Slow => sh.estimate_slow(&router, &GridState::new(nx, ny, 0)),
+            };
+            assert_eq!(fast_h, ref_h);
+            assert_eq!(fast_h, 0);
+        }
+        let _ = (&obs, &sources);
+    }
+
+    #[test]
+    fn wave61_interior_multibox_heuristic_10k_fuzz_parity() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut next_i = |lo: i32, hi: i32| -> i32 {
+            let span = (hi - lo + 1) as u64;
+            lo + (next_u() % span) as i32
+        };
+
+        for trial in 0..400 {
+            let n_layers = next_i(1, 4) as usize;
+            let n_targets = next_i(2, 48) as usize;
+            let mut targets = Vec::with_capacity(n_targets);
+            for _ in 0..n_targets {
+                targets.push(GridState::new(
+                    next_i(-200, 200),
+                    next_i(-200, 200),
+                    next_i(0, (n_layers - 1) as i32) as u8,
+                ));
+            }
+            let h_weight = match trial % 3 {
+                0 => 1.0f32,
+                1 => 1.6f32,
+                _ => 1.25f32,
+            };
+            let prox_h = if trial % 4 == 0 { 120 } else { 0 };
+            let layer_costs: Vec<i32> = (0..n_layers).map(|l| 1000 + (l as i32) * 200).collect();
+            let router = GridRouter::new(
+                10000, h_weight, Some(600), Some(0),
+                0, 0,
+                Some(layer_costs), Some(prox_h),
+                None, 0,
+                0, 0,
+                0, 0,
+                0, 0, None,
+            );
+            let mut hint = TargetHint::from_states(&targets);
+            if hint.multi_box.is_none() {
+                hint.multi_box = Some(MultiBoxTargetHint::from_boxes(
+                    targets.iter().map(|t| TargetBox {
+                        min_x: t.gx, max_x: t.gx, min_y: t.gy, max_y: t.gy, layer: t.layer,
+                    }).collect(),
+                ));
+            }
+            let free_vias = FreeViaHint {
+                mode: if trial % 2 == 0 { FreeViaMode::Inactive } else { FreeViaMode::ActiveEmpty },
+                points: Vec::new(),
+                fv_to_target: Vec::new(),
+            };
+            let sh = SearchHeuristic::new(&router, n_layers, 1000, None, hint.multi_box, free_vias);
+
+            for _ in 0..25 {
+                let cx = next_i(-220, 220);
+                let cy = next_i(-220, 220);
+                let lyr = next_i(0, (n_layers - 1) as i32) as u8;
+                let ih = sh.interior_for_pop(&router, cx, cy, lyr);
+                for &(dx, dy) in &DIRECTIONS {
+                    let nx = cx + dx;
+                    let ny = cy + dy;
+                    let ref_h = sh.estimate_slow(&router, &GridState::new(nx, ny, lyr));
+                    let fast_h = match ih {
+                        InteriorHeuristic::Single(ph) => ph.eval(nx, ny),
+                        InteriorHeuristic::MultiBox(ref mb) => mb.eval(nx, ny),
+                        InteriorHeuristic::Slow => sh.estimate_slow(&router, &GridState::new(nx, ny, lyr)),
+                    };
+                    assert_eq!(fast_h, ref_h, "mismatch trial={} center=({},{},{}) nb=({},{})", trial, cx, cy, lyr, nx, ny);
+                }
+            }
+        }
     }
 }

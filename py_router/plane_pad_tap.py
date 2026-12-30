@@ -851,6 +851,17 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
     # full board only via the index, which is built from the full board, so the
     # result is identical to the old O(board) scan.
     seg_b, via_b, pad_b = _spatial_idx if _spatial_idx is not None else _tap_spatial_index(pcb_data)
+    # Wave 61: Ensure parent's _pob_pad_geom_cache exists BEFORE shallow copy so
+    # all ephemeral local windows share the validated static pad-geometry cache
+    # instead of each window creating and discarding a cold dict (0% hit rate).
+    _pdict = getattr(pcb_data, '__dict__', None)
+    if isinstance(_pdict, dict) and not isinstance(_pdict.get('_pob_pad_geom_cache'), dict):
+        from plane_obstacle_builder import _pob_pad_cache_enabled
+        if _pob_pad_cache_enabled():
+            try:
+                pcb_data._pob_pad_geom_cache = {}
+            except Exception:
+                pass
     local = copy.copy(pcb_data)
     local._plane_fill_models = {}
     local._isolated_fill = True
@@ -916,7 +927,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache', '_pob_pad_geom_cache'):
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_thermal_pad_spoke_index_cache'):  # Wave 61: keep _pob_pad_geom_cache shared (per-pad live-validated)
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 

@@ -3072,43 +3072,57 @@ class StrictRemovalModel:
             self._via_by_layer.append(dict(by_layer))
 
         # --- endpoint nodes: degree, dangle guard, unit chaining --------------
-        self._len = []
-        self._seg_tie = []
-        self._node_ends = defaultdict(list)   # node -> [segment index, ...]
-        self._seg_nodes = []
+        _len_list = []
+        _seg_tie = []
+        _node_ends = defaultdict(list)   # node -> [segment index, ...]
+        _seg_nodes = []
         _sj_layers_set = set()
-        self._sj_base_deg = defaultdict(int)
-        self._sj_seg_ends = []
-        self._sj_node_segs = defaultdict(list)
+        _sj_base_deg = defaultdict(int)
+        _sj_seg_ends = []
+        _sj_node_segs = defaultdict(list)
+        _len_app = _len_list.append
+        _tie_app = _seg_tie.append
+        _sn_app = _seg_nodes.append
+        _se_app = _sj_seg_ends.append
+        _add_lyr = _sj_layers_set.add
         _round = round
         _hypot = math.hypot
+        _getattr = getattr
+        _id = id
         for _si, _s in enumerate(self.segs):
             _lyr = _s.layer
             _sx, _sy = _s.start_x, _s.start_y
             _ex, _ey = _s.end_x, _s.end_y
-            _sj_layers_set.add(_lyr)
-            self._len.append(_hypot(_ex - _sx, _ey - _sy))
+            _add_lyr(_lyr)
+            _len_app(_hypot(_ex - _sx, _ey - _sy))
             _pa = (_sx, _sy)
             _pb = (_ex, _ey)
-            self._seg_tie.append((_lyr, min(_pa, _pb), max(_pa, _pb)))
+            _tie_app((_lyr, min(_pa, _pb), max(_pa, _pb)))
             _r3sx, _r3sy = _round(_sx, 3), _round(_sy, 3)
             _r3ex, _r3ey = _round(_ex, 3), _round(_ey, 3)
             a = (_lyr, _r3sx, _r3sy)
             b = (_lyr, _r3ex, _r3ey)
-            self._node_ends[a].append(_si)
-            self._node_ends[b].append(_si)
-            self._seg_nodes.append((a, b))
+            _node_ends[a].append(_si)
+            _node_ends[b].append(_si)
+            _sn_app((a, b))
             _ka = (_lyr, (_r3sx, _r3sy))
             _kb = (_lyr, (_r3ex, _r3ey))
-            self._sj_base_deg[_ka] += 1
-            self._sj_base_deg[_kb] += 1
-            _ig = getattr(_s, 'graphic', False)
-            _oid = id(_s)
+            _sj_base_deg[_ka] += 1
+            _sj_base_deg[_kb] += 1
+            _ig = _getattr(_s, 'graphic', False)
+            _oid = _id(_s)
             _ea = (_ka, _sx, _sy, _lyr, _s.width, _ig, _oid)
             _eb = (_kb, _ex, _ey, _lyr, _s.width, _ig, _oid)
-            self._sj_seg_ends.append((_ea, _eb))
-            self._sj_node_segs[_ka].append((_si, _ea))
-            self._sj_node_segs[_kb].append((_si, _eb))
+            _se_app((_ea, _eb))
+            _sj_node_segs[_ka].append((_si, _ea))
+            _sj_node_segs[_kb].append((_si, _eb))
+        self._len = _len_list
+        self._seg_tie = _seg_tie
+        self._node_ends = _node_ends
+        self._seg_nodes = _seg_nodes
+        self._sj_base_deg = _sj_base_deg
+        self._sj_seg_ends = _sj_seg_ends
+        self._sj_node_segs = _sj_node_segs
 
         # Wave 49: Pre-index pads, vias, and base degree-1 state ONCE, and
         # derive self._soft_base directly from _sj_base_unanchored_by_layer
@@ -3116,19 +3130,28 @@ class StrictRemovalModel:
         from net_queries import expand_pad_layers as _sj_expand_pl
         from kicad_parser import pad_is_plated_through
         _sj_layers = list(_sj_layers_set)
+        _sj_layers_fs = frozenset(_sj_layers)
         self._sj_layers_subset_cu = _sj_layers_set.issubset(self.copper_layers)
-        self._sj_pmeta = []
+        _pmeta = []
+        _pmeta_app = _pmeta.append
+        _pl_memo = {}
         for _p in (self.pads or ()):
-            if getattr(_p, 'pad_type', '') == 'np_thru_hole':
+            if _getattr(_p, 'pad_type', '') == 'np_thru_hole':
                 continue
             if pad_is_plated_through(_p):
-                _pl = frozenset(_sj_layers)
+                _pl = _sj_layers_fs
             else:
-                _pl = frozenset(_sj_expand_pl(list(getattr(_p, 'layers', None) or ()), _sj_layers))
+                _raw_pl = _getattr(_p, 'layers', None) or ()
+                _pl_key = tuple(_raw_pl)
+                _pl = _pl_memo.get(_pl_key)
+                if _pl is None:
+                    _pl = frozenset(_sj_expand_pl(list(_pl_key), _sj_layers))
+                    _pl_memo[_pl_key] = _pl
             if not _pl:
                 continue
             _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(_p)
-            self._sj_pmeta.append((_p, _bx0, _by0, _bx1, _by1, _pl))
+            _pmeta_app((_p, _bx0, _by0, _bx1, _by1, _pl))
+        self._sj_pmeta = _pmeta
         self._sj_pgrid = None
         if len(self._sj_pmeta) > 16:
             _pg = defaultdict(list)

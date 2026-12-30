@@ -1831,6 +1831,243 @@ pub fn polylabel_radius_rs(
     polylabel_radius_impl(&exterior, &interiors, tolerance)
 }
 
+
+// ============================================================================
+// Wave 61: Exact Rust pad_blocked_offsets_rs & pad_blocked_spans_rel_rs
+// ============================================================================
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pad_cell_blocked(
+    ex: i32,
+    ey: i32,
+    half_width: f64,
+    half_height: f64,
+    grid_step: f64,
+    corner_radius: f64,
+    off_x: f64,
+    off_y: f64,
+    rotated: bool,
+    cos_r: f64,
+    sin_r: f64,
+    inner_half_w: f64,
+    inner_half_h: f64,
+    margin_sq: f64,
+    buffered_margin_sq: f64,
+    cr_inner_w: f64,
+    cr_inner_h: f64,
+) -> bool {
+    let mut cell_x = (ex as f64) * grid_step - off_x;
+    let mut cell_y = (ey as f64) * grid_step - off_y;
+    if rotated {
+        let lx = cell_x * cos_r + cell_y * sin_r;
+        let ly = -cell_x * sin_r + cell_y * cos_r;
+        cell_x = lx;
+        cell_y = ly;
+    }
+    let abs_x = cell_x.abs();
+    let abs_y = cell_y.abs();
+    let eff_margin_sq = if abs_x > inner_half_w && abs_y > inner_half_h {
+        buffered_margin_sq
+    } else {
+        margin_sq
+    };
+    let dist_sq = if corner_radius > 0.0 && abs_x > cr_inner_w && abs_y > cr_inner_h {
+        let dxc = abs_x - cr_inner_w;
+        let dyc = abs_y - cr_inner_h;
+        let dist = (dxc * dxc + dyc * dyc).sqrt() - corner_radius;
+        if dist > 0.0 {
+            dist * dist
+        } else {
+            0.0
+        }
+    } else {
+        let closest_x = cell_x.min(half_width).max(-half_width);
+        let closest_y = cell_y.min(half_height).max(-half_height);
+        let dx = cell_x - closest_x;
+        let dy = cell_y - closest_y;
+        dx * dx + dy * dy
+    };
+    dist_sq < eff_margin_sq
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pad_blocked_validate(
+    half_width: f64,
+    half_height: f64,
+    margin: f64,
+    grid_step: f64,
+    corner_radius: f64,
+    corner_buffer: f64,
+    off_x: f64,
+    off_y: f64,
+    cos_r: f64,
+    sin_r: f64,
+    expand_x: i64,
+    expand_y: i64,
+) -> bool {
+    if !(half_width.is_finite()
+        && half_height.is_finite()
+        && margin.is_finite()
+        && grid_step.is_finite()
+        && grid_step > 0.0
+        && corner_radius.is_finite()
+        && corner_buffer.is_finite()
+        && off_x.is_finite()
+        && off_y.is_finite()
+        && cos_r.is_finite()
+        && sin_r.is_finite())
+    {
+        return false;
+    }
+    // Codex L2: avoid f64 overflow inside Rust (fall back to NumPy which honors np.errstate).
+    if half_width.abs() > 1e150
+        || half_height.abs() > 1e150
+        || margin.abs() > 1e150
+        || corner_radius.abs() > 1e150
+        || corner_buffer.abs() > 1e150
+        || grid_step > 1e150
+        || off_x.abs() > 1e150
+        || off_y.abs() > 1e150
+    {
+        return false;
+    }
+    if expand_x < 0 || expand_y < 0 || expand_x > 100_000 || expand_y > 100_000 {
+        return false;
+    }
+    let cells = (2 * expand_x + 1).saturating_mul(2 * expand_y + 1);
+    cells <= 20_000_000
+}
+
+/// Exact Rust port of `routing_utils.pad_blocked_cells_array` relative offsets
+/// `(N, 2)` int32 `(ex, ey)` in exact `(ex outer, ey inner)` order.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn pad_blocked_offsets_rs<'py>(
+    py: Python<'py>,
+    half_width: f64,
+    half_height: f64,
+    margin: f64,
+    grid_step: f64,
+    corner_radius: f64,
+    corner_buffer: f64,
+    off_x: f64,
+    off_y: f64,
+    rotated: bool,
+    cos_r: f64,
+    sin_r: f64,
+    expand_x: i64,
+    expand_y: i64,
+) -> PyResult<Option<Bound<'py, PyArray2<i32>>>> {
+    if !pad_blocked_validate(
+        half_width, half_height, margin, grid_step, corner_radius, corner_buffer,
+        off_x, off_y, cos_r, sin_r, expand_x, expand_y,
+    ) {
+        return Ok(None);
+    }
+    let ex_lim = expand_x as i32;
+    let ey_lim = expand_y as i32;
+    let margin_sq = margin * margin;
+    let buffered_margin_sq = (margin + corner_buffer) * (margin + corner_buffer);
+    let corner_threshold = if corner_radius == 0.0 { grid_step / 2.0 } else { 0.0 };
+    let inner_half_w = half_width - corner_radius - corner_threshold;
+    let inner_half_h = half_height - corner_radius - corner_threshold;
+    let cr_inner_w = half_width - corner_radius;
+    let cr_inner_h = half_height - corner_radius;
+
+    let mut out: Vec<i32> = Vec::with_capacity(((2 * expand_x + 1) * (2 * expand_y + 1)).min(4096) as usize * 2);
+    for ex in -ex_lim..=ex_lim {
+        for ey in -ey_lim..=ey_lim {
+            if pad_cell_blocked(
+                ex, ey, half_width, half_height, grid_step, corner_radius,
+                off_x, off_y, rotated, cos_r, sin_r,
+                inner_half_w, inner_half_h, margin_sq, buffered_margin_sq,
+                cr_inner_w, cr_inner_h,
+            ) {
+                out.push(ex);
+                out.push(ey);
+            }
+        }
+    }
+    out.shrink_to_fit();
+    let n = out.len() / 2;
+    let arr = Array2::from_shape_vec((n, 2), out)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Some(arr.into_pyarray(py)))
+}
+
+/// Exact Rust vertical-span twin of `pad_blocked_cells_array(0, 0, ...)`:
+/// returns `(M, 3)` int32 `(dx, dy_lo, dy_hi)` directly without materializing `(N, 2)` points.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn pad_blocked_spans_rel_rs<'py>(
+    py: Python<'py>,
+    half_width: f64,
+    half_height: f64,
+    margin: f64,
+    grid_step: f64,
+    corner_radius: f64,
+    corner_buffer: f64,
+    off_x: f64,
+    off_y: f64,
+    rotated: bool,
+    cos_r: f64,
+    sin_r: f64,
+    expand_x: i64,
+    expand_y: i64,
+) -> PyResult<Option<Bound<'py, PyArray2<i32>>>> {
+    if !pad_blocked_validate(
+        half_width, half_height, margin, grid_step, corner_radius, corner_buffer,
+        off_x, off_y, cos_r, sin_r, expand_x, expand_y,
+    ) {
+        return Ok(None);
+    }
+    let ex_lim = expand_x as i32;
+    let ey_lim = expand_y as i32;
+    let margin_sq = margin * margin;
+    let buffered_margin_sq = (margin + corner_buffer) * (margin + corner_buffer);
+    let corner_threshold = if corner_radius == 0.0 { grid_step / 2.0 } else { 0.0 };
+    let inner_half_w = half_width - corner_radius - corner_threshold;
+    let inner_half_h = half_height - corner_radius - corner_threshold;
+    let cr_inner_w = half_width - corner_radius;
+    let cr_inner_h = half_height - corner_radius;
+
+    let mut out: Vec<i32> = Vec::with_capacity(((2 * expand_x + 1) as usize) * 3);
+    for ex in -ex_lim..=ex_lim {
+        let mut in_run = false;
+        let mut run_lo = 0i32;
+        for ey in -ey_lim..=ey_lim {
+            let hit = pad_cell_blocked(
+                ex, ey, half_width, half_height, grid_step, corner_radius,
+                off_x, off_y, rotated, cos_r, sin_r,
+                inner_half_w, inner_half_h, margin_sq, buffered_margin_sq,
+                cr_inner_w, cr_inner_h,
+            );
+            if hit {
+                if !in_run {
+                    in_run = true;
+                    run_lo = ey;
+                }
+            } else if in_run {
+                out.push(ex);
+                out.push(run_lo);
+                out.push(ey - 1);
+                in_run = false;
+            }
+        }
+        if in_run {
+            out.push(ex);
+            out.push(run_lo);
+            out.push(ey_lim);
+        }
+    }
+    out.shrink_to_fit();
+    let m = out.len() / 3;
+    let arr = Array2::from_shape_vec((m, 3), out)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(Some(arr.into_pyarray(py)))
+}
+
 #[cfg(test)]
 mod wt9_capsule_tests {
     use super::*;

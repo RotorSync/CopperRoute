@@ -18,6 +18,33 @@ import env_knobs
 from collections import OrderedDict
 from kicad_parser import Segment, POSITION_DECIMALS
 
+_RUST_PAD_IMPORT_TRIED = False
+
+
+def _get_rust_pad_blocked_offsets():
+    # Codex L7: read attribute dynamically from loaded grid_router module so
+    # monkeypatches and late module imports are respected.
+    global _RUST_PAD_IMPORT_TRIED
+    import os as _os
+    import sys as _sys
+    _gr = _sys.modules.get('grid_router')
+    if _gr is None and not _RUST_PAD_IMPORT_TRIED:
+        _RUST_PAD_IMPORT_TRIED = True
+        try:
+            _rr_dir = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))), 'rust_router')
+            if _rr_dir not in _sys.path and _os.path.isdir(_rr_dir):
+                _sys.path.insert(0, _rr_dir)
+            try:
+                import rust_alloc  # noqa: F401
+            except Exception:
+                pass
+            import grid_router as _gr
+        except Exception:
+            return None
+    if _gr is None:
+        return None
+    return getattr(_gr, 'pad_blocked_offsets_rs', None)
+
 
 # --- Rotation-aware pad-rectangle geometry -------------------------------------
 # A pad's size_x/size_y are board-resolved (axis-aligned for orthogonal pads);
@@ -334,66 +361,91 @@ def pad_blocked_cells_array(
         gext_x = abs(half_width * _rc) + abs(half_height * _rs)
         gext_y = abs(half_width * _rs) + abs(half_height * _rc)
     else:
+        _rc, _rs = 1.0, 0.0
         gext_x, gext_y = half_width, half_height
     # +1 cell so the bbox still covers the disk once shifted by the <=half-cell
     # sub-cell offset.
     expand_x = int(math.ceil((gext_x + margin + corner_buffer) / grid_step)) + 1
     expand_y = int(math.ceil((gext_y + margin + corner_buffer) / grid_step)) + 1
-    margin_sq = margin * margin
-    buffered_margin_sq = (margin + corner_buffer) * (margin + corner_buffer)
-
-    corner_threshold = grid_step / 2 if corner_radius == 0 else 0
-    inner_half_w = half_width - corner_radius - corner_threshold
-    inner_half_h = half_height - corner_radius - corner_threshold
-
-    ex = np.arange(-expand_x, expand_x + 1, dtype=np.int64)
-    ey = np.arange(-expand_y, expand_y + 1, dtype=np.int64)
-    # Match the generator's loop order: ex outer, ey inner
-    exg, eyg = np.meshgrid(ex, ey, indexing="ij")
-    # Cell center relative to the REAL pad center: a cell sits at (gx+ex)*step,
-    # and the real pad center is pad_gx*step + off_x, so the offset along the
-    # axis is ex*step - off_x.
-    cell_x = exg.astype(np.float64) * grid_step - off_x
-    cell_y = eyg.astype(np.float64) * grid_step - off_y
-    if rotated:
-        # Rotate global cell offsets into the pad's local frame: R(-rotation).
-        lx = cell_x * _rc + cell_y * _rs
-        ly = -cell_x * _rs + cell_y * _rc
-        cell_x, cell_y = lx, ly
-    abs_x = np.abs(cell_x)
-    abs_y = np.abs(cell_y)
-
-    in_corner = (abs_x > inner_half_w) & (abs_y > inner_half_h)
-    effective_margin_sq = np.where(in_corner, buffered_margin_sq, margin_sq)
-
-    # dist_sq_to_rounded_rect, vectorized with the same operations
-    if corner_radius > 0:
-        cr_inner_w = half_width - corner_radius
-        cr_inner_h = half_height - corner_radius
-        corner_region = (abs_x > cr_inner_w) & (abs_y > cr_inner_h)
-        dxc = abs_x - cr_inner_w
-        dyc = abs_y - cr_inner_h
-        dist = np.sqrt(dxc * dxc + dyc * dyc) - corner_radius
-        corner_dist_sq = np.where(dist > 0, dist * dist, 0.0)
-    else:
-        corner_region = np.zeros_like(abs_x, dtype=bool)
-        corner_dist_sq = np.zeros_like(abs_x)
-
-    closest_x = np.maximum(-half_width, np.minimum(cell_x, half_width))
-    closest_y = np.maximum(-half_height, np.minimum(cell_y, half_height))
-    dx = cell_x - closest_x
-    dy = cell_y - closest_y
-    rect_dist_sq = dx * dx + dy * dy
-
-    dist_sq = np.where(corner_region, corner_dist_sq, rect_dist_sq)
-    mask = dist_sq < effective_margin_sq
 
     global _PAD_OFFSETS_ROWS
-    offs = np.empty((int(mask.sum()), 2), dtype=np.int32)
-    offs[:, 0] = exg[mask].astype(np.int32)
-    offs[:, 1] = eyg[mask].astype(np.int32)
+    _rs_fn = _get_rust_pad_blocked_offsets()
+    offs = None
+    # Codex M2 & L3: restrict Rust binary64 kernel to exact Python int/float
+    # scalars and bounded expand_x/expand_y <= 100_000 (avoid float32 cast drift
+    # and PyO3 i64 OverflowError before NumPy fallback).
+    if (_rs_fn is not None
+            and 0 <= expand_x <= 100_000 and 0 <= expand_y <= 100_000
+            and type(half_width) in (int, float)
+            and type(half_height) in (int, float)
+            and type(margin) in (int, float)
+            and type(grid_step) in (int, float)
+            and type(corner_radius) in (int, float)
+            and type(corner_buffer) in (int, float)
+            and type(off_x) in (int, float)
+            and type(off_y) in (int, float)
+            and type(rotation_deg) in (int, float)):
+        offs = _rs_fn(
+            float(half_width), float(half_height), float(margin),
+            float(grid_step), float(corner_radius), float(corner_buffer),
+            float(off_x), float(off_y), rotated, float(_rc), float(_rs),
+            expand_x, expand_y,
+        )
+    if offs is None:
+        margin_sq = margin * margin
+        buffered_margin_sq = (margin + corner_buffer) * (margin + corner_buffer)
+
+        corner_threshold = grid_step / 2 if corner_radius == 0 else 0
+        inner_half_w = half_width - corner_radius - corner_threshold
+        inner_half_h = half_height - corner_radius - corner_threshold
+
+        ex = np.arange(-expand_x, expand_x + 1, dtype=np.int64)
+        ey = np.arange(-expand_y, expand_y + 1, dtype=np.int64)
+        # Match the generator's loop order: ex outer, ey inner
+        exg, eyg = np.meshgrid(ex, ey, indexing="ij")
+        # Cell center relative to the REAL pad center: a cell sits at (gx+ex)*step,
+        # and the real pad center is pad_gx*step + off_x, so the offset along the
+        # axis is ex*step - off_x.
+        cell_x = exg.astype(np.float64) * grid_step - off_x
+        cell_y = eyg.astype(np.float64) * grid_step - off_y
+        if rotated:
+            # Rotate global cell offsets into the pad's local frame: R(-rotation).
+            lx = cell_x * _rc + cell_y * _rs
+            ly = -cell_x * _rs + cell_y * _rc
+            cell_x, cell_y = lx, ly
+        abs_x = np.abs(cell_x)
+        abs_y = np.abs(cell_y)
+
+        in_corner = (abs_x > inner_half_w) & (abs_y > inner_half_h)
+        effective_margin_sq = np.where(in_corner, buffered_margin_sq, margin_sq)
+
+        # dist_sq_to_rounded_rect, vectorized with the same operations
+        if corner_radius > 0:
+            cr_inner_w = half_width - corner_radius
+            cr_inner_h = half_height - corner_radius
+            corner_region = (abs_x > cr_inner_w) & (abs_y > cr_inner_h)
+            dxc = abs_x - cr_inner_w
+            dyc = abs_y - cr_inner_h
+            dist = np.sqrt(dxc * dxc + dyc * dyc) - corner_radius
+            corner_dist_sq = np.where(dist > 0, dist * dist, 0.0)
+        else:
+            corner_region = np.zeros_like(abs_x, dtype=bool)
+            corner_dist_sq = np.zeros_like(abs_x)
+
+        closest_x = np.maximum(-half_width, np.minimum(cell_x, half_width))
+        closest_y = np.maximum(-half_height, np.minimum(cell_y, half_height))
+        dx = cell_x - closest_x
+        dy = cell_y - closest_y
+        rect_dist_sq = dx * dx + dy * dy
+
+        dist_sq = np.where(corner_region, corner_dist_sq, rect_dist_sq)
+        mask = dist_sq < effective_margin_sq
+
+        offs = np.empty((int(mask.sum()), 2), dtype=np.int32)
+        offs[:, 0] = exg[mask].astype(np.int32)
+        offs[:, 1] = eyg[mask].astype(np.int32)
     offs.setflags(write=False)
-    if _PAD_OFFSETS_ROWS + len(offs) > _PAD_OFFSETS_ROW_CAP:
+    if _PAD_OFFSETS_ROWS + len(offs) > _PAD_OFFSETS_ROW_CAP or len(_PAD_OFFSETS_CACHE) >= 32768:
         _PAD_OFFSETS_CACHE.clear()
         _PAD_OFFSETS_ROWS = 0
     _PAD_OFFSETS_CACHE[key] = offs

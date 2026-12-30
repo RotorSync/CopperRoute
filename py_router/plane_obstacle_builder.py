@@ -797,7 +797,13 @@ def build_via_obstacle_map(
                 _rot_p = pad.rect_rotation or 0.0
                 _rr_p = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) if sh == "roundrect" else 0.0
                 _pid = id(pad)
-                _ent = _gcache_get(_pid) if _gcache_get is not None else None
+                _exact_nums_p = (
+                    type(px) in (int, float) and type(py) in (int, float)
+                    and type(sx) in (int, float) and type(sy) in (int, float)
+                    and type(_rot_p) in (int, float) and type(_lclr_p) in (int, float)
+                    and type(_rr_p) in (int, float)
+                )
+                _ent = _gcache_get(_pid) if (_gcache_get is not None and _exact_nums_p) else None
                 if (_ent is not None
                         and _ent[0] == px and _ent[1] == py
                         and _ent[2] == sx and _ent[3] == sy
@@ -845,7 +851,7 @@ def build_via_obstacle_map(
                         _non_str = True
                     _via_cu = None if _non_str else tuple(_via_list)
                     _rt_cu = None if _non_str else tuple(_rt_list)
-                    if _gcache is not None:
+                    if _gcache is not None and _exact_nums_p:
                         _gcache[_pid] = (
                             px, py, sx, sy, sh, _rot_p, _lclr_p, _rr_p,
                             list(_pl_raw) if type(_pl_raw) is list else _pl_raw,
@@ -1939,9 +1945,15 @@ def build_routing_obstacle_map(
                 _pls_p = pad.layers or ()
                 _has_polys_rt = bool(getattr(pad, 'polygons', None))
                 _pid = id(pad)
+                _exact_nums_rt = (
+                    type(px) in (int, float) and type(py) in (int, float)
+                    and type(sx) in (int, float) and type(sy) in (int, float)
+                    and type(_rot_p) in (int, float) and type(_lclr_p) in (int, float)
+                    and type(_rr_p) in (int, float)
+                )
                 _ent = (
                     _gcache_rt_get(_pid)
-                    if (_gcache_rt_get is not None and not _has_polys_rt)
+                    if (_gcache_rt_get is not None and not _has_polys_rt and _exact_nums_rt)
                     else None
                 )
                 if (_ent is not None
@@ -2020,7 +2032,7 @@ def build_routing_obstacle_map(
                         corner_radius = 0.0
                     _ox_rt = _round(px - gx * _gstep_rt, 9)
                     _oy_rt = _round(py - gy * _gstep_rt, 9)
-                    if _gcache_rt is not None:
+                    if _gcache_rt is not None and _exact_nums_rt:
                         _gcache_rt[_pid] = (
                             px, py, sx, sy, sh, _rot_p, _lclr_p, _rr_p,
                             list(_pls_p) if type(_pls_p) is list else _pls_p,

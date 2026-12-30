@@ -46,6 +46,7 @@ try:
     _CopperDiffTracker = getattr(_gr_mod, 'CopperDiffTracker', None)
     _edge_pads_sig_rs = getattr(_gr_mod, 'edge_pads_sig_rs', None)
     _rust_pads_by_net_geom_digest = getattr(_gr_mod, 'fast_pads_by_net_geom_digest', None)
+    _rust_pad_blocked_spans_rel = getattr(_gr_mod, 'pad_blocked_spans_rel_rs', None)
     try:
         _rust_tap_window_items_digest([], Pad, 2, True)
         _RUST_WIN_DIGEST_HAS_NESTED = True
@@ -62,6 +63,7 @@ except ImportError:
     _CopperDiffTracker = None
     _edge_pads_sig_rs = None
     _rust_pads_by_net_geom_digest = None
+    _rust_pad_blocked_spans_rel = None
     _RUST_WIN_DIGEST_HAS_NESTED = False
 
 _OM_WVD_FAST_TAG = object()
@@ -317,15 +319,53 @@ def _pad_blocked_spans_rel_cached(half_width, half_height, margin,
                                   off_x, off_y, rotation_deg):
     """Cached `(M, 3)` int32 relative vertical spans `(dx, dy_lo, dy_hi)` for
     `pad_blocked_cells_array(0, 0, ...)`, bit-identical under integer `(gx, gy)` shift."""
+    if corner_buffer is None:
+        corner_buffer = grid_step / 2
+    off_x = round(off_x, 9)
+    off_y = round(off_y, 9)
     key = (half_width, half_height, margin, grid_step,
            corner_radius, corner_buffer, off_x, off_y, rotation_deg)
     sp = _PAD_SPANS_CACHE.get(key)
     if sp is not None:
         return sp
-    rel = pad_blocked_cells_array(
-        0, 0, half_width, half_height, margin, grid_step,
-        corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
-    sp = _rust_points_to_vertical_spans(rel)
+    sp = None
+    if (_rust_pad_blocked_spans_rel is not None
+            and type(half_width) in (int, float)
+            and type(half_height) in (int, float)
+            and type(margin) in (int, float)
+            and type(grid_step) in (int, float)
+            and type(corner_radius) in (int, float)
+            and type(corner_buffer) in (int, float)
+            and type(off_x) in (int, float)
+            and type(off_y) in (int, float)
+            and type(rotation_deg) in (int, float)):
+        rotated = abs(rotation_deg) > 1e-9 and abs(abs(rotation_deg) - 180.0) > 1e-9
+        if rotated:
+            _rrad = math.radians(rotation_deg)
+            _rc, _rs = math.cos(_rrad), math.sin(_rrad)
+            gext_x = abs(half_width * _rc) + abs(half_height * _rs)
+            gext_y = abs(half_width * _rs) + abs(half_height * _rc)
+        else:
+            _rc, _rs = 1.0, 0.0
+            gext_x, gext_y = half_width, half_height
+        try:
+            expand_x = int(math.ceil((gext_x + margin + corner_buffer) / grid_step)) + 1
+            expand_y = int(math.ceil((gext_y + margin + corner_buffer) / grid_step)) + 1
+        except (OverflowError, ValueError, ZeroDivisionError):
+            expand_x = -1
+            expand_y = -1
+        if 0 <= expand_x <= 100_000 and 0 <= expand_y <= 100_000:
+            sp = _rust_pad_blocked_spans_rel(
+                float(half_width), float(half_height), float(margin),
+                float(grid_step), float(corner_radius), float(corner_buffer),
+                float(off_x), float(off_y), rotated, float(_rc), float(_rs),
+                expand_x, expand_y,
+            )
+    if sp is None:
+        rel = pad_blocked_cells_array(
+            0, 0, half_width, half_height, margin, grid_step,
+            corner_radius, corner_buffer, off_x, off_y, rotation_deg=rotation_deg)
+        sp = _rust_points_to_vertical_spans(rel)
     sp.setflags(write=False)
     if len(_PAD_SPANS_CACHE) >= _PAD_SPANS_CACHE_CAP:
         _PAD_SPANS_CACHE.clear()
