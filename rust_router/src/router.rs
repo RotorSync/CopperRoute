@@ -296,6 +296,27 @@ fn octant_index(dx: i32, dy: i32) -> i32 {
 
 const DIR_MASK3X3_BIT: [u8; 8] = [5, 2, 1, 0, 3, 6, 7, 8];
 
+/// Wave 82B: Compile-time 512-byte LUT mapping a 9-bit `hoist_blocked_3x3` mask
+/// directly to an 8-bit `DIRECTIONS` blocked bitmask in 1 cycle (replaces the
+/// per-pop 8-iteration `blocked_dirs` loop).
+const MASK3X3_TO_DIRS: [u8; 512] = {
+    let mut tbl = [0u8; 512];
+    let mut m = 0usize;
+    while m < 512 {
+        let mut bd = 0u8;
+        let mut i = 0usize;
+        while i < 8 {
+            if (m & (1usize << DIR_MASK3X3_BIT[i])) != 0 {
+                bd |= 1u8 << i;
+            }
+            i += 1;
+        }
+        tbl[m] = bd;
+        m += 1;
+    }
+    tbl
+};
+
 /// Wave 70: 9-byte LUT mapping `(dx + 1) * 3 + (dy + 1)` for `dx, dy in {-1, 0, 1}`
 /// directly to `prev_oct` (0..7 or 8 for zero/via delta), using wrapping arithmetic
 /// so `i32::MIN`/`i32::MAX` safely fall back to `octant_index`.
@@ -3035,7 +3056,9 @@ impl GridSearch {
     }
 
     // The caller guarantees a zero-margin 3x3 neighborhood wholly inside this
-    // node tile. The two proximity closures specialize the same relaxation loop.
+    // node tile. Wave 82A splits the 95% single-target path (register-resident
+    // 64B PlanarHeuristic, zero 368B Option<InteriorHeuristic> spill, tzcnt open-dir
+    // bitmask loop) from the outlined multi-box/slow path.
     #[inline]
     fn expand_interior<S: SearchSink, const NONNEG_PROX: bool, const IS_PLAIN: bool>(
         &mut self,
@@ -3049,13 +3072,171 @@ impl GridSearch {
         blocked_dirs: u8,
         proximity: impl Fn(i32, i32) -> i64,
     ) {
-        // Row-major 64x64 slots in DIRECTIONS order, including negative tiles.
+        if let Some(ph) = self.heuristic.planar_fast(router, current.layer) {
+            // Row-major 64x64 slots in DIRECTIONS order, including negative tiles.
+            const OFFSETS: [i32; 8] = [1, -63, -64, -65, -1, 63, 64, 65];
+            let layer = current.layer as usize;
+            let moves = &self.move_cost_tbl[layer];
+            let turns = &self.turn_cost_tbl[prev_oct];
+            let penalties = &self.dir_pen_tbl[layer];
+            let center = (current_idx & 4095) as i32;
+            let base_idx = current_idx & !4095;
+            let track_lv = self.store.track_last_via;
+            let tile = unsafe { self.store.tiles.get_unchecked_mut((current_idx >> 12) as usize) };
+            let center_last_via = if track_lv {
+                unsafe { *tile.last_via.get_unchecked(center as usize) }
+            } else {
+                NO_LAST_VIA
+            };
+            let slots = &mut tile.slots;
+            let steps = next_steps;
+            if !S::RECORDS_BLOCKED {
+                let mut open_m = !blocked_dirs;
+                while open_m != 0 {
+                    let i = open_m.trailing_zeros() as usize;
+                    open_m &= open_m - 1;
+                    let pos = (center + OFFSETS[i]) as usize;
+                    debug_assert!(pos < TILE_CELLS as usize);
+                    let slot = unsafe { slots.get_unchecked_mut(pos) };
+                    if slot.parent & CLOSED_BIT32 != 0 {
+                        continue;
+                    }
+                    let (dx, dy) = DIRECTIONS[i];
+                    let x = current.gx + dx;
+                    let y = current.gy + dy;
+                    let base = moves[i] + turns[i] + penalties[i];
+                    let floor_cost = moves[i] / 10;
+                    let new_g = if IS_PLAIN {
+                        if slot.g <= g {
+                            continue;
+                        }
+                        let cost = base.clamp(floor_cost, i32::MAX as i64);
+                        let ng = g.saturating_add(cost as i32);
+                        if ng >= slot.g {
+                            continue;
+                        }
+                        ng
+                    } else {
+                        let min_cost = if NONNEG_PROX {
+                            base.clamp(floor_cost, i32::MAX as i64) as i32
+                        } else {
+                            floor_cost.clamp(0, i32::MAX as i64) as i32
+                        };
+                        if g.saturating_add(min_cost) >= slot.g {
+                            continue;
+                        }
+                        let cost = (base + proximity(x, y)).clamp(floor_cost, i32::MAX as i64);
+                        let ng = g.saturating_add(cost as i32);
+                        if ng >= slot.g {
+                            continue;
+                        }
+                        ng
+                    };
+                    if slot.g != i32::MAX {
+                        sink.on_revisit();
+                    }
+                    *slot = NodeSlot { g: new_g, parent: current_idx, steps };
+                    if track_lv {
+                        unsafe { *tile.last_via.get_unchecked_mut(pos) = center_last_via; }
+                    }
+                    let h = ph.eval(x, y);
+                    self.open_set.push_parts(
+                        new_g.saturating_add(h),
+                        new_g,
+                        base_idx | pos as u32,
+                        self.counter,
+                    );
+                    self.counter += 1;
+                    sink.on_push();
+                }
+            } else {
+                for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
+                    let is_blk = (blocked_dirs & (1u8 << i)) != 0;
+                    let pos = (center + OFFSETS[i]) as usize;
+                    debug_assert!(pos < TILE_CELLS as usize);
+                    let slot = unsafe { slots.get_unchecked_mut(pos) };
+                    if slot.parent & CLOSED_BIT32 != 0 {
+                        continue;
+                    }
+                    let x = current.gx + dx;
+                    let y = current.gy + dy;
+                    if is_blk {
+                        sink.on_blocked(x, y, current.layer);
+                        continue;
+                    }
+                    let base = moves[i] + turns[i] + penalties[i];
+                    let floor_cost = moves[i] / 10;
+                    let new_g = if IS_PLAIN {
+                        if slot.g <= g {
+                            continue;
+                        }
+                        let cost = base.clamp(floor_cost, i32::MAX as i64);
+                        let ng = g.saturating_add(cost as i32);
+                        if ng >= slot.g {
+                            continue;
+                        }
+                        ng
+                    } else {
+                        let min_cost = if NONNEG_PROX {
+                            base.clamp(floor_cost, i32::MAX as i64) as i32
+                        } else {
+                            floor_cost.clamp(0, i32::MAX as i64) as i32
+                        };
+                        if g.saturating_add(min_cost) >= slot.g {
+                            continue;
+                        }
+                        let cost = (base + proximity(x, y)).clamp(floor_cost, i32::MAX as i64);
+                        let ng = g.saturating_add(cost as i32);
+                        if ng >= slot.g {
+                            continue;
+                        }
+                        ng
+                    };
+                    if slot.g != i32::MAX {
+                        sink.on_revisit();
+                    }
+                    *slot = NodeSlot { g: new_g, parent: current_idx, steps };
+                    if track_lv {
+                        unsafe { *tile.last_via.get_unchecked_mut(pos) = center_last_via; }
+                    }
+                    let h = ph.eval(x, y);
+                    self.open_set.push_parts(
+                        new_g.saturating_add(h),
+                        new_g,
+                        base_idx | pos as u32,
+                        self.counter,
+                    );
+                    self.counter += 1;
+                    sink.on_push();
+                }
+            }
+        } else {
+            self.expand_interior_multibox::<S, NONNEG_PROX, IS_PLAIN>(
+                router, sink, current, current_idx, g, next_steps, prev_oct, blocked_dirs, proximity,
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn expand_interior_multibox<S: SearchSink, const NONNEG_PROX: bool, const IS_PLAIN: bool>(
+        &mut self,
+        router: &GridRouter,
+        sink: &mut S,
+        current: &GridState,
+        current_idx: u32,
+        g: i32,
+        next_steps: i32,
+        prev_oct: usize,
+        blocked_dirs: u8,
+        proximity: impl Fn(i32, i32) -> i64,
+    ) {
         const OFFSETS: [i32; 8] = [1, -63, -64, -65, -1, 63, 64, 65];
         let layer = current.layer as usize;
         let moves = &self.move_cost_tbl[layer];
         let turns = &self.turn_cost_tbl[prev_oct];
         let penalties = &self.dir_pen_tbl[layer];
         let center = (current_idx & 4095) as i32;
+        let base_idx = current_idx & !4095;
         let mut interior_h: Option<InteriorHeuristic> = None;
         let track_lv = self.store.track_last_via;
         let tile = unsafe { self.store.tiles.get_unchecked_mut((current_idx >> 12) as usize) };
@@ -3083,7 +3264,6 @@ impl GridSearch {
                 sink.on_blocked(x, y, current.layer);
                 continue;
             }
-            // Wave 71A: Exact lower-bound g prune BEFORE reading proximity tiles.
             let base = moves[i] + turns[i] + penalties[i];
             let floor_cost = moves[i] / 10;
             let new_g = if IS_PLAIN {
@@ -3105,8 +3285,6 @@ impl GridSearch {
                 if g.saturating_add(min_cost) >= slot.g {
                     continue;
                 }
-                // All terms derive from i32 inputs, including the layer scaling
-                // and the sum of two proximity fields. Their sum fits in i64.
                 let cost = (base + proximity(x, y)).clamp(floor_cost, i32::MAX as i64);
                 let ng = g.saturating_add(cost as i32);
                 if ng >= slot.g {
@@ -3132,7 +3310,7 @@ impl GridSearch {
             self.open_set.push_parts(
                 new_g.saturating_add(h),
                 new_g,
-                (current_idx & !4095) | pos as u32,
+                base_idx | pos as u32,
                 self.counter,
             );
             self.counter += 1;
@@ -3586,14 +3764,16 @@ impl GridSearch {
                 if let Some(mask) = hoisted_mask3x3 {
                     // Resolve exemptions once. Report blocks in the neighbor loop
                     // only after checking closed, just like the general path.
-                    let mut blocked_dirs = 0u8;
-                    if mask != 0 {
-                        for (i, &(dx, dy)) in DIRECTIONS.iter().enumerate() {
-                            if mask & (1 << DIR_MASK3X3_BIT[i]) != 0
-                                && !(has_st_here && obstacles.source_target_cells[cur_layer_u]
-                                    .contains(&pack_xy(current.gx + dx, current.gy + dy)))
-                            {
-                                blocked_dirs |= 1 << i;
+                    let mut blocked_dirs = MASK3X3_TO_DIRS[(mask & 0x1FF) as usize];
+                    if has_st_here && blocked_dirs != 0 {
+                        let st_set = &obstacles.source_target_cells[cur_layer_u];
+                        let mut bm = blocked_dirs;
+                        while bm != 0 {
+                            let i = bm.trailing_zeros() as usize;
+                            bm &= bm - 1;
+                            let (dx, dy) = DIRECTIONS[i];
+                            if st_set.contains(&pack_xy(current.gx + dx, current.gy + dy)) {
+                                blocked_dirs &= !(1u8 << i);
                             }
                         }
                     }

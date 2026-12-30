@@ -3472,6 +3472,7 @@ def oracle_reconnect(board_file: str, net_names, config,
             # geometry (measured: it strapped two already-connected islands
             # and false-credited the link) -- such links fail honestly.
             _cluster_link = False
+            _tried_ae_gap = None
             _ck_comp = (net_id, len(pcb_data.segments), len(pcb_data.vias),
                         id(pcb_data.segments[-1]) if pcb_data.segments else 0,
                         id(pcb_data.vias[-1]) if pcb_data.vias else 0,
@@ -3557,21 +3558,32 @@ def oracle_reconnect(board_file: str, net_names, config,
                     if _eres and (len(_eres[0]) >= 2 or _eres[1]):
                         return 'route', (_eres, _ecfg, _eobst)
                 # Rescue-ladder the approach gap (scoped window, fine grid,
-                # fab-floor escalation).
+                # fab-floor escalation). Wave 82E: skip exact duplicate call if
+                # the main tail already ran _attempt_edge on identical endpoints
+                # without mutating pcb_data.
                 _esc2 = None
-                try:
-                    from net_rescue import _attempt_edge
-                    _gap2 = (math.hypot(_pb[0] - _pa[0], _pb[1] - _pa[1]),
-                             _pa[0], _pa[1], _pb[0], _pb[1])
-                    # #1137: the round's re-keyed class map (None when there
-                    # is none), so the escalation's own obstacle map prices
-                    # foreign nets at their class too
-                    _esc2, _esc2_cfg = _attempt_edge(
-                        pcb_data, net_id, _gap2, config,
-                        config.net_clearances or None,
-                        strict_endpoints=True)
-                except Exception:
-                    _esc2 = None
+                _same_as_tried = (
+                    _tried_ae_gap is not None
+                    and not env_knobs.RESCUE_DEBUG_VIA
+                    and (_pa[0], _pa[1], _pb[0], _pb[1]) == _tried_ae_gap[:4]
+                    and len(pcb_data.segments) == _tried_ae_gap[4]
+                    and len(pcb_data.vias) == _tried_ae_gap[5]
+                    and _cur_copper_epoch() == _tried_ae_gap[6]
+                )
+                if not _same_as_tried:
+                    try:
+                        from net_rescue import _attempt_edge
+                        _gap2 = (math.hypot(_pb[0] - _pa[0], _pb[1] - _pa[1]),
+                                 _pa[0], _pa[1], _pb[0], _pb[1])
+                        # #1137: the round's re-keyed class map (None when there
+                        # is none), so the escalation's own obstacle map prices
+                        # foreign nets at their class too
+                        _esc2, _esc2_cfg = _attempt_edge(
+                            pcb_data, net_id, _gap2, config,
+                            config.net_clearances or None,
+                            strict_endpoints=True)
+                    except Exception:
+                        _esc2 = None
                 if _esc2 and not _esc2.get('failed'):
                     _fl2 = {i for i, _c in
                             enumerate(_pw_cfg.layer_costs or [])
@@ -3917,6 +3929,12 @@ def oracle_reconnect(board_file: str, net_names, config,
                         pcb_data, net_id, _gap, config,
                         config.net_clearances or None,
                         strict_endpoints=True)
+                    if _esc is None or _esc.get('failed'):
+                        _tried_ae_gap = (
+                            ax, ay, bx, by,
+                            len(pcb_data.segments), len(pcb_data.vias),
+                            _cur_copper_epoch(),
+                        )
                 except Exception as _ee:
                     if verbose:
                         print(f"    (weld escalation unavailable: {_ee})")

@@ -1693,6 +1693,9 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
             if _on_end or _on_isl:
                 _gp.append(_p)
         _gap_pads = _gp
+    from connectivity import get_net_endpoints_anchor_split
+    _anchor_split_memo = {}
+    _debug_via = bool(env_knobs.RESCUE_DEBUG_VIA)
     searched = None  # last rung whose search ran and kept nothing (78756b730)
     for cfg in _rescue_rungs(config, fine_grid, pcb_data, net_id, gap_pads=_gap_pads, fast_ladder=fast_ladder):
         if cancel_check and cancel_check():
@@ -1701,6 +1704,25 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
             return None, None
         if searched is not None and _repeats_search(searched, cfg, window, net_id):
             continue
+        _as_key = (
+            cfg.grid_step, tuple(cfg.layers),
+            getattr(window, '_copper_epoch', 0),
+            len(window.segments), len(window.vias),
+        )
+        _as_res = _anchor_split_memo.get(_as_key)
+        if _as_res is None:
+            _as_res = get_net_endpoints_anchor_split(
+                window, net_id, cfg, (ax, ay), (bx, by),
+                island_points=island_points)
+            _anchor_split_memo[_as_key] = _as_res
+        src_over, tgt_over, split_err = _as_res
+        if split_err:
+            if strict_endpoints and not _debug_via:
+                # #570 + Wave 82D: no anchors for THIS gap's sides -> skip
+                # building/stamping the obstacle map completely!
+                continue
+            if not strict_endpoints:
+                src_over = tgt_over = None
         # Rung 0 keeps the run's exact clearance semantics (incl. per-netclass
         # spacing). The neck-down rungs' whole point is spacing below nominal
         # FOR THE RESCUED NET, so its own map entry is dropped (the builder's
@@ -1755,14 +1777,17 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
         # keep-out from the FULL board; cells outside the fenced window are
         # unreachable anyway, so the extra stamps are inert.
         from obstacle_map import same_net_pad_via_keepout_cells, _stamp_rungs_at_own_via
-        _cells581 = same_net_pad_via_keepout_cells(pcb_data, net_id, cfg)
-        if len(_cells581):
-            obstacles.add_blocked_vias_batch(_cells581)
+        _w581 = None if _debug_via else window.board_info.board_bounds
+        _snpc_active = (getattr(cfg, 'same_net_pad_clearance', -1.0) or -1.0) > 0
+        if _snpc_active:
+            _cells581 = same_net_pad_via_keepout_cells(pcb_data, net_id, cfg, window=_w581)
+            if len(_cells581):
+                obstacles.add_blocked_vias_batch(_cells581)
             # #1226: and the rungs the net may search at, each at its own via.
             _stamp_rungs_at_own_via(
                 obstacles, cfg,
                 lambda s, c: s.add_blocked_vias_batch(
-                    same_net_pad_via_keepout_cells(pcb_data, net_id, c)),
+                    same_net_pad_via_keepout_cells(pcb_data, net_id, c, window=_w581)),
                 populated_only=True)
         # Constrain the route to the window: drop endpoints outside it and keep the
         # source/target overrides from punching the fence, so the A* can never leave
@@ -1795,16 +1820,9 @@ def _attempt_edge_impl(pcb_data, net_id, gap, config, net_clearances,
         # island the gap analysis chose (USB_D_P: target set was the far
         # trunk half parked in the fence ring; the BGA ball was never aimed
         # at, so the small-via rungs never even pointed at the pocket).
-        from connectivity import get_net_endpoints_anchor_split
-        src_over, tgt_over, split_err = get_net_endpoints_anchor_split(
-            window, net_id, cfg, (ax, ay), (bx, by),
-            island_points=island_points)
-        if split_err:
-            if strict_endpoints:
-                # #570: no anchors for THIS gap's sides -> nothing this
-                # window can honestly route. Do not weld a random pair.
-                continue
-            src_over = tgt_over = None
+        if split_err and strict_endpoints:
+            # #570: no anchors for THIS gap's sides (reached here only when RESCUE_DEBUG_VIA is set)
+            continue
         # #1146: the keep-away band of the whole board's copper, priced only
         # where it reaches the window the rung routes in (the clone is per
         # attempt, so nothing needs clearing). The rung's grid is fine enough

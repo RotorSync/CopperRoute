@@ -7425,19 +7425,126 @@ def paste_keepout_apertures(pcb_data: PCBData, net_id: int):
     return out
 
 
+def _parse_valid_keepout_window(window):
+    if not isinstance(window, (tuple, list)):
+        return None
+    try:
+        if len(window) < 4:
+            return None
+        wx0, wy0, wx1, wy1 = float(window[0]), float(window[1]), float(window[2]), float(window[3])
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
+    if not (math.isfinite(wx0) and math.isfinite(wy0) and math.isfinite(wx1) and math.isfinite(wy1)):
+        return None
+    if wx0 > wx1 or wy0 > wy1:
+        return None
+    return (wx0, wy0, wx1, wy1)
+
+
+def _pad_hits_window(pad, reach: float, win, polys=None) -> bool:
+    wx0, wy0, wx1, wy1 = win
+    if not math.isfinite(reach):
+        return True
+    if polys is None:
+        polys = pad_copper_polygons(pad)
+    if polys:
+        px0 = math.inf
+        py0 = math.inf
+        px1 = -math.inf
+        py1 = -math.inf
+        for poly in polys:
+            for pt in poly:
+                try:
+                    ppx, ppy = float(pt[0]), float(pt[1])
+                except (TypeError, ValueError, IndexError):
+                    return True
+                if not (math.isfinite(ppx) and math.isfinite(ppy)):
+                    return True
+                if ppx < px0: px0 = ppx
+                if ppx > px1: px1 = ppx
+                if ppy < py0: py0 = ppy
+                if ppy > py1: py1 = ppy
+        if px0 > px1 or py0 > py1:
+            return False
+        return not (px1 + reach < wx0 or px0 - reach > wx1 or py1 + reach < wy0 or py0 - reach > wy1)
+    try:
+        pgx, pgy = float(pad.global_x), float(pad.global_y)
+        hw, hh = abs(float(pad.size_x)) * 0.5, abs(float(pad.size_y)) * 0.5
+        rot = getattr(pad, 'rect_rotation', 0.0) or 0.0
+    except (TypeError, ValueError, AttributeError):
+        return True
+    if not (math.isfinite(pgx) and math.isfinite(pgy) and math.isfinite(hw) and math.isfinite(hh)):
+        return True
+    if rot:
+        ex = ey = math.hypot(hw, hh)
+    else:
+        ex, ey = hw, hh
+    return not (pgx + ex + reach < wx0 or pgx - ex - reach > wx1
+                or pgy + ey + reach < wy0 or pgy - ey - reach > wy1)
+
+
+def _aperture_hits_window(ap, margin: float, step: float, win) -> bool:
+    wx0, wy0, wx1, wy1 = win
+    sp = getattr(ap, 'shape_pad', None)
+    if sp is not None:
+        return _pad_hits_window(sp, margin + step + 1e-6, win)
+    try:
+        reach = margin + float(getattr(ap, 'width', 0.0) or 0.0) * 0.5 + step + 1e-6
+    except (TypeError, ValueError):
+        return True
+    if not math.isfinite(reach):
+        return True
+    if ap.circle is not None:
+        try:
+            cx, cy, r = float(ap.circle[0]), float(ap.circle[1]), abs(float(ap.circle[2]))
+        except (TypeError, ValueError, IndexError):
+            return True
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(r)):
+            return True
+        rad = r + reach
+        return not (cx + rad < wx0 or cx - rad > wx1 or cy + rad < wy0 or cy - rad > wy1)
+    rings = getattr(ap, 'rings', None)
+    if not rings:
+        return False
+    rx0 = math.inf
+    ry0 = math.inf
+    rx1 = -math.inf
+    ry1 = -math.inf
+    for ring in rings:
+        for pt in ring:
+            try:
+                px, py = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError, IndexError):
+                return True
+            if not (math.isfinite(px) and math.isfinite(py)):
+                return True
+            if px < rx0: rx0 = px
+            if px > rx1: rx1 = px
+            if py < ry0: ry0 = py
+            if py > ry1: ry1 = py
+    if rx0 > rx1 or ry0 > ry1:
+        return False
+    return not (rx1 + reach < wx0 or rx0 - reach > wx1 or ry1 + reach < wy0 or ry0 - reach > wy1)
+
+
 def paste_aperture_keepout_cells(pcb_data: PCBData, net_id: int, config: GridRouteConfig,
                                  same_net_pad_clearance: float,
-                                 apertures=None) -> "np.ndarray":
+                                 apertures=None, window=None) -> "np.ndarray":
     """(N, 2) via-block cells over the paste openings a net's vias must keep
     out of, at via/2 + `same_net_pad_clearance` + grid/2 from the opening's edge.
     That is the same margin the #581 pad branch uses, so an opening and its
     pad are kept clear alike. `apertures` restricts the answer (the #907 seal
-    diagnosis), and defaults to `paste_keepout_apertures`."""
+    diagnosis), and defaults to `paste_keepout_apertures`. Optional `window`
+    (wx0, wy0, wx1, wy1) mm bounds skips openings that cannot reach the window."""
     if same_net_pad_clearance is None or same_net_pad_clearance < 0:
         return np.empty((0, 2), dtype=np.int32)
     coord = GridCoord(config.grid_step)
     margin = config.via_size / 2 + same_net_pad_clearance + config.grid_step / 2
     aps = paste_keepout_apertures(pcb_data, net_id) if apertures is None else apertures
+    win = _parse_valid_keepout_window(window)
+    if win is not None:
+        step = float(config.grid_step)
+        aps = [ap for ap in aps if _aperture_hits_window(ap, margin, step, win)]
     chunks = [c for c in (_aperture_keepout_cells(ap, coord, margin) for ap in aps) if len(c)]
     if not chunks:
         return np.empty((0, 2), dtype=np.int32)
@@ -7446,7 +7553,8 @@ def paste_aperture_keepout_cells(pcb_data: PCBData, net_id: int, config: GridRou
 
 def same_net_pad_via_keepout_cells(pcb_data: PCBData, net_id: int,
                                    config: GridRouteConfig,
-                                   pads=None, apertures=None) -> "np.ndarray":
+                                   pads=None, apertures=None,
+                                   window=None) -> "np.ndarray":
     """#581: (N, 2) via-block cells over the net's own SMD pads when an active
     (> 0) same_net_pad_clearance is on the config; empty otherwise.
 
@@ -7475,11 +7583,13 @@ def same_net_pad_via_keepout_cells(pcb_data: PCBData, net_id: int,
     chunks = []
     if pads is None and apertures is not None:
         pads = []
+    win = _parse_valid_keepout_window(window)
+    _win_reach = (margin + float(config.grid_step) + 1e-6) if win is not None else 0.0
     if apertures is None and pads is None:
-        _ap_cells = paste_aperture_keepout_cells(pcb_data, net_id, config, snpc)
+        _ap_cells = paste_aperture_keepout_cells(pcb_data, net_id, config, snpc, window=win)
     elif apertures:
         _ap_cells = paste_aperture_keepout_cells(pcb_data, net_id, config, snpc,
-                                                 apertures=apertures)
+                                                 apertures=apertures, window=win)
     else:
         _ap_cells = np.empty((0, 2), dtype=np.int32)
     if len(_ap_cells):
@@ -7488,6 +7598,8 @@ def same_net_pad_via_keepout_cells(pcb_data: PCBData, net_id: int,
         if getattr(pad, 'drill', 0):
             continue
         _sn_polys = pad_copper_polygons(pad)
+        if win is not None and not _pad_hits_window(pad, _win_reach, win, polys=_sn_polys):
+            continue
         if _sn_polys:
             for _poly in _sn_polys:
                 _gx0, _gy0, _nx, _ny, _ins, _ed = _rasterize_polygon_box(

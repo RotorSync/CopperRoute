@@ -160,7 +160,7 @@ ROWS = [
     # ---- the keep-out -----------------------------------------------------
     ('keepout-drops-the-aperture-half', 'o',
      "    if apertures is None and pads is None:\n"
-     "        _ap_cells = paste_aperture_keepout_cells(pcb_data, net_id, config, snpc)",
+     "        _ap_cells = paste_aperture_keepout_cells(pcb_data, net_id, config, snpc, window=win)",
      "    if apertures is None and pads is None:\n"
      "        _ap_cells = np.empty((0, 2), dtype=np.int32)",
      (T_KEEP,), 'KILLED'),
