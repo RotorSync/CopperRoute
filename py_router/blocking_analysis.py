@@ -727,65 +727,114 @@ def analyze_static_blockers(
         'zone_cells': 0,
     }
 
-    # Sweep item 4 (#625 follow-up): the scalar version iterated ALL pads x
-    # ALL blocked cells and ALL segments x ALL blocked cells in pure Python
-    # (~10M iterations, 3-5 s) -- and this runs after EVERY failed search
-    # whose frontier had no routed-net blockers. Cells go into arrays once;
-    # each pad/segment then tests them with numpy masks (same comparisons),
-    # confirming pad shape via the vectorized twin of point_to_pad_distance.
+    # Wave 85C (#29): Per-layer x-sorted blocked-cell buckets + O(1) bbox reject +
+    # np.searchsorted X-window slicing + already-attributed (net, ref) skip.
+    # Replaces O((pads + segments) * |blocked_cells|) full-array scans (~39 s on
+    # dense 4L boards) with O(log |blocked_cells|) per candidate while staying
+    # 100% bit-exact (including out-of-range layers >= len(config.layers) and
+    # rotated/custom pads via _pad_dist_le_batch).
     from obstacle_map import _pad_dist_le_batch
-    if blocked_set:
-        _cells = np.array(sorted(blocked_set), dtype=np.int64)
-        _cgx, _cgy, _clay = _cells[:, 0], _cells[:, 1], _cells[:, 2]
-        _cxf = _cgx * coord.grid_step  # == coord.to_float per cell
-        _cyf = _cgy * coord.grid_step
-    else:
-        _cgx = _cgy = _clay = _cxf = _cyf = np.empty(0)
+
+    n_layers = len(config.layers)
+    grid_step = coord.grid_step
+    per_layer_raw: Dict[int, List[Tuple[int, int]]] = {}
+    oor_raw: List[Tuple[int, int]] = []
+    neg_raw: List[Tuple[int, int]] = []
+    for gx, gy, li in blocked_set:
+        li_i = int(li)
+        gx_i = int(gx)
+        gy_i = int(gy)
+        if 0 <= li_i < n_layers:
+            per_layer_raw.setdefault(li_i, []).append((gx_i, gy_i))
+        elif li_i >= n_layers:
+            oor_raw.append((gx_i, gy_i))
+        else:
+            neg_raw.append((gx_i, gy_i))
+
+    def _build_bucket(pts):
+        pts.sort()
+        arr = np.array(pts, dtype=np.int64)
+        gx_a = arr[:, 0]
+        gy_a = arr[:, 1]
+        return (
+            gx_a,
+            gy_a,
+            gx_a * grid_step,
+            gy_a * grid_step,
+            int(gx_a[0]),
+            int(gx_a[-1]),
+            int(gy_a.min()),
+            int(gy_a.max()),
+        )
+
+    per_layer_buckets = {li: _build_bucket(pts) for li, pts in per_layer_raw.items()}
+    oor_bucket = _build_bucket(oor_raw) if oor_raw else None
+    neg_bucket = _build_bucket(neg_raw) if neg_raw else None
+    has_cells = bool(blocked_set)
 
     # Track which nets' pads are blocking
-    pad_blockers = {}  # net_name -> set of pad refs
+    pad_blockers: Dict[str, Set[str]] = {}  # net_name -> set of pad refs
 
-    # Check pads from other nets
-    for net_id, pads in pcb_data.pads_by_net.items():
-        if net_id in nets_to_route:
-            continue
-        net = pcb_data.nets.get(net_id)
-        net_name = net.name if net else f"Net {net_id}"
-        for pad in pads:
-            if not len(_cgx):
-                break
-            # Get pad grid area
-            pad_gx, pad_gy = coord.to_grid(pad.global_x, pad.global_y)
+    if has_cells:
+        margin = config.track_width / 2 + config.clearance
+        _to_grid = coord.to_grid
+        _to_grid_dist = coord.to_grid_dist
+        _searchsorted = np.searchsorted
+        _pad_layer_buckets_cache: Dict[frozenset, tuple] = {}
+        _cfg_layers = config.layers
 
-            # Calculate pad expansion (matches obstacle_map.py formula)
-            # margin = track_width/2 + clearance (route needs half-width from center + clearance from pad edge)
-            # rotated-rect bbox so a tilted pad's blocked cells are covered
-            pad_half_w, pad_half_h = pad_rect_halfspan(pad)
-            margin = config.track_width / 2 + config.clearance
-            expand_x = max(1, coord.to_grid_dist(pad_half_w + margin))
-            expand_y = max(1, coord.to_grid_dist(pad_half_h + margin))
-
-            # Blocked cells within this pad's area: bbox as a fast PREFILTER,
-            # then confirm with the pad's TRUE copper shape so a round pad's
-            # bbox corner doesn't over-attribute a blocked cell it doesn't
-            # actually cover (matches the shape-aware obstacle map). A cell on
-            # a layer the pad doesn't touch never counts; a cell whose layer
-            # index is out of range keeps the scalar version's semantics
-            # (layer_name None -> not filtered out).
-            _lay_ok = np.zeros(_clay.shape, dtype=bool)
-            for li in range(len(config.layers)):
-                if config.layers[li] in pad.layers:
-                    _lay_ok |= _clay == li
-            _lay_ok |= _clay >= len(config.layers)
-            cand = (_lay_ok
-                    & (np.abs(_cgx - pad_gx) <= expand_x)
-                    & (np.abs(_cgy - pad_gy) <= expand_y))
-            if not cand.any():
+        # Check pads from other nets
+        for net_id, pads in pcb_data.pads_by_net.items():
+            if net_id in nets_to_route:
                 continue
-            if _pad_dist_le_batch(_cxf[cand], _cyf[cand], pad, margin).any():
-                if net_name not in pad_blockers:
-                    pad_blockers[net_name] = set()
-                pad_blockers[net_name].add(pad.component_ref)
+            net = pcb_data.nets.get(net_id)
+            net_name = net.name if net else f"Net {net_id}"
+            refs_for_net = pad_blockers.get(net_name)
+            for pad in pads:
+                comp_ref = pad.component_ref
+                if refs_for_net is not None and comp_ref in refs_for_net:
+                    continue
+                pl_key = frozenset(pad.layers)
+                buckets = _pad_layer_buckets_cache.get(pl_key)
+                if buckets is None:
+                    b_list = [
+                        per_layer_buckets[li]
+                        for li in range(n_layers)
+                        if li in per_layer_buckets and _cfg_layers[li] in pl_key
+                    ]
+                    if oor_bucket is not None:
+                        b_list.append(oor_bucket)
+                    buckets = tuple(b_list)
+                    _pad_layer_buckets_cache[pl_key] = buckets
+                if not buckets:
+                    continue
+
+                pad_gx, pad_gy = _to_grid(pad.global_x, pad.global_y)
+                pad_half_w, pad_half_h = pad_rect_halfspan(pad)
+                expand_x = max(1, _to_grid_dist(pad_half_w + margin))
+                expand_y = max(1, _to_grid_dist(pad_half_h + margin))
+                x_lo = pad_gx - expand_x
+                x_hi = pad_gx + expand_x
+                y_lo = pad_gy - expand_y
+                y_hi = pad_gy + expand_y
+
+                for gx_a, gy_a, xf_a, yf_a, bmin_x, bmax_x, bmin_y, bmax_y in buckets:
+                    if x_hi < bmin_x or x_lo > bmax_x or y_hi < bmin_y or y_lo > bmax_y:
+                        continue
+                    i0 = int(_searchsorted(gx_a, x_lo, side='left'))
+                    i1 = int(_searchsorted(gx_a, x_hi, side='right'))
+                    if i0 >= i1:
+                        continue
+                    gy_sl = gy_a[i0:i1]
+                    ymask = (gy_sl >= y_lo) & (gy_sl <= y_hi)
+                    if not ymask.any():
+                        continue
+                    if _pad_dist_le_batch(xf_a[i0:i1][ymask], yf_a[i0:i1][ymask], pad, margin).any():
+                        if refs_for_net is None:
+                            refs_for_net = set()
+                            pad_blockers[net_name] = refs_for_net
+                        refs_for_net.add(comp_ref)
+                        break
 
     # Format pad blockers
     for net_name, refs in sorted(pad_blockers.items(), key=lambda x: -len(x[1])):
@@ -796,42 +845,67 @@ def analyze_static_blockers(
 
     # Check pre-existing tracks from other nets
     track_blockers = set()
-    for seg in pcb_data.segments:
-        if seg.net_id in nets_to_route:
-            continue
-        layer_idx = layer_map.get(seg.layer)
-        if layer_idx is None:
-            continue
-        net = pcb_data.nets.get(seg.net_id)
-        net_name = net.name if net else f"Net {seg.net_id}"
-        if net_name in track_blockers or not len(_cgx):
-            continue  # already attributed; membership is all that's reported
+    if has_cells and per_layer_buckets:
+        _to_grid = coord.to_grid
+        _to_grid_dist = coord.to_grid_dist
+        _searchsorted = np.searchsorted
+        _clr = config.clearance
+        _nets = pcb_data.nets
+        for seg in pcb_data.segments:
+            if seg.net_id in nets_to_route:
+                continue
+            layer_idx = layer_map.get(seg.layer)
+            if layer_idx is None:
+                continue
+            bucket = per_layer_buckets.get(layer_idx)
+            if bucket is None:
+                continue
+            net = _nets.get(seg.net_id)
+            net_name = net.name if net else f"Net {seg.net_id}"
+            if net_name in track_blockers:
+                continue
 
-        # Get segment grid area
-        gx1, gy1 = coord.to_grid(seg.start_x, seg.start_y)
-        gx2, gy2 = coord.to_grid(seg.end_x, seg.end_y)
-        expansion_grid = max(1, coord.to_grid_dist(seg.width / 2 + config.clearance))
+            gx1, gy1 = _to_grid(seg.start_x, seg.start_y)
+            gx2, gy2 = _to_grid(seg.end_x, seg.end_y)
+            expansion_grid = max(1, _to_grid_dist(seg.width / 2 + _clr))
+            x_lo = (gx1 if gx1 < gx2 else gx2) - expansion_grid
+            x_hi = (gx2 if gx2 > gx1 else gx1) + expansion_grid
+            y_lo = (gy1 if gy1 < gy2 else gy2) - expansion_grid
+            y_hi = (gy2 if gy2 > gy1 else gy1) + expansion_grid
 
-        # Any blocked cell on this layer inside the segment bbox?
-        hit = ((_clay == layer_idx)
-               & (_cgx >= min(gx1, gx2) - expansion_grid)
-               & (_cgx <= max(gx1, gx2) + expansion_grid)
-               & (_cgy >= min(gy1, gy2) - expansion_grid)
-               & (_cgy <= max(gy1, gy2) + expansion_grid))
-        if hit.any():
-            track_blockers.add(net_name)
+            gx_a, gy_a, _xf, _yf, bmin_x, bmax_x, bmin_y, bmax_y = bucket
+            if x_hi < bmin_x or x_lo > bmax_x or y_hi < bmin_y or y_lo > bmax_y:
+                continue
+            i0 = int(_searchsorted(gx_a, x_lo, side='left'))
+            i1 = int(_searchsorted(gx_a, x_hi, side='right'))
+            if i0 < i1:
+                gy_sl = gy_a[i0:i1]
+                if ((gy_sl >= y_lo) & (gy_sl <= y_hi)).any():
+                    track_blockers.add(net_name)
 
     result['tracks'] = sorted(track_blockers)
 
-    # Check BGA exclusion zones
+    # Check BGA exclusion zones (across all layers in blocked_set, matching original)
     zone_cells = 0
-    for zone in config.bga_exclusion_zones:
-        min_x, min_y, max_x, max_y = zone[:4]
-        gmin_x, gmin_y = coord.to_grid(min_x, min_y)
-        gmax_x, gmax_y = coord.to_grid(max_x, max_y)
-        if len(_cgx):
-            zone_cells += int(((_cgx >= gmin_x) & (_cgx <= gmax_x)
-                               & (_cgy >= gmin_y) & (_cgy <= gmax_y)).sum())
+    if has_cells and config.bga_exclusion_zones is not None and len(config.bga_exclusion_zones) > 0:
+        all_buckets = list(per_layer_buckets.values())
+        if oor_bucket is not None:
+            all_buckets.append(oor_bucket)
+        if neg_bucket is not None:
+            all_buckets.append(neg_bucket)
+        _searchsorted = np.searchsorted
+        for zone in config.bga_exclusion_zones:
+            min_x, min_y, max_x, max_y = zone[:4]
+            gmin_x, gmin_y = coord.to_grid(min_x, min_y)
+            gmax_x, gmax_y = coord.to_grid(max_x, max_y)
+            for gx_a, gy_a, _xf, _yf, bmin_x, bmax_x, bmin_y, bmax_y in all_buckets:
+                if gmax_x < bmin_x or gmin_x > bmax_x or gmax_y < bmin_y or gmin_y > bmax_y:
+                    continue
+                i0 = int(_searchsorted(gx_a, gmin_x, side='left'))
+                i1 = int(_searchsorted(gx_a, gmax_x, side='right'))
+                if i0 < i1:
+                    gy_sl = gy_a[i0:i1]
+                    zone_cells += int(((gy_sl >= gmin_y) & (gy_sl <= gmax_y)).sum())
     result['zone_cells'] = zone_cells
 
     return result

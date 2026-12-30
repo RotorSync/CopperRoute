@@ -46,58 +46,60 @@ fn unpack_open_entry(key: u64, val: u64) -> OpenEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct PackedOpenEntry {
+    key: u64,
+    val: u64,
+}
+
 const HEAP_ROOT: usize = 7;
 const HEAP_SENTINEL_PAD: usize = 7;
-const DUMMY_KEY: u64 = 0;
-const MAX_SENTINEL_KEY: u64 = u64::MAX;
-const DUMMY_VAL: u64 = 0;
-/// Aggregate per-thread heap-pool capacity cap: 1,048,576 entries * 16B (8B key + 8B val)
-/// = 16 MiB total across up to 4 retained buffer pairs per thread.
+const DUMMY_OPEN_ENTRY: PackedOpenEntry = PackedOpenEntry { key: 0, val: 0 };
+const MAX_SENTINEL_ENTRY: PackedOpenEntry = PackedOpenEntry { key: u64::MAX, val: 0 };
+/// Aggregate per-thread heap-pool capacity cap: 1,048,576 entries * 16B = 16 MiB total
+/// across up to 4 retained vectors per thread.
 const HEAP_POOL_MAX_TOTAL_CAP: usize = 1_048_576;
 
 std::thread_local! {
-    static HEAP_VEC_POOL: std::cell::RefCell<Vec<(Vec<u64>, Vec<u64>)>> =
+    static HEAP_VEC_POOL: std::cell::RefCell<Vec<Vec<PackedOpenEntry>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Wave 76A: SoA sentinel-padded 8-ary min-heap (`keys: Vec<u64>` + `vals: Vec<u64>`).
+/// Wave 85B: Single-array `#[repr(C, align(16))]` sentinel-padded 8-ary AoS min-heap
+/// (`data: Vec<PackedOpenEntry>`, 16B/slot) with `peek_raw()` / `push_parts()` API.
 ///
-/// Splitting `keys` (`(f_ord << 32) | counter`) from `vals` (`(node_idx << 32) | g_score`)
-/// packs all 8 children's keys into 64 contiguous bytes (one x86_64 cache line, half an
-/// Apple Silicon cache line) so Floyd's Phase-1 8-way min tournament touches 2x less cache
-/// bandwidth and loads only the single winning `vals[c0 + best_off]` per level.
+/// Restoring AoS over Wave 76A's 2-array SoA eliminates the second independent cache-line
+/// and TLB miss stream for `vals` on every sift-up / sift-down level on large open sets
+/// (-20.6% at N=65K and -6.3% at N=2M on Apple Silicon; fixes the +16-19% x86_64 UCIO
+/// A* regression observed after Wave 76A).
 ///
 /// Layout:
-/// - `keys[0..7]`: dummy prefix (`0`), `keys[7..live_end]`: live keys,
-///   `keys[live_end..live_end + 7]`: `u64::MAX` sentinel tail pad.
-/// - `vals[0..7]`: dummy prefix (`0`), `vals[7..live_end]`: live `(node_idx, g_score)` vals.
+/// - `data[0..7]`: dummy prefix (`DUMMY_OPEN_ENTRY`), `data[7..live_end]`: live entries,
+///   `data[live_end..live_end + 7]`: `MAX_SENTINEL_ENTRY` (`key = u64::MAX`) tail pad.
 /// - Root at `HEAP_ROOT = 7`, children of `idx` at `c0 = (idx - 6) << 3` (`c0..c0+8`),
 ///   parent at `(idx >> 3) + 6`.
 ///
 /// Strict `<` in the 8-way tournament never selects a sentinel even if a live entry has
 /// `key == u64::MAX` (`c0 < rem` guarantees slot 0 is live), preserving 100% bit-exact
-/// pop order vs Wave 70's AoS 8-ary heap (and vs `BinaryHeap<OpenEntry>` for all
-/// searches with unique packed `(f_score, counter)` keys — all production searches).
+/// pop order vs prior heaps for all searches with unique `(f_score, counter)` keys.
 pub(crate) struct QuaternaryHeap {
-    keys: Vec<u64>,
-    vals: Vec<u64>,
+    data: Vec<PackedOpenEntry>,
     live_end: usize,
 }
 
 impl QuaternaryHeap {
     #[inline]
     pub(crate) fn new() -> Self {
-        let (mut keys, mut vals) = HEAP_VEC_POOL
+        let mut data = HEAP_VEC_POOL
             .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
             .ok()
             .flatten()
-            .unwrap_or_else(|| (Vec::with_capacity(2048), Vec::with_capacity(2048)));
-        keys.clear();
-        vals.clear();
-        keys.resize(HEAP_ROOT, DUMMY_KEY);
-        keys.resize(HEAP_ROOT + HEAP_SENTINEL_PAD, MAX_SENTINEL_KEY);
-        vals.resize(HEAP_ROOT, DUMMY_VAL);
-        Self { keys, vals, live_end: HEAP_ROOT }
+            .unwrap_or_else(|| Vec::with_capacity(2048));
+        data.clear();
+        data.resize(HEAP_ROOT, DUMMY_OPEN_ENTRY);
+        data.resize(HEAP_ROOT + HEAP_SENTINEL_PAD, MAX_SENTINEL_ENTRY);
+        Self { data, live_end: HEAP_ROOT }
     }
 
     #[inline]
@@ -108,9 +110,8 @@ impl QuaternaryHeap {
     #[inline(always)]
     pub(crate) fn peek_raw(&self) -> Option<(u64, u64)> {
         if self.live_end > HEAP_ROOT {
-            unsafe {
-                Some((*self.keys.get_unchecked(HEAP_ROOT), *self.vals.get_unchecked(HEAP_ROOT)))
-            }
+            let e = unsafe { *self.data.get_unchecked(HEAP_ROOT) };
+            Some((e.key, e.val))
         } else {
             None
         }
@@ -124,50 +125,44 @@ impl QuaternaryHeap {
     #[cold]
     #[inline(never)]
     fn grow_for_push(&mut self) {
-        let need_k = self.live_end + 1 + HEAP_SENTINEL_PAD;
-        if need_k > self.keys.capacity() {
-            self.keys.reserve(need_k - self.keys.len());
-        }
-        let need_v = self.live_end + 1;
-        if need_v > self.vals.capacity() {
-            self.vals.reserve(need_v - self.vals.len());
+        let need = self.live_end + 1 + HEAP_SENTINEL_PAD;
+        if need > self.data.capacity() {
+            self.data.reserve(need - self.data.len());
         }
     }
 
     #[inline(always)]
     pub(crate) fn push_parts(&mut self, f_score: i32, g_score: i32, node_idx: u32, counter: u32) {
         let key = pack_open_key(f_score, counter);
-        let val = pack_open_val(node_idx, g_score);
+        let entry = PackedOpenEntry {
+            key,
+            val: pack_open_val(node_idx, g_score),
+        };
         let end = self.live_end;
-        let new_klen = end + 1 + HEAP_SENTINEL_PAD;
-        let new_vlen = end + 1;
-        if new_klen > self.keys.capacity() || new_vlen > self.vals.capacity() {
+        let new_len = end + 1 + HEAP_SENTINEL_PAD;
+        if new_len > self.data.capacity() {
             self.grow_for_push();
         }
         unsafe {
-            let kptr = self.keys.as_mut_ptr();
-            let vptr = self.vals.as_mut_ptr();
-            *kptr.add(end + HEAP_SENTINEL_PAD) = MAX_SENTINEL_KEY;
+            let ptr = self.data.as_mut_ptr();
+            *ptr.add(end + HEAP_SENTINEL_PAD) = MAX_SENTINEL_ENTRY;
             let mut idx = end;
             while idx > HEAP_ROOT {
                 let parent = (idx >> 3) + 6;
-                let p_key = *kptr.add(parent);
-                if key < p_key {
-                    *kptr.add(idx) = p_key;
-                    *vptr.add(idx) = *vptr.add(parent);
+                let p_entry = *ptr.add(parent);
+                if key < p_entry.key {
+                    *ptr.add(idx) = p_entry;
                     idx = parent;
                 } else {
                     break;
                 }
             }
-            *kptr.add(idx) = key;
-            *vptr.add(idx) = val;
-            // Codex H1: commit both vector lengths strictly AFTER every newly
-            // exposed slot (including `vals[end]` and `keys[end + 7]`) is initialized.
-            self.keys.set_len(new_klen);
-            self.vals.set_len(new_vlen);
+            *ptr.add(idx) = entry;
+            // Codex H1: commit vector length strictly AFTER every newly exposed
+            // slot (including `data[end + 7]`) is initialized.
+            self.data.set_len(new_len);
         }
-        self.live_end = new_vlen;
+        self.live_end = end + 1;
     }
 
     #[inline]
@@ -185,45 +180,41 @@ impl QuaternaryHeap {
         }
         let rem = n - 1;
         self.live_end = rem;
-        let kptr = self.keys.as_mut_ptr();
-        let vptr = self.vals.as_mut_ptr();
-        let (last_key, last_val) = unsafe {
-            let lk = *kptr.add(rem);
-            let lv = *vptr.add(rem);
-            // Overwrite vacated key slot with sentinel so `[rem..rem+7]` stays padded.
-            *kptr.add(rem) = MAX_SENTINEL_KEY;
-            self.keys.set_len(rem + HEAP_SENTINEL_PAD);
-            self.vals.set_len(rem);
-            (lk, lv)
+        let ptr = self.data.as_mut_ptr();
+        let last = unsafe {
+            let v = *ptr.add(rem);
+            // Overwrite vacated slot with sentinel so `[rem..rem+7]` stays padded.
+            *ptr.add(rem) = MAX_SENTINEL_ENTRY;
+            self.data.set_len(rem + HEAP_SENTINEL_PAD);
+            v
         };
         if rem > HEAP_ROOT {
             let mut idx = HEAP_ROOT;
-            // Phase 1 (Floyd bottom-up): single 64B cache-line 8-way min tournament
-            // over `keys`, copying only the single winning `vals` slot per level.
+            // Phase 1 (Floyd bottom-up): single-stream 8-way min tournament over AoS
+            // entries so winning payload is already resident in L1.
             loop {
                 let c0 = (idx - 6) << 3;
                 if c0 >= rem {
                     break;
                 }
                 unsafe {
-                    let kbase = kptr.add(c0);
-                    let k0 = *kbase;
-                    let k1 = *kbase.add(1);
-                    let k2 = *kbase.add(2);
-                    let k3 = *kbase.add(3);
-                    let k4 = *kbase.add(4);
-                    let k5 = *kbase.add(5);
-                    let k6 = *kbase.add(6);
-                    let k7 = *kbase.add(7);
+                    let base = ptr.add(c0);
+                    let k0 = (*base).key;
+                    let k1 = (*base.add(1)).key;
+                    let k2 = (*base.add(2)).key;
+                    let k3 = (*base.add(3)).key;
+                    let k4 = (*base.add(4)).key;
+                    let k5 = (*base.add(5)).key;
+                    let k6 = (*base.add(6)).key;
+                    let k7 = (*base.add(7)).key;
                     let (a0, ka0) = if k1 < k0 { (1usize, k1) } else { (0usize, k0) };
                     let (a1, ka1) = if k3 < k2 { (3usize, k3) } else { (2usize, k2) };
                     let (a2, ka2) = if k5 < k4 { (5usize, k5) } else { (4usize, k4) };
                     let (a3, ka3) = if k7 < k6 { (7usize, k7) } else { (6usize, k6) };
                     let (b0, kb0) = if ka1 < ka0 { (a1, ka1) } else { (a0, ka0) };
                     let (b1, kb1) = if ka3 < ka2 { (a3, ka3) } else { (a2, ka2) };
-                    let (best_off, best_key) = if kb1 < kb0 { (b1, kb1) } else { (b0, kb0) };
-                    *kptr.add(idx) = best_key;
-                    *vptr.add(idx) = *vptr.add(c0 + best_off);
+                    let best_off = if kb1 < kb0 { b1 } else { b0 };
+                    *ptr.add(idx) = *base.add(best_off);
                     idx = c0 + best_off;
                 }
             }
@@ -231,21 +222,15 @@ impl QuaternaryHeap {
             // Use `<=` so identical packed keys place `last` above equal-key children.
             while idx > HEAP_ROOT {
                 let parent = (idx >> 3) + 6;
-                let p_key = unsafe { *kptr.add(parent) };
-                if last_key <= p_key {
-                    unsafe {
-                        *kptr.add(idx) = p_key;
-                        *vptr.add(idx) = *vptr.add(parent);
-                    }
+                let p_entry = unsafe { *ptr.add(parent) };
+                if last.key <= p_entry.key {
+                    unsafe { *ptr.add(idx) = p_entry; }
                     idx = parent;
                 } else {
                     break;
                 }
             }
-            unsafe {
-                *kptr.add(idx) = last_key;
-                *vptr.add(idx) = last_val;
-            }
+            unsafe { *ptr.add(idx) = last; }
         }
     }
 
@@ -259,17 +244,15 @@ impl QuaternaryHeap {
 
 impl Drop for QuaternaryHeap {
     fn drop(&mut self) {
-        let cap = self.keys.capacity().max(self.vals.capacity());
+        let cap = self.data.capacity();
         if cap > 0 && cap <= HEAP_POOL_MAX_TOTAL_CAP {
-            let mut kv = std::mem::take(&mut self.keys);
-            let mut vv = std::mem::take(&mut self.vals);
-            kv.clear();
-            vv.clear();
+            let mut v = std::mem::take(&mut self.data);
+            v.clear();
             let _ = HEAP_VEC_POOL.try_with(|pool| {
                 if let Ok(mut p) = pool.try_borrow_mut() {
-                    let total_cap: usize = p.iter().map(|(k, v)| k.capacity().max(v.capacity())).sum();
+                    let total_cap: usize = p.iter().map(|b| b.capacity()).sum();
                     if p.len() < 4 && total_cap.saturating_add(cap) <= HEAP_POOL_MAX_TOTAL_CAP {
-                        p.push((kv, vv));
+                        p.push(v);
                     }
                 }
             });
@@ -7558,9 +7541,8 @@ mod tests {
             loop {
                 // Compare every pending (f, counter, g, node) before each pop,
                 // including stale entries and nodes still open at the goal.
-                let entries = |q: &QuaternaryHeap| q.keys[..q.live_end].iter()
-                    .zip(&q.vals[..q.live_end])
-                    .map(|(&k, &v)| (k, unpack_open_g(v), unpack_open_node_idx(v))).collect::<Vec<_>>();
+                let entries = |q: &QuaternaryHeap| q.data[..q.live_end].iter()
+                    .map(|e| (e.key, unpack_open_g(e.val), unpack_open_node_idx(e.val))).collect::<Vec<_>>();
                 assert_eq!(entries(&search.open_set), entries(&reference.open_set), "case {case}");
                 let reference_step = reference.step(&router, &obs, &mut reference_sink);
                 let top = search.open_set.peek().unwrap();
@@ -8653,8 +8635,7 @@ mod tests {
             assert_eq!(got, expected, "mismatch at heap size {}", sz);
             assert_eq!(q.len(), 0);
             assert_eq!(q.live_end, HEAP_ROOT);
-            assert_eq!(q.keys.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
-            assert_eq!(q.vals.len(), HEAP_ROOT);
+            assert_eq!(q.data.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
         }
 
         // Drop non-empty heap and verify recycled heap starts empty with dummy slots
@@ -8667,12 +8648,11 @@ mod tests {
         let fresh = QuaternaryHeap::new();
         assert_eq!(fresh.len(), 0);
         assert_eq!(fresh.live_end, HEAP_ROOT);
-        assert_eq!(fresh.keys.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
-        assert_eq!(fresh.vals.len(), HEAP_ROOT);
+        assert_eq!(fresh.data.len(), HEAP_ROOT + HEAP_SENTINEL_PAD);
         assert_eq!(fresh.peek(), None);
-        for (&k, &v) in fresh.keys[..HEAP_ROOT].iter().zip(&fresh.vals[..HEAP_ROOT]) {
-            assert_eq!(k, DUMMY_KEY);
-            assert_eq!(v, DUMMY_VAL);
+        for e in &fresh.data[..HEAP_ROOT] {
+            assert_eq!(e.key, DUMMY_OPEN_ENTRY.key);
+            assert_eq!(e.val, DUMMY_OPEN_ENTRY.val);
         }
     }
 
@@ -9090,14 +9070,13 @@ mod tests {
             let mut heaps = Vec::new();
             for _ in 0..4 {
                 let mut h = QuaternaryHeap::new();
-                h.keys.reserve(600_000); // > 0.5 * HEAP_POOL_MAX_TOTAL_CAP each
-                h.vals.reserve(600_000);
+                h.data.reserve(600_000); // > 0.5 * HEAP_POOL_MAX_TOTAL_CAP each
                 heaps.push(h);
             }
             drop(heaps);
             HEAP_VEC_POOL.with(|pool| {
                 let p = pool.borrow();
-                let total_cap: usize = p.iter().map(|(k, v)| k.capacity().max(v.capacity())).sum();
+                let total_cap: usize = p.iter().map(|b| b.capacity()).sum();
                 assert!(
                     total_cap <= HEAP_POOL_MAX_TOTAL_CAP,
                     "aggregate heap pool cap exceeded: {} > {}",

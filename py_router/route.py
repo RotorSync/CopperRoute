@@ -9961,6 +9961,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # and the reconciliation laid copper (taps, joins, welds, re-routes) that
     # can enter a band. --json-out and the GUI's results carry this reading;
     # it is printed when it differs from the first.
+    # Wave 85D: Cache the parsed written board across the read-only post-save
+    # audits (keep_away, pour_cuts, starved_thermals, net_keepouts), keyed on
+    # (path, mtime_ns, size) so we never re-parse a 6 MB PCB 3-4x redundantly.
+    _shipped_parse_cache = [None, None]  # [stat_key, PCBData]
+
+    def _get_shipped_parsed(path: str):
+        try:
+            st = os.stat(path)
+            skey = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            skey = None
+        if skey is not None and _shipped_parse_cache[0] == skey and _shipped_parse_cache[1] is not None:
+            return _shipped_parse_cache[1]
+        from kicad_parser import parse_kicad_pcb as _pk_shipped
+        parsed = _pk_shipped(path)
+        _shipped_parse_cache[0] = skey
+        _shipped_parse_cache[1] = parsed
+        return parsed
+
     _ka_shipped = None
     if final_reconcile and not _ckpt_stop and getattr(config, 'keep_away', None):
         from keep_away import disclose_keep_away
@@ -9973,8 +9992,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                      [v for _l in _ka_v.values() for v in _l])
             _ka_on = 'change-set (write model)'
         elif output_file and os.path.isfile(output_file):
-            from kicad_parser import parse_kicad_pcb as _pk_ka
-            _ka_board = _pk_ka(output_file)
+            _ka_board = _get_shipped_parsed(output_file)
             _ka_on = 'written board'
         if _ka_board is not None:
             _ka_shipped = disclose_keep_away(_ka_board, config, quiet=True)
@@ -10007,8 +10025,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pc_copper = ([s for _l in _pc_s.values() for s in _l],
                               [v for _l in _pc_v.values() for v in _l])
             elif output_file and os.path.isfile(output_file):
-                from kicad_parser import parse_kicad_pcb as _pk_pc
-                _pc_board = _pk_pc(output_file)
+                _pc_board = _get_shipped_parsed(output_file)
                 _pc_copper = (_pc_board.segments, _pc_board.vias)
             if _pc_board is not None:
                 _pour_cuts = audit_pour_cuts(pcb_data, _pour_audit[1],
@@ -10045,12 +10062,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     [v for _l in _st_v.values() for v in _l],
                 )
             elif output_file and os.path.isfile(output_file):
-                _pc_b = locals().get('_pc_board')
-                if _pc_b is not None and _pc_b is not pcb_data:
-                    _st_board = _pc_b
-                else:
-                    from kicad_parser import parse_kicad_pcb as _pk_st_rt
-                    _st_board = _pk_st_rt(output_file)
+                _st_board = _get_shipped_parsed(output_file)
             if _st_board is not None:
                 from plane_fragility import _remap_net_clearances_by_name as _remap_nc_rt
                 _st_nc_out = (
@@ -10096,8 +10108,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _nk_copper = ([s for _l in _nk_s.values() for s in _l],
                               [v for _l in _nk_v.values() for v in _l])
             elif output_file and os.path.isfile(output_file):
-                from kicad_parser import parse_kicad_pcb as _pk_nk
-                _nk_board = _pk_nk(output_file)
+                _nk_board = _get_shipped_parsed(output_file)
                 _nk_copper = (_nk_board.segments, _nk_board.vias)
             if _nk_board is not None:
                 _nk_shipped = _nk_audit(_nk_board, *_nk_copper,
