@@ -8422,12 +8422,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         all_swap_vias, '(plane finalize oracle)',
                         'Plane finalize oracle (GUI)')
                 try:
-                    import json as _json9
-                    print('JSON_ORACLE: ' + _json9.dumps(
-                        {k: v for k, v in _orc.items()
-                         if k not in ('new_segments', 'new_vias')}))
-                except Exception:
-                    pass
+                    from kicad_oracle import serialize_oracle_summary as _ser_orc9
+                    print('JSON_ORACLE: ' + _ser_orc9(_orc))
+                except Exception as _j9_err:
+                    import json as _json_fb9
+                    print(f"  WARNING: failed to serialize JSON_ORACLE summary: {type(_j9_err).__name__}: {_j9_err}")
+                    print('JSON_ORACLE: ' + _json_fb9.dumps({
+                        'available': bool(_orc.get('available')) if isinstance(_orc, dict) else False,
+                        'reason': 'serialize_error',
+                        'why': f"{type(_j9_err).__name__}: {_j9_err}",
+                    }, allow_nan=False))
                 # Custody (the reason this runs IN-RUN): links the oracle's
                 # own router leaves flagged after 3 rounds failed WITHOUT
                 # rip authority -- its link-router cannot rip a signal net

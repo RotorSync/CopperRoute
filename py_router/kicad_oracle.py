@@ -1229,102 +1229,291 @@ def _pip_indexed(x, y, idx):
     return inside
 
 
-def _trace_real_island(start, net_id, layer, pcb_data, zone_polys, margin,
-                       step=0.25, max_cells=40000, cache=None):
-    """BFS over provably-REAL fill from the ratsnest point: cells inside one
-    zone outline whose `margin` disc is clear of all foreign copper (exact
-    geometry, spatially bucketed). This maps the actual island KiCad saw,
-    so seeds can come from anywhere on it -- not just the one reported
-    point, which often sits at the island's edge.
+class _OrderedFrozenCells(frozenset):
+    """Immutable frozenset subclass preserving exact BFS set iteration order
+    so cached `_trace_real_island` hits are O(1), mutation-safe, and bit-exact
+    under `_island_seed_points` striding (Wave 75 Codex H1)."""
+    __slots__ = ('_order',)
 
-    `cache` (optional dict) memoizes the three pure things this rebuilt from
-    scratch on every call -- the zone-outline point-in-polygon indexes, the
-    foreign-copper buckets, and the traced components themselves. It is the
-    CALLER's job to scope it to a stretch where pcb_data's copper cannot
-    change; the keys carry the copper counts as a second guard. Only an
-    UNCAPPED trace is memoized: it is then exactly the 4-connected component
-    of clear cells, so a later start whose seed lands inside it would run the
-    identical BFS to the identical set. A capped trace depends on BFS order
-    from its own seed, so it is never reused.
+    def __new__(cls, cells_set):
+        obj = super().__new__(cls, cells_set)
+        obj._order = tuple(cells_set)
+        return obj
+
+    def __iter__(self):
+        return iter(self._order)
+
+
+def _trace_real_island(start, net_id, layer, pcb_data, zone_polys, margin,
+                       step=0.25, max_cells=40000, cache=None,
+                       order_independent=False, copper_epoch=None):
+    """Flood-fill the real copper of one zone island from `start`, staying
+    inside `zone_polys` and at least `margin` away from foreign copper
+    (vias, same-layer tracks, foreign pads touching `layer`). Returns the
+    grid cell set {(gx, gy)} representing the island's actual reachable fill.
+
+    Optional `cache` (a caller-owned dict; invalidated by caller on non-append
+    board mutations, cleared at end of round) memoizes polygon indexes,
+    incremental spatial buckets of foreign copper (bounded LRU), and previously
+    traced components keyed on exact bucket/polygon generations (Wave 75).
+
+    `order_independent=False` (default) preserves bit-exact BFS iteration order
+    for callers like `_island_seed_points` that stride `cells`: component reuse
+    only hits on the exact same starting `seed` cell, returning an immutable
+    `_OrderedFrozenCells` snapshot. `order_independent=True` (used by
+    `_snap_zone_anchor`, which only takes `min(cells)` and `len(cells)`) reuses
+    any cached uncapped component containing `seed`.
+
+    When `copper_epoch` is provided (trusted caller owning `pcb_data`, e.g.
+    `oracle_reconnect`), bucket validation uses O(1) append-only checks gated on
+    `copper_epoch` + head/tail identities + pad count. When `copper_epoch` is
+    `None` (standalone callers that may mutate `pcb_data` in place), an exact
+    foreign-geometry signature guards both spatial buckets and components so
+    middle replacements, in-place field edits, and pad/zone edits can never
+    return stale results.
     """
     from collections import deque
     from check_drc import point_to_pad_distance
 
-    _ckey = (net_id, layer, margin, step, max_cells,
-             len(pcb_data.segments), len(pcb_data.vias))
+    segs = pcb_data.segments
+    vias = pcb_data.vias
+    n_segs = len(segs)
+    n_vias = len(vias)
+    seg_head_id = id(segs[0]) if n_segs else 0
+    via_head_id = id(vias[0]) if n_vias else 0
 
-    # Zone-outline indexes: a pure function of the polygon list.
+    # Zone-outline indexes: invalidate if polygon list or vertices change.
+    if copper_epoch is not None:
+        _poly_sig = (
+            id(zone_polys),
+            tuple((id(p), len(p), p[0], p[-1]) if p else (id(p), 0)
+                  for p in zone_polys),
+        )
+    else:
+        _poly_sig = tuple(tuple(p) for p in zone_polys)
     idxs = None
+    _pgen = 0
     if cache is not None:
         _got = cache.get(('polys', net_id, layer))
-        if _got is not None and _got[0] is zone_polys:
+        if _got is not None and _got[0] == _poly_sig:
             idxs = _got[1]
+            _pgen = _got[2]
     if idxs is None:
         idxs = [_polygon_index(p) for p in zone_polys]
         if cache is not None:
-            # Hold the polygon list alongside its indexes: the identity test
-            # above is only sound while that list is alive (id() reuse).
-            cache[('polys', net_id, layer)] = (zone_polys, idxs)
+            _pgen = cache.get('_pgen', 0) + 1
+            cache['_pgen'] = _pgen
+            cache[('polys', net_id, layer)] = (_poly_sig, idxs, _pgen)
 
-    buckets = cache.get(('buckets', _ckey)) if cache is not None else None
-    if buckets is not None:
-        _need_buckets = False
+    def _add_span(bkt, x1, y1, x2, y2, reach, obj):
+        bx0 = int((x1 if x1 <= x2 else x2) - reach) - 1
+        bx1 = int((x1 if x1 >= x2 else x2) + reach) + 2
+        by0 = int((y1 if y1 <= y2 else y2) - reach) - 1
+        by1 = int((y1 if y1 >= y2 else y2) + reach) + 2
+        _sd = bkt.setdefault
+        for bx in range(bx0, bx1):
+            for by in range(by0, by1):
+                _sd((bx, by), []).append(obj)
+
+    def _insert_via(bkt, v):
+        if v.net_id != net_id:
+            r = v.size / 2 + margin
+            _add_span(bkt, v.x, v.y, v.x, v.y, r, ('c', v.x, v.y, r, r * r))
+            return 1
+        return 0
+
+    def _insert_seg(bkt, s):
+        if s.net_id != net_id and s.layer == layer:
+            sx1, sy1, sx2, sy2 = s.start_x, s.start_y, s.end_x, s.end_y
+            dx, dy = sx2 - sx1, sy2 - sy1
+            l2 = dx * dx + dy * dy
+            r = s.width / 2 + margin
+            _add_span(bkt, sx1, sy1, sx2, sy2, r,
+                      ('s', sx1, sy1, dx, dy, l2, r, r * r))
+            return 1
+        return 0
+
+    def _evict_comp_for_bgen(_old_bgen):
+        if cache is None or _old_bgen is None:
+            return
+        _bmap = cache.get('_comp_by_bgen')
+        if not _bmap:
+            return
+        _ckeys = _bmap.pop(_old_bgen, None)
+        if _ckeys:
+            for _ck in _ckeys:
+                cache.pop(('comp_seed', _ck), None)
+                cache.pop(('comp_any', _ck), None)
+
+    _bkey = ('inc_buckets', net_id, layer, margin)
+    _bstate = cache.get(_bkey) if cache is not None else None
+    _bgen = 0
+    _rebuilt = False
+
+    if copper_epoch is not None:
+        _n_pads = sum(len(pl) for pl in pcb_data.pads_by_net.values())
+        _can_inc = (
+            _bstate is not None
+            and _bstate[0] is True  # trusted mode
+            and _bstate[1] == copper_epoch
+            and _bstate[2] == _n_pads
+            and _bstate[3] <= n_segs
+            and _bstate[4] <= n_vias
+            and (_bstate[3] == 0 or _bstate[5] == seg_head_id)
+            and (_bstate[4] == 0 or _bstate[6] == via_head_id)
+            and (_bstate[3] == 0 or _bstate[7] == id(segs[_bstate[3] - 1]))
+            and (_bstate[4] == 0 or _bstate[8] == id(vias[_bstate[4] - 1]))
+        )
+        if _can_inc:
+            prev_ns = _bstate[3]
+            prev_nv = _bstate[4]
+            _bgen = _bstate[9]
+            buckets = _bstate[10]
+            _added_f = 0
+            if n_vias > prev_nv:
+                for vi in range(prev_nv, n_vias):
+                    _added_f += _insert_via(buckets, vias[vi])
+            if n_segs > prev_ns:
+                for si in range(prev_ns, n_segs):
+                    _added_f += _insert_seg(buckets, segs[si])
+            if n_segs != prev_ns or n_vias != prev_nv:
+                _bstate[3] = n_segs
+                _bstate[4] = n_vias
+                _bstate[5] = seg_head_id
+                _bstate[6] = via_head_id
+                _bstate[7] = id(segs[n_segs - 1]) if n_segs else 0
+                _bstate[8] = id(vias[n_vias - 1]) if n_vias else 0
+                if _added_f:
+                    _evict_comp_for_bgen(_bgen)
+                    _bgen = cache.get('_bgen', 0) + 1
+                    cache['_bgen'] = _bgen
+                    _bstate[9] = _bgen
+        else:
+            _rebuilt = True
+            _geo_sig = None
     else:
-        _need_buckets = True
+        # Standalone / untrusted mode: exact foreign-geometry signature so any
+        # middle replacement, in-place field edit, or pad edit invalidates.
+        _geo_sig = (
+            tuple((v.x, v.y, v.size, v.net_id)
+                  for v in vias if v.net_id != net_id),
+            tuple((s.start_x, s.start_y, s.end_x, s.end_y, s.width, s.layer, s.net_id)
+                  for s in segs if s.net_id != net_id and s.layer == layer),
+            tuple(
+                (p.global_x, p.global_y, p.size_x, p.size_y, p.drill,
+                 getattr(p, 'rotation', 0.0), getattr(p, 'shape', ''),
+                 p.net_id, tuple(p.layers))
+                for pads in pcb_data.pads_by_net.values()
+                for p in pads
+                if p.net_id != net_id
+                and (p.drill > 0 or layer in p.layers or '*.Cu' in p.layers)
+            ),
+        )
+        if _bstate is not None and _bstate[0] is False and _bstate[1] == _geo_sig:
+            _bgen = _bstate[2]
+            buckets = _bstate[3]
+        else:
+            _rebuilt = True
+
+    if _rebuilt:
         buckets = {}
-
-    if _need_buckets:
-        def _add_span(x1, y1, x2, y2, reach, obj):
-            for bx in range(int(min(x1, x2) - reach) - 1,
-                            int(max(x1, x2) + reach) + 2):
-                for by in range(int(min(y1, y2) - reach) - 1,
-                                int(max(y1, y2) + reach) + 2):
-                    buckets.setdefault((bx, by), []).append(obj)
-
-        for v in pcb_data.vias:
-            if v.net_id != net_id:
-                _add_span(v.x, v.y, v.x, v.y, v.size / 2 + margin,
-                          ('c', v.x, v.y, v.size / 2))
-        for s in pcb_data.segments:
-            if s.net_id != net_id and s.layer == layer:
-                _add_span(s.start_x, s.start_y, s.end_x, s.end_y,
-                          s.width / 2 + margin, ('s', s))
+        for v in vias:
+            _insert_via(buckets, v)
+        for s in segs:
+            _insert_seg(buckets, s)
         for pads in pcb_data.pads_by_net.values():
             for p in pads:
                 if p.net_id == net_id:
                     continue
-                if p.drill <= 0 and layer not in p.layers \
-                        and '*.Cu' not in p.layers:
+                if p.drill <= 0 and layer not in p.layers                         and '*.Cu' not in p.layers:
                     continue
                 r = max(p.size_x, p.size_y) / 2
-                _add_span(p.global_x, p.global_y, p.global_x, p.global_y,
+                _add_span(buckets, p.global_x, p.global_y, p.global_x, p.global_y,
                           r + margin, ('p', p))
         if cache is not None:
-            cache[('buckets', _ckey)] = buckets
+            if _bstate is not None:
+                _old_bg = _bstate[9] if _bstate[0] is True else _bstate[2]
+                _evict_comp_for_bgen(_old_bg)
+            _bgen = cache.get('_bgen', 0) + 1
+            cache['_bgen'] = _bgen
+            # Bound spatial bucket entries in cache to 4 (LRU) to cap peak RSS (Codex M1).
+            _lru = cache.setdefault('_b_lru', [])
+            if _bkey in _lru:
+                _lru.remove(_bkey)
+            while len(_lru) >= 4:
+                _ev_key = _lru.pop(0)
+                _ev_st = cache.pop(_ev_key, None)
+                if _ev_st is not None:
+                    _evict_comp_for_bgen(_ev_st[9] if _ev_st[0] is True else _ev_st[2])
+            _lru.append(_bkey)
+            if copper_epoch is not None:
+                cache[_bkey] = [
+                    True, copper_epoch, _n_pads,
+                    n_segs, n_vias, seg_head_id, via_head_id,
+                    id(segs[n_segs - 1]) if n_segs else 0,
+                    id(vias[n_vias - 1]) if n_vias else 0,
+                    _bgen, buckets,
+                ]
+            else:
+                cache[_bkey] = [False, _geo_sig, _bgen, buckets]
+    elif cache is not None:
+        _lru = cache.get('_b_lru')
+        if _lru is not None and _bkey in _lru and _lru[-1] != _bkey:
+            _lru.remove(_bkey)
+            _lru.append(_bkey)
+
+    _ckey = (net_id, layer, margin, step, max_cells, _bgen, _pgen)
+    _bkt_get = buckets.get
+    _hypot = math.hypot
+    _pip = _pip_indexed
+    _p2p = point_to_pad_distance
 
     def clear(x, y):
-        probes = ((x, y), (x + margin, y), (x - margin, y),
-                  (x, y + margin), (x, y - margin))
-        if not any(all(_pip_indexed(px, py, ix) for px, py in probes)
-                   for ix in idxs):
+        _in_any = False
+        for ix in idxs:
+            if (_pip(x, y, ix)
+                    and _pip(x + margin, y, ix)
+                    and _pip(x - margin, y, ix)
+                    and _pip(x, y + margin, ix)
+                    and _pip(x, y - margin, ix)):
+                _in_any = True
+                break
+        if not _in_any:
             return False
-        for obj in buckets.get((int(x), int(y)), ()):
-            if obj[0] == 'c':
-                _, cx, cy, r = obj
-                if math.hypot(x - cx, y - cy) < r + margin:
-                    return False
-            elif obj[0] == 's':
-                s = obj[1]
-                dx, dy = s.end_x - s.start_x, s.end_y - s.start_y
-                L2 = dx * dx + dy * dy
-                t = max(0.0, min(1.0, ((x - s.start_x) * dx +
-                                       (y - s.start_y) * dy) / L2)) if L2 else 0.0
-                if math.hypot(x - (s.start_x + t * dx),
-                              y - (s.start_y + t * dy)) < s.width / 2 + margin:
-                    return False
-            else:
-                if point_to_pad_distance(x, y, obj[1]) < margin:
-                    return False
+        cell_objs = _bkt_get((int(x), int(y)))
+        if cell_objs:
+            for obj in cell_objs:
+                kind = obj[0]
+                if kind == 'c':
+                    _, cx, cy, r, r2 = obj
+                    dx = x - cx
+                    dy = y - cy
+                    if r >= 1e-100:
+                        if dx * dx + dy * dy <= r2 * 1.0000001 and _hypot(dx, dy) < r:
+                            return False
+                    elif _hypot(dx, dy) < r:
+                        return False
+                elif kind == 's':
+                    _, sx1, sy1, dx, dy, l2, r, r2 = obj
+                    if l2:
+                        t = ((x - sx1) * dx + (y - sy1) * dy) / l2
+                        if t < 0.0:
+                            t = 0.0
+                        elif t > 1.0:
+                            t = 1.0
+                        ex = x - (sx1 + t * dx)
+                        ey = y - (sy1 + t * dy)
+                    else:
+                        ex = x - sx1
+                        ey = y - sy1
+                    if r >= 1e-100:
+                        if ex * ex + ey * ey <= r2 * 1.0000001 and _hypot(ex, ey) < r:
+                            return False
+                    elif _hypot(ex, ey) < r:
+                        return False
+                else:
+                    if _p2p(x, y, obj[1]) < margin:
+                        return False
         return True
 
     # The ratsnest anchor often sits at the island EDGE and fails the
@@ -1346,27 +1535,42 @@ def _trace_real_island(start, net_id, layer, pcb_data, zone_polys, margin,
             break
     if seed is None:
         return set()
-    # Already traced this component (from a different anchor on the same
-    # island)? Same predicate + same seed-component => same BFS => same set.
+    # Exact-seed cache hit: identical predicate + identical start seed =>
+    # bit-exact BFS cell set AND exact iteration order (_OrderedFrozenCells).
     if cache is not None:
-        for _comp in cache.get(('comp', _ckey), ()):
-            if seed in _comp:
-                return set(_comp)
+        _by_seed = cache.get(('comp_seed', _ckey))
+        if _by_seed is not None:
+            _hit = _by_seed.get(seed)
+            if _hit is not None:
+                return _hit
+        if order_independent:
+            for _comp in cache.get(('comp_any', _ckey), ()):
+                if seed in _comp:
+                    return _comp
     cells = {seed}
+    seen = {seed}
     q = deque([seed])
+    _cells_add = cells.add
+    _seen_add = seen.add
+    _q_append = q.append
+    _q_popleft = q.popleft
     while q and len(cells) < max_cells:
-        gx, gy = q.popleft()
-        for dgx, dgy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
-            n = (gx + dgx, gy + dgy)
-            if n in cells:
+        gx, gy = _q_popleft()
+        for n in ((gx, gy + 1), (gx, gy - 1), (gx + 1, gy), (gx - 1, gy)):
+            if n in seen:
                 continue
+            _seen_add(n)
             if clear(n[0] * step, n[1] * step):
-                cells.add(n)
-                q.append(n)
-    if cache is not None and len(cells) < max_cells:
-        cache.setdefault(('comp', _ckey), []).append(frozenset(cells))
+                _cells_add(n)
+                _q_append(n)
+    if cache is not None:
+        _frozen = _OrderedFrozenCells(cells)
+        cache.setdefault(('comp_seed', _ckey), {})[seed] = _frozen
+        if len(cells) < max_cells:
+            cache.setdefault(('comp_any', _ckey), []).append(_frozen)
+        cache.setdefault('_comp_by_bgen', {}).setdefault(_bgen, set()).add(_ckey)
+        return _frozen
     return cells
-
 
 def _island_seed_points(cells, step, pcb_data, net_id, layer,
                         routing_layers, start, max_cell_pts=24,
@@ -1381,13 +1585,28 @@ def _island_seed_points(cells, step, pcb_data, net_id, layer,
     filtered to the NPTH-to-track fab floor at `track_half` (#390) -- zone
     fill lawfully sits closer to a no-copper hole than track copper may.
     Existing vias/pads/track-ends are kept as-is: they are already copper."""
-    from plane_region_connector import npth_floor_ok
+    from plane_region_connector import _npth_holes, resolve_hole_clearance as _rhc_isp
+    from routing_defaults import NPTH_TO_TRACK_CLEARANCE as _NPTH_CLR
+
+    _npth_floor = max(_NPTH_CLR, _rhc_isp(pcb_data, None)) + track_half
+    _holes = [
+        (hx, hy, hdia / 2.0 + _npth_floor)
+        for hx, hy, hdia in _npth_holes(pcb_data)
+    ]
+    _hypot = math.hypot
 
     def inside(x, y):
         return (round(x / step), round(y / step)) in cells
 
     def floor_ok(x, y):
-        return npth_floor_ok(x, y, pcb_data, track_half)
+        for hx, hy, lim in _holes:
+            dx = x - hx
+            if -lim < dx < lim:
+                dy = y - hy
+                if -lim < dy < lim and _hypot(dx, dy) < lim:
+                    return False
+        return True
+
     pts = []
     for v in pcb_data.vias:
         if v.net_id == net_id and inside(v.x, v.y):
@@ -1404,18 +1623,22 @@ def _island_seed_points(cells, step, pcb_data, net_id, layer,
         if s.net_id == net_id and s.layer == layer \
                 and inside(s.start_x, s.start_y):
             pts.append((s.start_x, s.start_y, layer))
-    cell_pts = [(gx * step, gy * step, layer) for gx, gy in cells
-                if floor_ok(gx * step, gy * step)]
+    if not _holes:
+        cell_pts = [(gx * step, gy * step, layer) for gx, gy in cells]
+    else:
+        cell_pts = [(gx * step, gy * step, layer) for gx, gy in cells
+                    if floor_ok(gx * step, gy * step)]
     if len(cell_pts) > max_cell_pts:
         stride = len(cell_pts) // max_cell_pts + 1
         cell_pts = cell_pts[::stride]
     pts.extend(cell_pts)
-    if floor_ok(start[0], start[1]):
+    if not _holes or floor_ok(start[0], start[1]):
         pts.append((start[0], start[1], layer))
     return pts
 
 
-def _snap_zone_anchor(pcb_data, net_id, x, y, layer, clearance, cache=None):
+def _snap_zone_anchor(pcb_data, net_id, x, y, layer, clearance, cache=None,
+                      copper_epoch=None):
     """Canonicalize a kicad-reported Zone anchor to a stable point on its
     fill island. kicad-cli's fill/ratsnest anchor coordinates wobble from
     run to run (its zone fill is threaded), and every downstream decision
@@ -1450,7 +1673,9 @@ def _snap_zone_anchor(pcb_data, net_id, x, y, layer, clearance, cache=None):
     def _trace(sx, sy):
         for _m in (max(clearance, 0.2) + 0.1, 0.2, 0.15):
             cells = _trace_real_island((sx, sy), net_id, layer, pcb_data,
-                                       zp, _m, max_cells=_cap, cache=cache)
+                                       zp, _m, max_cells=_cap, cache=cache,
+                                       order_independent=True,
+                                       copper_epoch=copper_epoch)
             if cells:
                 return cells
         return None
@@ -3015,15 +3240,18 @@ def oracle_reconnect(board_file: str, net_names, config,
             if nid is not None and not _links_from_exact:
                 ax_, ay_, al_, ak_ = A
                 bx_, by_, bl_, bk_ = B
+                _snap_ep = getattr(pcb_data, '_copper_epoch', 0)
                 if ak_ == 'zone':
                     ax_, ay_ = _snap_zone_anchor(pcb_data, nid, ax_, ay_,
                                                  al_, config.clearance,
-                                                 cache=_snap_cache)
+                                                 cache=_snap_cache,
+                                                 copper_epoch=_snap_ep)
                     A = (ax_, ay_, al_, ak_)
                 if bk_ == 'zone':
                     bx_, by_ = _snap_zone_anchor(pcb_data, nid, bx_, by_,
                                                  bl_, config.clearance,
-                                                 cache=_snap_cache)
+                                                 cache=_snap_cache,
+                                                 copper_epoch=_snap_ep)
                     B = (bx_, by_, bl_, bk_)
             if nid is not None:
                 # #1279: an end on a protected sense branch off its join pad
@@ -3098,9 +3326,70 @@ def oracle_reconnect(board_file: str, net_names, config,
         # DOES land invalidates it; cleared on miss so only one map is ever
         # alive (these maps are hundreds of MB).
         _obs_memo = {}
+        _rung_obs_memo = {}
+        _island_cache = {}
+        _comp_memo = {}
+        _obs_gen = 0
+        _prev_work_net = None
+
+        def _cur_copper_epoch():
+            return _obs_gen + getattr(pcb_data, '_copper_epoch', 0)
+
+        # Maintain exact per-net segment counts for O(1) foreign-seg-count lookup:
+        # `build_base_obstacles(exclude_net_ids={net_id}, ...)` ignores `net_id`'s
+        # own segments, so adding 0-via same-net segments preserves `base_obstacles`
+        # AND `_rung_obs_memo` bit-for-bit! Any non-append mutation increments
+        # `_cur_copper_epoch()` and forces a full recount (Wave 75 Codex M2).
+        _seg_cnt_by_net = {}
+        for _s0 in pcb_data.segments:
+            _sn0 = _s0.net_id
+            _seg_cnt_by_net[_sn0] = _seg_cnt_by_net.get(_sn0, 0) + 1
+        _seg_cnt_tracked = len(pcb_data.segments)
+        _seg_cnt_epoch = _cur_copper_epoch()
+
+        def _sync_seg_counts():
+            nonlocal _seg_cnt_tracked, _seg_cnt_epoch
+            _cur_n = len(pcb_data.segments)
+            _ep = _cur_copper_epoch()
+            if _ep != _seg_cnt_epoch or _cur_n < _seg_cnt_tracked:
+                _seg_cnt_by_net.clear()
+                for _s1 in pcb_data.segments:
+                    _sn = _s1.net_id
+                    _seg_cnt_by_net[_sn] = _seg_cnt_by_net.get(_sn, 0) + 1
+                _seg_cnt_tracked = _cur_n
+                _seg_cnt_epoch = _ep
+            elif _cur_n > _seg_cnt_tracked:
+                for _si in range(_seg_cnt_tracked, _cur_n):
+                    _sn = pcb_data.segments[_si].net_id
+                    _seg_cnt_by_net[_sn] = _seg_cnt_by_net.get(_sn, 0) + 1
+                _seg_cnt_tracked = _cur_n
+
+        def _get_rung_obstacles(_rcfg, _vs_r, _vd_r):
+            _rk = (net_id, _vs_r, _vd_r, _rcfg.track_width, _rcfg.clearance)
+            _hit = _rung_obs_memo.get(_rk)
+            if _hit is not None:
+                return _hit
+            # Cap at 1 rung map alongside base_obstacles to bound peak RSS (Wave 75 Codex L2).
+            if _rung_obs_memo:
+                _rung_obs_memo.clear()
+            _ro, _ = build_base_obstacles(
+                exclude_net_ids={net_id},
+                routing_layers=routing_layers,
+                pcb_data=pcb_data,
+                config=_rcfg,
+                track_width=_rcfg.track_width,
+                track_via_clearance=track_via_clearance,
+                hole_to_hole_clearance=hole_to_hole_clearance)
+            _rung_obs_memo[_rk] = _ro
+            return _ro
 
         for _w_idx, (net_name, (ax, ay, al, akind), (bx, by, bl, bkind)) \
                 in enumerate(work):
+            if net_name != _prev_work_net:
+                # Work is sorted by net; evict prior net's island spatial
+                # buckets immediately to cap peak RSS (Wave 75 Codex M1).
+                _island_cache.clear()
+                _prev_work_net = net_name
             if cancel_check and cancel_check():
                 print("  KiCad-oracle recheck: cancelled")
                 break
@@ -3148,11 +3437,15 @@ def oracle_reconnect(board_file: str, net_names, config,
             if force_raw:
                 print(f"    {net_name}: ({ax:.2f},{ay:.2f})"
                       f"<->({bx:.2f},{by:.2f})  retry with raw endpoints")
-            _obs_key = (net_id, len(pcb_data.segments), len(pcb_data.vias))
+            _sync_seg_counts()
+            _cur_ep = _cur_copper_epoch()
+            _foreign_segs_n = len(pcb_data.segments) - _seg_cnt_by_net.get(net_id, 0)
+            _obs_key = (net_id, _foreign_segs_n, len(pcb_data.vias), _cur_ep)
             base_obstacles = _obs_memo.get(_obs_key)
             if base_obstacles is None:
                 rung_obstacles = None
                 _obs_memo.clear()   # keep exactly one map alive
+                _rung_obs_memo.clear()
                 base_obstacles, _ = build_base_obstacles(
                     exclude_net_ids={net_id},
                     routing_layers=routing_layers,
@@ -3179,7 +3472,15 @@ def oracle_reconnect(board_file: str, net_names, config,
             # geometry (measured: it strapped two already-connected islands
             # and false-credited the link) -- such links fail honestly.
             _cluster_link = False
-            comps = _net_track_components(pcb_data, net_id)
+            _ck_comp = (net_id, len(pcb_data.segments), len(pcb_data.vias),
+                        id(pcb_data.segments[-1]) if pcb_data.segments else 0,
+                        id(pcb_data.vias[-1]) if pcb_data.vias else 0,
+                        _cur_copper_epoch())
+            comps = _comp_memo.get(_ck_comp)
+            if comps is None:
+                _comp_memo.clear()
+                comps = _net_track_components(pcb_data, net_id)
+                _comp_memo[_ck_comp] = comps
             src, root_a = _cluster_points(pcb_data, net_id, ax, ay, al, comps)
             tgt, root_b = _cluster_points(pcb_data, net_id, bx, by, bl, comps)
 
@@ -3239,14 +3540,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                         replace(_pw_cfg, via_size=_vs, via_drill=_vd)
                     _eobst = base_obstacles
                     if _vs != config.via_size:
-                        _eobst, _ = build_base_obstacles(
-                            exclude_net_ids={net_id},
-                            routing_layers=routing_layers,
-                            pcb_data=pcb_data,
-                            config=_ecfg,
-                            track_width=_ecfg.track_width,
-                            track_via_clearance=track_via_clearance,
-                            hole_to_hole_clearance=hole_to_hole_clearance)
+                        _eobst = _get_rung_obstacles(_ecfg, _vs, _vd)
                     _eres, _ = route_plane_connection_wide(
                         _esrc, _etgt,
                         plane_layer_idx=layer_map.get(_elayer, anchor_layer),
@@ -3372,7 +3666,9 @@ def oracle_reconnect(board_file: str, net_names, config,
                 for _m in (max(config.clearance, 0.2) + 0.1, 0.2, 0.15):
                     cells = _trace_real_island((x, y), net_id, layer,
                                                pcb_data, zp, _m,
-                                               max_cells=_cap)
+                                               max_cells=_cap,
+                                               cache=_island_cache,
+                                               copper_epoch=_cur_copper_epoch())
                     if cells:
                         break
                 if not cells:
@@ -3500,7 +3796,8 @@ def oracle_reconnect(board_file: str, net_names, config,
                             _margin = max(config.clearance, 0.2) + 0.1
                             _cells = _trace_real_island(
                                 (ax, ay), net_id, al, pcb_data, zone_polys,
-                                _margin)
+                                _margin, cache=_island_cache,
+                                copper_epoch=_cur_copper_epoch())
                             if _cells:
                                 src = _island_seed_points(
                                     _cells, 0.25, pcb_data, net_id, al,
@@ -3530,15 +3827,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     replace(_pw_cfg, via_size=vs, via_drill=vd)
                 rung_obstacles = base_obstacles
                 if vs != config.via_size:
-                    rung_obstacles = None
-                    rung_obstacles, _ = build_base_obstacles(
-                        exclude_net_ids={net_id},
-                        routing_layers=routing_layers,
-                        pcb_data=pcb_data,
-                        config=rung_cfg,
-                        track_width=rung_cfg.track_width,
-                        track_via_clearance=track_via_clearance,
-                        hole_to_hole_clearance=hole_to_hole_clearance)
+                    rung_obstacles = _get_rung_obstacles(rung_cfg, vs, vd)
                 result, _iters = route_plane_connection_wide(
                     src, tgt,
                     plane_layer_idx=anchor_layer,
@@ -3919,6 +4208,12 @@ def oracle_reconnect(board_file: str, net_names, config,
                     _seg_dedup.reset(pcb_data.segments)
                     pcb_data.vias[:] = [v for v in pcb_data.vias
                                         if id(v) not in _dv_ids]
+                    _obs_gen += 1
+                    _obs_memo.clear()
+                    _rung_obs_memo.clear()
+                    _island_cache.clear()
+                    _comp_memo.clear()
+                    _seg_cnt_tracked = len(pcb_data.segments) + 1  # force full resync
                     # Mirror the deletion into the RESULT emit lists too --
                     # the GUI applies new_segments/new_vias to the live
                     # board, and a deleted object left there ships copper
@@ -3950,6 +4245,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                     continue
                 if _outcome == 'route':
                     result, rung_cfg, rung_obstacles = _payload
+                    _payload = None
                     used_via_size = rung_cfg.via_size
                     used_via_drill = rung_cfg.via_drill
                     # fall through to the shared emission path below
@@ -3998,6 +4294,7 @@ def oracle_reconnect(board_file: str, net_names, config,
                         continue
                     if _outcome == 'route':
                         result, rung_cfg, rung_obstacles = _payload
+                        _payload = None
                         used_via_size = rung_cfg.via_size
                         used_via_drill = rung_cfg.via_drill
                         route_points, via_positions = result
@@ -4208,6 +4505,10 @@ def oracle_reconnect(board_file: str, net_names, config,
             with open(board_file, 'w', encoding='utf-8') as f:
                 f.write(content)
             _last_cli_links = None  # board mutated: invalidate prior CLI snapshot (#34)
+        _obs_memo.clear()
+        _rung_obs_memo.clear()
+        _island_cache.clear()
+        _comp_memo.clear()
         if not progress:
             break
     else:
@@ -4418,3 +4719,91 @@ def oracle_reconnect(board_file: str, net_names, config,
             # file/pcb_data; a live-board caller must delete it too.
             'removed_segments': removed_board_segments,
             'removed_vias': removed_board_vias}
+
+
+_ORACLE_RAW_COPPER_KEYS = ('new_segments', 'new_vias', 'removed_segments', 'removed_vias')
+
+
+def _json_safe_oracle_val(v, _seen=None):
+    """Recursively coerce any non-JSON-native container/value in an oracle
+    summary dict so `JSON_ORACLE:` serialization never silently fails (#55).
+    Normalizes non-finite floats to None, breaks cycles, deterministically
+    orders sets, and avoids silent key collisions (Wave 75 Codex M3)."""
+    if v is None or isinstance(v, (bool, str)):
+        return v
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, (dict, list, tuple, set, frozenset)):
+        if _seen is None:
+            _seen = set()
+        _vid = id(v)
+        if _vid in _seen:
+            return '<cycle>'
+        _seen.add(_vid)
+        try:
+            if isinstance(v, dict):
+                out = {}
+                for k, val in v.items():
+                    if isinstance(k, str):
+                        out[k] = _json_safe_oracle_val(val, _seen)
+                for k, val in v.items():
+                    if not isinstance(k, str):
+                        sk = str(k)
+                        if sk in out:
+                            _n = 1
+                            while f"{sk}__{type(k).__name__}_{_n}" in out:
+                                _n += 1
+                            sk = f"{sk}__{type(k).__name__}_{_n}"
+                        out[sk] = _json_safe_oracle_val(val, _seen)
+                return out
+            if isinstance(v, (set, frozenset)):
+                items = [_json_safe_oracle_val(x, _seen) for x in v]
+                items.sort(key=lambda x: (type(x).__name__, repr(x)))
+                return items
+            return [_json_safe_oracle_val(x, _seen) for x in v]
+        finally:
+            _seen.discard(_vid)
+    return str(v)
+
+
+def serialize_oracle_summary(orc: dict) -> str:
+    """Serialize `oracle_reconnect` summary dict to strict compact JSON for the
+    `JSON_ORACLE:` log line (GitHub #55). Excludes raw copper object lists
+    (`new_segments`, `new_vias`, `removed_segments`, `removed_vias`) that
+    contain non-JSON `Segment`/`Via` dataclasses and records explicit counts."""
+    import json as _json_orc
+    if not isinstance(orc, dict):
+        return _json_orc.dumps(
+            {
+                'available': False,
+                'reason': 'invalid_result',
+                'why': f'expected dict from oracle_reconnect, got {type(orc).__name__}',
+            },
+            allow_nan=False,
+        )
+    _seen = {id(orc)}
+    payload = {}
+    for k, v in orc.items():
+        if k in _ORACLE_RAW_COPPER_KEYS:
+            continue
+        if isinstance(k, str):
+            payload[k] = _json_safe_oracle_val(v, _seen)
+    for k, v in orc.items():
+        if k in _ORACLE_RAW_COPPER_KEYS or isinstance(k, str):
+            continue
+        sk = str(k)
+        if sk in payload:
+            _n = 1
+            while f"{sk}__{type(k).__name__}_{_n}" in payload:
+                _n += 1
+            sk = f"{sk}__{type(k).__name__}_{_n}"
+        payload[sk] = _json_safe_oracle_val(v, _seen)
+    if 'removed_segments' in orc:
+        _rs = orc.get('removed_segments')
+        payload['removed_segments_count'] = len(_rs) if hasattr(_rs, '__len__') else 0
+    if 'removed_vias' in orc:
+        _rv = orc.get('removed_vias')
+        payload['removed_vias_count'] = len(_rv) if hasattr(_rv, '__len__') else 0
+    return _json_orc.dumps(payload, allow_nan=False)

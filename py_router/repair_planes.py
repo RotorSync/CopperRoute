@@ -4471,12 +4471,16 @@ Examples:
                                 project_from=args.input_file,
                                 net_clearances_by_name=LAST_NET_CLEARANCES_BY_NAME)
         try:
-            import json as _json
-            print('JSON_ORACLE: ' + _json.dumps(
-                {k: v for k, v in _orc.items()
-                 if k not in ('new_segments', 'new_vias')}))
-        except Exception:
-            pass
+            from kicad_oracle import serialize_oracle_summary as _ser_orc
+            print('JSON_ORACLE: ' + _ser_orc(_orc))
+        except Exception as _j_err:
+            import json as _json_fb
+            print(f"  WARNING: failed to serialize JSON_ORACLE summary: {type(_j_err).__name__}: {_j_err}")
+            print('JSON_ORACLE: ' + _json_fb.dumps({
+                'available': bool(_orc.get('available')) if isinstance(_orc, dict) else False,
+                'reason': 'serialize_error',
+                'why': f"{type(_j_err).__name__}: {_j_err}",
+            }, allow_nan=False))
         if not _orc.get('available'):
             # Was hardcoded to "kicad-cli not found", which was the cause for
             # only one of the ways to get here (#713 item 3). The oracle now
