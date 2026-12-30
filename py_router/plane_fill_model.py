@@ -2288,9 +2288,18 @@ def _static_sig(pcb_data, zone):
     _hc = kicad_fill_hole_clearance(pcb_data)
     _pbn = pcb_data.pads_by_net
     _n_pads = sum(len(pl) for pl in _pbn.values())
-    _pdig = (_PFM_FAST_PADS_DIGEST(_pbn) if _PFM_FAST_PADS_DIGEST is not None else None)
     _bb_skey = getattr(bi, 'board_bounds', None)
     _ko_len = len(getattr(bi, 'keepouts', None) or ())
+    _pd_ss = getattr(pcb_data, '__dict__', None)
+    if _pd_ss is not None and _pd_ss.get('_pfm_immutable_view', False):
+        _imm_key = (id(bi), id(_pbn), _n_pads, _bb_skey, _eg, _hc,
+                    env_knobs.NO_FILL_NETCLASS, _nc_items, _ko_len)
+        _imm_c = _pd_ss.get('_pfm_imm_static_sig')
+        if _imm_c is not None and _imm_c[0] == _imm_key:
+            return (_zsig,) + _imm_c[1]
+    else:
+        _imm_key = None
+    _pdig = (_PFM_FAST_PADS_DIGEST(_pbn) if _PFM_FAST_PADS_DIGEST is not None else None)
     _skey = (id(bi), id(_pbn), _n_pads, _pdig, _bb_skey, _eg, _hc,
              env_knobs.NO_FILL_NETCLASS, _nc_items, _ko_len) if _pdig is not None else None
     _scache = getattr(pcb_data, '_pfm_static_sig_cache', None)
@@ -2318,6 +2327,8 @@ def _static_sig(pcb_data, zone):
             setattr(pcb_data, '_pfm_static_sig_cache', (_skey, _base_static))
         except (AttributeError, TypeError):
             pass
+    if _imm_key is not None and _pd_ss is not None:
+        _pd_ss['_pfm_imm_static_sig'] = (_imm_key, _base_static)
     return (_zsig,) + _base_static
 
 
@@ -2382,7 +2393,12 @@ def _cached_model(pcb_data, zone, resolved=None):
     model = cache.get(key)
     _ssig = _static_sig(pcb_data, zone)
     _fast_sig = None
-    if _PFM_FAST_COPPER_GEOM_DIGEST is not None:
+    _skip_cold_digest = (
+        model is None
+        and getattr(pcb_data, '_isolated_fill', False)
+        and not getattr(pcb_data, '_pfm_immutable_view', False)
+    )
+    if not _skip_cold_digest and _PFM_FAST_COPPER_GEOM_DIGEST is not None:
         _cd = _get_pfm_copper_digest(pcb_data)
         if _cd is not None:
             _fast_sig = (_ssig, _cd, deps)

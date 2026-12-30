@@ -1353,6 +1353,16 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
     for v in pcb_data.vias:
         vias_by_net_snap.setdefault(v.net_id, []).append(v)
 
+    from collections import defaultdict
+    from net_queries import expand_pad_layers as _snap_epl
+    from connectivity import pad_unflashed_layers as _snap_unfl
+    from kicad_parser import pad_is_plated_through as _snap_pth, pad_drill_capsule as _snap_dcap
+    _snap_cu_layers = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ['F.Cu', 'B.Cu'])
+    _snap_cu_set = set(_snap_cu_layers)
+    _snap_floor = math.floor
+    _snap_hypot = math.hypot
+    _snap_cell = 2.0
+
     _snap_conn_idx = [None]
     _snap_trust_tok = _enter_trust_foreign_caches(pcb_data)
     try:
@@ -1364,12 +1374,93 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                        if hasattr(config, 'obstacle_clearance') else config.clearance)
         net_vias = vias_by_net_snap.get(net_id, [])
         net_pads = pcb_data.pads_by_net.get(net_id, [])
+        _net_pad_base = []
+        _epl_memo = {}
+        for pad in net_pads:
+            if _sense_copper(pad):
+                continue
+            _pk = tuple(pad.layers) if pad.layers else ()
+            _exp_pl = _epl_memo.get(_pk)
+            if _exp_pl is None:
+                _exp_pl = frozenset(_snap_epl(list(_pk), _snap_cu_layers))
+                _epl_memo[_pk] = _exp_pl
+            _is_pth = _snap_pth(pad)
+            _unfl = _snap_unfl(pad, _snap_cu_layers) if _is_pth else frozenset()
+            _pbx0, _pby0, _pbx1, _pby1 = _pad_copper_bbox(pad)
+            _net_pad_base.append((pad, _exp_pl, _is_pth, _unfl, _pbx0, _pby0, _pbx1, _pby1))
         for lyr, segs in list(segs_by_net_layers.get(net_id, {}).items()):
             # Degree-1 endpoints on this layer (exact-coord coincidence).
             deg = {}
             for s in segs:
                 deg[(s.start_x, s.start_y)] = deg.get((s.start_x, s.start_y), 0) + 1
                 deg[(s.end_x, s.end_y)] = deg.get((s.end_x, s.end_y), 0) + 1
+            # Pre-filter non-sense target segments and index spatially when large
+            _use_sgrid = len(segs) > 24
+            _sgrid = defaultdict(list) if _use_sgrid else None
+            _slarge = [] if _use_sgrid else None
+            _non_sense_segs = []
+            _next_oi = [0]
+
+            def _index_snap_seg(o):
+                _oi = _next_oi[0]
+                _next_oi[0] = _oi + 1
+                if _sense_copper(o):
+                    return
+                _ox0, _ox1 = (o.start_x, o.end_x) if o.start_x <= o.end_x else (o.end_x, o.start_x)
+                _oy0, _oy1 = (o.start_y, o.end_y) if o.start_y <= o.end_y else (o.end_y, o.start_y)
+                dx, dy = o.end_x - o.start_x, o.end_y - o.start_y
+                L2 = dx * dx + dy * dy
+                if L2 < 1e-12:
+                    return
+                _ent = (_oi, o, _ox0, _ox1, _oy0, _oy1, dx, dy, L2)
+                _non_sense_segs.append(_ent)
+                if _sgrid is not None:
+                    if not (math.isfinite(_ox0) and math.isfinite(_ox1)
+                            and math.isfinite(_oy0) and math.isfinite(_oy1)):
+                        _slarge.append(_ent)
+                    else:
+                        gx0 = int(_snap_floor(_ox0 / _snap_cell))
+                        gx1 = int(_snap_floor(_ox1 / _snap_cell))
+                        gy0 = int(_snap_floor(_oy0 / _snap_cell))
+                        gy1 = int(_snap_floor(_oy1 / _snap_cell))
+                        if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 32:
+                            _slarge.append(_ent)
+                        else:
+                            for gx in range(gx0, gx1 + 1):
+                                for gy in range(gy0, gy1 + 1):
+                                    _sgrid[(gx, gy)].append(_ent)
+
+            for o in segs:
+                _index_snap_seg(o)
+            _lyr_in_cu = lyr in _snap_cu_set
+            _lyr_pads = []
+            for pad, _exp_pl, _is_pth, _unfl, _pbx0, _pby0, _pbx1, _pby1 in _net_pad_base:
+                _on_unfl = (lyr in _unfl) or (_is_pth and lyr not in _exp_pl and _lyr_in_cu)
+                if lyr not in _exp_pl and not _on_unfl:
+                    continue
+                _lyr_pads.append((pad, _on_unfl, _pbx0, _pby0, _pbx1, _pby1))
+            _use_pgrid = len(_lyr_pads) > 24
+            _pgrid_snap = None
+            _plarge_snap = None
+            if _use_pgrid:
+                _pgrid_snap = defaultdict(list)
+                _plarge_snap = []
+                for _pi, _pent in enumerate(_lyr_pads):
+                    _, _, _pbx0, _pby0, _pbx1, _pby1 = _pent
+                    if not (math.isfinite(_pbx0) and math.isfinite(_pbx1)
+                            and math.isfinite(_pby0) and math.isfinite(_pby1)):
+                        _plarge_snap.append((_pi, _pent))
+                        continue
+                    gx0 = int(_snap_floor(_pbx0 / _snap_cell))
+                    gx1 = int(_snap_floor(_pbx1 / _snap_cell))
+                    gy0 = int(_snap_floor(_pby0 / _snap_cell))
+                    gy1 = int(_snap_floor(_pby1 / _snap_cell))
+                    if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) > 32:
+                        _plarge_snap.append((_pi, _pent))
+                    else:
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                _pgrid_snap[(gx, gy)].append((_pi, _pent))
             for s in segs:
                 if _sense_copper(s):
                     continue  # #1279: sense member copper is never extended
@@ -1382,42 +1473,62 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                     _cap = limit + 1e-5
                     # nearest same-net trace on this layer (a real T-junction);
                     # never sense copper (#1279, _sense_copper)
-                    for o in segs:
-                        if o is s or _sense_copper(o):
+                    if _sgrid is not None and math.isfinite(px) and math.isfinite(py) and math.isfinite(_cap):
+                        _seen_oi = set()
+                        _cands = []
+                        gx0 = int(_snap_floor((px - _cap) / _snap_cell))
+                        gx1 = int(_snap_floor((px + _cap) / _snap_cell))
+                        gy0 = int(_snap_floor((py - _cap) / _snap_cell))
+                        gy1 = int(_snap_floor((py + _cap) / _snap_cell))
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                for _ent in _sgrid.get((gx, gy), ()):
+                                    if _ent[0] not in _seen_oi:
+                                        _seen_oi.add(_ent[0])
+                                        _cands.append(_ent)
+                        if _slarge:
+                            _cands.extend(_slarge)
+                        if len(_cands) > 1:
+                            _cands.sort(key=lambda e: e[0])
+                    else:
+                        _cands = _non_sense_segs
+                    for _oi, o, _ox0, _ox1, _oy0, _oy1, dx, dy, L2 in _cands:
+                        if o is s:
                             continue
-                        _ox0, _ox1 = (o.start_x, o.end_x) if o.start_x <= o.end_x else (o.end_x, o.start_x)
                         if px < _ox0 - _cap or px > _ox1 + _cap:
                             continue
-                        _oy0, _oy1 = (o.start_y, o.end_y) if o.start_y <= o.end_y else (o.end_y, o.start_y)
                         if py < _oy0 - _cap or py > _oy1 + _cap:
-                            continue
-                        dx, dy = o.end_x - o.start_x, o.end_y - o.start_y
-                        L2 = dx * dx + dy * dy
-                        if L2 < 1e-12:
                             continue
                         t = max(0.0, min(1.0, ((px - o.start_x) * dx + (py - o.start_y) * dy) / L2))
                         fx, fy = o.start_x + t * dx, o.start_y + t * dy
-                        g = math.hypot(px - fx, py - fy)
+                        g = _snap_hypot(px - fx, py - fy)
                         if best is None or g < best[0]:
                             best = (g, (fx, fy))
                             if g + 1e-5 < _cap:
                                 _cap = g + 1e-5
                     # nearest same-net pad on this layer (land on its copper, or
                     # on its plated drill capsule when `lyr` is unflashed)
-                    from net_queries import expand_pad_layers as _snap_epl
-                    from connectivity import pad_unflashed_layers as _snap_unfl
-                    from kicad_parser import pad_is_plated_through as _snap_pth, pad_drill_capsule as _snap_dcap
-                    _snap_cu_layers = list(getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None) or ['F.Cu', 'B.Cu'])
-                    for pad in net_pads:
-                        if _sense_copper(pad):
-                            continue
-                        _exp_pl = _snap_epl(pad.layers, _snap_cu_layers)
-                        _is_pth = _snap_pth(pad)
-                        _unfl = _snap_unfl(pad, _snap_cu_layers) if _is_pth else frozenset()
-                        _on_unfl = (lyr in _unfl) or (_is_pth and lyr not in _exp_pl and lyr in _snap_cu_layers)
-                        if lyr not in _exp_pl and not _on_unfl:
-                            continue
-                        _pbx0, _pby0, _pbx1, _pby1 = _pad_copper_bbox(pad)
+                    if _pgrid_snap is not None and math.isfinite(px) and math.isfinite(py) and math.isfinite(_cap):
+                        _seen_pi = set()
+                        _pcands = []
+                        gx0 = int(_snap_floor((px - _cap) / _snap_cell))
+                        gx1 = int(_snap_floor((px + _cap) / _snap_cell))
+                        gy0 = int(_snap_floor((py - _cap) / _snap_cell))
+                        gy1 = int(_snap_floor((py + _cap) / _snap_cell))
+                        for gx in range(gx0, gx1 + 1):
+                            for gy in range(gy0, gy1 + 1):
+                                for _pi, _pent in _pgrid_snap.get((gx, gy), ()):
+                                    if _pi not in _seen_pi:
+                                        _seen_pi.add(_pi)
+                                        _pcands.append((_pi, _pent))
+                        if _plarge_snap:
+                            _pcands.extend(_plarge_snap)
+                        if len(_pcands) > 1:
+                            _pcands.sort(key=lambda e: e[0])
+                        _pad_iter = (e[1] for e in _pcands)
+                    else:
+                        _pad_iter = _lyr_pads
+                    for pad, _on_unfl, _pbx0, _pby0, _pbx1, _pby1 in _pad_iter:
                         if px < _pbx0 - _cap or px > _pbx1 + _cap or py < _pby0 - _cap or py > _pby1 + _cap:
                             continue
                         if _on_unfl:
@@ -1516,6 +1627,7 @@ def snap_stub_gaps(results, pcb_data: PCBData, scope_net_ids, config,
                                    width=w, layer=lyr, net_id=net_id)
                     new_conns.append(conn)
                     segs.append(conn)  # so a later endpoint sees it connected
+                    _index_snap_seg(conn)
                     if _snap_conn_idx[0] is not None:
                         _index_connector_seg(_snap_conn_idx[0], conn)
                     deg[(px, py)] = deg.get((px, py), 0) + 1
@@ -1942,23 +2054,73 @@ def compute_plane_copper_cleanup(pcb, plane_net_names, clearance: float = 0.1,
     _raw_conns = [s for r in plane_results for s in (r.get('new_segments') or [])]
     _segs_rm = list(_outcome.input_strip_segments)
     if _raw_conns:
+        from kicad_parser import is_immutable_copper as _is_imm_cpc
         _conn_ids = {id(s) for s in _raw_conns}
         _rm_ids = {id(s) for s in _segs_rm}
-        def _sk_cpc(s):
-            a = (round(float(s.start_x), 5), round(float(s.start_y), 5))
-            b = (round(float(s.end_x), 5), round(float(s.end_y), 5))
+
+        def _ck_cpc(s):
+            fx1, fy1, fx2, fy2 = float(s.start_x), float(s.start_y), float(s.end_x), float(s.end_y)
+            wf = float(s.width)
+            if not (math.isfinite(fx1) and math.isfinite(fy1)
+                    and math.isfinite(fx2) and math.isfinite(fy2)
+                    and math.isfinite(wf) and wf > 0.0):
+                return None, None
+            a = (round(fx1, 6), round(fy1, 6))
+            b = (round(fx2, 6), round(fy2, 6))
             lo, hi = (a, b) if a <= b else (b, a)
-            return (int(s.net_id), str(s.layer), lo, hi, round(float(s.width), 5))
-        _existing_sk = {
-            _sk_cpc(s) for s in pcb.segments
-            if id(s) not in _conn_ids and id(s) not in _rm_ids
-        }
-        _dedup_conns = []
-        for s in _raw_conns:
-            sk = _sk_cpc(s)
-            if sk in _existing_sk:
+            return (int(s.net_id), str(s.layer), lo, hi), round(wf, 6)
+
+        def _locked_cpc(s):
+            return bool(
+                getattr(s, 'locked', False)
+                or getattr(s, 'graphic', False)
+                or _is_imm_cpc(s)
+            )
+
+        # Width-ignoring coincident segment dedup (GitHub #49): keep the widest
+        # segment at every (net_id, layer, endpoints), never stripping locked/graphic
+        # existing copper, and queueing superseded narrower unlocked existing segments
+        # into _segs_rm so clean_plane_copper never ships coincident different-width pairs.
+        _existing_max_w = {}
+        _existing_unlocked = {}
+        for s in pcb.segments:
+            sid = id(s)
+            if sid in _conn_ids or sid in _rm_ids:
                 continue
-            _existing_sk.add(sk)
+            ck, w = _ck_cpc(s)
+            if ck is None:
+                continue
+            if w > _existing_max_w.get(ck, -1.0):
+                _existing_max_w[ck] = w
+            if not _locked_cpc(s):
+                _existing_unlocked.setdefault(ck, []).append((s, w))
+
+        _target_max_w = dict(_existing_max_w)
+        _parsed_conns = []
+        for s in _raw_conns:
+            ck, w = _ck_cpc(s)
+            _parsed_conns.append((s, ck, w))
+            if ck is not None and w > _target_max_w.get(ck, -1.0):
+                _target_max_w[ck] = w
+
+        _emitted_w = {}
+        _dedup_conns = []
+        for s, ck, w in _parsed_conns:
+            if ck is None:
+                continue
+            if ck in _emitted_w and w <= _emitted_w[ck] + 1e-9:
+                continue
+            ex_w = _existing_max_w.get(ck, -1.0)
+            if ex_w >= 0.0 and w <= ex_w + 1e-9:
+                continue
+            if w < _target_max_w.get(ck, -1.0) - 1e-9:
+                continue
+            if ck in _existing_unlocked:
+                for ex_s, ex_sw in _existing_unlocked[ck]:
+                    if ex_sw < w - 1e-9 and id(ex_s) not in _rm_ids:
+                        _segs_rm.append(ex_s)
+                        _rm_ids.add(id(ex_s))
+            _emitted_w[ck] = w
             _dedup_conns.append(s)
         _raw_conns = _dedup_conns
     return PlaneCleanupDelta(
@@ -1995,7 +2157,8 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float = 0.1
     v10 = board_uses_name_nets(content)
     if delta.segments_to_remove:
         content, _ = remove_segments_from_content(content, delta.segments_to_remove,
-                                                  n2n if v10 else None)
+                                                  n2n if v10 else None,
+                                                  match_width=True)
     if delta.vias_to_remove:
         from plane_io import _remove_vias_at_positions
         content, _ = _remove_vias_at_positions(
@@ -2221,7 +2384,7 @@ def _soft_joint_pairs_from_dangles(dangles):
     return pairs
 
 
-def _soft_joint_pairs(segs, vias, pads):
+def _soft_joint_pairs(segs, vias, pads, *, _pv_cache=None):
     """Canonical set of SOFT-JOINT pairs among ``segs``: same-layer degree-1
     free ends (not anchored on a same-net via/pad) whose round end caps overlap
     without the endpoints being coincident. Each pair is a frozenset of two
@@ -2241,11 +2404,29 @@ def _soft_joint_pairs(segs, vias, pads):
         return set()
     deg = defaultdict(int)
     seg_keys = []
+    _sk_app = seg_keys.append
+    _sk_memo = _pv_cache.setdefault('_sk_memo', {}) if _pv_cache is not None else None
     _round = round
     for s in segs:
         lyr = s.layer
         sx, sy = s.start_x, s.start_y
         ex, ey = s.end_x, s.end_y
+        if (_sk_memo is not None and type(sx) in (float, int) and type(sy) in (float, int) and type(ex) in (float, int) and type(ey) in (float, int) and sx == sx and sy == sy and ex == ex and ey == ey):
+            _rk = (lyr, sx, sy, ex, ey)
+            _hit = _sk_memo.get(_rk)
+            if _hit is not None:
+                ka, kb = _hit
+                deg[ka] += 1
+                deg[kb] += 1
+                _sk_app((s, lyr, ka, sx, sy, kb, ex, ey))
+                continue
+            ka = (lyr, (_round(sx, 3), _round(sy, 3)))
+            kb = (lyr, (_round(ex, 3), _round(ey, 3)))
+            _sk_memo[_rk] = (ka, kb)
+            deg[ka] += 1
+            deg[kb] += 1
+            _sk_app((s, lyr, ka, sx, sy, kb, ex, ey))
+            continue
         r_sx, r_sy = _round(sx, 3), _round(sy, 3)
         r_ex, r_ey = _round(ex, 3), _round(ey, 3)
         ka = (lyr, (r_sx, r_sy))
@@ -2255,7 +2436,7 @@ def _soft_joint_pairs(segs, vias, pads):
         # Only cache finite keys (NaN != NaN causes pass-2 key miss in baseline)
         _ka_ok = (r_sx == r_sx and r_sy == r_sy)
         _kb_ok = (r_ex == r_ex and r_ey == r_ey)
-        seg_keys.append((s, lyr, ka if _ka_ok else None, sx, sy, kb if _kb_ok else None, ex, ey))
+        _sk_app((s, lyr, ka if _ka_ok else None, sx, sy, kb if _kb_ok else None, ex, ey))
     deg1_by_layer = defaultdict(int)
     for (lyr, _pt), cnt in deg.items():
         if cnt == 1:
@@ -2267,74 +2448,120 @@ def _soft_joint_pairs(segs, vias, pads):
 
     # Pre-index vias and pads with exact copper bboxes + expanded layers so
     # anchored() avoids calling endpoint_reaches_pad / expand_pad_layers on
-    # distant or wrong-layer pads.
-    _vlist = list(vias or ())
-    _vmeta = [(v, v.x, v.y, (getattr(v, 'size', 0.6) or 0.6) * 0.5) for v in _vlist]
-    _pmeta = []
-    for p in (pads or ()):
-        if getattr(p, 'pad_type', '') == 'np_thru_hole':
-            continue
-        if pad_is_plated_through(p):
-            _pl = frozenset(active_layers)
-        else:
-            _pl = frozenset(_sjp_expand_pl(list(getattr(p, 'layers', None) or ()), active_layers))
-        if not _pl:
-            continue
-        _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(p)
-        _pmeta.append((p, _bx0, _by0, _bx1, _by1, _pl))
+    # distant or wrong-layer pads. When a caller passes a per-net `_pv_cache`
+    # dict over immutable (vias, pads), reuse both the spatial index and exact
+    # `(x, y, layer, width) -> anchored` memo across trials.
+    _acell = 2.0
+    _pvc_key = None
+    _anc_memo = None
+    if _pv_cache is not None:
+        _pvc_key = (id(vias), len(vias) if vias is not None else 0,
+                    id(pads), len(pads) if pads is not None else 0,
+                    tuple(sorted(active_layers)))
+        _pvc_ent = _pv_cache.get(_pvc_key)
+    else:
+        _pvc_ent = None
+    if _pvc_ent is not None:
+        _vmeta, _pmeta, _use_ap_grid, _vgrid, _pgrid, _vmax_r, _anc_memo = _pvc_ent
+    else:
+        _vlist = list(vias or ())
+        _vmeta = [(v, v.x, v.y, (getattr(v, 'size', 0.6) or 0.6) * 0.5) for v in _vlist]
+        _pmeta = []
+        _pl_memo_sjp = {}
+        _al_fs = frozenset(active_layers)
+        for p in (pads or ()):
+            if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                continue
+            if pad_is_plated_through(p):
+                _pl = _al_fs
+            else:
+                _pk = tuple(getattr(p, 'layers', None) or ())
+                _pl = _pl_memo_sjp.get(_pk)
+                if _pl is None:
+                    _pl = frozenset(_sjp_expand_pl(list(_pk), active_layers))
+                    _pl_memo_sjp[_pk] = _pl
+            if not _pl:
+                continue
+            _bx0, _by0, _bx1, _by1 = _pad_copper_bbox(p)
+            _pmeta.append((p, _bx0, _by0, _bx1, _by1, _pl))
 
-    _use_ap_grid = (len(_vmeta) + len(_pmeta)) > 16
-    if _use_ap_grid:
-        _acell = 2.0
-        _vgrid = defaultdict(list)
+        _use_ap_grid = (len(_vmeta) + len(_pmeta)) > 16
+        _vgrid = None
+        _pgrid = None
         _vmax_r = 0.0
-        for _ve in _vmeta:
-            if _ve[3] > _vmax_r:
-                _vmax_r = _ve[3]
-            _vgrid[(int(_ve[1] // _acell), int(_ve[2] // _acell))].append(_ve)
-        _pgrid = defaultdict(list)
-        for _pe in _pmeta:
-            _gx0, _gx1 = int(_pe[1] // _acell), int(_pe[3] // _acell)
-            _gy0, _gy1 = int(_pe[2] // _acell), int(_pe[4] // _acell)
-            for _gx in range(_gx0, _gx1 + 1):
-                for _gy in range(_gy0, _gy1 + 1):
-                    _pgrid[(_gx, _gy)].append(_pe)
+        if _use_ap_grid:
+            _vgrid = defaultdict(list)
+            for _ve in _vmeta:
+                if _ve[3] > _vmax_r:
+                    _vmax_r = _ve[3]
+                _vgrid[(int(_ve[1] // _acell), int(_ve[2] // _acell))].append(_ve)
+            _pgrid = defaultdict(list)
+            for _pe in _pmeta:
+                _gx0, _gx1 = int(_pe[1] // _acell), int(_pe[3] // _acell)
+                _gy0, _gy1 = int(_pe[2] // _acell), int(_pe[4] // _acell)
+                for _gx in range(_gx0, _gx1 + 1):
+                    for _gy in range(_gy0, _gy1 + 1):
+                        _pgrid[(_gx, _gy)].append(_pe)
+        if _pv_cache is not None and _pvc_key is not None:
+            _anc_memo = {}
+            _pv_cache[_pvc_key] = (_vmeta, _pmeta, _use_ap_grid, _vgrid, _pgrid, _vmax_r, _anc_memo)
 
     def anchored(x, y, layer, width):
+        if _anc_memo is not None:
+            _ak = (x, y, layer, width)
+            _av = _anc_memo.get(_ak)
+            if _av is not None:
+                return _av
         r = (width or 0.0) / 2.0
         _m = (r if r > _SJP_TOL else _SJP_TOL) + 1e-4
+        res = False
         if not _use_ap_grid:
             for v, vx, vy, vr in _vmeta:
                 _rv = vr + _m
                 if abs(x - vx) <= _rv and abs(y - vy) <= _rv:
                     if endpoint_reaches_via(x, y, r, v, (layer,)):
-                        return True
-            for p, bx0, by0, bx1, by1, pl in _pmeta:
-                if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
-                    if endpoint_reaches_pad(x, y, r, (layer,), p):
-                        return True
-            return False
-        if _vmeta:
-            mv = _vmax_r + _m
-            x0, x1 = int((x - mv) // _acell), int((x + mv) // _acell)
-            y0, y1 = int((y - mv) // _acell), int((y + mv) // _acell)
-            for gx in range(x0, x1 + 1):
-                for gy in range(y0, y1 + 1):
-                    for v, vx, vy, vr in _vgrid.get((gx, gy), ()):
-                        _rv = vr + _m
-                        if abs(x - vx) <= _rv and abs(y - vy) <= _rv:
-                            if endpoint_reaches_via(x, y, r, v, (layer,)):
-                                return True
-        if _pmeta:
-            x0, x1 = int((x - _m) // _acell), int((x + _m) // _acell)
-            y0, y1 = int((y - _m) // _acell), int((y + _m) // _acell)
-            for gx in range(x0, x1 + 1):
-                for gy in range(y0, y1 + 1):
-                    for p, bx0, by0, bx1, by1, pl in _pgrid.get((gx, gy), ()):
-                        if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
-                            if endpoint_reaches_pad(x, y, r, (layer,), p):
-                                return True
-        return False
+                        res = True
+                        break
+            if not res:
+                for p, bx0, by0, bx1, by1, pl in _pmeta:
+                    if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
+                        if endpoint_reaches_pad(x, y, r, (layer,), p):
+                            res = True
+                            break
+        else:
+            if _vmeta:
+                mv = _vmax_r + _m
+                x0, x1 = int((x - mv) // _acell), int((x + mv) // _acell)
+                y0, y1 = int((y - mv) // _acell), int((y + mv) // _acell)
+                for gx in range(x0, x1 + 1):
+                    if res:
+                        break
+                    for gy in range(y0, y1 + 1):
+                        if res:
+                            break
+                        for v, vx, vy, vr in _vgrid.get((gx, gy), ()):
+                            _rv = vr + _m
+                            if abs(x - vx) <= _rv and abs(y - vy) <= _rv:
+                                if endpoint_reaches_via(x, y, r, v, (layer,)):
+                                    res = True
+                                    break
+            if not res and _pmeta:
+                x0, x1 = int((x - _m) // _acell), int((x + _m) // _acell)
+                y0, y1 = int((y - _m) // _acell), int((y + _m) // _acell)
+                for gx in range(x0, x1 + 1):
+                    if res:
+                        break
+                    for gy in range(y0, y1 + 1):
+                        if res:
+                            break
+                        for p, bx0, by0, bx1, by1, pl in _pgrid.get((gx, gy), ()):
+                            if layer in pl and bx0 - _m <= x <= bx1 + _m and by0 - _m <= y <= by1 + _m:
+                                if endpoint_reaches_pad(x, y, r, (layer,), p):
+                                    res = True
+                                    break
+        if _anc_memo is not None:
+            _anc_memo[(x, y, layer, width)] = res
+        return res
 
     dangles = defaultdict(list)  # layer -> [(key, x, y, width, is_graphic, seg_id)]
     seen = set()
@@ -6981,7 +7208,8 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
         # prefer NECKING it to clear the graze (fixes the violation AND keeps
         # the coincident chain); only remove when even the fab floor cannot
         # clear. Baseline joints (pre-existing) never block a removal.
-        baseline_joints = _soft_joint_pairs(net_segs, net_vias, net_pads)
+        _pg_sjp_pv = {}
+        baseline_joints = _soft_joint_pairs(net_segs, net_vias, net_pads, _pv_cache=_pg_sjp_pv)
         # Geometric tie-break -- equal-length grazers fell back to board order.
         for s in sorted(grazing, key=lambda s: (
                 math.hypot(s.end_x - s.start_x, s.end_y - s.start_y), s.layer,
@@ -7009,7 +7237,7 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                     before_strict, analyze_conn_excluding(graph_strict, trial_excl)):
                 continue  # #322: coincidence-level connectivity would worsen
             kept_after = [x for i, x in enumerate(net_segs) if i not in trial_excl]
-            if _soft_joint_pairs(kept_after, net_vias, net_pads) - baseline_joints:
+            if _soft_joint_pairs(kept_after, net_vias, net_pads, _pv_cache=_pg_sjp_pv) - baseline_joints:
                 # Removal would open a soft joint: neck to clear instead.
                 from single_ended_routing import (_seg_foreign_pad_dist as _fpd,
                                                   _seg_foreign_via_dist as _fvd,

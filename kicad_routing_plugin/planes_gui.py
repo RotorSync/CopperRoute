@@ -2014,15 +2014,26 @@ class PlanesTab(wx.Panel):
 
             # Remove stripped segments/vias: match live board items by rounded
             # endpoint(s)+net, same key style as the ripped-copper strip loop.
-            rm_keys = set()
+            from collections import Counter as _GuiRmCounter
+            rm_uuids = set()
+            rm_counts = _GuiRmCounter()
             for s in delta.segments_to_remove:
-                rm_keys.add((round(s.start_x, 3), round(s.start_y, 3),
-                             round(s.end_x, 3), round(s.end_y, 3), s.net_id))
+                _su = getattr(s, 'uuid', None)
+                if _su:
+                    rm_uuids.add(str(_su))
+                _pa = (round(float(s.start_x), 6), round(float(s.start_y), 6))
+                _pb = (round(float(s.end_x), 6), round(float(s.end_y), 6))
+                _lo, _hi = (_pa, _pb) if _pa <= _pb else (_pb, _pa)
+                _lid = get_layer_id(str(s.layer))
+                rm_counts[(_lo, _hi, s.net_id, _lid, round(float(s.width), 4))] += 1
             via_keys = set()
             for v in delta.vias_to_remove:
                 via_keys.add((round(v.x, 3), round(v.y, 3), v.net_id))
+            _arc_t = getattr(pcbnew, 'PCB_ARC_T', None)
             removed = 0
             for item in list(board.GetTracks()):
+                if hasattr(item, 'IsLocked') and item.IsLocked():
+                    continue
                 if item.Type() == pcbnew.PCB_VIA_T:
                     k = (round(pcbnew.ToMM(item.GetPosition().x), 3),
                          round(pcbnew.ToMM(item.GetPosition().y), 3),
@@ -2031,14 +2042,29 @@ class PlanesTab(wx.Panel):
                         board.RemoveNative(item)
                         removed += 1
                     continue
-                a = (round(pcbnew.ToMM(item.GetStart().x), 3),
-                     round(pcbnew.ToMM(item.GetStart().y), 3),
-                     round(pcbnew.ToMM(item.GetEnd().x), 3),
-                     round(pcbnew.ToMM(item.GetEnd().y), 3),
-                     item.GetNetCode())
-                b = (a[2], a[3], a[0], a[1], a[4])  # endpoints reversed
-                if a in rm_keys or b in rm_keys:
+                if _arc_t is not None and item.Type() == _arc_t:
+                    continue
+                _iu = None
+                try:
+                    if hasattr(item, 'm_Uuid') and hasattr(item.m_Uuid, 'AsString'):
+                        _iu = str(item.m_Uuid.AsString())
+                except Exception:
+                    _iu = None
+                _pa = (round(pcbnew.ToMM(item.GetStart().x), 6),
+                       round(pcbnew.ToMM(item.GetStart().y), 6))
+                _pb = (round(pcbnew.ToMM(item.GetEnd().x), 6),
+                       round(pcbnew.ToMM(item.GetEnd().y), 6))
+                _lo, _hi = (_pa, _pb) if _pa <= _pb else (_pb, _pa)
+                _kw = (_lo, _hi, item.GetNetCode(), item.GetLayer(), round(pcbnew.ToMM(item.GetWidth()), 4))
+                if _iu and _iu in rm_uuids:
                     board.RemoveNative(item)
+                    rm_uuids.discard(_iu)
+                    if rm_counts.get(_kw, 0) > 0:
+                        rm_counts[_kw] -= 1
+                    removed += 1
+                elif rm_counts.get(_kw, 0) > 0:
+                    board.RemoveNative(item)
+                    rm_counts[_kw] -= 1
                     removed += 1
 
             # Add connector/replacement segments (snap connectors, micro-shift

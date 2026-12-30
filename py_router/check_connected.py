@@ -1103,7 +1103,7 @@ def _check_net_connectivity_rust(
 
     # Prepare vias (fast-path standard through Via without calling _via_cu;
     # Codex L4: keep getattr(via, 'size', 0.6) fallback for missing size attr).
-    _need_full_maps = bool(return_graph or zones)
+    _need_full_maps = bool(return_graph)
     via_repr_id = {} if _need_full_maps else None
     via_point_ids = {} if _need_full_maps else None
     vias_data = []
@@ -1273,7 +1273,7 @@ def _check_net_connectivity_rust(
         and _rust_fast_net_connectivity_roots is not None
     )
     emit_edges = bool(return_graph or ((zones or has_any_custom) and not use_roots_fast))
-    _need_full_maps_now = bool(emit_edges or use_roots_fast)
+    _need_full_maps_now = bool(emit_edges or has_any_custom)
     if _need_full_maps_now:
         if via_repr_id is None:
             via_repr_id = {v[5]: v[4] for v in vias_data}
@@ -1516,7 +1516,9 @@ def _check_net_connectivity_rust(
     if pad_pad_cands:
         for pi, pj in pad_pad_cands:
             if _pads_join(pads[pi], pads[pj], tolerance):
-                extra_edges.append((pad_repr_id[pi], pad_repr_id[pj]))
+                _rpi = pad_repr_id[pi] if pad_repr_id is not None else (base_pid + _c_pad_repr_rel[pi])
+                _rpj = pad_repr_id[pj] if pad_repr_id is not None else (base_pid + _c_pad_repr_rel[pj])
+                extra_edges.append((_rpi, _rpj))
 
     if custom_pad_via_cands:
         for pidx, vidx, m in custom_pad_via_cands:
@@ -1546,10 +1548,10 @@ def _check_net_connectivity_rust(
         zone_layers_needed = {z.layer for z in zones}
         pts_by_layer = {zl: [] for zl in zone_layers_needed}
         for seg_idx, seg in enumerate(segments):
-            if getattr(seg, 'graphic', False):
-                continue
             lst = pts_by_layer.get(seg.layer)
             if lst is not None:
+                if getattr(seg, 'graphic', False):
+                    continue
                 sid = seg_idx * 2
                 _sw_z = max_seg_width if (max_seg_width is not None and max_seg_width < seg.width) else seg.width
                 lst.append((seg.start_x, seg.start_y, sid, _sw_z))
@@ -1674,7 +1676,7 @@ def _check_net_connectivity_rust(
               'complete_edges': True}
              if return_graph else None)
 
-    if not pad_ids:
+    if _rel_pid == 0:
         return {
             'connected': True,
             'num_components': 0,
@@ -1691,17 +1693,57 @@ def _check_net_connectivity_rust(
             root_by_pidx[pidx] = r
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
     elif use_roots_fast and point_roots_arr is not None:
-        # Wave 40D: Merge only distinct Rust component roots touched by extra_edges.
+        # Wave 40D + Wave 73: Merge only distinct Rust component roots touched by extra_edges
+        # using an inline dict with path-halving (zero UnionFind method overhead).
         _pr_list = point_roots_arr.tolist()
-        uf2 = UnionFind()
+        _par = {}
+        _rk = {}
+        _par_get = _par.get
+        _rk_get = _rk.get
         for a, b in extra_edges:
             ra = _pr_list[a]
             rb = _pr_list[b]
+            if ra == rb:
+                continue
+            p = _par_get(ra)
+            while p is not None and p != ra:
+                gp = _par_get(p)
+                if gp is not None:
+                    _par[ra] = gp
+                    ra = gp
+                else:
+                    ra = p
+                p = _par_get(ra)
+            p = _par_get(rb)
+            while p is not None and p != rb:
+                gp = _par_get(p)
+                if gp is not None:
+                    _par[rb] = gp
+                    rb = gp
+                else:
+                    rb = p
+                p = _par_get(rb)
             if ra != rb:
-                uf2.union(ra, rb)
+                rka = _rk_get(ra, 0)
+                rkb = _rk_get(rb, 0)
+                if rka < rkb:
+                    ra, rb = rb, ra
+                    rka, rkb = rkb, rka
+                _par[rb] = ra
+                if rka == rkb:
+                    _rk[ra] = rka + 1
         root_by_pidx = {}
-        for pidx, r in zip(_c_pad_pidxs, rust_pad_roots):
-            root_by_pidx[pidx] = uf2.find(r)
+        if _par:
+            for pidx, r in zip(_c_pad_pidxs, rust_pad_roots):
+                rr = r
+                p = _par_get(rr)
+                while p is not None and p != rr:
+                    rr = p
+                    p = _par_get(rr)
+                root_by_pidx[pidx] = rr
+        else:
+            for pidx, r in zip(_c_pad_pidxs, rust_pad_roots):
+                root_by_pidx[pidx] = r
         pad_roots = [root_by_pidx[pidx] for pidx in pad_id_to_pidx]
     else:
         # Replay extra_edges via Rust component_labels (or Python UF fallback)
@@ -1825,20 +1867,27 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
         uf.union(a, b)
         edges.append((a, b))
 
-    # Detect all copper layers from segments, vias, and pads
+    # Detect all copper layers from segments, vias, and pads (single pass, skip
+    # repeated .endswith('.Cu') once a layer string is already in copper_layer_set).
     copper_layer_set = set()
+    _has_non_cu_seg = False
     for seg in segments:
-        if seg.layer.endswith('.Cu'):
-            copper_layer_set.add(seg.layer)
+        _sl = seg.layer
+        if _sl not in copper_layer_set:
+            if _sl.endswith('.Cu'):
+                copper_layer_set.add(_sl)
+            elif not getattr(seg, 'graphic', False):
+                _has_non_cu_seg = True
     for via in vias:
-        if via.layers:
-            for layer in via.layers:
-                if layer.endswith('.Cu'):
+        _vls = via.layers
+        if _vls:
+            for layer in _vls:
+                if layer not in copper_layer_set and layer.endswith('.Cu'):
                     copper_layer_set.add(layer)
     for pad in pads:
         for layer in pad.layers:
             # Skip wildcards like "*.Cu" - they don't represent actual layers
-            if layer.endswith('.Cu') and not layer.startswith('*'):
+            if layer not in copper_layer_set and layer.endswith('.Cu') and not layer.startswith('*'):
                 copper_layer_set.add(layer)
     # A zone layer is cross-checked against the board's OWN copper layers, not
     # merely tested for a '.Cu' suffix (#run11). route_planes once accepted a
@@ -1889,8 +1938,7 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     if (_rust_fast_net_connectivity is not None
             and not verbose
             and len(all_copper_layers) <= 64
-            and not any((not getattr(s, 'graphic', False)) and s.layer not in copper_layer_set
-                        for s in segments)
+            and not _has_non_cu_seg
             and os.environ.get('KICAD_RUST_CONNECTIVITY', '1') != '0'):
         return _check_net_connectivity_rust(
             net_id, segments, vias, pads, zones, all_copper_layers,
