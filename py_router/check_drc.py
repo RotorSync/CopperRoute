@@ -754,8 +754,18 @@ def _point_in_poly(x: float, y: float, poly) -> bool:
     return inside
 
 
+try:
+    from grid_router import point_to_polys_distance_rs as _point_to_polys_distance_rs
+except ImportError:
+    _point_to_polys_distance_rs = None
+
+
 def _point_to_polys_distance(x: float, y: float, polys) -> float:
     """Min distance from a point to any of the polygons (0 if inside one)."""
+    if _point_to_polys_distance_rs is not None:
+        _d_rs = _point_to_polys_distance_rs(x, y, polys)
+        if _d_rs is not None:
+            return _d_rs
     best_sq = float('inf')
     for poly in polys:
         n = len(poly)

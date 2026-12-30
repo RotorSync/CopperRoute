@@ -299,6 +299,12 @@ def segments_intersect_2d(seg1_start: Tuple[float, float], seg1_end: Tuple[float
     return False
 
 
+try:
+    from grid_router import segment_to_segment_distance_rs as _segment_to_segment_distance_rs
+except ImportError:
+    _segment_to_segment_distance_rs = None
+
+
 def segment_to_segment_distance(seg1_x1: float, seg1_y1: float, seg1_x2: float, seg1_y2: float,
                                  seg2_x1: float, seg2_y1: float, seg2_x2: float, seg2_y2: float) -> float:
     """
@@ -307,6 +313,13 @@ def segment_to_segment_distance(seg1_x1: float, seg1_y1: float, seg1_x2: float, 
     First checks if segments intersect (distance 0), then checks all
     endpoint-to-segment distances and returns the minimum.
     """
+    if _segment_to_segment_distance_rs is not None:
+        _d_rs = _segment_to_segment_distance_rs(
+            seg1_x1, seg1_y1, seg1_x2, seg1_y2,
+            seg2_x1, seg2_y1, seg2_x2, seg2_y2,
+        )
+        if _d_rs is not None:
+            return _d_rs
     # Always run exact inlined CCW intersection test (no bbox skip, preserving
     # FP-cancellation parity with segments_intersect).
     if ((((seg2_y2 - seg1_y1) * (seg2_x1 - seg1_x1) > (seg2_y1 - seg1_y1) * (seg2_x2 - seg1_x1)) !=
@@ -381,6 +394,21 @@ def segment_to_segment_distance(seg1_x1: float, seg1_y1: float, seg1_x2: float, 
             best_sq = d_sq
 
     return _sqrt(best_sq)
+
+
+def _segment_to_segment_distance_py(seg1_x1: float, seg1_y1: float, seg1_x2: float, seg1_y2: float,
+                                    seg2_x1: float, seg2_y1: float, seg2_x2: float, seg2_y2: float) -> float:
+    """Pure-Python reference path for segment_to_segment_distance (used by parity tests)."""
+    global _segment_to_segment_distance_rs
+    _saved = _segment_to_segment_distance_rs
+    _segment_to_segment_distance_rs = None
+    try:
+        return segment_to_segment_distance(
+            seg1_x1, seg1_y1, seg1_x2, seg1_y2,
+            seg2_x1, seg2_y1, seg2_x2, seg2_y2,
+        )
+    finally:
+        _segment_to_segment_distance_rs = _saved
 
 
 def segment_to_segment_distance_seg(seg1: "Segment", seg2: "Segment") -> float:

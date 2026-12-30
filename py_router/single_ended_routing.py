@@ -112,6 +112,15 @@ except ImportError:
     _seg_foreign_seg_min_dist_pair = None
     _seg_foreign_pad_min_dist = None
 
+try:
+    from grid_router import (
+        seg_foreign_via_min_dist as _seg_foreign_via_min_dist,
+        seg_foreign_hole_min_dist as _seg_foreign_hole_min_dist,
+    )
+except ImportError:
+    _seg_foreign_via_min_dist = None
+    _seg_foreign_hole_min_dist = None
+
 def _unblock_debug() -> bool:
     """KICAD_UNBLOCK_DEBUG, from the read-once env_knobs cache.
 
@@ -1087,7 +1096,7 @@ def _foreign_via_arrays(pcb_data):
     the via count OR tail via changes (count alone goes stale across rip-reroute,
     #339)."""
     vt = pcb_data.vias[-1] if pcb_data.vias else None
-    sig = (len(pcb_data.vias), (vt.x, vt.y, vt.net_id) if vt is not None else None)
+    sig = (len(pcb_data.vias), (vt.x, vt.y, vt.net_id, getattr(vt, 'size', 0)) if vt is not None else None, getattr(pcb_data, '_copper_epoch', 0))
     cache = getattr(pcb_data, '_foreign_via_arr_cache', None)
     if cache is None or cache[0] != sig:
         nids, cx, cy, rad = [], [], [], []
@@ -1113,6 +1122,16 @@ def _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     if cx.size == 0:
         return 1e9
     R = window
+    if _seg_foreign_via_min_dist is not None:
+        d_rs = _seg_foreign_via_min_dist(
+            x1, y1, x2, y2,
+            net_id, R,
+            nids, cx, cy, rad,
+            base_clearance,
+            net_clearances if net_clearances else None,
+        )
+        if d_rs is not None:
+            return d_rs
     mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
     near = ((np.abs(cx - mx) <= R + abs(x2 - x1) / 2.0 + rad) &
             (np.abs(cy - my) <= R + abs(y2 - y1) / 2.0 + rad) & (nids != net_id))
@@ -1171,7 +1190,7 @@ def _foreign_hole_capsules(pcb_data):
     the 0.0 that every other corpus NPTH pad carries."""
     from check_drc import _pad_has_no_copper
     from kicad_parser import pad_drill_capsule
-    sig = sum(len(p) for p in pcb_data.pads_by_net.values())
+    sig = (sum(len(p) for p in pcb_data.pads_by_net.values()), getattr(pcb_data, '_copper_epoch', 0))
     cache = getattr(pcb_data, '_foreign_hole_cap_cache', None)
     if cache is None or cache[0] != sig:
         nid, ax, ay, bx, by, r, lc = [], [], [], [], [], [], []
@@ -1218,6 +1237,15 @@ def _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
     if nid.size == 0:
         return 1e9
     R = window
+    if _seg_foreign_hole_min_dist is not None:
+        d_rs = _seg_foreign_hole_min_dist(
+            x1, y1, x2, y2,
+            net_id, R,
+            nid, hax, hay, hbx, hby, hr, hlc,
+            base_clearance,
+        )
+        if d_rs is not None:
+            return d_rs
     hminx = np.minimum(hax, hbx) - hr; hmaxx = np.maximum(hax, hbx) + hr
     hminy = np.minimum(hay, hby) - hr; hmaxy = np.maximum(hay, hby) + hr
     near = ((hmaxx >= min(x1, x2) - R) & (hminx <= max(x1, x2) + R) &
