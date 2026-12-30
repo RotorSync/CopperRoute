@@ -1705,6 +1705,9 @@ class _IncrementalRescueTemplate:
             vsig = (v.net_id, v.x, v.y, v.size, v.drill, tuple(v.layers) if getattr(v, 'layers', None) else None)
             via_map[id(v)] = (v, vsig)
             vias_by_net.setdefault(v.net_id, []).append(v)
+        if len(seg_map) != len(parent_pcb.segments) or len(via_map) != len(parent_pcb.vias):
+            self.invalidated = True
+            return
         self.seg_map = seg_map
         self.via_map = via_map
         self.segs_by_net = segs_by_net
@@ -1736,10 +1739,18 @@ class _IncrementalRescueTemplate:
                 touched_seg_nets.add(prev[1][0])
                 touched_seg_nets.add(sg.net_id)
             new_seg_map[sid] = (sg, sig)
+        if len(new_seg_map) != len(parent_pcb.segments):
+            self.invalidated = True
+            return False
         removed_segs = []
         for sid, (old_sg, old_sig) in old_seg_map.items():
             cur = new_seg_map.get(sid)
             if cur is None:
+                live_sig = (old_sg.net_id, old_sg.start_x, old_sg.start_y,
+                            old_sg.end_x, old_sg.end_y, old_sg.width, old_sg.layer)
+                if live_sig != old_sig:
+                    self.invalidated = True
+                    return False
                 removed_segs.append(old_sg)
                 touched_seg_nets.add(old_sig[0])
             elif cur[1] != old_sig:
@@ -1762,9 +1773,17 @@ class _IncrementalRescueTemplate:
                 self.invalidated = True
                 return False
             new_via_map[vid] = (v, vsig)
+        if len(new_via_map) != len(parent_pcb.vias):
+            self.invalidated = True
+            return False
         removed_vias = []
         for vid, (old_v, old_vsig) in old_via_map.items():
             if vid not in new_via_map:
+                live_vsig = (old_v.net_id, old_v.x, old_v.y, old_v.size, old_v.drill,
+                             tuple(old_v.layers) if getattr(old_v, 'layers', None) else None)
+                if live_vsig != old_vsig:
+                    self.invalidated = True
+                    return False
                 removed_vias.append(old_v)
                 touched_via_nets.add(old_vsig[0])
 
@@ -1959,6 +1978,10 @@ class _IncrementalRescueTemplate:
                     else:
                         obs.remove_blocked_vias_rung_batch(_r, arr)
 
+        if self.active_rungs and hasattr(obs, 'normalize_via_rung_counts'):
+            for _r, _ in self.active_rungs:
+                obs.normalize_via_rung_counts(_r)
+
         return obs
 
 
@@ -1971,12 +1994,17 @@ def build_incremental_rescue_window_map(
 ) -> Optional[GridObstacleMap]:
     """Serve a local rescue window from an incrementally maintained full-board
     Rust GridObstacleMap template on `parent_pcb`, or return None to fall back."""
+    _cfg_rules = getattr(config, 'rules', None)
     if (excluded_nid == 0
             or os.environ.get('KICAD_RESCUE_INC_TEMPLATE', '1') == '0'
+            or not getattr(window_board, '_skip_rect_edge_band', False)
             or not hasattr(GridObstacleMap, 'clone_window')
             or not hasattr(GridObstacleMap, 'unstamp_segments_direct')
             or not hasattr(GridObstacleMap, 'unstamp_vias_direct')
             or getattr(config, 'pour_barriers', None)
+            or (_cfg_rules is not None
+                and hasattr(_cfg_rules, 'has_custom_hole_clearance_rules')
+                and _cfg_rules.has_custom_hole_clearance_rules())
             or not _pcb_static_rescue_eligible(parent_pcb)):
         return None
 
@@ -3425,6 +3453,64 @@ def polygon_pad_track_mask(poly, coord: GridCoord, margin: float, corner_buffer:
     if more.size:
         mask[more] = True
     return gx_lo, gy_lo, nx, mask
+
+
+_POLY_PAD_CELLS_CACHE: "OrderedDict[tuple, Optional[tuple]]" = OrderedDict()
+_POLY_PAD_CELLS_CAP = 4096
+_POLY_PAD_CELLS_BYTES = 0
+_POLY_PAD_CELLS_BYTE_CAP = 16 * 1024 * 1024
+
+
+def _poly_pad_cells_cached(poly, coord: GridCoord, margin: float,
+                           corner_buffer: Optional[float]):
+    """Cached ``(gxs, gys, pts_nx2)`` int32 read-only arrays for a custom pad
+    polygon (``corner_buffer is None`` => via pass; otherwise track pass),
+    or ``None`` when the raster/mask is empty."""
+    global _POLY_PAD_CELLS_BYTES
+    if len(poly) < 3:
+        return None
+    poly_bytes = np.asarray(poly, dtype=np.float64).tobytes()
+    key = (poly_bytes, coord.grid_step, margin, corner_buffer)
+    if key in _POLY_PAD_CELLS_CACHE:
+        _POLY_PAD_CELLS_CACHE.move_to_end(key)
+        return _POLY_PAD_CELLS_CACHE[key]
+    if corner_buffer is None:
+        gx_lo, gy_lo, nx, _ny, inside, edist = _rasterize_polygon_box(poly, coord, margin)
+        if inside is None:
+            res = None
+        else:
+            mask = inside | (edist <= margin - GRID_TIE_EPS)
+            res = (gx_lo, gy_lo, nx, mask) if mask.any() else None
+    else:
+        _raster = polygon_pad_track_mask(poly, coord, margin, corner_buffer)
+        if _raster is None or not _raster[3].any():
+            res = None
+        else:
+            res = _raster
+    if res is not None:
+        gx_lo, gy_lo, nx, mask = res
+        gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)
+        pts = np.ascontiguousarray(np.column_stack([gxs, gys]), dtype=np.int32)
+        gxs.setflags(write=False)
+        gys.setflags(write=False)
+        pts.setflags(write=False)
+        val = (gxs, gys, pts)
+        entry_bytes = len(poly_bytes) + int(gxs.nbytes) + int(gys.nbytes) + int(pts.nbytes)
+    else:
+        val = None
+        entry_bytes = len(poly_bytes)
+    if entry_bytes <= _POLY_PAD_CELLS_BYTE_CAP:
+        _POLY_PAD_CELLS_CACHE[key] = val
+        _POLY_PAD_CELLS_BYTES += entry_bytes
+        while (len(_POLY_PAD_CELLS_CACHE) > _POLY_PAD_CELLS_CAP
+               or _POLY_PAD_CELLS_BYTES > _POLY_PAD_CELLS_BYTE_CAP):
+            old_k, old_v = _POLY_PAD_CELLS_CACHE.popitem(last=False)
+            old_b = len(old_k[0]) + (
+                int(old_v[0].nbytes) + int(old_v[1].nbytes) + int(old_v[2].nbytes)
+                if old_v is not None else 0
+            )
+            _POLY_PAD_CELLS_BYTES -= old_b
+    return val
 
 
 def _rasterize_polygon(poly_points, coord: GridCoord, margin: float, clip_bounds=None):
@@ -6998,15 +7084,24 @@ def _flush_cell_sink(obstacles, sink):
         and hasattr(obstacles, 'add_blocked_cells_layer_batch')
     )
     for layer_idx, arrs in sorted(sink.items()):
-        cells = np.concatenate(arrs) if len(arrs) > 1 else arrs[0]
-        if use_layer_fast:
-            obstacles.add_blocked_cells_layer_batch(
-                np.ascontiguousarray(cells, dtype=np.int32), layer_idx)
-        else:
-            rows = np.empty((len(cells), 3), dtype=np.int32)
-            rows[:, :2] = cells
-            rows[:, 2] = layer_idx
-            obstacles.add_blocked_cells_batch(np.ascontiguousarray(rows))
+        spans = [a for a in arrs if len(a) and a.ndim == 2 and a.shape[1] == 3]
+        pts = [a for a in arrs if len(a) and a.ndim == 2 and a.shape[1] == 2]
+        if spans:
+            sp = np.concatenate(spans) if len(spans) > 1 else spans[0]
+            rows4 = np.empty((len(sp), 4), dtype=np.int32)
+            rows4[:, :3] = sp
+            rows4[:, 3] = layer_idx
+            obstacles.add_blocked_cell_spans_batch(np.ascontiguousarray(rows4))
+        if pts:
+            cells = np.concatenate(pts) if len(pts) > 1 else pts[0]
+            if use_layer_fast:
+                obstacles.add_blocked_cells_layer_batch(
+                    np.ascontiguousarray(cells, dtype=np.int32), layer_idx)
+            else:
+                rows = np.empty((len(cells), 3), dtype=np.int32)
+                rows[:, :2] = cells
+                rows[:, 2] = layer_idx
+                obstacles.add_blocked_cells_batch(np.ascontiguousarray(rows))
     sink.clear()
 
 
@@ -7608,19 +7703,11 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
             config, _via_clr(expanded_layers), extra_clearance)
 
         def _emit(poly, m, via_pass, layer_idxs=None):
-            if via_pass:
-                gx_lo, gy_lo, nx, ny, inside, edist = _rasterize_polygon_box(poly, coord, m)
-                if inside is None:
-                    return
-                mask = inside | (edist <= m - GRID_TIE_EPS)
-            else:
-                _raster = polygon_pad_track_mask(poly, coord, m, poly_corner_buffer)
-                if _raster is None:
-                    return
-                gx_lo, gy_lo, nx, mask = _raster
-            if not mask.any():
+            cached = _poly_pad_cells_cached(
+                poly, coord, m, None if via_pass else poly_corner_buffer)
+            if cached is None:
                 return
-            gxs, gys = _box_masked_cells(gx_lo, gy_lo, nx, mask)
+            gxs, gys, pts = cached
             if skip_cell is not None:
                 keep = np.fromiter(
                     (not skip_cell(int(gxs[i]), int(gys[i])) for i in range(gxs.size)),
@@ -7628,16 +7715,21 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
                 gxs = gxs[keep]; gys = gys[keep]
                 if gxs.size == 0:
                     return
+                pts = np.ascontiguousarray(np.column_stack([gxs, gys]), dtype=np.int32)
             if via_pass:
-                _batch_vias(obstacles, np.column_stack([gxs, gys]), blocked_vias)
+                _batch_vias(obstacles, pts, blocked_vias, sink=via_sink)
             else:
-                _block_cells_sel(obstacles, gxs, gys, layer_idxs)
+                if cell_sink is not None:
+                    for li in layer_idxs:
+                        cell_sink.setdefault(li, []).append(pts)
+                else:
+                    _block_cells_sel(obstacles, gxs, gys, layer_idxs)
                 if blocked_cells is not None:
                     for li in layer_idxs:
                         if li < len(blocked_cells):
                             blocked_cells[li].update(zip(gxs.tolist(), gys.tolist()))
 
-        if not isinstance(obstacles, _RungViaSink):   # #1226
+        if not (isinstance(obstacles, (_RungViaSink, _RungPassStampProxy)) and blocked_cells is None):   # #1226
             # Group copper layers by (resolved clearance, layer-specific polygons)
             # so single-spec pads share one rasterization while multilayer
             # trapezoid padstacks stamp each layer's own outline only on that layer.
@@ -7684,7 +7776,7 @@ def _add_pad_obstacle(obstacles: GridObstacleMap, pad, coord: GridCoord,
     # exact cell set of iter_pad_blocked_cells (verified bit-identical). The
     # rare skip_cell path (per-cell Python predicate, used for connector
     # exemptions) filters the array with the same predicate.
-    for g_clr, g_idxs in (() if isinstance(obstacles, _RungViaSink)   # #1226: vias only
+    for g_clr, g_idxs in (() if (isinstance(obstacles, (_RungViaSink, _RungPassStampProxy)) and blocked_cells is None)   # #1226: vias only
                           else _clr_groups(expanded_layers).items()):
         cells = _pad_blocked_cells_cached(
             gx, gy, half_width, half_height,
