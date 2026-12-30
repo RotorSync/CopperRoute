@@ -498,6 +498,42 @@ def _pair_or_obs_clr(config: GridRouteConfig, exclude_net_id: Optional[int],
     )
 
 
+def _pob_pad_cache_enabled() -> bool:
+    import os as _os
+    return str(_os.environ.get('KICAD_POB_PAD_CACHE', '1')).strip().lower() not in (
+        '0', 'false', 'off', 'no',
+    )
+
+
+def _get_pob_pad_geom_cache(pcb_data, grid_step: float):
+    """Per-grid-step static pad geometry cache stored on `pcb_data`.
+
+    Returns None when disabled via `KICAD_POB_PAD_CACHE=0`.
+    Each entry is keyed by `id(pad)` and validated against ALL live geometry
+    fields (px, py, sx, sy, shape, rect_rotation, local_clearance,
+    roundrect_rratio, layers), while pads with non-empty `polygons` always
+    bypass the cache (Wave 53).
+    """
+    if not _pob_pad_cache_enabled():
+        return None
+    store = pcb_data.__dict__.get('_pob_pad_geom_cache')
+    if not isinstance(store, dict):
+        store = {}
+        try:
+            pcb_data._pob_pad_geom_cache = store
+        except Exception:
+            return None
+    gcache = store.get(grid_step)
+    if gcache is None:
+        if len(store) >= 8:
+            store.clear()
+        gcache = {}
+        store[grid_step] = gcache
+    elif len(gcache) >= 16384:
+        gcache.clear()
+    return gcache
+
+
 def build_via_obstacle_map(
     pcb_data: PCBData,
     config: GridRouteConfig,
@@ -712,6 +748,8 @@ def build_via_obstacle_map(
         _v_half_p = config.via_size / 2
         _half_gs = _gstep / 2
         _round = round
+        _gcache = _get_pob_pad_geom_cache(pcb_data, _gstep)
+        _gcache_get = _gcache.get if _gcache is not None else None
         for net_id, pads in pcb_data.pads_by_net.items():
             is_target_net = (net_id == exclude_net_id)
             if is_target_net and same_net_pad_clearance < 0:
@@ -726,48 +764,126 @@ def build_via_obstacle_map(
             _net_stack_clr = _plain_clr if _is_plain_cfg else None
             for pad in pads:
                 pad_count += 1
-                clr = _base_net_clr
-                if pad_clearance is None:
-                    if not _is_plain_cfg:
-                        _pl_raw = pad.layers or ()
-                        if _has_lc or _has_pw:
-                            _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
-                            if "*.Cu" in _pl_raw or not _pls:
+                _lclr_p = getattr(pad, 'local_clearance', 0.0)
+                _pl_raw = pad.layers or ()
+                _has_polys = bool(getattr(pad, "polygons", None))
+                if _has_polys:
+                    clr = _base_net_clr
+                    if pad_clearance is None:
+                        if not _is_plain_cfg:
+                            if _has_lc or _has_pw:
+                                _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
+                                if "*.Cu" in _pl_raw or not _pls:
+                                    if _net_stack_clr is None:
+                                        _net_stack_clr = _cached_stack_clr(net_id)
+                                    clr = _net_stack_clr
+                                else:
+                                    clr = max(_cached_layer_clr(net_id, l) for l in _pls)
+                            elif "*.Cu" in _pl_raw or not any(l.endswith(".Cu") for l in _pl_raw):
                                 if _net_stack_clr is None:
                                     _net_stack_clr = _cached_stack_clr(net_id)
                                 clr = _net_stack_clr
-                            else:
-                                clr = max(_cached_layer_clr(net_id, l) for l in _pls)
-                        elif "*.Cu" in _pl_raw or not any(l.endswith(".Cu") for l in _pl_raw):
-                            if _net_stack_clr is None:
-                                _net_stack_clr = _cached_stack_clr(net_id)
-                            clr = _net_stack_clr
-                    if getattr(pad, 'local_clearance', 0.0):
-                        clr = config.pad_override_clearance(clr, pad)
-                margin = _v_half_p + clr + _half_gs
-                if getattr(pad, "polygons", None):
+                        if _lclr_p:
+                            clr = config.pad_override_clearance(clr, pad)
+                    margin = _v_half_p + clr + _half_gs
                     _block_custom_pad_polys(obstacles, pad, coord, margin, via_mode=True)
                     continue
+
                 px = pad.global_x
                 py = pad.global_y
-                gx = _round(px * _inv_gs)
-                gy = _round(py * _inv_gs)
                 sx = pad.size_x
                 sy = pad.size_y
-                hw = sx * 0.5
-                hh = sy * 0.5
                 sh = pad.shape
-                if sh == "circle" or sh == "oval":
-                    cr = hw if hw < hh else hh
-                elif sh == "roundrect":
-                    cr = (pad.roundrect_rratio or 0.0) * (sx if sx < sy else sy)
+                _rot_p = pad.rect_rotation or 0.0
+                _rr_p = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) if sh == "roundrect" else 0.0
+                _pid = id(pad)
+                _ent = _gcache_get(_pid) if _gcache_get is not None else None
+                if (_ent is not None
+                        and _ent[0] == px and _ent[1] == py
+                        and _ent[2] == sx and _ent[3] == sy
+                        and _ent[4] == sh and _ent[5] == _rot_p
+                        and _ent[6] == _lclr_p and _ent[7] == _rr_p
+                        and _ent[8] == _pl_raw):
+                    gx, gy, hw, hh, cr, _ox, _oy, _all_cu, _fb_cu, _via_cu, _rt_cu = (
+                        _ent[9], _ent[10], _ent[11], _ent[12], _ent[13], _ent[14], _ent[15],
+                        _ent[16], _ent[17], _ent[18], _ent[19]
+                    )
                 else:
-                    cr = 0.0
-                _rp_append((
-                    gx, gy, hw, hh, margin, cr,
-                    _round(px - gx * _gstep, 9), _round(py - gy * _gstep, 9),
-                    (pad.rect_rotation or 0.0),
-                ))
+                    gx = _round(px * _inv_gs)
+                    gy = _round(py * _inv_gs)
+                    hw = sx * 0.5
+                    hh = sy * 0.5
+                    if sh == "circle" or sh == "oval":
+                        cr = hw if hw < hh else hh
+                    elif sh == "roundrect":
+                        cr = _rr_p * (sx if sx < sy else sy)
+                    else:
+                        cr = 0.0
+                    _ox = _round(px - gx * _gstep, 9)
+                    _oy = _round(py - gy * _gstep, 9)
+                    _all_cu = False
+                    _fb_cu = False
+                    _via_list = []
+                    _rt_list = []
+                    _non_str = False
+                    if type(_pl_raw) is list or type(_pl_raw) is tuple:
+                        for _ly in _pl_raw:
+                            if type(_ly) is not str:
+                                _non_str = True
+                                break
+                            if _ly == "*.Cu":
+                                _all_cu = True
+                            elif _ly == "F&B.Cu":
+                                _fb_cu = True
+                                _via_list.append(_ly)
+                            elif _ly == "F&B":
+                                _fb_cu = True
+                            elif _ly.endswith(".Cu"):
+                                _via_list.append(_ly)
+                                _rt_list.append(_ly)
+                    else:
+                        _non_str = True
+                    _via_cu = None if _non_str else tuple(_via_list)
+                    _rt_cu = None if _non_str else tuple(_rt_list)
+                    if _gcache is not None:
+                        _gcache[_pid] = (
+                            px, py, sx, sy, sh, _rot_p, _lclr_p, _rr_p,
+                            list(_pl_raw) if type(_pl_raw) is list else _pl_raw,
+                            gx, gy, hw, hh, cr, _ox, _oy,
+                            _all_cu, _fb_cu, _via_cu, _rt_cu,
+                        )
+                clr = _base_net_clr
+                if pad_clearance is None:
+                    if not _is_plain_cfg:
+                        if _via_cu is None:
+                            if _has_lc or _has_pw:
+                                _pls = [l for l in _pl_raw if l.endswith(".Cu") and l != "*.Cu"]
+                                if "*.Cu" in _pl_raw or not _pls:
+                                    if _net_stack_clr is None:
+                                        _net_stack_clr = _cached_stack_clr(net_id)
+                                    clr = _net_stack_clr
+                                else:
+                                    clr = max(_cached_layer_clr(net_id, l) for l in _pls)
+                            elif "*.Cu" in _pl_raw or not any(l.endswith(".Cu") for l in _pl_raw):
+                                if _net_stack_clr is None:
+                                    _net_stack_clr = _cached_stack_clr(net_id)
+                                clr = _net_stack_clr
+                        else:
+                            if _has_lc or _has_pw:
+                                if _all_cu or not _via_cu:
+                                    if _net_stack_clr is None:
+                                        _net_stack_clr = _cached_stack_clr(net_id)
+                                    clr = _net_stack_clr
+                                else:
+                                    clr = max(_cached_layer_clr(net_id, l) for l in _via_cu)
+                            elif _all_cu or not _via_cu:
+                                if _net_stack_clr is None:
+                                    _net_stack_clr = _cached_stack_clr(net_id)
+                                clr = _net_stack_clr
+                    if _lclr_p:
+                        clr = config.pad_override_clearance(clr, pad)
+                margin = _v_half_p + clr + _half_gs
+                _rp_append((gx, gy, hw, hh, margin, cr, _ox, _oy, _rot_p))
         if _rust_pads:
             obstacles.stamp_plane_pads_exact(_rust_pads, _gstep, None)
     else:
@@ -1805,68 +1921,129 @@ def build_routing_obstacle_map(
         _round = round
         _is_fb_rt = route_layer in ('F.Cu', 'B.Cu')
         _route_is_cu = route_layer.endswith('.Cu')
+        _gcache_rt = _get_pob_pad_geom_cache(pcb_data, _gstep_rt)
+        _gcache_rt_get = _gcache_rt.get if _gcache_rt is not None else None
         for net_id, pads in pcb_data.pads_by_net.items():
             if net_id == exclude_net_id:
                 continue
             _net_lay_clr = _rt_plain_clr if _rt_is_plain_cfg else None
             for pad in pads:
-                # Fast exact single-layer membership check matching _expand_pad_layers(pad.layers, [route_layer])
-                _pls_p = pad.layers
-                if type(_pls_p) is list or type(_pls_p) is tuple:
-                    _on_rl = False
-                    for _ly in _pls_p:
-                        if type(_ly) is not str:
-                            _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
-                            break
-                        if _ly == '*.Cu':
-                            _on_rl = True
-                        elif _ly == 'F&B.Cu' or _ly == 'F&B':
-                            if _is_fb_rt:
-                                _on_rl = True
-                        elif _route_is_cu and _ly == route_layer:
-                            _on_rl = True
-                else:
-                    _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
-                if not _on_rl:
-                    continue
                 px = pad.global_x
                 py = pad.global_y
-                gx = _round(px * _inv_gs_rt)
-                gy = _round(py * _inv_gs_rt)
                 sx = pad.size_x
                 sy = pad.size_y
-                half_width = sx * 0.5
-                half_height = sy * 0.5
+                sh = pad.shape
+                _rot_p = pad.rect_rotation or 0.0
+                _lclr_p = getattr(pad, 'local_clearance', 0.0)
+                _rr_p = (getattr(pad, 'roundrect_rratio', 0.0) or 0.0) if sh == 'roundrect' else 0.0
+                _pls_p = pad.layers or ()
+                _has_polys_rt = bool(getattr(pad, 'polygons', None))
+                _pid = id(pad)
+                _ent = (
+                    _gcache_rt_get(_pid)
+                    if (_gcache_rt_get is not None and not _has_polys_rt)
+                    else None
+                )
+                if (_ent is not None
+                        and _ent[0] == px and _ent[1] == py
+                        and _ent[2] == sx and _ent[3] == sy
+                        and _ent[4] == sh and _ent[5] == _rot_p
+                        and _ent[6] == _lclr_p and _ent[7] == _rr_p
+                        and _ent[8] == _pls_p):
+                    _all_cu, _fb_cu, _rt_cu = _ent[16], _ent[17], _ent[19]
+                    if _rt_cu is None:
+                        _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
+                    else:
+                        _on_rl = (_all_cu
+                                  or (_fb_cu and _is_fb_rt)
+                                  or (_route_is_cu and route_layer in _rt_cu))
+                    if not _on_rl:
+                        continue
+                    gx, gy, half_width, half_height, corner_radius, _ox_rt, _oy_rt = (
+                        _ent[9], _ent[10], _ent[11], _ent[12], _ent[13], _ent[14], _ent[15]
+                    )
+                else:
+                    # Fast exact single-layer membership check matching _expand_pad_layers(pad.layers, [route_layer])
+                    # Check layer membership BEFORE rounding coordinates so off-layer
+                    # pads with NaN coords skip cleanly without raising (Audit L2).
+                    _all_cu = False
+                    _fb_cu = False
+                    _via_list = []
+                    _rt_list = []
+                    _non_str = False
+                    if type(_pls_p) is list or type(_pls_p) is tuple:
+                        for _ly in _pls_p:
+                            if type(_ly) is not str:
+                                _non_str = True
+                                break
+                            if _ly == '*.Cu':
+                                _all_cu = True
+                            elif _ly == 'F&B.Cu':
+                                _fb_cu = True
+                                _via_list.append(_ly)
+                            elif _ly == 'F&B':
+                                _fb_cu = True
+                            elif _ly.endswith('.Cu'):
+                                _via_list.append(_ly)
+                                _rt_list.append(_ly)
+                    else:
+                        _non_str = True
+                    _via_cu = None if _non_str else tuple(_via_list)
+                    _rt_cu = None if _non_str else tuple(_rt_list)
+                    if _rt_cu is None:
+                        _on_rl = route_layer in _expand_pad_layers(_pls_p, [route_layer])
+                    else:
+                        _on_rl = (_all_cu
+                                  or (_fb_cu and _is_fb_rt)
+                                  or (_route_is_cu and route_layer in _rt_cu))
+                    if not _on_rl:
+                        continue
+                    if _has_polys_rt:
+                        if _net_lay_clr is None:
+                            _net_lay_clr = _cached_rt_layer_clr(net_id)
+                        pad_clr = (config.pad_override_clearance(_net_lay_clr, pad)
+                                   if _lclr_p else _net_lay_clr)
+                        margin = _half_rtw_p + pad_clr + _half_gs_rt
+                        _block_custom_pad_polys(obstacles, pad, coord, margin,
+                                                via_mode=False, layer_idx=layer_idx)
+                        pad_count += 1
+                        continue
+                    gx = _round(px * _inv_gs_rt)
+                    gy = _round(py * _inv_gs_rt)
+                    half_width = sx * 0.5
+                    half_height = sy * 0.5
+                    if sh == 'circle' or sh == 'oval':
+                        corner_radius = half_height if half_height < half_width else half_width
+                    elif sh == 'roundrect':
+                        corner_radius = _rr_p * (sy if sy < sx else sx)
+                    else:
+                        corner_radius = 0.0
+                    _ox_rt = _round(px - gx * _gstep_rt, 9)
+                    _oy_rt = _round(py - gy * _gstep_rt, 9)
+                    if _gcache_rt is not None:
+                        _gcache_rt[_pid] = (
+                            px, py, sx, sy, sh, _rot_p, _lclr_p, _rr_p,
+                            list(_pls_p) if type(_pls_p) is list else _pls_p,
+                            gx, gy, half_width, half_height, corner_radius,
+                            _ox_rt, _oy_rt,
+                            _all_cu, _fb_cu, _via_cu, _rt_cu,
+                        )
                 if _net_lay_clr is None:
                     _net_lay_clr = _cached_rt_layer_clr(net_id)
                 pad_clr = (config.pad_override_clearance(_net_lay_clr, pad)
-                           if getattr(pad, 'local_clearance', 0.0) else _net_lay_clr)
+                           if _lclr_p else _net_lay_clr)
                 margin = _half_rtw_p + pad_clr + _half_gs_rt
-                if getattr(pad, 'polygons', None):
-                    _block_custom_pad_polys(obstacles, pad, coord, margin,
-                                            via_mode=False, layer_idx=layer_idx)
-                    pad_count += 1
-                    continue
-                sh = pad.shape
-                if sh == 'circle' or sh == 'oval':
-                    corner_radius = half_height if half_height < half_width else half_width
-                elif sh == 'roundrect':
-                    corner_radius = pad.roundrect_rratio * (sy if sy < sx else sx)
-                else:
-                    corner_radius = 0
                 if _has_rust_pads:
                     _pca_append((
                         gx, gy, half_width, half_height, margin, corner_radius,
-                        _round(px - gx * _gstep_rt, 9),
-                        _round(py - gy * _gstep_rt, 9),
-                        (pad.rect_rotation or 0.0),
+                        _ox_rt, _oy_rt, _rot_p,
                     ))
                 else:
                     cells = pad_blocked_cells_array(gx, gy, half_width, half_height, margin,
                                                     _gstep_rt, corner_radius,
                                                     off_x=px - gx * _gstep_rt,
                                                     off_y=py - gy * _gstep_rt,
-                                                    rotation_deg=pad.rect_rotation)
+                                                    rotation_deg=_rot_p)
                     if len(cells):
                         _pca_append(cells)
                 pad_count += 1

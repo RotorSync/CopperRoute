@@ -7568,7 +7568,7 @@ def extract_keepouts(content: str) -> List[dict]:
         # Layers: (layers "F.Cu" "In1.Cu" ...) or single (layer "F.Cu").
         # v5/v6 write tokens UNQUOTED ((layers F&B.Cu)) -- accept both (#369 A5).
         lm = re.search(r'\(layers\s+([^)]+)\)', zc) or re.search(r'\(layer\s+("?[^")\s]+"?)\)', zc)
-        layers = ({t.strip('"') for t in re.findall(r'"[^"]+"|\S+', lm.group(1))}
+        layers = (set(sorted(t.strip('"') for t in re.findall(r'"[^"]+"|\S+', lm.group(1))))
                   if lm else set())
 
         # Outline polygons. A rule area can have several (polygon (pts ...))
@@ -7628,41 +7628,344 @@ def release_text_caches() -> None:
 
 
 _READONLY_PARSE_CACHE: "OrderedDict[tuple, PCBData]" = OrderedDict()
+# Wave 53: thread-safe, content-verified template cache shared by
+# parse_kicad_pcb and parse_kicad_pcb_readonly. Keyed by
+# (realpath, basename, guide_layer, keepout_layer, byte_len, blake2b_16_digest)
+# so in-place overwrites within the same mtime tick can never return stale data,
+# and symlink/target invalidations stay symmetric.
+import threading as _threading
+_PARSE_CACHE_LOCK = _threading.RLock()
+_PARSED_TEMPLATE_CACHE: "OrderedDict[tuple, list]" = OrderedDict()
+_PARSED_TEMPLATE_CACHE_MAX = 4
+_PARSED_TEMPLATE_CACHE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _parse_cache_enabled() -> bool:
+    return str(os.environ.get('KICAD_PARSE_CACHE', '1')).strip().lower() not in (
+        '0', 'false', 'off', 'no',
+    )
 
 
 def invalidate_readonly_parse_cache(filepath: Optional[str] = None) -> None:
-    if filepath is None:
-        _READONLY_PARSE_CACHE.clear()
-        return
+    with _PARSE_CACHE_LOCK:
+        if filepath is None:
+            _READONLY_PARSE_CACHE.clear()
+            _PARSED_TEMPLATE_CACHE.clear()
+            return
+        try:
+            rp = os.path.realpath(filepath)
+        except OSError:
+            _READONLY_PARSE_CACHE.clear()
+            _PARSED_TEMPLATE_CACHE.clear()
+            return
+        for k in [k for k in _READONLY_PARSE_CACHE if k[0] == rp]:
+            _READONLY_PARSE_CACHE.pop(k, None)
+        for k in [k for k in _PARSED_TEMPLATE_CACHE if k[0] == rp]:
+            _PARSED_TEMPLATE_CACHE.pop(k, None)
+
+
+def _clone_pad_obj(pad: Pad, pad_map: Dict[int, Pad], _c) -> Pad:
+    pid = id(pad)
+    existing = pad_map.get(pid)
+    if existing is not None:
+        return existing
+    p2 = _c(pad)
+    p2.layers = list(pad.layers)
+    p2.polygons = [list(poly) for poly in pad.polygons] if pad.polygons is not None else None
+    p2.trapezoid_polygons = (
+        [list(poly) for poly in pad.trapezoid_polygons]
+        if pad.trapezoid_polygons is not None else None
+    )
+    pad_map[pid] = p2
+    return p2
+
+
+def _clone_pcb_data(p: PCBData, filepath: str) -> PCBData:
+    """Fast exact structural clone of a clean template PCBData (~37x faster
+    than re-parsing S-expressions), preserving shared Pad object identity,
+    board_outline/board_outlines aliasing, multi-layer zone polygon/holes
+    aliasing, and complete isolation of all mutable containers (including empty
+    ones and PasteAperture.shape_pad)."""
+    import copy as _copy
+    _c = _copy.copy
+
+    bi = _c(p.board_info)
+    bi.layers = dict(bi.layers)
+    bi.copper_layers = list(bi.copper_layers)
+    bi.stackup = [_c(x) for x in bi.stackup]
+    bi.board_outline = list(bi.board_outline)
+    bi.board_cutouts = [list(c) for c in bi.board_cutouts]
+    bi.board_outlines = [
+        bi.board_outline if c is p.board_info.board_outline else list(c)
+        for c in bi.board_outlines
+    ]
+    bi.board_edge_contours = [list(c) for c in bi.board_edge_contours]
+    new_ko = []
+    for k in bi.keepouts:
+        kd = dict(k)
+        if 'polygon' in kd and isinstance(kd['polygon'], list):
+            kd['polygon'] = list(kd['polygon'])
+        if 'holes' in kd and isinstance(kd['holes'], list):
+            kd['holes'] = [list(h) if isinstance(h, list) else h for h in kd['holes']]
+        if 'layers' in kd and isinstance(kd['layers'], set):
+            kd['layers'] = set(sorted(kd['layers']))
+        elif 'layers' in kd and isinstance(kd['layers'], list):
+            kd['layers'] = list(kd['layers'])
+        new_ko.append(kd)
+    bi.keepouts = new_ko
+    bi.via_protection_setup = dict(bi.via_protection_setup)
+
+    pad_map: Dict[int, Pad] = {}
+    fps: Dict[str, Footprint] = {}
+    for ref, fp in p.footprints.items():
+        fp2 = _c(fp)
+        if fp.ref_label is not None:
+            fp2.ref_label = _c(fp.ref_label)
+        fp2.net_tie_groups = [list(g) for g in fp.net_tie_groups]
+        fp2.pads = [_clone_pad_obj(pad, pad_map, _c) for pad in fp.pads]
+        fps[ref] = fp2
+
+    pbn: Dict[int, List[Pad]] = {
+        nid: [_clone_pad_obj(pad, pad_map, _c) for pad in plist]
+        for nid, plist in p.pads_by_net.items()
+    }
+
+    nets: Dict[int, Net] = {}
+    for nid, net in p.nets.items():
+        n2 = _c(net)
+        n2.pads = [_clone_pad_obj(pad, pad_map, _c) for pad in net.pads]
+        nets[nid] = n2
+
+    vias: List[Via] = []
+    for v in p.vias:
+        v2 = _c(v)
+        v2.layers = list(v.layers)
+        v2.tenting_attrs = dict(v.tenting_attrs)
+        vias.append(v2)
+
+    segs = [_c(s) for s in p.segments]
+
+    # Preserve shared polygon / holes list identity across multi-layer zones (M6)
+    zone_poly_map: Dict[int, list] = {}
+    zone_holes_map: Dict[int, list] = {}
+    zones: List[Zone] = []
+    for z in p.zones:
+        z2 = _c(z)
+        pid_z = id(z.polygon)
+        poly_c = zone_poly_map.get(pid_z)
+        if poly_c is None:
+            poly_c = list(z.polygon)
+            zone_poly_map[pid_z] = poly_c
+        z2.polygon = poly_c
+        hid_z = id(z.holes)
+        holes_c = zone_holes_map.get(hid_z)
+        if holes_c is None:
+            holes_c = [list(h) for h in z.holes]
+            zone_holes_map[hid_z] = holes_c
+        z2.holes = holes_c
+        zones.append(z2)
+
+    gpaths = []
+    for g in p.guide_paths:
+        g2 = _c(g)
+        g2.points = list(g.points)
+        gpaths.append(g2)
+
+    kzones = []
+    for g in p.keepout_zones:
+        g2 = _c(g)
+        g2.points = list(g.points)
+        kzones.append(g2)
+
+    apertures = []
+    for a in p.paste_apertures:
+        a2 = _c(a)
+        a2.rings = [list(r) for r in a.rings]
+        if a.shape_pad is not None:
+            a2.shape_pad = _clone_pad_obj(a.shape_pad, pad_map, _c)
+        apertures.append(a2)
+
+    return PCBData(
+        board_info=bi,
+        nets=nets,
+        footprints=fps,
+        vias=vias,
+        segments=segs,
+        pads_by_net=pbn,
+        zones=zones,
+        kicad_version=p.kicad_version,
+        uses_name_nets=p.uses_name_nets,
+        net_id_to_name=dict(p.net_id_to_name),
+        guide_paths=gpaths,
+        keepout_zones=kzones,
+        source_path=os.path.abspath(filepath) if filepath else "",
+        exact_fill_provider=p.exact_fill_provider,
+        live_rules_provider=p.live_rules_provider,
+        live_records_provider=p.live_records_provider,
+        groups={k: list(v) for k, v in p.groups.items()},
+        duplicate_references=dict(p.duplicate_references),
+        paste_apertures=apertures,
+        graphic_copper_unmeasured=[dict(d) for d in p.graphic_copper_unmeasured],
+        sense_branches=[],
+    )
+
+
+def _read_bytes_and_digest(filepath: str):
+    """Read raw file bytes once and return (realpath, raw_bytes, digest_16) or None."""
+    import hashlib
     try:
         rp = os.path.realpath(filepath)
+        with open(rp, 'rb') as f:
+            raw = f.read()
     except OSError:
-        _READONLY_PARSE_CACHE.clear()
-        return
-    for k in [k for k in _READONLY_PARSE_CACHE if k[0] == rp]:
-        _READONLY_PARSE_CACHE.pop(k, None)
+        return None
+    return rp, raw, hashlib.blake2b(raw, digest_size=16).digest()
+
+
+class _TeeStream:
+    """Forwards writes to the underlying stream while recording them verbatim."""
+    __slots__ = ('_real', '_buf')
+
+    def __init__(self, real, buf):
+        self._real = real
+        self._buf = buf
+
+    def write(self, s):
+        if s:
+            self._buf.append(s)
+        return self._real.write(s)
+
+    def flush(self):
+        return self._real.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _hooks_unpatched() -> bool:
+    return (
+        _parse_kicad_pcb is _DEFAULT_PARSE_KICAD_PCB
+        and read_board_text is _DEFAULT_READ_BOARD_TEXT
+        and _memo_for is _DEFAULT_MEMO_FOR
+        and _footprint_shape_spans is _DEFAULT_FP_SHAPE_SPANS
+        and _footprint_blocks_by_key is _DEFAULT_FP_BLOCKS_BY_KEY
+        and _footprint_blocks_by_key_uncached is _DEFAULT_FP_BLOCKS_BY_KEY_UNCACHED
+    )
+
+
+def _parse_and_cache_template(filepath: str, guide_layer: str, keepout_layer: str,
+                              emit_diagnostics: bool):
+    """Thread-safe, content-verified lookup/populate of `_PARSED_TEMPLATE_CACHE`.
+
+    Returns ``(entry_list, None)`` when cached, or ``(None, fresh_pcb)`` when
+    caching is disabled/bypassed (e.g. monkeypatched parser, oversized file, or
+    sense_branches).
+    """
+    global _PARSE_MEMO
+    if not _parse_cache_enabled() or not _hooks_unpatched() or not filepath:
+        outer = _PARSE_MEMO is None
+        if outer:
+            _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
+        try:
+            return None, _parse_kicad_pcb(filepath, guide_layer, keepout_layer)
+        finally:
+            if outer:
+                _PARSE_MEMO = None
+            release_text_caches()
+
+    rd = _read_bytes_and_digest(filepath)
+    if rd is None:
+        outer = _PARSE_MEMO is None
+        if outer:
+            _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
+        try:
+            return None, _parse_kicad_pcb(filepath, guide_layer, keepout_layer)
+        finally:
+            if outer:
+                _PARSE_MEMO = None
+            release_text_caches()
+
+    rp, raw_bytes, digest = rd
+    key = (rp, os.path.basename(filepath), guide_layer, keepout_layer, len(raw_bytes), digest)
+    with _PARSE_CACHE_LOCK:
+        entry = _PARSED_TEMPLATE_CACHE.get(key)
+        if entry is not None:
+            _PARSED_TEMPLATE_CACHE.move_to_end(key)
+    if entry is not None:
+        if emit_diagnostics:
+            out_s, err_s = entry[1]
+            if out_s:
+                sys.stdout.write(out_s)
+            if err_s:
+                sys.stderr.write(err_s)
+        return entry, None
+
+    # Cache miss: decode using exact Python universal-newline semantics (H7)
+    import io as _io
+    content = _io.TextIOWrapper(_io.BytesIO(raw_bytes), encoding='utf-8', newline=None).read()
+    out_buf: List[str] = []
+    err_buf: List[str] = []
+    orig_out, orig_err = sys.stdout, sys.stderr
+    sys.stdout = _TeeStream(orig_out, out_buf)
+    sys.stderr = _TeeStream(orig_err, err_buf)
+    try:
+        content, n_td = repair_bare_teardrop_tokens(content)
+        if n_td:
+            print(f"NOTE: {n_td} teardrop token(s) in {os.path.basename(filepath)} lack their "
+                  f"opening paren; read the way KiCad reads them (#1149).",
+                  file=sys.stderr)
+        content, reflowed = reflow_one_line_board(content)
+        if reflowed:
+            print(f"NOTE: {os.path.basename(filepath)} is written on one line; read in "
+                  f"KiCad's multi-line layout.", file=sys.stderr)
+
+        outer = _PARSE_MEMO is None
+        if outer:
+            _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
+        try:
+            pcb = _parse_kicad_pcb(
+                filepath, guide_layer, keepout_layer,
+                _preloaded_content=content,
+            )
+        finally:
+            if outer:
+                _PARSE_MEMO = None
+            release_text_caches()
+    finally:
+        sys.stdout = orig_out
+        sys.stderr = orig_err
+
+    # SenseBranch holds direct references to Segment/Via/Pad objects; skip
+    # template caching on boards with declared sense groups or giant files.
+    if pcb.sense_branches or len(raw_bytes) > _PARSED_TEMPLATE_CACHE_MAX_BYTES:
+        return None, pcb
+
+    diag = (''.join(out_buf), ''.join(err_buf))
+    entry = [pcb, diag, None]
+    with _PARSE_CACHE_LOCK:
+        _PARSED_TEMPLATE_CACHE[key] = entry
+        _PARSED_TEMPLATE_CACHE.move_to_end(key)
+        while len(_PARSED_TEMPLATE_CACHE) > _PARSED_TEMPLATE_CACHE_MAX:
+            _PARSED_TEMPLATE_CACHE.popitem(last=False)
+    return entry, None
 
 
 def parse_kicad_pcb_readonly(filepath: str, guide_layer: str = "User.1",
                              keepout_layer: str = "User.2") -> PCBData:
-    """Parse a KiCad PCB file for strictly read-only inspection, caching the
-    parsed PCBData by ``(realpath, st_mtime_ns, st_size, guide_layer, keepout_layer)``.
-    Eliminates redundant full-file re-parses during pre-flight BGA / floor / DRC scans."""
-    try:
-        rp = os.path.realpath(filepath)
-        st = os.stat(rp)
-        key = (rp, st.st_ino, st.st_mtime_ns, st.st_size, guide_layer, keepout_layer)
-    except OSError:
-        return parse_kicad_pcb(filepath, guide_layer=guide_layer, keepout_layer=keepout_layer)
-    hit = _READONLY_PARSE_CACHE.get(key)
-    if hit is not None:
-        _READONLY_PARSE_CACHE.move_to_end(key)
-        return hit
-    pcb = parse_kicad_pcb(filepath, guide_layer=guide_layer, keepout_layer=keepout_layer)
-    _READONLY_PARSE_CACHE[key] = pcb
-    while len(_READONLY_PARSE_CACHE) > 4:
-        _READONLY_PARSE_CACHE.popitem(last=False)
-    return pcb
+    """Parse a KiCad PCB file for strictly read-only inspection, sharing the
+    content-verified template cache with `parse_kicad_pcb`."""
+    entry, direct = _parse_and_cache_template(
+        filepath, guide_layer, keepout_layer, emit_diagnostics=False
+    )
+    if direct is not None:
+        return direct
+    abs_p = os.path.abspath(filepath) if filepath else ""
+    with _PARSE_CACHE_LOCK:
+        ro = entry[2]
+        if ro is None or ro.source_path != abs_p:
+            ro = _clone_pcb_data(entry[0], filepath)
+            entry[2] = ro
+        return ro
 
 
 def parse_kicad_pcb(filepath: str, guide_layer: str = "User.1",
@@ -7678,21 +7981,21 @@ def parse_kicad_pcb(filepath: str, guide_layer: str = "User.1",
     Returns:
         PCBData object containing all parsed data
     """
-    global _PARSE_MEMO
-    outer = _PARSE_MEMO is None
-    if outer:
-        _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
     try:
-        return _parse_kicad_pcb(filepath, guide_layer, keepout_layer)
+        entry, direct = _parse_and_cache_template(
+            filepath, guide_layer, keepout_layer, emit_diagnostics=True
+        )
+        if direct is not None:
+            return direct
+        return _clone_pcb_data(entry[0], filepath)
     finally:
-        if outer:
-            _PARSE_MEMO = None
         release_text_caches()
 
 
 def _parse_kicad_pcb(filepath: str, guide_layer: str,
-                     keepout_layer: str) -> PCBData:
-    content = read_board_text(filepath)
+                     keepout_layer: str,
+                     _preloaded_content: Optional[str] = None) -> PCBData:
+    content = _preloaded_content if _preloaded_content is not None else read_board_text(filepath)
 
     kicad_version = detect_kicad_version(content)
     if 0 < kicad_version < FIRST_SUPPORTED_BOARD_VERSION:
@@ -7797,6 +8100,14 @@ def _parse_kicad_pcb(filepath: str, guide_layer: str,
     from sense_branch import sense_groups_from_text, resolve_sense_branches
     pcb.sense_branches = resolve_sense_branches(pcb, sense_groups_from_text(content))
     return pcb
+
+
+_DEFAULT_PARSE_KICAD_PCB = _parse_kicad_pcb
+_DEFAULT_READ_BOARD_TEXT = read_board_text
+_DEFAULT_MEMO_FOR = _memo_for
+_DEFAULT_FP_SHAPE_SPANS = _footprint_shape_spans
+_DEFAULT_FP_BLOCKS_BY_KEY = _footprint_blocks_by_key
+_DEFAULT_FP_BLOCKS_BY_KEY_UNCACHED = _footprint_blocks_by_key_uncached
 
 
 def propagate_via_cluster_nets(content: str, vias, segments, footprints, zones,

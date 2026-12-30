@@ -916,7 +916,7 @@ def make_local_window(pcb_data: PCBData, cx: float, cy: float,
                    '_wt4_ref_dyn_sig_pf_cache', '_wt4_ref_dyn_poured_pf_cache',
                    '_wt4_ref_dyn_sig_bcache', '_wt4_ref_dyn_poured_bcache',
                    '_prc_pad_grid_cache',
-                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache'):
+                   '_si_net_pf_cache', '_si_bucket_pf_cache', '_si_union_pf_cache', '_si_last_full_union_pf', '_si_own_pad_exempt_cache', '_thermal_spoke_guard_cache', '_thermal_via_collar_index_cache', '_pob_pad_geom_cache'):
         if _cattr in local.__dict__:
             del local.__dict__[_cattr]
 
