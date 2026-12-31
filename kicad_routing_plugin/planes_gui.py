@@ -1466,25 +1466,220 @@ class PlanesTab(wx.Panel):
 
         self._apply_status("Applying plane copper to the board...")
 
-        # Relocate net-less copper logos/graphics to silkscreen (issue #146),
-        # matching the CLI plane writer (plane_io.py): a copper logo is not a
-        # router obstacle, so the pour/repair copper added here would short
-        # against it. The CLI does this unconditionally on plane output.
-        from .gui_utils import move_copper_graphics_to_silkscreen_board
-        gfx_moved = move_copper_graphics_to_silkscreen_board(board)
-        if gfx_moved:
-            print(f"Moved {gfx_moved} copper graphic(s)/logo(s) to silkscreen")
-
         # Delete the tracks/vias of nets that were ripped to clear a blocked pad
         # repair - their re-routed copper is in _new_segments/_new_vias below, so
         # the old (blocking) copper must go first or it would short the repair.
         # Individually-stripped input copper from the in-memory cleanup
         # (dead-end trims on plane nets that were NOT ripped): positional
         # match, same tolerance style as the route tab's removal loop.
+        # Codex P76-M2 & P76-M3: two-phase atomic board apply!
+        # Phase 1 validates required locked/free setters on pcbnew objects AND resolves
+        # 100% of cleanup strips (using shared kicad_parser.pcbnew_via_type and
+        # pcbnew_via_protection_attrs for KiCad 9/10 blind/buried/tenting parity)
+        # BEFORE mutating a single item on `board`!
+        from .swig_gui import _build_layer_mappings as _gui_strip_lmap
+        _plan_name_to_id, _strip_id_to_name = _gui_strip_lmap()
+        _active_cu_layers = None
+        _binfo_p = getattr(getattr(self, 'pcb_data', None), 'board_info', None)
+        _cu_list_p = getattr(_binfo_p, 'copper_layers', None) if _binfo_p is not None else None
+        if _cu_list_p:
+            _active_cu_layers = set(_cu_list_p)
+
+        def _plan_get_layer_id(layer_name):
+            # Codex P78-M5: never silently coerce an unknown or inactive copper layer to F.Cu!
+            if not layer_name or layer_name not in _plan_name_to_id:
+                raise RuntimeError(f"Unknown copper layer {layer_name!r}; aborting apply without mutating board")
+            if _active_cu_layers is not None and layer_name not in _active_cu_layers:
+                raise RuntimeError(f"Inactive copper layer {layer_name!r}; aborting apply without mutating board")
+            return _plan_name_to_id[layer_name]
+
+        # Codex P77-M5: pre-construct and fully configure ALL replacement vias and
+        # tracks in memory BEFORE mutating `board`! If any setter is missing OR raises
+        # during configuration, `board` remains 100% untouched.
+        _pending_new_vias = list(getattr(self, '_new_vias', None) or [])
+        _pending_new_segs = list(getattr(self, '_new_segments', None) or [])
+        _prepared_vias = []
+        if _pending_new_vias:
+            from .gui_utils import apply_via_protection, set_via_layers
+            for via_data in _pending_new_vias:
+                via = pcbnew.PCB_VIA(board)
+                _vx_iu, _vy_iu = mm_to_iu(via_data['x']), mm_to_iu(via_data['y'])
+                _vd_iu = mm_to_iu(via_data['drill'])
+                _vw_iu = mm_to_iu(via_data['size'])
+                _vn_id = via_data['net_id']
+                # Codex P81-H2: verify every setter return & getter readback on prepared vias!
+                if via.SetPosition(pcbnew.VECTOR2I(_vx_iu, _vy_iu)) is False:
+                    raise RuntimeError("PCB_VIA.SetPosition returned False; aborting apply without mutating board")
+                if via.SetDrill(_vd_iu) is False:
+                    raise RuntimeError("PCB_VIA.SetDrill returned False; aborting apply without mutating board")
+                if via.SetWidth(_vw_iu) is False:
+                    raise RuntimeError("PCB_VIA.SetWidth returned False; aborting apply without mutating board")
+                if via.SetNetCode(_vn_id) is False:
+                    raise RuntimeError("PCB_VIA.SetNetCode returned False; aborting apply without mutating board")
+                # Codex P79-M7, P80-M6, P81-M5: validate complete via span & via_type using
+                # strict `_via_span_strict` semantics + canonicalize through-via outer endpoints!
+                _vt_chk = via_data.get('via_type')
+                if _vt_chk not in (None, '', 'through', 'blind', 'buried', 'micro'):
+                    raise RuntimeError(f"Invalid via_type {_vt_chk!r}; aborting apply without mutating board")
+                _vt_norm = str(_vt_chk or 'through').strip() or 'through'
+                layers = via_data.get('layers', ['F.Cu', 'B.Cu'])
+                if not isinstance(layers, (list, tuple)) or len(layers) < 2:
+                    raise RuntimeError(f"Invalid via layer span {layers!r}; aborting apply without mutating board")
+                _v_lids = [_plan_get_layer_id(_vl) for _vl in layers]
+                _cu_stack = list(getattr(getattr(self, 'pcb_data', None), 'board_info', None).copper_layers or ()) if getattr(getattr(self, 'pcb_data', None), 'board_info', None) else []
+                if not _cu_stack:
+                    _cu_stack = [n for n, _ in sorted(_plan_name_to_id.items(), key=lambda kv: kv[1])]
+                _cu_idx_map = {n: idx for idx, n in enumerate(_cu_stack)}
+                if len(set(layers)) != len(layers):
+                    raise RuntimeError(f"Duplicate layer in via span {layers!r}; aborting apply without mutating board")
+                if any(_vl not in _cu_idx_map for _vl in layers):
+                    raise RuntimeError(f"Undeclared copper layer in via span {layers!r}; aborting apply without mutating board")
+                _v_idxs = [_cu_idx_map[_vl] for _vl in layers]
+                _v_lo, _v_hi = min(_v_idxs), max(_v_idxs)
+                _n_cu_stk = len(_cu_stack)
+                if len(layers) > 2 and set(layers) != set(_cu_stack[_v_lo:_v_hi + 1]):
+                    raise RuntimeError(f"Noncontiguous via layer span {layers!r}; aborting apply without mutating board")
+                if _vt_norm == 'through':
+                    if _n_cu_stk >= 2 and (_v_lo != 0 or _v_hi != _n_cu_stk - 1):
+                        raise RuntimeError(
+                            f"Through-via span {layers!r} does not span full copper stack "
+                            f"({_cu_stack[0]}..{_cu_stack[-1]}); aborting apply without mutating board"
+                        )
+                    _v_top_lid = _plan_get_layer_id(_cu_stack[0])
+                    _v_bot_lid = _plan_get_layer_id(_cu_stack[-1])
+                else:
+                    if len(layers) != 2 or _v_idxs[0] >= _v_idxs[1]:
+                        raise RuntimeError(
+                            f"{_vt_norm} via span {layers!r} must specify exactly 2 canonical top-to-bottom "
+                            f"endpoint layers; aborting apply without mutating board"
+                        )
+                    _spans_full = (_v_lo == 0 and _v_hi == _n_cu_stk - 1)
+                    if _vt_norm == 'blind':
+                        if _n_cu_stk < 3 or _spans_full or not ((_v_lo == 0) ^ (_v_hi == _n_cu_stk - 1)):
+                            raise RuntimeError(
+                                f"Blind via span {layers!r} invalid for {_n_cu_stk}-layer stack; aborting apply without mutating board"
+                            )
+                    elif _vt_norm == 'micro':
+                        if _n_cu_stk < 3 or _spans_full or (_v_hi - _v_lo) != 1 or not ((_v_lo == 0) ^ (_v_hi == _n_cu_stk - 1)):
+                            raise RuntimeError(
+                                f"Microvia span {layers!r} invalid for {_n_cu_stk}-layer stack; aborting apply without mutating board"
+                            )
+                    elif _vt_norm == 'buried':
+                        if _n_cu_stk < 4 or _v_lo <= 0 or _v_hi >= _n_cu_stk - 1:
+                            raise RuntimeError(
+                                f"Buried via span {layers!r} invalid for {_n_cu_stk}-layer stack; aborting apply without mutating board"
+                            )
+                    _v_top_lid, _v_bot_lid = _v_lids[0], _v_lids[-1]
+                set_via_layers(via, _v_top_lid, _v_bot_lid, _vt_chk, strict=True)
+                _v_tattrs = via_data.get('tenting_attrs')
+                _v_prot_ok = apply_via_protection(via, _v_tattrs, strict=True)
+                if isinstance(_v_tattrs, dict) and any(_vv is not None and str(_vv).strip() for _vv in _v_tattrs.values()):
+                    if not _v_prot_ok:
+                        raise RuntimeError("apply_via_protection returned False for requested via protection attributes")
+                if via_data.get('free'):
+                    if not hasattr(via, 'SetIsFree'):
+                        raise RuntimeError("pcbnew PCB_VIA lacks SetIsFree required to apply free via(s)")
+                    if via.SetIsFree(True) is False:
+                        raise RuntimeError("PCB_VIA.SetIsFree returned False; aborting apply without mutating board")
+                if via_data.get('locked'):
+                    if not hasattr(via, 'SetLocked'):
+                        raise RuntimeError("pcbnew PCB_VIA lacks SetLocked required to apply locked via(s)")
+                    if via.SetLocked(True) is False:
+                        raise RuntimeError("PCB_VIA.SetLocked returned False; aborting apply without mutating board")
+                # Readback verification on prepared via (Codex P81-H2)
+                if hasattr(via, 'GetPosition'):
+                    _gp = via.GetPosition()
+                    if (int(_gp.x), int(_gp.y)) != (_vx_iu, _vy_iu):
+                        raise RuntimeError(f"Prepared via position mismatch: got ({_gp.x},{_gp.y}), want ({_vx_iu},{_vy_iu})")
+                if hasattr(via, 'GetDrill') and int(via.GetDrill()) != _vd_iu:
+                    raise RuntimeError(f"Prepared via drill mismatch: got {via.GetDrill()}, want {_vd_iu}")
+                if hasattr(via, 'GetFrontWidth'):
+                    if int(via.GetFrontWidth()) != _vw_iu:
+                        raise RuntimeError(f"Prepared via width mismatch: got {via.GetFrontWidth()}, want {_vw_iu}")
+                elif hasattr(via, 'GetWidth') and int(via.GetWidth()) != _vw_iu:
+                    raise RuntimeError(f"Prepared via width mismatch: got {via.GetWidth()}, want {_vw_iu}")
+                if hasattr(via, 'GetNetCode') and int(via.GetNetCode()) != _vn_id:
+                    raise RuntimeError(f"Prepared via net mismatch: got {via.GetNetCode()}, want {_vn_id}")
+                if hasattr(via, 'TopLayer') and hasattr(via, 'BottomLayer'):
+                    if (int(via.TopLayer()), int(via.BottomLayer())) != (int(_v_top_lid), int(_v_bot_lid)):
+                        raise RuntimeError(
+                            f"Prepared via ordered layer pair mismatch: got ({via.TopLayer()},{via.BottomLayer()}), "
+                            f"want ({_v_top_lid},{_v_bot_lid})"
+                        )
+                elif _vt_chk in ('blind', 'buried', 'micro'):
+                    raise RuntimeError(f"Prepared {_vt_chk} via lacks TopLayer/BottomLayer getters for verification")
+                if via_data.get('free') and hasattr(via, 'GetIsFree') and not bool(via.GetIsFree()):
+                    raise RuntimeError("Prepared via free flag readback was False")
+                if via_data.get('locked') and hasattr(via, 'IsLocked') and not bool(via.IsLocked()):
+                    raise RuntimeError("Prepared via locked flag readback was False")
+                _prepared_vias.append(via)
+        _prepared_tracks = []
+        if _pending_new_segs:
+            for seg_data in _pending_new_segs:
+                start = seg_data['start']
+                end = seg_data['end']
+                track = pcbnew.PCB_TRACK(board)
+                _sx_iu, _sy_iu = mm_to_iu(start[0]), mm_to_iu(start[1])
+                _ex_iu, _ey_iu = mm_to_iu(end[0]), mm_to_iu(end[1])
+                _tw_iu = mm_to_iu(seg_data['width'])
+                _tl_id = _plan_get_layer_id(seg_data['layer'])
+                _tn_id = seg_data['net_id']
+                if track.SetStart(pcbnew.VECTOR2I(_sx_iu, _sy_iu)) is False:
+                    raise RuntimeError("PCB_TRACK.SetStart returned False; aborting apply without mutating board")
+                if track.SetEnd(pcbnew.VECTOR2I(_ex_iu, _ey_iu)) is False:
+                    raise RuntimeError("PCB_TRACK.SetEnd returned False; aborting apply without mutating board")
+                if track.SetWidth(_tw_iu) is False:
+                    raise RuntimeError("PCB_TRACK.SetWidth returned False; aborting apply without mutating board")
+                if track.SetLayer(_tl_id) is False:
+                    raise RuntimeError("PCB_TRACK.SetLayer returned False; aborting apply without mutating board")
+                if track.SetNetCode(_tn_id) is False:
+                    raise RuntimeError("PCB_TRACK.SetNetCode returned False; aborting apply without mutating board")
+                if seg_data.get('locked'):
+                    if not hasattr(track, 'SetLocked'):
+                        raise RuntimeError("pcbnew PCB_TRACK lacks SetLocked required to apply locked segment(s)")
+                    if track.SetLocked(True) is False:
+                        raise RuntimeError("PCB_TRACK.SetLocked returned False; aborting apply without mutating board")
+                # Readback verification on prepared track (Codex P81-H2)
+                if hasattr(track, 'GetStart'):
+                    _gs = track.GetStart()
+                    if (int(_gs.x), int(_gs.y)) != (_sx_iu, _sy_iu):
+                        raise RuntimeError(f"Prepared track start mismatch: got ({_gs.x},{_gs.y}), want ({_sx_iu},{_sy_iu})")
+                if hasattr(track, 'GetEnd'):
+                    _ge = track.GetEnd()
+                    if (int(_ge.x), int(_ge.y)) != (_ex_iu, _ey_iu):
+                        raise RuntimeError(f"Prepared track end mismatch: got ({_ge.x},{_ge.y}), want ({_ex_iu},{_ey_iu})")
+                if hasattr(track, 'GetWidth') and int(track.GetWidth()) != _tw_iu:
+                    raise RuntimeError(f"Prepared track width mismatch: got {track.GetWidth()}, want {_tw_iu}")
+                if hasattr(track, 'GetLayer') and int(track.GetLayer()) != _tl_id:
+                    raise RuntimeError(f"Prepared track layer mismatch: got {track.GetLayer()}, want {_tl_id}")
+                if hasattr(track, 'GetNetCode') and int(track.GetNetCode()) != _tn_id:
+                    raise RuntimeError(f"Prepared track net mismatch: got {track.GetNetCode()}, want {_tn_id}")
+                if seg_data.get('locked') and hasattr(track, 'IsLocked') and not bool(track.IsLocked()):
+                    raise RuntimeError("Prepared track locked flag readback was False")
+                _prepared_tracks.append(track)
         strips = getattr(self, '_strip_segments', None) or []
+        _matched_strip_items = []
         if strips:
             from collections import Counter as _StripCounter
             import pcbnew as _p
+            from kicad_parser import (
+                pcbnew_via_type as _kp_pcbnew_via_type,
+                pcbnew_via_protection_attrs as _kp_pcbnew_via_prot,
+                pcbnew_protection_accessors_usable as _kp_prot_usable,
+                via_protection_attrs_from_board_file as _kp_via_specs_from_file,
+            )
+
+            _via_specs_memo = []
+            def _gui_via_text_specs(_v_it):
+                if not _via_specs_memo:
+                    try:
+                        _via_specs_memo.append(
+                            {} if _kp_prot_usable(_v_it)
+                            else _kp_via_specs_from_file(board)
+                        )
+                    except Exception:
+                        _via_specs_memo.append({})
+                return _via_specs_memo[0]
 
             def _item_uuid(_it):
                 _u = getattr(_it, 'm_Uuid', None)
@@ -1495,355 +1690,1125 @@ class PlanesTab(wx.Panel):
                         pass
                 return ''
 
-            def _seg_canon(x1, y1, x2, y2, lyr, net_id, w):
-                a = (round(float(x1), 3), round(float(y1), 3))
-                b = (round(float(x2), 3), round(float(y2), 3))
+            def _norm_tent(spec):
+                if not isinstance(spec, dict):
+                    return ()
+                return tuple(sorted((str(k), ' '.join(str(v).split())) for k, v in spec.items() if v is not None and str(v).strip()))
+
+            def _seg_canon(x1, y1, x2, y2, lyr, net_id, w, locked=False):
+                a = (round(float(x1), 6), round(float(y1), 6))
+                b = (round(float(x2), 6), round(float(y2), 6))
                 lo, hi = (a, b) if a <= b else (b, a)
-                rw = round(float(w), 4) if w is not None else None
-                return ('seg', str(lyr or ''), rw, lo, hi, int(net_id))
+                rw = round(float(w), 6) if w is not None else None
+                return ('seg', str(lyr or ''), rw, lo, hi, int(net_id), bool(locked))
+
+            def _via_canon(vx, vy, net_id, vsz, vdr, vtype, vlyrs, locked=False, free=False, tenting=None):
+                _vt = str(vtype or 'through').strip() or 'through'
+                if _vt not in ('blind', 'buried', 'micro'):
+                    _vt = 'through'
+                if _vt == 'through':
+                    _vl = ('F.Cu', 'B.Cu')
+                else:
+                    _raw_l = [str(l) for l in (vlyrs or ('F.Cu', 'B.Cu'))]
+                    _pair = [_raw_l[0], _raw_l[-1]] if len(_raw_l) >= 2 else _raw_l
+                    try:
+                        from geometry_utils import _copper_order as _gco
+                        if len(_pair) == 2:
+                            _pair.sort(key=_gco)
+                    except Exception:
+                        pass
+                    _vl = tuple(_pair)
+                return (
+                    'via', round(float(vx), 6), round(float(vy), 6), int(net_id),
+                    round(float(vsz or 0.0), 6), round(float(vdr or 0.0), 6),
+                    _vt, _vl, bool(locked), bool(free), _norm_tent(tenting),
+                )
 
             _target_uuids = {}
             _target_counts = _StripCounter()
-            _target_locked = {}
             for s in strips:
-                _su = getattr(s, 'uuid', '') or ''
+                _su = (getattr(s, 'uuid', '') or '').strip()
                 _slk = bool(getattr(s, 'locked', False))
-                if _su:
-                    _target_uuids[_su] = _slk
-                    continue
                 if hasattr(s, 'start_x'):
                     _k = _seg_canon(
                         s.start_x, s.start_y, s.end_x, s.end_y,
                         getattr(s, 'layer', ''), s.net_id, getattr(s, 'width', None),
+                        locked=_slk,
                     )
-                else:  # via
-                    _k = ('via', round(float(s.x), 3), round(float(s.y), 3), int(s.net_id))
-                _target_counts[_k] += 1
-                if _slk:
-                    _target_locked[_k] = True
-            _removed = 0
-            for item in list(board.GetTracks()):
-                _it_locked = bool(item.IsLocked()) if hasattr(item, 'IsLocked') else False
-                _it_u = _item_uuid(item)
-                if _it_u and _it_u in _target_uuids:
-                    _ulk = _target_uuids[_it_u]
-                    if not _it_locked or _ulk:
-                        _target_uuids.pop(_it_u, None)
-                        board.RemoveNative(item)
-                        _removed += 1
-                    continue
-                if not _target_counts:
-                    continue
-                if item.Type() == _p.PCB_VIA_T:
-                    _k = ('via',
-                          round(_p.ToMM(item.GetPosition().x), 3),
-                          round(_p.ToMM(item.GetPosition().y), 3),
-                          int(item.GetNetCode()))
-                    _k_any_w = None
+                else:  # via (Codex P75-M3 & P76-M2: full canonical span/type/size/drill/lock/free/tenting identity!)
+                    _k = _via_canon(
+                        s.x, s.y, s.net_id,
+                        getattr(s, 'size', 0.0), getattr(s, 'drill', 0.0),
+                        getattr(s, 'via_type', 'through'),
+                        getattr(s, 'layers', None),
+                        locked=_slk, free=bool(getattr(s, 'free', False)),
+                        tenting=getattr(s, 'tenting_attrs', None),
+                    )
+                if _su:
+                    if _su in _target_uuids:
+                        raise RuntimeError(f"Duplicate cleanup strip UUID {_su!r}; aborting apply")
+                    _target_uuids[_su] = _k
                 else:
-                    _lyr_name = (board.GetLayerName(item.GetLayer())
-                                 if hasattr(board, 'GetLayerName') and hasattr(item, 'GetLayer') else '')
+                    _target_counts[_k] += 1
+
+            _picked_ids = set()
+            for item in list(board.GetTracks()):
+                if id(item) in _picked_ids:
+                    continue
+                _it_locked = bool(item.IsLocked()) if hasattr(item, 'IsLocked') else False
+                _it_u = _item_uuid(item).strip()
+                _it_cls = item.GetClass() if hasattr(item, 'GetClass') else None
+                _it_type = item.Type() if hasattr(item, 'Type') else None
+                _is_via = (_it_type == getattr(_p, 'PCB_VIA_T', object())) or (_it_cls == 'PCB_VIA')
+                _is_arc = (_it_type == getattr(_p, 'PCB_ARC_T', object())) or (_it_cls == 'PCB_ARC')
+                _is_track = (
+                    (not _is_via) and (not _is_arc) and (
+                        (_it_cls == 'PCB_TRACK')
+                        or (_it_cls is None and _it_type == getattr(_p, 'PCB_TRACK_T', object()))
+                        or (_it_cls is None and not hasattr(_p, 'PCB_TRACK_T') and not hasattr(item, 'GetMid'))
+                    )
+                )
+                if _is_via:
+                    _it_tl = _strip_id_to_name.get(item.TopLayer(), 'F.Cu') if hasattr(item, 'TopLayer') else 'F.Cu'
+                    _it_bl = _strip_id_to_name.get(item.BottomLayer(), 'B.Cu') if hasattr(item, 'BottomLayer') else 'B.Cu'
+                    _it_free = bool(item.GetIsFree()) if hasattr(item, 'GetIsFree') else False
+                    _it_tent = _kp_pcbnew_via_prot(item, _gui_via_text_specs(item))
+                    # Codex P77-M5: match kicad_parser.pcbnew_track_copper (GetFrontWidth first!)
+                    try:
+                        _it_vw = item.GetFrontWidth()
+                    except Exception:
+                        _it_vw = item.GetWidth() if hasattr(item, 'GetWidth') else 0
+                    _k = _via_canon(
+                        _p.ToMM(item.GetPosition().x), _p.ToMM(item.GetPosition().y),
+                        item.GetNetCode(),
+                        _p.ToMM(_it_vw),
+                        _p.ToMM(item.GetDrill()) if hasattr(item, 'GetDrill') else 0.0,
+                        _kp_pcbnew_via_type(item), [_it_tl, _it_bl],
+                        locked=_it_locked, free=_it_free, tenting=_it_tent,
+                    )
+                    _k_any_w = None
+                elif _is_track:
+                    _lyr_name = (
+                        _strip_id_to_name.get(item.GetLayer(), '')
+                        or (board.GetLayerName(item.GetLayer()) if hasattr(board, 'GetLayerName') else '')
+                    ) if hasattr(item, 'GetLayer') else ''
                     _w_mm = _p.ToMM(item.GetWidth()) if hasattr(item, 'GetWidth') else None
                     _k = _seg_canon(
                         _p.ToMM(item.GetStart().x), _p.ToMM(item.GetStart().y),
                         _p.ToMM(item.GetEnd().x), _p.ToMM(item.GetEnd().y),
-                        _lyr_name, item.GetNetCode(), _w_mm,
+                        _lyr_name, item.GetNetCode(), _w_mm, locked=_it_locked,
                     )
-                    _k_any_w = ('seg', _k[1], None, _k[3], _k[4], _k[5])
+                    _k_any_w = ('seg', _k[1], None, _k[3], _k[4], _k[5], _k[6])
+                else:
+                    # Codex P77-H7: never match PCB_ARC or unknown items as straight segments!
+                    continue
+                if _it_u and _it_u in _target_uuids:
+                    if _target_uuids[_it_u] == _k:
+                        _target_uuids.pop(_it_u, None)
+                        _picked_ids.add(id(item))
+                        _matched_strip_items.append(item)
+                    continue
+                if not _target_counts:
+                    continue
                 _hit = _k if _target_counts.get(_k, 0) > 0 else (
                     _k_any_w if (_k_any_w is not None and _target_counts.get(_k_any_w, 0) > 0) else None
                 )
                 if _hit is not None:
-                    if _it_locked and not _target_locked.get(_hit, False):
-                        continue
                     _target_counts[_hit] -= 1
-                    board.RemoveNative(item)
-                    _removed += 1
-            if _removed:
-                print(f"Removed {_removed} cleanup-stripped segment(s)/via(s)")
-        # One-shot: a later run on this dialog must not re-apply stale strips
-        # (#508 finding 19 -- _new_vias/_new_segments were already cleared
-        # after apply, _strip_segments never was).
-        self._strip_segments = []
+                    _picked_ids.add(id(item))
+                    _matched_strip_items.append(item)
+            if _target_uuids or sum(_target_counts.values()) > 0:
+                raise RuntimeError(
+                    f"Unmatched cleanup strip target(s) on live board "
+                    f"(uuids={len(_target_uuids)}, anon={sum(_target_counts.values())}); "
+                    f"aborting apply without mutating board"
+                )
+        # Phase 2 (Codex P78-H6, P79-H2, P79-H3, P79-M6): single atomic mutation
+        # transaction using stable native-item identity (KIID + canonical geometry,
+        # NEVER Python wrapper `id()`/`is`!), journaling board + footprint graphics,
+        # cleanup strips, ripped nets, reconnect swaps (aborting on failure!), and
+        # additions, and verifying post-rollback board multiset against pre-tx snapshot!
+        from collections import Counter as _TxCounter
 
+        def _tx_uuid(_it):
+            _u = getattr(_it, 'm_Uuid', None)
+            if _u is not None and hasattr(_u, 'AsString'):
+                try:
+                    return str(_u.AsString() or '').strip()
+                except Exception:
+                    pass
+            return ''
+
+        from kicad_parser import (
+            pcbnew_via_protection_attrs as _tx_pcbnew_via_prot,
+            pcbnew_protection_accessors_usable as _tx_prot_usable,
+            via_protection_attrs_from_board_file as _tx_via_specs_from_file,
+        )
+        _tx_text_specs_cache = [None]
+
+        def _tx_via_text_specs(_v_it):
+            if _tx_prot_usable(_v_it):
+                return None
+            if _tx_text_specs_cache[0] is None:
+                _tx_text_specs_cache[0] = _tx_via_specs_from_file(board)
+            return _tx_text_specs_cache[0]
+
+        def _tx_norm_prot(_ta):
+            if not _ta:
+                return ()
+            if isinstance(_ta, dict):
+                return tuple(sorted(
+                    (str(k), ' '.join(str(v).split()))
+                    for k, v in _ta.items() if v is not None and str(v).strip()
+                ))
+            return (str(_ta),)
+
+        def _tx_item_key(_it):
+            _u = _tx_uuid(_it)
+            _cls = _it.GetClass() if hasattr(_it, 'GetClass') else None
+            _typ = _it.Type() if hasattr(_it, 'Type') else None
+            _is_v = (_typ == getattr(pcbnew, 'PCB_VIA_T', object())) or (_cls == 'PCB_VIA')
+            _is_a = (_typ == getattr(pcbnew, 'PCB_ARC_T', object())) or (_cls == 'PCB_ARC')
+            _net = int(_it.GetNetCode()) if hasattr(_it, 'GetNetCode') else 0
+            _lk = bool(_it.IsLocked()) if hasattr(_it, 'IsLocked') else False
+            if _is_v:
+                _pos = _it.GetPosition()
+                try:
+                    _vw = _it.GetFrontWidth()
+                except Exception:
+                    _vw = _it.GetWidth() if hasattr(_it, 'GetWidth') else 0
+                _dr = _it.GetDrill() if hasattr(_it, 'GetDrill') else 0
+                _tl = _it.TopLayer() if hasattr(_it, 'TopLayer') else 0
+                _bl = _it.BottomLayer() if hasattr(_it, 'BottomLayer') else 0
+                _vt = _it.GetViaType() if hasattr(_it, 'GetViaType') else 0
+                _fr = bool(_it.GetIsFree()) if hasattr(_it, 'GetIsFree') else False
+                # Codex P80-H3: include full via protection attributes (both parsed spec
+                # AND raw integer mode getters) in stable identity!
+                _prot = _tx_norm_prot(_tx_pcbnew_via_prot(_it, _tx_via_text_specs(_it)))
+                _raw_prot = []
+                for _gname in (
+                    'GetFrontTentingMode', 'GetBackTentingMode',
+                    'GetFrontCoveringMode', 'GetBackCoveringMode',
+                    'GetFrontPluggingMode', 'GetBackPluggingMode',
+                    'GetCappingMode', 'GetFillingMode',
+                ):
+                    _gv = None
+                    if hasattr(_it, _gname):
+                        try:
+                            _cand_gv = getattr(_it, _gname)()
+                            if isinstance(_cand_gv, int):
+                                _gv = _cand_gv
+                        except Exception:
+                            pass
+                    _raw_prot.append(_gv)
+                return ('via', _u, int(_pos.x), int(_pos.y), _net, int(_vw), int(_dr), int(_tl), int(_bl), int(_vt), _lk, _fr, _prot, tuple(_raw_prot))
+            if _is_a:
+                _s = _it.GetStart(); _m = _it.GetMid(); _e = _it.GetEnd()
+                _w = int(_it.GetWidth()) if hasattr(_it, 'GetWidth') else 0
+                _l = int(_it.GetLayer()) if hasattr(_it, 'GetLayer') else 0
+                return ('arc', _u, (int(_s.x), int(_s.y)), (int(_m.x), int(_m.y)), (int(_e.x), int(_e.y)), _net, _w, _l, _lk)
+            _s = _it.GetStart(); _e = _it.GetEnd()
+            _p0 = (int(_s.x), int(_s.y)); _p1 = (int(_e.x), int(_e.y))
+            _w = int(_it.GetWidth()) if hasattr(_it, 'GetWidth') else 0
+            _l = int(_it.GetLayer()) if hasattr(_it, 'GetLayer') else 0
+            return ('track', _u, min(_p0, _p1), max(_p0, _p1), _net, _w, _l, _lk)
+
+        _pre_tx_tracks = list(board.GetTracks())
+        _pre_tx_multiset = _TxCounter(_tx_item_key(_t) for _t in _pre_tx_tracks)
         ripped = set(getattr(self, '_ripped_net_ids', None) or [])
+        _strip_key_rem = _TxCounter(_tx_item_key(_it) for _it in _matched_strip_items)
+        _ripped_items = []
         if ripped:
-            removed = 0
-            for item in list(board.GetTracks()):  # tracks + vias
+            for item in _pre_tx_tracks:
+                _ik = _tx_item_key(item)
+                if _strip_key_rem[_ik] > 0:
+                    _strip_key_rem[_ik] -= 1
+                    continue
                 if item.GetNetCode() in ripped:
-                    board.RemoveNative(item)
-                    removed += 1
-            if removed:
-                print(f"Removed {removed} old track/via(s) of {len(ripped)} ripped net(s)")
+                    _ripped_items.append(item)
 
-        # #484 H3: target/pad swaps and segment layer mods the in-memory
-        # ripped-net reconnect performed can touch NON-ripped nets' copper
-        # (a target swap exchanges stubs between two nets); the whole-net
-        # delete above does not cover those. Apply them like the route tab
-        # does, BEFORE adding new copper (the routes assume the swaps).
-        _swaps = getattr(self, '_reconnect_swap_data', None) or {}
-        if any(_swaps.get(k) for k in ('single_ended_target_swap_info',
-                                       'all_segment_modifications',
-                                       'pad_swaps')):
-            try:
-                from .board_swaps import apply_swaps_to_board
-                apply_swaps_to_board(board, _swaps)
-                print("Applied reconnect swap/modification channel(s) "
-                      "to the live board (#484)")
-            except Exception as _se:
-                print(f"WARNING: reconnect swaps could not be applied: {_se}")
-        # One-shot for the same reason as _strip_segments above: the repair
-        # path never assigns this, so a create-then-repair sequence would
-        # re-apply the create run's swaps (#508 finding 19's shape).
-        self._reconnect_swap_data = {}
+        # Codex P80-H3: reject prepared copper whose non-empty KIID collides with a
+        # surviving pre-tx item or another prepared item BEFORE mutating the board!
+        _planned_rem_keys = _TxCounter(_tx_item_key(_it) for _it in (_matched_strip_items + _ripped_items))
+        _surv_pre_multiset = _pre_tx_multiset - _planned_rem_keys
+        _surv_pre_uuids = {k[1].lower() for k, c in _surv_pre_multiset.items() if c > 0 and k[1]}
+        _prep_uuids_seen = set()
+        for _pi, _pd in list(zip(_prepared_vias, _pending_new_vias or ())) + list(zip(_prepared_tracks, _pending_new_segs or ())):
+            _du = (str(_pd.get('uuid') or '').strip().lower() if isinstance(_pd, dict) else '')
+            _wu = _tx_uuid(_pi).lower()
+            for _pu in ({_du, _wu} - {''}):
+                if _pu in _surv_pre_uuids or _pu in _prep_uuids_seen:
+                    raise RuntimeError(
+                        f"Prepared copper reuses existing or duplicate UUID {_pu!r}; "
+                        f"aborting apply without mutating board"
+                    )
+                _prep_uuids_seen.add(_pu)
 
-        # Get layer name to ID mapping -- the CANONICAL names the engine emits.
-        # This used to be keyed by board.GetLayerName(), a renamed layer's
-        # DISPLAY name, so a board whose In1.Cu is called "GND" poured every
-        # plane onto the F.Cu fallback below (#1056).
+        # Codex P79-M6 & P80-M5: snapshot BOTH board-level drawings AND footprint
+        # graphical items strictly BEFORE mutating the board (never swallow snapshot errors)!
+        _gfx_orig_layers = []
+        if hasattr(board, 'GetDrawings'):
+            for _drw in list(board.GetDrawings()):
+                if hasattr(_drw, 'GetLayer') and hasattr(_drw, 'SetLayer'):
+                    _gfx_orig_layers.append((_drw, _drw.GetLayer()))
+        if hasattr(board, 'GetFootprints'):
+            for _fp_g in list(board.GetFootprints()):
+                if hasattr(_fp_g, 'GraphicalItems'):
+                    for _gi in list(_fp_g.GraphicalItems()):
+                        if hasattr(_gi, 'GetLayer') and hasattr(_gi, 'SetLayer'):
+                            _gfx_orig_layers.append((_gi, _gi.GetLayer()))
+
         from .swig_gui import _build_layer_mappings
         name_to_id, id_to_name = _build_layer_mappings()
 
         def get_layer_id(layer_name):
             return name_to_id.get(layer_name, pcbnew.F_Cu)
 
-        # Add vias from create_plane results
-        vias_added = 0
-        if hasattr(self, '_new_vias') and self._new_vias:
-            for via_data in self._new_vias:
-                via = pcbnew.PCB_VIA(board)
-                via.SetPosition(pcbnew.VECTOR2I(
-                    mm_to_iu(via_data['x']),
-                    mm_to_iu(via_data['y'])
-                ))
-                via.SetDrill(mm_to_iu(via_data['drill']))
-                via.SetWidth(mm_to_iu(via_data['size']))
-                via.SetNetCode(via_data['net_id'])
-                # Set via layers
-                layers = via_data.get('layers', ['F.Cu', 'B.Cu'])
-                if len(layers) >= 2:
-                    from .gui_utils import set_via_layers
-                    set_via_layers(via, get_layer_id(layers[0]),
-                                   get_layer_id(layers[-1]),
-                                   via_data.get('via_type'))
-                # #962: the engine stamped Type VII onto a via it put in a pad
-                # or paste opening, and a re-placed via carries its own spec.
-                # This tab applied NEITHER before (every other tab did).
-                from .gui_utils import apply_via_protection
-                apply_via_protection(via, via_data.get('tenting_attrs'))
-                board.Add(via)
-                vias_added += 1
-            self._new_vias = []
+        def _canon_ring_iu(_iu_pts):
+            _q = []
+            for _pt in _iu_pts:
+                _xy = (int(_pt[0]), int(_pt[1]))
+                if not _q or _q[-1] != _xy:
+                    _q.append(_xy)
+            if len(_q) > 1 and _q[-1] == _q[0]:
+                _q.pop()
+            if not _q:
+                return ()
+            def _rot_min(_seq):
+                _mi = min(range(len(_seq)), key=lambda _i: _seq[_i])
+                return tuple(_seq[_mi:] + _seq[:_mi])
+            return min(_rot_min(_q), _rot_min(list(reversed(_q))))
 
-        # Add segments from create_plane results
-        tracks_added = 0
-        if hasattr(self, '_new_segments') and self._new_segments:
-            for seg_data in self._new_segments:
-                start = seg_data['start']
-                end = seg_data['end']
-                track = pcbnew.PCB_TRACK(board)
-                track.SetStart(pcbnew.VECTOR2I(
-                    mm_to_iu(start[0]),
-                    mm_to_iu(start[1])
-                ))
-                track.SetEnd(pcbnew.VECTOR2I(
-                    mm_to_iu(end[0]),
-                    mm_to_iu(end[1])
-                ))
-                track.SetWidth(mm_to_iu(seg_data['width']))
-                track.SetLayer(get_layer_id(seg_data['layer']))
-                track.SetNetCode(seg_data['net_id'])
-                board.Add(track)
-                tracks_added += 1
-            self._new_segments = []
+        def _validate_and_canon_poly_mm(_pts, _label):
+            import math as _zm
+            _raw = list(_pts or ())
+            if len(_raw) < 3:
+                raise RuntimeError(f"{_label} has <3 polygon points; aborting apply without mutating board")
+            _iu = []
+            for _pt in _raw:
+                if not isinstance(_pt, (tuple, list)) or len(_pt) != 2:
+                    raise RuntimeError(f"{_label} has malformed polygon point {_pt!r}; aborting apply without mutating board")
+                _x, _y = _pt[0], _pt[1]
+                if (isinstance(_x, bool) or isinstance(_y, bool)
+                        or not isinstance(_x, (int, float)) or not isinstance(_y, (int, float))
+                        or not (_zm.isfinite(_x) and _zm.isfinite(_y))):
+                    raise RuntimeError(f"{_label} has non-finite polygon coordinate {_pt!r}; aborting apply without mutating board")
+                _xy = (int(mm_to_iu(_x)), int(mm_to_iu(_y)))
+                if not _iu or _iu[-1] != _xy:
+                    _iu.append(_xy)
+            if len(_iu) > 1 and _iu[-1] == _iu[0]:
+                _iu.pop()
+            if len(_iu) < 3 or len(set(_iu)) < 3:
+                raise RuntimeError(f"{_label} has degenerate polygon (<3 distinct vertices); aborting apply without mutating board")
+            if len(set(_iu)) != len(_iu):
+                raise RuntimeError(f"{_label} has self-touching repeated vertex; aborting apply without mutating board")
+            _area2 = 0
+            _n_iu = len(_iu)
+            for _i in range(_n_iu):
+                _x0, _y0 = _iu[_i]
+                _x1, _y1 = _iu[(_i + 1) % _n_iu]
+                _area2 += _x0 * _y1 - _x1 * _y0
+            if abs(_area2) == 0:
+                raise RuntimeError(f"{_label} has zero-area degenerate polygon; aborting apply without mutating board")
+            # Codex P84-L2: exact integer simple-polygon self-intersection check!
+            def _ori(_a, _b, _c):
+                _v = (_b[0] - _a[0]) * (_c[1] - _a[1]) - (_b[1] - _a[1]) * (_c[0] - _a[0])
+                return 1 if _v > 0 else (-1 if _v < 0 else 0)
+            def _on_seg(_a, _b, _p):
+                return (min(_a[0], _b[0]) <= _p[0] <= max(_a[0], _b[0])
+                        and min(_a[1], _b[1]) <= _p[1] <= max(_a[1], _b[1]))
+            def _segs_hit(_a, _b, _c, _d):
+                _o1 = _ori(_a, _b, _c); _o2 = _ori(_a, _b, _d)
+                _o3 = _ori(_c, _d, _a); _o4 = _ori(_c, _d, _b)
+                if _o1 != _o2 and _o3 != _o4:
+                    return True
+                if _o1 == 0 and _on_seg(_a, _b, _c): return True
+                if _o2 == 0 and _on_seg(_a, _b, _d): return True
+                if _o3 == 0 and _on_seg(_c, _d, _a): return True
+                if _o4 == 0 and _on_seg(_c, _d, _b): return True
+                return False
+            for _i in range(_n_iu):
+                _a = _iu[_i]; _b = _iu[(_i + 1) % _n_iu]
+                for _j in range(_i + 2, _n_iu):
+                    if _i == 0 and _j == _n_iu - 1:
+                        continue
+                    _c = _iu[_j]; _d = _iu[(_j + 1) % _n_iu]
+                    if _segs_hit(_a, _b, _c, _d):
+                        raise RuntimeError(f"{_label} has self-intersecting polygon; aborting apply without mutating board")
+            return _canon_ring_iu(_iu)
 
-        # Add zones from create_plane results
-        zones_added = 0
+        def _chain_to_canon_ring_iu(_ch):
+            _pts = []
+            if hasattr(_ch, 'PointCount'):
+                for _pi in range(int(_ch.PointCount())):
+                    _p = _ch.CPoint(_pi) if hasattr(_ch, 'CPoint') else _ch.GetPoint(_pi)
+                    _pts.append((int(_p.x), int(_p.y)))
+            elif isinstance(_ch, (list, tuple)):
+                for _p in _ch:
+                    if hasattr(_p, 'x') and hasattr(_p, 'y'):
+                        _pts.append((int(_p.x), int(_p.y)))
+                    else:
+                        _pts.append((int(_p[0]), int(_p[1])))
+            else:
+                return None
+            return _canon_ring_iu(_pts)
+
+        def _tx_zone_outline_key(_z):
+            # Codex P85-H5: include BOTH exterior rings AND canonical interior holes!
+            try:
+                _ol = _z.Outline() if hasattr(_z, 'Outline') else None
+            except Exception:
+                return None
+            if _ol is None:
+                return None
+            def _extract_holes_for_idx(_ol_obj, _oi):
+                # Codex P86-M2: unified hole extraction shared across OutlineCount and
+                # fallback representations; positive HoleCount without Hole/CHole or
+                # HasHoles() without readable holes fails closed (returns None)!
+                _holes_out = []
+                _got_via_api = False
+                if hasattr(_ol_obj, 'HoleCount'):
+                    _hc = int(_ol_obj.HoleCount(_oi))
+                    if _hc > 0:
+                        if not (hasattr(_ol_obj, 'CHole') or hasattr(_ol_obj, 'Hole')):
+                            return None
+                        for _hi in range(_hc):
+                            _hch = _ol_obj.CHole(_oi, _hi) if hasattr(_ol_obj, 'CHole') else _ol_obj.Hole(_oi, _hi)
+                            _hr = _chain_to_canon_ring_iu(_hch)
+                            if _hr is None:
+                                return None
+                            _holes_out.append(_hr)
+                        _got_via_api = True
+                if not _got_via_api and (hasattr(_ol_obj, '_holes') or hasattr(_ol_obj, 'holes')):
+                    _rh = getattr(_ol_obj, '_holes', None) if hasattr(_ol_obj, '_holes') else getattr(_ol_obj, 'holes', None)
+                    _hseq = None
+                    if isinstance(_rh, dict):
+                        _hseq = _rh.get(_oi, ())
+                    elif isinstance(_rh, (list, tuple)):
+                        if _rh and isinstance(_rh[0], (list, tuple)) and _rh[0] and isinstance(_rh[0][0], (list, tuple)):
+                            _hseq = _rh[_oi] if _oi < len(_rh) else ()
+                        elif _oi == 0:
+                            _hseq = _rh
+                        else:
+                            _hseq = ()
+                    elif _rh:
+                        return None
+                    for _h in (_hseq or ()):
+                        _hr = _chain_to_canon_ring_iu(_h)
+                        if _hr is None:
+                            return None
+                        _holes_out.append(_hr)
+                return tuple(sorted(_holes_out))
+
+            try:
+                if hasattr(_ol, 'OutlineCount') and hasattr(_ol, 'Outline'):
+                    _entries = []
+                    _ocnt = int(_ol.OutlineCount())
+                    _any_holes = False
+                    for _oi in range(_ocnt):
+                        _ext = _chain_to_canon_ring_iu(_ol.Outline(_oi))
+                        if _ext is None:
+                            return None
+                        _ht = _extract_holes_for_idx(_ol, _oi)
+                        if _ht is None:
+                            return None
+                        if _ht:
+                            _any_holes = True
+                        _entries.append((_ext, _ht))
+                    if not _any_holes and hasattr(_ol, 'HasHoles') and bool(_ol.HasHoles()):
+                        return None
+                    return tuple(sorted(_entries))
+                if hasattr(_ol, '_pts') or hasattr(_ol, 'points'):
+                    _raw_pts = getattr(_ol, '_pts', None) if hasattr(_ol, '_pts') else getattr(_ol, 'points', None)
+                    _ext = _canon_ring_iu(_raw_pts or ())
+                    _ht = _extract_holes_for_idx(_ol, 0)
+                    if _ht is None:
+                        return None
+                    if not _ht and hasattr(_ol, 'HasHoles') and bool(_ol.HasHoles()):
+                        return None
+                    return ((_ext, _ht),)
+            except Exception:
+                return None
+            return None
+
+        def _populate_and_verify_outline(_zone, _pts_mm, _want_canon, _label):
+            # Codex P85-M5: check NewOutline()/Append() returns AND verify completed
+            # outline readback before entering Phase 2 so empty outlines can NEVER commit!
+            _ol = _zone.Outline()
+            if _ol is None:
+                raise RuntimeError(f"{_label} Outline() returned None; aborting apply without mutating board")
+            if _ol.NewOutline() is False:
+                raise RuntimeError(f"{_label} Outline.NewOutline() returned False; aborting apply without mutating board")
+            for _x, _y in _pts_mm:
+                if _ol.Append(mm_to_iu(_x), mm_to_iu(_y)) is False:
+                    raise RuntimeError(f"{_label} Outline.Append returned False; aborting apply without mutating board")
+            _got_ol = _tx_zone_outline_key(_zone)
+            if _got_ol != ((_want_canon, ()),):
+                raise RuntimeError(
+                    f"{_label} outline readback mismatch (got {_got_ol!r}, want {((_want_canon, ()),)!r}); "
+                    f"aborting apply without mutating board"
+                )
+
+        def _tx_zone_ra_flags(_z):
+            def _rb(_names):
+                for _nm in _names:
+                    if hasattr(_z, _nm):
+                        try:
+                            return bool(getattr(_z, _nm)())
+                        except Exception:
+                            return None
+                return None
+            return (
+                _rb(('GetDoNotAllowCopperPour', 'GetDoNotAllowZoneFills')),
+                _rb(('GetDoNotAllowTracks',)),
+                _rb(('GetDoNotAllowVias',)),
+                _rb(('GetDoNotAllowPads',)),
+                _rb(('GetDoNotAllowFootprints',)),
+            )
+
+        def _tx_zone_key(_z):
+            _zu = _tx_uuid(_z)
+            _is_ra = False
+            try:
+                _is_ra = bool(_z.GetIsRuleArea()) if hasattr(_z, 'GetIsRuleArea') else False
+            except Exception:
+                pass
+            _zn = ''
+            try:
+                _zn = str(_z.GetZoneName() or '') if hasattr(_z, 'GetZoneName') else ''
+            except Exception:
+                pass
+            _znc = None
+            try:
+                if hasattr(_z, 'GetNetCode'):
+                    _znc = int(_z.GetNetCode())
+            except Exception:
+                pass
+            _znn = ''
+            try:
+                if hasattr(_z, 'GetNet') and _z.GetNet() is not None:
+                    _znn = str(_z.GetNet().GetNetname() or '')
+            except Exception:
+                pass
+            _zlyrs = ()
+            try:
+                if hasattr(_z, 'GetLayerSet'):
+                    _zlyrs = tuple(sorted(int(l) for l in _z.GetLayerSet().Seq()))
+                elif hasattr(_z, 'GetLayer'):
+                    _zlyrs = (int(_z.GetLayer()),)
+            except Exception:
+                try:
+                    _zlyrs = (int(_z.GetLayer()),) if hasattr(_z, 'GetLayer') else ()
+                except Exception:
+                    _zlyrs = ()
+            # Codex P83-H6: include canonical outline geometry and rule-area prohibition
+            # flags in zone transaction identity so distinct anonymous zones NEVER collide!
+            _zol = _tx_zone_outline_key(_z)
+            _zra = _tx_zone_ra_flags(_z) if _is_ra else ()
+            return ('zone', _zu, _is_ra, _zn, _znc, _znn, _zlyrs, _zol, _zra)
+
+        # Codex P81-H4, P82-H1, P82-H2, P82-H3: pre-construct and validate ALL new/replacement
+        # copper pours & keepout zones in Phase 1 BEFORE mutating any copper or removing any zone!
+        _zones_to_remove = []
+        _prepared_keepout_zones = []
+        _prepared_pour_zones = []
         zones_skipped = 0
         zones_replaced = 0
-        new_zone_objs = []  # Track newly added zones so we can fill them below.
-        if hasattr(self, '_new_zones') and self._new_zones:
-            # Snapshot which (net_name, layer) pairs already have a POUR on
-            # the live board so we never add a duplicate -- and, per pair, the
-            # single-layer pours a `replace_existing` zone supersedes, which
-            # are exactly the zones the CLI writer drops from the file
-            # (plane_io.filter_zones_from_content; footprint zones are not in
-            # board.Zones()). Teardrop and rule areas are no pour (#1164), so
-            # they neither block a pour as a "duplicate" nor get replaced.
+        _pending_new_zones = list(getattr(self, '_new_zones', None) or ())
+        _pre_tx_zones = list(board.Zones()) if hasattr(board, 'Zones') else []
+        _pre_tx_zone_multiset = _TxCounter(_tx_zone_key(_z) for _z in _pre_tx_zones)
+        if _pending_new_zones:
             existing_zone_keys = set()
             replaceable = {}
-            try:
-                for existing_zone in board.Zones():
+            unreadable_layer_keys = set()
+            for existing_zone in _pre_tx_zones:
+                try:
+                    if existing_zone.GetIsRuleArea():
+                        continue
+                    if existing_zone.IsTeardropArea():
+                        continue
+                except Exception:
+                    pass
+                try:
+                    existing_net = existing_zone.GetNet().GetNetname()
+                except Exception:
+                    existing_net = ''
+                try:
+                    existing_layer = id_to_name.get(existing_zone.GetLayer(), '')
+                except Exception:
+                    existing_layer = ''
+                existing_zone_keys.add((existing_net, existing_layer))
+                # Codex P82-H2: NEVER treat a zone whose GetLayerSet() raised as single-layer!
+                _span = None
+                if hasattr(existing_zone, 'GetLayerSet'):
                     try:
-                        if existing_zone.GetIsRuleArea():
-                            continue
-                        if existing_zone.IsTeardropArea():
-                            continue
+                        _span = [id_to_name.get(l, '') for l in existing_zone.GetLayerSet().Seq()]
                     except Exception:
-                        pass
-                    try:
-                        existing_net = existing_zone.GetNet().GetNetname()
-                    except Exception:
-                        existing_net = ''
-                    try:
-                        # Canonical, to compare with zone_data['layer']: the
-                        # display name never matched a renamed layer, so a
-                        # re-run duplicated every pour on it (#1056).
-                        existing_layer = id_to_name.get(existing_zone.GetLayer(), '')
-                    except Exception:
-                        existing_layer = ''
-                    existing_zone_keys.add((existing_net, existing_layer))
-                    try:
-                        _span = [id_to_name.get(l, '')
-                                 for l in existing_zone.GetLayerSet().Seq()]
-                    except Exception:
-                        _span = [existing_layer]
-                    if len(_span) == 1 and _span[0]:
-                        replaceable.setdefault((existing_net, _span[0]),
-                                               []).append(existing_zone)
-            except Exception:
-                pass
+                        unreadable_layer_keys.add((existing_net, existing_layer))
+                        continue
+                else:
+                    _span = [existing_layer]
+                if len(_span) == 1 and _span[0]:
+                    replaceable.setdefault((existing_net, _span[0]), []).append(existing_zone)
 
-            # Names of existing rule areas so re-runs never duplicate the
-            # NPTH-slot keepouts (#448).
-            existing_zone_names = set()
-            try:
-                for existing_zone in board.Zones():
-                    try:
-                        existing_zone_names.add(existing_zone.GetZoneName())
-                    except Exception:
-                        pass
-            except Exception:
-                pass
+            # Codex P83-M3: only existing RULE AREAS (NEVER ordinary copper pours!) can
+            # satisfy a requested keepout by equivalence!
+            _existing_keepouts = []
+            for existing_zone in _pre_tx_zones:
+                try:
+                    if not existing_zone.GetIsRuleArea():
+                        continue
+                except Exception:
+                    continue
+                _ek_name = ''
+                try:
+                    _ek_name = str(existing_zone.GetZoneName() or '')
+                except Exception:
+                    pass
+                _ek_lids = None
+                try:
+                    if hasattr(existing_zone, 'GetLayerSet'):
+                        _ek_lids = {int(l) for l in existing_zone.GetLayerSet().Seq()}
+                    elif hasattr(existing_zone, 'GetLayer'):
+                        _ek_lids = {int(existing_zone.GetLayer())}
+                except Exception:
+                    _ek_lids = None
+                _ek_flags = _tx_zone_ra_flags(existing_zone)
+                _ek_ol = _tx_zone_outline_key(existing_zone)
+                _existing_keepouts.append((_ek_name, _ek_lids, _ek_flags, _ek_ol))
 
-            for zone_data in self._new_zones:
+            _staged_pour_sigs = set()
+            _staged_keepout_sigs = set()
+            for zone_data in _pending_new_zones:
                 if zone_data.get('keepout'):
-                    # NPTH-slot copper_pour keepout rule area (#448) -- mirrors
-                    # the CLI's generate_keepout_zone_sexpr output.
+                    # Codex P82-H3, P83-M3, P83-L1: validate keepout layers & non-degenerate
+                    # polygon, check equivalence only against existing rule areas, and verify
+                    # rule-area status, layer set, and prohibition flags via getters!
                     kname = zone_data.get('name', '')
-                    if kname and kname in existing_zone_names:
+                    _k_layers = list(zone_data.get('layers') or ())
+                    if not _k_layers:
+                        raise RuntimeError(f"Keepout zone {kname!r} has empty layers; aborting apply without mutating board")
+                    _k_lids = [_plan_get_layer_id(lname) for lname in _k_layers]
+                    _k_lids_set = {int(l) for l in _k_lids}
+                    _k_pts = list(zone_data.get('polygon_points') or ())
+                    _k_canon = _validate_and_canon_poly_mm(_k_pts, f"Keepout zone {kname!r}")
+                    _k_sig = (kname, tuple(sorted(_k_lids_set)), _k_canon)
+                    if _k_sig in _staged_keepout_sigs:
+                        raise RuntimeError(
+                            f"Duplicate equivalent keepout zone request {kname!r}; aborting apply without mutating board"
+                        )
+                    # Codex P84-H7: require AFFIRMATIVE proof of equivalent outline, layers,
+                    # AND pour/track/via prohibition flags before skipping a requested keepout!
+                    _matched_existing_ko = False
+                    if kname:
+                        for _ek_name, _ek_lids, _ek_flags, _ek_ol in _existing_keepouts:
+                            if _ek_name != kname:
+                                continue
+                            if _ek_lids is None or not _k_lids_set.issubset(_ek_lids):
+                                continue
+                            if _ek_flags[0] is not True or _ek_flags[1] is not False or _ek_flags[2] is not False:
+                                continue
+                            if _ek_ol is None or _ek_ol != ((_k_canon, ()),):
+                                continue
+                            _matched_existing_ko = True
+                            break
+                    if _matched_existing_ko:
                         zones_skipped += 1
                         continue
+                    zone = pcbnew.ZONE(board)
+                    if zone.SetIsRuleArea(True) is False:
+                        raise RuntimeError(f"Keepout zone {kname!r} SetIsRuleArea(True) returned False")
+                    _cp_setter = (getattr(zone, 'SetDoNotAllowCopperPour', None)
+                                  or getattr(zone, 'SetDoNotAllowZoneFills', None))
+                    if _cp_setter is None:
+                        raise RuntimeError(f"Keepout zone {kname!r} lacks SetDoNotAllowCopperPour/SetDoNotAllowZoneFills")
+                    if _cp_setter(True) is False:
+                        raise RuntimeError(f"Keepout zone {kname!r} pour-prohibition setter returned False")
+                    if zone.SetDoNotAllowTracks(False) is False:
+                        raise RuntimeError(f"Keepout zone {kname!r} SetDoNotAllowTracks(False) returned False")
+                    if zone.SetDoNotAllowVias(False) is False:
+                        raise RuntimeError(f"Keepout zone {kname!r} SetDoNotAllowVias(False) returned False")
                     try:
-                        zone = pcbnew.ZONE(board)
-                        zone.SetIsRuleArea(True)
-                        zone.SetDoNotAllowCopperPour(True)
-                        zone.SetDoNotAllowTracks(False)
-                        zone.SetDoNotAllowVias(False)
+                        zone.SetDoNotAllowPads(False)
+                        zone.SetDoNotAllowFootprints(False)
+                    except AttributeError:
+                        pass
+                    if kname:
+                        if zone.SetZoneName(kname) is False:
+                            raise RuntimeError(f"Keepout zone {kname!r} SetZoneName returned False")
+                    lset = pcbnew.LSET()
+                    for lid in _k_lids:
                         try:
-                            zone.SetDoNotAllowPads(False)
-                            zone.SetDoNotAllowFootprints(False)
+                            lset.AddLayer(lid)
                         except AttributeError:
-                            pass  # older pcbnew API names
-                        if kname:
-                            zone.SetZoneName(kname)
-                        lset = pcbnew.LSET()
-                        for lname in zone_data.get('layers', []):
-                            lid = get_layer_id(lname)
-                            try:
-                                lset.AddLayer(lid)
-                            except AttributeError:
-                                lset.addLayer(lid)  # older binding name
-                        zone.SetLayerSet(lset)
-                        outline = zone.Outline()
-                        outline.NewOutline()
-                        for x, y in zone_data['polygon_points']:
-                            outline.Append(mm_to_iu(x), mm_to_iu(y))
-                        try:
-                            zone.HatchBorder()
-                        except Exception:
-                            pass
-                        board.Add(zone)
-                        zones_added += 1
-                    except Exception as e:
-                        print(f"Failed to add NPTH-slot keepout {kname}: {e}")
+                            lset.addLayer(lid)
+                    if zone.SetLayerSet(lset) is False:
+                        raise RuntimeError(f"Keepout zone {kname!r} SetLayerSet returned False")
+                    # Codex P83-M3: readback-verify rule-area flag, layer set, and prohibition flags!
+                    if not hasattr(zone, 'GetIsRuleArea') or not bool(zone.GetIsRuleArea()):
+                        raise RuntimeError(f"Keepout zone {kname!r} GetIsRuleArea() readback was not True")
+                    if not hasattr(zone, 'GetLayerSet'):
+                        raise RuntimeError(f"Keepout zone {kname!r} lacks GetLayerSet() for readback verification")
+                    _got_klids = {int(l) for l in zone.GetLayerSet().Seq()}
+                    if _got_klids != _k_lids_set:
+                        raise RuntimeError(
+                            f"Keepout zone {kname!r} layer set readback mismatch: got {sorted(_got_klids)}, want {sorted(_k_lids_set)}"
+                        )
+                    _cp_getter = (getattr(zone, 'GetDoNotAllowCopperPour', None)
+                                  or getattr(zone, 'GetDoNotAllowZoneFills', None))
+                    if _cp_getter is not None and not bool(_cp_getter()):
+                        raise RuntimeError(f"Keepout zone {kname!r} pour-prohibition readback was False")
+                    if hasattr(zone, 'GetDoNotAllowTracks') and bool(zone.GetDoNotAllowTracks()):
+                        raise RuntimeError(f"Keepout zone {kname!r} GetDoNotAllowTracks() readback was True")
+                    if hasattr(zone, 'GetDoNotAllowVias') and bool(zone.GetDoNotAllowVias()):
+                        raise RuntimeError(f"Keepout zone {kname!r} GetDoNotAllowVias() readback was True")
+                    if kname and hasattr(zone, 'GetZoneName') and str(zone.GetZoneName() or '') != kname:
+                        raise RuntimeError(
+                            f"Keepout zone name readback mismatch: got {zone.GetZoneName()!r}, want {kname!r}"
+                        )
+                    _populate_and_verify_outline(zone, _k_pts, _k_canon, f"Keepout zone {kname!r}")
+                    try:
+                        zone.HatchBorder()
+                    except Exception:
+                        pass
+                    # Codex P83-H6 & P84-M5: refuse ANY anonymous zone addition whose transaction
+                    # key collides with an existing surviving zone (indistinguishable under fresh wrappers)!
+                    if not _tx_uuid(zone) and _pre_tx_zone_multiset[_tx_zone_key(zone)] > 0:
+                        raise RuntimeError(
+                            f"Keepout zone {kname!r} has empty KIID colliding with an existing zone; "
+                            f"refusing ambiguous transaction without mutating board"
+                        )
+                    _staged_keepout_sigs.add(_k_sig)
+                    _existing_keepouts.append((kname, _k_lids_set, (True, False, False, False, False), ((_k_canon, ()),)))
+                    _prepared_keepout_zones.append(zone)
                     continue
+
                 key = (zone_data.get('net_name', ''), zone_data.get('layer', ''))
-                if zone_data.get('replace_existing') and key in replaceable:
-                    # Skip existing zones UNCHECKED (route_planes.py without
-                    # --skip-existing-zones): the engine replaces this net's
-                    # pour on the layer, so delete the old one, as the CLI
-                    # writer does. Once per pair -- a shared layer's split
-                    # returns several polygons for one net, and the later
-                    # ones must not delete the earlier.
-                    for _old in replaceable.pop(key):
-                        board.RemoveNative(_old)
-                        zones_replaced += 1
-                    existing_zone_keys.discard(key)
-                    print(f"Replacing existing zone for '{key[0]}' on {key[1]}")
+                _z_pts = list(zone_data.get('polygon_points') or ())
+                _z_canon = _validate_and_canon_poly_mm(_z_pts, f"Zone for '{key[0]}' on {key[1]}")
+                _z_sig = (key, _z_canon)
+                if _z_sig in _staged_pour_sigs:
+                    raise RuntimeError(
+                        f"Duplicate equivalent zone request for '{key[0]}' on {key[1]}; aborting apply without mutating board"
+                    )
+                _staged_pour_sigs.add(_z_sig)
+
+                _z_replaces = []
+                if zone_data.get('replace_existing'):
+                    if key in unreadable_layer_keys:
+                        raise RuntimeError(
+                            f"Cannot establish full layer set for existing zone '{key[0]}' on {key[1]}; "
+                            f"refusing replacement without mutating board"
+                        )
+                    if key in replaceable:
+                        _z_replaces = list(replaceable.pop(key))
+                        existing_zone_keys.discard(key)
+                    elif key in existing_zone_keys:
+                        raise RuntimeError(
+                            f"Existing zone for '{key[0]}' on {key[1]} is not single-layer replaceable; "
+                            f"aborting apply without mutating board"
+                        )
                 elif key in existing_zone_keys:
                     print(f"Skipping new zone for '{key[0]}' on {key[1]} "
                           f"(zone already exists on board)")
                     zones_skipped += 1
                     continue
+
+                _z_lid = _plan_get_layer_id(zone_data['layer'])
                 zone = pcbnew.ZONE(board)
-                # Prefer looking up the net by name on the live board - net_id
-                # values can drift between the parser and pcbnew (different
-                # ordering for KiCad 10, or stale disk state vs. live board).
-                # Fall back to SetNetCode if the name isn't found.
-                net_assigned = False
+                _want_z_net_id = None
                 net_name = zone_data.get('net_name')
                 if net_name:
+                    # Codex P83-H5: for named requests, require successful live FindNet(net_name)
+                    # resolution (NEVER fall back to a potentially stale numeric zone_data['net_id']!)
+                    # and verify BOTH live net name and net code!
                     try:
                         net_item = board.FindNet(net_name)
-                    except Exception:
-                        net_item = None
-                    if net_item:
-                        zone.SetNet(net_item)
-                        net_assigned = True
-                if not net_assigned:
-                    zone.SetNetCode(zone_data['net_id'])
-                zone.SetLayer(get_layer_id(zone_data['layer']))
-
-                # Set zone outline from polygon points
-                outline = zone.Outline()
-                outline.NewOutline()
-                for x, y in zone_data['polygon_points']:
-                    outline.Append(mm_to_iu(x), mm_to_iu(y))
-
-                # Fill priority: overlapping zones MUST differ, or KiCad has no
-                # defined winner for the contested area and tie-breaks on KIID
-                # -- the fill then moves between runs (see
-                # kicad_writer.zone_overlap_priorities). The CLI writes
-                # (priority N) into the s-expr; this is the GUI's equivalent.
+                    except Exception as _fne:
+                        raise RuntimeError(
+                            f"board.FindNet({net_name!r}) failed: {_fne}; aborting apply without mutating board"
+                        ) from _fne
+                    if not net_item:
+                        raise RuntimeError(
+                            f"Live board has no net named {net_name!r}; aborting apply without mutating board"
+                        )
+                    if hasattr(net_item, 'GetNetname'):
+                        _resolved_nn = str(net_item.GetNetname() or '')
+                        if _resolved_nn != net_name:
+                            raise RuntimeError(
+                                f"board.FindNet({net_name!r}) returned mismatched net {_resolved_nn!r}; "
+                                f"aborting apply without mutating board"
+                            )
+                    if hasattr(net_item, 'GetNetCode'):
+                        _want_z_net_id = int(net_item.GetNetCode())
+                    _r_sn = zone.SetNet(net_item)
+                    if _r_sn is False:
+                        raise RuntimeError("ZONE.SetNet returned False; aborting apply without mutating board")
+                    if hasattr(zone, 'GetNet'):
+                        _gn = zone.GetNet()
+                        if _gn is None:
+                            raise RuntimeError(f"Prepared zone GetNet() returned None for {net_name!r}")
+                        if hasattr(_gn, 'GetNetname'):
+                            _got_znn = str(_gn.GetNetname() or '')
+                            if _got_znn != net_name:
+                                raise RuntimeError(
+                                    f"Prepared zone net name mismatch: got {_got_znn!r}, want {net_name!r}; "
+                                    f"aborting apply without mutating board"
+                                )
+                else:
+                    _raw_nid = zone_data.get('net_id', 0)
+                    if isinstance(_raw_nid, bool) or not isinstance(_raw_nid, int) or _raw_nid < 0:
+                        raise RuntimeError(f"Invalid unnamed zone net_id {_raw_nid!r}; aborting apply without mutating board")
+                    _want_z_net_id = _raw_nid
+                    if zone.SetNetCode(_want_z_net_id) is False:
+                        raise RuntimeError("ZONE.SetNetCode returned False; aborting apply without mutating board")
+                if _want_z_net_id is not None and hasattr(zone, 'GetNetCode'):
+                    _got_znc = int(zone.GetNetCode())
+                    if _got_znc != int(_want_z_net_id):
+                        raise RuntimeError(
+                            f"Prepared zone net mismatch: got {_got_znc}, want {_want_z_net_id}; "
+                            f"aborting apply without mutating board"
+                        )
+                if zone.SetLayer(_z_lid) is False:
+                    raise RuntimeError("ZONE.SetLayer returned False; aborting apply without mutating board")
+                if hasattr(zone, 'GetLayer'):
+                    _got_zl = int(zone.GetLayer())
+                    if _got_zl != int(_z_lid):
+                        raise RuntimeError(
+                            f"Prepared zone layer mismatch: got {_got_zl}, want {_z_lid}; "
+                            f"aborting apply without mutating board"
+                        )
+                _populate_and_verify_outline(zone, _z_pts, _z_canon, f"Zone for '{key[0]}' on {key[1]}")
+                # Codex P84-M7: verify ALL required pour property setters & available readbacks!
                 _zprio = int(zone_data.get('priority', 0) or 0)
                 if _zprio:
-                    # SetAssignedPriority is the KiCad 7+ name; older builds
-                    # expose SetPriority.
                     _setter = (getattr(zone, 'SetAssignedPriority', None)
                                or getattr(zone, 'SetPriority', None))
-                    if _setter:
-                        _setter(_zprio)
-
-                # Set zone properties
-                zone.SetLocalClearance(mm_to_iu(zone_data.get('clearance', 0.2)))
-                zone.SetMinThickness(mm_to_iu(zone_data.get('min_thickness', 0.1)))
-                zone.SetPadConnection(
+                    if _setter is None:
+                        raise RuntimeError(f"Zone for '{key[0]}' on {key[1]} lacks priority setter for priority={_zprio}")
+                    if _setter(_zprio) is False:
+                        raise RuntimeError(f"Zone priority setter returned False for '{key[0]}' on {key[1]}")
+                    _pgetter = (getattr(zone, 'GetAssignedPriority', None)
+                                or getattr(zone, 'GetPriority', None))
+                    if _pgetter is not None and int(_pgetter()) != _zprio:
+                        raise RuntimeError(f"Zone priority readback mismatch: got {_pgetter()!r}, want {_zprio}")
+                _z_cl_iu = int(mm_to_iu(zone_data.get('clearance', 0.2)))
+                if zone.SetLocalClearance(_z_cl_iu) is False:
+                    raise RuntimeError(f"ZONE.SetLocalClearance({_z_cl_iu}) returned False for '{key[0]}' on {key[1]}")
+                if hasattr(zone, 'GetLocalClearance') and int(zone.GetLocalClearance()) != _z_cl_iu:
+                    raise RuntimeError(f"ZONE.GetLocalClearance mismatch: got {zone.GetLocalClearance()!r}, want {_z_cl_iu}")
+                _z_mt_iu = int(mm_to_iu(zone_data.get('min_thickness', 0.1)))
+                if zone.SetMinThickness(_z_mt_iu) is False:
+                    raise RuntimeError(f"ZONE.SetMinThickness({_z_mt_iu}) returned False for '{key[0]}' on {key[1]}")
+                if hasattr(zone, 'GetMinThickness') and int(zone.GetMinThickness()) != _z_mt_iu:
+                    raise RuntimeError(f"ZONE.GetMinThickness mismatch: got {zone.GetMinThickness()!r}, want {_z_mt_iu}")
+                _z_pc_want = (
                     pcbnew.ZONE_CONNECTION_THERMAL
                     if zone_data.get('thermal_relief')
-                    else pcbnew.ZONE_CONNECTION_FULL)
-                # PARITY (review finding 4): the CLI writer stamps every zone
-                # with (thermal_gap 0.2)(thermal_bridge_width 0.2)
-                # (kicad_writer.generate_zone_sexpr defaults). A fresh
-                # pcbnew.ZONE carries KiCad's 0.5/0.5 defaults, so with
-                # thermal relief on, GUI pours got 0.5mm spokes/gaps vs the
-                # CLI's 0.2 -- different fill geometry and spoke ampacity.
-                # Keep these two numbers in lockstep with kicad_writer.
-                try:
-                    zone.SetThermalReliefGap(mm_to_iu(0.2))
-                    zone.SetThermalReliefSpokeWidth(mm_to_iu(0.2))
-                except Exception:
-                    pass    # ancient pcbnew without the setters
-                # Hatch the outline so the zone is visible immediately;
-                # the actual copper fill is computed below via ZONE_FILLER.
+                    else pcbnew.ZONE_CONNECTION_FULL
+                )
+                if zone.SetPadConnection(_z_pc_want) is False:
+                    raise RuntimeError(f"ZONE.SetPadConnection returned False for '{key[0]}' on {key[1]}")
+                if hasattr(zone, 'GetPadConnection') and zone.GetPadConnection() != _z_pc_want:
+                    raise RuntimeError(f"ZONE.GetPadConnection mismatch: got {zone.GetPadConnection()!r}, want {_z_pc_want!r}")
+                _z_tr_iu = int(mm_to_iu(0.2))
+                if zone_data.get('thermal_relief'):
+                    if hasattr(zone, 'SetThermalReliefGap'):
+                        if zone.SetThermalReliefGap(_z_tr_iu) is False:
+                            raise RuntimeError(f"ZONE.SetThermalReliefGap returned False for '{key[0]}' on {key[1]}")
+                        if hasattr(zone, 'GetThermalReliefGap') and int(zone.GetThermalReliefGap()) != _z_tr_iu:
+                            raise RuntimeError("ZONE.GetThermalReliefGap readback mismatch")
+                    if hasattr(zone, 'SetThermalReliefSpokeWidth'):
+                        if zone.SetThermalReliefSpokeWidth(_z_tr_iu) is False:
+                            raise RuntimeError(f"ZONE.SetThermalReliefSpokeWidth returned False for '{key[0]}' on {key[1]}")
+                        if hasattr(zone, 'GetThermalReliefSpokeWidth') and int(zone.GetThermalReliefSpokeWidth()) != _z_tr_iu:
+                            raise RuntimeError("ZONE.GetThermalReliefSpokeWidth readback mismatch")
+                else:
+                    try:
+                        zone.SetThermalReliefGap(_z_tr_iu)
+                        zone.SetThermalReliefSpokeWidth(_z_tr_iu)
+                    except Exception:
+                        pass
                 try:
                     zone.HatchBorder()
                 except Exception:
                     pass
+                _repl_keys_cnt = _TxCounter(_tx_zone_key(_rz) for _rz in _z_replaces)
+                _zk_new = _tx_zone_key(zone)
+                if not _tx_uuid(zone) and (_pre_tx_zone_multiset[_zk_new] - _repl_keys_cnt[_zk_new]) > 0:
+                    raise RuntimeError(
+                        f"Zone for '{key[0]}' on {key[1]} has empty KIID colliding with an existing zone; "
+                        f"refusing ambiguous transaction without mutating board"
+                    )
+                if _z_replaces:
+                    _zones_to_remove.extend(_z_replaces)
+                _prepared_pour_zones.append((zone, key, bool(_z_replaces)))
 
-                board.Add(zone)
-                new_zone_objs.append(zone)
+        def _checked_remove(_it):
+            _cnt_before = len(list(board.GetTracks()))
+            _res_rm = board.RemoveNative(_it)
+            if _res_rm is False:
+                raise RuntimeError("board.RemoveNative returned False")
+            if len(list(board.GetTracks())) != _cnt_before - 1:
+                raise RuntimeError("board.RemoveNative did not remove item from live board")
+
+        def _checked_add(_it):
+            _cnt_before = len(list(board.GetTracks()))
+            _res_ad = board.Add(_it)
+            if _res_ad is False:
+                raise RuntimeError("board.Add returned False")
+            if len(list(board.GetTracks())) != _cnt_before + 1:
+                raise RuntimeError("board.Add did not insert item onto live board")
+
+        _valid_cu_set = set(
+            getattr(getattr(self, 'pcb_data', None), 'board_info', None).copper_layers or ()
+        ) if getattr(getattr(self, 'pcb_data', None), 'board_info', None) else None
+        if not _valid_cu_set:
+            _valid_cu_set = set(name_to_id.keys()) if name_to_id else None
+
+        _attempted_removes = []
+        _confirmed_removes = _TxCounter()
+        _attempted_adds = []
+        _attempted_zone_removes = []
+        _confirmed_zone_removes = _TxCounter()
+        _attempted_zone_adds = []
+        _swap_journal = {}
+        vias_added = 0
+        tracks_added = 0
+        zones_added = 0
+        new_zone_objs = []
+        try:
+            from .gui_utils import move_copper_graphics_to_silkscreen_board
+            gfx_moved = move_copper_graphics_to_silkscreen_board(board)
+            if gfx_moved:
+                print(f"Moved {gfx_moved} copper graphic(s)/logo(s) to silkscreen")
+
+            if _matched_strip_items:
+                for item in _matched_strip_items:
+                    _rk = _tx_item_key(item)
+                    _attempted_removes.append((item, _rk))
+                    _checked_remove(item)
+                    _confirmed_removes[_rk] += 1
+                print(f"Removed {len(_matched_strip_items)} cleanup-stripped segment(s)/via(s)")
+
+            if _ripped_items:
+                for item in _ripped_items:
+                    _rk = _tx_item_key(item)
+                    _attempted_removes.append((item, _rk))
+                    _checked_remove(item)
+                    _confirmed_removes[_rk] += 1
+                print(f"Removed {len(_ripped_items)} old track/via(s) of {len(ripped)} ripped net(s)")
+
+            _swaps = getattr(self, '_reconnect_swap_data', None) or {}
+            # Codex P80-H1: dispatch ALL FOUR swap channels (including target_swap_info)!
+            if any(_swaps.get(k) for k in ('target_swap_info',
+                                           'single_ended_target_swap_info',
+                                           'all_segment_modifications',
+                                           'pad_swaps')):
+                # Codex P79-H2 & P80-H1/H2: journal swaps strictly and let failures roll back tx!
+                from .board_swaps import apply_swaps_to_board
+                apply_swaps_to_board(
+                    board, _swaps, journal=_swap_journal, strict=True,
+                    valid_copper_layers=_valid_cu_set,
+                )
+                print("Applied reconnect swap/modification channel(s) "
+                      "to the live board (#484)")
+
+            for via in _prepared_vias:
+                _attempted_adds.append((via, _tx_item_key(via)))
+                _checked_add(via)
+                vias_added += 1
+            for track in _prepared_tracks:
+                _attempted_adds.append((track, _tx_item_key(track)))
+                _checked_add(track)
+                tracks_added += 1
+
+            # Codex P81-H4 & P82-H1: apply zone removals & additions inside the SAME transaction!
+            for _old_z in _zones_to_remove:
+                _zk = _tx_zone_key(_old_z)
+                _attempted_zone_removes.append((_old_z, _zk))
+                _z_cnt_b = len(list(board.Zones())) if hasattr(board, 'Zones') else None
+                _r_zrm = board.RemoveNative(_old_z)
+                if _r_zrm is False or (_z_cnt_b is not None and len(list(board.Zones())) != _z_cnt_b - 1):
+                    raise RuntimeError("board.RemoveNative failed for replaced zone")
+                _confirmed_zone_removes[_zk] += 1
+                zones_replaced += 1
+            for _kz in _prepared_keepout_zones:
+                _zk = _tx_zone_key(_kz)
+                _attempted_zone_adds.append((_kz, _zk))
+                _z_cnt_b = len(list(board.Zones())) if hasattr(board, 'Zones') else None
+                _r_zad = board.Add(_kz)
+                if _r_zad is False or (_z_cnt_b is not None and len(list(board.Zones())) != _z_cnt_b + 1):
+                    raise RuntimeError("board.Add failed for keepout zone")
                 zones_added += 1
+            for _pz, _zkey, _was_rep in _prepared_pour_zones:
+                if _was_rep:
+                    print(f"Replacing existing zone for '{_zkey[0]}' on {_zkey[1]}")
+                _zk = _tx_zone_key(_pz)
+                _attempted_zone_adds.append((_pz, _zk))
+                _z_cnt_b = len(list(board.Zones())) if hasattr(board, 'Zones') else None
+                _r_zad = board.Add(_pz)
+                if _r_zad is False or (_z_cnt_b is not None and len(list(board.Zones())) != _z_cnt_b + 1):
+                    raise RuntimeError("board.Add failed for copper pour zone")
+                new_zone_objs.append(_pz)
+                zones_added += 1
+        except Exception as _tx_err:
+            _rb_errors = []
+            # 0. Roll back zone additions & removals using stable `_tx_zone_key` multisets
+            #    with full exception isolation so a zone error NEVER interrupts copper rollback (Codex P82-H1)!
+            if _attempted_zone_adds or _attempted_zone_removes:
+                _live_zones_now = None
+                if hasattr(board, 'Zones'):
+                    try:
+                        _live_zones_now = list(board.Zones())
+                    except Exception as _zge:
+                        _rb_errors.append(f"Zones() failed during rollback: {_zge}")
+                _surviving_z_exp = _pre_tx_zone_multiset - _confirmed_zone_removes
+                if _live_zones_now is not None:
+                    _live_z_by_key = {}
+                    for _lz in _live_zones_now:
+                        _live_z_by_key.setdefault(_tx_zone_key(_lz), []).append(_lz)
+                    for _za, _zak in reversed(_attempted_zone_adds):
+                        _zcands = _live_z_by_key.get(_zak)
+                        if _zcands and len(_zcands) > _surviving_z_exp[_zak]:
+                            _z_rm_target = next((_c for _c in _zcands if _c is _za), _zcands[0])
+                            _zcands.remove(_z_rm_target)
+                            try:
+                                _r_zrm = board.RemoveNative(_z_rm_target)
+                                if _r_zrm is False:
+                                    _rb_errors.append("RemoveNative added zone returned False")
+                            except Exception as _re_za:
+                                _rb_errors.append(f"RemoveNative added zone failed: {_re_za}")
+                else:
+                    for _za, _zak in reversed(_attempted_zone_adds):
+                        try:
+                            _r_zrm = board.RemoveNative(_za)
+                            if _r_zrm is False:
+                                _rb_errors.append("RemoveNative added zone returned False")
+                        except Exception as _re_za:
+                            _rb_errors.append(f"RemoveNative added zone failed: {_re_za}")
+                _cur_z_multiset = None
+                if hasattr(board, 'Zones'):
+                    try:
+                        _cur_z_multiset = _TxCounter(_tx_zone_key(_z) for _z in list(board.Zones()))
+                    except Exception as _zge2:
+                        _rb_errors.append(f"Zones() failed before restore: {_zge2}")
+                for _zr, _zrk in reversed(_attempted_zone_removes):
+                    if _cur_z_multiset is None or _cur_z_multiset[_zrk] < _pre_tx_zone_multiset[_zrk]:
+                        try:
+                            _r_zad = board.Add(_zr)
+                            if _r_zad is False:
+                                _rb_errors.append("Re-add removed zone returned False")
+                            elif _cur_z_multiset is not None:
+                                _cur_z_multiset[_zrk] += 1
+                        except Exception as _re_zr:
+                            _rb_errors.append(f"Re-add removed zone failed: {_re_zr}")
+                if hasattr(board, 'Zones'):
+                    try:
+                        _post_z_multiset = _TxCounter(_tx_zone_key(_z) for _z in list(board.Zones()))
+                        if _post_z_multiset != _pre_tx_zone_multiset:
+                            _rb_errors.append("post-rollback board zone multiset diverged from pre-transaction snapshot")
+                    except Exception as _ze_v:
+                        _rb_errors.append(f"post-rollback zone verification failed: {_ze_v}")
+            # 1. Undo swap layer/net mutations (including pads & stubs) in reverse order first,
+            #    verifying BOTH return value and post-call getter (Codex P80-H1)!
+            for _sw_item, _old_l in reversed(_swap_journal.get('layer_changes') or ()):
+                try:
+                    _r_sl = _sw_item.SetLayer(_old_l)
+                    if _r_sl is False or _sw_item.GetLayer() != _old_l:
+                        _rb_errors.append(f"Restore swap track layer failed (ret={_r_sl!r}, actual={_sw_item.GetLayer()!r}, want={_old_l!r})")
+                except Exception as _re_sl:
+                    _rb_errors.append(f"Restore swap track layer failed: {_re_sl}")
+            for _sw_item, _old_n in reversed(_swap_journal.get('net_changes') or ()):
+                try:
+                    _r_sn = _sw_item.SetNetCode(_old_n)
+                    if _r_sn is False or _sw_item.GetNetCode() != _old_n:
+                        _rb_errors.append(f"Restore swap item net failed (ret={_r_sn!r}, actual={_sw_item.GetNetCode()!r}, want={_old_n!r})")
+                except Exception as _re_sn:
+                    _rb_errors.append(f"Restore swap item net failed: {_re_sn}")
+            # 2. Remove added items (both prepared copper AND swap-added tracks) by full stable
+            #    identity (including protection attrs), only removing copies in excess of expected
+            #    surviving pre-tx items so a pre-insert `board.Add` failure can never remove an
+            #    untouched pre-existing item with same key!
+            _all_added_pairs = list(_attempted_adds) + [
+                (_st, _tx_item_key(_st)) for _st in (_swap_journal.get('added_tracks') or ())
+            ]
+            _surviving_expected = _pre_tx_multiset - _confirmed_removes
+            try:
+                _live_now = list(board.GetTracks())
+            except Exception as _ge:
+                _live_now = None
+                _rb_errors.append(f"GetTracks failed during rollback: {_ge}")
+            if _live_now is not None:
+                _live_by_key = {}
+                for _lt in _live_now:
+                    _live_by_key.setdefault(_tx_item_key(_lt), []).append(_lt)
+                for _ai, _ak in reversed(_all_added_pairs):
+                    _cands = _live_by_key.get(_ak)
+                    if _cands and len(_cands) > _surviving_expected[_ak]:
+                        _target_rm = next((_c for _c in _cands if _c is _ai), _cands[0])
+                        _cands.remove(_target_rm)
+                        try:
+                            _r_rma = board.RemoveNative(_target_rm)
+                            if _r_rma is False:
+                                _rb_errors.append("RemoveNative added item returned False")
+                        except Exception as _re_a:
+                            _rb_errors.append(f"RemoveNative added item failed: {_re_a}")
+            else:
+                for _ai, _ak in reversed(_all_added_pairs):
+                    try:
+                        _r_rma = board.RemoveNative(_ai)
+                        if _r_rma is False:
+                            _rb_errors.append("RemoveNative added item returned False")
+                    except Exception as _re_a:
+                        _rb_errors.append(f"RemoveNative added item failed: {_re_a}")
+            # 3. Restore removed tracks/vias that are still absent (by stable multiset deficit)!
+            try:
+                _cur_multiset = _TxCounter(_tx_item_key(_t) for _t in list(board.GetTracks()))
+            except Exception as _ge2:
+                _cur_multiset = None
+                _rb_errors.append(f"GetTracks failed before restore: {_ge2}")
+            for _ri, _rk in reversed(_attempted_removes):
+                if _cur_multiset is None or _cur_multiset[_rk] < _pre_tx_multiset[_rk]:
+                    try:
+                        _r_add = board.Add(_ri)
+                        if _r_add is False:
+                            _rb_errors.append("Re-add removed item returned False")
+                        elif _cur_multiset is not None:
+                            _cur_multiset[_rk] += 1
+                    except Exception as _re_r:
+                        _rb_errors.append(f"Re-add removed item failed: {_re_r}")
+            # 4. Restore board + footprint graphic layers and verify restoration!
+            for _drw, _orig_l in _gfx_orig_layers:
+                try:
+                    if _drw.GetLayer() != _orig_l:
+                        _r_gl = _drw.SetLayer(_orig_l)
+                        if _r_gl is False or _drw.GetLayer() != _orig_l:
+                            _rb_errors.append(f"Restore graphic layer failed (want={_orig_l!r}, actual={_drw.GetLayer()!r})")
+                except Exception as _re_g:
+                    _rb_errors.append(f"Restore graphic layer failed: {_re_g}")
+            # 5. Final post-rollback multiset verification against pre-tx snapshot (Codex P79-H3, P80-H3)!
+            try:
+                _post_rb_multiset = _TxCounter(_tx_item_key(_t) for _t in list(board.GetTracks()))
+                if _post_rb_multiset != _pre_tx_multiset:
+                    _rb_errors.append("post-rollback board copper multiset diverged from pre-transaction snapshot")
+            except Exception as _ge3:
+                _rb_errors.append(f"post-rollback verification failed: {_ge3}")
+            if _rb_errors:
+                raise RuntimeError(
+                    f"GUI board apply failed ({_tx_err}) and rollback was incomplete "
+                    f"({'; '.join(_rb_errors)}); manual board reload required"
+                ) from _tx_err
+            raise
+
+        # One-shot state cleared ONLY after full copper + zone transaction commit (Codex P78-H6, P81-H4)!
+        self._strip_segments = []
+        self._reconnect_swap_data = {}
+        if hasattr(self, '_new_vias'):
+            self._new_vias = []
+        if hasattr(self, '_new_segments'):
+            self._new_segments = []
+        if hasattr(self, '_new_zones'):
             self._new_zones = []
 
         if vias_added > 0 or tracks_added > 0 or zones_added > 0:

@@ -195,9 +195,9 @@ ROWS = [
      "        if base:",
      (T_STAMP,), 'KILLED'),
     ('stamper-skips-a-block-with-any-token', 'w',
-     "        if not missing:\n            continue\n        k = blk.find('(net')",
-     "        if len(missing) != len(stamps_by_uuid[um.group(1)]):\n            continue\n"
-     "        k = blk.find('(net')",
+     "        if not missing:\n            continue\n        k = _find_depth1_child_offset(blk, ('net', 'uuid', 'tstamp'))",
+     "        if len(missing) != len(stamps_by_uuid[bu]):\n            continue\n"
+     "        k = _find_depth1_child_offset(blk, ('net', 'uuid', 'tstamp'))",
      (T_STAMP,), 'KILLED'),
     ('place-fanout-clearance-stamp-removed', 'x',
      "        _ship962(args.output_file, _input_vias962, context='place_fanout_clearance')",

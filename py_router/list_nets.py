@@ -155,36 +155,53 @@ def read_design_rules(pcb_path):
     """
     classes = {}
     assignments = {}
+    assignments_all = {}
     patterns = []       # list of (glob_pattern, class_name) from netclass_patterns
     constraints = {}
     source = None
 
-    pro_path = os.path.splitext(pcb_path)[0] + '.kicad_pro'
+    # Codex P38-H1: use canonical sibling lookup (handles symlinks and live boards
+    # whose .kicad_pcb is absent on disk while sibling .kicad_pro exists).
+    try:
+        from kicad_dru import resolve_sibling_project_file as _ln_res_sib
+        pro_path, _has_pro_sib = _ln_res_sib(pcb_path, '.kicad_pro')
+        if not _has_pro_sib:
+            pro_path = os.path.splitext(pcb_path)[0] + '.kicad_pro'
+    except Exception:
+        pro_path = os.path.splitext(pcb_path)[0] + '.kicad_pro'
     if os.path.exists(pro_path):
         try:
             with open(pro_path, encoding='utf-8') as f:
                 pro = json.load(f)
-            ns = pro.get('net_settings', {}) or {}
-            for c in ns.get('classes', []) or []:
+            ns = (pro.get('net_settings', {}) or {}) if isinstance(pro, dict) else {}
+            if not isinstance(ns, dict):
+                ns = {}
+            for c in (ns.get('classes', []) or []):
+                if not isinstance(c, dict):
+                    continue
                 name = c.get('name', 'Default')
+                if not isinstance(name, str) or not name:
+                    continue
                 classes[name] = {k: c[k] for k in
                                  ('clearance', 'track_width', 'via_diameter',
                                   'via_drill', 'diff_pair_gap', 'diff_pair_width')
                                  if k in c}
             # net -> class assignment (dict in newer files; list of pairs in some).
             # KiCad 9 values can be a LIST of class names (a net may belong to
-            # several classes); normalize to a single class name (prefer the first
-            # non-Default) so downstream consumers see {net: classname}.
+            # several classes); keep legacy single-class `assignments` AND full
+            # multi-class `assignments_all` (Codex P38-H2) so clearance resolution
+            # is completely order-independent!
             na = ns.get('netclass_assignments') or {}
             if isinstance(na, dict):
-                # KiCad 9 values can be a LIST of class names (a net may belong to
-                # several classes); normalize to a single class name (prefer the
-                # first non-Default) so downstream consumers see {net: classname}.
                 for _net, _cls in na.items():
                     if isinstance(_cls, list):
-                        _nd = [c for c in _cls if c and c != 'Default']
-                        assignments[_net] = _nd[0] if _nd else (_cls[0] if _cls else 'Default')
-                    elif _cls:
+                        _clean_cl = [c for c in _cls if isinstance(c, str) and c]
+                        if _clean_cl:
+                            assignments_all[_net] = _clean_cl
+                        _nd = [c for c in _clean_cl if c != 'Default']
+                        assignments[_net] = _nd[0] if _nd else (_clean_cl[0] if _clean_cl else 'Default')
+                    elif isinstance(_cls, str) and _cls:
+                        assignments_all[_net] = [_cls]
                         assignments[_net] = _cls
             # Wildcard assignments / net-name -> class glob patterns (KiCad 8+
             # net_settings.netclass_patterns): the primary membership mechanism on
@@ -239,7 +256,8 @@ def read_design_rules(pcb_path):
     except OSError:
         pass
 
-    return {'classes': classes, 'assignments': assignments, 'patterns': patterns,
+    return {'classes': classes, 'assignments': assignments,
+            'assignments_all': assignments_all, 'patterns': patterns,
             'constraints': constraints, 'copper_layers': copper_layers,
             'effective': effective_floors(constraints, copper_layers),
             'source': source}
@@ -494,6 +512,15 @@ def board_constraint(pcb_path, key, design_rules=None):
     ``--hole-to-hole-clearance`` / ``--board-edge-clearance`` defaults to the
     board's OWN minimum (#439 follow-up) instead of a generic constant. Pass a
     cached ``read_design_rules`` result as ``design_rules`` to avoid re-reading."""
+    if design_rules is None and pcb_path:
+        try:
+            from kicad_dru import get_pinned_project_snapshot as _ln_pin
+            _ps = _ln_pin(path=pcb_path)
+            if _ps is not None:
+                _v = (_ps.get('board_rules') or {}).get(key)
+                return float(_v) if _v is not None else None
+        except Exception:
+            pass
     try:
         dr = design_rules if design_rules is not None else read_design_rules(pcb_path)
     except Exception:
@@ -777,18 +804,38 @@ def net_clearance_map_by_id(pcb_path, nets, design_rules=None):
     dr = design_rules if design_rules is not None else read_design_rules(pcb_path)
     classes = dr.get('classes') or {}
 
-    def _class_clr(cname):
-        c = classes.get(cname) or {}
-        v = c.get('clearance')
-        return float(v) if isinstance(v, (int, float)) else None
+    import math as _m_lnc
 
+    def _class_clr(cname):
+        c = classes.get(cname)
+        if not isinstance(c, dict):
+            return None
+        v = c.get('clearance')
+        if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return fv if (_m_lnc.isfinite(fv) and fv >= 0.0) else None
+
+    _dflt_clr = _class_clr('Default')
     out = {}
     for nid, cand in net_class_memberships(pcb_path, nets,
                                            design_rules=dr).items():
         # Only NON-Default class memberships matter: a Default-only net routes at
-        # config.clearance. Take the strictest (max) NON-Default class clearance.
-        clrs = [c for c in (_class_clr(cn) for cn in cand if cn != 'Default')
-                if c is not None]
+        # config.clearance. Take the strictest (max) NON-Default class clearance,
+        # falling back to Default's clearance when a defined non-Default class
+        # omits its own clearance property (Codex P38-H1, P38-H2).
+        clrs = []
+        for cn in cand:
+            if cn == 'Default':
+                continue
+            cv = _class_clr(cn)
+            if cv is None and cn in classes and _dflt_clr is not None:
+                cv = _dflt_clr
+            if cv is not None:
+                clrs.append(cv)
         if not clrs:
             continue
         out[nid] = max(clrs)
@@ -839,6 +886,7 @@ def net_class_memberships(pcb_path, nets, design_rules=None):
     import fnmatch
     dr = design_rules if design_rules is not None else read_design_rules(pcb_path)
     assignments = dr.get('assignments') or {}
+    assignments_all = dr.get('assignments_all') or {}
     patterns = dr.get('patterns') or []
     out = {}
     import re as _ln_re
@@ -858,9 +906,13 @@ def net_class_memberships(pcb_path, nets, design_rules=None):
         if not name:
             continue
         cand = set()
-        a = assignments.get(name)
-        if a:
-            cand.add(a)
+        a_list = assignments_all.get(name)
+        if a_list:
+            cand.update(a_list)
+        else:
+            a = assignments.get(name)
+            if a:
+                cand.add(a)
         _lits = _lit_pat_map.get(name)
         if _lits:
             cand.update(_lits)

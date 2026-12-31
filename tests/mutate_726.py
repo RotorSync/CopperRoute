@@ -274,9 +274,9 @@ ROWS = [
      (T_AT,), 'KILLED'),
 
     ('a-pad-angle-cannot-be-an-exponent-again', 'p',
-     "            pad_at_match = AT_NODE_RE.search(pad_text)",
-     "            pad_at_match = re.search(r'\\(at\\s+([\\d.-]+)\\s+([\\d.-]+)"
-     "(?:\\s+([\\d.-]+))?\\)', pad_text)",
+     "                pad_at_match = AT_NODE_RE.match(_at_ch.strip())",
+     "                pad_at_match = re.match(r'\\(at\\s+([\\d.-]+)\\s+([\\d.-]+)"
+     "(?:\\s+([\\d.-]+))?\\)', _at_ch.strip())",
      (T_AT,), 'KILLED'),
 
     ('a-label-angle-cannot-be-an-exponent-again', 'p',

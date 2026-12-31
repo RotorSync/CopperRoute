@@ -5749,13 +5749,13 @@ def _project_stamp(path: str):
     for stamped in (stem + '.kicad_pro', stem + '.kicad_pcb'):
         try:
             st = os.stat(stamped)
-            out.append((st.st_mtime_ns, st.st_size, st.st_ino))
+            out.append((st.st_mtime_ns, getattr(st, 'st_ctime_ns', 0), st.st_size, st.st_ino, st.st_dev))
         except (OSError, ValueError, TypeError):
             out.append(None)
     return tuple(out) if any(out) else None
 
 
-def _file_hole_floor(path: str):
+def _file_hole_floor(path: str, pcb_data=None):
     """``(rule, origin)`` the board's sibling project declares, in mm.
 
     ``rule`` is ``design_settings.rules.min_hole_clearance`` exactly as
@@ -5771,6 +5771,49 @@ def _file_hole_floor(path: str):
     a handful of times, ``plane_region_connector.npth_floor_ok`` asks once per
     plane seed point. The stamp costs about 1 us.
     """
+    # Codex P41-H1: consume pinned invocation snapshot before touching disk or
+    # shared path cache so concurrent/mid-run .kicad_pro edits cannot mix rules!
+    if path or pcb_data is not None:
+        try:
+            from kicad_dru import (
+                get_pinned_project_snapshot as _om_pin,
+                get_pinned_pcb_records as _om_pin_rec,
+            )
+            _ps = _om_pin(pcb_data=pcb_data, path=path)
+            _pr = _om_pin_rec(pcb_data=pcb_data, path=path)
+            if _ps is not None or (isinstance(_pr, dict) and _pr.get('pinned')):
+                _eff_p_om = (
+                    path
+                    or (str(_ps.get('dst_path_abs') or _ps.get('pcb_source_abs') or '') if isinstance(_ps, dict) else '')
+                    or (str(_pr.get('dst_path_abs') or _pr.get('pcb_source_abs') or '') if isinstance(_pr, dict) else '')
+                )
+                if _ps is not None:
+                    _br = (_ps.get('board_rules') or {}).get('min_hole_clearance')
+                    _rule_v = float(_br) if _br is not None else None
+                elif _eff_p_om:
+                    try:
+                        from list_nets import board_constraint
+                        _rule_v = board_constraint(_eff_p_om, 'min_hole_clearance')
+                    except Exception:
+                        _rule_v = None
+                else:
+                    _rule_v = None
+                try:
+                    import tool_records as _tr_om_ff
+                    _ns_ff = _tr_om_ff.resolve_authoritative_namespace(
+                        pcb_data=pcb_data, pcb_path=_eff_p_om, pro_snap=_ps,
+                    )
+                    _orig_v = _tr_om_ff.parse_positive_finite(
+                        ((_ns_ff.get('fab_floor_origin') or {}).get('min_hole_clearance'))
+                        if isinstance(_ns_ff, dict) else None
+                    )
+                except Exception:
+                    _orig_v = None
+                return (_rule_v, _orig_v)
+        except Exception:
+            pass
+    if not path:
+        return (None, None)
     stamp = _project_stamp(path)
     hit = _HOLE_CLR_CACHE.get(path)
     if hit is not None and hit[0] == stamp:
@@ -5840,15 +5883,38 @@ def declared_hole_clearance(pcb_data: PCBData, pcb_file: str = None):
     settings do not carry.
     """
     path = pcb_file or getattr(pcb_data, 'source_path', "") or ""
-    rule, origin = _file_hole_floor(path) if path else (None, None)
+    rule, origin = _file_hole_floor(path, pcb_data=pcb_data) if (path or pcb_data is not None) else (None, None)
     # A live board's records are its own (what the session wrote, saved or
-    # not, and on a board with no file): PCBData.live_records_provider.
-    _records = getattr(pcb_data, 'live_records_provider', None)
-    if callable(_records):
+    # not, and on a board with no file): prefer invocation-pinned immutable
+    # live_records_snapshot when active (Codex P66-M3), else live_records_provider.
+    _rec_ns = None
+    _used_pin_rec = False
+    try:
+        from kicad_dru import get_pinned_pcb_records as _om_pin_rec
+        _prec_om = _om_pin_rec(pcb_data=pcb_data, path=path)
+        if isinstance(_prec_om, dict) and _prec_om.get('pinned'):
+            if _prec_om.get('has_live_records_snapshot') and isinstance(_prec_om.get('live_records_snapshot'), dict):
+                _rec_ns = _prec_om['live_records_snapshot']
+                _used_pin_rec = True
+            elif callable(getattr(pcb_data, 'live_records_provider', None)):
+                # Provider was evaluated once at pin entry and returned non-dict/None
+                _used_pin_rec = True
+    except Exception:
+        pass
+    if not _used_pin_rec:
+        _records = getattr(pcb_data, 'live_records_provider', None)
+        if callable(_records):
+            try:
+                _lv_om = _records()
+                if isinstance(_lv_om, dict):
+                    _rec_ns = _lv_om
+            except Exception:                                   # noqa: BLE001
+                pass
+    if isinstance(_rec_ns, dict):
         try:
-            _o = ((_records() or {}).get('fab_floor_origin') or {}).get(
-                'min_hole_clearance')
-            origin = float(_o) if isinstance(_o, (int, float)) and _o > 0 else None
+            import tool_records as _tr_om_pf
+            _o = ((_rec_ns.get('fab_floor_origin') or {}).get('min_hole_clearance'))
+            origin = _tr_om_pf.parse_positive_finite(_o)
         except Exception:                                       # noqa: BLE001
             pass
     live = _live_hole_rule(pcb_data)

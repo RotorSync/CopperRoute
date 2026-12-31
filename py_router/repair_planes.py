@@ -85,6 +85,65 @@ LAST_RIPPED_CUSTODY: Optional[Dict] = None
 # leg: the oracle re-parses its board, so an id-keyed map could land on other
 # nets. {} = no class map (the flat clearance).
 LAST_NET_CLEARANCES_BY_NAME: Dict[str, float] = {}
+LAST_UNANCHORED_ZONE_ANCHOR: Optional[Dict] = None
+LAST_PUBLISH_CLEANUP_WARNINGS: List[str] = []
+import threading as _rp_anch_thr
+_LAST_ANCH_TLS = _rp_anch_thr.local()
+_LAST_NC_TLS = _rp_anch_thr.local()
+_LAST_WARN_TLS = _rp_anch_thr.local()
+_ORIG_OS_REPLACE = os.replace
+_COMMIT_LOCKS_GUARD = _rp_anch_thr.Lock()
+_COMMIT_PATH_LOCKS: Dict[str, _rp_anch_thr.RLock] = {}
+
+
+def _set_last_unanchored_zone_anchor(val: Optional[Dict]) -> Optional[Dict]:
+    """Store invocation-local anchoring/publication diagnostics in thread-local
+    storage AND mirror to legacy global ``LAST_UNANCHORED_ZONE_ANCHOR``
+    (Codex P68-H1). Control flow (GUI rollback, CLI exit/cleanup, route
+    finalization) reads ``get_last_unanchored_zone_anchor()`` so concurrent
+    repairs in other threads NEVER overwrite this thread's diagnostics."""
+    global LAST_UNANCHORED_ZONE_ANCHOR
+    _LAST_ANCH_TLS.value = val
+    LAST_UNANCHORED_ZONE_ANCHOR = val
+    return val
+
+
+def get_last_unanchored_zone_anchor() -> Optional[Dict]:
+    """Return this thread's most recent ``repair_planes()`` diagnostic dict
+    (strictly thread-local; never leaks another thread's global diagnostic)
+    (Codex P68-H1, P69-H1)."""
+    return getattr(_LAST_ANCH_TLS, 'value', None)
+
+
+def _set_last_net_clearances_by_name(val: Optional[Dict[str, float]]) -> Dict[str, float]:
+    """Store invocation-local net clearance map in thread-local storage AND
+    mirror to legacy global ``LAST_NET_CLEARANCES_BY_NAME`` (Codex P70-M1)."""
+    global LAST_NET_CLEARANCES_BY_NAME
+    _snap = dict(val) if isinstance(val, dict) else {}
+    _LAST_NC_TLS.value = _snap
+    LAST_NET_CLEARANCES_BY_NAME = dict(_snap)
+    return _snap
+
+
+def get_last_net_clearances_by_name() -> Dict[str, float]:
+    """Return this thread's most recent resolved net-clearance map by name
+    (strictly thread-local; never leaks another thread's clearances) (Codex P70-M1)."""
+    _v = getattr(_LAST_NC_TLS, 'value', None)
+    return dict(_v) if isinstance(_v, dict) else {}
+
+
+def _reset_last_publish_cleanup_warnings() -> None:
+    """Reset this thread's publish/cleanup warning list (Codex P70-M1)."""
+    global LAST_PUBLISH_CLEANUP_WARNINGS
+    _LAST_WARN_TLS.value = []
+    LAST_PUBLISH_CLEANUP_WARNINGS = []
+
+
+def get_last_publish_cleanup_warnings() -> List[str]:
+    """Return this thread's publish/cleanup warnings (strictly thread-local)
+    (Codex P70-M1)."""
+    _v = getattr(_LAST_WARN_TLS, 'value', None)
+    return list(_v) if isinstance(_v, list) else []
 
 
 def plane_tap_launch_layers(pad, zone_layers, routing_layers) -> List[str]:
@@ -874,6 +933,46 @@ def auto_detect_zones(
 
 
 
+import contextlib as _rp_ctx_m
+import functools as _rp_ft_m
+import threading as _rp_thr_m
+
+_RP_PIN_SCOPE_TLS = _rp_thr_m.local()
+
+
+def _rp_enter_invocation_pin(cm):
+    _stacks = getattr(_RP_PIN_SCOPE_TLS, 'stacks', None)
+    if _stacks:
+        return _stacks[-1].enter_context(cm)
+    return None
+
+
+def _with_invocation_pin_scope(fn):
+    """Ensure one ExitStack per `repair_planes` invocation so a single outer
+    `pin_project_snapshot` captures live_records_provider ONCE across
+    compatibility check, config, obstacle map, anchoring, and publication
+    (Codex P67-H1)."""
+    @_rp_ft_m.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        _stacks = getattr(_RP_PIN_SCOPE_TLS, 'stacks', None)
+        if _stacks is None:
+            _stacks = []
+            _RP_PIN_SCOPE_TLS.stacks = _stacks
+        _LAST_ANCH_TLS.value = None
+        _es = _rp_ctx_m.ExitStack()
+        _stacks.append(_es)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            try:
+                _es.close()
+            finally:
+                if _stacks and _stacks[-1] is _es:
+                    _stacks.pop()
+    return _wrapped
+
+
+@_with_invocation_pin_scope
 def repair_planes(
     input_file: str,
     output_file: str,
@@ -924,12 +1023,18 @@ def repair_planes(
     # #562 finalize forwards its run's, as it does layer_clearances, because
     # the output's .kicad_dru sibling does not exist yet mid-run.
     track_clearances: Optional[dict] = None,
+    track_clearances_from_dru: Optional[bool] = None,
+    track_partner_clearances: Optional[dict] = None,
     # The route step's own search / soft-cost / keepout / keep-away knobs
     # ({batch_route kwarg: value}), forwarded into the nested batch_route
     # sub-runs that reconnect rip casualties and join regions, under each
     # sub-run's own explicit settings. The #562 finalize passes its run's;
     # None (the standalone CLI) = batch_route's defaults.
     route_knobs: Optional[dict] = None,
+    sizing_config=None,
+    inherited_maps_from_sizing_config: bool = False,
+    strict_sizes: bool = False,
+    preserve_board_mins: bool = False,
 ) -> Tuple[int, int]:
     """
     Route between disconnected regions in power plane zones.
@@ -981,32 +1086,766 @@ def repair_planes(
     # the CLI passes a real default (never None), so this is a no-op there.
     if zone_clearance is None:
         zone_clearance = clearance if clearance is not None else defaults.PLANE_ZONE_CLEARANCE
-    global LAST_NET_CLEARANCES_BY_NAME
-    LAST_NET_CLEARANCES_BY_NAME = {}   # #1137: this run's, set below
+    _set_last_net_clearances_by_name({})   # #1137 & P70-M1: invocation-local
+    _set_last_unanchored_zone_anchor(None)
+    repair_planes._last_write_meta = None
     from route import _dump_engine_config
     _dump_engine_config('repair_planes', dict(locals()))
-    # Board-setup copper-to-edge rule (#338): engine-side so the GUI planes
-    # tab and plan replays inherit it; see batch_route.
+    import hashlib as _rp_hl
+    _live_pcb_passed = (pcb_data is not None)
+    _rp_src_pcb_bytes = None
+    _rp_src_pcb_digest = None
+    _rp_src_pcb_mismatch = False
+    _rp_disk_pcb_cmp = None
+    _rp_in_phys_cmp = ''
+    _rp_local_anch = None
+    _rp_staged_narrowing = []
+    # Codex P49-H5 & P49-M2: capture initial output alias identity, resolved
+    # physical destination, AND destination PCB existence/stat BEFORE parsing
+    # `input_file` so mid-parse destination creation or mid-run symlink
+    # retargeting is ALWAYS caught and NEVER overwrites a competing PCB!
+    _reset_last_publish_cleanup_warnings()
+    _rp_will_publish_top = bool(output_file and not dry_run and not return_results)
+    _rp_init_out_abs = os.path.abspath(output_file) if output_file else ''
+    _rp_init_out_islink = bool(output_file and os.path.islink(output_file))
+    # Codex P50-H3 & P51-H5: ALWAYS resolve entire output path including parent
+    # directory symlinks AND capture BOTH alias parent AND physical target parent identities!
+    _rp_init_out_phys = os.path.realpath(output_file) if output_file else ''
+    _rp_init_out_parent_phys = os.path.realpath(os.path.dirname(_rp_init_out_abs) or '.') if _rp_init_out_abs else ''
+    _rp_init_out_parent_id = None
+    _rp_init_tparent_phys = os.path.realpath(os.path.dirname(_rp_init_out_phys) or '.') if _rp_init_out_phys else ''
+    _rp_init_tparent_id = None
+    if _rp_will_publish_top and _rp_init_out_parent_phys:
+        try:
+            _stp = os.stat(_rp_init_out_parent_phys)
+            _rp_init_out_parent_id = (_stp.st_dev, _stp.st_ino)
+        except OSError:
+            _rp_src_pcb_mismatch = True
+    if _rp_will_publish_top and _rp_init_tparent_phys:
+        try:
+            _sttp = os.stat(_rp_init_tparent_phys)
+            _rp_init_tparent_id = (_sttp.st_dev, _sttp.st_ino)
+        except OSError:
+            _rp_src_pcb_mismatch = True
+    _rp_init_out_link_target = None
+    if _rp_init_out_islink:
+        try:
+            _rp_init_out_link_target = os.readlink(output_file)
+        except OSError:
+            if _rp_will_publish_top:
+                _rp_src_pcb_mismatch = True
+    _rp_init_in_phys = os.path.realpath(input_file) if input_file else ''
+    _rp_init_dst_pcb_st = None
+    _rp_init_dst_pcb_mode = None
+    _rp_init_dst_pcb_bytes = None
+    _rp_init_dst_pcb_digest = None
+    _rp_init_dst_pcb_tracked = False
+    if _rp_will_publish_top and _rp_init_out_phys:
+        import hashlib as _rp_hl_idst
+        import stat as _rp_st_m
+        from kicad_dru import _stat_sibling_strict as _rp_stat_init_dst
+        _st_idst, _err_idst = _rp_stat_init_dst(_rp_init_out_phys)
+        if _err_idst:
+            _rp_src_pcb_mismatch = True
+        else:
+            _rp_init_dst_pcb_st = _st_idst
+            _rp_init_dst_pcb_tracked = True
+            if _st_idst is not None:
+                _idst_fd = None
+                try:
+                    _idst_fd = os.open(_rp_init_out_phys, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                    _idst_fs = os.fstat(_idst_fd)
+                    if not _rp_st_m.S_ISREG(_idst_fs.st_mode):
+                        _rp_src_pcb_mismatch = True
+                    else:
+                        _rp_init_dst_pcb_mode = _rp_st_m.S_IMODE(_idst_fs.st_mode)
+                        with os.fdopen(_idst_fd, 'rb') as _idst_fh:
+                            _idst_fd = None
+                            _rp_init_dst_pcb_bytes = _idst_fh.read()
+                        _rp_init_dst_pcb_digest = _rp_hl_idst.sha256(_rp_init_dst_pcb_bytes).hexdigest()
+                        _st_idst2, _err_idst2 = _rp_stat_init_dst(_rp_init_out_phys)
+                        if _err_idst2 or _st_idst2 != _st_idst:
+                            _rp_src_pcb_mismatch = True
+                except OSError:
+                    _rp_src_pcb_mismatch = True
+                finally:
+                    if _idst_fd is not None:
+                        try:
+                            os.close(_idst_fd)
+                        except OSError:
+                            pass
+    _rp_alias_check = (
+        (_rp_init_out_abs, _rp_init_out_islink, _rp_init_out_phys, _rp_init_out_link_target,
+         _rp_init_out_parent_phys, _rp_init_out_parent_id,
+         _rp_init_tparent_phys, _rp_init_tparent_id)
+        if _rp_will_publish_top and _rp_init_out_abs else None
+    )
+    if pcb_data is None:
+        print(f"Loading PCB from {input_file}...")
+        _rk_ko_lyr = (route_knobs.get('keepout_layer')
+                      if isinstance(route_knobs, dict) and route_knobs.get('keepout_layer')
+                      else None)
+        pcb_data = (parse_kicad_pcb(input_file, keepout_layer=_rk_ko_lyr)
+                    if _rk_ko_lyr else parse_kicad_pcb(input_file))
+        # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why
+        # not. Only when this engine parsed the board: a caller handing it
+        # pcb_data (route.py's in-run finalize) has reported them already.
+        from sense_branch import report as _sense_report
+        _sense_report(pcb_data)
+        _rp_src_pcb_bytes = getattr(pcb_data, '_wave86_raw_bytes', None)
+        _rp_src_pcb_digest = getattr(pcb_data, '_wave86_raw_digest', None)
+        if _rp_src_pcb_bytes is None and input_file:
+            try:
+                _in_phys = os.path.realpath(input_file) if os.path.islink(input_file) else input_file
+                with open(_in_phys, 'rb') as _rf_in:
+                    _rp_src_pcb_bytes = _rf_in.read()
+                _rp_src_pcb_digest = _rp_hl.sha256(_rp_src_pcb_bytes).hexdigest()
+            except OSError:
+                _rp_src_pcb_mismatch = True
+    elif input_file:
+        _rp_will_publish = bool(output_file and not dry_run and not return_results)
+        try:
+            _in_phys = os.path.realpath(input_file) if os.path.islink(input_file) else input_file
+            with open(_in_phys, 'rb') as _rf_in:
+                _rp_src_pcb_bytes = _rf_in.read()
+            _rp_src_pcb_digest = _rp_hl.sha256(_rp_src_pcb_bytes).hexdigest()
+            _live_dig = getattr(pcb_data, '_wave86_raw_digest', None)
+            _live_sp = getattr(pcb_data, 'source_path', '') or ''
+            _pub_meta = getattr(pcb_data, '_wave86_published_meta', None)
+            _pub_dig = getattr(pcb_data, '_wave86_published_digest', None)
+            _pub_sp = getattr(pcb_data, '_wave86_published_path', '') or ''
+            _in_abs = os.path.abspath(input_file)
+            _out_abs_chk = os.path.abspath(output_file) if output_file else ''
+            _in_real = os.path.realpath(_in_phys)
+            if isinstance(_pub_meta, dict) and _pub_meta.get('capture_failed'):
+                # Codex P85-H4: fail closed whenever upstream publication metadata capture failed!
+                _rp_src_pcb_mismatch = True
+            elif isinstance(_pub_meta, dict) and _pub_meta.get('alias_abs') in (_in_abs, _out_abs_chk):
+                # Codex P84-H1 & P84-M1: enforce COMPLETE output alias/symlink/parent/inode/digest
+                # invariance across main-route -> plane-finalize so retargeting a symlink to a
+                # byte-identical replacement PCB or tampering post-write ALWAYS fails closed!
+                try:
+                    _cur_islink = os.path.islink(input_file)
+                    _cur_link_t = os.readlink(input_file) if _cur_islink else None
+                    _cur_ap_st = os.stat(os.path.realpath(os.path.dirname(_in_abs) or '.'))
+                    _cur_tp_st = os.stat(os.path.realpath(os.path.dirname(_in_real) or '.'))
+                    _cur_dst_st = os.stat(_in_real)
+                    if (_cur_islink != _pub_meta.get('islink')
+                            or _cur_link_t != _pub_meta.get('link_target')
+                            or _in_real != _pub_meta.get('phys')
+                            or (_cur_ap_st.st_dev, _cur_ap_st.st_ino) != _pub_meta.get('alias_parent_id')
+                            or (_cur_tp_st.st_dev, _cur_tp_st.st_ino) != _pub_meta.get('target_parent_id')
+                            or (_pub_meta.get('dev_ino') is not None
+                                and (_cur_dst_st.st_dev, _cur_dst_st.st_ino) != _pub_meta.get('dev_ino'))
+                            or _rp_src_pcb_digest != _pub_meta.get('digest')):
+                        _rp_src_pcb_mismatch = True
+                except OSError:
+                    _rp_src_pcb_mismatch = True
+            elif isinstance(_pub_meta, dict) and _pub_meta.get('phys') and _in_real == _pub_meta.get('phys'):
+                # Codex P86-M1: alternate symlink/alias resolving to the SAME published
+                # physical PCB MUST still enforce recorded target_parent_id, dev_ino, and digest!
+                try:
+                    _cur_tp_st2 = os.stat(os.path.realpath(os.path.dirname(_in_real) or '.'))
+                    _cur_dst_st2 = os.stat(_in_real)
+                    if ((_pub_meta.get('target_parent_id') is not None
+                         and (_cur_tp_st2.st_dev, _cur_tp_st2.st_ino) != _pub_meta.get('target_parent_id'))
+                            or (_pub_meta.get('dev_ino') is not None
+                                and (_cur_dst_st2.st_dev, _cur_dst_st2.st_ino) != _pub_meta.get('dev_ino'))
+                            or _rp_src_pcb_digest != _pub_meta.get('digest')):
+                        _rp_src_pcb_mismatch = True
+                except OSError:
+                    _rp_src_pcb_mismatch = True
+            elif _pub_dig is not None and _pub_sp and os.path.realpath(_pub_sp) == _in_real:
+                if _pub_dig != _rp_src_pcb_digest:
+                    _rp_src_pcb_mismatch = True
+            elif (_live_dig is not None and _live_sp
+                    and os.path.realpath(_live_sp) == _in_real
+                    and _live_dig != _rp_src_pcb_digest):
+                _rp_src_pcb_mismatch = True
+            # Codex P47-H2, P48-H1..H2, P49-H1..H4: complete recursive dataclass
+            # structural equivalence between live `pcb_data` and `_disk_pcb`!
+            # Automatically compares EVERY parser field (all Pad fields, separate
+            # pads_by_net vs footprints, all keepout permission keys, Zone holes /
+            # priority / island_removal_mode / connect_pads, paste_apertures,
+            # BoardInfo, nets, groups, etc.) with ZERO hand-maintained field drift.
+            if _rp_will_publish and not _rp_src_pcb_mismatch:
+                import dataclasses as _rp_dc
+                import math as _rp_m
+                from collections import Counter as _rp_Counter
+                # Codex P50-M2: parse comparison baseline with the EXACT same
+                # (guide_layer, keepout_layer) options used to parse `pcb_data`!
+                _po_g, _po_k = getattr(pcb_data, '_wave86_parse_opts', (None, None))
+                if not _po_k and isinstance(route_knobs, dict) and route_knobs.get('keepout_layer'):
+                    _po_k = route_knobs.get('keepout_layer')
+                _pk_cmp_kw = {}
+                if _po_g:
+                    _pk_cmp_kw['guide_layer'] = _po_g
+                if _po_k:
+                    _pk_cmp_kw['keepout_layer'] = _po_k
+                _disk_pcb = parse_kicad_pcb(_in_phys, **_pk_cmp_kw)
+                _rp_disk_pcb_cmp = _disk_pcb
+                _rp_in_phys_cmp = _in_phys
+                # Codex P50-H1: REQUIRE the independently parsed baseline's raw
+                # digest to equal the exact initial captured `_rp_src_pcb_digest`!
+                _disk_dig = getattr(_disk_pcb, '_wave86_raw_digest', None)
+                if _disk_dig is None or _disk_dig != _rp_src_pcb_digest:
+                    _rp_src_pcb_mismatch = True
+                _SKIP_PCB_TOP = frozenset({
+                    'source_path', 'exact_fill_provider',
+                    'live_rules_provider', 'live_records_provider',
+                })
+                _KEEPOUT_CACHE_KEYS = frozenset({'_rust_poly_cache', '_bbox_cache'})
+                _STRICT_INT_FIELDS = frozenset({
+                    'net_id', 'priority', 'island_removal_mode', 'id', 'index',
+                    'layer_id', 'copper_layers',
+                })
+                _STRICT_INT_KEY_MAPS = frozenset({'nets', 'net_id_to_name', 'pads_by_net', 'layers'})
+                def _canon_val(_v, _seen=None, _strict_int=False, _in_keepout=False, _strict_dict_keys=False):
+                    if _v is None or isinstance(_v, (str, bytes)):
+                        return _v
+                    if isinstance(_v, bool):
+                        return ('__bool__', _v)
+                    if isinstance(_v, int):
+                        if _strict_int:
+                            return ('__int__', _v)
+                        # Codex P51-M2: normalize geometry int and float identically in nm units!
+                        return ('__num__', _v * 1_000_000)
+                    if isinstance(_v, float):
+                        if _strict_int:
+                            return ('__bad_float_in_int__', repr(_v))
+                        if _rp_m.isnan(_v):
+                            return ('__nan__',)
+                        if _rp_m.isinf(_v):
+                            return ('__inf__', _v > 0)
+                        # Codex P50-H2, P51-M2 & P52-L2: KiCad nanometre integer units
+                        # using KiROUND half-away-from-zero semantics!
+                        _scaled = _v * 1_000_000
+                        if not _rp_m.isfinite(_scaled):
+                            return ('__bigfloat__', repr(_v))
+                        _ki_nm = (
+                            int(_rp_m.floor(_scaled + 0.5))
+                            if _scaled >= 0.0
+                            else -int(_rp_m.floor(-_scaled + 0.5))
+                        )
+                        return ('__num__', _ki_nm)
+                    if isinstance(_v, (list, tuple)):
+                        return tuple(_canon_val(_x, _seen, _strict_int=_strict_int, _in_keepout=_in_keepout) for _x in _v)
+                    if isinstance(_v, (set, frozenset)):
+                        return ('__set__', tuple(sorted(
+                            (repr(_c), _c)
+                            for _c in (_canon_val(_x, _seen, _strict_int=_strict_int, _in_keepout=_in_keepout) for _x in _v)
+                        )))
+                    if isinstance(_v, dict):
+                        # Codex P51-H1: NEVER drop user-defined underscore-prefixed keys
+                        # (e.g., KiCad groups `_HV`, `_isolation`). ONLY drop explicit
+                        # runtime cache keys inside keepout dicts!
+                        return ('__dict__', tuple(sorted(
+                            (repr(_ck), _ck, _canon_val(_cv, _seen, _in_keepout=_in_keepout))
+                            for _k, _cv in _v.items()
+                            if not (_in_keepout and isinstance(_k, str) and _k in _KEEPOUT_CACHE_KEYS)
+                            for _ck in (_canon_val(_k, _seen, _strict_int=_strict_dict_keys),)
+                        )))
+                    if _rp_dc.is_dataclass(_v) and not isinstance(_v, type):
+                        _oid = id(_v)
+                        if _seen is None:
+                            _seen = set()
+                        if _oid in _seen:
+                            return ('__cycle__', type(_v).__name__)
+                        _seen.add(_oid)
+                        try:
+                            _tn = type(_v).__name__
+                            if _tn == 'Segment':
+                                _p1 = (_canon_val(_v.start_x), _canon_val(_v.start_y))
+                                _p2 = (_canon_val(_v.end_x), _canon_val(_v.end_y))
+                                if _p2 < _p1:
+                                    _p1, _p2 = _p2, _p1
+                                _items = [('__ep__', (_p1, _p2))]
+                                for _f in _rp_dc.fields(_v):
+                                    if _f.name in ('start_x', 'start_y', 'end_x', 'end_y', 'start_x_str', 'start_y_str', 'end_x_str', 'end_y_str', 'uuid'):
+                                        continue
+                                    _items.append((_f.name, _canon_val(getattr(_v, _f.name), _seen, _strict_int=(_f.name in _STRICT_INT_FIELDS))))
+                                return ('Segment', tuple(_items))
+                            if _tn == 'Via':
+                                return ('Via', tuple(
+                                    (_f.name, _canon_val(getattr(_v, _f.name), _seen, _strict_int=(_f.name in _STRICT_INT_FIELDS)))
+                                    for _f in _rp_dc.fields(_v)
+                                    if _f.name not in ('uuid', 'x_str', 'y_str')
+                                ))
+                            _dc_items = [
+                                (_f.name, _canon_val(getattr(_v, _f.name), _seen, _strict_int=(_f.name in _STRICT_INT_FIELDS), _in_keepout=(_in_keepout or (_tn == 'BoardInfo' and _f.name == 'keepouts')), _strict_dict_keys=(_f.name in _STRICT_INT_KEY_MAPS)))
+                                for _f in _rp_dc.fields(_v)
+                            ]
+                            if _tn == 'Pad':
+                                _dc_items.append(('_layer_specs', _canon_val(getattr(_v, '_layer_specs', None), _seen)))
+                                _dc_items.append(('_layer_sizes', _canon_val(getattr(_v, '_layer_sizes', None), _seen)))
+                                _dc_items.append(('_layer_polygons', _canon_val(getattr(_v, '_layer_polygons', None), _seen)))
+                            return (_tn, tuple(_dc_items))
+                        finally:
+                            _seen.discard(_oid)
+                    # Codex P50-M1: canonicalize SenseBranch via branch_signature()
+                    # instead of repr() (which embeds object memory addresses)!
+                    if type(_v).__name__ == 'SenseBranch':
+                        from sense_branch import branch_signature as _sb_sig
+                        return ('SenseBranch', _canon_val(_sb_sig(_v), _seen))
+                    return repr(_v)
+                def _pcb_full_sig(_pd):
+                    _out_f = {}
+                    for _f in _rp_dc.fields(_pd):
+                        if _f.name in _SKIP_PCB_TOP:
+                            continue
+                        _fv = getattr(_pd, _f.name)
+                        if _f.name in ('segments', 'vias'):
+                            _out_f[_f.name] = _rp_Counter(_canon_val(_x) for _x in (_fv or ()))
+                        else:
+                            _out_f[_f.name] = _canon_val(
+                                _fv,
+                                _strict_int=(_f.name in _STRICT_INT_FIELDS),
+                                _in_keepout=(_f.name == 'keepout_zones'),
+                                _strict_dict_keys=(_f.name in _STRICT_INT_KEY_MAPS),
+                            )
+                    return _out_f
+                if not _rp_src_pcb_mismatch and _pcb_full_sig(_disk_pcb) != _pcb_full_sig(pcb_data):
+                    _rp_src_pcb_mismatch = True
+
+        except Exception:
+            # Codex P47-H3: never swallow initial PCB read failure on a publishing run!
+            if _rp_will_publish:
+                _rp_src_pcb_mismatch = True
+
+    # Codex P33-M2, P34-M1..M4, P35-H1, P35-H2, P35-M1..M3: validate ALL kwargs,
+    # ALL clearance/sizing maps, inherited `sizing_config` state, duplicate named
+    # nets, rule rebinding, AND `layer_costs_count_error` BEFORE keepout attachment,
+    # copper canonicalization, mark_input_copper, trace init, or ANY output write!
+    def _rp_check_out_siblings(_snap_chk):
+        if not (output_file and not dry_run and not return_results
+                and isinstance(_snap_chk, dict)):
+            return True
+        # Codex P49-H5: verify output symlink/path has NOT been retargeted mid-run!
+        if not _verify_alias_unchanged(_rp_alias_check):
+            return False
+        _out_abs_chk = _rp_init_out_abs
+        _p_out_chk = _rp_init_out_phys
+        _p_in_chk = _rp_init_in_phys
+        # Codex P48-H4: check BOTH alias-local AND canonical output stems!
+        _stems_to_check = []
+        if not _p_in_chk or _p_out_chk != _p_in_chk:
+            _stems_to_check.append(os.path.splitext(_p_out_chk)[0])
+        if _out_abs_chk != _p_out_chk:
+            _al_stem = os.path.splitext(_out_abs_chk)[0]
+            if _al_stem not in _stems_to_check:
+                _stems_to_check.append(_al_stem)
+        if not _stems_to_check:
+            return True
+        from kicad_dru import _stat_sibling_strict as _rp_stat_out
+        for _out_stem_e in _stems_to_check:
+            for _out_ext_e, _snap_bk in (('.kicad_pro', 'pro_raw_bytes'), ('.kicad_dru', 'dru_raw_bytes')):
+                _out_sib_p = _out_stem_e + _out_ext_e
+                _st_o, _err_o = _rp_stat_out(_out_sib_p)
+                if _err_o:
+                    return False
+                if _st_o is not None:
+                    try:
+                        with open(_out_sib_p, 'rb') as _of_e:
+                            _out_sib_b = _of_e.read()
+                    except OSError:
+                        return False
+                    if _out_sib_b != _snap_chk.get(_snap_bk):
+                        return False
+        return True
+
+    def _rp_validate_early():
+        import math as _m_rpv
+        from kicad_dru import (
+            _parse_lc_map_safe as _rp_parse_lc_safe,
+            _parse_nc_map_safe as _rp_parse_nc_safe,
+            _parse_tc_map_safe as _rp_parse_tc_safe,
+            _parse_tp_map_safe as _rp_parse_tp_safe,
+            resolve_layer_clearance_state as _rp_res_lc_e,
+            resolve_track_clearance_state as _rp_res_tc_e,
+            validate_sizing_maps_safe as _rp_val_sz_e,
+        )
+        _bcu_early = list(
+            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+            or ('F.Cu', 'B.Cu')
+        )
+        _bcu_set_early = set(_bcu_early)
+        _dn_seen = set()
+        for _dn_o in (getattr(pcb_data, 'nets', None) or {}).values():
+            _dnm = getattr(_dn_o, 'name', None)
+            if _dnm:
+                if _dnm in _dn_seen:
+                    return True, None, None, None, None, None, None, None, None, None
+                _dn_seen.add(_dnm)
+
+        if routing_layers is not None:
+            if not isinstance(routing_layers, (list, tuple)):
+                return True, None, None, None, None, None, None, None, None, None
+            if routing_layers:
+                if any(not isinstance(_l, str) or _l not in _bcu_set_early for _l in routing_layers):
+                    return True, None, None, None, None, None, None, None, None, None
+                if len(set(routing_layers)) != len(routing_layers):
+                    return True, None, None, None, None, None, None, None, None, None
+        if layer_costs is not None:
+            if not isinstance(layer_costs, (list, tuple)):
+                return True, None, None, None, None, None, None, None, None, None
+            for _lc_v in layer_costs:
+                if isinstance(_lc_v, bool):
+                    return True, None, None, None, None, None, None, None, None, None
+                try:
+                    _f_lc = float(_lc_v)
+                except (TypeError, ValueError, OverflowError):
+                    return True, None, None, None, None, None, None, None, None, None
+                if not _m_rpv.isfinite(_f_lc):
+                    return True, None, None, None, None, None, None, None, None, None
+        # Codex P52-H4: validate scalar clearance/track/via/drill/hole/edge bounds
+        # BEFORE any mutation or publication so invalid CLI/engine configs NEVER
+        # write output before aborting!
+        def _chk_scalar(_sv, _allow_zero: bool, _allow_none: bool = False):
+            if _sv is None:
+                return None if _allow_none else False
+            # Codex P53-M2: strictly require numeric int/float (reject str/bool!)
+            if isinstance(_sv, bool) or not isinstance(_sv, (int, float)):
+                return False
+            try:
+                _fv = float(_sv)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if not _m_rpv.isfinite(_fv):
+                return False
+            if _allow_zero:
+                return _fv if _fv >= 0.0 else False
+            return _fv if _fv > 0.0 else False
+        _v_clr = _chk_scalar(clearance, True)
+        _v_tw = _chk_scalar(track_width, False)
+        _v_mtw = _chk_scalar(min_track_width, False, _allow_none=True)
+        _v_vs = _chk_scalar(via_size, False)
+        _v_vd = _chk_scalar(via_drill, False)
+        _v_h2h = _chk_scalar(hole_to_hole_clearance, True)
+        _v_bec = _chk_scalar(board_edge_clearance, True, _allow_none=True)
+        if (_v_clr is False or _v_tw is False or _v_mtw is False
+                or _v_vs is False or _v_vd is False or _v_h2h is False or _v_bec is False):
+            return True, None, None, None, None, None, None, None, None, None
+        if _v_vd >= _v_vs:
+            return True, None, None, None, None, None, None, None, None, None
+        # Codex P53-M3: validate same_net_pad_clearance early (None, -1.0 unset, or finite >= 0.0)
+        if same_net_pad_clearance is not None:
+            if isinstance(same_net_pad_clearance, bool) or not isinstance(same_net_pad_clearance, (int, float)):
+                return True, None, None, None, None, None, None, None, None, None
+            try:
+                _v_snpc = float(same_net_pad_clearance)
+            except (TypeError, ValueError, OverflowError):
+                return True, None, None, None, None, None, None, None, None, None
+            if not _m_rpv.isfinite(_v_snpc):
+                return True, None, None, None, None, None, None, None, None, None
+            if _v_snpc < 0.0 and abs(_v_snpc + 1.0) > 1e-9:
+                return True, None, None, None, None, None, None, None, None, None
+        if clearance_ceiling is not None:
+            if isinstance(clearance_ceiling, bool):
+                return True, None, None, None, None, None, None, None, None, None
+            try:
+                _f_cc = float(clearance_ceiling)
+            except (TypeError, ValueError, OverflowError):
+                return True, None, None, None, None, None, None, None, None, None
+            if not _m_rpv.isfinite(_f_cc) or _f_cc < 0.0:
+                return True, None, None, None, None, None, None, None, None, None
+        _norm_nc = None
+        if net_clearances is not None:
+            _nc_clean, _nc_inv = _rp_parse_nc_safe(net_clearances)
+            if _nc_inv:
+                return True, None, None, None, None, None, None, None, None, None
+            _norm_nc = _nc_clean
+        if layer_clearances is not None:
+            _, _lc_k_inv = _rp_parse_lc_safe(layer_clearances)
+            if _lc_k_inv:
+                return True, None, None, None, None, None, None, None, None, None
+        if track_clearances is not None:
+            _, _tc_k_inv = _rp_parse_tc_safe(track_clearances)
+            if _tc_k_inv:
+                return True, None, None, None, None, None, None, None, None, None
+        if track_partner_clearances is not None:
+            _, _tp_k_inv = _rp_parse_tp_safe(track_partner_clearances)
+            if _tp_k_inv:
+                return True, None, None, None, None, None, None, None, None, None
+        if power_nets is not None and not isinstance(power_nets, (list, tuple)):
+            return True, None, None, None, None, None, None, None, None, None
+        if power_nets_widths is not None and not isinstance(power_nets_widths, (list, tuple)):
+            return True, None, None, None, None, None, None, None, None, None
+        if power_nets or power_nets_widths:
+            if not power_nets or not power_nets_widths or len(power_nets) != len(power_nets_widths):
+                return True, None, None, None, None, None, None, None, None, None
+            if any(not isinstance(_pn, str) for _pn in power_nets):
+                return True, None, None, None, None, None, None, None, None, None
+            for _pw_v in power_nets_widths:
+                if isinstance(_pw_v, bool):
+                    return True, None, None, None, None, None, None, None, None, None
+                try:
+                    _f_pw = float(_pw_v)
+                except (TypeError, ValueError, OverflowError):
+                    return True, None, None, None, None, None, None, None, None, None
+                if not _m_rpv.isfinite(_f_pw) or _f_pw <= 0.0:
+                    return True, None, None, None, None, None, None, None, None, None
+        from kicad_dru import (
+            _project_stem as _rp_proj_stem_e,
+            load_destination_project_snapshot as _rp_load_snap_e,
+            pin_project_snapshot as _rp_pin_snap_e,
+            resolve_caller_net_clearances_split as _rp_res_cnc_split_e,
+            resolve_config_net_id_remap as _rp_res_remap_e,
+            resolve_destination_net_clearances as _rp_res_dnc_e,
+            resolve_sibling_project_file as _rp_res_sib_e,
+        )
+        _dst_h_e = input_file or getattr(pcb_data, 'source_path', '') or ''
+        _dst_stem_e = _rp_proj_stem_e(_dst_h_e)
+        # Codex P40-H1, P40-H3, P40-M2: capture ONE immutable destination project
+        # snapshot BEFORE any board mutation; pin it only inside scoped
+        # `pin_project_snapshot` blocks so `pcb_data` is never left dirty.
+        _dst_snap_e = None
+        if _dst_h_e:
+            try:
+                _dst_snap_e, _snap_inv_e = _rp_load_snap_e(pcb_data, _dst_h_e)
+            except Exception:
+                return True, None, None, None, None, None, None, None, None, None
+            if _snap_inv_e or _dst_snap_e is None:
+                return True, None, None, None, None, None, None, None, None, None
+        # Codex P41-M3 & P42-M3: destination `.kicad_dru` is already captured and
+        # structurally validated inside `_dst_snap_e` (single immutable read!).
+        # Codex P43-H5: when publishing to a distinct output_file, verify any
+        # pre-existing output `.kicad_pro` / `.kicad_dru` siblings do NOT
+        # contradict the validated snapshot used to grade copper!
+        if not _rp_check_out_siblings(_dst_snap_e):
+            return True, None, None, None, None, None, None, None, None, None
+        _dst_has_auth_pro_e = bool(isinstance(_dst_snap_e, dict) and _dst_snap_e.get('has_authoritative_nc'))
+        _dst_unres_e = (
+            set(_dst_snap_e.get('unresolved_net_names') or ())
+            if isinstance(_dst_snap_e, dict) else set()
+        )
+
+        _sc_sz_norm = {}
+        _sc_nc_clean = {}
+        _sc_nc_split = ({}, {}, {})
+        _sc_s2d_e = None
+        _sc_trk_s2d_e = None
+        _sc_rb_e = None
+        if sizing_config is not None:
+            _sc_lc_e = _rp_res_lc_e(sizing_config)
+            if _sc_lc_e.get('invalid'):
+                return True, None, None, None, None, None, None, None, None, None
+            _sc_tc_e = _rp_res_tc_e(sizing_config)
+            if _sc_tc_e.get('invalid'):
+                return True, None, None, None, None, None, None, None, None, None
+            # Codex P40-H4 & P40-M1: filter BOTH `sizing_config.net_clearances`
+            # AND finalize-forwarded `net_clearances` through the same ownership
+            # resolver (dropping stale same-stem pro floors while forwarding
+            # cross-board pro floors when destination lacks its own project)!
+            _sc_nc_c, _sc_nc_p, _sc_nc_pstem, _sc_nc_inv = _rp_res_cnc_split_e(
+                sizing_config,
+                dst_stem=_dst_stem_e,
+                dst_has_pro=_dst_has_auth_pro_e,
+                dst_unresolved_names=_dst_unres_e,
+                forwarded_nc_arg=(_norm_nc if inherited_maps_from_sizing_config else None),
+            )
+            if _sc_nc_inv:
+                return True, None, None, None, None, None, None, None, None, None
+            _sc_nc_split = (_sc_nc_c, _sc_nc_p, _sc_nc_pstem)
+            _sc_nc_clean = dict(_sc_nc_c)
+            for _pk_e, _pv_e in _sc_nc_p.items():
+                if _pk_e not in _sc_nc_clean or _pv_e > _sc_nc_clean[_pk_e]:
+                    _sc_nc_clean[_pk_e] = _pv_e
+            _sc_sz_norm, _sc_sz_inv = _rp_val_sz_e(sizing_config)
+            if _sc_sz_inv:
+                return True, None, None, None, None, None, None, None, None, None
+            _sc_r_e = getattr(sizing_config, 'rules', None)
+            if _sc_r_e is None and hasattr(sizing_config, '_wave86_caller_rules'):
+                _sc_r_e = getattr(sizing_config, '_wave86_caller_rules')
+            if _sc_r_e is not None:
+                _sc_dtxt_e = getattr(_sc_r_e, '_dru_text', None)
+                if _sc_dtxt_e is not None:
+                    try:
+                        from design_rules import validate_dru_structure as _rp_val_dru_fwd
+                        _rp_val_dru_fwd(_sc_dtxt_e)
+                    except Exception:
+                        return True, None, None, None, None, None, None, None, None, None
+            if _sc_r_e is not None and hasattr(_sc_r_e, 'rebind_for_board'):
+                with _rp_pin_snap_e(pcb_data, _dst_snap_e):
+                    _rb_e, _ = _sc_r_e.rebind_for_board(pcb_data, dst_path=input_file)
+                if _rb_e is None:
+                    return True, None, None, None, None, None, None, None, None, None
+                _sc_rb_e = _rb_e
+            # General map family (net_clearances, sizing maps, coupled_pair_clearances)
+            _rp_gen_ids = set(_sc_nc_clean.keys())
+            for _sz_k in ('power_net_widths', 'net_track_widths', 'netclass_width_floors',
+                          'net_via_sizes', 'net_layer_widths'):
+                _rp_gen_ids |= set((_sc_sz_norm.get(_sz_k) or {}).keys())
+            _rp_gen_ids |= set(_sc_sz_norm.get('coplanar_net_ids') or ())
+            _rp_gen_pairs = []
+            _sc_cp_e = getattr(sizing_config, 'coupled_pair_clearances', None)
+            if isinstance(_sc_cp_e, dict):
+                _rp_gen_pairs.extend(_sc_cp_e.keys())
+            _sc_s2d_e, _sc_s2d_inv = _rp_res_remap_e(
+                sizing_config, pcb_data, dst_path=input_file or '',
+                inherited_ids=_rp_gen_ids, inherited_pairs=_rp_gen_pairs,
+                family='general',
+            )
+            if _sc_s2d_inv:
+                return True, None, None, None, None, None, None, None, None, None
+            # Track map family (explicit_tc, dru_tc, explicit_tp, dru_tp) -- Codex P40-H2!
+            _rp_trk_ids = set(_sc_tc_e['dru_tc'].keys())
+            if track_clearances is None or inherited_maps_from_sizing_config:
+                _rp_trk_ids |= set(_sc_tc_e['explicit_tc'].keys())
+            _rp_trk_pairs = list(_sc_tc_e['dru_tp'].keys())
+            if track_partner_clearances is None or inherited_maps_from_sizing_config:
+                _rp_trk_pairs.extend(_sc_tc_e['explicit_tp'].keys())
+            _sc_trk_s2d_e, _sc_trk_s2d_inv = _rp_res_remap_e(
+                sizing_config, pcb_data, dst_path=input_file or '',
+                inherited_ids=_rp_trk_ids, inherited_pairs=_rp_trk_pairs,
+                family='track',
+            )
+            if _sc_trk_s2d_inv:
+                return True, None, None, None, None, None, None, None, None, None
+        # Codex P48-H3: always resolve destination project floors independently
+        # of whether caller passed numeric `net_clearances`!
+        _dst_nc_early = None
+        if True:
+            if _dst_h_e:
+                try:
+                    _dst_nc_early, _dnc_inv_e = _rp_res_dnc_e(
+                        pcb_data, _dst_h_e, rebound_rules=_sc_rb_e,
+                        clamp_netclasses=bool(clamp_netclasses),
+                        clearance_ceiling=(float(clearance_ceiling) if clearance_ceiling is not None else None),
+                        snapshot=_dst_snap_e,
+                    )
+                except Exception:
+                    return True, None, None, None, None, None, None, None, None, None
+                if _dnc_inv_e:
+                    return True, None, None, None, None, None, None, None, None, None
+        return False, _norm_nc, _sc_sz_norm, _sc_s2d_e, _sc_rb_e, _sc_nc_clean, _dst_nc_early, _sc_trk_s2d_e, _dst_snap_e, _sc_nc_split
+
+    from kicad_dru import pin_project_snapshot as _rp_pin_snap
+    # Codex P67-H1: capture live_records_provider() and pcb_data._wave86_raw_bytes
+    # ONCE before _rp_validate_early() so early validation and the rest of the
+    # invocation share the exact same single immutable capture!
+    _rp_enter_invocation_pin(_rp_pin_snap(pcb_data, None))
+    _rp_early_inv, _rp_norm_nc, _rp_sc_sz_norm, _rp_sc_s2d, _rp_sc_rb, _rp_sc_nc_norm, _rp_dst_nc_early, _rp_sc_trk_s2d, _rp_dst_snap, _rp_sc_nc_split = _rp_validate_early()
+    if _rp_early_inv:
+        _set_last_unanchored_zone_anchor({
+            'vias': [],
+            'segments': [],
+            'anchored_zones': [],
+            'unresolved_zones': [],
+            'ungradable_zones': [{
+                'net': ','.join(str(n) for n in (net_names or ())),
+                'layer': ','.join(str(l) for l in (plane_layers or ())),
+                'zone_uuid': '',
+                'reason': 'invalid_config',
+            }],
+        })
+        if return_results:
+            return (0, 0, [], [], [], [])
+        return (0, 0)
+    if _rp_norm_nc is not None:
+        net_clearances = _rp_norm_nc
+    # Codex P53-M2: normalize validated scalars to plain floats once here
+    # (defaulting min_track_width=None to track_width) so downstream helpers
+    # never see None or incompatible numeric types!
+    clearance = float(clearance)
+    track_width = float(track_width)
+    min_track_width = float(track_width) if min_track_width is None else float(min_track_width)
+    via_size = float(via_size)
+    via_drill = float(via_drill)
+    hole_to_hole_clearance = float(hole_to_hole_clearance)
+    if board_edge_clearance is not None:
+        board_edge_clearance = float(board_edge_clearance)
+    if same_net_pad_clearance is not None:
+        same_net_pad_clearance = float(same_net_pad_clearance)
+    # Board-setup copper-to-edge rule (#338): resolved AFTER _rp_validate_early()
+    # under the pinned immutable project snapshot (Codex P41-H1).
     if input_file:
         try:
-            from fix_kicad_drc_settings import effective_board_edge_clearance
-            _eff_edge = effective_board_edge_clearance(input_file, board_edge_clearance)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                from fix_kicad_drc_settings import effective_board_edge_clearance
+                _eff_edge = effective_board_edge_clearance(input_file, board_edge_clearance)
             if _eff_edge > (board_edge_clearance or 0.0):
                 print(f"Board edge clearance {_eff_edge}mm "
                       f"(project min_copper_edge_clearance)")
                 board_edge_clearance = _eff_edge
         except Exception:
             pass
-    if pcb_data is None:
-        print(f"Loading PCB from {input_file}...")
-        pcb_data = parse_kicad_pcb(input_file)
-        # #1279: the board's `sense:<REF>.<PAD>` groups -- protected, or why
-        # not. Only when this engine parsed the board: a caller handing it
-        # pcb_data (route.py's in-run finalize) has reported them already.
-        from sense_branch import report as _sense_report
-        _sense_report(pcb_data)
+
+    _eff_rl_early = (
+        list(routing_layers) if routing_layers is not None
+        else (list(pcb_data.board_info.copper_layers) if getattr(pcb_data.board_info, 'copper_layers', None) else ['F.Cu', 'B.Cu'])
+    )
+    from routing_config import layer_costs_count_error as _lc_cnt_err_early
+    _lc_err_e = _lc_cnt_err_early(_eff_rl_early, layer_costs)
+    if _lc_err_e:
+        from routing_exceptions import LayerCostsCountError
+        raise LayerCostsCountError(_lc_err_e)
+    # Codex P67-H1: enter ONE invocation-wide pin context right here so
+    # live_records_provider() and pcb_data._wave86_raw_bytes are captured ONCE
+    # and shared consistently across compatibility check, config, obstacle map,
+    # anchoring, and publication!
+    _rp_enter_invocation_pin(_rp_pin_snap(pcb_data, _rp_dst_snap))
+
+    # Codex P66-H1, P67-H2, P67-M5: validate authoritative routing records
+    # (rejecting malformed boolean/non-finite/overflowing fab_floor_origin values
+    # such as 1e500 or true BEFORE obstacle construction!) AND compare live
+    # records against the serialized disk board in complete isolation (`ignore_pin=True`).
+    if not _rp_src_pcb_mismatch:
+        try:
+            import tool_records as _tr_cmp
+            from protected_nets import _snpc_from as _snpc_cmp
+            _cmp_path = _rp_in_phys_cmp or input_file or ''
+            _ns_live_c = _tr_cmp.resolve_authoritative_namespace(
+                pcb_data=pcb_data, pcb_path=_cmp_path, pro_snap=_rp_dst_snap,
+            )
+            if not _tr_cmp.validate_authoritative_namespace(_ns_live_c):
+                _rp_src_pcb_mismatch = True
+            _ffo_live_raw = _ns_live_c.get('fab_floor_origin') if isinstance(_ns_live_c, dict) else None
+            if not _rp_src_pcb_mismatch and _rp_disk_pcb_cmp is not None:
+                _ns_disk_c = _tr_cmp.resolve_authoritative_namespace(
+                    pcb_data=_rp_disk_pcb_cmp, pcb_path=_rp_in_phys_cmp,
+                    pro_snap=_rp_dst_snap, ignore_pin=True,
+                )
+                if not _tr_cmp.validate_authoritative_namespace(_ns_disk_c):
+                    _rp_src_pcb_mismatch = True
+                _ffo_disk_raw = _ns_disk_c.get('fab_floor_origin') if isinstance(_ns_disk_c, dict) else None
+                if not _rp_src_pcb_mismatch:
+                    _snpc_live_c = _snpc_cmp(_ns_live_c)
+                    _snpc_disk_c = _snpc_cmp(_ns_disk_c)
+                    if _snpc_disk_c > 0.0 and (_snpc_live_c < 0.0 or _snpc_live_c + 1e-9 < _snpc_disk_c):
+                        _rp_src_pcb_mismatch = True
+                    _ffo_live_c = _ffo_live_raw if isinstance(_ffo_live_raw, dict) else {}
+                    _ffo_disk_c = _ffo_disk_raw if isinstance(_ffo_disk_raw, dict) else {}
+                    for _fk_c, _fv_d in _ffo_disk_c.items():
+                        _dv_num = _tr_cmp.parse_positive_finite(_fv_d)
+                        if _dv_num is None:
+                            continue
+                        _lv_num = _tr_cmp.parse_positive_finite(_ffo_live_c.get(_fk_c)) or 0.0
+                        if _lv_num + 1e-9 < _dv_num:
+                            _rp_src_pcb_mismatch = True
+                            break
+        except Exception:
+            _rp_src_pcb_mismatch = True
+
+    if _rp_src_pcb_mismatch:
+        _set_last_unanchored_zone_anchor({
+            'vias': [],
+            'segments': [],
+            'anchored_zones': [],
+            'unresolved_zones': [],
+            'ungradable_zones': [{
+                'net': ','.join(str(n) for n in (net_names or ())),
+                'layer': ','.join(str(l) for l in (plane_layers or ())),
+                'zone_uuid': '',
+                'reason': 'invalid_config',
+            }],
+        })
+        if return_results:
+            return (0, 0, [], [], [], [])
+        return (0, 0)
+
     from net_keepouts import ensure_attached as _nk_ensure_rp
-    _nk_ensure_rp(pcb_data, input_file)
+    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+        _nk_ensure_rp(pcb_data, input_file)
 
     # #513 item 5: snapshot each net's dominant routed width BEFORE any rip
     # mutates pcb_data, so the end-of-run reconnect of ripped blockers can
@@ -1109,6 +1948,36 @@ def repair_planes(
         board_edge_clearance=board_edge_clearance,
         ripup_blocker_select=ripup_blocker_select
     )
+    if isinstance(route_knobs, dict):
+        if 'keepout_enabled' in route_knobs and route_knobs['keepout_enabled'] is not None:
+            config.keepout_enabled = bool(route_knobs['keepout_enabled'])
+        if route_knobs.get('keepout_layer'):
+            config.keepout_layer = str(route_knobs['keepout_layer'])
+        if route_knobs.get('pour_barriers'):
+            config.pour_barriers = list(route_knobs['pour_barriers'])
+    if sizing_config is not None:
+        from kicad_dru import (
+            remap_net_id_map as _rp_rm_id,
+            remap_net_id_set as _rp_rm_set,
+        )
+        _sz_pb_rp = list(_rp_sc_sz_norm.get('pour_barriers') or ())
+        if _sz_pb_rp and not getattr(config, 'pour_barriers', None):
+            config.pour_barriers = _sz_pb_rp
+        for _sc_attr in ('net_track_widths', 'netclass_width_floors', 'net_via_sizes', 'net_layer_widths'):
+            _sc_val = _rp_sc_sz_norm.get(_sc_attr)
+            if _sc_val:
+                _cp_v = {k: (dict(v) if isinstance(v, dict) else v) for k, v in _sc_val.items()}
+                setattr(config, _sc_attr, _rp_rm_id(_cp_v, _rp_sc_s2d) if _rp_sc_s2d is not None else _cp_v)
+        for _sc_attr in ('layer_widths', 'coplanar_layer_widths'):
+            _sc_val = _rp_sc_sz_norm.get(_sc_attr)
+            if _sc_val:
+                setattr(config, _sc_attr, dict(_sc_val))
+        _sc_cop = set(_rp_sc_sz_norm.get('coplanar_net_ids') or ())
+        if _sc_cop:
+            config.coplanar_net_ids = _rp_rm_set(_sc_cop, _rp_sc_s2d) if _rp_sc_s2d is not None else _sc_cop
+        _sc_pw = dict(_rp_sc_sz_norm.get('power_net_widths') or {})
+        if _sc_pw:
+            config.power_net_widths = _rp_rm_id(_sc_pw, _rp_sc_s2d) if _rp_sc_s2d is not None else _sc_pw
     # #658: the finalize/repair legs previously routed with UNIFORM layer
     # costs -- the chain's --layer-costs never reached this engine, so
     # welds/taps freely traveled layers the whole run priced up (measured:
@@ -1121,7 +1990,7 @@ def repair_planes(
         _name2id = {n.name: n.net_id for n in pcb_data.nets.values()} \
             if pcb_data is not None else {}
         config.power_net_widths = {
-            _name2id[nm]: w for nm, w in zip(power_nets, power_nets_widths)
+            _name2id[nm]: float(w) for nm, w in zip(power_nets, power_nets_widths)
             if nm in _name2id}
     # #581: keep repair vias (pad taps, region joins, reconnects) off same-net
     # pads when the constraint is active. Explicit kwarg wins (route.py's #562
@@ -1132,7 +2001,8 @@ def repair_planes(
         config.same_net_pad_clearance = same_net_pad_clearance
     elif same_net_pad_clearance is None:
         from protected_nets import read_snpc_for_pcb_data as _read_snpc581
-        _snpc581 = _read_snpc581(pcb_data, input_file)
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            _snpc581 = _read_snpc581(pcb_data, input_file)
         if _snpc581 > 0:
             config.same_net_pad_clearance = _snpc581
     if config.same_net_pad_clearance > 0:
@@ -1147,17 +2017,374 @@ def repair_planes(
     # it after batch_route returns, so an auto-read here would find NOTHING
     # and tap/join copper would route blind to the board's layer rules. Same
     # reasoning as the reconciliation sub-run's forwarded map.
-    from kicad_dru import install_layer_clearances, install_track_clearances
-    install_layer_clearances(config, layer_clearances, input_file, pcb_data,
-                             net_keepouts=True)
-    # #1135: and the track-to-track rules, as route.py installs them -- a
-    # region join or a pad tap is a track like any other, and a board's
-    # `A.Type == 'track' && B.Type == 'track'` rule binds it too (raise-only
-    # on seg-vs-seg pairs; the effective map over the plane nets this run
-    # repairs). Same precedence as the layer map above.
-    install_track_clearances(config, track_clearances, input_file, pcb_data,
-                             routed_net_ids=net_ids)
+    from kicad_dru import (
+        _project_stem as _rp_proj_stem,
+        install_layer_clearances,
+        install_track_clearances,
+        reconstruct_dru_layer_clearances as _reconstruct_dru_lc_rp,
+        resolve_layer_clearance_state as _res_lc_state_rp,
+        resolve_sibling_project_file as _rp_res_sib,
+        resolve_track_clearance_state,
+        stamp_layer_clearance_ownership as _stamp_lc_own_rp,
+    )
+    # Codex P15-H4, P16-H4, P17-H1, P18-H1, P18-H4, P27-H2, P27-M2, P27-M3, P27-M4:
+    # Discover local sibling DRU and resolve parent layer-clearance ownership BEFORE
+    # installing layer clearances so deleted same-stem local DRU floors are NEVER
+    # resurrected via forwarded `layer_clearances=dict(parent.layer_clearances)`!
+    from kicad_dru import _parse_lc_map_safe as _parse_lc_safe_rp
+    _rp_dru_path, _rp_has_local_dru = _rp_res_sib(input_file, '.kicad_dru')
+    _rp_in_stem = _rp_proj_stem(input_file)
+    _sc_lc_state = _res_lc_state_rp(sizing_config) if sizing_config is not None else None
+    if layer_clearances is not None:
+        _lc_arg_norm_rp, _lc_arg_invalid_rp = _parse_lc_safe_rp(layer_clearances)
+    else:
+        _lc_arg_norm_rp, _lc_arg_invalid_rp = None, False
+    _lc_any_invalid_rp = bool(
+        _lc_arg_invalid_rp or (_sc_lc_state is not None and _sc_lc_state.get('invalid'))
+    )
+    _lc_is_forwarded_parent = bool(
+        _lc_arg_norm_rp is not None
+        and not _lc_arg_invalid_rp
+        and _sc_lc_state is not None
+        and (
+            inherited_maps_from_sizing_config
+            or (_sc_lc_state['from_dru'] and _lc_arg_norm_rp == dict(_sc_lc_state['effective_lc']))
+        )
+    )
+    _rp_caller_lc = (
+        dict(_sc_lc_state['caller_lc'])
+        if (_lc_is_forwarded_parent or _lc_arg_norm_rp is None) and _sc_lc_state is not None
+        else (dict(_lc_arg_norm_rp) if _lc_arg_norm_rp is not None else {})
+    )
+    _lc_pass_to_install = (
+        {} if _lc_arg_invalid_rp
+        else (dict(_rp_caller_lc) if (_lc_is_forwarded_parent and not _rp_has_local_dru) else layer_clearances)
+    )
+    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+        install_layer_clearances(config, _lc_pass_to_install, input_file, pcb_data,
+                                 net_keepouts=True)
+    if _lc_any_invalid_rp:
+        try:
+            config._lc_invalid = True
+        except Exception:
+            pass
+    _rp_cu = list(
+        getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+        or getattr(config, 'board_copper_layers', None)
+        or getattr(config, 'layers', None)
+        or ()
+    )
+    if _rp_has_local_dru:
+        # Codex P27-H2: merge mandatory local DRU layer clearances with caller map via max()
+        _loc_dru_lc = _reconstruct_dru_lc_rp(getattr(config, 'rules', None), _rp_cu, strict_all_copper=False)
+        _merged_loc_lc = dict(_rp_caller_lc)
+        for _lk_rp, _lv_rp in _loc_dru_lc.items():
+            _merged_loc_lc[_lk_rp] = (
+                max(float(_merged_loc_lc[_lk_rp]), float(_lv_rp))
+                if _lk_rp in _merged_loc_lc else float(_lv_rp)
+            )
+        config.layer_clearances = _merged_loc_lc
+        _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc=_loc_dru_lc, dru_stem=_rp_in_stem, invalid=_lc_any_invalid_rp)
+    elif sizing_config is not None:
+        _sc_rules = getattr(sizing_config, 'rules', None)
+        _sc_has_auth_dru = bool(
+            _sc_rules is not None
+            and (
+                getattr(_sc_rules, 'dru_path', None)
+                or getattr(_sc_rules, '_dru_text', None) is not None
+                or getattr(_sc_rules, 'rules', None)
+            )
+        )
+        if _sc_has_auth_dru:
+            _sc_rules_stem = (
+                _rp_proj_stem(getattr(_sc_rules, 'source', '') or '')
+                or str(getattr(sizing_config, '_wave86_rules_origin_stem', '') or '')
+            )
+            _rules_from_other_board = bool(
+                (not _sc_rules_stem) or (not _rp_in_stem) or (_sc_rules_stem != _rp_in_stem)
+            )
+            if _rules_from_other_board:
+                _sc_rules_orig = _sc_rules
+                _sc_s2d_rp = None
+                if hasattr(_sc_rules_orig, 'rebind_for_board') and pcb_data is not None:
+                    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                        _sc_rb, _sc_s2d_rp = _sc_rules_orig.rebind_for_board(pcb_data, dst_path=input_file)
+                    if _sc_rb is None:
+                        _rp_lc_inv = True
+                        _sc_rules = None
+                    else:
+                        _sc_rules = _sc_rb
+                if _sc_rules is not None:
+                    config.rules = _sc_rules
+                    config._wave86_forwarded_rules = True
+                    config._wave86_rules_origin_stem = _sc_rules_stem
+                    if pcb_data is not None:
+                        try:
+                            from net_keepouts import derive_area_keepouts as _nk_d_rp, attach as _nk_a_rp
+                            from pairwise_clearances import derive_pairwise_clearances as _pw_d_rp, attach as _pw_a_rp
+                            _nk_a_rp(pcb_data, _nk_d_rp(_sc_rules, pcb_data))
+                            _pw_a_rp(pcb_data, _pw_d_rp(_sc_rules, pcb_data))
+                        except Exception:
+                            pass
+                _sc_cp = getattr(sizing_config, 'coupled_pair_clearances', None)
+                if _sc_cp and not getattr(config, 'coupled_pair_clearances', None):
+                    from kicad_dru import remap_net_pair_map as _rp_rm_cp
+                    _cp_copy = {
+                        _k: (dict(_v) if isinstance(_v, dict) else _v)
+                        for _k, _v in _sc_cp.items()
+                    }
+                    config.coupled_pair_clearances = _rp_rm_cp(_cp_copy, _rp_sc_s2d)
+                # Codex P26-H5, P27-H2, P27-M2, P27-M3: reconstruct forwarded DRU layer
+                # clearances via shared helper (with fab_floors.get('clearance') & canonical
+                # _rule_layers) and merge via max() even if an empty/lower map was passed!
+                _sc_cu = _rp_cu or list(getattr(_sc_rules, 'copper_layers', None) or ())
+                _fwd_dru_lc = _reconstruct_dru_lc_rp(_sc_rules, _sc_cu, strict_all_copper=False)
+                _merged_fwd_lc = dict(_rp_caller_lc)
+                for _lk_rp, _lv_rp in _fwd_dru_lc.items():
+                    _merged_fwd_lc[_lk_rp] = (
+                        max(float(_merged_fwd_lc[_lk_rp]), float(_lv_rp))
+                        if _lk_rp in _merged_fwd_lc else float(_lv_rp)
+                    )
+                config.layer_clearances = _merged_fwd_lc
+                _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc=_fwd_dru_lc, dru_stem=_sc_rules_stem, invalid=_lc_any_invalid_rp)
+            else:
+                config.layer_clearances = dict(_rp_caller_lc)
+                _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc={}, dru_stem='', invalid=_lc_any_invalid_rp)
+        elif _sc_lc_state is not None and _sc_lc_state['from_dru']:
+            # Codex P28-H2: parent came from `install_layer_clearances(parent, None, src)`
+            # without an attached DesignRules object. Clear on confirmed same-stem
+            # deletion, otherwise preserve the forwarded DRU layer overlay!
+            _sc_d_stem = str(_sc_lc_state.get('dru_stem') or '')
+            if _sc_d_stem and _rp_in_stem and _sc_d_stem == _rp_in_stem:
+                config.layer_clearances = dict(_rp_caller_lc)
+                _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc={}, dru_stem='', invalid=_lc_any_invalid_rp)
+            else:
+                _kept_dru_lc = dict(_sc_lc_state['dru_lc'])
+                _merged_kept = dict(_rp_caller_lc)
+                for _lk_rp, _lv_rp in _kept_dru_lc.items():
+                    _merged_kept[_lk_rp] = (
+                        max(float(_merged_kept[_lk_rp]), float(_lv_rp))
+                        if _lk_rp in _merged_kept else float(_lv_rp)
+                    )
+                config.layer_clearances = _merged_kept
+                _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc=_kept_dru_lc, dru_stem=_sc_d_stem, invalid=_lc_any_invalid_rp)
+        elif _rp_caller_lc:
+            # Codex P28-H3: unconditional DRU-less fallback preserving genuine
+            # caller-owned layer clearances from sizing_config when layer_clearances omitted!
+            config.layer_clearances = dict(_rp_caller_lc)
+            _stamp_lc_own_rp(config, caller_lc=_rp_caller_lc, dru_lc={}, dru_stem='', invalid=_lc_any_invalid_rp)
+    # #1135 + Codex P14-M1..P18-H4:
+    # Preserve exact separated per-net and per-pair explicit vs DRU ownership
+    # from sizing_config, reconcile any separately supplied track_partner_clearances
+    # override per-pair (P18-H3), and reevaluate dru_stem against _rp_in_stem on
+    # every hop (P18-H2, P18-H4)!
+    from kicad_dru import (
+        _parse_tc_map_safe as _parse_tc_safe_rp,
+        _parse_tp_map_safe as _parse_tp_safe_rp,
+    )
+    if track_clearances is not None:
+        _tc_arg_clean_rp, _tc_arg_inv_rp = _parse_tc_safe_rp(track_clearances)
+    else:
+        _tc_arg_clean_rp, _tc_arg_inv_rp = None, False
+    if track_partner_clearances is not None:
+        _tp_arg_clean_rp, _tp_arg_inv_rp = _parse_tp_safe_rp(track_partner_clearances)
+    else:
+        _tp_arg_clean_rp, _tp_arg_inv_rp = None, False
+    _tc_any_inv_rp = bool(_tc_arg_inv_rp or _tp_arg_inv_rp)
+    _tc_from_dru_eff = track_clearances_from_dru
+    _tp_eff = ({} if _tp_arg_inv_rp else _tp_arg_clean_rp)
+    _tc_fwd_eff = None
+    _tc_src_eff = None
+    _tc_state_fwd = None
+    _extra_exp_tc = None
+    _tc_arg_for_install = ({} if _tc_arg_inv_rp else _tc_arg_clean_rp)
+    if sizing_config is not None:
+        _sc_st = resolve_track_clearance_state(sizing_config)
+        if _sc_st.get('invalid'):
+            _tc_any_inv_rp = True
+        _sc_live_tc = dict(_sc_st['effective_tc'])
+        _sc_dru_stem = _sc_st['dru_stem']
+        _same_stem_deleted = bool(
+            not _rp_has_local_dru
+            and _sc_dru_stem
+            and _rp_in_stem
+            and _sc_dru_stem == _rp_in_stem
+        )
+        _is_diff_board = bool(_sc_dru_stem and _rp_in_stem and _sc_dru_stem != _rp_in_stem)
 
+        from kicad_dru import (
+            remap_net_id_map as _rp_rm_id_tc,
+            remap_net_pair_map as _rp_rm_pair_tp,
+        )
+        # Codex P21-H3, P36-H1, P37-H2: explicit map provenance via
+        # `inherited_maps_from_sizing_config` and separated board identity
+        # (`_sc_same_board_stem`) -- NEVER infer cross-board provenance from
+        # dictionary equality even when net IDs happen to be identical!
+        _sc_all_stems = set()
+        for _sp_cand in (
+            getattr(sizing_config, '_source_board_path', ''),
+            getattr(sizing_config, '_wave86_rules_origin_stem', ''),
+            _sc_dru_stem,
+            (_sc_lc_state.get('dru_stem', '') if _sc_lc_state else ''),
+            getattr(getattr(sizing_config, 'rules', None), 'dru_path', ''),
+            getattr(getattr(sizing_config, 'rules', None), 'source', ''),
+            getattr(getattr(sizing_config, 'rules', None), '_pro_source_path', ''),
+        ):
+            _st_c = _rp_proj_stem(str(_sp_cand or ''))
+            if _st_c:
+                _sc_all_stems.add(_st_c)
+        _sc_is_diff_board_stem = bool(_rp_in_stem and any(_st_c != _rp_in_stem for _st_c in _sc_all_stems))
+        _sc_is_same_board_strict = (not _sc_is_diff_board_stem) and (_rp_sc_trk_s2d is None)
+
+        if inherited_maps_from_sizing_config:
+            _reconciled_exp_tp = _rp_rm_pair_tp(dict(_sc_st['explicit_tp']), _rp_sc_trk_s2d)
+        elif _tp_arg_clean_rp is None:
+            _reconciled_exp_tp = _rp_rm_pair_tp(dict(_sc_st['explicit_tp']), _rp_sc_trk_s2d)
+        elif not _sc_is_same_board_strict:
+            _reconciled_exp_tp = dict(_tp_arg_clean_rp) if not _tp_arg_inv_rp else {}
+        else:
+            _reconciled_exp_tp = dict(_sc_st['explicit_tp'])
+            if not _tp_arg_inv_rp:
+                _sc_eff_tp = _sc_st['effective_tp']
+                _arg_tp = dict(_tp_arg_clean_rp)
+                for _pk_rm in list(_reconciled_exp_tp):
+                    if _pk_rm not in _arg_tp:
+                        del _reconciled_exp_tp[_pk_rm]
+                for _pk_a, _pv_a in _arg_tp.items():
+                    if _pk_a not in _sc_eff_tp or float(_sc_eff_tp[_pk_a]) != float(_pv_a):
+                        _reconciled_exp_tp[_pk_a] = float(_pv_a)
+
+        _tc_is_same_board_fwd = (
+            _tc_arg_clean_rp is not None
+            and not _tc_arg_inv_rp
+            and _tc_arg_clean_rp == _sc_live_tc
+            and track_clearances_from_dru is not False
+            and (
+                (track_clearances_from_dru is True and _rp_sc_trk_s2d is None)
+                or (track_clearances_from_dru is None and _sc_is_same_board_strict and bool(_sc_st['dru_tc']))
+            )
+        )
+        if _rp_has_local_dru:
+            _tc_arg_for_install = None
+            if _tc_arg_clean_rp is None or inherited_maps_from_sizing_config or _tc_is_same_board_fwd:
+                if _sc_st['explicit_tc']:
+                    _extra_exp_tc = _rp_rm_id_tc(dict(_sc_st['explicit_tc']), _rp_sc_trk_s2d)
+            else:
+                _extra_exp_tc = dict(_tc_arg_clean_rp)
+            _tp_eff = dict(_reconciled_exp_tp)
+        else:
+            _fwd_dru_tc = ({} if _same_stem_deleted else _rp_rm_id_tc(dict(_sc_st['dru_tc']), _rp_sc_trk_s2d))
+            _fwd_dru_tp = ({} if _same_stem_deleted else _rp_rm_pair_tp(dict(_sc_st['dru_tp']), _rp_sc_trk_s2d))
+            _sc_rules_fwd_orig = getattr(sizing_config, 'rules', None)
+            _sc_rules_fwd = _sc_rules_fwd_orig
+            if (not _same_stem_deleted and _sc_rules_fwd_orig is not None
+                    and hasattr(_sc_rules_fwd_orig, 'rebind_for_board')):
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _rb_f, _ = _sc_rules_fwd_orig.rebind_for_board(pcb_data, dst_path=input_file)
+                if _rb_f is None:
+                    _tc_any_inv_rp = True
+                    _sc_rules_fwd = None
+                else:
+                    _sc_rules_fwd = _rb_f
+            if not _same_stem_deleted and _sc_rules_fwd is not None:
+                _sc_dru_txt = getattr(_sc_rules_fwd, '_dru_text', None)
+                if _sc_dru_txt is not None:
+                    try:
+                        from kicad_dru import (
+                            parse_dru_track_clearances as _pdtc_rp,
+                            effective_track_clearances as _etc_rp,
+                            track_pair_clearance as _tpc_rp,
+                            coupled_net_pairs as _cnp_rp,
+                        )
+                        _rp_trules_raw, _ = _pdtc_rp(_sc_dru_txt) if _sc_dru_txt else ([], [])
+                        # Codex P30-M1: filter layer-scoped TrackRules and rebuild
+                        # derived DRU track maps from scratch so parent F.Cu-only
+                        # rules never leak as layer-independent floors on finalize!
+                        _rp_trules = [r for r in _rp_trules_raw if getattr(r, 'layer_clause', None) is None]
+                        _fresh_rp_dru_tc = {}
+                        _fresh_rp_dru_tp = {}
+                        if _rp_trules and pcb_data is not None:
+                            _rp_nets = {nid: n.name for nid, n in pcb_data.nets.items() if getattr(n, 'name', None)}
+                            _raw_rm = getattr(_sc_rules_fwd, 'memberships', None) or {}
+                            _rp_mems = {
+                                nid: (frozenset(_raw_rm[nid]) if _raw_rm.get(nid) else frozenset({'Default'}))
+                                for nid in _rp_nets
+                            }
+                            _rp_tmap = _etc_rp(_rp_trules, _rp_mems, _rp_nets.keys(), net_ids or _rp_nets.keys())
+                            for _rk_rp, _rv_rp in _rp_tmap.items():
+                                _fresh_rp_dru_tc[int(_rk_rp)] = float(_rv_rp)
+                            if _rp_tmap and any(r.except_coupled for r in _rp_trules):
+                                for _p_rp, _n_rp in _cnp_rp(_rp_nets):
+                                    if _p_rp in _rp_tmap or _n_rp in _rp_tmap:
+                                        _u_rp = _tpc_rp(_rp_trules, _rp_mems.get(_p_rp, ()), _rp_mems.get(_n_rp, ()), 0.0, coupled=False)[0]
+                                        _c_rp = _tpc_rp(_rp_trules, _rp_mems.get(_p_rp, ()), _rp_mems.get(_n_rp, ()), 0.0, coupled=True)[0]
+                                        if _u_rp > _c_rp + 1e-9:
+                                            _fresh_rp_dru_tp[frozenset((_p_rp, _n_rp))] = float(_c_rp)
+                        _fwd_dru_tc = _fresh_rp_dru_tc
+                        _fwd_dru_tp = _fresh_rp_dru_tp
+                    except Exception:
+                        pass
+                else:
+                    # Codex P31-M2: when authoritative forwarded DesignRules lack
+                    # `_dru_text`, rebuild derived layer-independent track maps from
+                    # scratch from `DesignRules.rules` so parent F.Cu-only rules never
+                    # survive finalize as layer-independent floors!
+                    try:
+                        from kicad_dru import (
+                            rules_has_authoritative_dru as _rp_has_auth_dru,
+                            reconstruct_dru_track_clearances_textless as _rp_rec_tc_tl,
+                        )
+                        if _rp_has_auth_dru(_sc_rules_fwd) and pcb_data is not None:
+                            _rp_bcu = list(
+                                getattr(_sc_rules_fwd, 'copper_layers', None)
+                                or getattr(pcb_data, 'copper_layers', None)
+                                or routing_layers
+                                or ()
+                            )
+                            _fresh_tl_tc, _fresh_tl_tp, _ = _rp_rec_tc_tl(
+                                _sc_rules_fwd, pcb_data, _rp_bcu,
+                                routed_net_ids=net_ids, eff_clr=float(clearance or 0.0),
+                            )
+                            _fwd_dru_tc = _fresh_tl_tc
+                            _fwd_dru_tp = _fresh_tl_tp
+                    except Exception:
+                        pass
+            if _tc_arg_clean_rp is None or inherited_maps_from_sizing_config or _tc_is_same_board_fwd:
+                _fwd_exp_tc = _rp_rm_id_tc(dict(_sc_st['explicit_tc']), _rp_sc_trk_s2d)
+            else:
+                _fwd_exp_tc = dict(_tc_arg_clean_rp)
+            if _fwd_exp_tc or _fwd_dru_tc or _reconciled_exp_tp or _fwd_dru_tp:
+                _tc_state_fwd = {
+                    'explicit_tc': _fwd_exp_tc,
+                    'dru_tc': _fwd_dru_tc,
+                    'explicit_tp': _reconciled_exp_tp,
+                    'dru_tp': _fwd_dru_tp,
+                    'dru_forwarded': bool(_fwd_dru_tc and (_sc_st['dru_forwarded'] or _is_diff_board)),
+                    'dru_stem': _sc_dru_stem,
+                }
+            elif track_clearances is not None:
+                _tc_state_fwd = {
+                    'explicit_tc': {},
+                    'dru_tc': {},
+                    'explicit_tp': {},
+                    'dru_tp': {},
+                    'dru_forwarded': False,
+                    'dru_stem': _sc_dru_stem,
+                }
+    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+        install_track_clearances(config, _tc_arg_for_install, input_file, pcb_data,
+                                 routed_net_ids=net_ids,
+                                 from_dru=_tc_from_dru_eff,
+                                 track_partner_clearances=_tp_eff,
+                                 forwarded=_tc_fwd_eff,
+                                 source_path=_tc_src_eff,
+                                 track_state=_tc_state_fwd,
+                                 extra_explicit_tc=_extra_exp_tc)
+    if _tc_any_inv_rp:
+        try:
+            config._tc_invalid = True
+        except Exception:
+            pass
     # Cross-class clearance (#434): the repair step's own copper (region joins,
     # pad taps) and its ripped-blocker reconnects were priced at the uniform
     # clearance only, so repair copper landed inside fat-class bands (cparti
@@ -1168,35 +2395,139 @@ def repair_planes(
     # repair config, and forward the map to the reconnect sub-runs below --
     # those route from the OUTPUT file, whose sibling .kicad_pro may not exist
     # yet (same hazard as the #338 edge resolution).
-    if net_clearances is None and input_file and os.path.isfile(input_file):
-        try:
-            from list_nets import net_clearance_map_by_id
-            net_clearances = net_clearance_map_by_id(
-                input_file, {nid: n.name for nid, n in pcb_data.nets.items()})
-            if net_clearances:
-                print(f"Auto-read netclass clearances for "
-                      f"{len(net_clearances)} net(s) (cross-class max(A,B) "
-                      f"respected during plane repair).")
-        except Exception as _e:
-            print(f"Warning: could not auto-read netclass clearances ({_e}); "
-                  f"repairing at the uniform clearance.")
-            net_clearances = None
-        # #439: --clearance was the CEILING -> cap every class at min(class,
-        # ceiling). When not clamping (--clearance omitted), honor the classes
-        # in full. Only the auto-read map is capped: a map the caller passes
-        # (the #562 finalize's resolved map, a --net-clearances file) is used
-        # as given, as batch_route and create_plane do. The map propagates to
-        # the reconnect sub-runs below (they reuse it).
-        if net_clearances and clamp_netclasses and clearance_ceiling is not None:
-            net_clearances = {nid: min(c, clearance_ceiling)
-                              for nid, c in net_clearances.items()}
+    from kicad_dru import remap_net_id_map as _rp_rm_nc
+    # Codex P36-H1, P36-H2 & P37-H1:
+    # 1) Never infer net_clearances provenance from dictionary equality and
+    #    never translate auto-read destination .kicad_pro maps!
+    # 2) Retain & translate inherited `sizing_config.net_clearances` AND
+    #    inherited finalize `net_clearances` (`inherited_maps_from_sizing_config=True`).
+    # 3) When `net_clearances` is omitted OR inherited from parent finalize, still
+    #    auto-read destination `.kicad_pro` netclass clearances (capped by
+    #    `clearance_ceiling` when `clamp_netclasses` is set) and combine via
+    #    per-net max so finalize NEVER suppresses destination project clearances!
+    _inh_nc_map = _rp_rm_nc(_rp_sc_nc_norm, _rp_sc_s2d) if _rp_sc_nc_norm else {}
+    if sizing_config is None and net_clearances is not None and inherited_maps_from_sizing_config:
+        for _nk_i, _nv_i in _rp_rm_nc(dict(net_clearances), _rp_sc_s2d).items():
+            _prev_i = _inh_nc_map.get(_nk_i)
+            if _prev_i is None or _nv_i > _prev_i:
+                _inh_nc_map[_nk_i] = _nv_i
+    # Codex P39-H1 & P48-H3: reuse the immutable destination netclass map
+    # already validated in `_rp_validate_early()` and merge ordinary caller
+    # numeric `net_clearances` raise-only (per-net max) so empty/partial/lower
+    # caller dicts NEVER suppress destination project floors!
+    _dst_nc_map = dict(_rp_dst_nc_early) if _rp_dst_nc_early else None
+    if net_clearances is not None and not inherited_maps_from_sizing_config:
+        _merged_caller_dst = dict(_dst_nc_map or {})
+        for _nk_c, _nv_c in dict(net_clearances).items():
+            _prev_c = _merged_caller_dst.get(_nk_c)
+            if _prev_c is None or _nv_c > _prev_c:
+                _merged_caller_dst[_nk_c] = _nv_c
+        _dst_nc_map = _merged_caller_dst if _merged_caller_dst else (dict(net_clearances) if _dst_nc_map is None else _dst_nc_map)
+    elif _dst_nc_map:
+        print(f"Auto-read netclass clearances for "
+              f"{len(_dst_nc_map)} net(s) (cross-class max(A,B) "
+              f"respected during plane repair).")
+    if _inh_nc_map or _dst_nc_map:
+        _merged_nc = dict(_inh_nc_map)
+        for _nk_d, _nv_d in (_dst_nc_map or {}).items():
+            _prev_nc = _merged_nc.get(_nk_d)
+            if _prev_nc is None or _nv_d > _prev_nc:
+                _merged_nc[_nk_d] = _nv_d
+        net_clearances = _merged_nc
+    else:
+        net_clearances = _dst_nc_map
     # The plane nets this call repairs set the floor every foreign obstacle is
     # priced from, as batch_route's routed nets do: obstacle_clearance() is
     # max(floor, the OBSTACLE's class), so without it a Power_Bulk (0.25) GND
     # tap was priced at the run's 0.15 against Default copper (#1290).
     if net_clearances:
         config.set_net_clearances(net_clearances, net_ids)
-    LAST_NET_CLEARANCES_BY_NAME = config.net_clearances_by_name(pcb_data.nets)
+    # Codex P68-H5: ensure region joining sees installed DRU/board sizing rules
+    # (e.g., track_width max) + strict_sizes + preserve_board_mins even when
+    # repair_planes runs standalone without a forwarded sizing_config!
+    config._wave86_strict_sizes = bool(strict_sizes or (min_track_width is not None and min_track_width >= track_width - 1e-6))
+    config._wave86_preserve_board_mins = bool(preserve_board_mins)
+    if getattr(config, 'rules', None) is None and (input_file or getattr(pcb_data, 'source_path', '')):
+        try:
+            from design_rules import DesignRules as _DR_RP_H5
+            _dr_src_h5 = input_file or getattr(pcb_data, 'source_path', '')
+            _dr_cu_h5 = list(
+                getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+                or routing_layers or ('F.Cu', 'B.Cu')
+            )
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _dr_obj_h5 = _DR_RP_H5.from_project(
+                    pcb_data, _dr_src_h5,
+                    copper_layers=_dr_cu_h5,
+                )
+            if _dr_obj_h5 is not None and (getattr(_dr_obj_h5, 'rules', None) or getattr(_dr_obj_h5, 'board_min', None)):
+                config.rules = _dr_obj_h5
+        except Exception as _dr_err_m5:
+            # Codex P70-M5: authoritative rule-loading failure MUST fail closed!
+            pcb_data.segments[:] = _orig_segments
+            pcb_data.vias[:] = _orig_vias
+            _set_last_unanchored_zone_anchor({
+                'vias': [],
+                'segments': [],
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'net': ','.join(str(n) for n in (net_names or ())),
+                    'layer': ','.join(str(l) for l in (plane_layers or ())),
+                    'reason': f'rule_resolution_error: {type(_dr_err_m5).__name__}: {_dr_err_m5}',
+                    'error': f'{type(_dr_err_m5).__name__}: {_dr_err_m5}',
+                }],
+            })
+            if return_results:
+                return (0, 0, [], [], [], [])
+            return (0, 0)
+    from kicad_dru import _project_stem as _rp_pstem_nc
+    config._wave86_nc_resolved_for = (id(pcb_data), _rp_pstem_nc(input_file or getattr(pcb_data, 'source_path', '') or ''))
+    from kicad_dru import stamp_net_clearance_ownership as _rp_stamp_nc_own
+    _sp_c_raw, _sp_p_raw, _sp_p_stems = _rp_sc_nc_split if _rp_sc_nc_split else ({}, {}, {})
+    _rp_caller_nc_own = _rp_rm_nc(dict(_sp_c_raw), _rp_sc_s2d) if _sp_c_raw else {}
+    if sizing_config is None and _inh_nc_map:
+        for _nk_o, _nv_o in _inh_nc_map.items():
+            _prev_o = _rp_caller_nc_own.get(_nk_o)
+            if _prev_o is None or _nv_o > _prev_o:
+                _rp_caller_nc_own[_nk_o] = _nv_o
+    if _rp_norm_nc is not None and not inherited_maps_from_sizing_config:
+        for _nk_o, _nv_o in _rp_norm_nc.items():
+            _prev_o = _rp_caller_nc_own.get(_nk_o)
+            if _prev_o is None or _nv_o > _prev_o:
+                _rp_caller_nc_own[_nk_o] = _nv_o
+    _rp_dst_has_auth_pro_st = bool(isinstance(_rp_dst_snap, dict) and _rp_dst_snap.get('has_authoritative_nc'))
+    _rp_pro_nc_own = dict(_rp_dst_nc_early) if _rp_dst_nc_early else {}
+    _rp_pro_stems_own = {_pk_d: _rp_in_stem for _pk_d in _rp_pro_nc_own if _rp_in_stem}
+    _rp_pro_stem_own = _rp_in_stem
+    if _sp_p_raw:
+        _sp_stems_d = _sp_p_stems if isinstance(_sp_p_stems, dict) else {}
+        _raw_dst_snap_nc_rp = (
+            dict(_rp_dst_snap.get('net_clearances') or {})
+            if isinstance(_rp_dst_snap, dict) else {}
+        )
+        for _pk_raw, _pv_o in _sp_p_raw.items():
+            _pk_o = _rp_sc_s2d.get(_pk_raw, _pk_raw) if _rp_sc_s2d is not None else _pk_raw
+            _prev_po = _rp_pro_nc_own.get(_pk_o)
+            _raw_dst_v_rp = _raw_dst_snap_nc_rp.get(_pk_o)
+            if _prev_po is None or _pv_o > _prev_po:
+                _rp_pro_nc_own[_pk_o] = _pv_o
+            if _raw_dst_v_rp is None or _pv_o > float(_raw_dst_v_rp) + 1e-12:
+                _orig_st = _sp_stems_d.get(_pk_raw) or str(getattr(sizing_config, '_wave86_nc_pro_stem', '') or '')
+                if _orig_st:
+                    _rp_pro_stems_own[_pk_o] = _orig_st
+        if not _rp_dst_has_auth_pro_st:
+            _any_st = next(iter(_rp_pro_stems_own.values()), '')
+            if _any_st:
+                _rp_pro_stem_own = _any_st
+    _rp_stamp_nc_own(
+        config,
+        caller_nc=_rp_caller_nc_own,
+        pro_nc=_rp_pro_nc_own,
+        pro_stem=_rp_pro_stem_own,
+        pro_stems=_rp_pro_stems_own,
+    )
+    _set_last_net_clearances_by_name(config.net_clearances_by_name(pcb_data.nets))
     # Publish the SAME map to the fill model (#483 item 5): KiCad refills a
     # zone at max(zone clearance, pairwise netclass), so on honor-classes
     # chains a looser foreign class carves copper the model would otherwise
@@ -1234,8 +2565,9 @@ def repair_planes(
             continue
         if not (_segs_293.get(_nid) or _vias_293.get(_nid) or _zones_by_net_293.get(_nid)):
             continue  # unrouted before us; not ours to regress
-        _r = _cnc293(_nid, _segs_293.get(_nid, []), _vias_293.get(_nid, []),
-                     _pads, _zones_by_net_293.get(_nid, []))
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            _r = _cnc293(_nid, _segs_293.get(_nid, []), _vias_293.get(_nid, []),
+                         _pads, _zones_by_net_293.get(_nid, []))
         if _r.get('connected'):
             _pre_connected_293.add(_nid)
 
@@ -1372,7 +2704,8 @@ def repair_planes(
     from protected_nets import protection_map
     _protection_read = True
     try:
-        _prot_names = protection_map(pcb_data)
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            _prot_names = protection_map(pcb_data)
     except Exception as e:
         _protection_read = False
         _prot_names = {}
@@ -1428,8 +2761,9 @@ def repair_planes(
         _ord_counts: Dict[int, int] = {}
         for _onid, (_onm, _olyrs) in unique_nets.items():
             try:
-                _ord_counts[_onid] = len(find_unconnected_plane_pads(
-                    pcb_data, _onid, _olyrs))
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _ord_counts[_onid] = len(find_unconnected_plane_pads(
+                        pcb_data, _onid, _olyrs))
             except Exception:
                 _ord_counts[_onid] = 0
         unique_nets = dict(sorted(
@@ -1448,7 +2782,8 @@ def repair_planes(
         its reconnects laid (#1290)."""
         try:
             from fix_kicad_drc_settings import effective_board_edge_clearance
-            _proj = effective_board_edge_clearance(input_file, 0.0)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _proj = effective_board_edge_clearance(input_file, 0.0)
         except Exception:
             _proj = 0.0
         return max(_proj, config.board_edge_clearance or 0.0)
@@ -1492,30 +2827,31 @@ def repair_planes(
             # The repair edited pcb_data's copper in place: invalidate what was
             # cached against it before the sub-run looks anything up (#1146 audit).
             bump_copper_epoch(pcb_data)
-            _ok, _fail, _t, _rdata = batch_route(
-                input_file, "", _names,
-                layers=routing_layers,
-                track_width=track_width, clearance=clearance,
-                via_size=via_size, via_drill=via_drill,
-                grid_step=grid_step,
-                power_nets=_pn or None, power_nets_widths=_pw or None,
-                board_edge_clearance=_edge,
-                same_net_pad_clearance=_reconnect_snpc,
-                net_clearances=net_clearances,
-                layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
-                hole_to_hole_clearance=hole_to_hole_clearance,
-                return_results=True, pcb_data=pcb_data,
-                keep_input_copper=True,
-                # #540 item 2: price the OTHER pending casualties' corridors
-                # (this batch's own nets excluded -- theirs to reclaim).
-                # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
-                # engine, so a sub-run that runs its own finalize recurses:
-                # finalize -> repair -> batch_route -> finalize -> ... (measured
-                # 57 levels on schoko, ~7 GB before the cap killed it). This
-                # sub-run is a repair DETAIL, not a chain step -- never finalize.
-                final_reconcile=False,
-                **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
-                                  _ghost_kwargs(corridor_ghosts, _rip_ids)))
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _ok, _fail, _t, _rdata = batch_route(
+                    input_file, "", _names,
+                    layers=routing_layers,
+                    track_width=track_width, clearance=clearance,
+                    via_size=via_size, via_drill=via_drill,
+                    grid_step=grid_step,
+                    power_nets=_pn or None, power_nets_widths=_pw or None,
+                    board_edge_clearance=_edge,
+                    same_net_pad_clearance=_reconnect_snpc,
+                    net_clearances=net_clearances,
+                    layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
+                    hole_to_hole_clearance=hole_to_hole_clearance,
+                    return_results=True, pcb_data=pcb_data,
+                    keep_input_copper=True,
+                    # #540 item 2: price the OTHER pending casualties' corridors
+                    # (this batch's own nets excluded -- theirs to reclaim).
+                    # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
+                    # engine, so a sub-run that runs its own finalize recurses:
+                    # finalize -> repair -> batch_route -> finalize -> ... (measured
+                    # 57 levels on schoko, ~7 GB before the cap killed it). This
+                    # sub-run is a repair DETAIL, not a chain step -- never finalize.
+                    final_reconcile=False,
+                    **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
+                                      _ghost_kwargs(corridor_ghosts, _rip_ids)))
 
             for _r in _rdata.get('results', []):
                 for _s in (_r.get('new_segments') or []):
@@ -1555,14 +2891,15 @@ def repair_planes(
             for _nid in list(_rip_ids):
                 if _nid not in pcb_data.nets:
                     continue
-                _r517 = _cnc517(
-                    _nid,
-                    [s for s in pcb_data.segments if s.net_id == _nid],
-                    [v for v in pcb_data.vias if v.net_id == _nid],
-                    pcb_data.pads_by_net.get(_nid, []),
-                    [z for z in (getattr(pcb_data, 'zones', None) or [])
-                     if z.net_id == _nid],
-                    pcb_data=pcb_data)
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _r517 = _cnc517(
+                        _nid,
+                        [s for s in pcb_data.segments if s.net_id == _nid],
+                        [v for v in pcb_data.vias if v.net_id == _nid],
+                        pcb_data.pads_by_net.get(_nid, []),
+                        [z for z in (getattr(pcb_data, 'zones', None) or [])
+                         if z.net_id == _nid],
+                        pcb_data=pcb_data)
                 if _r517.get('connected'):
                     while _nid in ripped_net_ids:
                         ripped_net_ids.remove(_nid)
@@ -1615,7 +2952,8 @@ def repair_planes(
         # this costs no extra model builds).
         try:
             from plane_fill_model import get_fill_models as _gfm612
-            _mbl612 = _gfm612(pcb_data, net_id)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _mbl612 = _gfm612(pcb_data, net_id)
             if _mbl612 and not _mbl612.get(primary_layer):
                 _modeled = [l for l in sorted(net_zone_layers)
                             if _mbl612.get(l)]
@@ -1639,7 +2977,8 @@ def repair_planes(
         if repair_pads:
             if progress_callback:
                 progress_callback(0, 0, f"{net_name}: checking pad-plane connections...")
-            unconnected = find_unconnected_plane_pads(pcb_data, net_id, net_zone_layers)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                unconnected = find_unconnected_plane_pads(pcb_data, net_id, net_zone_layers)
             total_pads_unconnected += len(unconnected)
             if not unconnected:
                 print(f"  Pad repair: all {net_name} pads reach the plane")
@@ -1702,18 +3041,19 @@ def repair_planes(
                                           f"{net_name}: pad repair "
                                           f"{pad.component_ref}.{pad.pad_number}")
                     print(f"    Pad {pad.component_ref}.{pad.pad_number} ({pad_layer})...", end=" ", flush=True)
-                    result = tap_pad_with_escalation(
-                        pad, pad_layer, net_id, pcb_data, tap_config,
-                        max_search_radius=max_search_radius,
-                        via_size=via_size,
-                        via_drill=via_drill,
-                        verbose=verbose,
-                        fine_for_all=True,  # last-resort repair: escalate every failed pad
-                        distant_trace_radius=distant_radius,
-                        shared_via_maps=shared_maps,
-                        plane_oracle=plane_oracle,
-                        corridor_ghosts=corridor_ghosts,
-                        plane_tap=True)  # #1179
+                    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                        result = tap_pad_with_escalation(
+                            pad, pad_layer, net_id, pcb_data, tap_config,
+                            max_search_radius=max_search_radius,
+                            via_size=via_size,
+                            via_drill=via_drill,
+                            verbose=verbose,
+                            fine_for_all=True,  # last-resort repair: escalate every failed pad
+                            distant_trace_radius=distant_radius,
+                            shared_via_maps=shared_maps,
+                            plane_oracle=plane_oracle,
+                            corridor_ghosts=corridor_ghosts,
+                            plane_tap=True)  # #1179
                     _rips_before = len(ripped_net_ids)
                     if (not result.success and rip_blocker_nets
                             and _protection_read):
@@ -1727,18 +3067,19 @@ def repair_planes(
                             continue
                         # Rip the signal net(s) blocking this pad's trace and retry
                         # (the ripped nets are re-routed after the repair pass).
-                        rr = _tap_pad_with_ripup(
-                            pad, pad_layer, net_id, pcb_data, tap_config, config,
-                            max_search_radius, via_size, via_drill, max_rip_nets,
-                            plane_net_ids, result, ripped_net_ids, verbose,
-                            distant_trace_radius=distant_radius,
-                            shared_via_maps=shared_maps,
-                            partial_restores=(partial_restores
-                                              if _PLANE_PARTIAL_RESTORE
-                                              else None),
-                            plane_oracle=plane_oracle,
-                            corridor_ghosts=corridor_ghosts,
-                            write_lists=(all_new_segments, all_new_vias))
+                        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                            rr = _tap_pad_with_ripup(
+                                pad, pad_layer, net_id, pcb_data, tap_config, config,
+                                max_search_radius, via_size, via_drill, max_rip_nets,
+                                plane_net_ids, result, ripped_net_ids, verbose,
+                                distant_trace_radius=distant_radius,
+                                shared_via_maps=shared_maps,
+                                partial_restores=(partial_restores
+                                                  if _PLANE_PARTIAL_RESTORE
+                                                  else None),
+                                plane_oracle=plane_oracle,
+                                corridor_ghosts=corridor_ghosts,
+                                write_lists=(all_new_segments, all_new_vias))
                         if rr is not None:
                             result = rr
                     if result.success:
@@ -1830,20 +3171,21 @@ def repair_planes(
         if progress_callback:
             progress_callback(0, 0, f"{net_name}: building obstacle map...")
         print(f"  Building obstacle map...", end=" ", flush=True)
-        base_obstacles, layer_map = build_base_obstacles(
-            exclude_net_ids={net_id},
-            routing_layers=routing_layers,
-            pcb_data=pcb_data,
-            config=config,
-            # Base keep-outs use the min connection width; the widen step then
-            # passes the extra half-width to the router, which now does an exact
-            # swept-capsule clearance check (issues #156/#173), so a wide (e.g.
-            # 0.4mm) connection's diagonal no longer grazes foreign copper.
-            track_width=min_track_width,
-            track_via_clearance=track_via_clearance,
-            hole_to_hole_clearance=hole_to_hole_clearance,
-            guard_track_width=max_track_width,
-        )
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            base_obstacles, layer_map = build_base_obstacles(
+                exclude_net_ids={net_id},
+                routing_layers=routing_layers,
+                pcb_data=pcb_data,
+                config=config,
+                # Base keep-outs use the min connection width; the widen step then
+                # passes the extra half-width to the router, which now does an exact
+                # swept-capsule clearance check (issues #156/#173), so a wide (e.g.
+                # 0.4mm) connection's diagonal no longer grazes foreign copper.
+                track_width=min_track_width,
+                track_via_clearance=track_via_clearance,
+                hole_to_hole_clearance=hole_to_hole_clearance,
+                guard_track_width=max_track_width,
+            )
         print("done")
         if corridor_ghosts is not None:
             # #517 arm 2: region-join straps were the second-largest occupier
@@ -1858,28 +3200,29 @@ def repair_planes(
             'zone_clearances': zone_clearances,
             'max_zone_clearance': max_zone_clearance,
         }
-        region_segments, region_vias, routes_added, route_paths, _ = route_disconnected_regions(
-            net_id=net_id,
-            net_name=net_name,
-            plane_layer=primary_layer,
-            zone_bounds=zone_bounds,
-            pcb_data=pcb_data,
-            config=config,
-            base_obstacles=base_obstacles,
-            layer_map=layer_map,
-            zone_clearance=max_zone_clearance,
-            max_track_width=max_track_width,
-            min_track_width=min_track_width,
-            track_via_clearance=track_via_clearance,
-            hole_to_hole_clearance=hole_to_hole_clearance,
-            analysis_grid_step=analysis_grid_step,
-            max_iterations=max_iterations,
-            verbose=verbose,
-            zone_layers=net_zone_layers,
-            zone_clearances=zone_clearances,
-            progress_callback=progress_callback,
-            cancel_check=cancel_check
-        )
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            region_segments, region_vias, routes_added, route_paths, _ = route_disconnected_regions(
+                net_id=net_id,
+                net_name=net_name,
+                plane_layer=primary_layer,
+                zone_bounds=zone_bounds,
+                pcb_data=pcb_data,
+                config=config,
+                base_obstacles=base_obstacles,
+                layer_map=layer_map,
+                zone_clearance=max_zone_clearance,
+                max_track_width=max_track_width,
+                min_track_width=min_track_width,
+                track_via_clearance=track_via_clearance,
+                hole_to_hole_clearance=hole_to_hole_clearance,
+                analysis_grid_step=analysis_grid_step,
+                max_iterations=max_iterations,
+                verbose=verbose,
+                zone_layers=net_zone_layers,
+                zone_clearances=zone_clearances,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check
+            )
 
         def _absorb_join(region_segments, region_vias, routes_added,
                          route_paths):
@@ -1888,6 +3231,19 @@ def repair_planes(
             copper as obstacles). Shared by the primary join call and the
             #611 per-layer follow-ups."""
             nonlocal total_routes, total_regions, total_vias
+            if region_segments or region_vias:
+                from plane_region_connector import validate_copper_against_rules as _val_aj_cu
+                _aj_ok, _aj_why = _val_aj_cu(
+                    region_segments, region_vias, config, pcb_data,
+                    strict_sizes=bool(getattr(config, '_wave86_strict_sizes', False)),
+                    preserve_board_mins=bool(getattr(config, '_wave86_preserve_board_mins', False)),
+                    pre_segments=pcb_data.segments,
+                    pre_vias=pcb_data.vias,
+                    requested_min_width=min_track_width,
+                )
+                if not _aj_ok:
+                    print(f"  [{net_name}] region-join copper rejected by DRU/rule gate ({_aj_why})")
+                    return
             all_new_segments.extend(region_segments)
             all_new_vias.extend(region_vias)
             total_routes += routes_added
@@ -1941,28 +3297,29 @@ def repair_planes(
                 break
             print(f"  #611 follow-up join with {_flayer} primary "
                   f"(kept island(s) reported there):")
-            _fsegs, _fvias, _fadd, _fpaths, _ = route_disconnected_regions(
-                net_id=net_id,
-                net_name=net_name,
-                plane_layer=_flayer,
-                zone_bounds=zone_bounds,
-                pcb_data=pcb_data,
-                config=config,
-                base_obstacles=base_obstacles,
-                layer_map=layer_map,
-                zone_clearance=max_zone_clearance,
-                max_track_width=max_track_width,
-                min_track_width=min_track_width,
-                track_via_clearance=track_via_clearance,
-                hole_to_hole_clearance=hole_to_hole_clearance,
-                analysis_grid_step=analysis_grid_step,
-                max_iterations=max_iterations,
-                verbose=verbose,
-                zone_layers=net_zone_layers,
-                zone_clearances=zone_clearances,
-                progress_callback=progress_callback,
-                cancel_check=cancel_check,
-                split_report=False)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _fsegs, _fvias, _fadd, _fpaths, _ = route_disconnected_regions(
+                    net_id=net_id,
+                    net_name=net_name,
+                    plane_layer=_flayer,
+                    zone_bounds=zone_bounds,
+                    pcb_data=pcb_data,
+                    config=config,
+                    base_obstacles=base_obstacles,
+                    layer_map=layer_map,
+                    zone_clearance=max_zone_clearance,
+                    max_track_width=max_track_width,
+                    min_track_width=min_track_width,
+                    track_via_clearance=track_via_clearance,
+                    hole_to_hole_clearance=hole_to_hole_clearance,
+                    analysis_grid_step=analysis_grid_step,
+                    max_iterations=max_iterations,
+                    verbose=verbose,
+                    zone_layers=net_zone_layers,
+                    zone_clearances=zone_clearances,
+                    progress_callback=progress_callback,
+                    cancel_check=cancel_check,
+                    split_report=False)
             if _fadd > 0:
                 _absorb_join(_fsegs, _fvias, _fadd, _fpaths)
         # Drop this net's whole-board obstacle map before the next net or
@@ -2126,41 +3483,42 @@ def repair_planes(
                 # The repair edited pcb_data's copper in place: invalidate what was
                 # cached against it before the sub-run looks anything up (#1146 audit).
                 bump_copper_epoch(pcb_data)
-                _ok, _fail, _t, _rdata = batch_route(
-                    input_file, "", _cnames,
-                    layers=routing_layers,
-                    track_width=track_width, clearance=clearance,
-                    via_size=via_size, via_drill=via_drill,
-                    grid_step=grid_step,
-                    power_nets=_pn or None, power_nets_widths=_pw or None,
-                    board_edge_clearance=_edge,
-                    same_net_pad_clearance=_reconnect_snpc,
-                    # #434: forward the map resolved from the ORIGINAL input's
-                    # project (batch_route's own auto-read would find no
-                    # netclasses next to a not-yet-written output).
-                    net_clearances=net_clearances,
-                    layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
-                    hole_to_hole_clearance=hole_to_hole_clearance,
-                    # #527: forward progress/cancel -- a multi-net reconnect
-                    # used to run minutes behind one static message.
-                    progress_callback=(
-                        (lambda c, t, m: progress_callback(
-                            c, t, f"Reconnect: {m}"))
-                        if progress_callback else None),
-                    cancel_check=cancel_check,
-                    return_results=True, pcb_data=pcb_data,
-                    keep_input_copper=True,
-                    # #540 item 2: the end-of-run batch routes the casualties
-                    # themselves, so only ghosts NOT in this batch remain --
-                    # normally none, but a cancel/partial path can leave some.
-                    # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
-                    # engine, so a sub-run that runs its own finalize recurses:
-                    # finalize -> repair -> batch_route -> finalize -> ... (measured
-                    # 57 levels on schoko, ~7 GB before the cap killed it). This
-                    # sub-run is a repair DETAIL, not a chain step -- never finalize.
-                    final_reconcile=False,
-                    **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
-                                      _ghost_kwargs(corridor_ghosts, _casualties)))
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _ok, _fail, _t, _rdata = batch_route(
+                        input_file, "", _cnames,
+                        layers=routing_layers,
+                        track_width=track_width, clearance=clearance,
+                        via_size=via_size, via_drill=via_drill,
+                        grid_step=grid_step,
+                        power_nets=_pn or None, power_nets_widths=_pw or None,
+                        board_edge_clearance=_edge,
+                        same_net_pad_clearance=_reconnect_snpc,
+                        # #434: forward the map resolved from the ORIGINAL input's
+                        # project (batch_route's own auto-read would find no
+                        # netclasses next to a not-yet-written output).
+                        net_clearances=net_clearances,
+                        layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
+                        hole_to_hole_clearance=hole_to_hole_clearance,
+                        # #527: forward progress/cancel -- a multi-net reconnect
+                        # used to run minutes behind one static message.
+                        progress_callback=(
+                            (lambda c, t, m: progress_callback(
+                                c, t, f"Reconnect: {m}"))
+                            if progress_callback else None),
+                        cancel_check=cancel_check,
+                        return_results=True, pcb_data=pcb_data,
+                        keep_input_copper=True,
+                        # #540 item 2: the end-of-run batch routes the casualties
+                        # themselves, so only ghosts NOT in this batch remain --
+                        # normally none, but a cancel/partial path can leave some.
+                        # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
+                        # engine, so a sub-run that runs its own finalize recurses:
+                        # finalize -> repair -> batch_route -> finalize -> ... (measured
+                        # 57 levels on schoko, ~7 GB before the cap killed it). This
+                        # sub-run is a repair DETAIL, not a chain step -- never finalize.
+                        final_reconcile=False,
+                        **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
+                                          _ghost_kwargs(corridor_ghosts, _casualties)))
 
                 def _sd(_s):
                     return {'start': (_s.start_x, _s.start_y),
@@ -2232,14 +3590,15 @@ def repair_planes(
             for _cid in _custody_check_ids:
                 if _cid in pcb_data.nets:
                     from check_connected import check_net_connectivity as _cnc_r
-                    _rr = _cnc_r(_cid,
-                                 [s for s in pcb_data.segments
-                                  if s.net_id == _cid],
-                                 [v for v in pcb_data.vias if v.net_id == _cid],
-                                 pcb_data.pads_by_net.get(_cid, []),
-                                 [z for z in (getattr(pcb_data, 'zones', None)
-                                              or []) if z.net_id == _cid],
-                                 pcb_data=pcb_data)
+                    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                        _rr = _cnc_r(_cid,
+                                     [s for s in pcb_data.segments
+                                      if s.net_id == _cid],
+                                     [v for v in pcb_data.vias if v.net_id == _cid],
+                                     pcb_data.pads_by_net.get(_cid, []),
+                                     [z for z in (getattr(pcb_data, 'zones', None)
+                                                  or []) if z.net_id == _cid],
+                                     pcb_data=pcb_data)
                     if not _rr.get('connected'):
                         _still_open.append(_cid)
             if _still_open:
@@ -2405,14 +3764,15 @@ def repair_planes(
                                       'custody-stub' if id(_x) in _sv_ids
                                       else 'custody-piece')
                               _cust['stub'] = _cust.get('stub', 0) + 1
-                              _rr_piece = _cnc_r(
-                                  _cid,
-                                  [s for s in pcb_data.segments if s.net_id == _cid],
-                                  [v for v in pcb_data.vias if v.net_id == _cid],
-                                  pcb_data.pads_by_net.get(_cid, []),
-                                  [z for z in (getattr(pcb_data, 'zones', None) or [])
-                                   if z.net_id == _cid],
-                                  pcb_data=pcb_data)
+                              with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                                  _rr_piece = _cnc_r(
+                                      _cid,
+                                      [s for s in pcb_data.segments if s.net_id == _cid],
+                                      [v for v in pcb_data.vias if v.net_id == _cid],
+                                      pcb_data.pads_by_net.get(_cid, []),
+                                      [z for z in (getattr(pcb_data, 'zones', None) or [])
+                                       if z.net_id == _cid],
+                                      pcb_data=pcb_data)
                               if _rr_piece.get('connected'):
                                   if _cid in _still_open:
                                       _still_open.remove(_cid)
@@ -2606,45 +3966,48 @@ def repair_planes(
             if getattr(_z, 'net_id', None) is not None:
                 _zbn.setdefault(_z.net_id, []).append(_z)
         for _nid, _ctx in _round2_ctx.items():
-            _res2 = _cnc2(_nid,
-                          [s for s in pcb_data.segments if s.net_id == _nid],
-                          [v for v in pcb_data.vias if v.net_id == _nid],
-                          pcb_data.pads_by_net.get(_nid, []),
-                          _zbn.get(_nid, []), pcb_data=pcb_data)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _res2 = _cnc2(_nid,
+                              [s for s in pcb_data.segments if s.net_id == _nid],
+                              [v for v in pcb_data.vias if v.net_id == _nid],
+                              pcb_data.pads_by_net.get(_nid, []),
+                              _zbn.get(_nid, []), pcb_data=pcb_data)
             if _res2.get('connected'):
                 continue
             print(f"\n[{_ctx['net_name']}] fill re-pinched by the ripped-net "
                   f"reconnect -- re-running the region join:")
-            _b2, _lm2 = build_base_obstacles(
-                exclude_net_ids={_nid},
-                routing_layers=routing_layers,
-                pcb_data=pcb_data,
-                config=config,
-                track_width=min_track_width,
-                track_via_clearance=track_via_clearance,
-                hole_to_hole_clearance=hole_to_hole_clearance)
-            try:
-                _rsegs, _rvias, _radd, _rpaths, _ = route_disconnected_regions(
-                    net_id=_nid,
-                    net_name=_ctx['net_name'],
-                    plane_layer=_ctx['primary_layer'],
-                    zone_bounds=_ctx['zone_bounds'],
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _b2, _lm2 = build_base_obstacles(
+                    exclude_net_ids={_nid},
+                    routing_layers=routing_layers,
                     pcb_data=pcb_data,
                     config=config,
-                    base_obstacles=_b2,
-                    layer_map=_lm2,
-                    zone_clearance=_ctx['max_zone_clearance'],
-                    max_track_width=max_track_width,
-                    min_track_width=min_track_width,
+                    track_width=min_track_width,
                     track_via_clearance=track_via_clearance,
-                    hole_to_hole_clearance=hole_to_hole_clearance,
-                    analysis_grid_step=analysis_grid_step,
-                    max_iterations=max_iterations,
-                    verbose=verbose,
-                    zone_layers=_ctx['net_zone_layers'],
-                    zone_clearances=_ctx['zone_clearances'],
-                    progress_callback=progress_callback,
-                    cancel_check=cancel_check)
+                    hole_to_hole_clearance=hole_to_hole_clearance)
+            try:
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _rsegs, _rvias, _radd, _rpaths, _ = route_disconnected_regions(
+                        net_id=_nid,
+                        net_name=_ctx['net_name'],
+                        plane_layer=_ctx['primary_layer'],
+                        zone_bounds=_ctx['zone_bounds'],
+                        pcb_data=pcb_data,
+                        config=config,
+                        base_obstacles=_b2,
+                        layer_map=_lm2,
+                        zone_clearance=_ctx['max_zone_clearance'],
+                        max_track_width=max_track_width,
+                        min_track_width=min_track_width,
+                        track_via_clearance=track_via_clearance,
+                        hole_to_hole_clearance=hole_to_hole_clearance,
+                        analysis_grid_step=analysis_grid_step,
+                        max_iterations=max_iterations,
+                        verbose=verbose,
+                        zone_layers=_ctx['net_zone_layers'],
+                        zone_clearances=_ctx['zone_clearances'],
+                        progress_callback=progress_callback,
+                        cancel_check=cancel_check)
             finally:
                 _b2 = None
                 _lm2 = None
@@ -2733,11 +4096,12 @@ def repair_planes(
                          if pcb_uses_name_nets(pcb_data)
                          else None)
                 _reconcile_write_list_vs_board('pre-oracle')
-                _write_output(input_file, _tmp.name, all_new_segments,
-                              all_new_vias, None,
-                              net_id_to_name=_nm10,
-                              exclude_net_ids=(ripped_net_ids + partial_ids
-                                               + inplace_reconnected_ids))
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _write_output(input_file, _tmp.name, all_new_segments,
+                                  all_new_vias, None,
+                                  net_id_to_name=_nm10,
+                                  exclude_net_ids=(ripped_net_ids + partial_ids
+                                                   + inplace_reconnected_ids))
                 _links = None
                 # DETERMINISTIC gate source (#490): kicad-cli DRC's threaded
                 # connectivity gives different link reports run-to-run on
@@ -2783,11 +4147,12 @@ def repair_planes(
 
         for _nid, (_nname, _nlayers) in unique_nets.items():
             def _check3(_n=_nid):
-                return _cnc3(_n,
-                             [s for s in pcb_data.segments if s.net_id == _n],
-                             [v for v in pcb_data.vias if v.net_id == _n],
-                             pcb_data.pads_by_net.get(_n, []),
-                             _zbn3.get(_n, []), pcb_data=pcb_data)
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    return _cnc3(_n,
+                                 [s for s in pcb_data.segments if s.net_id == _n],
+                                 [v for v in pcb_data.vias if v.net_id == _n],
+                                 pcb_data.pads_by_net.get(_n, []),
+                                 _zbn3.get(_n, []), pcb_data=pcb_data)
             _r3 = _check3()
             if _r3.get('connected'):
                 continue
@@ -2838,7 +4203,8 @@ def repair_planes(
                 print(f"    group {_cid}: {len(_locs)} pad(s): {_sample}")
             if env_knobs.GATE_DEBUG:
                 from plane_fill_model import get_fill_models as _gfm_dbg
-                _mods = _gfm_dbg(pcb_data, _nid)
+                with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                    _mods = _gfm_dbg(pcb_data, _nid)
                 for _cid, _locs in sorted(_bycomp.items(),
                                           key=lambda kv: -len(kv[1]))[1:8]:
                     _l = _locs[0]
@@ -2870,97 +4236,673 @@ def repair_planes(
                         print(f"        NO segment endpoint credits island")
             if progress_callback:
                 progress_callback(0, 0, f"{_nname}: joining remaining gaps...")
+            import copy as _gj_copy
+            from collections import Counter as _gj_Counter
+            # Codex P72-H3, P72-H4, P72-H5: execute guaranteed-join on an isolated
+            # working copy of pcb_data (deep-copying mutable segments, vias, zones,
+            # footprints, pads, nets, board_info) so ANY in-place scalar/nested/non-copper
+            # mutation or exception NEVER contaminates live pcb_data!
+            def _gj_clone_pcb(_src_pcb):
+                # Codex P72-H4 & P73-M1: comprehensively deep-clone EVERY mutable attribute
+                # on `_src_pcb` (including `groups` and custom/extra attributes) with ZERO
+                # shallow-copy fallback so non-deepcopyable state fails closed before routing!
+                _EPHEMERAL_KEYS = frozenset((
+                    '_pfm_copper_grid', '_pfm_copper_grid_epoch', '_fill_models',
+                    '_zone_fill_models', '_copper_epoch', '_pob_cache',
+                ))
+                _IMMUTABLE_KEYS = frozenset((
+                    '_wave86_raw_bytes', '_wave86_raw_digest', '_wave86_parse_opts',
+                    '_wave86_pin_owner',
+                ))
+                _dst_pcb = _gj_copy.copy(_src_pcb)
+                for _ca in _EPHEMERAL_KEYS:
+                    if hasattr(_dst_pcb, _ca):
+                        try:
+                            delattr(_dst_pcb, _ca)
+                        except Exception:
+                            pass
+                _memo = {}
+                for _fa, _fv in list(getattr(_src_pcb, '__dict__', {}).items()):
+                    if _fa in _EPHEMERAL_KEYS:
+                        continue
+                    if _fa in _IMMUTABLE_KEYS:
+                        setattr(_dst_pcb, _fa, _fv)
+                        continue
+                    setattr(_dst_pcb, _fa, _gj_copy.deepcopy(_fv, _memo))
+                from kicad_dru import _pcb_pin_owner_id as _gj_pin_oid
+                _dst_pcb._wave86_pin_owner = _gj_pin_oid(_src_pcb)
+                return _dst_pcb
+
+            _gj_pre_segs = list(pcb_data.segments or ())
+            _gj_pre_vias = list(pcb_data.vias or ())
+            _gj_work_pcb = None
+            _gj_committed = False
             try:
                 _gate_rel_done = False
+                _gj_work_pcb = _gj_clone_pcb(pcb_data)
                 from route import batch_route
                 _edge3 = _reconnect_edge()
-                # The repair edited pcb_data's copper in place: invalidate what was
-                # cached against it before the sub-run looks anything up (#1146 audit).
-                bump_copper_epoch(pcb_data)
-                _ok3, _fail3, _t3, _rdata3 = batch_route(
-                    input_file, "", [_nname],
-                    layers=routing_layers,
-                    track_width=track_width, clearance=clearance,
-                    via_size=via_size, via_drill=via_drill,
-                    grid_step=grid_step,
-                    power_nets=power_nets, power_nets_widths=power_nets_widths,
-                    # The board's copper-to-edge floor, as the two reconnect
-                    # sub-runs above pass it (this one used to route at 0).
-                    board_edge_clearance=_edge3,
-                    same_net_pad_clearance=_reconnect_snpc,
-                    net_clearances=net_clearances,
-                    layer_costs=(list(layer_costs) if layer_costs else None),  # #658 finalize sub-runs honor chain layer economics
-                    # #539: without this the gate's plane-net vias were placed
-                    # at batch_route's 0.2 default on a 0.25-h2h board (muzy_
-                    # zynq2's residual drill grazes -- same forwarding-gap
-                    # class 8920cb0 fixed for the two reconnect calls).
-                    hole_to_hole_clearance=hole_to_hole_clearance,
-                    # #527: forward progress/cancel into the region-join
-                    # sub-route (it can A* for minutes on a big pour).
-                    progress_callback=(
-                        (lambda c, t, m: progress_callback(
-                            c, t, f"Region join: {m}"))
-                        if progress_callback else None),
-                    cancel_check=cancel_check,
-                    return_results=True, pcb_data=pcb_data,
-                    # Issue #11: when --rip-blocker-nets is off, never let the
-                    # guaranteed-join gate auto-rip or strip pre-existing signal
-                    # nets via route.py's _pe_auto / _pe_tx_only pools.
-                    keep_input_copper=(not rip_blocker_nets),
-                    # #540 item 2: gate straps must not squat the pending
-                    # casualties' corridors either.
-                    # #562 RE-ENTRY GUARD: batch_route's plane finalize calls THIS
-                    # engine, so a sub-run that runs its own finalize recurses:
-                    # finalize -> repair -> batch_route -> finalize -> ... (measured
-                    # 57 levels on schoko, ~7 GB before the cap killed it). This
-                    # sub-run is a repair DETAIL, not a chain step -- never finalize.
-                    final_reconcile=False,
-                    **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
-                                      _ghost_kwargs(corridor_ghosts, {_nid})))
+                bump_copper_epoch(_gj_work_pcb)
+                _gj_strict_sz = bool(strict_sizes or (min_track_width is not None and min_track_width >= track_width - 1e-6))
+                with _rp_pin_snap(_gj_work_pcb, _rp_dst_snap):
+                    _ok3, _fail3, _t3, _rdata3 = batch_route(
+                        input_file, "", [_nname],
+                        layers=routing_layers,
+                        track_width=track_width, clearance=clearance,
+                        via_size=via_size, via_drill=via_drill,
+                        grid_step=grid_step,
+                        power_nets=power_nets, power_nets_widths=power_nets_widths,
+                        board_edge_clearance=_edge3,
+                        same_net_pad_clearance=_reconnect_snpc,
+                        net_clearances=net_clearances,
+                        layer_costs=(list(layer_costs) if layer_costs else None),
+                        hole_to_hole_clearance=hole_to_hole_clearance,
+                        progress_callback=(
+                            (lambda c, t, m: progress_callback(
+                                c, t, f"Region join: {m}"))
+                            if progress_callback else None),
+                        cancel_check=cancel_check,
+                        return_results=True, pcb_data=_gj_work_pcb,
+                        keep_input_copper=(not rip_blocker_nets),
+                        final_reconcile=False,
+                        fix_drc_settings=not bool(preserve_board_mins),
+                        strict_sizes=_gj_strict_sz,
+                        **_sub_run_kwargs(route_knobs, no_bga_zone, max_iterations,
+                                          _ghost_kwargs(corridor_ghosts, {_nid})))
+                def _gj_seg_dict(_s):
+                    return {
+                        'start': (_s.start_x, _s.start_y),
+                        'end': (_s.end_x, _s.end_y),
+                        'width': _s.width, 'layer': _s.layer,
+                        'net_id': _s.net_id,
+                        'locked': bool(getattr(_s, 'locked', False)),
+                        'uuid': ('' if getattr(_s, 'uuid', None) is None else str(getattr(_s, 'uuid', None))),
+                    }
+
+                def _gj_via_dict(_v):
+                    _vl_raw = getattr(_v, 'layers', None)
+                    return {
+                        'x': _v.x, 'y': _v.y, 'size': _v.size,
+                        'drill': _v.drill,
+                        'layers': (list(_vl_raw) if _vl_raw is not None else ['F.Cu', 'B.Cu']),
+                        'net_id': _v.net_id,
+                        'via_type': getattr(_v, 'via_type', 'through'),
+                        'tenting_attrs': getattr(_v, 'tenting_attrs', None),
+                        'free': bool(getattr(_v, 'free', False)),
+                        'locked': bool(getattr(_v, 'locked', False)),
+                        'uuid': ('' if getattr(_v, 'uuid', None) is None else str(getattr(_v, 'uuid', None))),
+                    }
+
+                _gj_cand_segs = []
+                _gj_cand_vias = []
                 for _r in _rdata3.get('results', []):
-                    all_new_segments.extend(
-                        {'start': (_s.start_x, _s.start_y),
-                         'end': (_s.end_x, _s.end_y),
-                         'width': _s.width, 'layer': _s.layer,
-                         'net_id': _s.net_id}
-                        for _s in (_r.get('new_segments') or []))
-                    all_new_vias.extend(
-                        {'x': _v.x, 'y': _v.y, 'size': _v.size,
-                         'drill': _v.drill, 'layers': _v.layers,
-                         'net_id': _v.net_id,
-                         'via_type': getattr(_v, 'via_type', 'through')}
-                        for _v in (_r.get('new_vias') or []))
-                # Swap channels too (parity audit H1a): the inner route's
-                # stub-layer switches append swap copper to pcb_data; the
-                # post-gate check then reads a board whose load-bearing swap
-                # the write-list lacks -- phantom success. Mirror the adds;
-                # loudly flag the channels the plane writer cannot mirror.
-                all_new_segments.extend(
-                    {'start': (_s.start_x, _s.start_y),
-                     'end': (_s.end_x, _s.end_y),
-                     'width': _s.width, 'layer': _s.layer,
-                     'net_id': _s.net_id}
-                    for _s in (_rdata3.get('all_swap_segments') or []))
-                all_new_vias.extend(
-                    {'x': _v.x, 'y': _v.y, 'size': _v.size,
-                     'drill': _v.drill, 'layers': _v.layers,
-                     'net_id': _v.net_id,
-                     'via_type': getattr(_v, 'via_type', 'through')}
-                    for _v in (_rdata3.get('all_swap_vias') or []))
-                for _ch in ('all_segment_modifications', 'pad_swaps',
-                            'single_ended_target_swap_info'):
-                    if _rdata3.get(_ch):
-                        print(f"  {RED}[{_nname}] gate: inner route produced "
-                              f"{len(_rdata3[_ch])} {_ch} entr(ies) the plane "
-                              f"writer cannot mirror -- board/file may "
-                              f"diverge here{RESET}")
-                _consume_inner_strips(_rdata3, "gate")
-                from memory_debug import release_ephemeral_caches as _rel_gate
-                _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
-                          clear_fill_models=False, clear_pcb_caches=False,
-                          clear_pcb_heavy_maps_only=True, trim=True)
-                _gate_rel_done = True
-                _gate_oracle_links[0] = None   # state changed; re-query for later nets
+                    _gj_cand_segs.extend(_gj_seg_dict(_s) for _s in (_r.get('new_segments') or []))
+                    _gj_cand_vias.extend(_gj_via_dict(_v) for _v in (_r.get('new_vias') or []))
+                _gj_cand_segs.extend(_gj_seg_dict(_s) for _s in (_rdata3.get('all_swap_segments') or []))
+                _gj_cand_vias.extend(_gj_via_dict(_v) for _v in (_rdata3.get('all_swap_vias') or []))
+
+                # Codex P72-H3 & P73-H2/H3: complete TWO-SIDED copper multiset equality check
+                # including locked/tenting_attrs/free/exact via_type AND explicit submultiset
+                # removal verification (rejecting phantom removals)!
+                def _gj_norm_tent(_ta):
+                    # Codex P75-M2: None, {}, and () all mean inherited/unspecified protection policy.
+                    if not _ta:
+                        return ()
+                    if isinstance(_ta, dict):
+                        return tuple(sorted((str(k), ' '.join(str(v).split())) for k, v in _ta.items() if v is not None and str(v).strip()))
+                    if isinstance(_ta, (list, tuple)):
+                        return tuple(str(x) for x in _ta)
+                    return (str(_ta),)
+
+                def _gj_seg_key(_s_k):
+                    if isinstance(_s_k, dict):
+                        _a0 = (round(float(_s_k['start'][0]), 6), round(float(_s_k['start'][1]), 6))
+                        _a1 = (round(float(_s_k['end'][0]), 6), round(float(_s_k['end'][1]), 6))
+                        return (int(_s_k.get('net_id') or 0), str(_s_k.get('layer') or ''), min(_a0, _a1), max(_a0, _a1), round(float(_s_k.get('width', 0.0)), 6), bool(_s_k.get('locked', False)))
+                    _a0 = (round(float(_s_k.start_x), 6), round(float(_s_k.start_y), 6))
+                    _a1 = (round(float(_s_k.end_x), 6), round(float(_s_k.end_y), 6))
+                    return (int(getattr(_s_k, 'net_id', 0) or 0), str(getattr(_s_k, 'layer', '') or ''), min(_a0, _a1), max(_a0, _a1), round(float(getattr(_s_k, 'width', 0.0)), 6), bool(getattr(_s_k, 'locked', False)))
+
+                def _gj_via_key(_v_k):
+                    if isinstance(_v_k, dict):
+                        _vt_r = _v_k.get('via_type')
+                        _vt = 'through' if (_vt_r is None or _vt_r == '') else _vt_r
+                        return (int(_v_k.get('net_id') or 0), round(float(_v_k['x']), 6), round(float(_v_k['y']), 6), round(float(_v_k['size']), 6), round(float(_v_k['drill']), 6), tuple(_v_k.get('layers') or ('F.Cu', 'B.Cu')), _vt, _gj_norm_tent(_v_k.get('tenting_attrs')), bool(_v_k.get('free', False)), bool(_v_k.get('locked', False)))
+                    _vt_r = getattr(_v_k, 'via_type', None)
+                    _vt = 'through' if (_vt_r is None or _vt_r == '') else _vt_r
+                    return (int(getattr(_v_k, 'net_id', 0) or 0), round(float(_v_k.x), 6), round(float(_v_k.y), 6), round(float(_v_k.size), 6), round(float(_v_k.drill), 6), tuple(getattr(_v_k, 'layers', None) or ('F.Cu', 'B.Cu')), _vt, _gj_norm_tent(getattr(_v_k, 'tenting_attrs', None)), bool(getattr(_v_k, 'free', False)), bool(getattr(_v_k, 'locked', False)))
+
+                _gj_pre_sk = _gj_Counter(_gj_seg_key(_s) for _s in _gj_pre_segs)
+                _gj_work_sk = _gj_Counter(_gj_seg_key(_s) for _s in (_gj_work_pcb.segments or ()))
+                _gj_rep_add_sk = _gj_Counter(_gj_seg_key(_s) for _s in _gj_cand_segs)
+                _gj_rep_rm_sk = _gj_Counter(_gj_seg_key(_s) for _s in (_rdata3.get('segments_to_remove') or ()))
+                _gj_pre_vk = _gj_Counter(_gj_via_key(_v) for _v in _gj_pre_vias)
+                _gj_work_vk = _gj_Counter(_gj_via_key(_v) for _v in (_gj_work_pcb.vias or ()))
+                _gj_rep_add_vk = _gj_Counter(_gj_via_key(_v) for _v in _gj_cand_vias)
+                _gj_rep_rm_vk = _gj_Counter(_gj_via_key(_v) for _v in (_rdata3.get('vias_to_remove') or ()))
+
+                _gj_phantom_rm_s = sum((_gj_rep_rm_sk - _gj_pre_sk).values())
+                _gj_phantom_rm_v = sum((_gj_rep_rm_vk - _gj_pre_vk).values())
+                # Codex P75-H3 & P76-M1: exact (uuid, key) + anonymous key diff between
+                # pre-GJ board, working board, and candidate additions so surviving UUIDs
+                # cannot mutate, phantom UUIDs are rejected, and anonymous removals bind
+                # strictly to the exact originals whose UUIDs actually disappeared!
+                _gj_uuid_bad = None
+                # Codex P80-M3: canonicalize valid hex UUIDs case-insensitively while
+                # preserving opaque non-UUID identifiers verbatim!
+                def _gj_canon_uuid(_raw_u):
+                    # Codex P83-M6: do NOT strip before validation; leading/trailing
+                    # whitespace must be rejected rather than silently stripped!
+                    _us = '' if _raw_u is None else str(_raw_u)
+                    if len(_us) == 36 and all(
+                        (_ch == '-' if _idx in (8, 13, 18, 23) else _ch in '0123456789abcdefABCDEF')
+                        for _idx, _ch in enumerate(_us)
+                    ):
+                        return _us.lower()
+                    return _us
+
+                def _gj_obj_uuid(_o):
+                    if isinstance(_o, dict):
+                        return _gj_canon_uuid(_o.get('uuid'))
+                    return _gj_canon_uuid(getattr(_o, 'uuid', None))
+
+                _pre_suk = _gj_Counter(
+                    (u, _gj_seg_key(_ps_u))
+                    for _ps_u in _gj_pre_segs
+                    for u in (_gj_obj_uuid(_ps_u),)
+                    if u
+                )
+                _pre_vuk = _gj_Counter(
+                    (u, _gj_via_key(_pv_u))
+                    for _pv_u in _gj_pre_vias
+                    for u in (_gj_obj_uuid(_pv_u),)
+                    if u
+                )
+                _work_suk = _gj_Counter(
+                    (u, _gj_seg_key(_ws_u))
+                    for _ws_u in (_gj_work_pcb.segments or ())
+                    for u in (_gj_obj_uuid(_ws_u),)
+                    if u
+                )
+                _work_vuk = _gj_Counter(
+                    (u, _gj_via_key(_wv_u))
+                    for _wv_u in (_gj_work_pcb.vias or ())
+                    for u in (_gj_obj_uuid(_wv_u),)
+                    if u
+                )
+
+                _cand_suk = _gj_Counter(
+                    (u, _gj_seg_key(_cs_u))
+                    for _cs_u in _gj_cand_segs
+                    for u in (_gj_obj_uuid(_cs_u),)
+                    if u
+                )
+                _cand_vuk = _gj_Counter(
+                    (u, _gj_via_key(_cv_u))
+                    for _cv_u in _gj_cand_vias
+                    for u in (_gj_obj_uuid(_cv_u),)
+                    if u
+                )
+                _pre_anon_sk = _gj_Counter(
+                    _gj_seg_key(_ps_u) for _ps_u in _gj_pre_segs
+                    if not _gj_obj_uuid(_ps_u)
+                )
+                _pre_anon_vk = _gj_Counter(
+                    _gj_via_key(_pv_u) for _pv_u in _gj_pre_vias
+                    if not _gj_obj_uuid(_pv_u)
+                )
+                _work_anon_sk = _gj_Counter(
+                    _gj_seg_key(_ws_u) for _ws_u in (_gj_work_pcb.segments or ())
+                    if not _gj_obj_uuid(_ws_u)
+                )
+                _work_anon_vk = _gj_Counter(
+                    _gj_via_key(_wv_u) for _wv_u in (_gj_work_pcb.vias or ())
+                    if not _gj_obj_uuid(_wv_u)
+                )
+                _cand_anon_sk = _gj_Counter(
+                    _gj_seg_key(_cs_u) for _cs_u in _gj_cand_segs
+                    if not _gj_obj_uuid(_cs_u)
+                )
+                _cand_anon_vk = _gj_Counter(
+                    _gj_via_key(_cv_u) for _cv_u in _gj_cand_vias
+                    if not _gj_obj_uuid(_cv_u)
+                )
+                _surv_suk = _work_suk - _cand_suk
+                _surv_vuk = _work_vuk - _cand_vuk
+                _surv_anon_sk = _work_anon_sk - _cand_anon_sk
+                _surv_anon_vk = _work_anon_vk - _cand_anon_vk
+                # Codex P78-H5: reject candidate UUID collisions against surviving
+                # copper (even across different geometry!) or duplicate candidate UUIDs!
+                # Codex P78-H5 & P79-M3: enforce UUID uniqueness across the COMBINED
+                # segment + via namespace against all surviving copper and all candidates!
+                # Codex P82-H5 & P82-M4: validate candidate UUIDs for S-expression safety
+                # AND include surviving zones/footprints/graphics in the UUID uniqueness namespace!
+                def _gj_is_safe_uuid(_u):
+                    if not _u:
+                        return True
+                    return not any((_c.isspace() or _c in '"\\()' or ord(_c) < 0x20 or ord(_c) == 0x7f) for _c in _u)
+
+                # Codex P83-M5: include ALL surviving board-item UUIDs (pads, arcs,
+                # zones, footprints, graphics, texts, groups, header) from BOTH
+                # in-memory structures AND the serialized input PCB bytes!
+                def _gj_extract_sexpr_uuids(_raw_text):
+                    _out_u = set()
+                    if not _raw_text:
+                        return _out_u
+                    _n = len(_raw_text)
+                    _i = 0
+                    _in_s = False
+                    while _i < _n:
+                        _c = _raw_text[_i]
+                        if _in_s:
+                            if _c == '\\':
+                                _i += 2
+                                continue
+                            if _c == '"':
+                                _in_s = False
+                            _i += 1
+                            continue
+                        if _c == '"':
+                            _in_s = True
+                            _i += 1
+                            continue
+                        if _c == '(':
+                            _j = _i + 1
+                            while _j < _n and _raw_text[_j] in ' \t\r\n':
+                                _j += 1
+                            _k = _j
+                            while _k < _n and _raw_text[_k] not in ' \t\r\n()"':
+                                _k += 1
+                            _tag = _raw_text[_j:_k]
+                            if _tag in ('uuid', 'tstamp') and _k < _n and _raw_text[_k] in ' \t\r\n':
+                                _p = _k
+                                while _p < _n and _raw_text[_p] in ' \t\r\n':
+                                    _p += 1
+                                if _p < _n and _raw_text[_p] == '"':
+                                    _p += 1
+                                    _q = _p
+                                    while _q < _n and _raw_text[_q] != '"':
+                                        if _raw_text[_q] == '\\':
+                                            _q += 2
+                                            continue
+                                        _q += 1
+                                    _tok = _raw_text[_p:_q]
+                                    _i = _q + 1
+                                else:
+                                    _q = _p
+                                    while _q < _n and _raw_text[_q] not in ' \t\r\n()"':
+                                        _q += 1
+                                    _tok = _raw_text[_p:_q]
+                                    _i = _q
+                                _cu = _gj_canon_uuid(_tok)
+                                if _cu:
+                                    _out_u.add(_cu)
+                                # Codex P84-M6: normalize legacy `(tstamp ...)` to its canonical KiCad KIID!
+                                if _tag == 'tstamp' and _tok:
+                                    from kicad_parser import kiid_from_tstamp as _gj_kft
+                                    _ck = _gj_canon_uuid(_gj_kft(_tok))
+                                    if _ck:
+                                        _out_u.add(_ck)
+                                continue
+                        _i += 1
+                    return _out_u
+
+                _other_board_uuids = set()
+                for _src_obj in (_gj_work_pcb, pcb_data):
+                    if _src_obj is None:
+                        continue
+                    for _attr_nm in ('zones', 'arcs', 'keepouts', 'groups', 'board_graphics', 'graphics', 'texts', 'polygons'):
+                        for _it_u in (getattr(_src_obj, _attr_nm, None) or ()):
+                            _iu = _gj_obj_uuid(_it_u)
+                            if _iu:
+                                _other_board_uuids.add(_iu)
+                    _pbn_u = getattr(_src_obj, 'pads_by_net', None) or {}
+                    for _pl_u in _pbn_u.values():
+                        for _pd_u in (_pl_u or ()):
+                            _pu = _gj_obj_uuid(_pd_u)
+                            if _pu:
+                                _other_board_uuids.add(_pu)
+                    _fps_obj = getattr(_src_obj, 'footprints', None)
+                    _fps_iter = _fps_obj.values() if isinstance(_fps_obj, dict) else (_fps_obj or ())
+                    for _fp_u in _fps_iter:
+                        _fu = _gj_obj_uuid(_fp_u)
+                        if _fu:
+                            _other_board_uuids.add(_fu)
+                        for _fpd_u in (getattr(_fp_u, 'pads', None) or ()):
+                            _fpu = _gj_obj_uuid(_fpd_u)
+                            if _fpu:
+                                _other_board_uuids.add(_fpu)
+                if _rp_src_pcb_bytes:
+                    try:
+                        _src_txt_u = _rp_src_pcb_bytes.decode('utf-8', errors='replace')
+                    except Exception:
+                        _src_txt_u = ''
+                    if _src_txt_u:
+                        _pre_copper_uuids = (
+                            {u for (u, _k), c in _pre_suk.items() if c > 0}
+                            | {u for (u, _k), c in _pre_vuk.items() if c > 0}
+                        )
+                        _other_board_uuids |= (_gj_extract_sexpr_uuids(_src_txt_u) - _pre_copper_uuids)
+
+                _surv_all_uuids = (
+                    {u for (u, _k), c in _surv_suk.items() if c > 0}
+                    | {u for (u, _k), c in _surv_vuk.items() if c > 0}
+                    | _other_board_uuids
+                )
+                _cand_all_u_cnt = (
+                    _gj_Counter(u for (u, _k), c in _cand_suk.items() for _ in range(c))
+                    + _gj_Counter(u for (u, _k), c in _cand_vuk.items() for _ in range(c))
+                )
+                _bad_cand_u = sorted(u for u in _cand_all_u_cnt if not _gj_is_safe_uuid(u))
+                _dup_cand_u = sorted(u for u, c in _cand_all_u_cnt.items() if c > 1)
+                _col_all_u = sorted(set(_cand_all_u_cnt) & _surv_all_uuids)
+                if _bad_cand_u:
+                    _gj_uuid_bad = f'candidate copper carried unsafe/malformed UUID ({_bad_cand_u})'
+                elif _dup_cand_u or _col_all_u:
+                    _gj_uuid_bad = (
+                        f'candidate copper reused surviving or duplicate UUID '
+                        f'(col={_col_all_u}, dup={_dup_cand_u})'
+                    )
+                elif (_surv_suk - _pre_suk) or (_surv_vuk - _pre_vuk) or (_surv_anon_sk - _pre_anon_sk) or (_surv_anon_vk - _pre_anon_vk):
+                    _gj_uuid_bad = 'working board mutated or invented surviving copper UUID/identity'
+                _gone_suk = _pre_suk - _surv_suk
+                _gone_vuk = _pre_vuk - _surv_vuk
+                _gone_anon_sk = _pre_anon_sk - _surv_anon_sk
+                _gone_anon_vk = _pre_anon_vk - _surv_anon_vk
+                if _gj_uuid_bad is None:
+                    _chk_gone_suk = _gj_Counter(_gone_suk)
+                    for _rms_u in (_rdata3.get('segments_to_remove') or ()):
+                        _ru = _gj_obj_uuid(_rms_u)
+                        if _ru:
+                            _ruk = (_ru, _gj_seg_key(_rms_u))
+                            if _chk_gone_suk[_ruk] <= 0:
+                                _gj_uuid_bad = f'inconsistent, unknown, or still-present segment removal uuid {_ru!r}'
+                                break
+                            _chk_gone_suk[_ruk] -= 1
+                if _gj_uuid_bad is None:
+                    _chk_gone_vuk = _gj_Counter(_gone_vuk)
+                    for _rmv_u in (_rdata3.get('vias_to_remove') or ()):
+                        _ru = _gj_obj_uuid(_rmv_u)
+                        if _ru:
+                            _ruk = (_ru, _gj_via_key(_rmv_u))
+                            if _chk_gone_vuk[_ruk] <= 0:
+                                _gj_uuid_bad = f'inconsistent, unknown, or still-present via removal uuid {_ru!r}'
+                                break
+                            _chk_gone_vuk[_ruk] -= 1
+                _gj_exp_sk = (_gj_pre_sk - _gj_rep_rm_sk) + _gj_rep_add_sk
+                _gj_exp_vk = (_gj_pre_vk - _gj_rep_rm_vk) + _gj_rep_add_vk
+                _gj_unmirror = [
+                    _ch for _ch in ('all_segment_modifications', 'pad_swaps', 'single_ended_target_swap_info')
+                    if _rdata3.get(_ch)
+                ]
+                _gj_ok_rules = True
+                _gj_bad_why = None
+                if _gj_unmirror:
+                    _gj_ok_rules = False
+                    _gj_bad_why = f'unmirrorable inner-route channels: {", ".join(_gj_unmirror)}'
+                elif _gj_uuid_bad is not None:
+                    _gj_ok_rules = False
+                    _gj_bad_why = _gj_uuid_bad
+                elif _gj_phantom_rm_s > 0 or _gj_phantom_rm_v > 0:
+                    _gj_ok_rules = False
+                    _gj_bad_why = (
+                        f'phantom removal(s) not present in pre-existing copper '
+                        f'(phantom_s={_gj_phantom_rm_s}, phantom_v={_gj_phantom_rm_v})'
+                    )
+                elif _gj_work_sk != _gj_exp_sk or _gj_work_vk != _gj_exp_vk:
+                    _gj_ok_rules = False
+                    _gj_bad_why = (
+                        f'live board copper multiset diverged from reported sub-run delta '
+                        f'(extra_s={sum((_gj_work_sk - _gj_exp_sk).values())}, '
+                        f'missing_s={sum((_gj_exp_sk - _gj_work_sk).values())}, '
+                        f'extra_v={sum((_gj_work_vk - _gj_exp_vk).values())}, '
+                        f'missing_v={sum((_gj_exp_vk - _gj_work_vk).values())})'
+                    )
+                else:
+                    # Codex P73-H2: subtract exact removals from pre-existing population
+                    # BEFORE validating candidate additions so replacement copper at a
+                    # removed segment/via location is not falsely rejected against removed copper!
+                    _rm_s_rem = _gj_Counter(_gj_rep_rm_sk)
+                    _gj_pre_segs_after_rm = []
+                    for _ps in _gj_pre_segs:
+                        _pk = _gj_seg_key(_ps)
+                        if _rm_s_rem[_pk] > 0:
+                            _rm_s_rem[_pk] -= 1
+                        else:
+                            _gj_pre_segs_after_rm.append(_ps)
+                    _rm_v_rem = _gj_Counter(_gj_rep_rm_vk)
+                    _gj_pre_vias_after_rm = []
+                    for _pv in _gj_pre_vias:
+                        _vk = _gj_via_key(_pv)
+                        if _rm_v_rem[_vk] > 0:
+                            _rm_v_rem[_vk] -= 1
+                        else:
+                            _gj_pre_vias_after_rm.append(_pv)
+                    from plane_region_connector import validate_copper_against_rules as _val_gj_cu
+                    _gj_ok_rules, _gj_bad_why = _val_gj_cu(
+                        _gj_cand_segs, _gj_cand_vias, config, pcb_data,
+                        strict_sizes=_gj_strict_sz,
+                        preserve_board_mins=bool(preserve_board_mins),
+                        pre_segments=_gj_pre_segs_after_rm,
+                        pre_vias=_gj_pre_vias_after_rm,
+                    )
+                if not _gj_ok_rules:
+                    _rdata3 = {'results': []}
+                    print(f"  [{_nname}] guaranteed-join gate copper rejected ({_gj_bad_why})")
+                else:
+                    # Codex P72-H5, P73-H2, P74-H5, P76-H3, P76-M1:
+                    # Reconcile disappeared copper using the EXACT disappeared (uuid, key)
+                    # and anonymous-key multisets (`_gone_suk`/`_gone_anon_sk` and
+                    # `_gone_vuk`/`_gone_anon_vk`):
+                    # 1. Disappeared anonymous items subtract from staged `all_new_*` FIRST;
+                    #    any residual anonymous disappearances target UUID-less `_orig_*`.
+                    # 2. Disappeared UUID-bearing items NEVER subtract from UUID-less `all_new_*`
+                    #    and ALWAYS resolve to the exact `_orig_*` carrying that disappeared UUID!
+                    # 3. Live `pcb_data.segments`/`vias` commit preserves the ACTUAL original
+                    #    Python object references from `_gj_pre_segs`/`_gj_pre_vias` for all
+                    #    surviving copper (so `id(s) in existing_ids` holds for dedup — P76-H3)!
+                    _rm_ws_anon = _gj_Counter(_gone_anon_sk)
+                    _stg_all_segs = []
+                    for _ns in all_new_segments:
+                        _nk = _gj_seg_key(_ns)
+                        _nu = _gj_obj_uuid(_ns)
+                        if not _nu and _rm_ws_anon[_nk] > 0:
+                            _rm_ws_anon[_nk] -= 1
+                        else:
+                            _stg_all_segs.append(_ns)
+                    _rm_wv_anon = _gj_Counter(_gone_anon_vk)
+                    _stg_all_vias = []
+                    for _nv in all_new_vias:
+                        _nvk = _gj_via_key(_nv)
+                        _nu = _gj_obj_uuid(_nv)
+                        if not _nu and _rm_wv_anon[_nvk] > 0:
+                            _rm_wv_anon[_nvk] -= 1
+                        else:
+                            _stg_all_vias.append(_nv)
+                    # Collect ONLY residual removals targeting original input disk copper,
+                    # resolving each to the authentic original input object (exact disappeared UUID)!
+                    _already_fs_s = {id(_x) for _x in file_strip_segments}
+                    _already_fs_v = {id(_x) for _x in file_strip_vias}
+                    _avail_orig_s = [s for s in _orig_segments if id(s) not in _already_fs_s]
+                    _avail_orig_v = [v for v in _orig_vias if id(v) not in _already_fs_v]
+                    _disk_rm_s = []
+                    _rem_ds_u = _gj_Counter(_gone_suk)
+                    _rem_ds_a = _gj_Counter(_rm_ws_anon)
+                    for (_du, _dk), _dcnt in list(_rem_ds_u.items()):
+                        for _ in range(_dcnt):
+                            _pick = None
+                            for _ai, _ao in enumerate(_avail_orig_s):
+                                if _gj_obj_uuid(_ao) == _du and _gj_seg_key(_ao) == _dk:
+                                    _pick = _avail_orig_s.pop(_ai)
+                                    break
+                            if _pick is not None:
+                                _disk_rm_s.append(_pick)
+                            else:
+                                # Fallback only if staged object carried that exact UUID
+                                _stg_drop = next(
+                                    (_si for _si, _so in enumerate(_stg_all_segs)
+                                     if _gj_obj_uuid(_so) == _du and _gj_seg_key(_so) == _dk),
+                                    None,
+                                )
+                                if _stg_drop is not None:
+                                    _stg_all_segs.pop(_stg_drop)
+                                else:
+                                    raise RuntimeError(f'disappeared segment uuid {_du!r} missing from originals')
+                    for _dk, _dcnt in list(_rem_ds_a.items()):
+                        for _ in range(_dcnt):
+                            _pick = None
+                            for _ai, _ao in enumerate(_avail_orig_s):
+                                if not str(getattr(_ao, 'uuid', None) or '').strip() and _gj_seg_key(_ao) == _dk:
+                                    _pick = _avail_orig_s.pop(_ai)
+                                    break
+                            if _pick is not None:
+                                _disk_rm_s.append(_pick)
+                            else:
+                                raise RuntimeError('disappeared anonymous segment missing from originals')
+                    _disk_rm_v = []
+                    _rem_dv_u = _gj_Counter(_gone_vuk)
+                    _rem_dv_a = _gj_Counter(_rm_wv_anon)
+                    for (_du, _dk), _dcnt in list(_rem_dv_u.items()):
+                        for _ in range(_dcnt):
+                            _pick_v = None
+                            for _ai, _ao in enumerate(_avail_orig_v):
+                                if _gj_obj_uuid(_ao) == _du and _gj_via_key(_ao) == _dk:
+                                    _pick_v = _avail_orig_v.pop(_ai)
+                                    break
+                            if _pick_v is not None:
+                                _disk_rm_v.append(_pick_v)
+                            else:
+                                _stg_drop_v = next(
+                                    (_si for _si, _vo in enumerate(_stg_all_vias)
+                                     if _gj_obj_uuid(_vo) == _du and _gj_via_key(_vo) == _dk),
+                                    None,
+                                )
+                                if _stg_drop_v is not None:
+                                    _stg_all_vias.pop(_stg_drop_v)
+                                else:
+                                    raise RuntimeError(f'disappeared via uuid {_du!r} missing from originals')
+                    for _dk, _dcnt in list(_rem_dv_a.items()):
+                        for _ in range(_dcnt):
+                            _pick_v = None
+                            for _ai, _ao in enumerate(_avail_orig_v):
+                                if not str(getattr(_ao, 'uuid', None) or '').strip() and _gj_via_key(_ao) == _dk:
+                                    _pick_v = _avail_orig_v.pop(_ai)
+                                    break
+                            if _pick_v is not None:
+                                _disk_rm_v.append(_pick_v)
+                            else:
+                                raise RuntimeError('disappeared anonymous via missing from originals')
+                    # Build committed live segment/via lists preserving ACTUAL original
+                    # object references from `_gj_pre_segs`/`_gj_pre_vias` (Codex P76-H3)!
+                    _live_drop_su = _gj_Counter(_gone_suk)
+                    _live_drop_sa = _gj_Counter(_gone_anon_sk)
+                    _committed_live_segs = []
+                    for _ps_l in _gj_pre_segs:
+                        _pu_l = _gj_obj_uuid(_ps_l)
+                        _pk_l = _gj_seg_key(_ps_l)
+                        if _pu_l:
+                            if _live_drop_su[(_pu_l, _pk_l)] > 0:
+                                _live_drop_su[(_pu_l, _pk_l)] -= 1
+                                continue
+                        elif _live_drop_sa[_pk_l] > 0:
+                            _live_drop_sa[_pk_l] -= 1
+                            continue
+                        _committed_live_segs.append(_ps_l)
+                    # Extract the real Segment/Via objects appended on `_gj_work_pcb`
+                    # (never the dict-formatted `_gj_cand_segs`/`_gj_cand_vias`!).
+                    _sk_surv_u = _gj_Counter(_surv_suk)
+                    _sk_surv_a = _gj_Counter(_surv_anon_sk)
+                    _gj_new_live_segs = []
+                    for _ws_l in (_gj_work_pcb.segments or ()):
+                        _wu_l = _gj_obj_uuid(_ws_l)
+                        _wk_l = _gj_seg_key(_ws_l)
+                        if _wu_l:
+                            if _sk_surv_u[(_wu_l, _wk_l)] > 0:
+                                _sk_surv_u[(_wu_l, _wk_l)] -= 1
+                                continue
+                        elif _sk_surv_a[_wk_l] > 0:
+                            _sk_surv_a[_wk_l] -= 1
+                            continue
+                        _gj_new_live_segs.append(_ws_l)
+                    _committed_live_segs.extend(_gj_new_live_segs)
+                    _live_drop_vu = _gj_Counter(_gone_vuk)
+                    _live_drop_va = _gj_Counter(_gone_anon_vk)
+                    _committed_live_vias = []
+                    for _pv_l in _gj_pre_vias:
+                        _pu_l = _gj_obj_uuid(_pv_l)
+                        _pk_l = _gj_via_key(_pv_l)
+                        if _pu_l:
+                            if _live_drop_vu[(_pu_l, _pk_l)] > 0:
+                                _live_drop_vu[(_pu_l, _pk_l)] -= 1
+                                continue
+                        elif _live_drop_va[_pk_l] > 0:
+                            _live_drop_va[_pk_l] -= 1
+                            continue
+                        _committed_live_vias.append(_pv_l)
+                    _vk_surv_u = _gj_Counter(_surv_vuk)
+                    _vk_surv_a = _gj_Counter(_surv_anon_vk)
+                    _gj_new_live_vias = []
+                    for _wv_l in (_gj_work_pcb.vias or ()):
+                        _wu_l = _gj_obj_uuid(_wv_l)
+                        _wk_l = _gj_via_key(_wv_l)
+                        if _wu_l:
+                            if _vk_surv_u[(_wu_l, _wk_l)] > 0:
+                                _vk_surv_u[(_wu_l, _wk_l)] -= 1
+                                continue
+                        elif _vk_surv_a[_wk_l] > 0:
+                            _vk_surv_a[_wk_l] -= 1
+                            continue
+                        _gj_new_live_vias.append(_wv_l)
+                    _committed_live_vias.extend(_gj_new_live_vias)
+                    _stg_fstrip_s = list(file_strip_segments)
+                    _stg_fstrip_v = list(file_strip_vias)
+                    _dummy_strip_pcb = type('_GJStripDummy', (), {
+                        'segments': list(_gj_pre_segs_after_rm),
+                        'vias': list(_gj_pre_vias_after_rm),
+                    })()
+                    _tmp_s_for_hook = list(_stg_all_segs)
+                    _tmp_v_for_hook = list(_stg_all_vias)
+                    _rdata3_disk = dict(_rdata3)
+                    _rdata3_disk['segments_to_remove'] = _disk_rm_s
+                    _rdata3_disk['vias_to_remove'] = _disk_rm_v
+                    consume_inner_strips(_rdata3_disk, _tmp_s_for_hook, _tmp_v_for_hook, _dummy_strip_pcb,
+                                         _stg_fstrip_s, _stg_fstrip_v, "gate")
+                    _stg_all_segs.extend(_gj_cand_segs)
+                    _stg_all_vias.extend(_gj_cand_vias)
+                    # Final invariant check on live committed multiset before atomic commit
+                    if (_gj_Counter(_gj_seg_key(_s) for _s in _committed_live_segs) != _gj_exp_sk
+                            or _gj_Counter(_gj_via_key(_v) for _v in _committed_live_vias) != _gj_exp_vk):
+                        raise RuntimeError('post-reconciliation GJ multiset mismatch')
+                    from memory_debug import release_ephemeral_caches as _rel_gate
+                    _rel_gate(_gj_work_pcb, clear_templates=True, clear_prox_caches=True,
+                              clear_fill_models=False, clear_pcb_caches=False,
+                              clear_pcb_heavy_maps_only=True, trim=True)
+                    _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
+                              clear_fill_models=False, clear_pcb_caches=False,
+                              clear_pcb_heavy_maps_only=True, trim=True)
+                    _gate_rel_done = True
+                    # Atomic commit: live copper (preserving original refs!), output lists, strip lists, and counters together!
+                    pcb_data.segments[:] = _committed_live_segs
+                    pcb_data.vias[:] = _committed_live_vias
+                    all_new_segments[:] = _stg_all_segs
+                    all_new_vias[:] = _stg_all_vias
+                    file_strip_segments[:] = _stg_fstrip_s
+                    file_strip_vias[:] = _stg_fstrip_v
+                    if _gj_cand_segs or _gj_cand_vias:
+                        total_routes += 1
+                        total_vias += len(_gj_cand_vias)
+                    bump_copper_epoch(pcb_data)
+                    _gj_committed = True
+                if not _gate_rel_done:
+                    from memory_debug import release_ephemeral_caches as _rel_gate
+                    try:
+                        _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
+                                  clear_fill_models=False, clear_pcb_caches=False,
+                                  clear_pcb_heavy_maps_only=True, trim=True)
+                    except Exception as _rel_e1:
+                        print(f"  [{_nname}] guaranteed-join cache release warning: {_rel_e1}")
+                    _gate_rel_done = True
+                _gate_oracle_links[0] = None
                 _r3b = _check3()
                 if _r3b.get('connected'):
                     print(f"  {GREEN}[{_nname}] guaranteed-join gate: net now "
@@ -2974,10 +4916,12 @@ def repair_planes(
             finally:
                 if not _gate_rel_done:
                     from memory_debug import release_ephemeral_caches as _rel_gate
-                    _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
-                              clear_fill_models=False, clear_pcb_caches=False,
-                              clear_pcb_heavy_maps_only=True, trim=True)
-
+                    try:
+                        _rel_gate(pcb_data, clear_templates=True, clear_prox_caches=True,
+                                  clear_fill_models=False, clear_pcb_caches=False,
+                                  clear_pcb_heavy_maps_only=True, trim=True)
+                    except Exception as _rel_e2:
+                        print(f"  [{_nname}] guaranteed-join final cache release warning: {_rel_e2}")
 
     # Final fill-aware verification (glasgow U30 U1.27 +3V3). The per-pad check
     # (find_unconnected_plane_pads / _smd_pad_reaches_layer) is layer-aware: it
@@ -3021,9 +4965,10 @@ def repair_planes(
             net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
             net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
             net_pads = pcb_data.pads_by_net.get(net_id, [])
-            res = check_net_connectivity(net_id, net_segs, net_vias, net_pads,
-                                         zones_by_net.get(net_id, []),
-                                         pcb_data=pcb_data)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                res = check_net_connectivity(net_id, net_segs, net_vias, net_pads,
+                                             zones_by_net.get(net_id, []),
+                                             pcb_data=pcb_data)
             if res.get('connected'):
                 continue
             # Launch layers per pad (#494) -- see plane_tap_launch_layers.
@@ -3134,17 +5079,18 @@ def repair_planes(
                     result = None
                     for _cand in pad_cands:
                         for vtry, dtry in via_pairs:
-                            result = tap_pad_with_escalation(
-                                pad, _cand, net_id, pcb_data,
-                                replace(tap_config, via_size=vtry, via_drill=dtry,
-                                        board_edge_clearance=_pad_edge),
-                                max_search_radius=max_search_radius, via_size=vtry,
-                                via_drill=dtry, verbose=verbose, fine_for_all=True,
-                                distant_trace_radius=0.0, disable_reuse=True,
-                                shared_via_maps=shared_maps,
-                                plane_oracle=sweep_oracle,
-                                corridor_ghosts=corridor_ghosts,
-                                plane_tap=True)  # #1179
+                            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                                result = tap_pad_with_escalation(
+                                    pad, _cand, net_id, pcb_data,
+                                    replace(tap_config, via_size=vtry, via_drill=dtry,
+                                            board_edge_clearance=_pad_edge),
+                                    max_search_radius=max_search_radius, via_size=vtry,
+                                    via_drill=dtry, verbose=verbose, fine_for_all=True,
+                                    distant_trace_radius=0.0, disable_reuse=True,
+                                    shared_via_maps=shared_maps,
+                                    plane_oracle=sweep_oracle,
+                                    corridor_ghosts=corridor_ghosts,
+                                    plane_tap=True)  # #1179
                             if result.success and result.via is not None:
                                 if (vtry, dtry) in _escalated_pairs:
                                     warn_fab_escalation(
@@ -3177,9 +5123,10 @@ def repair_planes(
                         # claiming success, and UNDO the via if it is still floating.
                         _v_segs = [s for s in pcb_data.segments if s.net_id == net_id]
                         _v_vias = [v for v in pcb_data.vias if v.net_id == net_id]
-                        _v_res = check_net_connectivity(net_id, _v_segs, _v_vias, net_pads,
-                                                        zones_by_net.get(net_id, []),
-                                                        pcb_data=pcb_data)
+                        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                            _v_res = check_net_connectivity(net_id, _v_segs, _v_vias, net_pads,
+                                                            zones_by_net.get(net_id, []),
+                                                            pcb_data=pcb_data)
                         # Custody by PROGRESS (#494) -- see
                         # pad_repair_made_progress.
                         _dp_after = _v_res.get('disconnected_pads')
@@ -3225,23 +5172,24 @@ def repair_planes(
                         # above (#494); one candidate for an SMD pad.
                         connected = False
                         for _cand in pad_cands:
-                            track_res = tap_pad_with_escalation(
-                                pad, _cand, net_id, pcb_data,
-                                # #438/#441: the #373 last-resort track must not run CLOSER
-                                # to the board edge than the pad it connects. The blanket
-                                # tap_config board_edge_clearance=0.0 falls back to
-                                # config.clearance in the edge keep-out, letting the fallback
-                                # trace graze the outline sub-fab (ulx3s In2.Cu at 0.0). Cap
-                                # it at the pad's own edge distance, as the via tap above does.
-                                replace(tap_config, via_size=via_size, via_drill=via_drill,
-                                        board_edge_clearance=_pad_edge),
-                                max_search_radius=max_search_radius,
-                                via_size=via_size, via_drill=via_drill,
-                                verbose=verbose, fine_for_all=True, pour_trace_only=True,
-                                distant_trace_radius=max_search_radius, disable_reuse=True,
-                                plane_oracle=sweep_oracle,
-                                corridor_ghosts=corridor_ghosts,
-                                plane_tap=True)  # #1179
+                            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                                track_res = tap_pad_with_escalation(
+                                    pad, _cand, net_id, pcb_data,
+                                    # #438/#441: the #373 last-resort track must not run CLOSER
+                                    # to the board edge than the pad it connects. The blanket
+                                    # tap_config board_edge_clearance=0.0 falls back to
+                                    # config.clearance in the edge keep-out, letting the fallback
+                                    # trace graze the outline sub-fab (ulx3s In2.Cu at 0.0). Cap
+                                    # it at the pad's own edge distance, as the via tap above does.
+                                    replace(tap_config, via_size=via_size, via_drill=via_drill,
+                                            board_edge_clearance=_pad_edge),
+                                    max_search_radius=max_search_radius,
+                                    via_size=via_size, via_drill=via_drill,
+                                    verbose=verbose, fine_for_all=True, pour_trace_only=True,
+                                    distant_trace_radius=max_search_radius, disable_reuse=True,
+                                    plane_oracle=sweep_oracle,
+                                    corridor_ghosts=corridor_ghosts,
+                                    plane_tap=True)  # #1179
                             if not (track_res.success and track_res.segments):
                                 continue
                             new_seg_objs = []
@@ -3254,9 +5202,10 @@ def repair_planes(
                                 pcb_data.segments.append(seg_obj)
                             _t_segs = [s for s in pcb_data.segments if s.net_id == net_id]
                             _t_vias = [v for v in pcb_data.vias if v.net_id == net_id]
-                            _t_res = check_net_connectivity(net_id, _t_segs, _t_vias, net_pads,
-                                                            zones_by_net.get(net_id, []),
-                                                            pcb_data=pcb_data)
+                            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                                _t_res = check_net_connectivity(net_id, _t_segs, _t_vias, net_pads,
+                                                                zones_by_net.get(net_id, []),
+                                                                pcb_data=pcb_data)
                             # Custody by PROGRESS (#494).
                             _dp_after = _t_res.get('disconnected_pads')
                             if pad_repair_rejected(_cur_dp, _dp_after, pad,
@@ -3301,16 +5250,17 @@ def repair_planes(
     if all_new_segments:
         if progress_callback:
             progress_callback(0, 0, "Cleaning up repair copper (graze prune/nudge)...")
-        from pcb_modification import cleanup_plane_taps_grazing
-        _scope = {s['net_id'] for s in all_new_segments}
-        (all_new_segments, _gz_rm, _gz_nudge, _gz_swept,
-         _gz_input_strips) = cleanup_plane_taps_grazing(
-            pcb_data, all_new_segments, _scope, clearance=clearance,
-            max_shift=config.grid_step / 2, all_new_vias=all_new_vias,
-            hole_to_hole=config.hole_to_hole_clearance,
-            protected_pads=_tapped_pads,
-            same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
-                                           -1.0))  # #581
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            from pcb_modification import cleanup_plane_taps_grazing
+            _scope = {s['net_id'] for s in all_new_segments}
+            (all_new_segments, _gz_rm, _gz_nudge, _gz_swept,
+             _gz_input_strips) = cleanup_plane_taps_grazing(
+                pcb_data, all_new_segments, _scope, clearance=clearance,
+                max_shift=config.grid_step / 2, all_new_vias=all_new_vias,
+                hole_to_hole=config.hole_to_hole_clearance,
+                protected_pads=_tapped_pads,
+                same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
+                                               -1.0))  # #581
         if _gz_rm:
             print(f"  Graze prune: removed {_gz_rm} grazing repair segment(s)")
         if _gz_nudge:
@@ -3343,8 +5293,9 @@ def repair_planes(
                     and _nid not in inplace_reconnected_ids:
                 continue  # ripped/partial nets are reported for reconnect separately
             _pads = pcb_data.pads_by_net.get(_nid, [])
-            _r = _cnc293(_nid, _segs_now.get(_nid, []), _vias_now.get(_nid, []),
-                         _pads, _zones_by_net_293.get(_nid, []))
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _r = _cnc293(_nid, _segs_now.get(_nid, []), _vias_now.get(_nid, []),
+                             _pads, _zones_by_net_293.get(_nid, []))
             if not _r.get('connected'):
                 _net = pcb_data.nets.get(_nid)
                 _regressed_293.append(
@@ -3356,6 +5307,89 @@ def repair_planes(
                   f"(issue #293) - re-route them before shipping:{RESET}")
             for _nm, _ndisc in _regressed_293:
                 print(f"  {RED}{_nm}: {_ndisc} pad(s) now disconnected{RESET}")
+
+    # Wave 86 (GitHub #59, Codex M2/P2-M1/P2-L1): anchor unanchored mode-0 poured
+    # zones on the non-GUI engine branch BEFORE printing SUMMARY, merging vias,
+    # and board-vs-file ledger reconciliation so counts and written copper match.
+    if not return_results and not dry_run:
+        try:
+            from plane_region_connector import anchor_unanchored_plane_zones as _anch_uz_eng
+            _az_scope_eng = {}
+            for _az_n, _az_l in zip(net_names, plane_layers):
+                _az_scope_eng.setdefault(_az_n, set()).add(_az_l)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _anch_res_eng = _anch_uz_eng(
+                    pcb_data,
+                    net_names=net_names,
+                    scoped_net_layers=_az_scope_eng,
+                    config=config,
+                    clearance=clearance,
+                    track_width=track_width,
+                    min_track_width=min_track_width,
+                    via_size=via_size,
+                    via_drill=via_drill,
+                    net_clearances=dict(getattr(config, 'net_clearances', None) or {}),
+                    power_nets=power_nets,
+                    power_nets_widths=power_nets_widths,
+                    hole_to_hole_clearance=hole_to_hole_clearance,
+                    board_edge_clearance=getattr(config, 'board_edge_clearance', 0.0),
+                    same_net_pad_clearance=getattr(config, 'same_net_pad_clearance', -1.0),
+                    strict_sizes=bool(strict_sizes or (min_track_width is not None and min_track_width >= track_width - 1e-6)),
+                    project_from=input_file,
+                    keepout_enabled=(bool(route_knobs.get('keepout_enabled')) if isinstance(route_knobs, dict) and 'keepout_enabled' in route_knobs else None),
+                    keepout_layer=(route_knobs.get('keepout_layer') if isinstance(route_knobs, dict) and 'keepout_layer' in route_knobs else None),
+                    preserve_board_mins=preserve_board_mins,
+                    commit_narrowing_ledger=bool(dry_run or return_results),
+                )
+            if _anch_res_eng.get('narrowing_events'):
+                _rp_staged_narrowing.extend(_anch_res_eng['narrowing_events'])
+            _rp_local_anch = {
+                'anchored_zones': list(_anch_res_eng.get('anchored_zones') or ()),
+                'unresolved_zones': list(_anch_res_eng.get('unresolved_zones') or ()),
+                'ungradable_zones': list(_anch_res_eng.get('ungradable_zones') or ()),
+            }
+            _set_last_unanchored_zone_anchor(dict(_rp_local_anch))
+            if _anch_res_eng['anchored_zones']:
+                for _as in _anch_res_eng['segments']:
+                    all_new_segments.append({
+                        'start': (_as.start_x, _as.start_y),
+                        'end': (_as.end_x, _as.end_y),
+                        'width': _as.width,
+                        'layer': _as.layer,
+                        'net_id': _as.net_id,
+                    })
+                for _av in _anch_res_eng['vias']:
+                    all_new_vias.append({
+                        'x': _av.x,
+                        'y': _av.y,
+                        'size': _av.size,
+                        'drill': _av.drill,
+                        'layers': list(_av.layers),
+                        'net_id': _av.net_id,
+                        'via_type': None,
+                    })
+                total_routes += len(_anch_res_eng['anchored_zones'])
+                total_vias += len(_anch_res_eng['vias'])
+                _az_lbls = ', '.join(
+                    f"{_r['net']}/{_r['layer']}({_r['mode']})"
+                    for _r in _anch_res_eng['anchored_zones'][:8]
+                )
+                print(f"  Anchored {len(_anch_res_eng['anchored_zones'])} unanchored plane zone(s): {_az_lbls}")
+            if _anch_res_eng.get('unresolved_zones') or _anch_res_eng.get('ungradable_zones'):
+                _az_u = len(_anch_res_eng.get('unresolved_zones') or ())
+                _az_g = len(_anch_res_eng.get('ungradable_zones') or ())
+                print(f"  WARNING: {_az_u} unanchored zone(s) unresolved, {_az_g} ungradable")
+        except Exception as _az_ee:
+            _rp_local_anch = {
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'reason': f'anchor_exception: {type(_az_ee).__name__}: {_az_ee}',
+                    'error': f'{type(_az_ee).__name__}: {_az_ee}',
+                }],
+            }
+            _set_last_unanchored_zone_anchor(dict(_rp_local_anch))
+            print(f"  (unanchored plane zone anchoring skipped: {_az_ee})")
 
     # Print summary
     print(f"\n{'='*60}")
@@ -3422,7 +5456,8 @@ def repair_planes(
     try:
         from pcb_modification import close_soft_joints
         _bridge_results: List[Dict] = []
-        _nb = close_soft_joints(_bridge_results, pcb_data, None, config)
+        with _rp_pin_snap(pcb_data, _rp_dst_snap):
+            _nb = close_soft_joints(_bridge_results, pcb_data, None, config)
         if _nb:
             for _br in _bridge_results:
                 for _bs in _br.get('new_segments', []):
@@ -3447,8 +5482,9 @@ def repair_planes(
     # partial-restore kept vias above) and before both the GUI-return and file-write
     # paths, so CLI and GUI emit the same merged set.
     from pcb_modification import merge_close_same_net_vias
-    merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
-                              config.hole_to_hole_clearance)
+    with _rp_pin_snap(pcb_data, _rp_dst_snap):
+        merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
+                                  config.hole_to_hole_clearance)
 
     # Route trace (#482): the rip-casualty reconnect + round-2 join copper added
     # since the plane-join capture; then write <output>_routetrace.json.
@@ -3460,12 +5496,47 @@ def repair_planes(
 
     _exclude_out_ids = (
         set(ripped_net_ids) | set(partial_ids) | set(inplace_reconnected_ids))
-    _removed_seg_obj_ids = {id(_s) for _s in file_strip_segments}
-    _kept_input_segs = [
-        _s for _s in _orig_segments
-        if _s.net_id not in _exclude_out_ids
-        and id(_s) not in _removed_seg_obj_ids
-    ]
+    # Codex P74-H3 & P75-H1: shared helper reconciling stripped segments against
+    # `_orig_segments` by object identity, exact UUID+geometry, and counted exact
+    # copper identity — used identically by BOTH file/CLI and GUI dedup stages!
+    def _filter_kept_input_segments(_orig_list, _excl_net_ids, _strip_list):
+        from collections import Counter as _ded_Counter
+        def _ded_seg_key(_s_d):
+            _p0 = (round(float(_s_d.start_x), 6), round(float(_s_d.start_y), 6))
+            _p1 = (round(float(_s_d.end_x), 6), round(float(_s_d.end_y), 6))
+            return (int(getattr(_s_d, 'net_id', 0) or 0), str(getattr(_s_d, 'layer', '') or ''), min(_p0, _p1), max(_p0, _p1), round(float(getattr(_s_d, 'width', 0.0)), 6), bool(getattr(_s_d, 'locked', False)))
+        _orig_ids = {id(_s) for _s in _orig_list}
+        _rm_ids = set()
+        _rm_uuids = {}
+        _rm_counts = _ded_Counter()
+        for _st in _strip_list:
+            if not hasattr(_st, 'start_x'):
+                continue
+            if id(_st) in _orig_ids:
+                _rm_ids.add(id(_st))
+                continue
+            _sk = _ded_seg_key(_st)
+            _su = str(getattr(_st, 'uuid', None) or '').strip()
+            if _su:
+                _rm_uuids[_su] = _sk
+            else:
+                _rm_counts[_sk] += 1
+        _kept = []
+        for _s in _orig_list:
+            if _s.net_id in _excl_net_ids or id(_s) in _rm_ids:
+                continue
+            _sk = _ded_seg_key(_s)
+            _su = str(getattr(_s, 'uuid', None) or '').strip()
+            if _su and _su in _rm_uuids and _rm_uuids[_su] == _sk:
+                _rm_uuids.pop(_su, None)
+                continue
+            if _rm_counts[_sk] > 0:
+                _rm_counts[_sk] -= 1
+                continue
+            _kept.append(_s)
+        return _kept
+
+    _kept_input_segs = _filter_kept_input_segments(_orig_segments, _exclude_out_ids, file_strip_segments)
     all_new_segments[:], _dropped_dup_segs = _deduplicate_exact_segments(
         all_new_segments, existing_segments=_kept_input_segs,
         pcb_data=pcb_data, strip_existing_out=file_strip_segments)
@@ -3483,7 +5554,9 @@ def repair_planes(
         # clean_plane_copper on its written file). Removed emissions drop
         # from all_new_* in place; removed INPUT copper is returned in the
         # new strip channel for the GUI applier.
-        _strip_segments = []
+        # Codex P77-H6: preserve already-established guaranteed-join strips even if
+        # post-route cleanup raises!
+        _strip_segments = list(file_strip_segments) + list(file_strip_vias)
         try:
             from types import SimpleNamespace
             from cleanup_pipeline import run_post_route_cleanup
@@ -3502,86 +5575,256 @@ def repair_planes(
             # added copper would no-op and the deleted copper would ship);
             # the rest go to the GUI strip channel.
             _res_wrap = []
-            _out = run_post_route_cleanup(
-                _res_wrap, pcb_data, _scope,
-                SimpleNamespace(clearance=clearance, grid_step=grid_step, track_width=track_width),
-                label='Plane ', phantom=False, via_nudge=False, neck=False,
-                microshift_max_shift=grid_step,
-                # 13 passes that reported nothing: the status bar sat on the
-                # previous phase's label for the whole cleanup.
-                progress_callback=progress_callback)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _out = run_post_route_cleanup(
+                    _res_wrap, pcb_data, _scope,
+                    SimpleNamespace(clearance=clearance, grid_step=grid_step, track_width=track_width),
+                    label='Plane ', phantom=False, via_nudge=False, neck=False,
+                    microshift_max_shift=grid_step,
+                    # 13 passes that reported nothing: the status bar sat on the
+                    # previous phase's label for the whole cleanup.
+                    progress_callback=progress_callback)
+            # Codex P79-M5: preserve full segment/via attributes (uuid, locked, free,
+            # tenting_attrs, via_type, layers) for cleanup-generated GUI additions!
             for _r in _res_wrap:
                 for _s in (_r.get('new_segments') or []):
                     all_new_segments.append(
                         {'start': (_s.start_x, _s.start_y),
                          'end': (_s.end_x, _s.end_y),
                          'width': _s.width, 'layer': _s.layer,
-                         'net_id': _s.net_id})
+                         'net_id': _s.net_id,
+                         'locked': bool(getattr(_s, 'locked', False)),
+                         'uuid': str(getattr(_s, 'uuid', None) or '').strip()})
                 for _v in (_r.get('new_vias') or []):
+                    _vl_c = getattr(_v, 'layers', None)
                     all_new_vias.append(
                         {'x': _v.x, 'y': _v.y, 'size': _v.size,
-                         'drill': _v.drill, 'layers': _v.layers,
+                         'drill': _v.drill,
+                         'layers': (list(_vl_c) if _vl_c is not None else ['F.Cu', 'B.Cu']),
                          'net_id': _v.net_id,
-                         'via_type': getattr(_v, 'via_type', 'through')})
+                         'via_type': getattr(_v, 'via_type', 'through'),
+                         'tenting_attrs': getattr(_v, 'tenting_attrs', None),
+                         'free': bool(getattr(_v, 'free', False)),
+                         'locked': bool(getattr(_v, 'locked', False)),
+                         'uuid': str(getattr(_v, 'uuid', None) or '').strip()})
 
-            def _skey(_s):
-                return (round(_s.start_x, 3), round(_s.start_y, 3),
-                        round(_s.end_x, 3), round(_s.end_y, 3), _s.net_id)
+            # Codex P77-H6: 6-decimal, layer/width/span/type/protection/UUID-aware
+            # multiset reconciliation so stacked microvias and coincident multilayer
+            # segments NEVER collapse in the GUI strip channel!
+            def _gui_norm_tent(_ta):
+                if not _ta:
+                    return ()
+                if isinstance(_ta, dict):
+                    return tuple(sorted((str(k), ' '.join(str(v).split())) for k, v in _ta.items() if v is not None and str(v).strip()))
+                if isinstance(_ta, (list, tuple)):
+                    return tuple(str(x) for x in _ta)
+                return (str(_ta),)
 
-            def _dkey(_d):
-                return (round(_d['start'][0], 3), round(_d['start'][1], 3),
-                        round(_d['end'][0], 3), round(_d['end'][1], 3),
-                        _d['net_id'])
-            _stripped = {}
-            for _s in _out.input_strip_segments:
-                _stripped[_skey(_s)] = _s
-                _stripped[(_skey(_s)[2], _skey(_s)[3], _skey(_s)[0],
-                           _skey(_s)[1], _skey(_s)[4])] = _s
+            def _gui_skey(_s):
+                if isinstance(_s, dict):
+                    a0 = (round(float(_s['start'][0]), 6), round(float(_s['start'][1]), 6))
+                    a1 = (round(float(_s['end'][0]), 6), round(float(_s['end'][1]), 6))
+                    return (
+                        min(a0, a1), max(a0, a1),
+                        str(_s.get('layer') or ''), int(_s.get('net_id') or 0),
+                        round(float(_s.get('width', 0.0)), 6), bool(_s.get('locked', False)),
+                    )
+                a0 = (round(float(_s.start_x), 6), round(float(_s.start_y), 6))
+                a1 = (round(float(_s.end_x), 6), round(float(_s.end_y), 6))
+                return (
+                    min(a0, a1), max(a0, a1),
+                    str(getattr(_s, 'layer', '') or ''), int(getattr(_s, 'net_id', 0) or 0),
+                    round(float(getattr(_s, 'width', 0.0)), 6), bool(getattr(_s, 'locked', False)),
+                )
+
+            def _gui_vkey(_v):
+                if isinstance(_v, dict):
+                    _vt = str(_v.get('via_type') or 'through').strip() or 'through'
+                    _vl = tuple(_v.get('layers') or ('F.Cu', 'B.Cu')) if _vt != 'through' else ('F.Cu', 'B.Cu')
+                    return (
+                        round(float(_v['x']), 6), round(float(_v['y']), 6), int(_v.get('net_id') or 0),
+                        round(float(_v.get('size', 0.0)), 6), round(float(_v.get('drill', 0.0)), 6),
+                        _vt, _vl, bool(_v.get('locked', False)), bool(_v.get('free', False)),
+                        _gui_norm_tent(_v.get('tenting_attrs')),
+                    )
+                _vt = str(getattr(_v, 'via_type', None) or 'through').strip() or 'through'
+                _vl = tuple(getattr(_v, 'layers', None) or ('F.Cu', 'B.Cu')) if _vt != 'through' else ('F.Cu', 'B.Cu')
+                return (
+                    round(float(_v.x), 6), round(float(_v.y), 6), int(getattr(_v, 'net_id', 0) or 0),
+                    round(float(getattr(_v, 'size', 0.0)), 6), round(float(getattr(_v, 'drill', 0.0)), 6),
+                    _vt, _vl, bool(getattr(_v, 'locked', False)), bool(getattr(_v, 'free', False)),
+                    _gui_norm_tent(getattr(_v, 'tenting_attrs', None)),
+                )
+
+            # Codex P78-M3: cancel cleanup removals against staged `all_new_*` emission
+            # dicts using exact `(uuid, key)` matching (fresh-UUID GJ additions match by
+            # exact `(uuid, key)` while UUID-less additions match UUID-less removals);
+            # ONLY unmatched genuine original-board copper enters `_strip_segments`!
+            _s_uuid_bkts = {}
+            _s_anon_bkts = {}
+            for _s in (_out.input_strip_segments or ()):
+                _su = str(getattr(_s, 'uuid', None) or '').strip()
+                _sk = _gui_skey(_s)
+                if _su:
+                    _s_uuid_bkts.setdefault((_su, _sk), []).append(_s)
+                else:
+                    _s_anon_bkts.setdefault(_sk, []).append(_s)
             _kept_dicts = []
             for _d in all_new_segments:
-                _hit = _stripped.pop(_dkey(_d), None)
-                if _hit is None:
+                _du = str(_d.get('uuid') or '').strip() if isinstance(_d, dict) else str(getattr(_d, 'uuid', None) or '').strip()
+                _dk = _gui_skey(_d)
+                _bkt = _s_uuid_bkts.get((_du, _dk)) if _du else _s_anon_bkts.get(_dk)
+                if _bkt:
+                    _bkt.pop(0)
+                else:
                     _kept_dicts.append(_d)
             all_new_segments[:] = _kept_dicts
-            _strip_segments = list(
-                {id(_s): _s for _s in _stripped.values()}.values())
-            # #508 finding 16: mirror the segment reconcile for VIAS. A
-            # stripped via matching an emission dict must DROP that dict
-            # (the applier deletes before it adds, so the strip would no-op
-            # and the withdrawn via would ship anyway); only strips of
-            # genuine input-board vias go to the GUI strip channel.
-            _vstripped = {}
-            for _v in (getattr(_out, 'input_strip_vias', []) or []):
-                _vstripped[(round(_v.x, 3), round(_v.y, 3), _v.net_id)] = _v
+            _cln_strips = []
+            for _bkt in _s_uuid_bkts.values():
+                _cln_strips.extend(_bkt)
+            for _bkt in _s_anon_bkts.values():
+                _cln_strips.extend(_bkt)
+
+            _v_uuid_bkts = {}
+            _v_anon_bkts = {}
+            for _v in (getattr(_out, 'input_strip_vias', []) or ()):
+                _vu = str(getattr(_v, 'uuid', None) or '').strip()
+                _vk = _gui_vkey(_v)
+                if _vu:
+                    _v_uuid_bkts.setdefault((_vu, _vk), []).append(_v)
+                else:
+                    _v_anon_bkts.setdefault(_vk, []).append(_v)
             _kept_vdicts = []
             for _d in all_new_vias:
-                _hit = _vstripped.pop(
-                    (round(_d['x'], 3), round(_d['y'], 3), _d['net_id']), None)
-                if _hit is None:
+                _du = str(_d.get('uuid') or '').strip() if isinstance(_d, dict) else str(getattr(_d, 'uuid', None) or '').strip()
+                _vk = _gui_vkey(_d)
+                _bkt = _v_uuid_bkts.get((_du, _vk)) if _du else _v_anon_bkts.get(_vk)
+                if _bkt:
+                    _bkt.pop(0)
+                else:
                     _kept_vdicts.append(_d)
             all_new_vias[:] = _kept_vdicts
-            _strip_segments += list(_vstripped.values())
-            _strip_segments += file_strip_segments + file_strip_vias
+            for _bkt in _v_uuid_bkts.values():
+                _cln_strips.extend(_bkt)
+            for _bkt in _v_anon_bkts.values():
+                _cln_strips.extend(_bkt)
+            _strip_segments = _cln_strips + list(file_strip_segments) + list(file_strip_vias)
         except Exception as _e:
             print(f"{RED}  in-memory plane cleanup failed: {_e}{RESET}")
+        # Wave 86 (GitHub #59): anchor any unanchored mode-0 poured zones in
+        # (net, plane_layer) scope before thermal reinforcement so KiCad's
+        # island remover prunes unanchored slivers -> 0 isolated_copper.
+        try:
+            from plane_region_connector import anchor_unanchored_plane_zones as _anch_uz_gui
+            _az_scope_gui = {}
+            for _az_n, _az_l in zip(net_names, plane_layers):
+                _az_scope_gui.setdefault(_az_n, set()).add(_az_l)
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _anch_res_gui = _anch_uz_gui(
+                    pcb_data,
+                    net_names=net_names,
+                    scoped_net_layers=_az_scope_gui,
+                    config=config,
+                    clearance=clearance,
+                    track_width=track_width,
+                    min_track_width=min_track_width,
+                    via_size=via_size,
+                    via_drill=via_drill,
+                    net_clearances=dict(getattr(config, 'net_clearances', None) or {}),
+                    power_nets=power_nets,
+                    power_nets_widths=power_nets_widths,
+                    hole_to_hole_clearance=hole_to_hole_clearance,
+                    board_edge_clearance=getattr(config, 'board_edge_clearance', 0.0),
+                    same_net_pad_clearance=getattr(config, 'same_net_pad_clearance', -1.0),
+                    strict_sizes=bool(strict_sizes or (min_track_width is not None and min_track_width >= track_width - 1e-6)),
+                    project_from=input_file,
+                    keepout_enabled=(bool(route_knobs.get('keepout_enabled')) if isinstance(route_knobs, dict) and 'keepout_enabled' in route_knobs else None),
+                    keepout_layer=(route_knobs.get('keepout_layer') if isinstance(route_knobs, dict) and 'keepout_layer' in route_knobs else None),
+                    preserve_board_mins=preserve_board_mins,
+                    commit_narrowing_ledger=True,
+                )
+            _rp_local_anch = {
+                'anchored_zones': list(_anch_res_gui.get('anchored_zones') or ()),
+                'unresolved_zones': list(_anch_res_gui.get('unresolved_zones') or ()),
+                'ungradable_zones': list(_anch_res_gui.get('ungradable_zones') or ()),
+            }
+            _set_last_unanchored_zone_anchor(dict(_rp_local_anch))
+
+            if _anch_res_gui['anchored_zones']:
+                total_routes += len(_anch_res_gui['anchored_zones'])
+                total_vias += len(_anch_res_gui['vias'])
+                for _as in _anch_res_gui['segments']:
+                    all_new_segments.append({
+                        'start': (_as.start_x, _as.start_y),
+                        'end': (_as.end_x, _as.end_y),
+                        'width': _as.width,
+                        'layer': _as.layer,
+                        'net_id': _as.net_id,
+                    })
+                for _av in _anch_res_gui['vias']:
+                    all_new_vias.append({
+                        'x': _av.x,
+                        'y': _av.y,
+                        'size': _av.size,
+                        'drill': _av.drill,
+                        'layers': list(_av.layers),
+                        'net_id': _av.net_id,
+                        'via_type': None,
+                    })
+                _az_lbls = ', '.join(
+                    f"{_r['net']}/{_r['layer']}({_r['mode']})"
+                    for _r in _anch_res_gui['anchored_zones'][:8]
+                )
+                print(f"  Anchored {len(_anch_res_gui['anchored_zones'])} unanchored plane zone(s): {_az_lbls}")
+                print(f"  Total routes added (after unanchored-zone anchoring): {total_routes}")
+            if _anch_res_gui.get('unresolved_zones') or _anch_res_gui.get('ungradable_zones'):
+                _az_u = len(_anch_res_gui.get('unresolved_zones') or ())
+                _az_g = len(_anch_res_gui.get('ungradable_zones') or ())
+                print(f"  WARNING: {_az_u} unanchored zone(s) unresolved, {_az_g} ungradable")
+        except Exception as _az_e:
+            _rp_local_anch = {
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'reason': f'anchor_exception: {type(_az_e).__name__}: {_az_e}',
+                    'error': f'{type(_az_e).__name__}: {_az_e}',
+                }],
+            }
+            _set_last_unanchored_zone_anchor(dict(_rp_local_anch))
+            print(f"  (unanchored plane zone anchoring skipped: {_az_e})")
+        # Codex P53-M3, P54-M1, P68-H1: GUI return path MUST roll back earlier
+        # repair mutations using invocation-local `_rp_local_anch` (NEVER global
+        # LAST_UNANCHORED_ZONE_ANCHOR) so concurrent repairs cannot suppress rollback!
+        _gui_anch_bad = any(
+            isinstance(_z_g, dict) and (
+                str(_z_g.get('reason', '')).startswith(('invalid_config', 'anchor_exception', 'clearance_policy_error', 'routing_keepouts_error', 'keepout_parse_error', 'via_size_lookup_error', 'sizing_rule_resolution_error', 'rule_resolution_error', 'sense_graph_error'))
+                or 'error' in _z_g
+            )
+            for _z_g in ((_rp_local_anch or {}).get('ungradable_zones') or ())
+        )
+        if _gui_anch_bad:
+            pcb_data.segments[:] = _orig_segments
+            pcb_data.vias[:] = _orig_vias
+            return (0, 0, [], [], [], [])
         # GitHub #51: reinforce any 1-spoke inner-layer starved_thermal PTH pads
         # on processed plane nets with a short DRC-verified direct-connect track
         # into the connected pour (runs after cleanup so dead-end/cycle pruning
         # cannot remove it).
         try:
             from plane_fragility import reinforce_starved_thermals as _rf_st_gui
-            _rf_added_gui = _rf_st_gui(
-                pcb_data,
-                net_names=net_names,
-                config=config,
-                clearance=clearance,
-                track_width=track_width,
-                min_track_width=min_track_width,
-                net_clearances=getattr(config, 'net_clearances', None),
-                strict_sizes=(min_track_width >= track_width - 1e-6),
-                board_edge_clearance=getattr(config, 'board_edge_clearance', 0.0),
-                project_from=input_file,
-            )
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _rf_added_gui = _rf_st_gui(
+                    pcb_data,
+                    net_names=net_names,
+                    config=config,
+                    clearance=clearance,
+                    track_width=track_width,
+                    min_track_width=min_track_width,
+                    net_clearances=getattr(config, 'net_clearances', None),
+                    strict_sizes=(min_track_width is not None and min_track_width >= track_width - 1e-6),
+                    board_edge_clearance=getattr(config, 'board_edge_clearance', 0.0),
+                    project_from=input_file,
+                )
             if _rf_added_gui:
                 for _rec in _rf_added_gui:
                     _rs = _rec['segment']
@@ -3605,37 +5848,229 @@ def repair_planes(
         _gui_excl = (
             set(ripped_net_ids) | set(partial_ids)
             | set(inplace_reconnected_ids))
-        _gui_strip_seg_ids = {id(_s) for _s in _strip_segments}
-        _gui_kept_input = [
-            _s for _s in _orig_segments
-            if _s.net_id not in _gui_excl
-            and id(_s) not in _gui_strip_seg_ids
-        ]
+        _gui_kept_input = _filter_kept_input_segments(_orig_segments, _gui_excl, _strip_segments)
         all_new_segments[:], _ = _deduplicate_exact_segments(
             all_new_segments, existing_segments=_gui_kept_input,
             pcb_data=pcb_data, strip_existing_out=_strip_segments)
+        _rj_nar_gui = getattr(config, '_wave86_staged_join_narrowing', None)
+        if _rj_nar_gui:
+            from plane_region_connector import commit_narrowing_events as _rp_commit_nar_g
+            _rp_commit_nar_g(_reconcile_join_narrowing_events(_rj_nar_gui, all_new_segments))
         if progress_callback:
             progress_callback(1, 1, "Plane repair complete")
         return (total_routes, total_regions, all_new_vias, all_new_segments,
                 ripped_net_ids + partial_ids + inplace_reconnected_ids,
                 _strip_segments)
 
+
+    _rp_anchor_invalid = any(
+        isinstance(_z_i, dict) and (
+            str(_z_i.get('reason', '')).startswith(('invalid_config', 'anchor_exception', 'clearance_policy_error', 'routing_keepouts_error', 'keepout_parse_error', 'via_size_lookup_error', 'sizing_rule_resolution_error', 'rule_resolution_error', 'sense_graph_error'))
+            or 'error' in _z_i
+        )
+        for _z_i in ((_rp_local_anch or {}).get('ungradable_zones') or ())
+    )
     if dry_run:
         print("\nDry run - no output file written")
-    elif total_routes > 0 or total_pads_repaired > 0 or ripped_net_ids \
-            or partial_ids or inplace_reconnected_ids:
+    elif _rp_anchor_invalid or not _rp_check_out_siblings(_rp_dst_snap):
+        # Codex P44-H4, P65-L2, P67-H3: use invocation-local `_rp_local_anch`
+        # so concurrent repairs can NEVER erase each other's fatal diagnostics!
+        pcb_data.segments[:] = _orig_segments
+        pcb_data.vias[:] = _orig_vias
+        _preserved_ug = (
+            list((_rp_local_anch or {}).get('ungradable_zones') or ())
+            if _rp_anchor_invalid else []
+        )
+        _set_last_unanchored_zone_anchor({
+            'vias': [],
+            'segments': [],
+            'anchored_zones': [],
+            'unresolved_zones': [],
+            'ungradable_zones': _preserved_ug if _preserved_ug else [{
+                'net': ','.join(str(n) for n in (net_names or ())),
+                'layer': ','.join(str(l) for l in (plane_layers or ())),
+                'reason': 'invalid_config',
+            }],
+        })
+        return (0, 0)
+    elif total_routes > 0 or total_pads_repaired > 0 or all_new_segments or all_new_vias \
+            or ripped_net_ids or partial_ids or inplace_reconnected_ids:
         print(f"\nWriting output to {output_file}...")
         # Strip the ripped signal nets' copper from the output - they are left
         # unrouted for a subsequent route.py pass to reconnect (#141 reverted).
         # Partially-restored nets are stripped too; their kept pieces are in
         # all_new_segments/all_new_vias (replacement).
-        _write_output(input_file, output_file, all_new_segments, all_new_vias, all_debug_lines,
-                      net_id_to_name=kv10_names,
-                      exclude_net_ids=(ripped_net_ids + partial_ids
-                                       + inplace_reconnected_ids),
-                      removed_segments=file_strip_segments,
-                      removed_vias=file_strip_vias,
-                      add_teardrops=add_teardrops)
+        _rp_wo_cstate = {'committed': False}
+        try:
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                _written_pcb_b = _write_output(
+                    input_file, output_file, all_new_segments, all_new_vias, all_debug_lines,
+                    net_id_to_name=kv10_names,
+                    exclude_net_ids=(ripped_net_ids + partial_ids
+                                     + inplace_reconnected_ids),
+                    removed_segments=file_strip_segments,
+                    removed_vias=file_strip_vias,
+                    add_teardrops=add_teardrops,
+                    source_bytes=_rp_src_pcb_bytes,
+                    source_digest=_rp_src_pcb_digest,
+                    dst_pcb_check=((_rp_init_out_phys, _rp_init_dst_pcb_st) if _rp_init_dst_pcb_tracked else None),
+                    alias_check=_rp_alias_check,
+                    orig_mode=_rp_init_dst_pcb_mode,
+                    commit_state=_rp_wo_cstate,
+                    dst_orig_bytes=_rp_init_dst_pcb_bytes,
+                    dst_orig_digest=_rp_init_dst_pcb_digest,
+                )
+            # Codex P71-H8 & P71-M3: surface any preserved backup / displaced paths on success-with-warnings!
+            _wo_pw_now = get_last_publish_cleanup_warnings()
+            if (_rp_wo_cstate.get('preserved_backup') or _rp_wo_cstate.get('displaced_paths')
+                    or _rp_wo_cstate.get('residual_recovery_paths') or _rp_wo_cstate.get('residual_quarantine_dirs')
+                    or _rp_wo_cstate.get('post_commit_unstable') or _rp_wo_cstate.get('resync_required') or _wo_pw_now):
+                _cur_a_wo = dict(get_last_unanchored_zone_anchor() or {})
+                if _rp_wo_cstate.get('preserved_backup'):
+                    _cur_a_wo['preserved_backup'] = _rp_wo_cstate['preserved_backup']
+                if _rp_wo_cstate.get('displaced_paths'):
+                    _cur_a_wo['displaced_paths'] = list(_rp_wo_cstate['displaced_paths'])
+                if _rp_wo_cstate.get('residual_recovery_paths'):
+                    _cur_a_wo['residual_recovery_paths'] = list(_rp_wo_cstate['residual_recovery_paths'])
+                if _rp_wo_cstate.get('residual_quarantine_dirs'):
+                    _cur_a_wo['residual_quarantine_dirs'] = list(_rp_wo_cstate['residual_quarantine_dirs'])
+                if _rp_wo_cstate.get('post_commit_unstable'):
+                    _cur_a_wo['post_commit_unstable'] = _rp_wo_cstate['post_commit_unstable']
+                    _cur_a_wo['resync_required'] = True
+                elif _rp_wo_cstate.get('resync_required'):
+                    _cur_a_wo['resync_required'] = True
+                if _wo_pw_now:
+                    _cur_a_wo['publish_warnings'] = list(dict.fromkeys(list(_cur_a_wo.get('publish_warnings') or ()) + list(_wo_pw_now)))
+                _set_last_unanchored_zone_anchor(_cur_a_wo)
+            # Codex P52-H5 & P53-H4: PCB is now durably committed -- post-commit bookkeeping
+            # MUST NEVER roll back live copper or siblings!
+            _rp_wo_cstate['committed'] = True
+            # Codex P90-H5: record verified write identity in BOTH live AND file mode!
+            if isinstance(_written_pcb_b, bytes) and output_file:
+                _pfs_wo_all = _rp_wo_cstate.get('published_fd_stat')
+                if _pfs_wo_all is not None and len(_pfs_wo_all) >= 2:
+                    repair_planes._last_write_meta = {
+                        'alias_abs': os.path.abspath(output_file),
+                        'dev_ino': (_pfs_wo_all[0], _pfs_wo_all[1]),
+                        'stat_sig': _rp_wo_cstate.get('published_stat_sig') or (tuple(_pfs_wo_all[:5]) if len(_pfs_wo_all) >= 5 else None),
+                        'digest': _rp_hl.sha256(_written_pcb_b).hexdigest(),
+                    }
+            if _live_pcb_passed and isinstance(_written_pcb_b, bytes) and input_file and output_file:
+                try:
+                    _is_inplace_post = (
+                        (_rp_init_out_phys and _rp_init_in_phys and _rp_init_out_phys == _rp_init_in_phys)
+                        or os.path.realpath(output_file) == os.path.realpath(input_file)
+                    )
+                    if _is_inplace_post:
+                        _new_post_dig = _rp_hl.sha256(_written_pcb_b).hexdigest()
+                        pcb_data._wave86_raw_bytes = _written_pcb_b
+                        pcb_data._wave86_raw_digest = _new_post_dig
+                        # Codex P84-M2: keep publication digest/meta synchronized after in-place commit!
+                        if getattr(pcb_data, '_wave86_published_digest', None) is not None:
+                            pcb_data._wave86_published_digest = _new_post_dig
+                            pcb_data._wave86_published_path = _rp_init_out_phys or os.path.realpath(output_file)
+                        # Codex P85-M1: use ALREADY VERIFIED published_fd_stat from commit state
+                        # (NEVER call post-commit os.stat() which could adopt a competing inode or fail open!)
+                        _pm_post = getattr(pcb_data, '_wave86_published_meta', None)
+                        if isinstance(_pm_post, dict):
+                            _pm_post = dict(_pm_post)
+                            _pm_post['digest'] = _new_post_dig
+                            _pm_post['phys'] = _rp_init_out_phys or os.path.realpath(output_file)
+                            _pfs_wo = _rp_wo_cstate.get('published_fd_stat')
+                            if _pfs_wo is not None and len(_pfs_wo) >= 2:
+                                _pm_post['dev_ino'] = (_pfs_wo[0], _pfs_wo[1])
+                                _pm_post['stat_sig'] = _rp_wo_cstate.get('published_stat_sig') or (tuple(_pfs_wo[:5]) if len(_pfs_wo) >= 5 else None)
+                            elif _pm_post.get('dev_ino') is not None:
+                                _pm_post['capture_failed'] = True
+                            pcb_data._wave86_published_meta = _pm_post
+                        _pfs_wo_m = _rp_wo_cstate.get('published_fd_stat')
+                        if _pfs_wo_m is not None and len(_pfs_wo_m) >= 2:
+                            repair_planes._last_write_meta = {
+                                'alias_abs': os.path.abspath(output_file),
+                                'dev_ino': (_pfs_wo_m[0], _pfs_wo_m[1]),
+                                'stat_sig': _rp_wo_cstate.get('published_stat_sig') or (tuple(_pfs_wo_m[:5]) if len(_pfs_wo_m) >= 5 else None),
+                                'digest': _new_post_dig,
+                            }
+                except OSError:
+                    pass
+        except Exception as _pub_err:
+            if (_rp_wo_cstate.get('committed')
+                    and not _rp_wo_cstate.get('post_commit_mismatch')
+                    and not _rp_wo_cstate.get('post_commit_unstable')):
+                raise
+            # Codex P61-M4: on post-commit metadata-only instability (irreversible
+            # disk commit whose payload verified, only mtime/ctime churned), keep
+            # live copper & raw bytes synchronized with disk while STILL failing
+            # closed with `post_commit_unstable` + `resync_required: True`!
+            if _rp_wo_cstate.get('committed') and _rp_wo_cstate.get('post_commit_unstable'):
+                _cb_u = _rp_wo_cstate.get('committed_bytes')
+                if _live_pcb_passed and isinstance(_cb_u, bytes) and input_file and output_file:
+                    try:
+                        _is_inpl_u = (
+                            (_rp_init_out_phys and _rp_init_in_phys and _rp_init_out_phys == _rp_init_in_phys)
+                            or os.path.realpath(output_file) == os.path.realpath(input_file)
+                        )
+                        if _is_inpl_u:
+                            pcb_data._wave86_raw_bytes = _cb_u
+                            pcb_data._wave86_raw_digest = _rp_hl.sha256(_cb_u).hexdigest()
+                    except OSError:
+                        pass
+            else:
+                # Codex P47-M2: UNCONDITIONALLY roll back live copper and invalidate
+                # provisional anchor results on ANY pre-commit publication failure!
+                pcb_data.segments[:] = _orig_segments
+                pcb_data.vias[:] = _orig_vias
+            _rp_err_anch = {
+                'vias': [],
+                'segments': [],
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'net': ','.join(str(n) for n in (net_names or ())),
+                    'layer': ','.join(str(l) for l in (plane_layers or ())),
+                    'reason': 'invalid_config',
+                }],
+                'post_commit_mismatch': _rp_wo_cstate.get('post_commit_mismatch'),
+            }
+            if _rp_wo_cstate.get('post_commit_unstable'):
+                _rp_err_anch['post_commit_unstable'] = _rp_wo_cstate.get('post_commit_unstable')
+                _rp_err_anch['resync_required'] = True
+            if _rp_wo_cstate.get('post_commit_mismatch'):
+                _rp_err_anch['resync_required'] = True
+            if _rp_wo_cstate.get('preserved_backup'):
+                _rp_err_anch['preserved_backup'] = _rp_wo_cstate.get('preserved_backup')
+            if _rp_wo_cstate.get('displaced_paths'):
+                _rp_err_anch['displaced_paths'] = list(_rp_wo_cstate['displaced_paths'])
+            if _rp_wo_cstate.get('residual_recovery_paths'):
+                _rp_err_anch['residual_recovery_paths'] = list(_rp_wo_cstate['residual_recovery_paths'])
+            if _rp_wo_cstate.get('residual_quarantine_dirs'):
+                _rp_err_anch['residual_quarantine_dirs'] = list(_rp_wo_cstate['residual_quarantine_dirs'])
+            if _rp_wo_cstate.get('restored_original'):
+                _rp_err_anch['restored_original'] = True
+            _rp_cw1 = get_last_publish_cleanup_warnings()
+            if _rp_cw1:
+                _rp_err_anch['cleanup_warnings'] = _rp_cw1
+                _rp_err_anch['publish_warnings'] = list(dict.fromkeys(_rp_cw1))
+            _set_last_unanchored_zone_anchor(_rp_err_anch)
+            if (isinstance(_pub_err, (OSError, ValueError))
+                    or (isinstance(_pub_err, RuntimeError) and (
+                        'output sibling' in str(_pub_err)
+                        or 'input pcb changed' in str(_pub_err)
+                        or 'output symlink retargeted' in str(_pub_err)
+                        or 'competing output pcb' in str(_pub_err)
+                        or 'staged pcb ' in str(_pub_err)
+                        or 'destination pcb ' in str(_pub_err)
+                        or 'conditional atomic replacement unavailable' in str(_pub_err)
+                        or 'staged copy ' in str(_pub_err)
+                        or 'post-commit verification remained unstable' in str(_pub_err)
+                        or 'failed to strip ' in str(_pub_err)
+                    ))):
+                return (0, 0)
+            raise
+        _rj_nar_f = getattr(config, '_wave86_staged_join_narrowing', None) or []
+        if _rp_staged_narrowing or _rj_nar_f:
+            from plane_region_connector import commit_narrowing_events as _rp_commit_nar
+            _rp_commit_nar(list(_rp_staged_narrowing) + _reconcile_join_narrowing_events(_rj_nar_f, all_new_segments))
         print(f"Output written to {output_file}")
         print("Note: Open in KiCad and press 'B' to refill zones")
 
@@ -3652,11 +6087,346 @@ def repair_planes(
         verify_written_file_parity(output_file, pcb_data, _ledger_scope,
                                    label=' planes-repair')
     else:
+        # Codex P69-H6: when shipping unchanged input to disk, ensure live
+        # pcb_data matches disk copper (never leave staged/discarded copper in memory)!
+        pcb_data.segments[:] = _orig_segments
+        pcb_data.vias[:] = _orig_vias
         print("\nNo routes added - copying input to output unchanged")
-        with open(input_file, 'r', encoding='utf-8') as f:
-            content = f.read()
-        with open(output_file, 'w', encoding='utf-8') as f:
-            f.write(content)
+        import io as _cp_io
+        import uuid as _cp_uuid
+        _cp_phys_out = _rp_init_out_phys or (os.path.realpath(output_file) if os.path.islink(output_file) else output_file)
+        _cp_phys_in = _rp_init_in_phys or (os.path.realpath(input_file) if (input_file and os.path.islink(input_file)) else input_file)
+        _cp_seeded = []
+        _cp_own = {}
+        _cp_tmp = None
+        _cp_tmp_created = False
+        _cp_commit_state = {'committed': False}
+        _cp_tdir = os.path.dirname(_cp_phys_out) or '.'
+        _cp_tdir_fd = None
+        try:
+            if not _verify_alias_unchanged(_rp_alias_check):
+                raise RuntimeError(f'output symlink retargeted before publication: {output_file}')
+            try:
+                _cp_tdir_fd = os.open(_cp_tdir, os.O_RDONLY)
+            except OSError:
+                _cp_tdir_fd = None
+            with _rp_pin_snap(pcb_data, _rp_dst_snap):
+                if _cp_phys_out and _cp_phys_in and os.path.abspath(_cp_phys_out) != os.path.abspath(_cp_phys_in):
+                    from fix_kicad_drc_settings import seed_project_for_output, track_carried_siblings as _cp_track_sib
+                    with _cp_track_sib() as _cp_own:
+                        _cp_seeded = list(seed_project_for_output(_cp_phys_out, _cp_phys_in) or ())
+                # Codex P48-L1: write raw captured bytes directly to preserve exact CRLF/LF bytes!
+                if _rp_src_pcb_bytes is not None:
+                    _cp_raw = _rp_src_pcb_bytes
+                else:
+                    with open(_cp_phys_in, 'rb') as f:
+                        _cp_raw = f.read()
+                from fix_kicad_drc_settings import _stat_tuple_from_file as _cp_st_file
+                _cp_tmp_dig = _rp_hl.sha256(_cp_raw).hexdigest()
+                _cp_tmp_fd_st = None
+                _cp_tmp = f"{_cp_phys_out}.{os.getpid()}.{_cp_uuid.uuid4().hex}.tmp"
+                with open(_cp_tmp, 'xb') as f:
+                    _cp_tmp_created = True
+                    _cp_tmp_fd_st = _cp_st_file(f, _cp_tmp)
+                    if _cp_tmp_fd_st is None:
+                        _cp_tmp_created = False
+                        _record_publish_warning(
+                            f'WARNING: residual unverified staged file {_cp_tmp} left after descriptor fstat failure'
+                        )
+                        raise OSError(f'unable to capture descriptor ownership for {_cp_tmp}')
+                    import stat as _cp_st_m2
+                    if _rp_init_dst_pcb_mode is not None:
+                        os.fchmod(f.fileno(), _rp_init_dst_pcb_mode)
+                    _cp_pre_mode = _cp_st_m2.S_IMODE(os.fstat(f.fileno()).st_mode)
+                    _cp_nw = f.write(_cp_raw)
+                    if _cp_nw != len(_cp_raw):
+                        raise OSError(f'short write on staged copy {_cp_tmp}')
+                    f.flush()
+                    _cp_post_st = _cp_st_file(f, _cp_tmp)
+                    if _cp_post_st is None or _cp_post_st[:2] != _cp_tmp_fd_st[:2] or _cp_post_st[2] != len(_cp_raw):
+                        raise OSError(f'staged copy descriptor mismatch on {_cp_tmp}')
+                    _cp_fs_fin = os.fstat(f.fileno())
+                    _cp_tmp_t5 = (
+                        _cp_fs_fin.st_dev, _cp_fs_fin.st_ino, _cp_fs_fin.st_size,
+                        _cp_fs_fin.st_mtime_ns, _cp_fs_fin.st_ctime_ns,
+                    )
+                    _cp_tmp_mode = _cp_st_m2.S_IMODE(_cp_fs_fin.st_mode)
+                    if _cp_tmp_mode != _cp_pre_mode or (_rp_init_dst_pcb_mode is not None and _cp_tmp_mode != _rp_init_dst_pcb_mode):
+                        raise OSError(f'staged copy permissions changed during write on {_cp_tmp}')
+                    _cp_tmp_fd_st = _cp_post_st
+                _cp_sib_tgts = []
+                if isinstance(_rp_dst_snap, dict):
+                    _cp_sib_tgts.append((_cp_phys_out, _rp_dst_snap))
+                    _cp_out_abs = os.path.abspath(output_file)
+                    if _cp_out_abs != os.path.abspath(_cp_phys_out):
+                        _cp_sib_tgts.append((_cp_out_abs, _rp_dst_snap))
+                _cp_dst_chk = (
+                    (_rp_init_out_phys, _rp_init_dst_pcb_st, _rp_init_dst_pcb_mode)
+                    if _rp_init_dst_pcb_tracked else None
+                )
+                _cp_stg_chk = (_cp_tmp, _cp_tmp_fd_st, _cp_tmp_dig, _cp_tmp_mode, _cp_tmp_t5)
+                if not _verify_commit_stability(
+                    _cp_phys_in, _rp_src_pcb_digest, _cp_sib_tgts,
+                    dst_pcb_check=_cp_dst_chk, alias_check=_rp_alias_check,
+                    staged_pcb_check=_cp_stg_chk,
+                ):
+                    raise RuntimeError(f'conflicting output sibling or pcb changed before PCB commit: {output_file}')
+                _cp_dst_absent = bool(_cp_dst_chk is not None and _cp_dst_chk[1] is None)
+                _commit_pcb_temp(
+                    _cp_tmp, _cp_phys_out, dst_was_absent=_cp_dst_absent,
+                    tmp_fd_stat=_cp_tmp_fd_st, payload_bytes=_cp_raw,
+                    orig_mode=_rp_init_dst_pcb_mode, commit_state=_cp_commit_state,
+                    dir_fd=_cp_tdir_fd, dst_pcb_check=_cp_dst_chk,
+                    staged_expected_t5=_cp_tmp_t5, staged_expected_mode=_cp_tmp_mode,
+                    dst_orig_bytes=_rp_init_dst_pcb_bytes,
+                    dst_orig_digest=_rp_init_dst_pcb_digest,
+                    defer_backup_cleanup=True,
+                )
+                _cp_bak_def = _cp_commit_state.get('_backup_info')
+                try:
+                    _cp_commit_state['committed'] = True
+                    _cp_commit_state['committed_bytes'] = _cp_raw
+                    _cp_tmp_created = False
+                    # Codex P55-H3, P56-H1, P56-H2, P60-M1, P61-M4, P70-H7: jointly re-verify
+                    # published PCB + output alias + pinned rule siblings BEFORE authorizing
+                    # backup deletion!
+                    _cp_pub_st = _cp_commit_state.get('published_fd_stat') or _cp_tmp_fd_st
+                    _cp_exp_mode = _cp_commit_state.get('published_mode')
+                    if _cp_exp_mode is None:
+                        _cp_exp_mode = _rp_init_dst_pcb_mode if _rp_init_dst_pcb_mode is not None else _cp_tmp_mode
+                    _cp_sib_modes = dict(getattr(_cp_own, 'written_modes', None) or {}) if _cp_seeded else None
+                    _cp_pj_obs = {}
+                    try:
+                        try:
+                            _cp_pc_st, _cp_pc_msg = _verify_post_commit_joint(
+                                _cp_phys_out, _cp_pub_st, _cp_raw, _cp_sib_tgts,
+                                alias_check=_rp_alias_check, expected_mode=_cp_exp_mode,
+                                sibling_expected_modes=_cp_sib_modes,
+                                observed_out=_cp_pj_obs,
+                            )
+                        except TypeError:
+                            _cp_pj_obs = {}
+                            _cp_pc_st, _cp_pc_msg = _verify_post_commit_joint(
+                                _cp_phys_out, _cp_pub_st, _cp_raw, _cp_sib_tgts,
+                                alias_check=_rp_alias_check, expected_mode=_cp_exp_mode,
+                                sibling_expected_modes=_cp_sib_modes,
+                            )
+                    except Exception as _pj_exc_cp:
+                        _cp_pc_st = 'unstable'
+                        _cp_pc_msg = f'post-commit joint verification error ({type(_pj_exc_cp).__name__}: {_pj_exc_cp})'
+                    if _cp_pc_st == 'uncertain':
+                        # Codex P71-H8 & P73-M2: uncertain joint verification MUST preserve & expose verified backup (or clear stale)!
+                        if isinstance(_cp_bak_def, dict):
+                            _cp_bak_def['preserve'] = True
+                            _cp_bak_def['authorized_delete'] = False
+                            _vbp_cp = _select_verified_backup_path(_cp_bak_def)
+                            if _vbp_cp:
+                                _cp_commit_state['preserved_backup'] = _vbp_cp
+                            else:
+                                _cp_commit_state.pop('preserved_backup', None)
+                        _record_publish_warning(f'WARNING: post-commit joint verification uncertain for {output_file}: {_cp_pc_msg}; backup preserved')
+                    elif _cp_pc_st == 'ok':
+                        # Codex P71-M3 & P93-M1: confirmed 'ok' joint verification reconciles transient
+                        # flags AND refreshes published_stat_sig with the final post-cleanup 5-tuple!
+                        if isinstance(_cp_pj_obs.get('t5'), tuple) and len(_cp_pj_obs['t5']) == 5:
+                            _cp_commit_state['published_stat_sig'] = _cp_pj_obs['t5']
+                        if isinstance(_cp_bak_def, dict):
+                            _cp_bak_def['preserve'] = False
+                            _cp_bak_def['authorized_delete'] = True
+                        _cp_commit_state.pop('preserved_backup', None)
+                    elif _cp_pc_st == 'unstable':
+                        if isinstance(_cp_bak_def, dict):
+                            _cp_bak_def['preserve'] = True
+                            _cp_bak_def['authorized_delete'] = False
+                            _vbp_cp = _select_verified_backup_path(_cp_bak_def)
+                            if _vbp_cp:
+                                _cp_commit_state['preserved_backup'] = _vbp_cp
+                            else:
+                                _cp_commit_state.pop('preserved_backup', None)
+                        _record_publish_warning(f'WARNING: post-commit joint verification unstable for {output_file}: {_cp_pc_msg}; backup preserved')
+                        _cp_commit_state['post_commit_unstable'] = _cp_pc_msg or f'output metadata remained unstable during PCB commit: {output_file}'
+                        raise RuntimeError(
+                            f'output post-commit verification remained unstable: {output_file} ({_cp_pc_msg})'
+                        )
+                    elif _cp_pc_st in ('mismatch', 'missing'):
+                        if isinstance(_cp_bak_def, dict):
+                            _cp_bak_def['preserve'] = True
+                            _cp_bak_def['authorized_delete'] = False
+                            _vbp_cp = _select_verified_backup_path(_cp_bak_def)
+                            if _vbp_cp:
+                                _cp_commit_state['preserved_backup'] = _vbp_cp
+                            else:
+                                _cp_commit_state.pop('preserved_backup', None)
+                        _cp_commit_state['post_commit_mismatch'] = _cp_pc_msg or f'output divergence during PCB commit: {output_file}'
+                        raise RuntimeError(
+                            f'output symlink retargeted or output sibling changed during PCB commit: {output_file} ({_cp_pc_msg})'
+                        )
+                finally:
+                    _cleanup_backup_strict(_cp_bak_def, dir_fd=_cp_tdir_fd, commit_state=_cp_commit_state)
+                _cp_pw_now = get_last_publish_cleanup_warnings()
+                if (_cp_commit_state.get('preserved_backup') or _cp_commit_state.get('displaced_paths')
+                        or _cp_commit_state.get('residual_recovery_paths') or _cp_commit_state.get('residual_quarantine_dirs')
+                        or _cp_commit_state.get('post_commit_unstable') or _cp_commit_state.get('resync_required') or _cp_pw_now):
+                    _cur_a_cp = dict(get_last_unanchored_zone_anchor() or {})
+                    if _cp_commit_state.get('preserved_backup'):
+                        _cur_a_cp['preserved_backup'] = _cp_commit_state['preserved_backup']
+                    if _cp_commit_state.get('displaced_paths'):
+                        _cur_a_cp['displaced_paths'] = list(_cp_commit_state['displaced_paths'])
+                    if _cp_commit_state.get('residual_recovery_paths'):
+                        _cur_a_cp['residual_recovery_paths'] = list(_cp_commit_state['residual_recovery_paths'])
+                    if _cp_commit_state.get('residual_quarantine_dirs'):
+                        _cur_a_cp['residual_quarantine_dirs'] = list(_cp_commit_state['residual_quarantine_dirs'])
+                    if _cp_commit_state.get('post_commit_unstable'):
+                        _cur_a_cp['post_commit_unstable'] = _cp_commit_state['post_commit_unstable']
+                        _cur_a_cp['resync_required'] = True
+                    elif _cp_commit_state.get('resync_required'):
+                        _cur_a_cp['resync_required'] = True
+                    if _cp_pw_now:
+                        _cur_a_cp['publish_warnings'] = list(dict.fromkeys(list(_cur_a_cp.get('publish_warnings') or ()) + list(_cp_pw_now)))
+                    _set_last_unanchored_zone_anchor(_cur_a_cp)
+                # Codex P90-H5: record verified passthrough write identity in BOTH live AND file mode!
+                if isinstance(_cp_raw, bytes) and output_file:
+                    _pfs_cp_all = _cp_commit_state.get('published_fd_stat') or locals().get('_cp_tmp_fd_st')
+                    if _pfs_cp_all is not None and len(_pfs_cp_all) >= 2:
+                        repair_planes._last_write_meta = {
+                            'alias_abs': os.path.abspath(output_file),
+                            'dev_ino': (_pfs_cp_all[0], _pfs_cp_all[1]),
+                            'stat_sig': _cp_commit_state.get('published_stat_sig') or (tuple(_pfs_cp_all[:5]) if len(_pfs_cp_all) >= 5 else None),
+                            'digest': _rp_hl.sha256(_cp_raw).hexdigest(),
+                        }
+                if _live_pcb_passed and input_file and output_file:
+                    try:
+                        _cp_inpl = (
+                            (_rp_init_out_phys and _rp_init_in_phys and _rp_init_out_phys == _rp_init_in_phys)
+                            or os.path.realpath(output_file) == os.path.realpath(input_file)
+                        )
+                        if _cp_inpl:
+                            _new_cp_dig = _rp_hl.sha256(_cp_raw).hexdigest()
+                            pcb_data._wave86_raw_bytes = _cp_raw
+                            pcb_data._wave86_raw_digest = _new_cp_dig
+                            if getattr(pcb_data, '_wave86_published_digest', None) is not None:
+                                pcb_data._wave86_published_digest = _new_cp_dig
+                                pcb_data._wave86_published_path = _rp_init_out_phys or os.path.realpath(output_file)
+                            _pm_cp = getattr(pcb_data, '_wave86_published_meta', None)
+                            if isinstance(_pm_cp, dict):
+                                _pm_cp = dict(_pm_cp)
+                                _pm_cp['digest'] = _new_cp_dig
+                                _pm_cp['phys'] = _rp_init_out_phys or os.path.realpath(output_file)
+                                _pfs_cp = _cp_commit_state.get('published_fd_stat') or locals().get('_cp_tmp_fd_st')
+                                if _pfs_cp is not None and len(_pfs_cp) >= 2:
+                                    _pm_cp['dev_ino'] = (_pfs_cp[0], _pfs_cp[1])
+                                    _pm_cp['stat_sig'] = _cp_commit_state.get('published_stat_sig') or (tuple(_pfs_cp[:5]) if len(_pfs_cp) >= 5 else None)
+                                elif _pm_cp.get('dev_ino') is not None:
+                                    _pm_cp['capture_failed'] = True
+                                pcb_data._wave86_published_meta = _pm_cp
+                            _pfs_cp_m = _cp_commit_state.get('published_fd_stat') or locals().get('_cp_tmp_fd_st')
+                            if _pfs_cp_m is not None and len(_pfs_cp_m) >= 2:
+                                repair_planes._last_write_meta = {
+                                    'alias_abs': os.path.abspath(output_file),
+                                    'dev_ino': (_pfs_cp_m[0], _pfs_cp_m[1]),
+                                    'stat_sig': _cp_commit_state.get('published_stat_sig') or (tuple(_pfs_cp_m[:5]) if len(_pfs_cp_m) >= 5 else None),
+                                    'digest': _new_cp_dig,
+                                }
+                    except OSError:
+                        pass
+        except Exception as _pub_err:
+            if (_cp_commit_state.get('committed')
+                    and not _cp_commit_state.get('post_commit_mismatch')
+                    and not _cp_commit_state.get('post_commit_unstable')):
+                raise
+            if not _cp_commit_state.get('committed'):
+                if _cp_tmp_created and _cp_tmp:
+                    from fix_kicad_drc_settings import _unlink_if_owned as _cp_unlink_e
+                    _cp_uok = True
+                    if _cp_tdir_fd is not None:
+                        _cp_uok = _cp_unlink_e(os.path.basename(_cp_tmp), locals().get('_cp_tmp_fd_st'), dir_fd=_cp_tdir_fd)
+                    # Codex P54-M3: also check current pathname in case dir was replaced before staging!
+                    _cp_uok2 = _cp_unlink_e(_cp_tmp, locals().get('_cp_tmp_fd_st'))
+                    if not (_cp_uok and _cp_uok2):
+                        _record_publish_warning(f'WARNING: failed to remove staged copy {_cp_tmp} during abort')
+            if not _cp_commit_state.get('committed') or _cp_commit_state.get('restored_original'):
+                if _cp_tdir_fd is not None:
+                    _rollback_seeded_siblings(_cp_seeded, _rp_dst_snap, ownership=_cp_own, dir_fd=_cp_tdir_fd)
+                    _cp_dir_changed = False
+                    try:
+                        _s_fd = os.fstat(_cp_tdir_fd)
+                        _s_cur = os.stat(_cp_tdir)
+                        _cp_dir_changed = (_s_fd.st_dev, _s_fd.st_ino) != (_s_cur.st_dev, _s_cur.st_ino)
+                    except OSError:
+                        _cp_dir_changed = True
+                    if _cp_dir_changed:
+                        _rollback_seeded_siblings(_cp_seeded, _rp_dst_snap, ownership=_cp_own, dir_fd=None)
+                else:
+                    _rollback_seeded_siblings(_cp_seeded, _rp_dst_snap, ownership=_cp_own, dir_fd=None)
+            if _cp_commit_state.get('committed') and _cp_commit_state.get('post_commit_unstable'):
+                _cb_cpu = _cp_commit_state.get('committed_bytes')
+                if _live_pcb_passed and isinstance(_cb_cpu, bytes) and input_file and output_file:
+                    try:
+                        _cp_inpl_u = (
+                            (_rp_init_out_phys and _rp_init_in_phys and _rp_init_out_phys == _rp_init_in_phys)
+                            or os.path.realpath(output_file) == os.path.realpath(input_file)
+                        )
+                        if _cp_inpl_u:
+                            pcb_data._wave86_raw_bytes = _cb_cpu
+                            pcb_data._wave86_raw_digest = _rp_hl.sha256(_cb_cpu).hexdigest()
+                    except OSError:
+                        pass
+            else:
+                pcb_data.segments[:] = _orig_segments
+                pcb_data.vias[:] = _orig_vias
+            _cp_err_anch = {
+                'vias': [],
+                'segments': [],
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'net': ','.join(str(n) for n in (net_names or ())),
+                    'layer': ','.join(str(l) for l in (plane_layers or ())),
+                    'reason': 'invalid_config',
+                }],
+                'post_commit_mismatch': _cp_commit_state.get('post_commit_mismatch'),
+            }
+            if _cp_commit_state.get('post_commit_unstable'):
+                _cp_err_anch['post_commit_unstable'] = _cp_commit_state.get('post_commit_unstable')
+                _cp_err_anch['resync_required'] = True
+            if _cp_commit_state.get('post_commit_mismatch'):
+                _cp_err_anch['resync_required'] = True
+            if _cp_commit_state.get('preserved_backup'):
+                _cp_err_anch['preserved_backup'] = _cp_commit_state.get('preserved_backup')
+            if _cp_commit_state.get('displaced_paths'):
+                _cp_err_anch['displaced_paths'] = list(_cp_commit_state['displaced_paths'])
+            if _cp_commit_state.get('residual_recovery_paths'):
+                _cp_err_anch['residual_recovery_paths'] = list(_cp_commit_state['residual_recovery_paths'])
+            if _cp_commit_state.get('residual_quarantine_dirs'):
+                _cp_err_anch['residual_quarantine_dirs'] = list(_cp_commit_state['residual_quarantine_dirs'])
+            if _cp_commit_state.get('restored_original'):
+                _cp_err_anch['restored_original'] = True
+            _cp_cw2 = get_last_publish_cleanup_warnings()
+            if _cp_cw2:
+                _cp_err_anch['cleanup_warnings'] = _cp_cw2
+                _cp_err_anch['publish_warnings'] = list(dict.fromkeys(_cp_cw2))
+            _set_last_unanchored_zone_anchor(_cp_err_anch)
+            if (isinstance(_pub_err, (OSError, ValueError))
+                    or (isinstance(_pub_err, RuntimeError) and (
+                        'output sibling' in str(_pub_err)
+                        or 'input pcb changed' in str(_pub_err)
+                        or 'output symlink retargeted' in str(_pub_err)
+                        or 'competing output pcb' in str(_pub_err)
+                        or 'staged pcb ' in str(_pub_err)
+                        or 'destination pcb ' in str(_pub_err)
+                        or 'conditional atomic replacement unavailable' in str(_pub_err)
+                        or 'staged copy ' in str(_pub_err)
+                        or 'post-commit verification remained unstable' in str(_pub_err)
+                        or 'failed to strip ' in str(_pub_err)
+                    ))):
+                return (0, 0)
+            raise
+        finally:
+            if _cp_tdir_fd is not None:
+                try:
+                    os.close(_cp_tdir_fd)
+                except OSError:
+                    pass
 
     if progress_callback:
         progress_callback(1, 1, "Plane repair complete")
@@ -3821,11 +6591,2789 @@ def _deduplicate_exact_segments(segments: List[Dict], existing_segments: List = 
     return kept, dropped
 
 
+def _verify_alias_unchanged(alias_check) -> bool:
+    """Verify that an output pathname's symlink status, resolved physical
+    destination, alias parent directory identity, AND physical target directory
+    identity have NOT changed since invocation entry (Codex P49-H5, P50-H3,
+    P50-M4, P51-H5)."""
+    if alias_check is None:
+        return True
+    if len(alias_check) >= 8:
+        (_out_abs, _init_islink, _init_phys, _init_ltarget,
+         _init_par_phys, _init_par_id, _init_tpar_phys, _init_tpar_id) = alias_check[:8]
+    elif len(alias_check) >= 6:
+        _out_abs, _init_islink, _init_phys, _init_ltarget, _init_par_phys, _init_par_id = alias_check[:6]
+        _init_tpar_phys, _init_tpar_id = '', None
+    else:
+        _out_abs, _init_islink, _init_phys, _init_ltarget = alias_check[:4]
+        _init_par_phys, _init_par_id = '', None
+        _init_tpar_phys, _init_tpar_id = '', None
+    try:
+        _cur_islink = os.path.islink(_out_abs)
+        if _cur_islink != _init_islink:
+            return False
+        if _cur_islink and _init_ltarget is not None and os.readlink(_out_abs) != _init_ltarget:
+            return False
+        _cur_phys = os.path.realpath(_out_abs)
+        if _cur_phys != _init_phys:
+            return False
+        if _init_par_phys:
+            _cur_par_phys = os.path.realpath(os.path.dirname(_out_abs) or '.')
+            if _cur_par_phys != _init_par_phys:
+                return False
+            if _init_par_id is not None:
+                _stp = os.stat(_cur_par_phys)
+                if (_stp.st_dev, _stp.st_ino) != _init_par_id:
+                    return False
+        if _init_tpar_phys:
+            _cur_tpar_phys = os.path.realpath(os.path.dirname(_cur_phys) or '.')
+            if _cur_tpar_phys != _init_tpar_phys:
+                return False
+            if _init_tpar_id is not None:
+                _sttp = os.stat(_cur_tpar_phys)
+                if (_sttp.st_dev, _sttp.st_ino) != _init_tpar_id:
+                    return False
+    except OSError:
+        return False
+    return True
+
+
+def _cleanup_owned_temp(tmp_pcb: str, tmp_fd_stat, dir_fd: Optional[int] = None) -> Optional[str]:
+    """Retry ownership-verified removal of a staged temp file (via both pinned
+    directory FD and pathname so a post-publication directory rename cannot
+    strand the staged temp file); record and report any persistent failure
+    without ever raising (Codex P50-H4, P50-L1, P51-H4, P60-M4)."""
+    try:
+        from fix_kicad_drc_settings import _unlink_if_owned as _rp_unlink_owned
+        _tmp_base = os.path.basename(tmp_pcb) if tmp_pcb else ''
+        for _attempt in range(2):
+            _ok_d = True
+            if dir_fd is not None and _tmp_base:
+                _ok_d = _rp_unlink_owned(_tmp_base, tmp_fd_stat, dir_fd=dir_fd)
+            _ok_p = _rp_unlink_owned(tmp_pcb, tmp_fd_stat)
+            if _ok_d and _ok_p:
+                return None
+    except Exception:
+        pass
+    _msg = f'WARNING: failed to remove staged temp file {tmp_pcb} after publication'
+    # Codex P51-H4: record warnings FIRST and never let stdout errors (e.g. BrokenPipeError)
+    # escape after the PCB has already been committed!
+    _tls_w_list = getattr(_LAST_WARN_TLS, 'value', None)
+    if not isinstance(_tls_w_list, list):
+        _tls_w_list = []
+        _LAST_WARN_TLS.value = _tls_w_list
+    _tls_w_list.append(_msg)
+    LAST_PUBLISH_CLEANUP_WARNINGS.append(_msg)
+    _tls_a_cw = getattr(_LAST_ANCH_TLS, 'value', None)
+    if isinstance(_tls_a_cw, dict):
+        _tls_a_cw.setdefault('cleanup_warnings', []).append(_msg)
+    try:
+        print(_msg)
+    except Exception:
+        pass
+    return _msg
+
+
+def _record_publish_warning(msg: str) -> None:
+    """Record a non-throwing publish/cleanup warning on LAST_PUBLISH_CLEANUP_WARNINGS
+    and LAST_UNANCHORED_ZONE_ANCHOR['cleanup_warnings'] (Codex P53-H4, P53-M4)."""
+    _tls_w_list = getattr(_LAST_WARN_TLS, 'value', None)
+    if not isinstance(_tls_w_list, list):
+        _tls_w_list = []
+        _LAST_WARN_TLS.value = _tls_w_list
+    _tls_w_list.append(msg)
+    LAST_PUBLISH_CLEANUP_WARNINGS.append(msg)
+    _tls_a_pw = getattr(_LAST_ANCH_TLS, 'value', None)
+    if isinstance(_tls_a_pw, dict):
+        _tls_a_pw.setdefault('cleanup_warnings', []).append(msg)
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _verify_published_pcb(
+    phys_out: str, expected_fd_stat, expected_bytes: Optional[bytes],
+    expected_mode=None, observed_out: Optional[dict] = None,
+) -> Tuple[str, Optional[str]]:
+    """Verify that ``phys_out`` is a regular file matching ``expected_fd_stat[:2]``,
+    expected permissions, stable metadata across lstat/fstat, AND exact SHA-256
+    payload match (Codex P52-H6, P53-H4, P53-H5, P66-H4, P73-H4)."""
+    from fix_kicad_drc_settings import _verify_published_file_strict as _vp_strict
+    if not isinstance(expected_bytes, bytes):
+        return ('mismatch', 'missing expected payload bytes')
+    return _vp_strict(
+        phys_out, expected_fd_stat, expected_bytes,
+        expected_mode=expected_mode, observed_out=observed_out,
+    )
+
+
+def _reconcile_join_narrowing_events(events, surviving_segments) -> list:
+    """Reconcile staged region-join narrowing events against the final surviving
+    (deduplicated) emitted segment list so ledger counts ALWAYS match delivered
+    copper (Codex P70-M4)."""
+    if not events:
+        return []
+    _surv_counts = {}
+    for _s in (surviving_segments or ()):
+        if isinstance(_s, dict):
+            _nid = int(_s.get('net_id') or 0)
+            _lyr = str(_s.get('layer') or '')
+            _st = _s.get('start') or (0.0, 0.0)
+            _en = _s.get('end') or (0.0, 0.0)
+            _w = round(float(_s.get('width', 0.0) or 0.0), 6)
+        else:
+            _nid = int(getattr(_s, 'net_id', 0) or 0)
+            _lyr = str(getattr(_s, 'layer', '') or '')
+            _st = (getattr(_s, 'start_x', 0.0), getattr(_s, 'start_y', 0.0))
+            _en = (getattr(_s, 'end_x', 0.0), getattr(_s, 'end_y', 0.0))
+            _w = round(float(getattr(_s, 'width', 0.0) or 0.0), 6)
+        _p0 = (round(float(_st[0]), 6), round(float(_st[1]), 6))
+        _p1 = (round(float(_en[0]), 6), round(float(_en[1]), 6))
+        _k = (_nid, _lyr, min(_p0, _p1), max(_p0, _p1), _w)
+        _surv_counts[_k] = _surv_counts.get(_k, 0) + 1
+    _out = []
+    for _ev in events:
+        if not isinstance(_ev, dict):
+            continue
+        _sks = _ev.get('seg_keys')
+        if isinstance(_sks, list):
+            _cnt = 0
+            for _sk in _sks:
+                _rem = _surv_counts.get(_sk, 0)
+                if _rem > 0:
+                    _surv_counts[_sk] = _rem - 1
+                    _cnt += 1
+            if _cnt <= 0:
+                continue
+            _clean = {k: v for k, v in _ev.items() if k != 'seg_keys'}
+            _clean['count'] = _cnt
+            _out.append(_clean)
+        else:
+            _out.append(dict(_ev))
+    return _out
+
+
+from contextlib import contextmanager as _rp_ctxmgr
+
+
+@_rp_ctxmgr
+def _acquire_commit_lock(phys_out: str, dir_fd: Optional[int] = None):
+    """Acquire process-local per-path RLock + best-effort advisory flock on
+    ``dir_fd`` (when on real unpatched POSIX) to serialize CopperRoute commits
+    targeting ``phys_out`` without creating extra files (Codex P70-H9)."""
+    _key = os.path.abspath(phys_out) if phys_out else ''
+    with _COMMIT_LOCKS_GUARD:
+        _rl = _COMMIT_PATH_LOCKS.get(_key)
+        if _rl is None:
+            _rl = _rp_anch_thr.RLock()
+            _COMMIT_PATH_LOCKS[_key] = _rl
+    _rl.acquire()
+    _flocked = False
+    try:
+        if dir_fd is not None and os.replace is _ORIG_OS_REPLACE:
+            try:
+                import fcntl as _rp_fcntl
+                _rp_fcntl.flock(dir_fd, _rp_fcntl.LOCK_EX)
+                _flocked = True
+            except (ImportError, OSError, ValueError):
+                _flocked = False
+        yield
+    finally:
+        if _flocked and dir_fd is not None:
+            try:
+                import fcntl as _rp_fcntl
+                _rp_fcntl.flock(dir_fd, _rp_fcntl.LOCK_UN)
+            except (ImportError, OSError, ValueError):
+                pass
+        _rl.release()
+
+
+_EXCHANGE_FN_CACHE = None
+
+
+def _exchange_paths(path_a: str, path_b: str) -> bool:
+    """Atomically exchange two existing same-directory paths using the kernel
+    atomic-swap syscall (macOS ``renameatx_np(..., RENAME_SWAP)`` / Linux
+    ``renameat2(..., RENAME_EXCHANGE)``) (Codex P70-H5, P70-H9, P71-H7).
+
+    Returns ``True`` if the atomic swap succeeded, ``False`` if kernel exchange
+    is unavailable on the platform/filesystem (ENOTSUP/ENOSYS/EINVAL/EXDEV), and
+    raises ``OSError`` for concrete failures such as ``ENOENT`` or ``EIO``."""
+    global _EXCHANGE_FN_CACHE
+    import ctypes as _ct
+    import ctypes.util as _ctu
+    import errno as _ee
+    import platform as _plat
+    import sys as _sys_ex
+    if _EXCHANGE_FN_CACHE is None:
+        _fn = None
+        try:
+            _libc_name = _ctu.find_library('c')
+            if _libc_name:
+                _libc = _ct.CDLL(_libc_name, use_errno=True)
+                if _sys_ex.platform == 'darwin' and hasattr(_libc, 'renameatx_np'):
+                    _rnp = _libc.renameatx_np
+                    _rnp.argtypes = [_ct.c_int, _ct.c_char_p, _ct.c_int, _ct.c_char_p, _ct.c_uint]
+                    _rnp.restype = _ct.c_int
+                    _fn = ('darwin', _rnp)
+                elif _sys_ex.platform.startswith('linux') and hasattr(_libc, 'syscall'):
+                    _mach = _plat.machine().lower()
+                    _sysno = 316 if _mach in ('x86_64', 'amd64') else (276 if _mach in ('aarch64', 'arm64') else None)
+                    if _sysno is not None:
+                        _sc = _libc.syscall
+                        _sc.argtypes = [_ct.c_long, _ct.c_int, _ct.c_char_p, _ct.c_int, _ct.c_char_p, _ct.c_uint]
+                        _sc.restype = _ct.c_long
+                        _fn = ('linux', _sc, _sysno)
+        except Exception:
+            _fn = None
+        _EXCHANGE_FN_CACHE = _fn if _fn is not None else False
+    if not _EXCHANGE_FN_CACHE:
+        return False
+    _ba = os.fsencode(path_a)
+    _bb = os.fsencode(path_b)
+    if _EXCHANGE_FN_CACHE[0] == 'darwin':
+        _rc = _EXCHANGE_FN_CACHE[1](-2, _ba, -2, _bb, 0x00000002)
+    else:
+        _rc = _EXCHANGE_FN_CACHE[1](_EXCHANGE_FN_CACHE[2], -100, _ba, -100, _bb, 2)
+    if _rc == 0:
+        return True
+    _err = _ct.get_errno()
+    if _err in (
+        _ee.ENOTSUP, _ee.ENOSYS, _ee.EINVAL, _ee.EXDEV,
+        getattr(_ee, 'EOPNOTSUPP', _ee.ENOTSUP),
+    ):
+        return False
+    raise OSError(_err, os.strerror(_err), path_a, None, path_b)
+
+
+def _atomic_replace_verified(
+    tmp_pcb: str,
+    phys_out: str,
+    *,
+    tmp_fd_stat,
+    staged_expected_t5=None,
+    staged_expected_mode: Optional[int] = None,
+    dst_t5_exp=None,
+    dst_expected_ctime: Optional[int] = None,
+    orig_mode: Optional[int] = None,
+    dst_orig_digest: Optional[str] = None,
+    bak: Optional[dict] = None,
+    commit_state: Optional[dict] = None,
+    dir_fd: Optional[int] = None,
+) -> None:
+    """Coordinated, conditional atomic replacement of existing ``phys_out`` with
+    ``tmp_pcb`` (Codex P65-H2, P67-H6, P70-H7, P70-H9, P71-H5, P71-H7, P71-M2, P71-M3).
+
+    - Serializes cooperating writers via ``_acquire_commit_lock(phys_out)``.
+    - Revalidates staged temp PCB and destination PCB immediately before swap.
+    - Marks ``bak['authorized_delete'] = False`` BEFORE crossing the exchange
+      boundary; preserves ``bak`` on ENOENT or any unverified destination state
+      (P71-M2).
+    - Requires kernel atomic exchange (``_exchange_paths``) whenever replacing
+      an existing destination (P71-H7: fails closed if conditional exchange is
+      unavailable; never falls back to blind ``os.replace``).
+    - Verifies displaced destination now at ``tmp_pcb`` matches ``(dst_t5_exp,
+      orig_mode, dst_orig_digest)``. If displaced verification fails, NEVER
+      performs an unproven blind swap-back onto ``phys_out`` (preventing
+      installation of a substituted ``FOREIGN`` file or stranding ``NEWER``,
+      P71-H5): preserves BOTH ``tmp_pcb`` (reported in ``displaced_paths``) and
+      ``bak['path']`` (reported in ``preserved_backup``), marks
+      ``post_commit_mismatch``, and fails closed!"""
+    import hashlib as _ahl
+    import stat as _astat
+    from fix_kicad_drc_settings import _unlink_if_owned as _a_unlink_owned
+
+    def _preserve_bak_unless_dst_intact():
+        if not isinstance(bak, dict):
+            return
+        _dst_still_orig = False
+        if dst_t5_exp is not None:
+            try:
+                _chk = os.lstat(phys_out)
+                _dst_still_orig = (
+                    _astat.S_ISREG(_chk.st_mode)
+                    and (_chk.st_dev, _chk.st_ino, _chk.st_size, _chk.st_mtime_ns) == dst_t5_exp[:4]
+                    and (orig_mode is None or _astat.S_IMODE(_chk.st_mode) == orig_mode)
+                )
+            except OSError:
+                _dst_still_orig = False
+        if _dst_still_orig:
+            bak['authorized_delete'] = True
+        else:
+            bak['preserve'] = True
+            bak['authorized_delete'] = False
+            if isinstance(commit_state, dict):
+                _vbp_p = _select_verified_backup_path(bak)
+                if _vbp_p:
+                    commit_state['preserved_backup'] = _vbp_p
+                else:
+                    commit_state.pop('preserved_backup', None)
+
+    with _acquire_commit_lock(phys_out, dir_fd=dir_fd):
+        if staged_expected_t5 is not None or staged_expected_mode is not None:
+            try:
+                _s_st = os.lstat(tmp_pcb)
+            except OSError as _se_s:
+                raise RuntimeError(f'staged pcb missing before commit: {tmp_pcb}') from _se_s
+            _s_t5 = (_s_st.st_dev, _s_st.st_ino, _s_st.st_size, _s_st.st_mtime_ns, _s_st.st_ctime_ns)
+            if (not _astat.S_ISREG(_s_st.st_mode)
+                    or (staged_expected_t5 is not None and _s_t5 != staged_expected_t5)
+                    or (staged_expected_mode is not None and _astat.S_IMODE(_s_st.st_mode) != staged_expected_mode)):
+                raise RuntimeError(f'staged pcb mode, content, or stat changed before commit: {tmp_pcb}')
+        if dst_t5_exp is not None:
+            try:
+                _d_st = os.lstat(phys_out)
+            except OSError as _se_d:
+                _preserve_bak_unless_dst_intact()
+                raise RuntimeError(f'destination pcb missing before replace: {phys_out}') from _se_d
+            _d_t5 = (_d_st.st_dev, _d_st.st_ino, _d_st.st_size, _d_st.st_mtime_ns, _d_st.st_ctime_ns)
+            _exp_ct = dst_expected_ctime if dst_expected_ctime is not None else dst_t5_exp[4]
+            if (not _astat.S_ISREG(_d_st.st_mode)
+                    or _d_t5[:4] != dst_t5_exp[:4]
+                    or _d_t5[4] != _exp_ct
+                    or (orig_mode is not None and _astat.S_IMODE(_d_st.st_mode) != orig_mode)):
+                raise RuntimeError(f'destination pcb mode, content, or stat changed before commit: {phys_out}')
+        if isinstance(bak, dict):
+            bak['authorized_delete'] = False
+        if dst_t5_exp is None:
+            os.replace(tmp_pcb, phys_out)
+            return
+        try:
+            _swapped = _exchange_paths(tmp_pcb, phys_out)
+        except OSError as _xe:
+            # Codex P71-M2: preserve backup unless phys_out is positively verified intact!
+            _preserve_bak_unless_dst_intact()
+            raise RuntimeError(f'destination pcb missing or changed during atomic swap: {phys_out} ({_xe})') from _xe
+        if not _swapped:
+            # Codex P71-H7: NEVER fall back to blind os.replace when conditional exchange is unavailable!
+            _preserve_bak_unless_dst_intact()
+            raise RuntimeError(f'conditional atomic replacement unavailable on target filesystem: {phys_out}')
+
+        # Verify displaced destination (now sitting safely at tmp_pcb)
+        _disp_ok = False
+        _dfd = None
+        try:
+            _dfd = os.open(tmp_pcb, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            _dfs1 = os.fstat(_dfd)
+            _df_owner_ok = (
+                _astat.S_ISREG(_dfs1.st_mode)
+                and (_dfs1.st_dev, _dfs1.st_ino, _dfs1.st_size, _dfs1.st_mtime_ns) == dst_t5_exp[:4]
+                and (orig_mode is None or _astat.S_IMODE(_dfs1.st_mode) == orig_mode)
+            )
+            if _df_owner_ok:
+                with os.fdopen(_dfd, 'rb') as _dfh:
+                    _dfd = None
+                    _dbytes = _dfh.read()
+                    _dfs2 = os.fstat(_dfh.fileno())
+                _disp_ok = (
+                    (_dfs2.st_dev, _dfs2.st_ino, _dfs2.st_size, _dfs2.st_mtime_ns, _dfs2.st_ctime_ns)
+                    == (_dfs1.st_dev, _dfs1.st_ino, _dfs1.st_size, _dfs1.st_mtime_ns, _dfs1.st_ctime_ns)
+                    and (not dst_orig_digest or _ahl.sha256(_dbytes).hexdigest() == dst_orig_digest)
+                )
+            else:
+                os.close(_dfd)
+                _dfd = None
+        except OSError:
+            if _dfd is not None:
+                try:
+                    os.close(_dfd)
+                except OSError:
+                    pass
+            _disp_ok = False
+        if not _disp_ok:
+            # Codex P71-H5 & P71-M3: NEVER perform an unproven swap-back onto phys_out
+            # (which could install a substituted FOREIGN file or displace a NEWER edit!).
+            # Preserve BOTH tmp_pcb (holding any displaced competing edit) AND bak['path']
+            # (holding the verified original PCB), report both paths, and fail closed!
+            if isinstance(bak, dict):
+                bak['preserve'] = True
+                bak['authorized_delete'] = False
+            if isinstance(commit_state, dict):
+                commit_state['committed'] = True
+                commit_state['post_commit_mismatch'] = f'competing output pcb displaced during commit: {phys_out}'
+                if isinstance(bak, dict):
+                    _vbp_d2 = _select_verified_backup_path(bak)
+                    if _vbp_d2:
+                        commit_state['preserved_backup'] = _vbp_d2
+                    else:
+                        commit_state.pop('preserved_backup', None)
+                commit_state.setdefault('displaced_paths', []).append(tmp_pcb)
+            _record_publish_warning(
+                f'WARNING: competing destination or temp substitution detected during commit for {phys_out}; '
+                f'preserved displaced path {tmp_pcb} and recovery backup'
+            )
+            raise RuntimeError(f'competing output pcb displaced during commit: {phys_out}')
+        # Codex P72-H8: RETAIN the verified displaced original link at `tmp_pcb`
+        # as a secondary backup until publication or restoration reaches a verified
+        # terminal state! If `.bak` is deleted or substituted before restoration,
+        # recovery can still restore from this verified displaced original!
+        if isinstance(bak, dict):
+            bak['secondary_path'] = tmp_pcb
+            bak['secondary_owner'] = dst_t5_exp[:4]
+            bak['secondary_mode'] = orig_mode if orig_mode is not None else bak.get('mode')
+        else:
+            _disp_own = dst_t5_exp[:4]
+            _u1 = _a_unlink_owned(tmp_pcb, _disp_own)
+            _u2 = _a_unlink_owned(os.path.basename(tmp_pcb), _disp_own, dir_fd=dir_fd) if dir_fd is not None else True
+            if not (_u1 and _u2):
+                _record_publish_warning(f'WARNING: failed to unlink swapped original temp link {tmp_pcb}')
+
+def _create_verified_replace_backup(
+    phys_out: str,
+    dst_t5_exp,
+    orig_mode: Optional[int],
+    dst_orig_bytes: Optional[bytes],
+    dst_orig_digest: Optional[str],
+    dir_fd: Optional[int] = None,
+) -> dict:
+    """Create and digest-verify a same-directory recovery backup of ``phys_out``
+    BEFORE irreversible replacement (Codex P69-H7..H9, P69-M5, P70-H7, P70-H8).
+    - Tracks hardlink ownership immediately from already-trusted ``dst_t5_exp``.
+    - Verifies full SHA-256 payload digest through an owned O_NOFOLLOW FD.
+    - Fallback exclusive copy verifies ``orig_mode`` AND independently reopens
+      and SHA-256 reads back the written backup before allowing replace."""
+    import errno as _be
+    import hashlib as _bhl
+    import stat as _bst_m
+    import uuid as _buuid
+    from fix_kicad_drc_settings import (
+        _stat_tuple_from_file as _b_st_file,
+        _unlink_if_owned as _b_unlink_owned,
+    )
+    if not dst_orig_digest and isinstance(dst_orig_bytes, bytes):
+        dst_orig_digest = _bhl.sha256(dst_orig_bytes).hexdigest()
+    if not dst_orig_digest or dst_t5_exp is None:
+        raise RuntimeError(f'destination pcb backup missing verified original digest/stat: {phys_out}')
+    _bak_path = f"{phys_out}.{os.getpid()}.{_buuid.uuid4().hex}.bak"
+    _trusted_owner = (dst_t5_exp[0], dst_t5_exp[1], dst_t5_exp[2], dst_t5_exp[3])
+
+    def _safe_drop(_p, _own):
+        _ok1 = _b_unlink_owned(_p, _own)
+        _ok2 = _b_unlink_owned(os.path.basename(_p), _own, dir_fd=dir_fd) if dir_fd is not None else True
+        if not (_ok1 and _ok2):
+            _record_publish_warning(f'WARNING: residual backup file {_p} could not be removed during backup abort')
+
+    _fallback_needed = False
+    try:
+        os.link(phys_out, _bak_path)
+    except (OSError, AttributeError) as _le:
+        _en = getattr(_le, 'errno', None)
+        if isinstance(_le, OSError) and _en in (
+            _be.EXDEV, _be.EPERM, _be.ENOTSUP, _be.ENOSYS,
+            getattr(_be, 'EOPNOTSUPP', _be.ENOTSUP),
+        ):
+            _fallback_needed = True
+        else:
+            raise RuntimeError(f'destination pcb backup hardlink failed before commit: {phys_out} ({_le})') from _le
+
+    if not _fallback_needed:
+        _bfd = None
+        try:
+            _bfd = os.open(_bak_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            _fs1 = os.fstat(_bfd)
+            if (not _bst_m.S_ISREG(_fs1.st_mode)
+                    or (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns) != _trusted_owner
+                    or (orig_mode is not None and _bst_m.S_IMODE(_fs1.st_mode) != orig_mode)):
+                os.close(_bfd)
+                _bfd = None
+                _safe_drop(_bak_path, _trusted_owner)
+                raise RuntimeError(f'destination pcb backup identity/mode diverged before commit: {phys_out}')
+            with os.fdopen(_bfd, 'rb') as _bfh:
+                _bfd = None
+                _bdata = _bfh.read()
+                _fs2 = os.fstat(_bfh.fileno())
+            _bt5 = (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns, _fs1.st_ctime_ns)
+            _bt5_2 = (_fs2.st_dev, _fs2.st_ino, _fs2.st_size, _fs2.st_mtime_ns, _fs2.st_ctime_ns)
+            if _bt5_2 != _bt5 or _bhl.sha256(_bdata).hexdigest() != dst_orig_digest:
+                _safe_drop(_bak_path, _trusted_owner)
+                raise RuntimeError(f'destination pcb payload changed before commit: {phys_out}')
+            return {
+                'path': _bak_path,
+                'owner': _trusted_owner,
+                't5': _bt5,
+                'mode': _bst_m.S_IMODE(_fs1.st_mode),
+                'digest': dst_orig_digest,
+                'is_hardlink': True,
+                'moved': False,
+                'preserve': False,
+                'authorized_delete': True,
+            }
+        except RuntimeError:
+            raise
+        except OSError as _be_err:
+            if _bfd is not None:
+                try:
+                    os.close(_bfd)
+                except OSError:
+                    pass
+            _safe_drop(_bak_path, _trusted_owner)
+            raise RuntimeError(f'destination pcb backup verification failed before commit: {phys_out} ({_be_err})') from _be_err
+
+    # Non-hardlink filesystem fallback: exclusive copy + strict mode check +
+    # independent O_NOFOLLOW reopen & SHA-256 read-back verification (Codex P70-H8)!
+    if not isinstance(dst_orig_bytes, bytes) or _bhl.sha256(dst_orig_bytes).hexdigest() != dst_orig_digest:
+        raise RuntimeError(f'destination pcb backup fallback unavailable (missing original bytes): {phys_out}')
+    _cp_owner = None
+    _vfd = None
+    try:
+        with open(_bak_path, 'xb') as _cf:
+            _cp_owner = _b_st_file(_cf, _bak_path)
+            if _cp_owner is None:
+                _record_publish_warning(f'WARNING: residual unverified backup file {_bak_path} left after descriptor fstat failure')
+                raise RuntimeError(f'destination pcb backup fallback fstat failed: {phys_out}')
+            if orig_mode is not None:
+                os.fchmod(_cf.fileno(), orig_mode)
+            _pre_m = _bst_m.S_IMODE(os.fstat(_cf.fileno()).st_mode)
+            if orig_mode is not None and _pre_m != orig_mode:
+                raise OSError(_be.EIO, f'backup copy mode {oct(_pre_m)} does not match orig_mode {oct(orig_mode)}')
+            _nw = _cf.write(dst_orig_bytes)
+            if _nw != len(dst_orig_bytes):
+                raise OSError(_be.EIO, 'short write on backup copy')
+            _cf.flush()
+            _post_s = _b_st_file(_cf, _bak_path)
+            _fs_c = os.fstat(_cf.fileno())
+            if (_post_s is None or _post_s[:2] != _cp_owner[:2] or _post_s[2] != len(dst_orig_bytes)
+                    or _bst_m.S_IMODE(_fs_c.st_mode) != _pre_m
+                    or (orig_mode is not None and _bst_m.S_IMODE(_fs_c.st_mode) != orig_mode)):
+                raise OSError(_be.EIO, 'backup copy descriptor/mode diverged during write')
+            _cp_owner = _post_s
+            _ct5 = (_fs_c.st_dev, _fs_c.st_ino, _fs_c.st_size, _fs_c.st_mtime_ns, _fs_c.st_ctime_ns)
+            _cmode = _bst_m.S_IMODE(_fs_c.st_mode)
+        # Independently reopen via O_NOFOLLOW and verify identity, mode, stability, AND SHA-256!
+        _vfd = os.open(_bak_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        _vfs1 = os.fstat(_vfd)
+        if (not _bst_m.S_ISREG(_vfs1.st_mode)
+                or (_vfs1.st_dev, _vfs1.st_ino, _vfs1.st_size, _vfs1.st_mtime_ns, _vfs1.st_ctime_ns) != _ct5
+                or _bst_m.S_IMODE(_vfs1.st_mode) != _cmode
+                or (orig_mode is not None and _bst_m.S_IMODE(_vfs1.st_mode) != orig_mode)):
+            os.close(_vfd)
+            _vfd = None
+            raise RuntimeError(f'destination pcb backup fallback identity/mode diverged after close: {phys_out}')
+        with os.fdopen(_vfd, 'rb') as _vfh:
+            _vfd = None
+            _vdata = _vfh.read()
+            _vfs2 = os.fstat(_vfh.fileno())
+        if ((_vfs2.st_dev, _vfs2.st_ino, _vfs2.st_size, _vfs2.st_mtime_ns, _vfs2.st_ctime_ns) != _ct5
+                or _bhl.sha256(_vdata).hexdigest() != dst_orig_digest):
+            raise RuntimeError(f'destination pcb backup fallback payload digest verification failed: {phys_out}')
+        return {
+            'path': _bak_path,
+            'owner': _cp_owner,
+            't5': _ct5,
+            'mode': _cmode,
+            'digest': dst_orig_digest,
+            'is_hardlink': False,
+            'moved': False,
+            'preserve': False,
+            'authorized_delete': True,
+        }
+    except Exception as _ce:
+        if _vfd is not None:
+            try:
+                os.close(_vfd)
+            except OSError:
+                pass
+        if _cp_owner is not None:
+            _safe_drop(_bak_path, _cp_owner)
+        if isinstance(_ce, RuntimeError):
+            raise
+        raise RuntimeError(f'destination pcb backup copy failed before commit: {phys_out} ({_ce})') from _ce
+
+
+def _read_verified_backup_candidate(
+    path: str, owner, expected_mode: Optional[int], expected_digest: str,
+    *, verify_closing_path: bool = False, stat_out: Optional[list] = None,
+) -> Optional[bytes]:
+    """Open ``path`` via O_NOFOLLOW, verify regular-file ownership, mode, stability,
+    and full SHA-256 digest. When ``verify_closing_path=True`` (used for reporting
+    ``preserved_backup`` and authorizing cleanup, Codex P73-M2 & P73-H5), also
+    re-verify ``os.lstat(path)`` AFTER descriptor close so substituting the pathname
+    during close is rejected. Returns verified bytes or None (Codex P72-H8)."""
+    import hashlib as _vhl
+    import stat as _vst
+    if not path or owner is None or not expected_digest:
+        return None
+    _fd = None
+    try:
+        _fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        _fs1 = os.fstat(_fd)
+        _t1 = (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns, _fs1.st_ctime_ns)
+        if (not _vst.S_ISREG(_fs1.st_mode)
+                or _t1[:4] != owner
+                or (expected_mode is not None and _vst.S_IMODE(_fs1.st_mode) != expected_mode)):
+            os.close(_fd)
+            _fd = None
+            return None
+        with os.fdopen(_fd, 'rb') as _fh:
+            _fd = None
+            _data = _fh.read()
+            _fs2 = os.fstat(_fh.fileno())
+        _t2 = (_fs2.st_dev, _fs2.st_ino, _fs2.st_size, _fs2.st_mtime_ns, _fs2.st_ctime_ns)
+        if _t2 != _t1:
+            return None
+        if _vhl.sha256(_data).hexdigest() != expected_digest:
+            return None
+        if verify_closing_path:
+            _ls_end = os.lstat(path)
+            _te = (_ls_end.st_dev, _ls_end.st_ino, _ls_end.st_size, _ls_end.st_mtime_ns, _ls_end.st_ctime_ns)
+            if (not _vst.S_ISREG(_ls_end.st_mode)
+                    or _te != _t1
+                    or (expected_mode is not None and _vst.S_IMODE(_ls_end.st_mode) != expected_mode)):
+                return None
+        if isinstance(stat_out, list):
+            stat_out.append((_t1, _vst.S_IMODE(_fs1.st_mode)))
+        return _data
+    except OSError:
+        if _fd is not None:
+            try:
+                os.close(_fd)
+            except OSError:
+                pass
+        return None
+
+
+def _select_verified_backup_path(bak: Optional[dict]) -> Optional[str]:
+    """Revalidate primary ``bak['path']`` (or secondary retained displaced original
+    ``bak['secondary_path']``) via O_NOFOLLOW + owner/mode + SHA-256 + closing lstat
+    before reporting it as ``preserved_backup`` (Codex P72-H8, P73-M2). NEVER returns
+    a nonexistent or substituted path!"""
+    if not isinstance(bak, dict):
+        return None
+    _dig = bak.get('digest')
+    if not _dig:
+        return None
+    _cands = []
+    if not bak.get('moved') and bak.get('path'):
+        _cands.append((bak.get('path'), bak.get('owner'), bak.get('mode')))
+    if bak.get('secondary_path'):
+        _cands.append((bak.get('secondary_path'), bak.get('secondary_owner'), bak.get('secondary_mode', bak.get('mode'))))
+    for _cp, _co, _cm in _cands:
+        if _read_verified_backup_candidate(_cp, _co, _cm, _dig, verify_closing_path=True) is not None:
+            return _cp
+    return None
+
+
+def _restore_verified_backup(
+    bak: Optional[dict], phys_out: str, tmp_fd_stat,
+    commit_state: Optional[dict] = None,
+    dir_fd: Optional[int] = None,
+    expected_bad_obs: Optional[dict] = None,
+) -> bool:
+    """Restore ``phys_out`` from verified backup (primary `.bak` or retained
+    secondary displaced original) WITHOUT ever consuming backup files before
+    restoration is proven complete, WITHOUT deleting same-inode competing edits,
+    and WITHOUT performing an unproven corrective swap-back
+    (Codex P69-H7..H8, P70-H5..H7, P71-H6..H7, P71-M1, P71-M3, P72-H6..H8, P72-L1)."""
+    import hashlib as _rhl
+    import stat as _rst_m
+    import uuid as _ruuid
+    from fix_kicad_drc_settings import (
+        _stat_tuple_from_file as _r_st_file,
+        _unlink_if_owned as _r_unlink_owned,
+    )
+    if not isinstance(bak, dict) or tmp_fd_stat is None:
+        return False
+    _bmode = bak.get('mode')
+    _bdig = bak.get('digest')
+    if not _bdig:
+        return False
+
+    def _mark_preserved():
+        bak['preserve'] = True
+        bak['authorized_delete'] = False
+        _vbp = _select_verified_backup_path(bak)
+        if isinstance(commit_state, dict):
+            if _vbp:
+                commit_state['preserved_backup'] = _vbp
+            else:
+                commit_state.pop('preserved_backup', None)
+        return _vbp
+
+    # Step 0 (P72-H6 & P73-H4): Pin the failed destination's COMPLETE identity (5-tuple,
+    # mode, AND full SHA-256 payload) via O_NOFOLLOW BEFORE staging or exchange.
+    # When the original verification pass passed `expected_bad_obs`, refuse to overwrite
+    # unless the destination STILL matches that originally observed failed payload!
+    if expected_bad_obs is not None and not (
+        isinstance(expected_bad_obs, dict)
+        and expected_bad_obs.get('t5')
+        and expected_bad_obs.get('digest')
+    ):
+        _mark_preserved()
+        _record_publish_warning(
+            f'WARNING: original verification did not pin a stable failed payload for {phys_out}; '
+            f'refusing to overwrite potential competing edit; backup preserved'
+        )
+        return False
+    _bad_t5 = None
+    _bad_mode = None
+    _bad_digest = None
+    _bad_fd = None
+    try:
+        _bad_fd = os.open(phys_out, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        _bfs1 = os.fstat(_bad_fd)
+        if not _rst_m.S_ISREG(_bfs1.st_mode) or (_bfs1.st_dev, _bfs1.st_ino) != tmp_fd_stat[:2]:
+            os.close(_bad_fd)
+            _bad_fd = None
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: destination {phys_out} changed before restore; refusing to overwrite competing file; backup preserved')
+            return False
+        with os.fdopen(_bad_fd, 'rb') as _bfh0:
+            _bad_fd = None
+            _bad_bytes = _bfh0.read()
+            _bfs2 = os.fstat(_bfh0.fileno())
+        _bad_t5 = (_bfs1.st_dev, _bfs1.st_ino, _bfs1.st_size, _bfs1.st_mtime_ns, _bfs1.st_ctime_ns)
+        _bad_t5_2 = (_bfs2.st_dev, _bfs2.st_ino, _bfs2.st_size, _bfs2.st_mtime_ns, _bfs2.st_ctime_ns)
+        if _bad_t5_2 != _bad_t5:
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: destination {phys_out} mutated during pre-restore snapshot; backup preserved')
+            return False
+        _bad_mode = _rst_m.S_IMODE(_bfs1.st_mode)
+        _bad_digest = _rhl.sha256(_bad_bytes).hexdigest()
+        if isinstance(expected_bad_obs, dict):
+            if (_bad_t5 != expected_bad_obs['t5']
+                    or _bad_mode != expected_bad_obs.get('mode')
+                    or _bad_digest != expected_bad_obs['digest']):
+                _mark_preserved()
+                _record_publish_warning(
+                    f'WARNING: destination {phys_out} changed between verification failure and restore; '
+                    f'refusing to overwrite competing edit; backup preserved'
+                )
+                return False
+    except OSError as _lse:
+        if _bad_fd is not None:
+            try:
+                os.close(_bad_fd)
+            except OSError:
+                pass
+        _mark_preserved()
+        _record_publish_warning(f'WARNING: failed to read/stat destination {phys_out} before restore ({_lse}); backup preserved')
+        return False
+
+    # Step 1 (P72-H8): obtain verified original bytes from primary `.bak` OR
+    # secondary retained displaced original (if `.bak` was removed/substituted)!
+    _bdata = None
+    _bsrc_path = None
+    _cands_r = []
+    if not bak.get('moved') and bak.get('path'):
+        _cands_r.append((bak.get('path'), bak.get('owner'), _bmode))
+    if bak.get('secondary_path'):
+        _cands_r.append((bak.get('secondary_path'), bak.get('secondary_owner'), bak.get('secondary_mode', _bmode)))
+    for _cp, _co, _cm in _cands_r:
+        _got = _read_verified_backup_candidate(_cp, _co, _cm, _bdig)
+        if _got is not None:
+            _bdata = _got
+            _bsrc_path = _cp
+            break
+    if _bdata is None:
+        _mark_preserved()
+        _record_publish_warning(f'WARNING: no verified backup payload available for {phys_out}; refusing to restore')
+        return False
+
+    # Step 2 (P71-H6, P72-L1): ALWAYS stage an independently owned temp file from
+    # verified `_bdata` (leaving primary & secondary backups untouched!) and
+    # independently verify `_rst_tmp` via O_NOFOLLOW reopen + SHA-256!
+    _rst_tmp = f"{phys_out}.{os.getpid()}.{_ruuid.uuid4().hex}.rsttmp"
+    _rst_tmp_own = None
+    _rst_tmp_t5 = None
+    _rst_created = False
+    _vfd = None
+    try:
+        with open(_rst_tmp, 'xb') as _rf:
+            _rst_created = True
+            _rst_tmp_own = _r_st_file(_rf, _rst_tmp)
+            if _rst_tmp_own is None:
+                if isinstance(commit_state, dict):
+                    commit_state.setdefault('displaced_paths', []).append(_rst_tmp)
+                _record_publish_warning(f'WARNING: residual unverified restore temp file {_rst_tmp} left after descriptor fstat failure')
+                raise OSError('failed to capture staged restore fstat')
+            if _bmode is not None:
+                os.fchmod(_rf.fileno(), _bmode)
+                if _rst_m.S_IMODE(os.fstat(_rf.fileno()).st_mode) != _bmode:
+                    raise OSError('staged restore mode mismatch')
+            _wn = _rf.write(_bdata)
+            if _wn != len(_bdata):
+                raise OSError('short write on staged restore')
+            _rf.flush()
+            _rpost = _r_st_file(_rf, _rst_tmp)
+            _rfs_w = os.fstat(_rf.fileno())
+            if (_rpost is None or _rpost[:2] != _rst_tmp_own[:2] or _rpost[2] != len(_bdata)
+                    or (_bmode is not None and _rst_m.S_IMODE(_rfs_w.st_mode) != _bmode)):
+                raise OSError('staged restore descriptor diverged')
+            _rst_tmp_own = _rpost
+            _rst_tmp_t5 = (_rfs_w.st_dev, _rfs_w.st_ino, _rfs_w.st_size, _rfs_w.st_mtime_ns, _rfs_w.st_ctime_ns)
+        _vfd = os.open(_rst_tmp, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        _vfs1 = os.fstat(_vfd)
+        if (not _rst_m.S_ISREG(_vfs1.st_mode)
+                or (_vfs1.st_dev, _vfs1.st_ino, _vfs1.st_size, _vfs1.st_mtime_ns, _vfs1.st_ctime_ns) != _rst_tmp_t5
+                or (_bmode is not None and _rst_m.S_IMODE(_vfs1.st_mode) != _bmode)):
+            os.close(_vfd)
+            _vfd = None
+            raise OSError('staged restore reopen identity/mode mismatch')
+        with os.fdopen(_vfd, 'rb') as _vfh:
+            _vfd = None
+            _vbytes = _vfh.read()
+            _vfs2 = os.fstat(_vfh.fileno())
+        if ((_vfs2.st_dev, _vfs2.st_ino, _vfs2.st_size, _vfs2.st_mtime_ns, _vfs2.st_ctime_ns) != _rst_tmp_t5
+                or _rhl.sha256(_vbytes).hexdigest() != _bdig):
+            raise OSError('staged restore read-back SHA-256 mismatch')
+    except OSError as _ste:
+        if _vfd is not None:
+            try:
+                os.close(_vfd)
+            except OSError:
+                pass
+        if _rst_tmp_own is not None:
+            _u1 = _r_unlink_owned(_rst_tmp, _rst_tmp_own)
+            _u2 = _r_unlink_owned(os.path.basename(_rst_tmp), _rst_tmp_own, dir_fd=dir_fd) if dir_fd is not None else True
+            if not (_u1 and _u2):
+                if isinstance(commit_state, dict):
+                    commit_state.setdefault('displaced_paths', []).append(_rst_tmp)
+                _record_publish_warning(f'WARNING: failed to remove aborted staged restore file {_rst_tmp}')
+        elif _rst_created and isinstance(commit_state, dict) and _rst_tmp not in (commit_state.get('displaced_paths') or ()):
+            commit_state.setdefault('displaced_paths', []).append(_rst_tmp)
+        _mark_preserved()
+        _record_publish_warning(f'WARNING: staged restore preparation failed for {phys_out} ({_ste}); backup preserved')
+        return False
+
+    def _drop_rst_tmp(_own):
+        if _own is None:
+            return
+        _u1 = _r_unlink_owned(_rst_tmp, _own)
+        _u2 = _r_unlink_owned(os.path.basename(_rst_tmp), _own, dir_fd=dir_fd) if dir_fd is not None else True
+        if not (_u1 and _u2):
+            if isinstance(commit_state, dict):
+                commit_state.setdefault('displaced_paths', []).append(_rst_tmp)
+            _record_publish_warning(f'WARNING: residual restore temp file {_rst_tmp} could not be removed')
+
+    # Step 3: revalidate BOTH participants inside commit lock and perform conditional atomic exchange
+    with _acquire_commit_lock(phys_out, dir_fd=dir_fd):
+        try:
+            _cur_bad2 = os.lstat(phys_out)
+        except OSError as _lse2:
+            _drop_rst_tmp(_rst_tmp_own)
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: destination {phys_out} became unreadable before restore ({_lse2}); backup preserved')
+            return False
+        _cur_bad2_t5 = (_cur_bad2.st_dev, _cur_bad2.st_ino, _cur_bad2.st_size, _cur_bad2.st_mtime_ns, _cur_bad2.st_ctime_ns)
+        if (not _rst_m.S_ISREG(_cur_bad2.st_mode)
+                or _cur_bad2_t5 != _bad_t5
+                or _rst_m.S_IMODE(_cur_bad2.st_mode) != _bad_mode):
+            _drop_rst_tmp(_rst_tmp_own)
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: destination {phys_out} changed during restore prep; refusing to overwrite; backup preserved')
+            return False
+        try:
+            _rls_pre = os.lstat(_rst_tmp)
+            if (not _rst_m.S_ISREG(_rls_pre.st_mode)
+                    or (_rls_pre.st_dev, _rls_pre.st_ino, _rls_pre.st_size, _rls_pre.st_mtime_ns, _rls_pre.st_ctime_ns) != _rst_tmp_t5
+                    or (_bmode is not None and _rst_m.S_IMODE(_rls_pre.st_mode) != _bmode)):
+                _drop_rst_tmp(_rst_tmp_own)
+                _mark_preserved()
+                _record_publish_warning(f'WARNING: staged restore temp {_rst_tmp} changed immediately before exchange; backup preserved')
+                return False
+        except OSError as _rpe:
+            _drop_rst_tmp(_rst_tmp_own)
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: staged restore temp {_rst_tmp} unreadable before exchange ({_rpe}); backup preserved')
+            return False
+
+        try:
+            _rswapped = _exchange_paths(_rst_tmp, phys_out)
+        except OSError as _rxe:
+            _drop_rst_tmp(_rst_tmp_own)
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: atomic restore swap failed for {phys_out}: {_rxe}; backup preserved')
+            return False
+        if not _rswapped:
+            _drop_rst_tmp(_rst_tmp_own)
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: conditional atomic restore unavailable for {phys_out}; backup preserved')
+            return False
+
+        # Codex P72-H6 & P72-H7: verify the displaced file now at `_rst_tmp` against
+        # the pinned failed destination's FULL metadata (5-tuple + mode) AND SHA-256!
+        # NEVER unlink a same-inode competing edit (`EDITED`), and NEVER perform an
+        # unproven corrective swap-back (which could install a substituted `FOREIGN`)!
+        _disp_matches_bad = False
+        _dfd_r = None
+        try:
+            _dfd_r = os.open(_rst_tmp, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            _dfs1_r = os.fstat(_dfd_r)
+            # Note: POSIX/APFS renameatx_np(RENAME_SWAP) legitimately updates st_ctime_ns on
+            # swapped inodes, so compare 4-tuple + mode + full SHA-256 against pinned `_bad_t5`,
+            # and require full 5-tuple stability (including st_ctime_ns) across read + closing lstat!
+            _df1_t5 = (_dfs1_r.st_dev, _dfs1_r.st_ino, _dfs1_r.st_size, _dfs1_r.st_mtime_ns, _dfs1_r.st_ctime_ns)
+            if (_rst_m.S_ISREG(_dfs1_r.st_mode)
+                    and _df1_t5[:4] == _bad_t5[:4]
+                    and _rst_m.S_IMODE(_dfs1_r.st_mode) == _bad_mode):
+                with os.fdopen(_dfd_r, 'rb') as _dfh_r:
+                    _dfd_r = None
+                    _disp_bytes_r = _dfh_r.read()
+                    _dfs2_r = os.fstat(_dfh_r.fileno())
+                _df2_t5 = (_dfs2_r.st_dev, _dfs2_r.st_ino, _dfs2_r.st_size, _dfs2_r.st_mtime_ns, _dfs2_r.st_ctime_ns)
+                if _df2_t5 == _df1_t5 and _rhl.sha256(_disp_bytes_r).hexdigest() == _bad_digest:
+                    # Also confirm pathname still points to exact verified 5-tuple right before unlink!
+                    _dls_fin = os.lstat(_rst_tmp)
+                    _dls_t5 = (_dls_fin.st_dev, _dls_fin.st_ino, _dls_fin.st_size, _dls_fin.st_mtime_ns, _dls_fin.st_ctime_ns)
+                    if _rst_m.S_ISREG(_dls_fin.st_mode) and _dls_t5 == _df1_t5 and _rst_m.S_IMODE(_dls_fin.st_mode) == _bad_mode:
+                        _disp_matches_bad = True
+            else:
+                os.close(_dfd_r)
+                _dfd_r = None
+        except OSError:
+            if _dfd_r is not None:
+                try:
+                    os.close(_dfd_r)
+                except OSError:
+                    pass
+            _disp_matches_bad = False
+
+        if not _disp_matches_bad:
+            _vbp_d = _mark_preserved()
+            if isinstance(commit_state, dict):
+                commit_state.setdefault('displaced_paths', []).append(_rst_tmp)
+            _record_publish_warning(
+                f'WARNING: competing same-inode/destination edit or temp substitution detected during restore of {phys_out}; '
+                f'displaced file preserved at {_rst_tmp} (no blind swap-back); backup={_vbp_d or _bsrc_path}'
+            )
+            return False
+
+        # Displaced file is proven identical to the pinned failed staged PCB -> drop it!
+        _drop_rst_tmp(_bad_t5[:4])
+
+    # Step 4 (P71-H6): 4-step post-restore verification on `phys_out`:
+    # pre-read lstat -> O_NOFOLLOW fstat -> SHA-256 + post-read fstat -> closing lstat!
+    _rfd = None
+    try:
+        _rls0 = os.lstat(phys_out)
+        _r0_t5 = (_rls0.st_dev, _rls0.st_ino, _rls0.st_size, _rls0.st_mtime_ns, _rls0.st_ctime_ns)
+        if (not _rst_m.S_ISREG(_rls0.st_mode)
+                or (_rls0.st_dev, _rls0.st_ino) != _rst_tmp_own[:2]
+                or (_bmode is not None and _rst_m.S_IMODE(_rls0.st_mode) != _bmode)):
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: post-restore pre-read lstat mismatch for {phys_out}; backup preserved')
+            return False
+        _rfd = os.open(phys_out, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        _rfs1 = os.fstat(_rfd)
+        _rf1_t5 = (_rfs1.st_dev, _rfs1.st_ino, _rfs1.st_size, _rfs1.st_mtime_ns, _rfs1.st_ctime_ns)
+        if (not _rst_m.S_ISREG(_rfs1.st_mode)
+                or _rf1_t5 != _r0_t5
+                or (_bmode is not None and _rst_m.S_IMODE(_rfs1.st_mode) != _bmode)):
+            os.close(_rfd)
+            _rfd = None
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: post-restore descriptor mismatch for {phys_out}; backup preserved')
+            return False
+        with os.fdopen(_rfd, 'rb') as _rfh:
+            _rfd = None
+            _rdata = _rfh.read()
+            _rfs2 = os.fstat(_rfh.fileno())
+        _rf2_t5 = (_rfs2.st_dev, _rfs2.st_ino, _rfs2.st_size, _rfs2.st_mtime_ns, _rfs2.st_ctime_ns)
+        if _rf2_t5 != _rf1_t5 or _rhl.sha256(_rdata).hexdigest() != _bdig:
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: post-restore payload digest mismatch for {phys_out}; backup preserved')
+            return False
+        _rls3 = os.lstat(phys_out)
+        _r3_t5 = (_rls3.st_dev, _rls3.st_ino, _rls3.st_size, _rls3.st_mtime_ns, _rls3.st_ctime_ns)
+        if (not _rst_m.S_ISREG(_rls3.st_mode)
+                or _r3_t5 != _rf1_t5
+                or (_bmode is not None and _rst_m.S_IMODE(_rls3.st_mode) != _bmode)):
+            _mark_preserved()
+            _record_publish_warning(f'WARNING: post-restore closing lstat mismatch for {phys_out}; backup preserved')
+            return False
+        bak['preserve'] = False
+        bak['authorized_delete'] = True
+        if isinstance(commit_state, dict):
+            commit_state.pop('preserved_backup', None)
+            commit_state['restored_original'] = True
+        return True
+    except OSError:
+        if _rfd is not None:
+            try:
+                os.close(_rfd)
+            except OSError:
+                pass
+    _mark_preserved()
+    _record_publish_warning(f'WARNING: post-restore verification failed for {phys_out}; backup preserved')
+    return False
+
+
+def _rename_excl(src: str, dst: str, *, src_dir_fd: Optional[int] = None,
+                 dst_dir_fd: Optional[int] = None) -> None:
+    """Atomically rename ``src`` -> ``dst`` ONLY IF ``dst`` does not exist
+    (Codex P77-H3, P81-M1). Supports pinned ``src_dir_fd``/``dst_dir_fd`` directly
+    in Darwin ``renameatx_np`` / Linux ``renameat2`` so destination directory
+    substitution is impossible at the kernel syscall level!"""
+    import ctypes as _ct_re
+    import errno as _er_re
+    import sys as _sys_re
+    src_b = os.fsencode(src)
+    dst_b = os.fsencode(dst)
+    if _sys_re.platform == 'darwin':
+        try:
+            _libc = _ct_re.CDLL(None, use_errno=True)
+            if hasattr(_libc, 'renameatx_np'):
+                _rnp = _libc.renameatx_np
+                _rnp.argtypes = [_ct_re.c_int, _ct_re.c_char_p, _ct_re.c_int, _ct_re.c_char_p, _ct_re.c_uint]
+                _rnp.restype = _ct_re.c_int
+                _AT_FDCWD = -2
+                _sfd = _AT_FDCWD if src_dir_fd is None else int(src_dir_fd)
+                _dfd = _AT_FDCWD if dst_dir_fd is None else int(dst_dir_fd)
+                _RENAME_EXCL = 0x00000004
+                _ct_re.set_errno(0)
+                if _rnp(_sfd, src_b, _dfd, dst_b, _RENAME_EXCL) == 0:
+                    return
+                _err = _ct_re.get_errno() or _er_re.EIO
+                raise OSError(_err, os.strerror(_err), src, None, dst)
+        except OSError:
+            raise
+        except Exception:
+            pass
+    elif _sys_re.platform.startswith('linux'):
+        try:
+            _libc = _ct_re.CDLL(None, use_errno=True)
+            if hasattr(_libc, 'renameat2'):
+                _rn2 = _libc.renameat2
+                _rn2.argtypes = [_ct_re.c_int, _ct_re.c_char_p, _ct_re.c_int, _ct_re.c_char_p, _ct_re.c_uint]
+                _rn2.restype = _ct_re.c_int
+                _AT_FDCWD = -100
+                _sfd = _AT_FDCWD if src_dir_fd is None else int(src_dir_fd)
+                _dfd = _AT_FDCWD if dst_dir_fd is None else int(dst_dir_fd)
+                _RENAME_NOREPLACE = 1
+                _ct_re.set_errno(0)
+                if _rn2(_sfd, src_b, _dfd, dst_b, _RENAME_NOREPLACE) == 0:
+                    return
+                _err = _ct_re.get_errno() or _er_re.EIO
+                raise OSError(_err, os.strerror(_err), src, None, dst)
+        except OSError:
+            raise
+        except Exception:
+            pass
+    # Codex P78-H1: refuse non-atomic link+unlink fallback so a competing occupant
+    # substituted at `src` can NEVER be deleted and partial unlink can never happen silently!
+    raise OSError(_er_re.ENOSYS, 'native exclusive rename unavailable', src, None, dst)
+
+
+def _cleanup_backup_strict(
+    bak: Optional[dict], dir_fd: Optional[int] = None, commit_state: Optional[dict] = None,
+) -> Optional[str]:
+    """Remove unused primary backup AND retained secondary displaced-original link
+    via owned unlink ONLY when explicitly authorized AND their content, mode, and
+    metadata STILL match the verified original digest (Codex P69-H7, P69-M5,
+    P70-H7, P70-L2, P72-H8, P72-L1, P73-H5). NEVER unlinks a concurrently edited
+    retained original — preserves and reports it in ``displaced_paths`` + warning!"""
+    if (not isinstance(bak, dict)
+            or bak.get('preserve')
+            or not bak.get('authorized_delete', True)):
+        return None
+    import stat as _cln_st
+    from fix_kicad_drc_settings import _unlink_if_owned as _cln_u_own
+    _bdig = bak.get('digest')
+    _bmode = bak.get('mode')
+    _warns = []
+
+    import hashlib as _cln_hl
+    import uuid as _cln_uuid
+
+    def _read_all_fd(_fd_r):
+        os.lseek(_fd_r, 0, os.SEEK_SET)
+        _chunks = []
+        while True:
+            _ch = os.read(_fd_r, 65536)
+            if not _ch:
+                break
+            _chunks.append(_ch)
+        return b''.join(_chunks)
+
+    def _mark_cleanup_unstable(_msg):
+        if isinstance(commit_state, dict):
+            commit_state.setdefault('post_commit_unstable', _msg)
+            commit_state['resync_required'] = True
+
+    def _rec_displaced(_dp):
+        if isinstance(commit_state, dict) and _dp not in (commit_state.get('displaced_paths') or ()):
+            commit_state.setdefault('displaced_paths', []).append(_dp)
+
+    def _safe_drop_retained(_p, _own, _mode, _label):
+        if not _p or _own is None:
+            return
+        import errno as _cln_errno
+        try:
+            _ls_c = os.lstat(_p)
+        except FileNotFoundError:
+            return
+        except OSError:
+            _w_io = f'WARNING: {_label} {_p} could not be verified before cleanup; preserving file'
+            _record_publish_warning(_w_io)
+            _warns.append(_w_io)
+            _rec_displaced(_p)
+            return
+        if not _cln_st.S_ISREG(_ls_c.st_mode) or (_ls_c.st_dev, _ls_c.st_ino) != _own[:2]:
+            _w_f = f'WARNING: {_label} {_p} was replaced externally before cleanup; leaving foreign entry untouched'
+            _record_publish_warning(_w_f)
+            _warns.append(_w_f)
+            return
+        # Phase A: pre-verify `_p` before moving so an already-edited file stays at `_p`.
+        _pre_fd = None
+        try:
+            _pre_fd = os.open(_p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            _pfs1 = os.fstat(_pre_fd)
+            _pt1 = (_pfs1.st_dev, _pfs1.st_ino, _pfs1.st_size, _pfs1.st_mtime_ns, _pfs1.st_ctime_ns)
+            _pm1 = _cln_st.S_IMODE(_pfs1.st_mode)
+            if (not _cln_st.S_ISREG(_pfs1.st_mode)
+                    or _pt1[:4] != _own
+                    or (_mode is not None and _pm1 != _mode)):
+                _w_mod = (
+                    f'WARNING: {_label} {_p} was modified concurrently before cleanup; '
+                    f'preserving edited file instead of unlinking'
+                )
+                _record_publish_warning(_w_mod)
+                _warns.append(_w_mod)
+                _rec_displaced(_p)
+                return
+            _pre_b = _read_all_fd(_pre_fd)
+            _pfs2 = os.fstat(_pre_fd)
+            _pt2 = (_pfs2.st_dev, _pfs2.st_ino, _pfs2.st_size, _pfs2.st_mtime_ns, _pfs2.st_ctime_ns)
+            _pls_pre = os.lstat(_p)
+            _pl_t = (_pls_pre.st_dev, _pls_pre.st_ino, _pls_pre.st_size, _pls_pre.st_mtime_ns, _pls_pre.st_ctime_ns)
+            if (_pt2 != _pt1
+                    or not _cln_st.S_ISREG(_pls_pre.st_mode)
+                    or _pl_t != _pt1
+                    or _cln_st.S_IMODE(_pls_pre.st_mode) != _pm1
+                    or (_bdig and _cln_hl.sha256(_pre_b).hexdigest() != _bdig)):
+                _w_mod = (
+                    f'WARNING: {_label} {_p} was modified concurrently before cleanup; '
+                    f'preserving edited file instead of unlinking'
+                )
+                _record_publish_warning(_w_mod)
+                _warns.append(_w_mod)
+                _rec_displaced(_p)
+                return
+        except FileNotFoundError:
+            return
+        except OSError as _oe_pre:
+            _w_io2 = f'WARNING: {_label} {_p} cleanup pre-verification failed ({_oe_pre}); preserving file'
+            _record_publish_warning(_w_io2)
+            _warns.append(_w_io2)
+            _rec_displaced(_p)
+            return
+        finally:
+            if _pre_fd is not None:
+                try:
+                    os.close(_pre_fd)
+                except OSError:
+                    pass
+
+        # Phase B (Codex P76-H5, P76-H6, P77-H3, P78-H1, P78-H2):
+        # Exclusive quarantine acquisition into an exclusive owner-only `0o700`
+        # retirement directory using `_rename_excl()` (Darwin RENAME_EXCL /
+        # Linux RENAME_NOREPLACE — NEVER falls back to non-atomic link+unlink!).
+        # Codex P80-M1: pin every retirement directory immediately after creation and
+        # verify `(st_dev, st_ino)` ownership before `os.rmdir()` on EVERY exit path!
+        def _rec_residual_qdir(_qd_p):
+            if isinstance(commit_state, dict) and _qd_p:
+                _rq_l = commit_state.setdefault('residual_quarantine_dirs', [])
+                if _qd_p not in _rq_l:
+                    _rq_l.append(_qd_p)
+
+        def _rmdir_if_owned(_d_path, _exp_dev_ino, _warn_on_err=True):
+            if _exp_dev_ino is None:
+                return
+            _same = False
+            try:
+                _dls = os.lstat(_d_path)
+                _same = (
+                    _cln_st.S_ISDIR(_dls.st_mode)
+                    and (_dls.st_dev, _dls.st_ino) == _exp_dev_ino
+                )
+            except FileNotFoundError:
+                return
+            except OSError:
+                _same = False
+            if _same:
+                try:
+                    os.rmdir(_d_path)
+                except OSError as _oe_rd:
+                    # Codex P82-M6: ALWAYS report surviving quarantine directory in
+                    # structured residual_quarantine_dirs (including early rename-error paths)!
+                    _w_rd = f'WARNING: quarantine directory {_d_path} could not be removed ({_oe_rd}); preserving directory; resynchronize required'
+                    _record_publish_warning(_w_rd)
+                    _warns.append(_w_rd)
+                    _rec_residual_qdir(_d_path)
+                    _mark_cleanup_unstable(_w_rd)
+            else:
+                _w_qswap = (
+                    f'WARNING: quarantine directory {_d_path} was renamed or replaced before cleanup; '
+                    f'refusing rmdir on foreign directory; resynchronize required'
+                )
+                _record_publish_warning(_w_qswap)
+                _warns.append(_w_qswap)
+                _mark_cleanup_unstable(_w_qswap)
+
+        _qdir = None
+        _qdir_pinned_fd = None
+        _qdir_pinned_dev_ino = None
+        _qname = os.path.basename(_p) or 'payload'
+        _quarantine = None
+        _ren_err = None
+        for _ in range(4):
+            _cand_dir = f"{_p}.retire.{os.getpid()}.{_cln_uuid.uuid4().hex}"
+            try:
+                os.mkdir(_cand_dir, 0o700)
+            except FileExistsError as _fe_d:
+                _ren_err = _fe_d
+                continue
+            except OSError as _oe_d:
+                _ren_err = _oe_d
+                break
+            _cdir_fd = None
+            _cdir_dev_ino = None
+            try:
+                _cdir_fd = os.open(_cand_dir, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+                _cfs = os.fstat(_cdir_fd)
+                if not _cln_st.S_ISDIR(_cfs.st_mode) or _cln_st.S_IMODE(_cfs.st_mode) != 0o700:
+                    raise OSError(_cln_errno.EPERM, 'quarantine directory mode/type mismatch after mkdir')
+                _cdir_dev_ino = (_cfs.st_dev, _cfs.st_ino)
+            except OSError as _oe_pin:
+                if _cdir_fd is not None:
+                    try:
+                        os.close(_cdir_fd)
+                    except OSError:
+                        pass
+                # Codex P81-M2: mkdir succeeded but pinning failed; do NOT delete without
+                # established ownership -- report explicitly in residual_quarantine_dirs!
+                _w_qpin = (
+                    f'WARNING: unverified quarantine directory {_cand_dir} could not be pinned '
+                    f'({_oe_pin}); preserving without deletion; resynchronize required'
+                )
+                _record_publish_warning(_w_qpin)
+                _warns.append(_w_qpin)
+                if isinstance(commit_state, dict):
+                    _rq_l = commit_state.setdefault('residual_quarantine_dirs', [])
+                    if _cand_dir not in _rq_l:
+                        _rq_l.append(_cand_dir)
+                _mark_cleanup_unstable(_w_qpin)
+                _ren_err = _oe_pin
+                break
+            _cand_q = os.path.join(_cand_dir, _qname)
+            try:
+                # Codex P81-M1: constrain exclusive rename directly to pinned `_cdir_fd`!
+                _rename_excl(_p, _qname, dst_dir_fd=_cdir_fd)
+                _qdir = _cand_dir
+                _qdir_pinned_fd = _cdir_fd
+                _qdir_pinned_dev_ino = _cdir_dev_ino
+                _quarantine = _cand_q
+                break
+            except FileNotFoundError as _fe_src:
+                try:
+                    os.close(_cdir_fd)
+                except OSError:
+                    pass
+                _rmdir_if_owned(_cand_dir, _cdir_dev_ino, _warn_on_err=False)
+                # Codex P79-M1: distinguish missing source `_p` from missing `_cand_dir`!
+                try:
+                    os.lstat(_p)
+                except FileNotFoundError:
+                    return
+                except OSError:
+                    pass
+                _ren_err = _fe_src
+                continue
+            except FileExistsError as _fe_q:
+                try:
+                    os.close(_cdir_fd)
+                except OSError:
+                    pass
+                _rmdir_if_owned(_cand_dir, _cdir_dev_ino, _warn_on_err=False)
+                _ren_err = _fe_q
+                continue
+            except OSError as _oe_ren:
+                try:
+                    os.close(_cdir_fd)
+                except OSError:
+                    pass
+                _rmdir_if_owned(_cand_dir, _cdir_dev_ino, _warn_on_err=False)
+                _ren_err = _oe_ren
+                break
+        if _quarantine is None:
+            _w_ren = f'WARNING: {_label} {_p} could not be exclusively quarantined before cleanup ({_ren_err}); preserving file'
+            _record_publish_warning(_w_ren)
+            _warns.append(_w_ren)
+            _rec_displaced(_p)
+            return
+
+        # Phase C: Pin `_qdir` (`O_DIRECTORY | O_NOFOLLOW`) and inspect `_quarantine`
+        # via pinned `O_RDONLY | O_NOFOLLOW` FD. On ANY mismatch, foreign inode
+        # (`NEWENTRY`), unexpected sibling in `_qdir`, concurrent edit, or read EIO,
+        # LEAVE `_quarantine` INTACT on disk and report it in `displaced_paths`!
+        _q_fd = None
+        _qdir_fd = _qdir_pinned_fd
+        def _qdir_still_at_path():
+            if not _qdir or _qdir_pinned_dev_ino is None:
+                return False
+            try:
+                _qdl = os.lstat(_qdir)
+                return (
+                    _cln_st.S_ISDIR(_qdl.st_mode)
+                    and (_qdl.st_dev, _qdl.st_ino) == _qdir_pinned_dev_ino
+                )
+            except OSError:
+                return False
+
+        _q_unlinked = False
+        try:
+            if _qdir_fd is None:
+                _qdir_fd = os.open(_qdir, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0))
+            _qdfs = os.fstat(_qdir_fd)
+
+            if not _cln_st.S_ISDIR(_qdfs.st_mode) or _cln_st.S_IMODE(_qdfs.st_mode) != 0o700:
+                if _qdir_still_at_path():
+                    _w_qd = f'WARNING: quarantine directory {_qdir} permissions changed; preserving {_quarantine}'
+                    _rec_displaced(_quarantine)
+                    _rec_residual_qdir(_qdir)
+                else:
+                    _w_qd = f'WARNING: quarantine directory {_qdir} permissions changed and path moved/replaced; resynchronize required'
+                    _mark_cleanup_unstable(_w_qd)
+                _record_publish_warning(_w_qd)
+                _warns.append(_w_qd)
+                return
+            # Codex P79-M1: enumerate quarantine directory via pinned descriptor `_qdir_fd`!
+            try:
+                _q_entries = os.listdir(_qdir_fd)
+            except (TypeError, NotImplementedError):
+                _q_entries = os.listdir(_qdir)
+            if _q_entries != [_qname]:
+                # Codex P82-M6 & P83-L2: distinguish absent (ENOENT) vs unreadable (e.g. EIO),
+                # AND verify pathname-to-directory-FD identity before advertising recovery paths!
+                _q_payload_state = 'absent'
+                _q_payload_err = None
+                if _qname in _q_entries:
+                    try:
+                        os.stat(_qname, dir_fd=_qdir_fd, follow_symlinks=False)
+                        _q_payload_state = 'present'
+                    except FileNotFoundError:
+                        _q_payload_state = 'absent'
+                    except OSError as _oe_qst:
+                        _q_payload_state = 'unreadable'
+                        _q_payload_err = _oe_qst
+                _qpath_ok = _qdir_still_at_path()
+                if _q_payload_state == 'present':
+                    if _qpath_ok:
+                        _w_qe = f'WARNING: unexpected entries {_q_entries!r} in quarantine {_qdir}; preserving {_quarantine}; resynchronize required'
+                        _rec_displaced(_quarantine)
+                    else:
+                        _w_qe = f'WARNING: unexpected entries {_q_entries!r} in quarantine {_qdir} (quarantine directory renamed/moved; original recovery path invalid); resynchronize required'
+                elif _q_payload_state == 'unreadable':
+                    _w_qe = f'WARNING: unexpected entries {_q_entries!r} in quarantine {_qdir} (quarantined payload unreadable: {_q_payload_err}); resynchronize required'
+                else:
+                    _w_qe = f'WARNING: unexpected entries {_q_entries!r} in quarantine {_qdir} (quarantined payload absent); resynchronize required'
+                _record_publish_warning(_w_qe)
+                _warns.append(_w_qe)
+                if _qpath_ok:
+                    _rec_residual_qdir(_qdir)
+                _mark_cleanup_unstable(_w_qe)
+                return
+            _q_fd = os.open(_qname, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=_qdir_fd)
+            _qfs1 = os.fstat(_q_fd)
+            _qt1 = (_qfs1.st_dev, _qfs1.st_ino, _qfs1.st_size, _qfs1.st_mtime_ns, _qfs1.st_ctime_ns)
+            _qm1 = _cln_st.S_IMODE(_qfs1.st_mode)
+            _nlink_pre = _qfs1.st_nlink
+            if (not _cln_st.S_ISREG(_qfs1.st_mode)
+                    or _qt1[:4] != _own
+                    or (_mode is not None and _qm1 != _mode)):
+                if _qdir_still_at_path():
+                    _w_q = (
+                        f'WARNING: {_label} {_p} changed or was substituted before quarantine; '
+                        f'preserving file at {_quarantine}'
+                    )
+                    _rec_displaced(_quarantine)
+                    _rec_residual_qdir(_qdir)
+                else:
+                    _w_q = (
+                        f'WARNING: {_label} {_p} changed or was substituted before quarantine '
+                        f'and quarantine directory {_qdir} moved/replaced; resynchronize required'
+                    )
+                    _mark_cleanup_unstable(_w_q)
+                _record_publish_warning(_w_q)
+                _warns.append(_w_q)
+                return
+            _q_b = _read_all_fd(_q_fd)
+            _qfs2 = os.fstat(_q_fd)
+            _qt2 = (_qfs2.st_dev, _qfs2.st_ino, _qfs2.st_size, _qfs2.st_mtime_ns, _qfs2.st_ctime_ns)
+            _qls = os.stat(_qname, dir_fd=_qdir_fd, follow_symlinks=False)
+            _ql_t = (_qls.st_dev, _qls.st_ino, _qls.st_size, _qls.st_mtime_ns, _qls.st_ctime_ns)
+            if (_qt2 != _qt1
+                    or not _cln_st.S_ISREG(_qls.st_mode)
+                    or _ql_t != _qt1
+                    or _cln_st.S_IMODE(_qls.st_mode) != _qm1
+                    or (_bdig and _cln_hl.sha256(_q_b).hexdigest() != _bdig)):
+                if _qdir_still_at_path():
+                    _w_q2 = (
+                        f'WARNING: {_label} {_p} was modified concurrently before quarantine; '
+                        f'preserving edited file at {_quarantine}'
+                    )
+                    _rec_displaced(_quarantine)
+                    _rec_residual_qdir(_qdir)
+                else:
+                    _w_q2 = (
+                        f'WARNING: {_label} {_p} was modified concurrently before quarantine '
+                        f'and quarantine directory {_qdir} moved/replaced; resynchronize required'
+                    )
+                    _mark_cleanup_unstable(_w_q2)
+                _record_publish_warning(_w_q2)
+                _warns.append(_w_q2)
+                return
+
+            # Phase D: `_quarantine` verified 100% inside exclusive `0o700` dir;
+            # unlink ONLY `_qname` via pinned `_qdir_fd` while holding `_q_fd`.
+            _ok_u = _cln_u_own(_qname, _own, dir_fd=_qdir_fd, expected_t5=_qt1, expected_mode=_qm1)
+            if not _ok_u:
+                if _qdir_still_at_path():
+                    _w_u = f'WARNING: residual {_label} {_quarantine} (quarantined) could not be removed; preserving file'
+                    _rec_displaced(_quarantine)
+                    _rec_residual_qdir(_qdir)
+                else:
+                    _w_u = (
+                        f'WARNING: residual {_label} {_quarantine} (quarantined) could not be removed '
+                        f'and quarantine directory {_qdir} moved/replaced; resynchronize required'
+                    )
+                    _mark_cleanup_unstable(_w_u)
+                _record_publish_warning(_w_u)
+                _warns.append(_w_u)
+                return
+            _q_unlinked = True
+            # Codex P79-M1 & P80-M1: verify `_qdir` pathname STILL refers to pinned `_qdir_fd`
+            # (dev, ino) before calling `os.rmdir(_qdir)` so a swapped replacement dir is NEVER removed!
+            _rmdir_if_owned(_qdir, (_qdfs.st_dev, _qdfs.st_ino), _warn_on_err=True)
+            # Best-effort link-count sanity check on pinned `_q_fd` (catches hardlink-retained swaps):
+            try:
+                _nlink_post = os.fstat(_q_fd).st_nlink
+            except OSError as _oe_nl:
+                _w_nl = f'WARNING: post-unlink link-count verification failed for {_quarantine} ({_oe_nl}); resynchronize required'
+                _record_publish_warning(_w_nl)
+                _warns.append(_w_nl)
+                _mark_cleanup_unstable(_w_nl)
+                return
+            if _nlink_post >= _nlink_pre:
+                _w_sub = (
+                    f'WARNING: competing entry substituted at quarantine path {_quarantine} '
+                    f'before unlink (inode nlink remained {_nlink_post}/{_nlink_pre}); resynchronize required'
+                )
+                _record_publish_warning(_w_sub)
+                _warns.append(_w_sub)
+                _mark_cleanup_unstable(_w_sub)
+                return
+
+            # Phase E (Codex P76-H6, P76-H7, P77-H4, P78-H3, P78-H4, P78-M4):
+            # Stabilized post-unlink double-read on pinned `_q_fd` + lazy spill recovery
+            # that NEVER deletes a write+flush-completed recovery file on post-write fstat/reopen
+            # EIO, distinguishes confirmed ENOENT from transient EIO, and revalidates `_rec_p`
+            # AFTER final `_q_fd` fstat!
+            def _capture_stable_fd(_fd_s):
+                for _ in range(8):
+                    _sb = os.fstat(_fd_s)
+                    _buf = _read_all_fd(_fd_s)
+                    _sa = os.fstat(_fd_s)
+                    _tb = (_sb.st_dev, _sb.st_ino, _sb.st_size, _sb.st_mtime_ns, _sb.st_ctime_ns, _cln_st.S_IMODE(_sb.st_mode))
+                    _ta = (_sa.st_dev, _sa.st_ino, _sa.st_size, _sa.st_mtime_ns, _sa.st_ctime_ns, _cln_st.S_IMODE(_sa.st_mode))
+                    if _tb == _ta and len(_buf) == _sa.st_size:
+                        return _buf, _sa
+                return None, None
+
+            try:
+                _post_b, _pfs_post = _capture_stable_fd(_q_fd)
+            except OSError as _oe_post:
+                _w_peio = (
+                    f'WARNING: post-unlink verification read failed on unlinked {_label} {_p} ({_oe_post}); '
+                    f'resynchronize required'
+                )
+                _record_publish_warning(_w_peio)
+                _warns.append(_w_peio)
+                _mark_cleanup_unstable(_w_peio)
+                return
+            if _post_b is None or _pfs_post is None:
+                _w_unst = (
+                    f'WARNING: concurrent edits remained unstable on unlinked {_label} {_p}; '
+                    f'recovery could not stabilize; resynchronize required'
+                )
+                _record_publish_warning(_w_unst)
+                _warns.append(_w_unst)
+                _mark_cleanup_unstable(_w_unst)
+                return
+            _post_mode = _cln_st.S_IMODE(_pfs_post.st_mode)
+            _post_dig = _cln_hl.sha256(_post_b).hexdigest()
+            _changed_post = (
+                _pfs_post.st_size != len(_q_b)
+                or _pfs_post.st_mtime_ns != _qt1[3]
+                or _post_mode != _qm1
+                or (_bdig and _post_dig != _bdig)
+                or _post_b != _q_b
+            )
+            if _changed_post:
+                # Codex P78-H4: try same-directory recovery FIRST; resolve spill tempdir
+                # LAZILY only after local ENOSPC/EROFS so gettempdir() failure never blocks local recovery!
+                _local_rec_p = f"{_p}.recovered.{os.getpid()}.{_cln_uuid.uuid4().hex}.kicad_pcb"
+                _last_rec_err = None
+                _rec_done = False
+
+                def _try_materialize_rec(_rec_p):
+                    nonlocal _last_rec_err, _rec_done
+                    _rec_created = False
+                    _rec_init_own = None
+                    _rec_t5 = None
+                    _rec_written_complete = False
+                    try:
+                        with open(_rec_p, 'xb') as _rf_rec:
+                            _rec_created = True
+                            _rfd = _rf_rec.fileno()
+                            _rfs0 = os.fstat(_rfd)
+                            _rec_init_own = (_rfs0.st_dev, _rfs0.st_ino, _rfs0.st_size, _rfs0.st_mtime_ns)
+                            os.fchmod(_rfd, _post_mode)
+                            _mv = memoryview(_post_b)
+                            _off = 0
+                            while _off < len(_post_b):
+                                _nw = _rf_rec.write(_mv[_off:])
+                                if not _nw or _nw <= 0:
+                                    raise OSError(_cln_errno.EIO, 'short write during recovery materialization')
+                                _off += _nw
+                            _rf_rec.flush()
+                            # Codex P78-H3: mark write+flush complete BEFORE post-flush fstat
+                            # so a post-flush fstat EIO NEVER deletes the complete recovery file!
+                            _rec_written_complete = True
+                            _rfs = os.fstat(_rfd)
+                            if _rfs.st_size != len(_post_b) or _cln_st.S_IMODE(_rfs.st_mode) != _post_mode:
+                                raise OSError(_cln_errno.EIO, 'recovery descriptor size/mode mismatch after flush')
+                            _rec_t5 = (_rfs.st_dev, _rfs.st_ino, _rfs.st_size, _rfs.st_mtime_ns, _rfs.st_ctime_ns)
+                        # Reopen with O_NOFOLLOW to verify no foreign substitution/truncation!
+                        _vfd = None
+                        try:
+                            _vfd = os.open(_rec_p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                            _vfs1 = os.fstat(_vfd)
+                            _vt1 = (_vfs1.st_dev, _vfs1.st_ino, _vfs1.st_size, _vfs1.st_mtime_ns, _vfs1.st_ctime_ns)
+                            if (not _cln_st.S_ISREG(_vfs1.st_mode)
+                                    or _vt1 != _rec_t5
+                                    or _cln_st.S_IMODE(_vfs1.st_mode) != _post_mode):
+                                raise OSError(_cln_errno.EIO, 'recovery file identity/mode mismatch on reopen')
+                            _rb = _read_all_fd(_vfd)
+                            _vfs2 = os.fstat(_vfd)
+                            _vt2 = (_vfs2.st_dev, _vfs2.st_ino, _vfs2.st_size, _vfs2.st_mtime_ns, _vfs2.st_ctime_ns)
+                            if (_vt2 != _rec_t5 or _cln_hl.sha256(_rb).hexdigest() != _post_dig):
+                                raise OSError(_cln_errno.EIO, 'recovery file content/metadata verification failed')
+                        finally:
+                            if _vfd is not None:
+                                try:
+                                    os.close(_vfd)
+                                except OSError:
+                                    pass
+                        # Closing lstat AFTER os.close(_vfd)!
+                        _vls = os.lstat(_rec_p)
+                        _vl_t = (_vls.st_dev, _vls.st_ino, _vls.st_size, _vls.st_mtime_ns, _vls.st_ctime_ns)
+                        if (not _cln_st.S_ISREG(_vls.st_mode)
+                                or _vl_t != _rec_t5
+                                or _cln_st.S_IMODE(_vls.st_mode) != _post_mode):
+                            raise OSError(_cln_errno.EIO, 'recovery file replaced during verification close')
+                        # Verify pinned `_q_fd` did not change AGAIN while writing `_rec_p`!
+                        _pfs_fin = os.fstat(_q_fd)
+                        # Codex P78-M4: revalidate `_rec_p` AFTER final `_q_fd` fstat so a
+                        # substitution during `_q_fd` fstat is never advertised as valid!
+                        _vls_fin = os.lstat(_rec_p)
+                        _vl_ft = (_vls_fin.st_dev, _vls_fin.st_ino, _vls_fin.st_size, _vls_fin.st_mtime_ns, _vls_fin.st_ctime_ns)
+                        if (not _cln_st.S_ISREG(_vls_fin.st_mode)
+                                or _vl_ft != _rec_t5
+                                or _cln_st.S_IMODE(_vls_fin.st_mode) != _post_mode):
+                            raise OSError(_cln_errno.EIO, 'recovery file replaced during final source verification')
+                        if (_pfs_fin.st_size != _pfs_post.st_size
+                                or _pfs_fin.st_mtime_ns != _pfs_post.st_mtime_ns
+                                or _pfs_fin.st_ctime_ns != _pfs_post.st_ctime_ns
+                                or _cln_st.S_IMODE(_pfs_fin.st_mode) != _post_mode):
+                            _w_late = (
+                                f'WARNING: additional concurrent edit occurred on unlinked {_label} {_p} '
+                                f'during recovery write; partial snapshot at {_rec_p}; resynchronize required'
+                            )
+                            _record_publish_warning(_w_late)
+                            _warns.append(_w_late)
+                            _rec_displaced(_rec_p)
+                            _mark_cleanup_unstable(_w_late)
+                            _rec_done = True
+                            return False
+                        _w_rec = (
+                            f'WARNING: concurrent edit detected on unlinked {_label} {_p}; '
+                            f'recovered edited payload to {_rec_p}'
+                        )
+                        _record_publish_warning(_w_rec)
+                        _warns.append(_w_rec)
+                        _rec_displaced(_rec_p)
+                        _rec_done = True
+                        return False
+                    except OSError as _re_rec:
+                        _last_rec_err = _re_rec
+                        if _rec_written_complete:
+                            # Codex P77-H4, P78-H3, P78-M4: NEVER delete a write+flush-completed
+                            # recovery file on post-write fstat/reopen EIO! Distinguish confirmed
+                            # ENOENT/substitution (omit from displaced_paths) from transient I/O!
+                            _keep_pres = False
+                            _err_txt = str(_re_rec)
+                            _is_absent_or_bad = (
+                                isinstance(_re_rec, FileNotFoundError)
+                                or getattr(_re_rec, 'errno', None) == _cln_errno.ENOENT
+                                or 'mismatch' in _err_txt
+                                or 'replaced' in _err_txt
+                                or 'content/metadata verification failed' in _err_txt
+                            )
+                            if not _is_absent_or_bad:
+                                try:
+                                    _ls_k = os.lstat(_rec_p)
+                                    _lk_t5 = (_ls_k.st_dev, _ls_k.st_ino, _ls_k.st_size, _ls_k.st_mtime_ns, _ls_k.st_ctime_ns)
+                                    if _rec_t5 is not None:
+                                        if (_cln_st.S_ISREG(_ls_k.st_mode)
+                                                and _lk_t5 == _rec_t5
+                                                and _cln_st.S_IMODE(_ls_k.st_mode) == _post_mode):
+                                            _keep_pres = True
+                                    elif _rec_init_own is not None:
+                                        if (_cln_st.S_ISREG(_ls_k.st_mode)
+                                                and (_ls_k.st_dev, _ls_k.st_ino) == _rec_init_own[:2]
+                                                and _ls_k.st_size == len(_post_b)
+                                                and _cln_st.S_IMODE(_ls_k.st_mode) == _post_mode):
+                                            _keep_pres = True
+                                except FileNotFoundError:
+                                    _keep_pres = False
+                                except OSError:
+                                    _keep_pres = True
+                            _w_unv = (
+                                f'WARNING: concurrent edit detected on unlinked {_label} {_p}; '
+                                f'recovery file {_rec_p} written completely but verification failed ({_re_rec}); '
+                                f'preserving recovery file; resynchronize required'
+                                if _keep_pres else
+                                f'WARNING: concurrent edit detected on unlinked {_label} {_p} '
+                                f'and verified recovery failed ({_re_rec}); resynchronize required'
+                            )
+                            _record_publish_warning(_w_unv)
+                            _warns.append(_w_unv)
+                            if _keep_pres:
+                                _rec_displaced(_rec_p)
+                            _mark_cleanup_unstable(_w_unv)
+                            _rec_done = True
+                            return False
+                        # Pre-completion failure (initial fstat / fchmod / short write / ENOSPC):
+                        # attempt owned cleanup AND verify absence; if an incomplete/empty file
+                        # remains on disk, report it separately in `residual_recovery_paths` (Codex P79-M2)!
+                        if _rec_created:
+                            _u_inc_ok = _cln_u_own(_rec_p, _rec_init_own) if _rec_init_own is not None else False
+                            _still_there = True
+                            if _u_inc_ok:
+                                try:
+                                    os.lstat(_rec_p)
+                                    _still_there = True
+                                except FileNotFoundError:
+                                    _still_there = False
+                                except OSError:
+                                    _still_there = True
+                            else:
+                                try:
+                                    os.lstat(_rec_p)
+                                    _still_there = True
+                                except FileNotFoundError:
+                                    _still_there = False
+                                except OSError:
+                                    _still_there = True
+                            if _still_there:
+                                _w_res_inc = (
+                                    f'WARNING: incomplete residual recovery file {_rec_p} could not be removed '
+                                    f'after pre-completion failure ({_re_rec}); resynchronize required'
+                                )
+                                _record_publish_warning(_w_res_inc)
+                                _warns.append(_w_res_inc)
+                                if isinstance(commit_state, dict):
+                                    _res_l = commit_state.setdefault('residual_recovery_paths', [])
+                                    if _rec_p not in _res_l:
+                                        _res_l.append(_rec_p)
+                                _mark_cleanup_unstable(_w_res_inc)
+                        return getattr(_re_rec, 'errno', None) in (_cln_errno.ENOSPC, _cln_errno.EROFS)
+
+                _want_spill = _try_materialize_rec(_local_rec_p)
+                if _want_spill and not _rec_done:
+                    try:
+                        import tempfile as _cln_tf
+                        _spill_dir = _cln_tf.gettempdir()
+                        _spill_rec_p = os.path.join(
+                            _spill_dir,
+                            f"{os.path.basename(_p)}.recovered.{os.getpid()}.{_cln_uuid.uuid4().hex}.kicad_pcb",
+                        )
+                    except OSError as _oe_td:
+                        _last_rec_err = _oe_td
+                        _spill_rec_p = None
+                    if _spill_rec_p:
+                        _try_materialize_rec(_spill_rec_p)
+                if not _rec_done:
+                    _w_recf = (
+                        f'WARNING: concurrent edit detected on unlinked {_label} {_p} '
+                        f'and verified recovery failed ({_last_rec_err}); resynchronize required'
+                    )
+                    _record_publish_warning(_w_recf)
+                    _warns.append(_w_recf)
+                    _mark_cleanup_unstable(_w_recf)
+        except OSError as _oe_q:
+            if _q_unlinked:
+                _w_qio = (
+                    f'WARNING: post-unlink recovery/verification failed for {_label} {_p} ({_oe_q}); '
+                    f'resynchronize required'
+                )
+                _record_publish_warning(_w_qio)
+                _warns.append(_w_qio)
+                _mark_cleanup_unstable(_w_qio)
+            else:
+                # Quarantine file was NEVER unlinked — preserve it on disk and alert!
+                if _qdir_still_at_path():
+                    _w_qio = (
+                        f'WARNING: quarantined {_label} {_quarantine} could not be read/verified ({_oe_q}); '
+                        f'preserving quarantined file; resynchronize required'
+                    )
+                    _rec_displaced(_quarantine)
+                    _rec_residual_qdir(_qdir)
+                else:
+                    _w_qio = (
+                        f'WARNING: quarantined {_label} {_quarantine} could not be read/verified ({_oe_q}) '
+                        f'and quarantine directory {_qdir} moved/replaced; resynchronize required'
+                    )
+                _record_publish_warning(_w_qio)
+                _warns.append(_w_qio)
+                _mark_cleanup_unstable(_w_qio)
+        finally:
+            if _q_fd is not None:
+                try:
+                    os.close(_q_fd)
+                except OSError:
+                    pass
+            if _qdir_fd is not None:
+                try:
+                    os.close(_qdir_fd)
+                except OSError:
+                    pass
+
+    if not bak.get('moved'):
+        _safe_drop_retained(bak.get('path'), bak.get('owner'), _bmode, 'backup file')
+    _safe_drop_retained(
+        bak.get('secondary_path'), bak.get('secondary_owner'),
+        bak.get('secondary_mode', _bmode), 'displaced original temp file',
+    )
+    return '; '.join(_warns) if _warns else None
+
+def _commit_pcb_temp(
+    tmp_pcb: str, phys_out: str, dst_was_absent: bool,
+    tmp_fd_stat=None, payload_bytes: Optional[bytes] = None,
+    orig_mode: Optional[int] = None,
+    commit_state: Optional[dict] = None,
+    dir_fd: Optional[int] = None,
+    dst_pcb_check=None,
+    staged_expected_t5=None,
+    staged_expected_mode: Optional[int] = None,
+    dst_orig_bytes: Optional[bytes] = None,
+    dst_orig_digest: Optional[str] = None,
+    defer_backup_cleanup: bool = False,
+) -> None:
+    """Commit staged ``tmp_pcb`` to ``phys_out``. Sets ``commit_state['committed'] = True``
+    IMMEDIATELY upon any irreversible disk publication transition (Codex P53-H4)
+    so uncertain post-commit verification (e.g. transient EIO) NEVER rolls back
+    committed live copper or siblings, while confirmed pre-commit/same-inode
+    content tampering is detected via 4-tuple lstat/fstat + SHA-256 (Codex P52-H6,
+    P53-H5, P53-M4). Uses coordinated atomic replacement + recovery backup
+    preserved across unrecovered failures (Codex P65-H1..P70-H9)."""
+    import errno as _errno_c
+    import stat as _stat_c
+    from fix_kicad_drc_settings import (
+        _stat_tuple_from_file as _rp_st_file,
+        _unlink_if_owned as _rp_unlink_owned,
+    )
+    def _chk_staged_now():
+        if staged_expected_t5 is None and staged_expected_mode is None:
+            return
+        try:
+            _pre_stg = os.lstat(tmp_pcb)
+        except OSError as _se_stg:
+            raise RuntimeError(f'staged pcb missing before commit: {tmp_pcb}') from _se_stg
+        _pre_stg_t5 = (
+            _pre_stg.st_dev, _pre_stg.st_ino, _pre_stg.st_size,
+            _pre_stg.st_mtime_ns, _pre_stg.st_ctime_ns,
+        )
+        if (not _stat_c.S_ISREG(_pre_stg.st_mode)
+                or (staged_expected_t5 is not None and _pre_stg_t5 != staged_expected_t5)
+                or (staged_expected_mode is not None and _stat_c.S_IMODE(_pre_stg.st_mode) != staged_expected_mode)):
+            raise RuntimeError(f'staged pcb mode, content, or stat changed before commit: {tmp_pcb}')
+
+    if dst_was_absent:
+        # Codex P75-H5 & P76-H4: ONE centralized abort helper for BOTH hardlink and
+        # exclusive-create fallback, covering BOTH exceptions AND negative verification
+        # outcomes (`mismatch`/`missing`/`unstable`). Confirms actual absence via `lstat`;
+        # if `phys_out` is NOT confirmed absent, marks `committed=True`, `post_commit_unstable`,
+        # `resync_required=True` so live copper/siblings are NOT rolled back and `"output untouched"`
+        # is NEVER claimed while an orphaned output remains on disk!
+        def _abort_new_dest_commit(_owned_st, _pub_m, _reason, _cause=None):
+            _uok1 = (
+                _rp_unlink_owned(os.path.basename(phys_out), _owned_st, dir_fd=dir_fd)
+                if (dir_fd is not None and _owned_st is not None) else True
+            )
+            _uok2 = _rp_unlink_owned(phys_out, _owned_st) if _owned_st is not None else True
+            _gone_ok = False
+            if _owned_st is None or (_uok1 and _uok2):
+                try:
+                    os.lstat(phys_out)
+                    _gone_ok = False
+                except FileNotFoundError:
+                    _gone_ok = True
+                except OSError:
+                    _gone_ok = False
+            _cleanup_owned_temp(tmp_pcb, tmp_fd_stat, dir_fd=dir_fd)
+            if _gone_ok:
+                _record_publish_warning(f'WARNING: aborted newly created output {phys_out} ({_reason})')
+                _err = RuntimeError(f'competing output pcb during commit: {phys_out} ({_reason})')
+                if _cause is not None:
+                    raise _err from _cause
+                raise _err
+            if commit_state is not None:
+                commit_state['committed'] = True
+                commit_state['published_fd_stat'] = _owned_st
+                commit_state['published_mode'] = _pub_m
+                commit_state['post_commit_unstable'] = _reason
+                commit_state['resync_required'] = True
+            _record_publish_warning(
+                f'WARNING: new output commit failed for {phys_out} ({_reason}) '
+                f'and owned cleanup did not confirm output removal; resynchronize required'
+            )
+            _err_u = RuntimeError(f'output post-commit verification remained unstable: {phys_out} ({_reason})')
+            if _cause is not None:
+                raise _err_u from _cause
+            raise _err_u
+
+        _chk_staged_now()
+        try:
+            os.link(tmp_pcb, phys_out)
+        except FileExistsError:
+            raise RuntimeError(f'competing output pcb appeared before commit: {phys_out}')
+        except (OSError, AttributeError) as _le:
+            _en = getattr(_le, 'errno', None)
+            if isinstance(_le, OSError) and _en not in (
+                _errno_c.EXDEV, _errno_c.EPERM, _errno_c.ENOTSUP, _errno_c.ENOSYS,
+                getattr(_errno_c, 'EOPNOTSUPP', _errno_c.ENOTSUP),
+            ):
+                raise
+            if not isinstance(payload_bytes, bytes):
+                raise RuntimeError(f'missing verified payload bytes for fallback commit: {phys_out}')
+            _dst_fd_st = None
+            _fb_pub_mode = orig_mode
+            # Codex P77-H2: restrict competing-creation FileExistsError strictly to
+            # `open(phys_out, 'xb')`! Once created, EVERY exception (including a later
+            # FileExistsError from verification) routes through `_abort_new_dest_commit()`!
+            try:
+                _df_open = open(phys_out, 'xb')
+            except FileExistsError:
+                raise RuntimeError(f'competing output pcb appeared before commit: {phys_out}')
+            try:
+                with _df_open as _df:
+                    _dst_fd_st = _rp_st_file(_df, phys_out)
+                    if _dst_fd_st is None:
+                        raise OSError(_errno_c.EIO, 'unable to capture fallback descriptor ownership')
+                    if orig_mode is not None:
+                        os.fchmod(_df.fileno(), orig_mode)
+                    _fb_pub_mode = _stat_c.S_IMODE(os.fstat(_df.fileno()).st_mode)
+                    _written = _df.write(payload_bytes)
+                    if _written != len(payload_bytes):
+                        raise OSError(_errno_c.EIO, 'short write during fallback commit')
+                    _df.flush()
+                    _post_st = _rp_st_file(_df, phys_out)
+                    if _post_st is None or _post_st[2] != len(payload_bytes) or _post_st[:2] != _dst_fd_st[:2]:
+                        raise OSError(_errno_c.EIO, 'fallback commit descriptor identity/size mismatch')
+                    if _stat_c.S_IMODE(os.fstat(_df.fileno()).st_mode) != _fb_pub_mode:
+                        raise OSError(_errno_c.EIO, 'fallback commit permissions changed during write')
+                    _dst_fd_st = _post_st
+                _fb_obs = {}
+                try:
+                    _vf_st, _vf_msg = _verify_published_pcb(phys_out, _dst_fd_st, payload_bytes, expected_mode=_fb_pub_mode, observed_out=_fb_obs)
+                except TypeError:
+                    _fb_obs = None
+                    try:
+                        _vf_st, _vf_msg = _verify_published_pcb(phys_out, _dst_fd_st, payload_bytes, expected_mode=_fb_pub_mode)
+                    except TypeError:
+                        _vf_st, _vf_msg = _verify_published_pcb(phys_out, _dst_fd_st, payload_bytes)
+            except Exception as _fb_exc:
+                _abort_new_dest_commit(
+                    _dst_fd_st, _fb_pub_mode,
+                    f'fallback commit error ({type(_fb_exc).__name__}: {_fb_exc})',
+                    _cause=_fb_exc,
+                )
+            if _vf_st in ('mismatch', 'missing', 'unstable'):
+                _abort_new_dest_commit(_dst_fd_st, _fb_pub_mode, f'fallback {_vf_st}: {_vf_msg}')
+            if commit_state is not None:
+                commit_state['committed'] = True
+                commit_state['published_fd_stat'] = _dst_fd_st
+                commit_state['published_stat_sig'] = _fb_obs.get('t5') if isinstance(_fb_obs, dict) else None
+                commit_state['published_mode'] = _fb_pub_mode
+            if _vf_st == 'uncertain':
+                _record_publish_warning(f'WARNING: post-commit verification uncertain for {phys_out}: {_vf_msg}')
+            _cleanup_owned_temp(tmp_pcb, tmp_fd_stat, dir_fd=dir_fd)
+            return
+        _hl_pub_mode = staged_expected_mode if staged_expected_mode is not None else orig_mode
+        _hl_obs = {}
+        try:
+            try:
+                _vl_st, _vl_msg = _verify_published_pcb(phys_out, tmp_fd_stat, payload_bytes, expected_mode=_hl_pub_mode, observed_out=_hl_obs)
+            except TypeError:
+                _hl_obs = None
+                try:
+                    _vl_st, _vl_msg = _verify_published_pcb(phys_out, tmp_fd_stat, payload_bytes, expected_mode=_hl_pub_mode)
+                except TypeError:
+                    _vl_st, _vl_msg = _verify_published_pcb(phys_out, tmp_fd_stat, payload_bytes)
+        except Exception as _vle:
+            _abort_new_dest_commit(
+                tmp_fd_stat, _hl_pub_mode,
+                f'post-hardlink verification error ({type(_vle).__name__}: {_vle})',
+                _cause=_vle,
+            )
+        if _vl_st in ('mismatch', 'missing', 'unstable'):
+            _hl_lbl = 'mismatched hardlink' if _vl_st == 'mismatch' else f'hardlink {_vl_st}'
+            _abort_new_dest_commit(tmp_fd_stat, _hl_pub_mode, f'{_hl_lbl}: {_vl_msg}')
+        if commit_state is not None:
+            commit_state['committed'] = True
+            commit_state['published_fd_stat'] = tmp_fd_stat
+            commit_state['published_stat_sig'] = _hl_obs.get('t5') if isinstance(_hl_obs, dict) else None
+            commit_state['published_mode'] = _hl_pub_mode
+        if _vl_st == 'uncertain':
+            _record_publish_warning(f'WARNING: post-commit verification uncertain for {phys_out}: {_vl_msg}')
+        _cleanup_owned_temp(tmp_pcb, tmp_fd_stat, dir_fd=dir_fd)
+        # Codex P93-M1: unlinking the staging hardlink can advance destination ctime;
+        # refresh the verified 5-tuple post-unlink signature so callers never see stale ctime!
+        if commit_state is not None and _vl_st == 'ok':
+            _hl_post_obs = {}
+            try:
+                _vl2_st, _ = _verify_published_pcb(
+                    phys_out, tmp_fd_stat, payload_bytes,
+                    expected_mode=_hl_pub_mode, observed_out=_hl_post_obs,
+                )
+                if _vl2_st == 'ok' and isinstance(_hl_post_obs.get('t5'), tuple) and len(_hl_post_obs['t5']) == 5:
+                    commit_state['published_stat_sig'] = _hl_post_obs['t5']
+            except (TypeError, OSError):
+                pass
+        return
+
+    _bak_info = None
+    _pre_dst_t5_exp = None
+    _pre_dst_mode_exp = orig_mode
+    if dst_pcb_check is not None and len(dst_pcb_check) >= 2 and dst_pcb_check[1] is not None:
+        _pre_dst_p = dst_pcb_check[0]
+        _pre_dst_t5_exp = dst_pcb_check[1]
+        _pre_dst_mode_exp = dst_pcb_check[2] if len(dst_pcb_check) >= 3 else orig_mode
+        _bak_info = _create_verified_replace_backup(
+            _pre_dst_p, _pre_dst_t5_exp, _pre_dst_mode_exp,
+            dst_orig_bytes, dst_orig_digest, dir_fd=dir_fd,
+        )
+    _handoff_bak = False
+    try:
+        _exp_ctime_now = (
+            _bak_info['t5'][4] if (isinstance(_bak_info, dict) and _bak_info.get('is_hardlink'))
+            else (_pre_dst_t5_exp[4] if _pre_dst_t5_exp is not None else None)
+        )
+        _atomic_replace_verified(
+            tmp_pcb, phys_out,
+            tmp_fd_stat=tmp_fd_stat,
+            staged_expected_t5=staged_expected_t5,
+            staged_expected_mode=staged_expected_mode,
+            dst_t5_exp=_pre_dst_t5_exp,
+            dst_expected_ctime=_exp_ctime_now,
+            orig_mode=_pre_dst_mode_exp,
+            dst_orig_digest=dst_orig_digest,
+            bak=_bak_info,
+            commit_state=commit_state,
+            dir_fd=dir_fd,
+        )
+        if commit_state is not None:
+            commit_state['committed'] = True
+            commit_state['published_fd_stat'] = tmp_fd_stat
+            commit_state['published_mode'] = orig_mode if orig_mode is not None else staged_expected_mode
+        _vp_obs = {}
+        _vp_escaped_exc = None
+        try:
+            try:
+                _vr_st, _vr_msg = _verify_published_pcb(
+                    phys_out, tmp_fd_stat, payload_bytes,
+                    expected_mode=orig_mode, observed_out=_vp_obs,
+                )
+            except TypeError:
+                _vp_obs = None
+                try:
+                    _vr_st, _vr_msg = _verify_published_pcb(phys_out, tmp_fd_stat, payload_bytes, expected_mode=orig_mode)
+                except TypeError:
+                    _vr_st, _vr_msg = _verify_published_pcb(phys_out, tmp_fd_stat, payload_bytes)
+        except Exception as _vp_e_c:
+            # Codex P74-M2: convert escaping immediate post-exchange verification exceptions
+            # into explicit post_commit_unstable recovery state (preserving backup + warnings)!
+            _vp_escaped_exc = _vp_e_c
+            _vr_st = 'unstable'
+            _vr_msg = f'post-replace verification error ({type(_vp_e_c).__name__}: {_vp_e_c})'
+        if _vp_escaped_exc is not None:
+            if isinstance(_bak_info, dict):
+                _bak_info['preserve'] = True
+                _bak_info['authorized_delete'] = False
+            if commit_state is not None:
+                _vbp_ve = _select_verified_backup_path(_bak_info) if isinstance(_bak_info, dict) else None
+                if _vbp_ve:
+                    commit_state['preserved_backup'] = _vbp_ve
+                else:
+                    commit_state.pop('preserved_backup', None)
+                commit_state['post_commit_unstable'] = _vr_msg
+            _record_publish_warning(f'WARNING: post-replace verification failed with exception for {phys_out}: {_vr_msg}; backup preserved')
+            raise RuntimeError(f'output post-commit verification remained unstable: {phys_out} ({_vr_msg})') from _vp_escaped_exc
+        if commit_state is not None and isinstance(_vp_obs, dict) and _vp_obs.get('t5') is not None:
+            commit_state['published_stat_sig'] = _vp_obs['t5']
+        if _vr_st in ('uncertain', 'unstable'):
+            _record_publish_warning(f'WARNING: post-replace verification {_vr_st} for {phys_out}: {_vr_msg}')
+            if _vr_st == 'unstable' and isinstance(_bak_info, dict):
+                _bak_info['preserve'] = True
+                _bak_info['authorized_delete'] = False
+                if commit_state is not None:
+                    _vbp_u = _select_verified_backup_path(_bak_info)
+                    if _vbp_u:
+                        commit_state['preserved_backup'] = _vbp_u
+                    else:
+                        commit_state.pop('preserved_backup', None)
+        elif _vr_st in ('mismatch', 'missing'):
+            if _vr_st == 'mismatch' and _bak_info is not None:
+                _restore_verified_backup(
+                    _bak_info, phys_out, tmp_fd_stat,
+                    commit_state=commit_state, dir_fd=dir_fd,
+                    expected_bad_obs=_vp_obs,
+                )
+            elif _vr_st == 'missing' and isinstance(_bak_info, dict):
+                # Codex P70-H7, P72-H8, P73-M2: destination vanished right after replace -> preserve & revalidate backup!
+                _bak_info['preserve'] = True
+                _bak_info['authorized_delete'] = False
+                if commit_state is not None:
+                    _vbp_m = _select_verified_backup_path(_bak_info)
+                    if _vbp_m:
+                        commit_state['preserved_backup'] = _vbp_m
+                    else:
+                        commit_state.pop('preserved_backup', None)
+            if commit_state is not None:
+                commit_state['post_commit_mismatch'] = _vr_msg
+            raise RuntimeError(f'competing output pcb {_vr_st} during commit: {phys_out} ({_vr_msg})')
+        if defer_backup_cleanup and commit_state is not None and isinstance(_bak_info, dict):
+            commit_state['_backup_info'] = _bak_info
+            _handoff_bak = True
+        elif isinstance(_bak_info, dict) and _vr_st == 'ok':
+            _bak_info['preserve'] = False
+            _bak_info['authorized_delete'] = True
+        elif isinstance(_bak_info, dict) and _vr_st == 'uncertain':
+            _bak_info['preserve'] = True
+            _bak_info['authorized_delete'] = False
+            if commit_state is not None:
+                _vbp_unc = _select_verified_backup_path(_bak_info)
+                if _vbp_unc:
+                    commit_state['preserved_backup'] = _vbp_unc
+                else:
+                    commit_state.pop('preserved_backup', None)
+    finally:
+        if not _handoff_bak:
+            _cleanup_backup_strict(_bak_info, dir_fd=dir_fd, commit_state=commit_state)
+
+def _verify_commit_stability(
+    phys_in_pcb: str, source_digest: str, sibling_targets: list,
+    dst_pcb_check=None, alias_check=None, staged_pcb_check=None,
+) -> bool:
+    """Jointly verify that the source PCB (by SHA-256), any distinct
+    destination PCB's initial existence/identity (`dst_pcb_check`), the staged
+    temp PCB (`staged_pcb_check = (tmp_path, fd_stat, expected_sha256)`), the
+    output alias/parent directory (`alias_check`), AND every target's
+    `.kicad_pro`/`.kicad_dru` siblings match their validated snapshots with
+    pre/post stat stability across the ENTIRE file set
+    (Codex P46-H2, P46-H3, P47-H4, P47-M1, P48-M2, P49-H5, P50-H3, P50-H5)."""
+    import hashlib as _vc_hl
+    from kicad_dru import (
+        _stat_sibling_strict as _vc_stat,
+        resolve_sibling_project_file_strict as _vc_res_s,
+    )
+    if not _verify_alias_unchanged(alias_check):
+        return False
+    # 1. Pre-stat source PCB, distinct destination PCB, staged PCB, AND all target siblings
+    _st_pcb_pre = None
+    if phys_in_pcb and source_digest is not None:
+        _st_pcb_pre, _err_pcb_pre = _vc_stat(phys_in_pcb)
+        if _err_pcb_pre or _st_pcb_pre is None:
+            return False
+    _dst_exp_mode = None
+    if dst_pcb_check is not None:
+        _dst_p, _dst_init_st = dst_pcb_check[0], dst_pcb_check[1]
+        _dst_exp_mode = dst_pcb_check[2] if len(dst_pcb_check) >= 3 else None
+        _st_dst_pre, _err_dst_pre = _vc_stat(_dst_p)
+        if _err_dst_pre or _st_dst_pre != _dst_init_st:
+            return False
+    _st_stg_pre = None
+    _stg_exp_mode = None
+    _stg_exp_t5 = None
+    if staged_pcb_check is not None:
+        import stat as _vc_stat_m
+        _stg_p, _stg_fd_st, _stg_dig = staged_pcb_check[0], staged_pcb_check[1], staged_pcb_check[2]
+        _stg_exp_mode = staged_pcb_check[3] if len(staged_pcb_check) >= 4 else None
+        _stg_exp_t5 = staged_pcb_check[4] if len(staged_pcb_check) >= 5 else None
+        if _stg_fd_st is None:
+            return False
+        try:
+            _stl_pre = os.lstat(_stg_p)
+            if not _vc_stat_m.S_ISREG(_stl_pre.st_mode):
+                return False
+            if _stg_exp_mode is not None and _vc_stat_m.S_IMODE(_stl_pre.st_mode) != _stg_exp_mode:
+                return False
+            _st_stg_pre = (_stl_pre.st_dev, _stl_pre.st_ino, _stl_pre.st_size, _stl_pre.st_mtime_ns, _stl_pre.st_ctime_ns)
+        except OSError:
+            return False
+        if _st_stg_pre[:2] != _stg_fd_st[:2]:
+            return False
+        if _stg_exp_t5 is not None and _st_stg_pre != _stg_exp_t5:
+            return False
+    _pre_rows = []
+    for _tgt, _snap in (sibling_targets or ()):
+        if not isinstance(_snap, dict) or not _tgt:
+            continue
+        _p_pro, _, _st_pro_pre, _err_pro_pre = _vc_res_s(_tgt, '.kicad_pro')
+        _p_dru, _, _st_dru_pre, _err_dru_pre = _vc_res_s(_tgt, '.kicad_dru')
+        if _err_pro_pre or _err_dru_pre:
+            return False
+        _pre_rows.append((_tgt, _snap, _p_pro, _st_pro_pre, _p_dru, _st_dru_pre))
+    # 2. Read and verify source PCB digest, staged PCB digest, + all target sibling bytes
+    if phys_in_pcb and source_digest is not None:
+        try:
+            with open(phys_in_pcb, 'rb') as _pf:
+                if _vc_hl.sha256(_pf.read()).hexdigest() != source_digest:
+                    return False
+        except OSError:
+            return False
+    if staged_pcb_check is not None:
+        import stat as _vc_stat_m2
+        _stg_p, _stg_fd_st, _stg_dig = staged_pcb_check[0], staged_pcb_check[1], staged_pcb_check[2]
+        _stg_rfd = None
+        try:
+            _stg_rfd = os.open(_stg_p, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            _stf_r = os.fstat(_stg_rfd)
+            if (not _vc_stat_m2.S_ISREG(_stf_r.st_mode)
+                    or (_stf_r.st_dev, _stf_r.st_ino) != _stg_fd_st[:2]):
+                os.close(_stg_rfd)
+                _stg_rfd = None
+                return False
+            with os.fdopen(_stg_rfd, 'rb') as _sf_t:
+                _stg_rfd = None
+                if _vc_hl.sha256(_sf_t.read()).hexdigest() != _stg_dig:
+                    return False
+        except OSError:
+            if _stg_rfd is not None:
+                try:
+                    os.close(_stg_rfd)
+                except OSError:
+                    pass
+            return False
+    for _tgt, _snap, _p_pro, _st_pro_pre, _p_dru, _st_dru_pre in _pre_rows:
+        for _p_s, _st_s, _bk in ((_p_pro, _st_pro_pre, 'pro_raw_bytes'), (_p_dru, _st_dru_pre, 'dru_raw_bytes')):
+            _exp = _snap.get(_bk)
+            if _st_s is not None:
+                try:
+                    with open(_p_s, 'rb') as _sf:
+                        if _sf.read() != _exp:
+                            return False
+                except OSError:
+                    return False
+            elif _exp is not None:
+                return False
+    # 3. Post-stat source PCB, destination PCB, staged PCB, AND all target siblings!
+    if phys_in_pcb and source_digest is not None:
+        _st_pcb_post, _err_pcb_post = _vc_stat(phys_in_pcb)
+        if _err_pcb_post or _st_pcb_post != _st_pcb_pre:
+            return False
+    if dst_pcb_check is not None:
+        _dst_p, _dst_init_st = dst_pcb_check[0], dst_pcb_check[1]
+        _st_dst_post, _err_dst_post = _vc_stat(_dst_p)
+        if _err_dst_post or _st_dst_post != _dst_init_st:
+            return False
+    if staged_pcb_check is not None:
+        import stat as _vc_stat_m3
+        _stg_p, _stg_fd_st, _stg_dig = staged_pcb_check[0], staged_pcb_check[1], staged_pcb_check[2]
+        try:
+            _stl_post = os.lstat(_stg_p)
+            if not _vc_stat_m3.S_ISREG(_stl_post.st_mode):
+                return False
+            if _stg_exp_mode is not None and _vc_stat_m3.S_IMODE(_stl_post.st_mode) != _stg_exp_mode:
+                return False
+            _st_stg_post = (_stl_post.st_dev, _stl_post.st_ino, _stl_post.st_size, _stl_post.st_mtime_ns, _stl_post.st_ctime_ns)
+        except OSError:
+            return False
+        if _st_stg_post != _st_stg_pre or _st_stg_post[:2] != _stg_fd_st[:2]:
+            return False
+    for _tgt, _snap, _p_pro, _st_pro_pre, _p_dru, _st_dru_pre in _pre_rows:
+        _, _, _st_pro_post, _err_pro_post = _vc_res_s(_tgt, '.kicad_pro')
+        _, _, _st_dru_post, _err_dru_post = _vc_res_s(_tgt, '.kicad_dru')
+        if _err_pro_post or _err_dru_post:
+            return False
+        if _st_pro_pre != _st_pro_post or _st_dru_pre != _st_dru_post:
+            return False
+    if not _verify_alias_unchanged(alias_check):
+        return False
+    # Codex P64-H1, P65-H1, P65-H2: AFTER closing sibling & alias checks,
+    # re-verify source PCB FIRST, then staged PCB (5-tuple + mode), then
+    # destination PCB (5-tuple + mode) LAST right before return!
+    if phys_in_pcb and source_digest is not None:
+        _st_pcb_fin, _err_pcb_fin = _vc_stat(phys_in_pcb)
+        if _err_pcb_fin or _st_pcb_fin != _st_pcb_pre:
+            return False
+    if staged_pcb_check is not None:
+        import stat as _vc_stat_m4
+        _stg_p2, _stg_fd_st2 = staged_pcb_check[0], staged_pcb_check[1]
+        try:
+            _stl_fin = os.lstat(_stg_p2)
+            if not _vc_stat_m4.S_ISREG(_stl_fin.st_mode):
+                return False
+            if _stg_exp_mode is not None and _vc_stat_m4.S_IMODE(_stl_fin.st_mode) != _stg_exp_mode:
+                return False
+            _st_stg_fin = (_stl_fin.st_dev, _stl_fin.st_ino, _stl_fin.st_size, _stl_fin.st_mtime_ns, _stl_fin.st_ctime_ns)
+        except OSError:
+            return False
+        if _st_stg_fin != _st_stg_pre or _st_stg_fin[:2] != _stg_fd_st2[:2]:
+            return False
+    if dst_pcb_check is not None:
+        _dst_p2, _dst_init_st2 = dst_pcb_check[0], dst_pcb_check[1]
+        _st_dst_fin, _err_dst_fin = _vc_stat(_dst_p2)
+        if _err_dst_fin or _st_dst_fin != _dst_init_st2:
+            return False
+        if _dst_init_st2 is not None and _dst_exp_mode is not None:
+            import stat as _vc_stat_m5
+            try:
+                _dl_fin = os.lstat(_dst_p2)
+                if not _vc_stat_m5.S_ISREG(_dl_fin.st_mode) or _vc_stat_m5.S_IMODE(_dl_fin.st_mode) != _dst_exp_mode:
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+def _verify_output_siblings_match_snapshot(output_file: str, snap: dict) -> bool:
+    """Verify BOTH `.kicad_pro` and `.kicad_dru` beside ``output_file`` match
+    the pinned validated snapshot byte-for-byte with pre/post stat stability."""
+    _target = os.path.realpath(output_file) if os.path.islink(output_file) else output_file
+    return _verify_commit_stability('', None, [(_target, snap)])
+
+
+def _realpath_strict(path: str) -> str:
+    """Resolve symlinks along `path` without swallowing transient `OSError`
+    (such as `EIO`) inside `os.path.islink` / `os.path.realpath` (Codex P58-H5)."""
+    import errno as _rp_en
+    import stat as _rp_st
+    p = os.path.abspath(path)
+    seen_hops = 0
+    # Resolve component-by-component so every lstat/readlink error propagates!
+    parts = p.split(os.sep)
+    cur = os.sep if p.startswith(os.sep) else ''
+    idx = 1 if p.startswith(os.sep) else 0
+    while idx < len(parts):
+        comp = parts[idx]
+        idx += 1
+        if not comp or comp == '.':
+            continue
+        if comp == '..':
+            cur = os.path.dirname(cur) or os.sep
+            continue
+        nxt = os.path.join(cur, comp) if cur else comp
+        try:
+            ls = os.lstat(nxt)
+        except FileNotFoundError:
+            # Non-existent trailing path component: keep remaining components normalized
+            rest = [nxt] + parts[idx:]
+            return os.path.normpath(os.sep.join(r for r in rest if r != ''))
+        except OSError as _re:
+            if getattr(_re, 'errno', None) == _rp_en.ENOENT:
+                rest = [nxt] + parts[idx:]
+                return os.path.normpath(os.sep.join(r for r in rest if r != ''))
+            raise
+        if _rp_st.S_ISLNK(ls.st_mode):
+            seen_hops += 1
+            if seen_hops > 40:
+                raise OSError(_rp_en.ELOOP, f'too many symlink levels resolving {path}')
+            target = os.readlink(nxt)
+            if os.path.isabs(target):
+                cur = os.sep
+                tparts = [c for c in target.split(os.sep) if c]
+            else:
+                tparts = [c for c in target.split(os.sep) if c]
+            parts = tparts + parts[idx:]
+            idx = 0
+        else:
+            cur = nxt
+    return cur or os.sep
+
+
+def _verify_alias_unchanged_strict(alias_check) -> Tuple[str, Optional[str]]:
+    """Tri-state version of `_verify_alias_unchanged`: returns
+    ('ok', None), ('missing', reason), ('mismatch', reason), or ('uncertain', err)
+    using exception-preserving `_realpath_strict` so transient `EIO` inside symlink
+    resolution NEVER causes a false post-commit mismatch (Codex P56-H1, P56-H2,
+    P57-H1, P58-H5)."""
+    if alias_check is None:
+        return ('ok', None)
+    import errno as _va_en
+    import stat as _va_st
+    _MISSING_EN = frozenset((_va_en.ENOENT, _va_en.ENOTDIR, _va_en.ELOOP))
+    if len(alias_check) >= 8:
+        (_out_abs, _init_islink, _init_phys, _init_ltarget,
+         _init_par_phys, _init_par_id, _init_tpar_phys, _init_tpar_id) = alias_check[:8]
+    elif len(alias_check) >= 6:
+        _out_abs, _init_islink, _init_phys, _init_ltarget, _init_par_phys, _init_par_id = alias_check[:6]
+        _init_tpar_phys, _init_tpar_id = '', None
+    else:
+        _out_abs, _init_islink, _init_phys, _init_ltarget = alias_check[:4]
+        _init_par_phys, _init_par_id = '', None
+        _init_tpar_phys, _init_tpar_id = '', None
+    try:
+        _ls_out = os.lstat(_out_abs)
+        _cur_islink = _va_st.S_ISLNK(_ls_out.st_mode)
+        if _cur_islink != _init_islink:
+            return ('mismatch', f'output symlink state changed for {_out_abs}')
+        if _cur_islink and _init_ltarget is not None and os.readlink(_out_abs) != _init_ltarget:
+            return ('mismatch', f'output symlink target changed for {_out_abs}')
+        _cur_phys = _realpath_strict(_out_abs)
+        if _cur_phys != _init_phys:
+            return ('mismatch', f'output resolved target changed for {_out_abs}')
+        if _init_par_phys:
+            _cur_par_phys = _realpath_strict(os.path.dirname(_out_abs) or '.')
+            if _cur_par_phys != _init_par_phys:
+                return ('mismatch', f'output parent path changed for {_out_abs}')
+            if _init_par_id is not None:
+                _stp = os.stat(_cur_par_phys)
+                if (_stp.st_dev, _stp.st_ino) != _init_par_id:
+                    return ('mismatch', f'output parent directory replaced for {_out_abs}')
+        if _init_tpar_phys:
+            _cur_tpar_phys = _realpath_strict(os.path.dirname(_cur_phys) or '.')
+            if _cur_tpar_phys != _init_tpar_phys:
+                return ('mismatch', f'output target parent path changed for {_out_abs}')
+            if _init_tpar_id is not None:
+                _sttp = os.stat(_cur_tpar_phys)
+                if (_sttp.st_dev, _sttp.st_ino) != _init_tpar_id:
+                    return ('mismatch', f'output target parent directory replaced for {_out_abs}')
+    except (FileNotFoundError, NotADirectoryError) as _e_m:
+        return ('missing', f'output alias/parent missing: {_e_m}')
+    except OSError as _e_o:
+        if getattr(_e_o, 'errno', None) in _MISSING_EN:
+            return ('missing', f'output alias/parent unresolvable: {_e_o}')
+        return ('uncertain', f'output alias stat failed: {_e_o}')
+    return ('ok', None)
+
+
+def _verify_post_commit_joint(
+    phys_out: str,
+    expected_fd_stat,
+    expected_bytes: bytes,
+    sibling_targets: list,
+    alias_check=None,
+    expected_mode=None,
+    sibling_expected_modes=None,
+    observed_out: Optional[dict] = None,
+) -> Tuple[str, Optional[str]]:
+    """Jointly re-verify the published physical PCB (identity + SHA-256),
+    output alias/parent directory, AND all pinned rule siblings within one
+    pre/post stat window, preserving tri-state ('ok' / 'uncertain' / 'mismatch' /
+    'missing') semantics, supporting alias-to-physical sibling fallback matching
+    `resolve_sibling_project_file_strict`, and performing complete final-pass
+    stability/payload verification (Codex P56-H1..H3, P57-H1..H2, P57-M1,
+    P58-H2, P58-H5, P58-H6)."""
+    import errno as _pj_en
+    import hashlib as _pj_hl
+    import stat as _pj_st
+    _MISSING_EN = frozenset((_pj_en.ENOENT, _pj_en.ENOTDIR, _pj_en.ELOOP))
+    if not phys_out or expected_fd_stat is None or not isinstance(expected_bytes, bytes):
+        return ('mismatch', 'missing published pcb verification metadata')
+    _exp_dig = _pj_hl.sha256(expected_bytes).hexdigest()
+
+    def _stat_one_sib(_base: str):
+        try:
+            _ls = os.lstat(_base)
+        except FileNotFoundError:
+            return ('absent', _base, None, None)
+        except NotADirectoryError as _e_nd:
+            return ('unresolvable', _base, None, f'unresolvable sibling parent {_base}: {_e_nd}')
+        except OSError as _e_lo:
+            if getattr(_e_lo, 'errno', None) == _pj_en.ENOENT:
+                return ('absent', _base, None, None)
+            if getattr(_e_lo, 'errno', None) in (_pj_en.ENOTDIR, _pj_en.ELOOP):
+                return ('unresolvable', _base, None, f'unresolvable sibling {_base}: {_e_lo}')
+            return ('uncertain', _base, None, f'sibling lstat failed {_base}: {_e_lo}')
+        _exp_sm = None
+        if isinstance(sibling_expected_modes, dict) and sibling_expected_modes:
+            _exp_sm = sibling_expected_modes.get(os.path.abspath(_base))
+            if _exp_sm is None:
+                try:
+                    _exp_sm = sibling_expected_modes.get(os.path.realpath(_base))
+                except OSError:
+                    _exp_sm = None
+        if _pj_st.S_ISLNK(_ls.st_mode):
+            if _exp_sm is not None:
+                return ('mismatch', _base, None, f'newly seeded sibling replaced by symlink during joint verify: {_base}')
+            try:
+                _s = os.stat(_base)
+            except (FileNotFoundError, NotADirectoryError) as _e_sm:
+                return ('unresolvable', _base, None, f'broken/unresolvable sibling symlink {_base}: {_e_sm}')
+            except OSError as _e_so:
+                if getattr(_e_so, 'errno', None) in _MISSING_EN:
+                    return ('unresolvable', _base, None, f'broken/looping sibling symlink {_base}: {_e_so}')
+                return ('uncertain', _base, None, f'sibling stat failed {_base}: {_e_so}')
+            if not _pj_st.S_ISREG(_s.st_mode):
+                return ('mismatch', _base, None, f'non-regular sibling symlink target {_base}')
+            try:
+                _rp_s = _realpath_strict(_base)
+            except (FileNotFoundError, NotADirectoryError) as _e_rm:
+                return ('unresolvable', _base, None, f'sibling symlink target vanished {_base}: {_e_rm}')
+            except OSError as _e_ro:
+                if getattr(_e_ro, 'errno', None) in _MISSING_EN:
+                    return ('unresolvable', _base, None, f'sibling symlink target unresolvable {_base}: {_e_ro}')
+                return ('uncertain', _base, None, f'sibling realpath failed {_base}: {_e_ro}')
+            return ('ok', _rp_s, (_s.st_dev, _s.st_ino, _s.st_size, _s.st_mtime_ns, _s.st_ctime_ns), None)
+        if _pj_st.S_ISREG(_ls.st_mode):
+            if _exp_sm is not None and _pj_st.S_IMODE(_ls.st_mode) != _exp_sm:
+                return ('mismatch', _base, None, f'seeded sibling mode {oct(_pj_st.S_IMODE(_ls.st_mode))} != expected {oct(_exp_sm)} during joint verify: {_base}')
+            return ('ok', _base, (_ls.st_dev, _ls.st_ino, _ls.st_size, _ls.st_mtime_ns, _ls.st_ctime_ns), None)
+        return ('mismatch', _base, None, f'non-regular sibling {_base}')
+
+    def _stat_sib_tri(_tgt_p: str, _ext: str):
+        # Codex P58-H2: mirror `resolve_sibling_project_file_strict` precedence:
+        # check alias-local sibling first; if genuinely absent AND `_tgt_p` resolves
+        # to a distinct physical PCB path, fall back to the physical target's sibling!
+        _base = os.path.splitext(_tgt_p)[0] + _ext
+        _res = _stat_one_sib(_base)
+        if _res[0] != 'absent':
+            return _res
+        try:
+            _real_tgt = _realpath_strict(_tgt_p)
+        except (FileNotFoundError, NotADirectoryError):
+            return _res
+        except OSError as _e_rt:
+            if getattr(_e_rt, 'errno', None) in _MISSING_EN:
+                return _res
+            return ('uncertain', _base, None, f'target realpath failed for {_tgt_p}: {_e_rt}')
+        _real_base = os.path.splitext(_real_tgt)[0] + _ext
+        if _real_base != _base:
+            return _stat_one_sib(_real_base)
+        return _res
+
+    # Codex P59-H2, P61-H6: unified bounded loop where EVERY payload read (PCB + ALL
+    # siblings) is ALWAYS followed by the complete closing-stat phase (PCB lstat,
+    # ALL sibling stats, and alias check), AND transient I/O errors (pre-stat, read,
+    # closing-stat, alias) get an independent retry budget separate from timestamp churn!
+    _max_churn = 6
+    _churn_attempts = 0
+    _io_retries = 0
+    _max_io_retries = 1
+    while True:
+        _uncertain: List[str] = []
+        _mtime_churn = False
+        _pcb_mtime_changed = False
+        _a_st, _a_msg = _verify_alias_unchanged_strict(alias_check)
+        if _a_st in ('mismatch', 'missing'):
+            return (_a_st, _a_msg)
+        if _a_st == 'uncertain':
+            _uncertain.append(_a_msg or 'alias check uncertain')
+
+        # 1. Pre-stat published PCB
+        _t1 = None
+        try:
+            _ls1 = os.lstat(phys_out)
+        except (FileNotFoundError, NotADirectoryError) as _e_p1:
+            return ('missing', f'published pcb missing during joint verify: {_e_p1}')
+        except OSError as _e_p1o:
+            if getattr(_e_p1o, 'errno', None) in _MISSING_EN:
+                return ('missing', f'published pcb unresolvable during joint verify: {_e_p1o}')
+            _uncertain.append(f'published pcb lstat failed during joint verify: {_e_p1o}')
+            _ls1 = None
+        if _ls1 is not None:
+            if not _pj_st.S_ISREG(_ls1.st_mode):
+                return ('mismatch', 'published pcb changed to non-regular file during joint verify')
+            if expected_mode is not None and _pj_st.S_IMODE(_ls1.st_mode) != expected_mode:
+                return ('mismatch', f'published pcb mode {oct(_pj_st.S_IMODE(_ls1.st_mode))} != expected {oct(expected_mode)} during joint verify')
+            _t1 = (_ls1.st_dev, _ls1.st_ino, _ls1.st_size, _ls1.st_mtime_ns, _ls1.st_ctime_ns)
+            if _t1[:2] != expected_fd_stat[:2] or _ls1.st_size != len(expected_bytes):
+                return ('mismatch', 'published pcb inode/size diverged during joint verify')
+
+        # 2. Pre-stat all sibling targets
+        _sib_rows = []
+        for _tgt, _snap in (sibling_targets or ()):
+            if not isinstance(_snap, dict) or not _tgt:
+                continue
+            for _ext, _bk in (('.kicad_pro', 'pro_raw_bytes'), ('.kicad_dru', 'dru_raw_bytes')):
+                _exp = _snap.get(_bk)
+                _ss, _sp, _sst, _smsg = _stat_sib_tri(_tgt, _ext)
+                if _ss == 'mismatch':
+                    return ('mismatch', _smsg)
+                if _ss == 'unresolvable':
+                    return ('missing' if _exp is not None else 'mismatch', _smsg)
+                if _ss == 'uncertain':
+                    _uncertain.append(_smsg or f'sibling stat uncertain: {_tgt}{_ext}')
+                    _sib_rows.append((_tgt, _ext, _sp, 'UNCERTAIN', _exp))
+                    continue
+                if _ss == 'absent':
+                    if _exp is not None:
+                        return ('missing', f'pinned sibling missing: {_tgt}{_ext}')
+                    _sib_rows.append((_tgt, _ext, _sp, None, None))
+                    continue
+                if _exp is None:
+                    return ('mismatch', f'unexpected sibling appeared: {_sp}')
+                _sib_rows.append((_tgt, _ext, _sp, _sst, _exp))
+
+        # 3. Read & verify published PCB payload
+        if _t1 is not None:
+            _pfd = None
+            _pb = None
+            try:
+                _pfd = os.open(phys_out, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                _fs1 = os.fstat(_pfd)
+                if (not _pj_st.S_ISREG(_fs1.st_mode)
+                        or (_fs1.st_dev, _fs1.st_ino, _fs1.st_size) != _t1[:3]):
+                    os.close(_pfd)
+                    _pfd = None
+                    return ('mismatch', 'published pcb fstat diverged during joint verify')
+                if (_fs1.st_mtime_ns, _fs1.st_ctime_ns) != _t1[3:5]:
+                    _mtime_churn = True
+                    _pcb_mtime_changed = True
+                with os.fdopen(_pfd, 'rb') as _pf:
+                    _pfd = None
+                    _pb = _pf.read()
+            except (FileNotFoundError, NotADirectoryError) as _e_pr:
+                if _pfd is not None:
+                    try:
+                        os.close(_pfd)
+                    except OSError:
+                        pass
+                return ('missing', f'published pcb vanished before joint read: {_e_pr}')
+            except OSError as _e_pro:
+                if _pfd is not None:
+                    try:
+                        os.close(_pfd)
+                    except OSError:
+                        pass
+                if getattr(_e_pro, 'errno', None) in _MISSING_EN:
+                    return ('missing', f'published pcb unresolvable before joint read: {_e_pro}')
+                _uncertain.append(f'published pcb read failed during joint verify: {_e_pro}')
+            if _pb is not None and _pj_hl.sha256(_pb).hexdigest() != _exp_dig:
+                return ('mismatch', 'published pcb payload digest diverged during joint verify')
+
+        # 4. Read & verify every present sibling target
+        for _tgt, _ext, _sp, _sst, _exp in _sib_rows:
+            if _sst is None or _sst == 'UNCERTAIN':
+                continue
+            _sb = None
+            try:
+                with open(_sp, 'rb') as _sf:
+                    _sb = _sf.read()
+            except (FileNotFoundError, NotADirectoryError) as _e_sr:
+                if _sb is not None and _sb != _exp:
+                    return ('mismatch', f'pinned sibling content diverged before close error: {_sp}')
+                return ('missing', f'pinned sibling vanished during joint read: {_sp}: {_e_sr}')
+            except OSError as _e_sro:
+                # Codex P66-H3: check already-read sibling bytes BEFORE classifying
+                # a close/read OSError as 'uncertain'!
+                if _sb is not None and _sb != _exp:
+                    return ('mismatch', f'pinned sibling content diverged before close error: {_sp}')
+                if getattr(_e_sro, 'errno', None) in _MISSING_EN:
+                    return ('missing', f'pinned sibling unresolvable during joint read: {_sp}: {_e_sro}')
+                _uncertain.append(f'pinned sibling read failed during joint verify ({_sp}): {_e_sro}')
+                continue
+            if _sb != _exp:
+                return ('mismatch', f'pinned sibling content diverged during joint verify: {_sp}')
+
+        # 5. Closing-stat: Post-stat published PCB
+        try:
+            _ls2 = os.lstat(phys_out)
+        except (FileNotFoundError, NotADirectoryError) as _e_p2:
+            return ('missing', f'published pcb vanished during sibling verification: {_e_p2}')
+        except OSError as _e_p2o:
+            if getattr(_e_p2o, 'errno', None) in _MISSING_EN:
+                return ('missing', f'published pcb unresolvable during sibling verification: {_e_p2o}')
+            _uncertain.append(f'published pcb post-lstat failed: {_e_p2o}')
+            _ls2 = None
+        if _ls2 is not None:
+            if not _pj_st.S_ISREG(_ls2.st_mode):
+                return ('mismatch', 'published pcb became non-regular during sibling verification')
+            if expected_mode is not None and _pj_st.S_IMODE(_ls2.st_mode) != expected_mode:
+                return ('mismatch', f'published pcb mode {oct(_pj_st.S_IMODE(_ls2.st_mode))} != expected {oct(expected_mode)} during sibling verification')
+            _t2 = (_ls2.st_dev, _ls2.st_ino, _ls2.st_size, _ls2.st_mtime_ns, _ls2.st_ctime_ns)
+            if _t1 is not None:
+                if _t2[:3] != _t1[:3]:
+                    return ('mismatch', 'published pcb replaced or resized during sibling verification')
+                if _t2[3:5] != _t1[3:5]:
+                    _mtime_churn = True
+                    _pcb_mtime_changed = True
+            elif _t2[:2] != expected_fd_stat[:2] or _ls2.st_size != len(expected_bytes):
+                return ('mismatch', 'published pcb inode/size diverged during closing stat')
+
+        # 6. Closing-stat: Post-stat ALL sibling targets
+        for _tgt, _ext, _sp, _sst, _exp in _sib_rows:
+            _ss2, _sp2, _sst2, _smsg2 = _stat_sib_tri(_tgt, _ext)
+            if _ss2 == 'mismatch':
+                return ('mismatch', _smsg2)
+            if _ss2 == 'unresolvable':
+                return ('missing' if _exp is not None else 'mismatch', _smsg2)
+            if _ss2 == 'uncertain':
+                _uncertain.append(_smsg2 or f'sibling post-stat uncertain: {_tgt}{_ext}')
+                continue
+            if _ss2 == 'absent':
+                if _exp is not None or (_sst is not None and _sst != 'UNCERTAIN'):
+                    return ('missing', f'pinned sibling vanished during joint verify: {_sp}')
+                continue
+            if _sst is None or _exp is None:
+                return ('mismatch', f'unexpected sibling appeared during joint verify: {_sp2}')
+            if _sst == 'UNCERTAIN':
+                continue
+            if _sst2[:3] != _sst[:3]:
+                return ('mismatch', f'pinned sibling replaced/resized during joint verify: {_sp}')
+            if _sst2[3:5] != _sst[3:5]:
+                _mtime_churn = True
+
+        # 7. Closing-stat: Post-check output alias unchanged
+        _a_st2, _a_msg2 = _verify_alias_unchanged_strict(alias_check)
+        if _a_st2 in ('mismatch', 'missing'):
+            return (_a_st2, _a_msg2)
+        if _a_st2 == 'uncertain':
+            _uncertain.append(_a_msg2 or 'post-alias check uncertain')
+
+        # Codex P60-M2 & P61-H6: ANY transient I/O error (pre-stat, read, closing-stat,
+        # or alias check, on ANY churn attempt!) gets an independent retry so a one-shot
+        # EIO can NEVER mask directly observable corruption or divergence!
+        if _uncertain and _io_retries < _max_io_retries:
+            _io_retries += 1
+            _record_publish_warning(
+                f'WARNING: retrying post-commit joint verification after transient I/O error: {"; ".join(_uncertain)}'
+            )
+            continue
+        if not _mtime_churn:
+            if _uncertain:
+                return ('uncertain', '; '.join(_uncertain))
+            if isinstance(observed_out, dict) and _t1 is not None:
+                observed_out['t5'] = _t1
+            return ('ok', None)
+        _churn_attempts += 1
+        # If PCB itself changed mtime/ctime on the final attempt (e.g., corrupted during
+        # the final sibling read), allow up to 2 extra full joint passes so the
+        # updated PCB bytes are ALWAYS read and closed-statted before returning!
+        if _churn_attempts >= _max_churn and _pcb_mtime_changed and _max_churn < 8:
+            _max_churn += 1
+            continue
+        if _churn_attempts >= _max_churn:
+            # Codex P60-M1: active mtime/ctime churn that never stabilized across
+            # all retry passes is NOT an I/O-uncertain pass — return distinct
+            # 'unstable' status so callers fail closed instead of reporting success!
+            _uncertain.append('mtime/ctime remained unstable across all post-commit joint verification passes')
+            return ('unstable', '; '.join(_uncertain))
+
+def _rollback_seeded_siblings(
+    seeded_paths, snap, ownership: dict = None,
+    *, dir_fd: Optional[int] = None, dir_path: str = '',
+) -> None:
+    """Remove ONLY invocation-owned newly seeded siblings whose lstat regular-file
+    stat identity and exact bytes still match what this invocation wrote. When
+    ``dir_fd`` is supplied, uses dir_fd-anchored stat/open/unlink so seeded
+    siblings are cleaned up even if the target directory was renamed mid-run
+    (Codex P45-M3, P46-M2, P47, P52-M3, P53-M5)."""
+    import stat as _st_rbs
+    _manifest = ownership if isinstance(ownership, dict) else {}
+    _dir_real = os.path.realpath(dir_path) if dir_path else ''
+    for _sp in reversed(seeded_paths or ()):
+        try:
+            _abs_sp = os.path.abspath(_sp)
+            _rec = _manifest.get(_abs_sp)
+            if _rec is None:
+                continue
+            _exp_b, _exp_st = _rec
+            if _exp_st is None:
+                continue
+            _use_dfd = (
+                dir_fd is not None
+                and _dir_real
+                and os.path.realpath(os.path.dirname(_sp) or '.') == _dir_real
+            ) or (dir_fd is not None and not _dir_real)
+            _sp_base = os.path.basename(_sp)
+            if _use_dfd:
+                try:
+                    _cur_s = os.stat(_sp_base, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not _st_rbs.S_ISREG(_cur_s.st_mode):
+                    continue
+                if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size, _cur_s.st_mtime_ns) != _exp_st:
+                    if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size) == _exp_st[:3]:
+                        _record_publish_warning(
+                            f'WARNING: residual seeded sibling {_sp} left during rollback (mtime changed since creation)'
+                        )
+                    continue
+                _pre_ct_d = getattr(_cur_s, 'st_ctime_ns', None)
+                if _exp_b is not None:
+                    _rfd = os.open(_sp_base, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=dir_fd)
+                    try:
+                        with os.fdopen(_rfd, 'rb') as _rf:
+                            if _rf.read() != _exp_b:
+                                continue
+                    except OSError as _rre:
+                        _record_publish_warning(f'WARNING: failed to verify seeded sibling {_sp} during rollback: {_rre}')
+                        continue
+                # Codex P54-H4 & P61-H4: re-verify regular-file stat identity AND ctime_ns AFTER read!
+                _cur_s2 = os.stat(_sp_base, dir_fd=dir_fd, follow_symlinks=False)
+                _post_ct_d = getattr(_cur_s2, 'st_ctime_ns', None)
+                if not _st_rbs.S_ISREG(_cur_s2.st_mode):
+                    continue
+                if ((_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size, _cur_s2.st_mtime_ns) != _exp_st
+                        or _post_ct_d != _pre_ct_d):
+                    if (_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size) == _exp_st[:3]:
+                        _record_publish_warning(
+                            f'WARNING: residual seeded sibling {_sp} left during rollback (mtime/ctime changed during verification)'
+                        )
+                    continue
+                os.unlink(_sp_base, dir_fd=dir_fd)
+            else:
+                try:
+                    _cur_s = os.lstat(_sp)
+                except FileNotFoundError:
+                    continue
+                if not _st_rbs.S_ISREG(_cur_s.st_mode):
+                    continue
+                if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size, _cur_s.st_mtime_ns) != _exp_st:
+                    if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size) == _exp_st[:3]:
+                        _record_publish_warning(
+                            f'WARNING: residual seeded sibling {_sp} left during rollback (mtime changed since creation)'
+                        )
+                    continue
+                _pre_ct_p = getattr(_cur_s, 'st_ctime_ns', None)
+                if _exp_b is not None:
+                    try:
+                        with open(_sp, 'rb') as _rf:
+                            if _rf.read() != _exp_b:
+                                continue
+                    except OSError as _rre2:
+                        _record_publish_warning(f'WARNING: failed to verify seeded sibling {_sp} during rollback: {_rre2}')
+                        continue
+                # Codex P54-H4 & P61-H4: re-verify regular-file stat identity AND ctime_ns AFTER read!
+                _cur_s2 = os.lstat(_sp)
+                _post_ct_p = getattr(_cur_s2, 'st_ctime_ns', None)
+                if not _st_rbs.S_ISREG(_cur_s2.st_mode):
+                    continue
+                if ((_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size, _cur_s2.st_mtime_ns) != _exp_st
+                        or _post_ct_p != _pre_ct_p):
+                    if (_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size) == _exp_st[:3]:
+                        _record_publish_warning(
+                            f'WARNING: residual seeded sibling {_sp} left during rollback (mtime/ctime changed during verification)'
+                        )
+                    continue
+                os.unlink(_sp)
+        except OSError as _rbe:
+            _record_publish_warning(f'WARNING: failed to roll back seeded sibling {_sp}: {_rbe}')
+
+
 def _write_output(input_file: str, output_file: str, segments: List[Dict], vias: List[Dict] = None,
                   debug_lines: List[str] = None, net_id_to_name: Dict = None,
                   exclude_net_ids: List[int] = None,
                   removed_segments: List = None, removed_vias: List = None,
-                  add_teardrops: bool = False):
+                  add_teardrops: bool = False,
+                  source_bytes: bytes = None, source_digest: bytes = None, dst_pcb_check=None, alias_check=None,
+                  orig_mode: Optional[int] = None, commit_state: Optional[dict] = None,
+                  dst_orig_bytes: Optional[bytes] = None, dst_orig_digest: Optional[str] = None):
     """Write the output PCB file with new segments, vias, and optional debug lines.
 
     exclude_net_ids: nets whose existing copper is stripped from the output (used
@@ -3839,108 +9387,346 @@ def _write_output(input_file: str, output_file: str, segments: List[Dict], vias:
     # 12): peaksat_obc_adcs hit the harness timeout after this board write but
     # before fix_project_for_output, and the next step silently fell back to
     # stock netclass floors. Also gives intermediate tmp boards their floor.
+    import hashlib as _wo_hl
+    import io as _wo_io
+    import uuid as _wo_uuid
     from fix_kicad_drc_settings import seed_project_for_output
-    seed_project_for_output(output_file, input_file)
-    with open(input_file, 'r', encoding='utf-8') as f:
-        content = f.read()
+    _wo_pin = None
+    try:
+        from kicad_dru import get_pinned_project_snapshot as _wo_get_pin
+        _wo_pin = _wo_get_pin(path=input_file)
+    except Exception:
+        _wo_pin = None
+    # Codex P46-H4 & P49-H5: bind staging/seeding/commit to initial physical
+    # target and abort BEFORE seeding if output alias was retargeted mid-run!
+    if not _verify_alias_unchanged(alias_check):
+        raise RuntimeError(f'output symlink retargeted before publication: {output_file}')
+    _wo_phys_out = (alias_check[2] if alias_check is not None else (os.path.realpath(output_file) if os.path.islink(output_file) else output_file))
+    _wo_phys_in = os.path.realpath(input_file) if input_file else input_file
+    from fix_kicad_drc_settings import track_carried_siblings as _wo_track_sib
+    _wo_seeded = []
+    _wo_own = {}
+    _wo_tmp_pcb = None
+    _wo_tmp_created = False
+    _wo_cstate = commit_state if isinstance(commit_state, dict) else {'committed': False}
+    _wo_tdir = os.path.dirname(_wo_phys_out) or '.'
+    _wo_tdir_fd = None
+    try:
+        try:
+            _wo_tdir_fd = os.open(_wo_tdir, os.O_RDONLY)
+        except OSError:
+            _wo_tdir_fd = None
+        if not _verify_alias_unchanged(alias_check):
+            raise RuntimeError(f'output symlink retargeted before publication: {output_file}')
+        with _wo_track_sib() as _wo_own:
+            _wo_seeded = list(seed_project_for_output(_wo_phys_out, _wo_phys_in) or ())
+        if source_bytes is not None:
+            content = _wo_io.TextIOWrapper(_wo_io.BytesIO(source_bytes), encoding='utf-8', newline=None).read()
+        else:
+            with open(_wo_phys_in, 'r', encoding='utf-8') as f:
+                content = f.read()
 
-    if exclude_net_ids:
-        from plane_io import filter_nets_from_content
-        names = ([net_id_to_name[n] for n in exclude_net_ids if net_id_to_name and n in net_id_to_name]
-                 or None)
-        content = filter_nets_from_content(content, exclude_net_ids, names)
+        if exclude_net_ids:
+            from plane_io import filter_nets_from_content
+            names = ([net_id_to_name[n] for n in exclude_net_ids if net_id_to_name and n in net_id_to_name]
+                     or None)
+            content = filter_nets_from_content(content, exclude_net_ids, names)
 
-    if removed_segments:
-        from kicad_writer import remove_segments_from_content
-        content, _nrs = remove_segments_from_content(
-            content, removed_segments, net_id_to_name=net_id_to_name, match_width=True)
-        if _nrs:
-            print(f"  Stripped {_nrs} in-memory-removed input segment(s) from the output")
-    if removed_vias:
-        from kicad_writer import remove_vias_from_content
-        content, _nrv = remove_vias_from_content(
-            content, removed_vias, net_id_to_name=net_id_to_name)
-        if _nrv:
-            print(f"  Stripped {_nrv} in-memory-removed input via(s) from the output")
+        if removed_segments:
+            from kicad_writer import remove_segments_from_content
+            _unm_s = []
+            content, _nrs = remove_segments_from_content(
+                content, removed_segments, net_id_to_name=net_id_to_name,
+                match_width=True, match_exact=True, unmatched_out=_unm_s)
+            if _unm_s:
+                raise RuntimeError(
+                    f"failed to strip {len(_unm_s)} of {len(removed_segments)} "
+                    f"in-memory-removed input segment(s) from output PCB"
+                )
+            if _nrs:
+                print(f"  Stripped {_nrs} in-memory-removed input segment(s) from the output")
+        if removed_vias:
+            from kicad_writer import remove_vias_from_content
+            _unm_v = []
+            content, _nrv = remove_vias_from_content(
+                content, removed_vias, net_id_to_name=net_id_to_name,
+                match_exact=True, unmatched_out=_unm_v)
+            if _unm_v:
+                raise RuntimeError(
+                    f"failed to strip {len(_unm_v)} of {len(removed_vias)} "
+                    f"in-memory-removed input via(s) from output PCB"
+                )
+            if _nrv:
+                print(f"  Stripped {_nrv} in-memory-removed input via(s) from the output")
 
-    # Deduplicate segment dicts before writing S-expressions (#11)
-    segments, _ = _deduplicate_exact_segments(segments)
+        # Deduplicate segment dicts before writing S-expressions (#11)
+        segments, _ = _deduplicate_exact_segments(segments)
 
-    # Generate segment S-expressions
-    segment_sexprs = []
-    for seg in segments:
-        seg_net_name = net_id_to_name.get(seg['net_id']) if net_id_to_name else None
-        sexpr = generate_segment_sexpr(
-            start=seg['start'],
-            end=seg['end'],
-            width=seg['width'],
-            layer=seg['layer'],
-            net_id=seg['net_id'],
-            net_name=seg_net_name
-        )
-        segment_sexprs.append(sexpr)
-
-    # Generate via S-expressions
-    via_sexprs = []
-    if vias:
-        # A repair via emits no protection token and inherits the board's
-        # `(setup ...)` policy, as a via placed in KiCad does (see
-        # add_tracks_and_vias_to_pcb).
-        for via in vias:
-            sexpr = generate_via_sexpr(
-                x=via['x'],
-                y=via['y'],
-                size=via['size'],
-                drill=via['drill'],
-                # A repair via is a through via; a kept or restored
-                # blind/micro via keeps its own span and type word.
-                layers=(via['layers'] if via.get('via_type') in
-                        PARTIAL_VIA_TYPES else ['F.Cu', 'B.Cu']),
-                net_id=via['net_id'],
-                # #749 D: the ONE resolver -- net 0 is absent from every map,
-                # and a numeric ref emitted alongside a spec used to be a via
-                # the parser could not read back at all (#748).
-                net_name=via_net_name(via['net_id'], net_id_to_name),
-                tenting_attrs=via.get('tenting_attrs'),
-                via_type=via.get('via_type')
+        # Generate segment S-expressions
+        segment_sexprs = []
+        for seg in segments:
+            seg_net_name = net_id_to_name.get(seg['net_id']) if net_id_to_name else None
+            sexpr = generate_segment_sexpr(
+                start=seg['start'],
+                end=seg['end'],
+                width=seg['width'],
+                layer=seg['layer'],
+                net_id=seg['net_id'],
+                net_name=seg_net_name,
+                locked=bool(seg.get('locked', False)),
+                item_uuid=(seg.get('uuid') or None)
             )
-            via_sexprs.append(sexpr)
+            segment_sexprs.append(sexpr)
 
-    routing_text = '\n'.join(segment_sexprs + via_sexprs)
+        # Generate via S-expressions
+        via_sexprs = []
+        if vias:
+            # A repair via emits no protection token and inherits the board's
+            # `(setup ...)` policy, as a via placed in KiCad does (see
+            # add_tracks_and_vias_to_pcb).
+            for via in vias:
+                sexpr = generate_via_sexpr(
+                    x=via['x'],
+                    y=via['y'],
+                    size=via['size'],
+                    drill=via['drill'],
+                    # A repair via is a through via; a kept or restored
+                    # blind/micro via keeps its own span and type word.
+                    layers=(via['layers'] if via.get('via_type') in
+                            PARTIAL_VIA_TYPES else ['F.Cu', 'B.Cu']),
+                    net_id=via['net_id'],
+                    # #749 D: the ONE resolver -- net 0 is absent from every map,
+                    # and a numeric ref emitted alongside a spec used to be a via
+                    # the parser could not read back at all (#748).
+                    net_name=via_net_name(via['net_id'], net_id_to_name),
+                    tenting_attrs=via.get('tenting_attrs'),
+                    via_type=via.get('via_type'),
+                    free=bool(via.get('free', False)),
+                    locked=bool(via.get('locked', False)),
+                    item_uuid=(via.get('uuid') or None)
+                )
+                via_sexprs.append(sexpr)
 
-    # Add debug lines if provided
-    if debug_lines:
-        routing_text += '\n' + '\n'.join(debug_lines)
+        routing_text = '\n'.join(segment_sexprs + via_sexprs)
 
-    # Teardrops on pads (#489 §9): this step lays tap traces INTO pads, which is
-    # exactly the trace-to-pad junction a teardrop is for, and it had no way to
-    # ask for one.
-    if add_teardrops:
-        from kicad_writer import add_teardrops_to_pads
-        print("Adding teardrop settings to pads...")
-        content, _td = add_teardrops_to_pads(content)
-        print(f"  Added teardrops to {_td} pads" if _td
-              else "  All pads already have teardrop settings")
+        # Add debug lines if provided
+        if debug_lines:
+            routing_text += '\n' + '\n'.join(debug_lines)
 
-    # Insert before final closing paren
-    last_paren = content.rfind(')')
-    new_content = content[:last_paren] + '\n' + routing_text + '\n' + content[last_paren:]
+        # Teardrops on pads (#489 §9): this step lays tap traces INTO pads, which is
+        # exactly the trace-to-pad junction a teardrop is for, and it had no way to
+        # ask for one.
+        if add_teardrops:
+            from kicad_writer import add_teardrops_to_pads
+            print("Adding teardrop settings to pads...")
+            content, _td = add_teardrops_to_pads(content)
+            print(f"  Added teardrops to {_td} pads" if _td
+                  else "  All pads already have teardrop settings")
 
-    # Vias LAST, so the repair vias this run just placed get teardrops too (the
-    # same ordering rule as output_writer / plane_io).
-    if add_teardrops:
-        from kicad_writer import add_teardrops_to_vias
-        new_content, _vtd = add_teardrops_to_vias(new_content)
-        print(f"  Added teardrops to {_vtd} vias" if _vtd
-              else "  No vias needed teardrops (none present, or all already set)")
+        # Insert before final closing paren
+        last_paren = content.rfind(')')
+        new_content = content[:last_paren] + '\n' + routing_text + '\n' + content[last_paren:]
 
-    # #523 backstop: never write a board whose s-expression structure broke
-    # in one of the text transforms above -- a truncated file loads in our
-    # text parsers but not in KiCad, so it would ship invisibly.
-    from kicad_writer import assert_balanced_sexpr
-    assert_balanced_sexpr(new_content, label=output_file)
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(new_content)
+        # Vias LAST, so the repair vias this run just placed get teardrops too (the
+        # same ordering rule as output_writer / plane_io).
+        if add_teardrops:
+            from kicad_writer import add_teardrops_to_vias
+            new_content, _vtd = add_teardrops_to_vias(new_content)
+            print(f"  Added teardrops to {_vtd} vias" if _vtd
+                  else "  No vias needed teardrops (none present, or all already set)")
+
+        # #523 backstop: never write a board whose s-expression structure broke
+        # in one of the text transforms above -- a truncated file loads in our
+        # text parsers but not in KiCad, so it would ship invisibly.
+        from kicad_writer import assert_balanced_sexpr
+        assert_balanced_sexpr(new_content, label=output_file)
+        from fix_kicad_drc_settings import (
+            _stat_tuple_from_file as _wo_st_file,
+            _unlink_if_owned as _wo_unlink_owned,
+        )
+        _wo_new_bytes = new_content.encode('utf-8')
+        _wo_tmp_dig = _wo_hl.sha256(_wo_new_bytes).hexdigest()
+        _wo_tmp_fd_st = None
+        _wo_tmp_pcb = f"{_wo_phys_out}.{os.getpid()}.{_wo_uuid.uuid4().hex}.tmp"
+        if orig_mode is None and dst_pcb_check is not None and dst_pcb_check[1] is not None:
+            try:
+                import stat as _wo_st_m
+                orig_mode = _wo_st_m.S_IMODE(os.lstat(_wo_phys_out).st_mode)
+            except OSError:
+                orig_mode = None
+        with open(_wo_tmp_pcb, 'xb') as f:
+            _wo_tmp_created = True
+            _wo_tmp_fd_st = _wo_st_file(f, _wo_tmp_pcb)
+            if _wo_tmp_fd_st is None:
+                _wo_tmp_created = False
+                _record_publish_warning(
+                    f'WARNING: residual unverified staged file {_wo_tmp_pcb} left after descriptor fstat failure'
+                )
+                raise OSError(f'unable to capture descriptor ownership for {_wo_tmp_pcb}')
+            import stat as _wo_st_m2
+            if orig_mode is not None:
+                os.fchmod(f.fileno(), orig_mode)
+            _wo_pre_mode = _wo_st_m2.S_IMODE(os.fstat(f.fileno()).st_mode)
+            _wo_nw = f.write(_wo_new_bytes)
+            if _wo_nw != len(_wo_new_bytes):
+                raise OSError(f'short write on staged PCB {_wo_tmp_pcb}')
+            f.flush()
+            _wo_post_st = _wo_st_file(f, _wo_tmp_pcb)
+            if _wo_post_st is None or _wo_post_st[:2] != _wo_tmp_fd_st[:2] or _wo_post_st[2] != len(_wo_new_bytes):
+                raise OSError(f'staged PCB descriptor mismatch on {_wo_tmp_pcb}')
+            _wo_fs_fin = os.fstat(f.fileno())
+            _wo_tmp_t5 = (
+                _wo_fs_fin.st_dev, _wo_fs_fin.st_ino, _wo_fs_fin.st_size,
+                _wo_fs_fin.st_mtime_ns, _wo_fs_fin.st_ctime_ns,
+            )
+            _wo_tmp_mode = _wo_st_m2.S_IMODE(_wo_fs_fin.st_mode)
+            if _wo_tmp_mode != _wo_pre_mode or (orig_mode is not None and _wo_tmp_mode != orig_mode):
+                raise OSError(f'staged PCB permissions changed during write on {_wo_tmp_pcb}')
+            _wo_tmp_fd_st = _wo_post_st
+        # Codex P46-H2, P46-H3, P47-M1, P50-H5, P65-H1, P65-H2: joint pre/post stat
+        # stability across source PCB, staged PCB (5-tuple + mode), destination PCB
+        # (5-tuple + mode), alias/parent dir, AND siblings!
+        _wo_sib_tgts = []
+        if isinstance(_wo_pin, dict):
+            _wo_sib_tgts.append((_wo_phys_out, _wo_pin))
+            _wo_out_abs = os.path.abspath(output_file)
+            if _wo_out_abs != os.path.abspath(_wo_phys_out):
+                _wo_sib_tgts.append((_wo_out_abs, _wo_pin))
+        _wo_dst_chk_full = (
+            (dst_pcb_check[0], dst_pcb_check[1], orig_mode)
+            if (dst_pcb_check is not None and len(dst_pcb_check) == 2) else dst_pcb_check
+        )
+        _wo_stg_chk = (_wo_tmp_pcb, _wo_tmp_fd_st, _wo_tmp_dig, _wo_tmp_mode, _wo_tmp_t5)
+        if not _verify_commit_stability(
+            _wo_phys_in, source_digest, _wo_sib_tgts,
+            dst_pcb_check=_wo_dst_chk_full, alias_check=alias_check,
+            staged_pcb_check=_wo_stg_chk,
+        ):
+            raise RuntimeError(f'conflicting output sibling or pcb changed before PCB commit: {output_file}')
+        _dst_was_absent = bool(_wo_dst_chk_full is not None and _wo_dst_chk_full[1] is None)
+        _commit_pcb_temp(
+            _wo_tmp_pcb, _wo_phys_out, dst_was_absent=_dst_was_absent,
+            tmp_fd_stat=_wo_tmp_fd_st, payload_bytes=_wo_new_bytes,
+            orig_mode=orig_mode, commit_state=_wo_cstate,
+            dir_fd=_wo_tdir_fd, dst_pcb_check=_wo_dst_chk_full,
+            staged_expected_t5=_wo_tmp_t5, staged_expected_mode=_wo_tmp_mode,
+            dst_orig_bytes=dst_orig_bytes, dst_orig_digest=dst_orig_digest,
+            defer_backup_cleanup=True,
+        )
+        _wo_bak_def = _wo_cstate.get('_backup_info')
+        try:
+            _wo_cstate['committed'] = True
+            _wo_cstate['committed_bytes'] = _wo_new_bytes
+            _wo_tmp_created = False
+            # Codex P55-H3, P56-H1, P56-H2, P60-M1, P61-M4, P70-H7: jointly re-verify
+            # published PCB + output alias + pinned rule siblings BEFORE authorizing
+            # backup deletion!
+            _wo_pub_st = _wo_cstate.get('published_fd_stat') or _wo_tmp_fd_st
+            _wo_exp_mode = _wo_cstate.get('published_mode')
+            if _wo_exp_mode is None:
+                _wo_exp_mode = orig_mode if orig_mode is not None else _wo_tmp_mode
+            _wo_sib_modes = dict(getattr(_wo_own, 'written_modes', None) or {}) if _wo_seeded else None
+            _wo_pj_obs = {}
+            try:
+                try:
+                    _wo_pc_st, _wo_pc_msg = _verify_post_commit_joint(
+                        _wo_phys_out, _wo_pub_st, _wo_new_bytes, _wo_sib_tgts,
+                        alias_check=alias_check, expected_mode=_wo_exp_mode,
+                        sibling_expected_modes=_wo_sib_modes,
+                        observed_out=_wo_pj_obs,
+                    )
+                except TypeError:
+                    _wo_pj_obs = {}
+                    _wo_pc_st, _wo_pc_msg = _verify_post_commit_joint(
+                        _wo_phys_out, _wo_pub_st, _wo_new_bytes, _wo_sib_tgts,
+                        alias_check=alias_check, expected_mode=_wo_exp_mode,
+                        sibling_expected_modes=_wo_sib_modes,
+                    )
+            except Exception as _pj_exc_wo:
+                _wo_pc_st = 'unstable'
+                _wo_pc_msg = f'post-commit joint verification error ({type(_pj_exc_wo).__name__}: {_pj_exc_wo})'
+            if _wo_pc_st == 'uncertain':
+                # Codex P71-H8 & P73-M2: uncertain joint verification MUST preserve & expose verified backup (or clear stale)!
+                if isinstance(_wo_bak_def, dict):
+                    _wo_bak_def['preserve'] = True
+                    _wo_bak_def['authorized_delete'] = False
+                    _vbp_wo = _select_verified_backup_path(_wo_bak_def)
+                    if _vbp_wo:
+                        _wo_cstate['preserved_backup'] = _vbp_wo
+                    else:
+                        _wo_cstate.pop('preserved_backup', None)
+                _record_publish_warning(f'WARNING: post-commit joint verification uncertain for {output_file}: {_wo_pc_msg}; backup preserved')
+            elif _wo_pc_st == 'ok':
+                # Codex P71-M3 & P93-M1: confirmed 'ok' joint verification reconciles transient
+                # flags AND refreshes published_stat_sig with the final post-cleanup 5-tuple!
+                if isinstance(_wo_pj_obs.get('t5'), tuple) and len(_wo_pj_obs['t5']) == 5:
+                    _wo_cstate['published_stat_sig'] = _wo_pj_obs['t5']
+                if isinstance(_wo_bak_def, dict):
+                    _wo_bak_def['preserve'] = False
+                    _wo_bak_def['authorized_delete'] = True
+                _wo_cstate.pop('preserved_backup', None)
+            elif _wo_pc_st == 'unstable':
+                if isinstance(_wo_bak_def, dict):
+                    _wo_bak_def['preserve'] = True
+                    _wo_bak_def['authorized_delete'] = False
+                    _vbp_wo = _select_verified_backup_path(_wo_bak_def)
+                    if _vbp_wo:
+                        _wo_cstate['preserved_backup'] = _vbp_wo
+                    else:
+                        _wo_cstate.pop('preserved_backup', None)
+                _record_publish_warning(f'WARNING: post-commit joint verification unstable for {output_file}: {_wo_pc_msg}; backup preserved')
+                _wo_cstate['post_commit_unstable'] = _wo_pc_msg or f'output metadata remained unstable during PCB commit: {output_file}'
+                raise RuntimeError(
+                    f'output post-commit verification remained unstable: {output_file} ({_wo_pc_msg})'
+                )
+            elif _wo_pc_st in ('mismatch', 'missing'):
+                if isinstance(_wo_bak_def, dict):
+                    _wo_bak_def['preserve'] = True
+                    _wo_bak_def['authorized_delete'] = False
+                    _vbp_wo = _select_verified_backup_path(_wo_bak_def)
+                    if _vbp_wo:
+                        _wo_cstate['preserved_backup'] = _vbp_wo
+                    else:
+                        _wo_cstate.pop('preserved_backup', None)
+                _wo_cstate['post_commit_mismatch'] = _wo_pc_msg or f'output divergence during PCB commit: {output_file}'
+                raise RuntimeError(
+                    f'output symlink retargeted or output sibling changed during PCB commit: {output_file} ({_wo_pc_msg})'
+                )
+        finally:
+            _cleanup_backup_strict(_wo_bak_def, dir_fd=_wo_tdir_fd, commit_state=_wo_cstate)
+        return _wo_new_bytes
+    except Exception:
+        if not _wo_cstate.get('committed'):
+            if _wo_tmp_created and _wo_tmp_pcb:
+                from fix_kicad_drc_settings import _unlink_if_owned as _wo_unlink_e
+                _wo_uok = True
+                if _wo_tdir_fd is not None:
+                    _wo_uok = _wo_unlink_e(os.path.basename(_wo_tmp_pcb), locals().get('_wo_tmp_fd_st'), dir_fd=_wo_tdir_fd)
+                # Codex P54-M3: also check current pathname in case dir was replaced before staging!
+                _wo_uok2 = _wo_unlink_e(_wo_tmp_pcb, locals().get('_wo_tmp_fd_st'))
+                if not (_wo_uok and _wo_uok2):
+                    _record_publish_warning(f'WARNING: failed to remove staged PCB {_wo_tmp_pcb} during abort')
+        if not _wo_cstate.get('committed') or _wo_cstate.get('restored_original'):
+            if _wo_tdir_fd is not None:
+                _rollback_seeded_siblings(_wo_seeded, _wo_pin, ownership=_wo_own, dir_fd=_wo_tdir_fd)
+                _wo_dir_changed = False
+                try:
+                    _s_fd = os.fstat(_wo_tdir_fd)
+                    _s_cur = os.stat(_wo_tdir)
+                    _wo_dir_changed = (_s_fd.st_dev, _s_fd.st_ino) != (_s_cur.st_dev, _s_cur.st_ino)
+                except OSError:
+                    _wo_dir_changed = True
+                if _wo_dir_changed:
+                    _rollback_seeded_siblings(_wo_seeded, _wo_pin, ownership=_wo_own, dir_fd=None)
+            else:
+                _rollback_seeded_siblings(_wo_seeded, _wo_pin, ownership=_wo_own, dir_fd=None)
+        raise
+    finally:
+        if _wo_tdir_fd is not None:
+            try:
+                os.close(_wo_tdir_fd)
+            except OSError:
+                pass
 
 
 def main():
@@ -4351,7 +10137,9 @@ Examples:
         clamp_netclasses=args._clamp_netclasses,
         clearance_ceiling=args._clearance_ceiling,
         add_teardrops=args.add_teardrops,
-        same_net_pad_clearance=args.same_net_pad_clearance
+        same_net_pad_clearance=args.same_net_pad_clearance,
+        strict_sizes=bool(getattr(args, 'strict_sizes', False)),
+        preserve_board_mins=bool(getattr(args, 'no_fix_drc_settings', False)),
     )
 
     from memory_debug import release_ephemeral_caches as _rel_rp_main
@@ -4365,6 +10153,75 @@ Examples:
         clear_fmp_cache=True,
         trim=True,
     )
+
+    # Codex P44-H1: if repair_planes aborted on invalid/conflicting config,
+    # stop IMMEDIATELY before any output-dependent cleanup, oracle, anchoring,
+    # thermal reinforcement, or project writeback, and return non-zero exit code!
+    _rp_anch_post = dict(get_last_unanchored_zone_anchor() or {})
+    LAST_NET_CLEARANCES_BY_NAME = get_last_net_clearances_by_name()
+    _rp_invalid_cfg = any(
+        isinstance(_z, dict) and (
+            bool(_z.get('error'))
+            or str(_z.get('reason', '')).startswith(('invalid_config', 'anchor_exception', 'clearance_policy_error', 'routing_keepouts_error', 'keepout_parse_error', 'via_size_lookup_error', 'sizing_rule_resolution_error', 'rule_resolution_error', 'sense_graph_error'))
+        )
+        for _z in (_rp_anch_post.get('ungradable_zones') or ())
+    )
+    _rp_invalid_cfg = (
+        _rp_invalid_cfg
+        or bool(_rp_anch_post.get('post_commit_unstable'))
+        or bool(_rp_anch_post.get('post_commit_mismatch'))
+        or bool(_rp_anch_post.get('resync_required'))
+    )
+    if _rp_invalid_cfg:
+        import json as _json_inv
+        _inv_ug = list(_rp_anch_post.get('ungradable_zones') or ())
+        _inv_sum = {
+            "status": "invalid_config",
+            "complete": False,
+            "zones_complete": False,
+            "successful": 0,
+            "failed": len(net_names),
+            "ungradable_zones": _inv_ug,
+        }
+        if _inv_ug:
+            _inv_sum["unanchored_zones_ungradable"] = _inv_ug
+        _inv_has_pc = False
+        if _rp_anch_post.get('post_commit_unstable'):
+            _inv_has_pc = True
+            _inv_sum["resync_required"] = True
+            _inv_sum["post_commit_unstable"] = _rp_anch_post.get('post_commit_unstable')
+            print(f"{RED}ERROR: plane repair post-commit verification remained unstable; "
+                  f"resynchronize before reusing output.{RESET}")
+        elif _rp_anch_post.get('post_commit_mismatch'):
+            _inv_has_pc = True
+            _inv_sum["resync_required"] = True
+            _inv_sum["post_commit_mismatch"] = _rp_anch_post.get('post_commit_mismatch')
+            print(f"{RED}ERROR: plane repair detected post-commit output divergence; "
+                  f"output may have been modified externally.{RESET}")
+        if _rp_anch_post.get('preserved_backup'):
+            _inv_sum["preserved_backup"] = _rp_anch_post.get('preserved_backup')
+        if _rp_anch_post.get('displaced_paths'):
+            _inv_sum["displaced_paths"] = list(_rp_anch_post.get('displaced_paths'))
+        if _rp_anch_post.get('residual_recovery_paths'):
+            _inv_sum["residual_recovery_paths"] = list(_rp_anch_post.get('residual_recovery_paths'))
+        if _rp_anch_post.get('residual_quarantine_dirs'):
+            _inv_sum["residual_quarantine_dirs"] = list(_rp_anch_post.get('residual_quarantine_dirs'))
+        if _rp_anch_post.get('restored_original'):
+            _inv_sum["restored_original"] = True
+        _inv_pw = list(dict.fromkeys(
+            list(_rp_anch_post.get('publish_warnings') or ())
+            + list(_rp_anch_post.get('cleanup_warnings') or ())
+            + list(get_last_publish_cleanup_warnings())
+        ))
+        if _inv_pw:
+            _inv_sum["publish_warnings"] = _inv_pw
+        if not _inv_has_pc:
+            print(f"{RED}ERROR: plane repair aborted due to invalid or conflicting "
+                  f"project/DRU configuration; output untouched.{RESET}")
+        print("JSON_SUMMARY: " + _json_inv.dumps(_inv_sum, allow_nan=False))
+        from fab_tiers import finish_design_rules as _fin_dr_inv
+        _fin_dr_inv(args, 2)
+        return 2
 
     # Dead-end sweep + gap-snap on the repaired plane copper (issue #84), gated
     # against connectivity + pours so it never breaks a net.
@@ -4404,7 +10261,7 @@ Examples:
     # +3.3VA bare island, lumenpnp U5 pocket). Ask kicad-cli for the exact
     # missing links on the processed nets and route precisely those.
     _orc = None
-    if (not args.dry_run and not args.no_kicad_recheck and args.output_file):
+    if (not args.dry_run and not args.no_kicad_recheck and args.output_file and not any(isinstance(_z, dict) and _z.get('reason') == 'invalid_config' for _z in ((_rp_anch_post or {}).get('ungradable_zones') or ()))):
         from kicad_oracle import oracle_reconnect
         from routing_config import GridRouteConfig
         # #338: the oracle pass runs on OUTPUT_FILE, whose sibling .kicad_pro
@@ -4488,6 +10345,175 @@ Examples:
             print(f"NOTE: {_orc.get('why', 'the oracle could not run')} -- "
                   f"the oracle reconnect pass did not run; output may differ "
                   f"from machines where it can (replay-determinism caveat).")
+
+    # Wave 86 (GitHub #59): verify/anchor any remaining unanchored mode-0 poured
+    # zones on processed (net, plane_layer) scope after clean_plane_copper +
+    # oracle_reconnect so no pruning pass can strip the anchor -> 0 isolated_copper.
+    _anch_cli_res = None
+    if not args.dry_run and args.output_file and os.path.isfile(args.output_file) and not any(isinstance(_z, dict) and _z.get('reason') == 'invalid_config' for _z in ((_rp_anch_post or {}).get('ungradable_zones') or ())):
+        try:
+            from plane_region_connector import anchor_unanchored_plane_zones_file as _anch_uz_file
+            _az_scope_cli = {}
+            for _az_n, _az_l in zip(net_names, plane_layers):
+                _az_scope_cli.setdefault(_az_n, set()).add(_az_l)
+            try:
+                from fix_kicad_drc_settings import effective_board_edge_clearance as _az_eff_edge
+                _az_edge = _az_eff_edge(
+                    args.input_file, args.board_edge_clearance if _edge_given else 0.0
+                )
+            except Exception:
+                _az_edge = float(args.board_edge_clearance or 0.0)
+            if args.same_net_pad_clearance is not None:
+                _az_snpc = args.same_net_pad_clearance
+            else:
+                from protected_nets import read_snpc_for_pcb_data as _az_read_snpc
+                _az_snpc = _az_read_snpc(None, args.input_file)
+            _az_strict = bool(
+                getattr(args, 'strict_sizes', False)
+                or (getattr(args, 'min_track_width', 0.0) >= getattr(args, 'track_width', 0.0) - 1e-6)
+            )
+            _anch_cli = _anch_uz_file(
+                args.output_file,
+                net_names=net_names,
+                scoped_net_layers=_az_scope_cli,
+                clearance=args.clearance,
+                track_width=args.track_width,
+                min_track_width=args.min_track_width,
+                via_size=args.via_size,
+                via_drill=args.via_drill,
+                net_clearances_by_name=LAST_NET_CLEARANCES_BY_NAME,
+                layer_costs=(list(args.layer_costs) if getattr(args, 'layer_costs', None) else None),
+                routing_layers=(list(args.layers) if getattr(args, 'layers', None) else None),
+                power_nets=(list(args.power_nets) if getattr(args, 'power_nets', None) else None),
+                power_nets_widths=(list(args.power_nets_widths) if getattr(args, 'power_nets_widths', None) else None),
+                hole_clearance=_in_st_hc,
+                hole_to_hole_clearance=args.hole_to_hole_clearance,
+                board_edge_clearance=_az_edge,
+                same_net_pad_clearance=(_az_snpc if _az_snpc > 0 else -1.0),
+                strict_sizes=_az_strict,
+                project_from=args.input_file,
+                preserve_board_mins=bool(getattr(args, 'no_fix_drc_settings', False)),
+            )
+            _anch_cli_res = {
+                'anchored_zones': list(_anch_cli.get('anchored_zones') or ()),
+                'unresolved_zones': list(_anch_cli.get('unresolved_zones') or ()),
+                'ungradable_zones': list(_anch_cli.get('ungradable_zones') or ()),
+            }
+            if _anch_cli.get('post_commit_unstable'):
+                _anch_cli_res['post_commit_unstable'] = _anch_cli.get('post_commit_unstable')
+                _anch_cli_res['resync_required'] = True
+            if _anch_cli.get('post_commit_mismatch'):
+                _anch_cli_res['post_commit_mismatch'] = _anch_cli.get('post_commit_mismatch')
+                _anch_cli_res['resync_required'] = True
+            if _anch_cli.get('preserved_backup'):
+                _anch_cli_res['preserved_backup'] = _anch_cli.get('preserved_backup')
+            if _anch_cli.get('displaced_paths'):
+                _anch_cli_res['displaced_paths'] = list(_anch_cli.get('displaced_paths') or ())
+            if _anch_cli.get('residual_recovery_paths'):
+                _anch_cli_res['residual_recovery_paths'] = list(_anch_cli.get('residual_recovery_paths') or ())
+            if _anch_cli.get('residual_quarantine_dirs'):
+                _anch_cli_res['residual_quarantine_dirs'] = list(_anch_cli.get('residual_quarantine_dirs') or ())
+            if _anch_cli.get('restored_original'):
+                _anch_cli_res['restored_original'] = True
+            if _anch_cli.get('publish_warnings'):
+                _anch_cli_res['publish_warnings'] = list(_anch_cli.get('publish_warnings') or ())
+            if _anch_cli['anchored_zones']:
+                _az_lbls = ', '.join(
+                    f"{_r['net']}/{_r['layer']}({_r['mode']})"
+                    for _r in _anch_cli['anchored_zones'][:8]
+                )
+                print(f"  Anchored {len(_anch_cli['anchored_zones'])} unanchored plane zone(s): {_az_lbls}")
+            if _anch_cli.get('unresolved_zones') or _anch_cli.get('ungradable_zones'):
+                print(f"  WARNING: {len(_anch_cli.get('unresolved_zones') or ())} unanchored zone(s) unresolved, "
+                      f"{len(_anch_cli.get('ungradable_zones') or ())} ungradable")
+        except Exception as _az_ce:
+            _anch_cli_res = {
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{'error': f'{type(_az_ce).__name__}: {_az_ce}'}],
+            }
+            print(f"  (unanchored plane zone anchoring skipped: {type(_az_ce).__name__}: {_az_ce})")
+
+    # Codex P61-H5 & P62-H3: fatal gate immediately after final standalone anchoring pass!
+    # Abort BEFORE thermal reinforcement, via-protection, or project writeback if
+    # final anchoring failed closed (`invalid_config`, raised an exception `'error'`,
+    # hit a fatal policy/keepout/sizing error, or the output PCB vanished).
+    _FATAL_ANCH_PREFIXES = (
+        'invalid_config', 'anchor_exception', 'clearance_policy_error',
+        'routing_keepouts_error', 'keepout_parse_error',
+        'via_size_lookup_error', 'sizing_rule_resolution_error',
+        'rule_resolution_error', 'sense_graph_error',
+    )
+    _post_anch_invalid = (
+        isinstance(_anch_cli_res, dict)
+        and (
+            bool(_anch_cli_res.get('post_commit_unstable'))
+            or bool(_anch_cli_res.get('post_commit_mismatch'))
+            or any(
+                isinstance(_z, dict) and (
+                    bool(_z.get('error'))
+                    or str(_z.get('reason') or '').startswith(_FATAL_ANCH_PREFIXES)
+                )
+                for _z in (_anch_cli_res.get('ungradable_zones') or ())
+            )
+        )
+    )
+    _post_anch_missing = bool(not args.dry_run and args.output_file and not os.path.isfile(args.output_file))
+    _post_anch_fatal = _post_anch_invalid or _post_anch_missing
+    if _post_anch_fatal:
+        import json as _json_paf
+        _paf_ug = list((_anch_cli_res or {}).get('ungradable_zones') or ())
+        _paf_has_inv_cfg = (
+            bool((_anch_cli_res or {}).get('post_commit_unstable'))
+            or any(isinstance(_z, dict) and _z.get('reason') == 'invalid_config' for _z in _paf_ug)
+        )
+        if _post_anch_missing and not _post_anch_invalid:
+            _paf_status = "output_missing"
+        elif _paf_has_inv_cfg:
+            _paf_status = "invalid_config"
+        else:
+            _paf_status = "ungraded"
+        _paf_sum = {
+            "status": _paf_status,
+            "complete": False,
+            "zones_complete": False,
+            "successful": 0,
+            "failed": len(net_names),
+            "ungradable_zones": _paf_ug,
+        }
+        if _paf_ug:
+            _paf_sum["unanchored_zones_ungradable"] = _paf_ug
+        if isinstance(_anch_cli_res, dict) and _anch_cli_res.get('post_commit_unstable'):
+            _paf_sum["post_commit_unstable"] = _anch_cli_res.get('post_commit_unstable')
+            _paf_sum["resync_required"] = True
+        if isinstance(_anch_cli_res, dict) and _anch_cli_res.get('post_commit_mismatch'):
+            _paf_sum["post_commit_mismatch"] = _anch_cli_res.get('post_commit_mismatch')
+            _paf_sum["resync_required"] = True
+        if isinstance(_anch_cli_res, dict):
+            if _anch_cli_res.get('preserved_backup'):
+                _paf_sum["preserved_backup"] = _anch_cli_res['preserved_backup']
+            if _anch_cli_res.get('displaced_paths'):
+                _paf_sum["displaced_paths"] = list(_anch_cli_res['displaced_paths'])
+            if _anch_cli_res.get('residual_recovery_paths'):
+                _paf_sum["residual_recovery_paths"] = list(_anch_cli_res['residual_recovery_paths'])
+            if _anch_cli_res.get('residual_quarantine_dirs'):
+                _paf_sum["residual_quarantine_dirs"] = list(_anch_cli_res['residual_quarantine_dirs'])
+            if _anch_cli_res.get('restored_original'):
+                _paf_sum["restored_original"] = True
+            if _anch_cli_res.get('publish_warnings'):
+                _paf_sum["publish_warnings"] = list(_anch_cli_res['publish_warnings'])
+        _paf_prov = list((_rp_anch_post or {}).get('anchored_zones') or ())
+        if _paf_prov:
+            _paf_sum["unanchored_zones_provisional"] = _paf_prov
+        if _post_anch_missing:
+            print(f"{RED}ERROR: plane repair output PCB is missing after anchoring stage: {args.output_file}{RESET}")
+        else:
+            print(f"{RED}ERROR: final unanchored-zone anchoring aborted due to invalid/conflicting "
+                  f"project/DRU configuration or publication divergence.{RESET}")
+        print("JSON_SUMMARY: " + _json_paf.dumps(_paf_sum, allow_nan=False))
+        from fab_tiers import finish_design_rules as _fin_dr_paf
+        _fin_dr_paf(args, 2)
+        return 2
 
     # GitHub #51: reinforce any remaining 1-spoke inner-layer starved_thermal
     # PTH pads on processed plane nets (e.g. J_SS2.8 on In1.Cu) with a short
@@ -4587,6 +10613,16 @@ Examples:
     import json as _json, clearance_ledger as _cl
     _routes, _regions = (_rdp_result if isinstance(_rdp_result, tuple)
                          and len(_rdp_result) >= 2 else (0, 0))
+    if isinstance(_anch_cli_res, dict) and _anch_cli_res.get('anchored_zones'):
+        _eng_ak = {
+            (_it.get('net'), _it.get('layer'), _it.get('zone_uuid'))
+            for _it in ((_rp_anch_post or {}).get('anchored_zones') or ())
+        }
+        _new_cli_cnt = sum(
+            1 for _it in _anch_cli_res['anchored_zones']
+            if (_it.get('net'), _it.get('layer'), _it.get('zone_uuid')) not in _eng_ak
+        )
+        _routes += _new_cli_cnt
     # Informational only: the zone nets this step actually processed (never
     # args.power_nets -- those are track-width hints, not planes; #479).
     _plane_nets = sorted(set(net_names))
@@ -4609,6 +10645,85 @@ Examples:
     # A10: nets this step ripped and could neither reconnect nor restore. They
     # ship OPEN, so they belong in the summary by name and in the exit code.
     _summary["ripped_still_open"] = list(LAST_RIPPED_STILL_OPEN)
+    _az_merged_anchored = []
+    _az_seen_keys = set()
+    for _az_src in (_rp_anch_post, _anch_cli_res):
+        if isinstance(_az_src, dict):
+            for _az_item in (_az_src.get('anchored_zones') or ()):
+                _ak = (_az_item.get('net'), _az_item.get('layer'), _az_item.get('zone_uuid'))
+                if _ak not in _az_seen_keys:
+                    _az_seen_keys.add(_ak)
+                    _az_merged_anchored.append(_az_item)
+    _az_final = _anch_cli_res if isinstance(_anch_cli_res, dict) else _rp_anch_post
+    _az_fail_keys = set()
+    _az_global_ungradable = False
+    if isinstance(_az_final, dict):
+        for _fk_list in (_az_final.get('unresolved_zones') or (), _az_final.get('ungradable_zones') or ()):
+            for _fi in _fk_list:
+                if isinstance(_fi, dict) and 'zone_uuid' in _fi:
+                    _az_fail_keys.add((_fi.get('net'), _fi.get('layer'), _fi.get('zone_uuid')))
+        for _fi in (_az_final.get('ungradable_zones') or ()):
+            if isinstance(_fi, dict) and not _fi.get('zone_uuid'):
+                _az_global_ungradable = True
+        if _az_final.get('unresolved_zones'):
+            _summary["unanchored_zones_unresolved"] = list(_az_final['unresolved_zones'])
+        if _az_final.get('ungradable_zones'):
+            _summary["unanchored_zones_ungradable"] = list(_az_final['ungradable_zones'])
+    if _az_fail_keys:
+        _az_merged_anchored = [
+            _it for _it in _az_merged_anchored
+            if (_it.get('net'), _it.get('layer'), _it.get('zone_uuid')) not in _az_fail_keys
+        ]
+    if _az_global_ungradable:
+        # Codex P6-L1: global final-grading failure leaves engine-stage anchors unconfirmed.
+        if _az_merged_anchored:
+            _summary["unanchored_zones_provisional"] = _az_merged_anchored
+    elif _az_merged_anchored:
+        _summary["unanchored_zones_anchored"] = _az_merged_anchored
+    # Codex P72-M2: surface preserved_backup, displaced_paths, restored_original, and
+    # publish_warnings from BOTH initial repair AND final anchoring in normal CLI summary!
+    _rec_pb = []
+    _rec_dp = []
+    _rec_rr = []
+    _rec_rq = []
+    _rec_pw = []
+    _rec_ro = False
+    for _rsrc in (_rp_anch_post, _anch_cli_res):
+        if not isinstance(_rsrc, dict):
+            continue
+        if _rsrc.get('preserved_backup') and _rsrc['preserved_backup'] not in _rec_pb:
+            _rec_pb.append(_rsrc['preserved_backup'])
+        for _dp in (_rsrc.get('displaced_paths') or ()):
+            if _dp not in _rec_dp:
+                _rec_dp.append(_dp)
+        for _rr in (_rsrc.get('residual_recovery_paths') or ()):
+            if _rr not in _rec_rr:
+                _rec_rr.append(_rr)
+        for _rq in (_rsrc.get('residual_quarantine_dirs') or ()):
+            if _rq not in _rec_rq:
+                _rec_rq.append(_rq)
+        for _pw in (_rsrc.get('publish_warnings') or ()):
+            if _pw not in _rec_pw:
+                _rec_pw.append(_pw)
+        if _rsrc.get('restored_original'):
+            _rec_ro = True
+    for _pw in get_last_publish_cleanup_warnings():
+        if _pw and _pw not in _rec_pw:
+            _rec_pw.append(_pw)
+    if _rec_pb:
+        _summary["preserved_backup"] = _rec_pb[-1]
+        if len(_rec_pb) > 1:
+            _summary["preserved_backups"] = _rec_pb
+    if _rec_dp:
+        _summary["displaced_paths"] = _rec_dp
+    if _rec_rr:
+        _summary["residual_recovery_paths"] = _rec_rr
+    if _rec_rq:
+        _summary["residual_quarantine_dirs"] = _rec_rq
+    if _rec_ro:
+        _summary["restored_original"] = True
+    if _rec_pw:
+        _summary["publish_warnings"] = _rec_pw
     # What this run leaves unconnected, graded on the board it wrote, after
     # the oracle reconnect above (the last pass that lays copper). Without it
     # the summary said `status: ok` over open plane pads. A shortfall is
@@ -4617,6 +10732,9 @@ Examples:
     # route_planes' do for a routing shortfall -- 4 is reserved for rip
     # casualties, damage this run DID.
     _open = []
+    if not args.dry_run and args.output_file and not os.path.isfile(args.output_file):
+        _summary["status"] = "output_missing"
+        _summary["complete"] = False
     if not args.dry_run and args.output_file and os.path.isfile(args.output_file):
         try:
             _graded = grade_plane_completion(args.output_file, net_names)
@@ -4627,6 +10745,14 @@ Examples:
         except Exception as _ge:                                # noqa: BLE001
             _summary["status"] = "ungraded"
             _summary["completion_error"] = f"{type(_ge).__name__}: {_ge}"
+        if _summary.get("unanchored_zones_ungradable"):
+            _summary["zones_complete"] = False
+            if "status" not in _summary:
+                _summary["status"] = "ungraded"
+        elif _summary.get("unanchored_zones_unresolved"):
+            _summary["zones_complete"] = False
+            if "status" not in _summary:
+                _summary["status"] = "incomplete-zones"
         # #1279: every declared sense branch, on the board this step wrote.
         try:
             _sense = sense_branches_shipped(args.input_file, args.output_file)
@@ -4752,6 +10878,12 @@ Examples:
     _dr857 = narrowed_summary()
     if _dr857 is not None:
         _summary['design_rules'] = _dr857
+    # Codex P62-M3: verify output PCB still exists BEFORE serializing JSON_SUMMARY
+    # so JSON status/complete can NEVER contradict the non-zero missing-output exit!
+    _out_missing_pre_js = bool(not args.dry_run and args.output_file and not os.path.isfile(args.output_file))
+    if _out_missing_pre_js:
+        _summary["status"] = "output_missing"
+        _summary["complete"] = False
     print('JSON_SUMMARY: ' + json.dumps(_summary, sort_keys=True, default=str),
           flush=True)
 
@@ -4789,6 +10921,11 @@ Examples:
               "read this run as clean.")
         finish_design_rules(args, 4)     # the line only: exit 4 outranks 3
         return 4
+    _out_missing_final = bool(_out_missing_pre_js or (not args.dry_run and args.output_file and not os.path.isfile(args.output_file)))
+    if _out_missing_final:
+        print(f"{RED}ERROR: plane repair output PCB is missing at completion: {args.output_file}{RESET}")
+        finish_design_rules(args, 2)
+        return 2
     return finish_design_rules(args, 0)
 
 

@@ -105,18 +105,10 @@ def _namespace(pro_path: str) -> dict:
 def _pcb_data_namespace(pcb_data, input_file: Optional[str] = None) -> dict:
     """The records for the board an engine is working on: the LIVE board's
     when the PCBData came from pcbnew (``live_records_provider`` -- what the
-    session wrote, saved or not), else the file's: ``input_file`` when the
-    caller has one, else PCBData.source_path (#498)."""
-    provider = getattr(pcb_data, 'live_records_provider', None)
-    if callable(provider):
-        try:
-            ns = provider()
-            if isinstance(ns, dict):
-                return ns
-        except Exception:
-            pass
+    session wrote, saved or not), else pinned project/PCB bytes and file
+    records via tool_records.resolve_authoritative_namespace (#498, Codex P65-H3)."""
     path = input_file or getattr(pcb_data, 'source_path', "") or ""
-    return _namespace(pro_path_for_board(path)) if path else {}
+    return tool_records.resolve_authoritative_namespace(pcb_data=pcb_data, pcb_path=path)
 
 
 def _protected_from(ns: dict) -> Dict[str, str]:
@@ -265,8 +257,15 @@ def persist_same_net_pad_clearance(pro_path: str, value: float,
 
 
 def _snpc_from(ns: dict) -> float:
+    import math as _m_snpc
     v = (ns or {}).get(SNPC_KEY)
-    return float(v) if isinstance(v, (int, float)) and float(v) > 0 else -1.0
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return -1.0
+    try:
+        fv = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return -1.0
+    return fv if (_m_snpc.isfinite(fv) and fv > 0.0) else -1.0
 
 
 def read_same_net_pad_clearance(pro_path: str) -> float:

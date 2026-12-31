@@ -23,7 +23,7 @@ except ImportError:
 from kicad_parser import PCBData, Pad
 from routing_config import DiffPairNet, GridRouteConfig
 from routing_utils import pos_key
-from connectivity import find_connected_segment_positions, find_connected_segments
+from connectivity import find_connected_segment_positions, find_connected_segments, find_connected_stub_copper
 from pcb_modification import swap_pad_nets_in_pcb_data
 from net_queries import compute_routing_aware_distance, find_containing_or_nearest_bga_zone
 from chip_boundary import (
@@ -847,10 +847,6 @@ def apply_single_swap(
     Returns:
         True if swap was applied successfully
     """
-    # Record the swap as a composed transposition, so multi-round cycles are
-    # represented faithfully rather than corrupting the symmetric dict (#380).
-    record_target_swap(target_swaps, p1_name, p2_name)
-
     print(f"\nApplying target swap: {p1_name} <-> {p2_name}")
 
     # Target tuple: (p_gx, p_gy, n_gx, n_gy, layer_idx, p_x, p_y, n_x, n_y)
@@ -871,58 +867,96 @@ def apply_single_swap(
     p1_layer = None
     p2_layer = None
 
-    p1_p_positions = find_connected_segment_positions(pcb_data, p1_p_pos[0], p1_p_pos[1], p1_pair.p_net_id)
-    p1_n_positions = find_connected_segment_positions(pcb_data, p1_n_pos[0], p1_n_pos[1], p1_pair.n_net_id)
-    p2_p_positions = find_connected_segment_positions(pcb_data, p2_p_pos[0], p2_p_pos[1], p2_pair.p_net_id)
-    p2_n_positions = find_connected_segment_positions(pcb_data, p2_n_pos[0], p2_n_pos[1], p2_pair.n_net_id)
+    # Codex P84-H4..H6, P86-H3, P87-H1, P87-H3, P87-M4: resolve ALL four physically
+    # connected stub copper components AND layer-verified pads strictly BEFORE mutating ANY copper!
+    try:
+        p1_p_segs, p1_p_vias, p1_p_positions, _p1_p_rpads = find_connected_stub_copper(pcb_data, p1_p_pos[0], p1_p_pos[1], p1_pair.p_net_id, strict_seed=True, return_pads=True)
+        p1_n_segs, p1_n_vias, p1_n_positions, _p1_n_rpads = find_connected_stub_copper(pcb_data, p1_n_pos[0], p1_n_pos[1], p1_pair.n_net_id, strict_seed=True, return_pads=True)
+        p2_p_segs, p2_p_vias, p2_p_positions, _p2_p_rpads = find_connected_stub_copper(pcb_data, p2_p_pos[0], p2_p_pos[1], p2_pair.p_net_id, strict_seed=True, return_pads=True)
+        p2_n_segs, p2_n_vias, p2_n_positions, _p2_n_rpads = find_connected_stub_copper(pcb_data, p2_n_pos[0], p2_n_pos[1], p2_pair.n_net_id, strict_seed=True, return_pads=True)
+    except ValueError as _se_dp:
+        print(f"  Refusing ambiguous diff-pair target swap {p1_name} <-> {p2_name}: {_se_dp}")
+        return False
 
-    # Swap net IDs in pcb_data segments at target positions
-    # Also filter by layer when layers are known (prevents mixing stubs sharing XY on different layers)
-    p1_p_seg_count = 0
-    p1_n_seg_count = 0
-    p2_p_seg_count = 0
-    p2_n_seg_count = 0
+    if any(getattr(s, '_from_arc', False) for s in (p1_p_segs + p1_n_segs + p2_p_segs + p2_n_segs)):
+        print(f"  Refusing diff-pair target swap {p1_name} <-> {p2_name}: arc-bearing stub not supported")
+        return False
 
-    for seg in pcb_data.segments:
-        seg_positions = {pos_key(seg.start_x, seg.start_y),
-                        pos_key(seg.end_x, seg.end_y)}
-        # Membership is component-scoped (the walk above), so no layer gate:
-        # gating stranded the F.Cu jog of a cross-layer target (#369 A3).
-        if seg.net_id == p1_pair.p_net_id and seg_positions & p1_p_positions:
-            seg.net_id = p2_pair.p_net_id
-            p1_p_seg_count += 1
-        elif seg.net_id == p1_pair.n_net_id and seg_positions & p1_n_positions:
-            seg.net_id = p2_pair.n_net_id
-            p1_n_seg_count += 1
-        elif seg.net_id == p2_pair.p_net_id and seg_positions & p2_p_positions:
-            seg.net_id = p1_pair.p_net_id
-            p2_p_seg_count += 1
-        elif seg.net_id == p2_pair.n_net_id and seg_positions & p2_n_positions:
-            seg.net_id = p1_pair.n_net_id
-            p2_n_seg_count += 1
+    def _has_dup_fp_pad_dp(_pd):
+        _fp = (getattr(pcb_data, 'footprints', None) or {}).get(getattr(_pd, 'component_ref', ''))
+        if _fp is None:
+            return False
+        return sum(1 for _p in (getattr(_fp, 'pads', None) or ()) if _p.pad_number == _pd.pad_number) > 1
+
+    if not (len(_p1_p_rpads) == 1 and len(_p1_n_rpads) == 1 and len(_p2_p_rpads) == 1 and len(_p2_n_rpads) == 1):
+        print(f"  Refusing diff-pair target swap {p1_name} <-> {p2_name}: missing or ambiguous physically connected target pad(s)")
+        return False
+    _chk_p1_p_pad, _chk_p1_n_pad, _chk_p2_p_pad, _chk_p2_n_pad = _p1_p_rpads[0], _p1_n_rpads[0], _p2_p_rpads[0], _p2_n_rpads[0]
+    if any(_has_dup_fp_pad_dp(p) for p in (_chk_p1_p_pad, _chk_p1_n_pad, _chk_p2_p_pad, _chk_p2_n_pad)):
+        print(f"  Refusing diff-pair target swap {p1_name} <-> {p2_name}: duplicate same-number pad(s) in footprint")
+        return False
+
+    # Record the swap as a composed transposition, so multi-round cycles are
+    # represented faithfully rather than corrupting the symmetric dict (#380).
+    record_target_swap(target_swaps, p1_name, p2_name)
+
+    def _stub_seg_rec(_sg):
+        _a0 = (round(float(_sg.start_x), 6), round(float(_sg.start_y), 6))
+        _a1 = (round(float(_sg.end_x), 6), round(float(_sg.end_y), 6))
+        return (
+            'seg', min(_a0, _a1), max(_a0, _a1), str(_sg.layer),
+            round(float(getattr(_sg, 'width', 0.0)), 6),
+            bool(getattr(_sg, 'locked', False)),
+            str(getattr(_sg, 'uuid', '') or ''),
+        )
+
+    def _stub_via_rec(_vi):
+        _vl = tuple(getattr(_vi, 'layers', None) or ('F.Cu', 'B.Cu'))
+        _vt = str(getattr(_vi, 'via_type', None) or 'through')
+        _raw_nid = getattr(_vi, '_serialized_net_id', None)
+        if _raw_nid is None:
+            _raw_nid = getattr(_vi, '_raw_net_id', None)
+        if _raw_nid is None:
+            _raw_nid = getattr(_vi, 'net_id', 0)
+        return (
+            'via', (round(float(_vi.x), 6), round(float(_vi.y), 6)),
+            round(float(getattr(_vi, 'size', 0.0)), 6),
+            round(float(getattr(_vi, 'drill', 0.0)), 6),
+            _vl, _vt,
+            bool(getattr(_vi, 'locked', False)),
+            str(getattr(_vi, 'uuid', '') or ''),
+            int(_raw_nid),
+        )
+
+    p1_p_stub_items = [_stub_seg_rec(s) for s in p1_p_segs] + [_stub_via_rec(v) for v in p1_p_vias]
+    p1_n_stub_items = [_stub_seg_rec(s) for s in p1_n_segs] + [_stub_via_rec(v) for v in p1_n_vias]
+    p2_p_stub_items = [_stub_seg_rec(s) for s in p2_p_segs] + [_stub_via_rec(v) for v in p2_p_vias]
+    p2_n_stub_items = [_stub_seg_rec(s) for s in p2_n_segs] + [_stub_via_rec(v) for v in p2_n_vias]
+
+    _moved_seg_ids = set()
+    _moved_via_ids = set()
+    def _apply_list(_segs, _vias, _new_nid):
+        _sc = 0
+        _vc = 0
+        for _sg in _segs:
+            if id(_sg) not in _moved_seg_ids:
+                _moved_seg_ids.add(id(_sg))
+                _sg.net_id = _new_nid
+                _sc += 1
+        for _vi in _vias:
+            if id(_vi) not in _moved_via_ids:
+                _moved_via_ids.add(id(_vi))
+                _vi.net_id = _new_nid
+                _vi._serialized_net_id = _new_nid
+                _vc += 1
+        return _sc, _vc
+
+    p1_p_seg_count, p1_p_via_count = _apply_list(p1_p_segs, p1_p_vias, p2_pair.p_net_id)
+    p1_n_seg_count, p1_n_via_count = _apply_list(p1_n_segs, p1_n_vias, p2_pair.n_net_id)
+    p2_p_seg_count, p2_p_via_count = _apply_list(p2_p_segs, p2_p_vias, p1_pair.p_net_id)
+    p2_n_seg_count, p2_n_via_count = _apply_list(p2_n_segs, p2_n_vias, p1_pair.n_net_id)
 
     print(f"  Swapped segments: {p1_name} target: {p1_p_seg_count}P+{p1_n_seg_count}N, {p2_name} target: {p2_p_seg_count}P+{p2_n_seg_count}N")
-
-    # Swap net IDs in pcb_data vias at target positions
-    p1_p_via_count = 0
-    p1_n_via_count = 0
-    p2_p_via_count = 0
-    p2_n_via_count = 0
-
-    for via in pcb_data.vias:
-        via_pos = pos_key(via.x, via.y)
-        if via.net_id == p1_pair.p_net_id and via_pos in p1_p_positions:
-            via.net_id = p2_pair.p_net_id
-            p1_p_via_count += 1
-        elif via.net_id == p1_pair.n_net_id and via_pos in p1_n_positions:
-            via.net_id = p2_pair.n_net_id
-            p1_n_via_count += 1
-        elif via.net_id == p2_pair.p_net_id and via_pos in p2_p_positions:
-            via.net_id = p1_pair.p_net_id
-            p2_p_via_count += 1
-        elif via.net_id == p2_pair.n_net_id and via_pos in p2_n_positions:
-            via.net_id = p1_pair.n_net_id
-            p2_n_via_count += 1
 
     if p1_p_via_count + p1_n_via_count + p2_p_via_count + p2_n_via_count > 0:
         print(f"  Swapped vias: {p1_name} target: {p1_p_via_count}P+{p1_n_via_count}N, {p2_name} target: {p2_p_via_count}P+{p2_n_via_count}N")
@@ -933,10 +967,10 @@ def apply_single_swap(
     p2_p_pads = pcb_data.pads_by_net.get(p2_pair.p_net_id, [])
     p2_n_pads = pcb_data.pads_by_net.get(p2_pair.n_net_id, [])
 
-    p1_p_pad = find_pad_in_positions(p1_p_pads, p1_p_positions)
-    p1_n_pad = find_pad_in_positions(p1_n_pads, p1_n_positions)
-    p2_p_pad = find_pad_in_positions(p2_p_pads, p2_p_positions)
-    p2_n_pad = find_pad_in_positions(p2_n_pads, p2_n_positions)
+    p1_p_pad = _chk_p1_p_pad
+    p1_n_pad = _chk_p1_n_pad
+    p2_p_pad = _chk_p2_p_pad
+    p2_n_pad = _chk_p2_n_pad
 
     # Swap pad net IDs
     if p1_p_pad and p2_p_pad:
@@ -997,6 +1031,10 @@ def apply_single_swap(
         'p1_n_positions': p1_n_positions,
         'p2_p_positions': p2_p_positions_no_overlap,
         'p2_n_positions': p2_n_positions_no_overlap,
+        'p1_p_stub_items': p1_p_stub_items,
+        'p1_n_stub_items': p1_n_stub_items,
+        'p2_p_stub_items': p2_p_stub_items,
+        'p2_n_stub_items': p2_n_stub_items,
         'p1_p_pad': p1_p_pad,
         'p1_n_pad': p1_n_pad,
         'p2_p_pad': p2_p_pad,
@@ -1109,10 +1147,6 @@ def apply_single_ended_swap(
     Returns:
         True if swap was applied successfully
     """
-    # Record the swap as a composed transposition, so multi-round cycles are
-    # represented faithfully rather than corrupting the symmetric dict (#380).
-    record_target_swap(target_swaps, n1_name, n2_name)
-
     print(f"\nApplying single-ended target swap: {n1_name} <-> {n2_name}")
 
     # Single-ended endpoint: (gx, gy, layer_idx, orig_x, orig_y)
@@ -1122,29 +1156,102 @@ def apply_single_ended_swap(
     n2_pos = (n2_tgt[3], n2_tgt[4])
 
     # Find the actual segments connected to each target stub
-    # Using segments (not positions) avoids double-swap when stubs share a position
-    n1_segments = find_connected_segments(pcb_data, n1_pos[0], n1_pos[1], n1_net_id)
-    n2_segments = find_connected_segments(pcb_data, n2_pos[0], n2_pos[1], n2_net_id)
+    # Codex P84-H4..H6 & P86-H3: resolve BOTH stubs' segments, vias, AND pads strictly
+    # against immutable pre-swap board state BEFORE recording or mutating ANY copper!
+    try:
+        n1_segments, n1_vias, n1_positions, _n1_rpads = find_connected_stub_copper(pcb_data, n1_pos[0], n1_pos[1], n1_net_id, strict_seed=True, return_pads=True)
+        n2_segments, n2_vias, n2_positions, _n2_rpads = find_connected_stub_copper(pcb_data, n2_pos[0], n2_pos[1], n2_net_id, strict_seed=True, return_pads=True)
+    except ValueError as _se_err:
+        print(f"  Refusing ambiguous single-ended target swap {n1_name} <-> {n2_name}: {_se_err}")
+        return False
 
-    # Also get positions for output file writing and pad finding
-    n1_positions = find_connected_segment_positions(pcb_data, n1_pos[0], n1_pos[1], n1_net_id)
-    n2_positions = find_connected_segment_positions(pcb_data, n2_pos[0], n2_pos[1], n2_net_id)
+    if any(getattr(s, '_from_arc', False) for s in (n1_segments + n2_segments)):
+        print(f"  Refusing single-ended target swap {n1_name} <-> {n2_name}: arc-bearing stub not supported")
+        return False
 
-    # Swap net IDs using segment-based swap (avoids double-swap bug)
-    n1_seg, n1_via = _swap_segments_and_vias(pcb_data, n1_segments, n2_net_id)
-    n2_seg, n2_via = _swap_segments_and_vias(pcb_data, n2_segments, n1_net_id)
+    def _has_dup_fp_pad_se(_pd):
+        _fp = (getattr(pcb_data, 'footprints', None) or {}).get(getattr(_pd, 'component_ref', ''))
+        if _fp is None:
+            return False
+        return sum(1 for _p in (getattr(_fp, 'pads', None) or ()) if _p.pad_number == _pd.pad_number) > 1
+
+    if len(_n1_rpads) != 1 or len(_n2_rpads) != 1:
+        print(f"  Refusing single-ended target swap {n1_name} <-> {n2_name}: missing or ambiguous physically connected target pad(s)")
+        return False
+    n1_pad = _n1_rpads[0]
+    n2_pad = _n2_rpads[0]
+    if _has_dup_fp_pad_se(n1_pad) or _has_dup_fp_pad_se(n2_pad):
+        print(f"  Refusing single-ended target swap {n1_name} <-> {n2_name}: duplicate same-number pad(s) in footprint")
+        return False
+
+    # Record the swap as a composed transposition, so multi-round cycles are
+    # represented faithfully rather than corrupting the symmetric dict (#380).
+    record_target_swap(target_swaps, n1_name, n2_name)
+
+    def _se_stub_items(_segs, _vias):
+        _items = []
+        for _sg in _segs:
+            _a0 = (round(float(_sg.start_x), 6), round(float(_sg.start_y), 6))
+            _a1 = (round(float(_sg.end_x), 6), round(float(_sg.end_y), 6))
+            _items.append((
+                'seg', min(_a0, _a1), max(_a0, _a1), str(_sg.layer),
+                round(float(getattr(_sg, 'width', 0.0)), 6),
+                bool(getattr(_sg, 'locked', False)),
+                str(getattr(_sg, 'uuid', '') or ''),
+            ))
+        for _vi in _vias:
+            _vl = tuple(getattr(_vi, 'layers', None) or ('F.Cu', 'B.Cu'))
+            _vt = str(getattr(_vi, 'via_type', None) or 'through')
+            _raw_nid = getattr(_vi, '_serialized_net_id', None)
+            if _raw_nid is None:
+                _raw_nid = getattr(_vi, '_raw_net_id', None)
+            if _raw_nid is None:
+                _raw_nid = getattr(_vi, 'net_id', 0)
+            _items.append((
+                'via', (round(float(_vi.x), 6), round(float(_vi.y), 6)),
+                round(float(getattr(_vi, 'size', 0.0)), 6),
+                round(float(getattr(_vi, 'drill', 0.0)), 6),
+                _vl, _vt,
+                bool(getattr(_vi, 'locked', False)),
+                str(getattr(_vi, 'uuid', '') or ''),
+                int(_raw_nid),
+            ))
+        return _items
+
+    n1_stub_items = _se_stub_items(n1_segments, n1_vias)
+    n2_stub_items = _se_stub_items(n2_segments, n2_vias)
+
+    _se_moved_s = set()
+    _se_moved_v = set()
+    n1_seg = n1_via = n2_seg = n2_via = 0
+    for _sg in n1_segments:
+        if id(_sg) not in _se_moved_s:
+            _se_moved_s.add(id(_sg))
+            _sg.net_id = n2_net_id
+            n1_seg += 1
+    for _vi in n1_vias:
+        if id(_vi) not in _se_moved_v:
+            _se_moved_v.add(id(_vi))
+            _vi.net_id = n2_net_id
+            _vi._serialized_net_id = n2_net_id
+            n1_via += 1
+    for _sg in n2_segments:
+        if id(_sg) not in _se_moved_s:
+            _se_moved_s.add(id(_sg))
+            _sg.net_id = n1_net_id
+            n2_seg += 1
+    for _vi in n2_vias:
+        if id(_vi) not in _se_moved_v:
+            _se_moved_v.add(id(_vi))
+            _vi.net_id = n1_net_id
+            _vi._serialized_net_id = n1_net_id
+            n2_via += 1
 
     print(f"  Swapped segments: {n1_name}: {n1_seg}, {n2_name}: {n2_seg}")
     if n1_via + n2_via > 0:
         print(f"  Swapped vias: {n1_name}: {n1_via}, {n2_name}: {n2_via}")
 
-    # Find and swap pads
-    n1_pads = pcb_data.pads_by_net.get(n1_net_id, [])
-    n2_pads = pcb_data.pads_by_net.get(n2_net_id, [])
-
-    n1_pad = find_pad_in_positions(n1_pads, n1_positions)
-    n2_pad = find_pad_in_positions(n2_pads, n2_positions)
-
+    # Swap pre-validated pads
     if n1_pad and n2_pad:
         _swap_pads(pcb_data, n1_pad, n2_pad, n1_net_id, n2_net_id)
         print(f"  Swapped pads: {n1_pad.component_ref}:{n1_pad.pad_number} <-> {n2_pad.component_ref}:{n2_pad.pad_number}")
@@ -1161,6 +1268,8 @@ def apply_single_ended_swap(
         'n2_net_id': n2_net_id,
         'n1_positions': n1_positions,
         'n2_positions': n2_positions_no_overlap,
+        'n1_stub_items': n1_stub_items,
+        'n2_stub_items': n2_stub_items,
         'n1_pad': n1_pad,
         'n2_pad': n2_pad,
     })

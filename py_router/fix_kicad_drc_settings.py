@@ -107,6 +107,7 @@ _SEV_RANK = {"error": 2, "warning": 1, "ignore": 0}
 # The change strings the most recent fix_project_for_output wrote (a routing
 # main reads this right after the call to put them in its run summary).
 LAST_PROJECT_WRITES = []
+LAST_SIBLING_CLEANUP_WARNINGS = []
 
 # Net-class fields a writeback may lower, for EVERY class including Default.
 # KiCad enforces exactly ONE net-class field as a DRC minimum: ``clearance``
@@ -507,13 +508,23 @@ def connection_width_floor(pcb_data, track_width=None, *,
         floor = web_min_connection(
             {'board': {'design_settings': {'rules': dict(live)}}})
     elif path:
+        _cwf_used_pin = False
         try:
-            pro = find_project(path)
-            if os.path.isfile(pro):
-                with open(pro) as f:
-                    floor = web_min_connection(json.load(f))
-        except (OSError, ValueError):
-            floor = None
+            from kicad_dru import get_pinned_project_snapshot as _cwf_pin
+            _ps = _cwf_pin(pcb_data, path)
+            if _ps is not None:
+                floor = web_min_connection(_ps.get('pro_raw') or {})
+                _cwf_used_pin = True
+        except Exception:
+            pass
+        if not _cwf_used_pin:
+            try:
+                pro = find_project(path)
+                if os.path.isfile(pro):
+                    with open(pro) as f:
+                        floor = web_min_connection(json.load(f))
+            except (OSError, ValueError):
+                floor = None
     tw = float(track_width) if track_width and track_width > 0 else None
     widths = [s.width for s in getattr(pcb_data, 'segments', ())
               if not getattr(s, 'graphic', False) and s.width and s.width > 0]
@@ -1148,7 +1159,7 @@ def declared_fab_floor(pcb_path: str, key: str):
         import tool_records
         v = (tool_records.effective_namespace(pcb_path)
              .get("fab_floor_origin") or {}).get(key)
-        return float(v) if isinstance(v, (int, float)) and v > 0 else None
+        return tool_records.parse_positive_finite(v)
     except Exception:                                            # noqa: BLE001
         return None
 
@@ -1919,28 +1930,807 @@ def apply_routed_floors(board_pcb: str, clearance=None, hole_clearance=None,
     return changes
 
 
+import contextlib as _fk_ctxlib
+import threading as _fk_threading
+_FK_CARRY_OWN_TLS = _fk_threading.local()
+
+
+class _CarriedSiblingsDict(dict):
+    """Invocation-scoped carried-siblings ownership dict carrying its own
+    per-invocation ``written_modes`` map (Codex P69-M3)."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.written_modes = {}
+
+
+@_fk_ctxlib.contextmanager
+def track_carried_siblings():
+    """Invocation-scoped thread-local collector recording (bytes, stat_tuple)
+    and creation modes for every sibling newly created by `carry_input_siblings`
+    inside this block (Codex P46-M2, P47, P69-M3). Zero process-global state
+    retained on exit."""
+    stack = getattr(_FK_CARRY_OWN_TLS, 'stack', None)
+    if stack is None:
+        stack = []
+        _FK_CARRY_OWN_TLS.stack = stack
+    own = _CarriedSiblingsDict()
+    stack.append(own)
+    try:
+        yield own
+    finally:
+        stack.pop()
+
+
+def _stat_tuple_from_file(fh, path: str = ''):
+    """Capture positive (st_dev, st_ino, st_size, st_mtime_ns) strictly from
+    the open file descriptor via os.fstat() (Codex P51-H3: NEVER fall back to
+    pathname os.stat(path), which could adopt a racing replacement inode!)."""
+    try:
+        _fd = fh.fileno() if fh is not None and hasattr(fh, 'fileno') else None
+        if isinstance(_fd, int):
+            _st = os.fstat(_fd)
+            return (_st.st_dev, _st.st_ino, _st.st_size, _st.st_mtime_ns)
+    except Exception:
+        pass
+    return None
+
+
+def _unlink_if_owned(
+    path: str, expected_fd_stat, *, dir_fd: int = None,
+    expected_t5=None, expected_mode: Optional[int] = None,
+) -> bool:
+    """Unlink ``path`` ONLY when positive FD ownership ``expected_fd_stat``
+    matches the current pathname's lstat regular-file (st_dev, st_ino) — and
+    when ``expected_t5`` / ``expected_mode`` are provided (Codex P74-H7), ONLY
+    when full 5-tuple (including st_ctime_ns) and permissions STILL match!
+    Never follows symlinks! Returns True if unlinked (or already absent),
+    False if refused/errored."""
+    import stat as _st_mod
+    if not path or expected_fd_stat is None:
+        return False
+    try:
+        if dir_fd is not None:
+            _cur = os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+        else:
+            _cur = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not _st_mod.S_ISREG(_cur.st_mode):
+        return False
+    if (_cur.st_dev, _cur.st_ino) != expected_fd_stat[:2]:
+        return False
+    if expected_t5 is not None:
+        _cur_c = getattr(_cur, 'st_ctime_ns', int(getattr(_cur, 'st_ctime', 0) * 1e9))
+        _cur_t5 = (_cur.st_dev, _cur.st_ino, _cur.st_size, _cur.st_mtime_ns, _cur_c)
+        if _cur_t5 != expected_t5:
+            return False
+    if expected_mode is not None and _st_mod.S_IMODE(_cur.st_mode) != expected_mode:
+        return False
+    try:
+        if dir_fd is not None:
+            os.unlink(path, dir_fd=dir_fd)
+        else:
+            os.unlink(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def _record_sibling_cleanup_warning(msg: str) -> None:
+    """Record a non-throwing cleanup/residual-file warning on both sibling and
+    repair_planes warning channels (Codex P52-L3, P53-M4, P53-L1)."""
+    LAST_SIBLING_CLEANUP_WARNINGS.append(msg)
+    try:
+        import sys as _sys_fk
+        _rp_m = _sys_fk.modules.get('repair_planes')
+        if _rp_m is not None:
+            _rp_m.LAST_PUBLISH_CLEANUP_WARNINGS.append(msg)
+            _az = getattr(_rp_m, 'LAST_UNANCHORED_ZONE_ANCHOR', None)
+            if isinstance(_az, dict):
+                _az.setdefault('cleanup_warnings', []).append(msg)
+    except Exception:
+        pass
+    try:
+        print(msg)
+    except Exception:
+        pass
+
+
+def _cleanup_sibling_temp(tmp: str, tmp_fd_st, *, dir_fd: int = None) -> bool:
+    """Retry ownership-verified removal of a sibling temp file via both pinned
+    directory FD and pathname; record a warning if removal still fails
+    (Codex P51-M3, P52-L3, P53-L1, P61-M2)."""
+    _tmp_b = os.path.basename(tmp) if tmp else ''
+    for _att in range(2):
+        _ok_d = _unlink_if_owned(_tmp_b, tmp_fd_st, dir_fd=dir_fd) if (dir_fd is not None and _tmp_b) else True
+        _ok_p = _unlink_if_owned(tmp, tmp_fd_st)
+        if _ok_d and _ok_p:
+            return True
+    _record_sibling_cleanup_warning(
+        f'WARNING: failed to remove staged sibling temp file {tmp} after publication'
+    )
+    return False
+
+
+def _verify_published_file_strict(
+    path: str, expected_fd_stat, expected_bytes: bytes, *,
+    stat_out: list = None, expected_mode=None, observed_out: Optional[dict] = None,
+) -> Tuple[str, Optional[str]]:
+    """Verify that ``path`` is a regular file (not symlink) matching
+    ``expected_fd_stat[:2]``, with identical pre/post 4-tuple metadata
+    (st_dev, st_ino, st_size, st_mtime_ns) across lstat/fstat AND exact
+    SHA-256 payload match (Codex P53-H5, P53-H7, P54-H2, P54-H3, P55-H4,
+    P55-M2, P55-M3).
+    Returns ('ok', None), ('missing', reason), ('mismatch', reason), or ('uncertain', err).
+    When ``stat_out`` is a list and status is 'ok', appends the refreshed stable 4-tuple."""
+    import errno as _vf_en
+    import hashlib as _vf_hl
+    import stat as _vf_st
+    if not path or expected_fd_stat is None:
+        return ('mismatch', 'missing expected descriptor identity')
+    _MISSING_ERRNOS = frozenset((_vf_en.ENOENT, _vf_en.ENOTDIR, _vf_en.ELOOP))
+    _exp_dig = _vf_hl.sha256(expected_bytes).hexdigest()
+    _io_retries = 0
+    _pass = 0
+    while _pass < 3:
+        try:
+            _ls1 = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError) as _fnf1:
+            return ('missing', f'published destination unresolvable/missing: {_fnf1}')
+        except OSError as _e1:
+            if getattr(_e1, 'errno', None) in _MISSING_ERRNOS:
+                return ('missing', f'published destination unresolvable/missing: {_e1}')
+            if _io_retries < 1:
+                _io_retries += 1
+                continue
+            return ('uncertain', f'lstat failed: {_e1}')
+        if not _vf_st.S_ISREG(_ls1.st_mode):
+            return ('mismatch', 'published path is not a regular file')
+        _c1 = getattr(_ls1, 'st_ctime_ns', int(getattr(_ls1, 'st_ctime', 0) * 1e9))
+        _t1 = (_ls1.st_dev, _ls1.st_ino, _ls1.st_size, _ls1.st_mtime_ns)
+        _ls1_t5 = (_ls1.st_dev, _ls1.st_ino, _ls1.st_size, _ls1.st_mtime_ns, _c1)
+        _ls1_mode = _vf_st.S_IMODE(_ls1.st_mode)
+
+        def _pin_obs_from_path():
+            # Codex P74-H6: bind failed-payload observation to initial failing `_ls1`
+            # 5-tuple + mode + closing lstat so a competing edit arriving after `_ls1`
+            # can NEVER be pinned as the failed payload!
+            if not isinstance(observed_out, dict):
+                return
+            _ofd = None
+            try:
+                _ofd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                _ofs1 = os.fstat(_ofd)
+                _oc1 = getattr(_ofs1, 'st_ctime_ns', int(getattr(_ofs1, 'st_ctime', 0) * 1e9))
+                _ot1 = (_ofs1.st_dev, _ofs1.st_ino, _ofs1.st_size, _ofs1.st_mtime_ns, _oc1)
+                if (not _vf_st.S_ISREG(_ofs1.st_mode)
+                        or _ot1 != _ls1_t5
+                        or _vf_st.S_IMODE(_ofs1.st_mode) != _ls1_mode):
+                    os.close(_ofd)
+                    _ofd = None
+                    return
+                with os.fdopen(_ofd, 'rb') as _ofh:
+                    _ofd = None
+                    _ob = _ofh.read()
+                    _ofs2 = os.fstat(_ofh.fileno())
+                _oc2 = getattr(_ofs2, 'st_ctime_ns', int(getattr(_ofs2, 'st_ctime', 0) * 1e9))
+                _ot2 = (_ofs2.st_dev, _ofs2.st_ino, _ofs2.st_size, _ofs2.st_mtime_ns, _oc2)
+                if _ot2 != _ls1_t5:
+                    return
+                _ols_e = os.lstat(path)
+                _oce = getattr(_ols_e, 'st_ctime_ns', int(getattr(_ols_e, 'st_ctime', 0) * 1e9))
+                _ote = (_ols_e.st_dev, _ols_e.st_ino, _ols_e.st_size, _ols_e.st_mtime_ns, _oce)
+                if _vf_st.S_ISREG(_ols_e.st_mode) and _ote == _ls1_t5 and _vf_st.S_IMODE(_ols_e.st_mode) == _ls1_mode:
+                    observed_out['t5'] = _ot1
+                    observed_out['mode'] = _ls1_mode
+                    observed_out['digest'] = _vf_hl.sha256(_ob).hexdigest()
+            except OSError:
+                if _ofd is not None:
+                    try:
+                        os.close(_ofd)
+                    except OSError:
+                        pass
+        if expected_mode is not None and _vf_st.S_IMODE(_ls1.st_mode) != expected_mode:
+            if _t1[:2] == expected_fd_stat[:2]:
+                _pin_obs_from_path()
+            return ('mismatch', f'published mode {oct(_vf_st.S_IMODE(_ls1.st_mode))} != expected {oct(expected_mode)}')
+        if _t1[:2] != expected_fd_stat[:2]:
+            return ('mismatch', 'published inode differs from expected creation inode')
+        if _ls1.st_size != len(expected_bytes):
+            _pin_obs_from_path()
+            return ('mismatch', f'published size {_ls1.st_size} != expected {len(expected_bytes)}')
+        _mtime_only_changed = False
+        _read_b = None
+        try:
+            with open(path, 'rb') as _vf:
+                _fs1 = os.fstat(_vf.fileno())
+                _fc1 = getattr(_fs1, 'st_ctime_ns', int(getattr(_fs1, 'st_ctime', 0) * 1e9))
+                _ft1 = (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns)
+                if _ft1[:3] != _t1[:3]:
+                    return ('mismatch', 'pre-read fstat diverged from lstat')
+                if _ft1[3] != _t1[3] or _fc1 != _c1:
+                    _mtime_only_changed = True
+                _read_b = _vf.read()
+                _fs2 = os.fstat(_vf.fileno())
+                _fc2 = getattr(_fs2, 'st_ctime_ns', int(getattr(_fs2, 'st_ctime', 0) * 1e9))
+                _ft2 = (_fs2.st_dev, _fs2.st_ino, _fs2.st_size, _fs2.st_mtime_ns)
+                if _ft2[:3] != _ft1[:3]:
+                    return ('mismatch', 'same-inode mutation detected during verification read')
+                if _ft2[3] != _ft1[3] or _fc2 != _fc1:
+                    _mtime_only_changed = True
+        except (FileNotFoundError, NotADirectoryError) as _fnf2:
+            return ('missing', f'published destination vanished before read: {_fnf2}')
+        except OSError as _e2:
+            # Codex P62-M1: check already-buffered payload digest BEFORE reporting
+            # post-read fstat EIO as 'uncertain', and retry 1-shot transient EIO once!
+            if _read_b is not None and _vf_hl.sha256(_read_b).hexdigest() != _exp_dig:
+                return ('mismatch', 'published payload digest mismatch before post-read fstat error')
+            if getattr(_e2, 'errno', None) in _MISSING_ERRNOS:
+                return ('missing', f'published destination vanished before read: {_e2}')
+            if _io_retries < 1:
+                _io_retries += 1
+                continue
+            return ('uncertain', f'verification read failed: {_e2}')
+        _obs_dig = _vf_hl.sha256(_read_b).hexdigest()
+        if _obs_dig != _exp_dig:
+            _fs1_t5 = (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns, _fc1)
+            if (isinstance(observed_out, dict)
+                    and _fs1_t5 == _ls1_t5
+                    and _vf_st.S_IMODE(_fs1.st_mode) == _ls1_mode
+                    and _ft2 == _ft1 and _fc2 == _fc1):
+                observed_out['t5'] = _fs1_t5
+                observed_out['mode'] = _ls1_mode
+                observed_out['digest'] = _obs_dig
+            return ('mismatch', 'published payload digest mismatch')
+        try:
+            _ls2 = os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError) as _fnf3:
+            return ('missing', f'published destination vanished after read: {_fnf3}')
+        except OSError as _e3:
+            if getattr(_e3, 'errno', None) in _MISSING_ERRNOS:
+                return ('missing', f'published destination vanished after read: {_e3}')
+            if _io_retries < 1:
+                _io_retries += 1
+                continue
+            return ('uncertain', f'post-read lstat failed: {_e3}')
+        if not _vf_st.S_ISREG(_ls2.st_mode):
+            return ('mismatch', 'published path changed to non-regular file')
+        if expected_mode is not None and _vf_st.S_IMODE(_ls2.st_mode) != expected_mode:
+            return ('mismatch', f'published mode {oct(_vf_st.S_IMODE(_ls2.st_mode))} != expected {oct(expected_mode)} after read')
+        _c2 = getattr(_ls2, 'st_ctime_ns', int(getattr(_ls2, 'st_ctime', 0) * 1e9))
+        _t2 = (_ls2.st_dev, _ls2.st_ino, _ls2.st_size, _ls2.st_mtime_ns)
+        if _t2[:3] != _t1[:3]:
+            return ('mismatch', 'post-read lstat inode/size diverged')
+        if _t2[3] != _t1[3] or _c2 != _c1:
+            _mtime_only_changed = True
+        if not _mtime_only_changed:
+            if isinstance(stat_out, list):
+                stat_out.append(_t2)
+            if isinstance(observed_out, dict):
+                observed_out['t5'] = (_fs1.st_dev, _fs1.st_ino, _fs1.st_size, _fs1.st_mtime_ns, _fc1)
+                observed_out['mode'] = _ls1_mode
+                observed_out['digest'] = _obs_dig
+            return ('ok', None)
+        # Codex P56-H3 & P56-M3: retry up to 3 passes so 1-2 mtime touches stabilize
+        # and capture a fresh ownership 4-tuple; if pass 3 is STILL unstable, perform a
+        # mandatory post-bump digest read so an in-place same-size overwrite during the
+        # last read is ALWAYS detected as confirmed 'mismatch', never 'uncertain'!
+        if _pass == 2:
+            _fin_b = None
+            try:
+                _ls_fin_pre = os.lstat(path)
+                if not _vf_st.S_ISREG(_ls_fin_pre.st_mode):
+                    return ('mismatch', 'published path changed to non-regular file after unstable mtime')
+                if expected_mode is not None and _vf_st.S_IMODE(_ls_fin_pre.st_mode) != expected_mode:
+                    return ('mismatch', f'published mode {oct(_vf_st.S_IMODE(_ls_fin_pre.st_mode))} != expected {oct(expected_mode)} after unstable mtime')
+                if (_ls_fin_pre.st_dev, _ls_fin_pre.st_ino) != expected_fd_stat[:2]:
+                    return ('mismatch', 'published inode diverged after unstable mtime')
+                if _ls_fin_pre.st_size != len(expected_bytes):
+                    return ('mismatch', 'published size diverged after unstable mtime')
+                with open(path, 'rb') as _vf_fin:
+                    _fs_fin = os.fstat(_vf_fin.fileno())
+                    if (_fs_fin.st_dev, _fs_fin.st_ino) != expected_fd_stat[:2] or _fs_fin.st_size != len(expected_bytes):
+                        return ('mismatch', 'same-inode identity/size diverged after unstable mtime')
+                    _fin_b = _vf_fin.read()
+                if _vf_hl.sha256(_fin_b).hexdigest() != _exp_dig:
+                    return ('mismatch', 'published payload digest mismatch after unstable mtime')
+                _ls_fin_post = os.lstat(path)
+                if (not _vf_st.S_ISREG(_ls_fin_post.st_mode)
+                        or (_ls_fin_post.st_dev, _ls_fin_post.st_ino, _ls_fin_post.st_size) != (_ls_fin_pre.st_dev, _ls_fin_pre.st_ino, _ls_fin_pre.st_size)):
+                    return ('mismatch', 'post-bump lstat inode/size diverged')
+                _c_fin_pre = getattr(_ls_fin_pre, 'st_ctime_ns', int(getattr(_ls_fin_pre, 'st_ctime', 0) * 1e9))
+                _c_fin_f = getattr(_fs_fin, 'st_ctime_ns', int(getattr(_fs_fin, 'st_ctime', 0) * 1e9))
+                _c_fin_post = getattr(_ls_fin_post, 'st_ctime_ns', int(getattr(_ls_fin_post, 'st_ctime', 0) * 1e9))
+                _t_fin = (_ls_fin_post.st_dev, _ls_fin_post.st_ino, _ls_fin_post.st_size, _ls_fin_post.st_mtime_ns)
+                if (_t_fin[3] == _ls_fin_pre.st_mtime_ns
+                        and _fs_fin.st_mtime_ns == _ls_fin_pre.st_mtime_ns
+                        and _c_fin_post == _c_fin_pre and _c_fin_f == _c_fin_pre):
+                    if isinstance(stat_out, list):
+                        stat_out.append(_t_fin)
+                    if isinstance(observed_out, dict):
+                        observed_out['t5'] = (_fs_fin.st_dev, _fs_fin.st_ino, _fs_fin.st_size, _fs_fin.st_mtime_ns, _c_fin_f)
+                        observed_out['mode'] = _vf_st.S_IMODE(_ls_fin_post.st_mode)
+                        observed_out['digest'] = _exp_dig
+                    return ('ok', None)
+            except (FileNotFoundError, NotADirectoryError) as _fnf_fin:
+                return ('missing', f'published destination vanished after unstable mtime: {_fnf_fin}')
+            except OSError as _e_fin:
+                # Codex P63-M3: check already-buffered final digest BEFORE EIO
+                # and retry once if independent I/O retry budget remains!
+                if _fin_b is not None and _vf_hl.sha256(_fin_b).hexdigest() != _exp_dig:
+                    return ('mismatch', 'published payload digest mismatch before final verification error')
+                if getattr(_e_fin, 'errno', None) in _MISSING_ERRNOS:
+                    return ('missing', f'published destination vanished after unstable mtime: {_e_fin}')
+                if _io_retries < 1:
+                    _io_retries += 1
+                    continue
+                return ('uncertain', f'post-bump verification read failed: {_e_fin}')
+            return ('unstable', 'post-read mtime/ctime remained unstable across verification reads; payload stability could not be confirmed')
+        _pass += 1
+    return ('unstable', 'verification did not stabilize')
+
+
+def _publish_sibling_no_overwrite(dst: str, data: bytes, *, dir_fd: int = None):
+    """Atomically create ``dst`` with ``data`` without ever overwriting a
+    competing file or consuming pre-existing ``*.tmp`` files (Codex P45-H3,
+    P45-L1, P48-M1, P49-M1, P51-H3, P51-M3, P52-M2, P52-M5, P52-L3, P53-H6,
+    P53-H7, P53-M4, P53-L1, P61-M2, P61-M3)."""
+    import errno as _errno
+    import uuid as _uuid
+    tmp = f"{dst}.{os.getpid()}.{_uuid.uuid4().hex}.tmp"
+    _dst_base = os.path.basename(dst)
+    _tmp_base = os.path.basename(tmp)
+    created_tmp = False
+    _tmp_fd_st = None
+    _captured_st = None
+    _tls_dfd_stack = getattr(_FK_CARRY_OWN_TLS, 'dfd_stack', None)
+    _tls_dfd = _tls_dfd_stack[-1] if _tls_dfd_stack else None
+    _own_dfd = None
+    if dir_fd is None and _tls_dfd is None:
+        try:
+            _own_dfd = os.open(os.path.dirname(os.path.abspath(dst)) or '.', os.O_RDONLY)
+        except OSError:
+            _own_dfd = None
+    _use_dfd = dir_fd if dir_fd is not None else (_tls_dfd if _tls_dfd is not None else _own_dfd)
+
+    def _unlink_both(_p, _base, _st):
+        _ok1 = _unlink_if_owned(_base, _st, dir_fd=_use_dfd) if (_use_dfd is not None and _base) else True
+        _ok2 = _unlink_if_owned(_p, _st)
+        return _ok1 and _ok2
+
+    try:
+        with open(tmp, 'xb') as _wf:
+            created_tmp = True
+            _tmp_fd_st = _stat_tuple_from_file(_wf, tmp)
+            if _tmp_fd_st is None:
+                # Codex P53-H6 & P53-M4: NEVER call unowned os.unlink(tmp) when
+                # creation FD ownership failed; record residual-file warning & abort!
+                created_tmp = False
+                _record_sibling_cleanup_warning(
+                    f'WARNING: residual unverified sibling temp file {tmp} left after descriptor fstat failure'
+                )
+                raise OSError(_errno.EIO, f'unable to capture descriptor ownership for {tmp}')
+            import stat as _st_sib_hl
+            # Codex P68-M1: capture expected creation mode BEFORE write() so any
+            # permission tampering during write() is rejected!
+            _tmp_mode_hl = _st_sib_hl.S_IMODE(os.fstat(_wf.fileno()).st_mode)
+            _nw = _wf.write(data)
+            if _nw != len(data):
+                raise OSError(_errno.EIO, f'short write ({_nw}/{len(data)}) on {tmp}')
+            _wf.flush()
+            _post_tmp_st = _stat_tuple_from_file(_wf, tmp)
+            if _post_tmp_st is None or _post_tmp_st[:2] != _tmp_fd_st[:2] or _post_tmp_st[2] != len(data):
+                raise OSError(_errno.EIO, f'descriptor size/identity mismatch on {tmp}')
+            if _st_sib_hl.S_IMODE(os.fstat(_wf.fileno()).st_mode) != _tmp_mode_hl:
+                raise OSError(_errno.EIO, f'sibling temp permissions changed during write on {tmp}')
+            _tmp_fd_st = _post_tmp_st
+            _captured_st = _tmp_fd_st
+        try:
+            os.link(tmp, dst)
+            # Codex P53-H7, P61-M2, P61-M3, P67-M1: verify linked destination still matches our
+            # creation inode, expected creation permissions, AND exact verified payload bytes!
+            _ref_st = []
+            _v_st, _v_msg = _verify_published_file_strict(
+                dst, _captured_st, data, stat_out=_ref_st, expected_mode=_tmp_mode_hl,
+            )
+            if _v_st in ('mismatch', 'missing', 'unstable'):
+                if not _unlink_both(dst, _dst_base, _captured_st):
+                    _record_sibling_cleanup_warning(
+                        f'WARNING: residual sibling file {dst} could not be removed after post-link {_v_st}'
+                    )
+                raise OSError(_errno.ENOENT if _v_st == 'missing' else _errno.EIO, f'sibling destination {_v_st} after link: {_v_msg}')
+            if _v_st == 'ok' and _ref_st and _ref_st[-1][:2] == _captured_st[:2]:
+                _captured_st = _ref_st[-1]
+            elif _v_st == 'uncertain':
+                _record_sibling_cleanup_warning(
+                    f'WARNING: post-link verification uncertain for sibling {dst}: {_v_msg}'
+                )
+            _cleanup_sibling_temp(tmp, _tmp_fd_st, dir_fd=_use_dfd)
+            created_tmp = False
+            _FK_CARRY_OWN_TLS.last_mode = _tmp_mode_hl
+            return True, _captured_st
+        except FileExistsError:
+            return False, None
+        except (OSError, AttributeError) as _le:
+            _en = getattr(_le, 'errno', None)
+            if isinstance(_le, OSError) and _en not in (
+                _errno.EXDEV, _errno.EPERM, _errno.ENOTSUP, _errno.ENOSYS,
+                getattr(_errno, 'EOPNOTSUPP', _errno.ENOTSUP),
+            ):
+                raise
+            # Non-hardlink filesystem fallback: exclusive O_CREAT|O_EXCL write.
+            if created_tmp:
+                # Codex P53-L1, P61-M2: retry & warn on persistent sibling temp cleanup failure!
+                _cleanup_sibling_temp(tmp, _tmp_fd_st, dir_fd=_use_dfd)
+                created_tmp = False
+            _dst_fd_st = None
+            try:
+                with open(dst, 'xb') as _df:
+                    # Codex P50-H4, P51-H3, P52-M2, P52-M5, P53-M4: require strict
+                    # creation FD identity BEFORE writing; never unowned-unlink!
+                    _dst_fd_st = _stat_tuple_from_file(_df, dst)
+                    if _dst_fd_st is None:
+                        _record_sibling_cleanup_warning(
+                            f'WARNING: residual unverified sibling file {dst} left after descriptor fstat failure'
+                        )
+                        raise OSError(_errno.EIO, f'unable to capture descriptor ownership for {dst}')
+                    import stat as _st_sib_fb
+                    # Codex P68-M1: capture expected creation mode BEFORE write()!
+                    _dst_mode_fb = _st_sib_fb.S_IMODE(os.fstat(_df.fileno()).st_mode)
+                    _nw_d = _df.write(data)
+                    if _nw_d != len(data):
+                        raise OSError(_errno.EIO, f'short write ({_nw_d}/{len(data)}) on {dst}')
+                    _df.flush()
+                    _post_w_st = _stat_tuple_from_file(_df, dst)
+                    if _post_w_st is None or _post_w_st[:2] != _dst_fd_st[:2] or _post_w_st[2] != len(data):
+                        raise OSError(_errno.EIO, f'descriptor size/identity mismatch on {dst}')
+                    if _st_sib_fb.S_IMODE(os.fstat(_df.fileno()).st_mode) != _dst_mode_fb:
+                        raise OSError(_errno.EIO, f'fallback sibling permissions changed during write on {dst}')
+                    _dst_fd_st = _post_w_st
+                    _captured_st = _dst_fd_st
+                # Codex P53-H7, P61-M2, P61-M3, P67-M1: verify fallback destination pathname matches
+                # our created regular-file inode, creation mode, and exact payload!
+                _ref_st_fb = []
+                _vf_st, _vf_msg = _verify_published_file_strict(
+                    dst, _captured_st, data, stat_out=_ref_st_fb, expected_mode=_dst_mode_fb,
+                )
+                if _vf_st in ('mismatch', 'missing', 'unstable'):
+                    if not _unlink_both(dst, _dst_base, _captured_st):
+                        _record_sibling_cleanup_warning(
+                            f'WARNING: residual sibling file {dst} could not be removed after fallback {_vf_st}'
+                        )
+                    raise OSError(_errno.ENOENT if _vf_st == 'missing' else _errno.EIO, f'sibling destination {_vf_st} during fallback commit: {_vf_msg}')
+                if _vf_st == 'ok' and _ref_st_fb and _ref_st_fb[-1][:2] == _captured_st[:2]:
+                    _captured_st = _ref_st_fb[-1]
+                elif _vf_st == 'uncertain':
+                    _record_sibling_cleanup_warning(
+                        f'WARNING: post-commit verification uncertain for sibling {dst}: {_vf_msg}'
+                    )
+                _FK_CARRY_OWN_TLS.last_mode = _dst_mode_fb
+                return True, _captured_st
+            except FileExistsError:
+                return False, None
+            except Exception:
+                if _dst_fd_st is not None:
+                    if not _unlink_both(dst, _dst_base, _dst_fd_st):
+                        _record_sibling_cleanup_warning(
+                            f'WARNING: residual sibling file {dst} could not be removed during fallback abort'
+                        )
+                raise
+    finally:
+        try:
+            if created_tmp:
+                if not _unlink_both(tmp, _tmp_base, _tmp_fd_st):
+                    _record_sibling_cleanup_warning(
+                        f'WARNING: residual sibling temp file {tmp} could not be removed during abort'
+                    )
+        finally:
+            if _own_dfd is not None:
+                try:
+                    os.close(_own_dfd)
+                except OSError:
+                    pass
+
+
 def carry_input_siblings(output_pcb: str, input_pcb=None, skip=()) -> list:
     """Copy each of the input board's siblings (``copy_board.SIBLING_EXTS``,
     less ``skip``) beside the output board, unless the output already has
-    one. An existing output sibling is never overwritten. Each copy is atomic
-    (tmp + ``os.replace``). Returns the paths written."""
-    import shutil
+    one. An existing output sibling is never overwritten. Each copy uses an
+    invocation-unique exclusive temp file and atomic no-overwrite publication,
+    rolling back any siblings created by this call on error (Codex P45-H3,
+    P45-M3, P45-L1). Returns the paths newly created by this call."""
     if not (output_pcb and input_pcb):
         return []
     from copy_board import SIBLING_EXTS
     in_base = os.path.splitext(input_pcb)[0]
     out_base = os.path.splitext(output_pcb)[0]
     written = []
-    for ext in SIBLING_EXTS:
-        if ext in skip:
-            continue
-        src, dst = in_base + ext, out_base + ext
-        if os.path.isfile(src) and not os.path.isfile(dst) \
-                and os.path.abspath(src) != os.path.abspath(dst):
-            tmp = dst + '.tmp'
-            shutil.copyfile(src, tmp)
-            os.replace(tmp, dst)
-            written.append(dst)
+    written_bytes = {}
+    written_stats = {}
+    written_modes = {}
+    _pin_sib = None
+    try:
+        from kicad_dru import get_pinned_project_snapshot as _get_pin_sib
+        _pin_sib = _get_pin_sib(path=input_pcb)
+    except Exception:
+        _pin_sib = None
+
+    def _verify_existing_pinned(_dst_p, _exp_bytes):
+        try:
+            with open(_dst_p, 'rb') as _ef_v:
+                _cur_v = _ef_v.read()
+        except OSError as _re_v:
+            raise RuntimeError(f'output sibling read failed: {_dst_p}') from _re_v
+        if _cur_v != _exp_bytes:
+            raise RuntimeError(f'conflicting output sibling: {_dst_p}')
+
+    _cis_dfd = None
+    try:
+        _cis_dfd = os.open(os.path.dirname(os.path.abspath(out_base)) or '.', os.O_RDONLY)
+    except OSError:
+        _cis_dfd = None
+    _dfd_stk = getattr(_FK_CARRY_OWN_TLS, 'dfd_stack', None)
+    if _dfd_stk is None:
+        _dfd_stk = []
+        _FK_CARRY_OWN_TLS.dfd_stack = _dfd_stk
+    _dfd_stk.append(_cis_dfd)
+
+    def _rollback_written():
+        # Codex P47-M3, P54-H4, P61-H4, P61-M2: verify BOTH recorded stat identity
+        # (dev/ino/size/mtime), pre->post ctime_ns stability, AND exact bytes via pinned
+        # dir_fd (falling back to pathname if directory changed before creation)!
+        import stat as _st_rbw
+        for _wp in reversed(written):
+            try:
+                _exp_st = written_stats.get(_wp)
+                if _exp_st is None:
+                    continue
+                _exp_w = written_bytes.get(_wp)
+                _wp_base = os.path.basename(_wp)
+                _unlinked_dfd = False
+                if _cis_dfd is not None and _wp_base:
+                    try:
+                        _cur_s = os.stat(_wp_base, dir_fd=_cis_dfd, follow_symlinks=False)
+                        if _st_rbw.S_ISREG(_cur_s.st_mode) and (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size, _cur_s.st_mtime_ns) == _exp_st:
+                            _pre_ct = getattr(_cur_s, 'st_ctime_ns', None)
+                            _ok_bytes = True
+                            if _exp_w is not None:
+                                _rfd_w = os.open(_wp_base, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=_cis_dfd)
+                                with os.fdopen(_rfd_w, 'rb') as _rf_w:
+                                    if _rf_w.read() != _exp_w:
+                                        _ok_bytes = False
+                            if _ok_bytes:
+                                _cur_s2 = os.stat(_wp_base, dir_fd=_cis_dfd, follow_symlinks=False)
+                                _post_ct = getattr(_cur_s2, 'st_ctime_ns', None)
+                                if (not _st_rbw.S_ISREG(_cur_s2.st_mode)
+                                        or (_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size, _cur_s2.st_mtime_ns) != _exp_st
+                                        or _post_ct != _pre_ct):
+                                    if (_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size) == _exp_st[:3]:
+                                        _record_sibling_cleanup_warning(
+                                            f'WARNING: residual sibling {_wp} left during rollback (mtime/ctime changed during verification)'
+                                        )
+                                    continue
+                                os.unlink(_wp_base, dir_fd=_cis_dfd)
+                                _unlinked_dfd = True
+                        elif (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size) == _exp_st[:3]:
+                            _record_sibling_cleanup_warning(
+                                f'WARNING: residual sibling {_wp} left during rollback (mtime changed since creation)'
+                            )
+                            continue
+                    except FileNotFoundError:
+                        pass
+                if _unlinked_dfd:
+                    continue
+                try:
+                    _cur_s = os.lstat(_wp)
+                except FileNotFoundError:
+                    continue
+                if not _st_rbw.S_ISREG(_cur_s.st_mode):
+                    continue
+                if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size, _cur_s.st_mtime_ns) != _exp_st:
+                    if (_cur_s.st_dev, _cur_s.st_ino, _cur_s.st_size) == _exp_st[:3]:
+                        _record_sibling_cleanup_warning(
+                            f'WARNING: residual sibling {_wp} left during rollback (mtime changed since creation)'
+                        )
+                    continue
+                _pre_ct2 = getattr(_cur_s, 'st_ctime_ns', None)
+                if _exp_w is not None:
+                    with open(_wp, 'rb') as _rf_w:
+                        if _rf_w.read() != _exp_w:
+                            continue
+                _cur_s2 = os.lstat(_wp)
+                _post_ct2 = getattr(_cur_s2, 'st_ctime_ns', None)
+                if not _st_rbw.S_ISREG(_cur_s2.st_mode):
+                    continue
+                if ((_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size, _cur_s2.st_mtime_ns) != _exp_st
+                        or _post_ct2 != _pre_ct2):
+                    if (_cur_s2.st_dev, _cur_s2.st_ino, _cur_s2.st_size) == _exp_st[:3]:
+                        _record_sibling_cleanup_warning(
+                            f'WARNING: residual sibling {_wp} left during rollback (mtime/ctime changed during verification)'
+                        )
+                    continue
+                os.unlink(_wp)
+            except OSError as _rbw_e:
+                _record_sibling_cleanup_warning(f'WARNING: failed to roll back sibling {_wp}: {_rbw_e}')
+
+    try:
+        # Codex P44-H4: validate ALL existing pinned `.kicad_pro`/`.kicad_dru`
+        # output siblings BEFORE creating any sibling!
+        if isinstance(_pin_sib, dict):
+            from kicad_dru import _stat_sibling_strict as _fk_stat_sib
+            for _chk_ext in SIBLING_EXTS:
+                if _chk_ext in skip or not (_chk_ext == '.kicad_pro' or _chk_ext == '.kicad_dru'):
+                    continue
+                _c_src, _c_dst = in_base + _chk_ext, out_base + _chk_ext
+                if os.path.abspath(_c_src) == os.path.abspath(_c_dst):
+                    continue
+                _c_exp = _pin_sib.get('pro_raw_bytes' if _chk_ext == '.kicad_pro' else 'dru_raw_bytes')
+                _st_c, _err_c = _fk_stat_sib(_c_dst)
+                if _err_c:
+                    raise RuntimeError(f'output sibling stat failed: {_c_dst}')
+                if _st_c is not None:
+                    _verify_existing_pinned(_c_dst, _c_exp)
+
+        for ext in SIBLING_EXTS:
+            if ext in skip:
+                continue
+            src, dst = in_base + ext, out_base + ext
+            if os.path.abspath(src) == os.path.abspath(dst):
+                continue
+            # Codex P42-H6, P44-H4, P45-H3: atomic no-overwrite creation of
+            # pinned `.kicad_pro`/`.kicad_dru` from exact validated snapshot bytes.
+            if isinstance(_pin_sib, dict) and (ext == '.kicad_pro' or ext == '.kicad_dru'):
+                from kicad_dru import _stat_sibling_strict as _fk_stat_sib
+                _exp_b = _pin_sib.get('pro_raw_bytes' if ext == '.kicad_pro' else 'dru_raw_bytes')
+                _st_d, _err_d = _fk_stat_sib(dst)
+                if _err_d:
+                    raise RuntimeError(f'output sibling stat failed: {dst}')
+                if _st_d is not None:
+                    _verify_existing_pinned(dst, _exp_b)
+                    continue
+                if _exp_b is not None:
+                    _pub_res = _publish_sibling_no_overwrite(dst, _exp_b)
+                    if isinstance(_pub_res, tuple):
+                        _created, _fd_st = _pub_res
+                    else:
+                        _created, _fd_st = bool(_pub_res), None
+                    if _created:
+                        written.append(dst)
+                        written_bytes[dst] = _exp_b
+                        # Codex P49-M1, P67-M1: preserve exact creation-FD identity & mode directly!
+                        written_stats[dst] = _fd_st
+                        written_modes[dst] = getattr(_FK_CARRY_OWN_TLS, 'last_mode', None)
+                    else:
+                        # Competing sibling appeared right before publication!
+                        _verify_existing_pinned(dst, _exp_b)
+                continue
+            if os.path.isfile(dst):
+                continue
+            if os.path.isfile(src):
+                with open(src, 'rb') as _sf:
+                    _sb = _sf.read()
+                _pub_res2 = _publish_sibling_no_overwrite(dst, _sb)
+                if isinstance(_pub_res2, tuple):
+                    _created2, _fd_st2 = _pub_res2
+                else:
+                    _created2, _fd_st2 = bool(_pub_res2), None
+                if _created2:
+                    written.append(dst)
+                    written_bytes[dst] = _sb
+                    # Codex P49-M1, P67-M1: preserve exact creation-FD identity & mode directly!
+                    written_stats[dst] = _fd_st2
+                    written_modes[dst] = getattr(_FK_CARRY_OWN_TLS, 'last_mode', None)
+        # Codex P62-M2: verify destination directory was NOT replaced mid-seeding
+        # and EVERY newly created sibling still resolves at its current pathname
+        # to our recorded creation inode (otherwise roll back both directories)!
+        if written or isinstance(_pin_sib, dict):
+            import errno as _cis_en
+            import stat as _cis_st
+            _out_dir_p = os.path.dirname(os.path.abspath(out_base)) or '.'
+            if written and _cis_dfd is not None:
+                _s_dfd = os.fstat(_cis_dfd)
+                _s_curd = os.stat(_out_dir_p)
+                if (_s_dfd.st_dev, _s_dfd.st_ino) != (_s_curd.st_dev, _s_curd.st_ino):
+                    raise OSError(_cis_en.EIO, f'destination directory replaced during sibling publication: {_out_dir_p}')
+            # Codex P63-M4 & P64-M3: jointly re-verify BOTH every newly written
+            # sibling AND every existing/absent pinned sibling (.kicad_pro/.kicad_dru)
+            # with pre->post 5-tuple stability (including ctime_ns) and full bytes!
+            _cis_pre_rows = []
+            _cis_seen_paths = set()
+            for _wp_v in written:
+                _cis_seen_paths.add(os.path.abspath(_wp_v))
+                _exp_v = written_stats.get(_wp_v)
+                if _exp_v is None:
+                    continue
+                _cur_v1 = os.lstat(_wp_v)
+                _exp_mv1 = written_modes.get(_wp_v)
+                if (not _cis_st.S_ISREG(_cur_v1.st_mode)
+                        or (_exp_mv1 is not None and _cis_st.S_IMODE(_cur_v1.st_mode) != _exp_mv1)
+                        or (_cur_v1.st_dev, _cur_v1.st_ino, _cur_v1.st_size, _cur_v1.st_mtime_ns) != _exp_v):
+                    raise OSError(_cis_en.EIO, f'published sibling diverged from destination directory: {_wp_v}')
+                _cis_pre_rows.append((
+                    _wp_v, written_bytes.get(_wp_v),
+                    (_cur_v1.st_dev, _cur_v1.st_ino, _cur_v1.st_size, _cur_v1.st_mtime_ns,
+                     getattr(_cur_v1, 'st_ctime_ns', None)),
+                    True,
+                ))
+            _cis_absent_paths = []
+            if isinstance(_pin_sib, dict):
+                from kicad_dru import _stat_sibling_strict as _fk_stat_fin
+                for _fin_ext in SIBLING_EXTS:
+                    if _fin_ext in skip or not (_fin_ext == '.kicad_pro' or _fin_ext == '.kicad_dru'):
+                        continue
+                    _f_src, _f_dst = in_base + _fin_ext, out_base + _fin_ext
+                    if os.path.abspath(_f_src) == os.path.abspath(_f_dst):
+                        continue
+                    if os.path.abspath(_f_dst) in _cis_seen_paths:
+                        continue
+                    _f_exp = _pin_sib.get('pro_raw_bytes' if _fin_ext == '.kicad_pro' else 'dru_raw_bytes')
+                    _f_st1, _f_err1 = _fk_stat_fin(_f_dst)
+                    if _f_err1:
+                        raise OSError(_cis_en.EIO, f'pinned sibling final stat failed: {_f_dst}')
+                    if _f_exp is None:
+                        if _f_st1 is not None:
+                            raise OSError(_cis_en.EIO, f'unexpected pinned sibling appeared during seeding: {_f_dst}')
+                        _cis_absent_paths.append(_f_dst)
+                    else:
+                        if _f_st1 is None:
+                            raise OSError(_cis_en.ENOENT, f'pinned sibling missing at final verification: {_f_dst}')
+                        _cis_pre_rows.append((_f_dst, _f_exp, _f_st1, False))
+            for _wp_v, _exp_bv, _st1_v, _is_new_v in _cis_pre_rows:
+                if _exp_bv is not None:
+                    with open(_wp_v, 'rb') as _vf_v:
+                        if _vf_v.read() != _exp_bv:
+                            raise OSError(_cis_en.EIO, f'published sibling content diverged during seeding: {_wp_v}')
+            for _wp_v, _exp_bv, _st1_v, _is_new_v in _cis_pre_rows:
+                if _is_new_v:
+                    _cur_v2 = os.lstat(_wp_v)
+                    _exp_mv2 = written_modes.get(_wp_v)
+                    if (not _cis_st.S_ISREG(_cur_v2.st_mode)
+                            or (_exp_mv2 is not None and _cis_st.S_IMODE(_cur_v2.st_mode) != _exp_mv2)
+                            or (_cur_v2.st_dev, _cur_v2.st_ino, _cur_v2.st_size, _cur_v2.st_mtime_ns,
+                                getattr(_cur_v2, 'st_ctime_ns', None)) != _st1_v):
+                        raise OSError(_cis_en.EIO, f'published sibling stat changed during final verification: {_wp_v}')
+                else:
+                    # Codex P65-M1: existing pinned siblings may be valid symlinks;
+                    # verify them with the same referent-following strict stat used at pre-stat!
+                    _cur_ex2, _err_ex2 = _fk_stat_fin(_wp_v)
+                    if _err_ex2 or _cur_ex2 != _st1_v:
+                        raise OSError(_cis_en.EIO, f'published sibling stat changed during final verification: {_wp_v}')
+            for _ap_v in _cis_absent_paths:
+                _f_st2, _f_err2 = _fk_stat_fin(_ap_v)
+                if _f_err2 or _f_st2 is not None:
+                    raise OSError(_cis_en.EIO, f'unexpected pinned sibling appeared during final verification: {_ap_v}')
+    except Exception:
+        _rollback_written()
+        raise
+    finally:
+        if _dfd_stk:
+            _dfd_stk.pop()
+        if _cis_dfd is not None:
+            try:
+                os.close(_cis_dfd)
+            except OSError:
+                pass
+    # Codex P46-M2 & P47: populate caller's invocation-scoped ownership record
+    # (no process-global dict retention!) with exact bytes + stat identity.
+    _own_stack = getattr(_FK_CARRY_OWN_TLS, 'stack', None)
+    if _own_stack:
+        _cur_own = _own_stack[-1]
+        _cur_modes = getattr(_cur_own, 'written_modes', None)
+        for _wp in written:
+            _cur_own[os.path.abspath(_wp)] = (written_bytes.get(_wp), written_stats.get(_wp))
+            _mv = written_modes.get(_wp)
+            if isinstance(_cur_modes, dict) and _mv is not None:
+                _cur_modes[os.path.abspath(_wp)] = _mv
+                try:
+                    _cur_modes[os.path.realpath(_wp)] = _mv
+                except OSError:
+                    pass
     return written
 
 

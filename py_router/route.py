@@ -2313,6 +2313,21 @@ def _isolate_nested_rip_ledgers(fn):
     return _wrapped
 
 
+import threading as _rt_fatal_thr
+_ROUTE_FINALIZE_FATAL_TLS = _rt_fatal_thr.local()
+
+
+def _set_route_finalize_fatal(val: bool) -> None:
+    _ROUTE_FINALIZE_FATAL_TLS.value = bool(val)
+    batch_route._finalize_fatal_abort = bool(val)
+
+
+def get_last_route_finalize_fatal() -> bool:
+    """Strictly thread-local fatal finalize flag (never leaks across threads;
+    Codex P70-L1)."""
+    return bool(getattr(_ROUTE_FINALIZE_FATAL_TLS, 'value', False))
+
+
 @_isolate_nested_rip_ledgers
 def batch_route(input_file: str, output_file: str, net_names: List[str],
                 layers: List[str] = None,
@@ -2511,7 +2526,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # routing" unticked), so the #650 in-run floor sync must not
                 # lower them either: the output project ships as authored, and
                 # the in-run audits grade the pours at the authored floors.
-                fix_drc_settings: bool = True) -> Tuple[int, int, float]:
+                fix_drc_settings: bool = True,
+                strict_sizes: bool = False) -> Tuple[int, int, float]:
     """
     Route single-ended nets using the Rust router.
 
@@ -2930,6 +2946,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # batch_route repeatedly in one process). main() reads it to skip the
     # post-passes that would otherwise mutate a reverted board.
     batch_route._improvement_gate_reverted = False
+    if final_reconcile:
+        batch_route._finalize_fatal_abort = False
+        _ROUTE_FINALIZE_FATAL_TLS.value = False
 
     # Issue #8: snapshot the input board's copper per net BEFORE any routing.
     # The final connectivity reconciliation reports against the copper that will
@@ -7278,6 +7297,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # its copper comes back on THIS run's net ids (#1133), to merge
             _kw['net_ids_by_name'] = oracle_net_ids_by_name(pcb_data.nets)
         # The cap-move oracle leg; _report_reweld666 records its nets (#984).
+        try:
+            oracle_reconnect._last_write_meta = None
+        except Exception:
+            pass
         _orc_cap = oracle_reconnect(
             board_file, names, _cap_cfg,
             track_via_clearance=cspec['track_via_clearance'],
@@ -7310,20 +7333,270 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             if _sink is not None:
                 _sink.update(names)
 
+    def _verify_published_output666(board_file):
+        """Codex P89-H5/H6: verify `board_file` STILL matches the previously verified
+        publication identity (alias, symlink, target, parent dirs, dev/ino, SHA-256)
+        BEFORE applying any scoped cap move. Fails closed on missing file, OSError,
+        or any competing replacement inode/content."""
+        _pm = getattr(pcb_data, '_wave86_published_meta', None)
+        if not isinstance(_pm, dict) or _pm.get('capture_failed'):
+            _err = (_pm.get('error') if isinstance(_pm, dict) else None) or 'missing verified publication metadata'
+            return False, f'pre-cap-move publication identity unavailable: {_err}'
+        _exp_dev_ino = _pm.get('dev_ino')
+        _exp_dig = _pm.get('digest')
+        if _exp_dev_ino is None or not _exp_dig:
+            return False, 'incomplete pre-cap-move publication metadata (missing dev_ino/digest)'
+        try:
+            import hashlib as _hl_ver666
+            _cur_alias_abs = os.path.abspath(board_file)
+            _cur_islink = os.path.islink(board_file)
+            _cur_link_t = os.readlink(board_file) if _cur_islink else None
+            _cur_phys = os.path.realpath(board_file)
+            _cur_ap_st = os.stat(os.path.realpath(os.path.dirname(_cur_alias_abs) or '.'))
+            _cur_tp_st = os.stat(os.path.realpath(os.path.dirname(_cur_phys) or '.'))
+            _pre_st = os.stat(board_file)
+            _pre_sig = (_pre_st.st_dev, _pre_st.st_ino, _pre_st.st_size, _pre_st.st_mtime_ns, _pre_st.st_ctime_ns)
+            with open(board_file, 'rb') as _vf666:
+                _vbytes = _vf666.read()
+                _vst = os.fstat(_vf666.fileno())
+            _cur_dev_ino = (_vst.st_dev, _vst.st_ino)
+            _fd_sig = (_vst.st_dev, _vst.st_ino, _vst.st_size, _vst.st_mtime_ns, _vst.st_ctime_ns)
+            _cur_dig = _hl_ver666.sha256(_vbytes).hexdigest()
+            # Codex P90-H4 & P91-H4: closing pathname + full stat-signature stability
+            # (dev, ino, size, mtime_ns, ctime_ns) so BOTH inode replacement AND
+            # same-inode in-place edits are rejected!
+            _end_islink = os.path.islink(board_file)
+            _end_link_t = os.readlink(board_file) if _end_islink else None
+            _end_phys = os.path.realpath(board_file)
+            _end_ap_st = os.stat(os.path.realpath(os.path.dirname(_cur_alias_abs) or '.'))
+            _end_tp_st = os.stat(os.path.realpath(os.path.dirname(_end_phys) or '.'))
+            _end_st = os.stat(board_file)
+            _end_dev_ino = (_end_st.st_dev, _end_st.st_ino)
+            _end_sig = (_end_st.st_dev, _end_st.st_ino, _end_st.st_size, _end_st.st_mtime_ns, _end_st.st_ctime_ns)
+            if _cur_alias_abs != _pm.get('alias_abs'):
+                return False, f'cap-move output alias changed ({_cur_alias_abs!r} != {_pm.get("alias_abs")!r})'
+            if _cur_islink != _pm.get('islink') or _cur_link_t != _pm.get('link_target'):
+                return False, 'cap-move output symlink status/target changed'
+            if _end_islink != _pm.get('islink') or _end_link_t != _pm.get('link_target'):
+                return False, 'cap-move output symlink status/target changed during read'
+            if _cur_phys != _pm.get('phys') or _end_phys != _pm.get('phys'):
+                return False, 'cap-move output realpath changed'
+            if ((_cur_ap_st.st_dev, _cur_ap_st.st_ino) != _pm.get('alias_parent_id')
+                    or (_end_ap_st.st_dev, _end_ap_st.st_ino) != _pm.get('alias_parent_id')):
+                return False, 'cap-move output alias parent directory changed'
+            if ((_cur_tp_st.st_dev, _cur_tp_st.st_ino) != _pm.get('target_parent_id')
+                    or (_end_tp_st.st_dev, _end_tp_st.st_ino) != _pm.get('target_parent_id')):
+                return False, 'cap-move output target parent directory changed'
+            if _cur_dev_ino != _exp_dev_ino:
+                return False, f'cap-move output inode replaced ({_cur_dev_ino} != {_exp_dev_ino})'
+            if _end_dev_ino != _cur_dev_ino or _end_dev_ino != _exp_dev_ino:
+                return False, f'cap-move output inode displaced during verification ({_end_dev_ino} != {_exp_dev_ino})'
+            if _pre_sig != _fd_sig or _end_sig != _fd_sig or len(_vbytes) != _vst.st_size:
+                return False, f'cap-move output stat signature mutated during verification (pre={_pre_sig}, fd={_fd_sig}, end={_end_sig})'
+            _exp_ssig = _pm.get('stat_sig')
+            if not (isinstance(_exp_ssig, tuple) and len(_exp_ssig) == 5):
+                return False, f'cap-move output missing verified 5-tuple stat signature ({_exp_ssig!r})'
+            if _end_sig != _exp_ssig:
+                return False, f'cap-move output same-inode stat signature changed ({_end_sig} != {_exp_ssig})'
+            if _cur_dig != _exp_dig:
+                return False, 'cap-move output content digest changed externally'
+        except OSError as _oe_ver:
+            return False, f'cap-move pre-write output verification failed: {_oe_ver}'
+        return True, None
+
+    def _refresh_published_output666(board_file, expected_meta=None, stage='finalize'):
+        """Refresh `_wave86_published_meta` ONLY after verifying that `board_file`
+        matches the independently supplied `(alias_abs, dev_ino, digest)` recorded
+        by the trusted mutator (Codex P90-H4, P90-H5, P90-H6).
+
+        Returns True iff verified and refreshed; returns False and latches sticky
+        `capture_failed=True` on ANY missing/mismatched identity or OSError."""
+        if not board_file:
+            return False
+        _prev_pm = getattr(pcb_data, '_wave86_published_meta', None)
+        # Codex P90-H6: once publication capture/verification fails, a later refresh
+        # can NEVER clear or overwrite that failure!
+        if isinstance(_prev_pm, dict) and _prev_pm.get('capture_failed'):
+            return False
+        _ralias = os.path.abspath(board_file)
+        if (not isinstance(expected_meta, dict)
+                or expected_meta.get('alias_abs') != _ralias
+                or not isinstance(expected_meta.get('dev_ino'), tuple)
+                or len(expected_meta.get('dev_ino')) != 2
+                or not isinstance(expected_meta.get('stat_sig'), tuple)
+                or len(expected_meta.get('stat_sig')) != 5
+                or not expected_meta.get('digest')):
+            pcb_data._wave86_written_bytes_digest = None
+            pcb_data._wave86_written_dev_ino = None
+            pcb_data._wave86_published_meta = {
+                'alias_abs': _ralias,
+                'capture_failed': True,
+                'error': f'{stage}: missing or unverified mutator write identity for {_ralias}',
+            }
+            return False
+        try:
+            import hashlib as _hl_rf666
+            _rislink = os.path.islink(board_file)
+            _rlink = os.readlink(board_file) if _rislink else None
+            _rphys = os.path.realpath(board_file)
+            _rap = os.stat(os.path.realpath(os.path.dirname(_ralias) or '.'))
+            _rtp = os.stat(os.path.realpath(os.path.dirname(_rphys) or '.'))
+            _rpre_st = os.stat(board_file)
+            _rpre_sig = (_rpre_st.st_dev, _rpre_st.st_ino, _rpre_st.st_size, _rpre_st.st_mtime_ns, _rpre_st.st_ctime_ns)
+            with open(board_file, 'rb') as _rf666:
+                _rb666 = _rf666.read()
+                _rst666 = os.fstat(_rf666.fileno())
+            _rdig = _hl_rf666.sha256(_rb666).hexdigest()
+            _rdevino = (_rst666.st_dev, _rst666.st_ino)
+            _rfd_sig = (_rst666.st_dev, _rst666.st_ino, _rst666.st_size, _rst666.st_mtime_ns, _rst666.st_ctime_ns)
+            # Closing pathname + full stat-signature stability check (Codex P90-H4 & P91-H4)
+            _cislink = os.path.islink(board_file)
+            _clink = os.readlink(board_file) if _cislink else None
+            _cphys = os.path.realpath(board_file)
+            _cap = os.stat(os.path.realpath(os.path.dirname(_ralias) or '.'))
+            _ctp = os.stat(os.path.realpath(os.path.dirname(_cphys) or '.'))
+            _cst = os.stat(board_file)
+            _cdevino = (_cst.st_dev, _cst.st_ino)
+            _cend_sig = (_cst.st_dev, _cst.st_ino, _cst.st_size, _cst.st_mtime_ns, _cst.st_ctime_ns)
+            if (_rdevino != expected_meta['dev_ino']
+                    or _cdevino != expected_meta['dev_ino']
+                    or _rdig != expected_meta['digest']):
+                raise OSError(
+                    f'{stage}: on-disk output diverged from mutator write identity '
+                    f'(disk={_rdevino}/{_cdevino}, expected={expected_meta["dev_ino"]})'
+                )
+            if _rpre_sig != _rfd_sig or _cend_sig != _rfd_sig or len(_rb666) != _rst666.st_size:
+                raise OSError(
+                    f'{stage}: output stat signature mutated during refresh verification '
+                    f'(pre={_rpre_sig}, fd={_rfd_sig}, end={_cend_sig})'
+                )
+            _exp_rssig = expected_meta.get('stat_sig')
+            if _cend_sig != _exp_rssig:
+                raise OSError(
+                    f'{stage}: same-inode stat signature diverged from mutator write '
+                    f'({_cend_sig} != {_exp_rssig})'
+                )
+            if (_cislink != _rislink or _clink != _rlink or _cphys != _rphys
+                    or (_cap.st_dev, _cap.st_ino) != (_rap.st_dev, _rap.st_ino)
+                    or (_ctp.st_dev, _ctp.st_ino) != (_rtp.st_dev, _rtp.st_ino)):
+                raise OSError(f'{stage}: output pathname/symlink changed during refresh verification')
+            if isinstance(_prev_pm, dict):
+                if (_prev_pm.get('alias_abs') != _ralias
+                        or _prev_pm.get('islink') != _rislink
+                        or _prev_pm.get('link_target') != _rlink
+                        or _prev_pm.get('phys') != _rphys
+                        or _prev_pm.get('alias_parent_id') != (_rap.st_dev, _rap.st_ino)
+                        or _prev_pm.get('target_parent_id') != (_rtp.st_dev, _rtp.st_ino)):
+                    raise OSError(f'{stage}: output symlink/parent identity changed across finalize step')
+            pcb_data._wave86_written_bytes_digest = _rdig
+            pcb_data._wave86_written_dev_ino = _rdevino
+            pcb_data._wave86_published_path = _rphys
+            pcb_data._wave86_published_digest = _rdig
+            pcb_data._wave86_published_meta = {
+                'alias_abs': _ralias,
+                'islink': _rislink,
+                'link_target': _rlink,
+                'phys': _rphys,
+                'alias_parent_id': (_rap.st_dev, _rap.st_ino),
+                'target_parent_id': (_rtp.st_dev, _rtp.st_ino),
+                'dev_ino': _rdevino,
+                'stat_sig': _cend_sig,
+                'digest': _rdig,
+            }
+            return True
+        except OSError as _oe_rf:
+            pcb_data._wave86_written_bytes_digest = None
+            pcb_data._wave86_written_dev_ino = None
+            pcb_data._wave86_published_meta = {
+                'alias_abs': _ralias,
+                'capture_failed': True,
+                'error': f'post-finalize publication metadata verification failed ({stage}): {_oe_rf}',
+            }
+            return False
+
     def _cap_moves_to_file666(board_file, where):
         """CLI: apply every unapplied queued move to `board_file`."""
-        _pend = _take_shipped666(_cap_moves_pending666(), where, board_file)
-        if not _pend:
-            return
+        _raw_pend = _cap_moves_pending666()
+        if not _raw_pend:
+            return True
+        _pend = list(_raw_pend)
         try:
+            # Codex P89-H5, P89-H6, P89-M4, P90-H4: verify pre-move publication identity,
+            # run shipment inspection, AND re-verify publication identity right before
+            # invoking the placement writer so mid-inspection replacement is rejected!
+            _ver_ok, _ver_err = _verify_published_output666(board_file)
+            if not _ver_ok:
+                pcb_data._wave86_written_bytes_digest = None
+                pcb_data._wave86_written_dev_ino = None
+                pcb_data._wave86_published_meta = {
+                    'alias_abs': os.path.abspath(board_file),
+                    'phys': os.path.realpath(board_file),
+                    'capture_failed': True,
+                    'error': _ver_err,
+                }
+                return False
+            _pend = _take_shipped666(_raw_pend, where, board_file)
+            if not _pend:
+                return True
+            _ver2_ok, _ver2_err = _verify_published_output666(board_file)
+            if not _ver2_ok:
+                pcb_data._wave86_written_bytes_digest = None
+                pcb_data._wave86_written_dev_ino = None
+                pcb_data._wave86_published_meta = {
+                    'alias_abs': os.path.abspath(board_file),
+                    'phys': os.path.realpath(board_file),
+                    'capture_failed': True,
+                    'error': _ver2_err,
+                }
+                return False
             import _placer_path  # noqa: F401  (placement lives in py_placer/)
             from placement.writer import write_placed_output
             from net_rescue import mirror_cap_moves, cap_move_reweld_spec
             print(f"  #666 scoped cap move: relocating {len(_pend)} cap(s) "
                   f"off rescue via(s): "
                   + ', '.join(m['reference'] for m in _pend))
+            try:
+                write_placed_output._last_write_meta = None
+            except Exception:
+                pass
             if not write_placed_output(board_file, board_file, _pend):
-                return
+                for m in _pend:
+                    m.setdefault('_666_done', 'refused')
+                pcb_data._wave86_written_bytes_digest = None
+                pcb_data._wave86_written_dev_ino = None
+                pcb_data._wave86_published_meta = {
+                    'alias_abs': os.path.abspath(board_file),
+                    'phys': os.path.realpath(board_file),
+                    'capture_failed': True,
+                    'error': 'write_placed_output returned False for required cap move(s)',
+                }
+                return False
+            # Codex P90-H9: require affirmative application of EVERY requested cap move
+            # when the real placement writer (or any metadata-reporting writer) ran!
+            _wpo_meta = getattr(write_placed_output, '_last_write_meta', None)
+            _is_real_wpo = getattr(write_placed_output, '__module__', '') == 'placement.writer'
+            if _is_real_wpo or isinstance(_wpo_meta, dict):
+                _req_refs = {m['reference'] for m in _pend}
+                _matched_refs = set(_wpo_meta.get('matched') or ()) if isinstance(_wpo_meta, dict) else set()
+                _unapplied_refs = list(_wpo_meta.get('unapplied_blocks') or ()) if isinstance(_wpo_meta, dict) else []
+                if (not isinstance(_wpo_meta, dict)
+                        or _unapplied_refs
+                        or not _req_refs.issubset(_matched_refs)
+                        or not _refresh_published_output666(board_file, _wpo_meta, stage='write_placed_output')):
+                    for m in _pend:
+                        m.setdefault('_666_done', 'refused')
+                    pcb_data._wave86_written_bytes_digest = None
+                    pcb_data._wave86_written_dev_ino = None
+                    pcb_data._wave86_published_meta = {
+                        'alias_abs': os.path.abspath(board_file),
+                        'phys': os.path.realpath(board_file),
+                        'capture_failed': True,
+                        'error': (
+                            f'write_placed_output did not apply all requested cap move(s): '
+                            f'missing={sorted(_req_refs - _matched_refs)}, unapplied={_unapplied_refs}'
+                        ),
+                    }
+                    return False
             for m in _pend:
                 m['_666_done'] = 'file'
             _names = mirror_cap_moves(pcb_data, _pend)
@@ -7332,10 +7605,73 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     board_file, _names,
                     cap_move_reweld_spec(config, pcb_data, _pend), gui=False)
                 _report_reweld666(_orc, _names)
+                if not isinstance(_orc, dict) or not _orc.get('available'):
+                    _why_orc = (_orc.get('why') if isinstance(_orc, dict) else None) or 'cap-move re-weld oracle unavailable'
+                    pcb_data._wave86_written_bytes_digest = None
+                    pcb_data._wave86_written_dev_ino = None
+                    pcb_data._wave86_published_meta = {
+                        'alias_abs': os.path.abspath(board_file),
+                        'phys': os.path.realpath(board_file),
+                        'capture_failed': True,
+                        'error': f'cap-move re-weld unchecked: {_why_orc}',
+                    }
+                    return False
+            # Codex P85-M2, P86-H7, P91-H3, P91-H4: verify post-reweld output strictly
+            # against oracle_reconnect._last_write_meta (when re-weld wrote) or against
+            # the already-verified placement publication identity (when oracle made no
+            # write) ONLY after _cap_reweld666 completes -- NEVER blindly adopt externally substituted bytes!
+            try:
+                if _names:
+                    import kicad_oracle as _ko_rw666
+                    _rw_orc_meta = getattr(_ko_rw666.oracle_reconnect, '_last_write_meta', None)
+                    if _orc.get('links_routed') or _rw_orc_meta is not None:
+                        if not _refresh_published_output666(board_file, _rw_orc_meta, stage='cap_reweld_oracle'):
+                            return False
+                    else:
+                        _v_rw_ok, _v_rw_err = _verify_published_output666(board_file)
+                        if not _v_rw_ok:
+                            raise OSError(_v_rw_err)
+                    from kicad_parser import parse_kicad_pcb as _pk_cm666
+                    _re_cm = _pk_cm666(board_file)
+                    _v_rw2_ok, _v_rw2_err = _verify_published_output666(board_file)
+                    if not _v_rw2_ok:
+                        raise OSError(_v_rw2_err)
+                    pcb_data.segments = list(_re_cm.segments)
+                    pcb_data.vias = list(_re_cm.vias)
+                else:
+                    _v_nw_ok, _v_nw_err = _verify_published_output666(board_file)
+                    if not _v_nw_ok:
+                        raise OSError(_v_nw_err)
+                _pm_fin_cm = getattr(pcb_data, '_wave86_published_meta', None) or {}
+                _cm_phys = _pm_fin_cm.get('phys') or os.path.realpath(board_file)
+                _dig_cm666 = _pm_fin_cm.get('digest')
+                _cm_src_sp = getattr(pcb_data, 'source_path', '') or ''
+                if _cm_src_sp and _dig_cm666 and os.path.realpath(_cm_src_sp) == _cm_phys:
+                    pcb_data._wave86_raw_digest = _dig_cm666
+                return True
+            except Exception as _ecm_cap:
+                pcb_data._wave86_written_bytes_digest = None
+                pcb_data._wave86_written_dev_ino = None
+                pcb_data._wave86_published_meta = {
+                    'alias_abs': os.path.abspath(board_file),
+                    'phys': os.path.realpath(board_file),
+                    'capture_failed': True,
+                    'error': f'cap_move post-reweld digest capture failed: {_ecm_cap}',
+                }
+                return False
         except Exception as _ecap:
             for m in _pend:
                 m.setdefault('_666_done', 'refused')
             print(f"  (scoped cap move failed: {_ecap})")
+            pcb_data._wave86_written_bytes_digest = None
+            pcb_data._wave86_written_dev_ino = None
+            pcb_data._wave86_published_meta = {
+                'alias_abs': os.path.abspath(board_file),
+                'phys': os.path.realpath(board_file),
+                'capture_failed': True,
+                'error': f'scoped cap move failed after write: {_ecap}',
+            }
+            return False
 
     def _stage_change_set666(label, applying=()):
         """GUI: a real board file for an in-run oracle -- the LIVE board
@@ -7599,8 +7935,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     if _fo_vias:
                         _content, _nv_rc = _rvc_rc(_content, _fo_vias,
                                                    net_id_to_name=_nmap)
-                    with open(output_file, 'w', encoding='utf-8') as _fh:
-                        _fh.write(_content)
+                    _rc_bytes = _content.encode('utf-8')
+                    with open(output_file, 'wb') as _fh:
+                        _fh.write(_rc_bytes)
+                        try:
+                            _rc_st = os.fstat(_fh.fileno())
+                            pcb_data._wave86_written_dev_ino = (_rc_st.st_dev, _rc_st.st_ino)
+                        except OSError:
+                            pass
+                    import hashlib as _hl_rc
+                    pcb_data._wave86_written_bytes_digest = _hl_rc.sha256(_rc_bytes).hexdigest()
                     print(f"Output reconcile: removed {_ns} segment(s) "
                           f"and {_nv_rc} via(s) that were in the written "
                           f"file but NOT on the board pcb_data describes "
@@ -7706,7 +8050,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     import os as _os666
                     _os666.close(_fd666)
                     if _aw666(output_file, _tmp666, _tr666, _vi666):
+                        import hashlib as _hl666
+                        with open(_tmp666, 'rb') as _rf666:
+                            _b666 = _rf666.read()
                         _sh666.move(_tmp666, output_file)
+                        pcb_data._wave86_written_bytes_digest = _hl666.sha256(_b666).hexdigest()
+                        try:
+                            _st666 = os.stat(output_file)
+                            pcb_data._wave86_written_dev_ino = (_st666.st_dev, _st666.st_ino)
+                        except OSError:
+                            pass
                     # The writer seeded the temp board's siblings from the
                     # output's; the output keeps its own (#1286).
                     from copy_board import SIBLING_EXTS as _sib666
@@ -7731,7 +8084,108 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # reconciliation lap, a file-mode sub-run, applies its own here.
             # The GUI front mirrors and re-welds at the same point (the
             # `if return_results:` branch above, _cap_moves_in_run666).
-            _cap_moves_to_file666(output_file, 'write')
+            pass
+        # Codex P83-H1, P84-H1, P84-M1, P89-H6: capture authoritative writer
+        # publication identity BEFORE early scoped cap moves (and independent of
+        # `os.path.isfile`) so `_cap_moves_to_file666` verifies pre-move identity
+        # and rejects missing files or competing replacements!
+        if output_file:
+            _pub_alias_abs = os.path.abspath(output_file)
+            _pub_dig = getattr(pcb_data, '_wave86_written_bytes_digest', None)
+            if _pub_dig is None:
+                _pub_dig = getattr(pcb_data, '_wave86_raw_digest', None)
+            if _pub_dig is not None:
+                pcb_data._wave86_published_digest = _pub_dig
+            _prev_pm = getattr(pcb_data, '_wave86_published_meta', None)
+            if not (isinstance(_prev_pm, dict) and _prev_pm.get('capture_failed')):
+                try:
+                    _pub_islink = os.path.islink(output_file)
+                    _pub_link_target = os.readlink(output_file) if _pub_islink else None
+                    _pub_phys = os.path.realpath(output_file)
+                    _pub_ap_st = os.stat(os.path.realpath(os.path.dirname(_pub_alias_abs) or '.'))
+                    _pub_tp_st = os.stat(os.path.realpath(os.path.dirname(_pub_phys) or '.'))
+                    _pub_fstat_failed = bool(getattr(pcb_data, '_wave86_written_fstat_failed', False))
+                    _pub_dev_ino = getattr(pcb_data, '_wave86_written_dev_ino', None)
+                    if _pub_fstat_failed:
+                        pcb_data._wave86_published_meta = {
+                            'alias_abs': _pub_alias_abs,
+                            'phys': _pub_phys,
+                            'capture_failed': True,
+                            'error': 'writer fstat() failed; refusing post-write path stat adoption',
+                            'digest': _pub_dig,
+                        }
+                    elif _pub_dig is None:
+                        pcb_data._wave86_published_meta = {
+                            'alias_abs': _pub_alias_abs,
+                            'capture_failed': True,
+                            'error': 'missing writer-derived publication digest',
+                        }
+                    else:
+                        _dst_st_pub = os.stat(output_file)
+                        if _pub_dev_ino is None:
+                            _pub_dev_ino = (_dst_st_pub.st_dev, _dst_st_pub.st_ino)
+                        _pub_stat_sig = (
+                            (_dst_st_pub.st_dev, _dst_st_pub.st_ino, _dst_st_pub.st_size,
+                             _dst_st_pub.st_mtime_ns, _dst_st_pub.st_ctime_ns)
+                            if (_dst_st_pub.st_dev, _dst_st_pub.st_ino) == _pub_dev_ino
+                            else None
+                        )
+                        pcb_data._wave86_published_path = _pub_phys
+                        pcb_data._wave86_published_digest = _pub_dig
+                        pcb_data._wave86_published_meta = {
+                            'alias_abs': _pub_alias_abs,
+                            'islink': _pub_islink,
+                            'link_target': _pub_link_target,
+                            'phys': _pub_phys,
+                            'alias_parent_id': (_pub_ap_st.st_dev, _pub_ap_st.st_ino),
+                            'target_parent_id': (_pub_tp_st.st_dev, _pub_tp_st.st_ino),
+                            'dev_ino': _pub_dev_ino,
+                            'stat_sig': _pub_stat_sig,
+                            'digest': _pub_dig,
+                        }
+                        _src_sp = getattr(pcb_data, 'source_path', '') or ''
+                        if _src_sp and os.path.realpath(_src_sp) == _pub_phys:
+                            pcb_data._wave86_raw_digest = _pub_dig
+                except OSError as _oe_pub:
+                    pcb_data._wave86_published_meta = {
+                        'alias_abs': _pub_alias_abs,
+                        'capture_failed': True,
+                        'error': str(_oe_pub),
+                        'digest': _pub_dig,
+                    }
+            _pm_post_pub9 = getattr(pcb_data, '_wave86_published_meta', None)
+            if isinstance(_pm_post_pub9, dict) and _pm_post_pub9.get('capture_failed'):
+                _fin_az_fatal9 = True
+                _set_route_finalize_fatal(True)
+                _pub_fail_err9 = _pm_post_pub9.get('error') or 'output publication identity capture failed'
+                if not isinstance(locals().get('_fin_sticky_diag9'), dict):
+                    _fin_sticky_diag9 = {
+                        'vias': [], 'segments': [], 'anchored_zones': [],
+                        'unresolved_zones': [], 'resync_required': True,
+                        'post_commit_unstable': _pub_fail_err9,
+                        'ungradable_zones': [{'net': '', 'layer': '', 'zone_uuid': '', 'reason': 'invalid_config', 'error': _pub_fail_err9}],
+                    }
+                try:
+                    import repair_planes as _rp_pub9
+                    _rp_pub9._set_last_unanchored_zone_anchor(dict(_fin_sticky_diag9))
+                except Exception:
+                    pass
+            elif _cap_moves_to_file666(output_file, 'write') is False:
+                _fin_az_fatal9 = True
+                _set_route_finalize_fatal(True)
+                _pm_cap1 = getattr(pcb_data, '_wave86_published_meta', None)
+                _cap1_err = (_pm_cap1.get('error') if isinstance(_pm_cap1, dict) else None) or 'cap_move write/re-weld failed'
+                _fin_sticky_diag9 = {
+                    'vias': [], 'segments': [], 'anchored_zones': [],
+                    'unresolved_zones': [], 'resync_required': True,
+                    'post_commit_unstable': _cap1_err,
+                    'ungradable_zones': [{'net': '', 'layer': '', 'zone_uuid': '', 'reason': 'invalid_config', 'error': _cap1_err}],
+                }
+                try:
+                    import repair_planes as _rp_cap1
+                    _rp_cap1._set_last_unanchored_zone_anchor(dict(_fin_sticky_diag9))
+                except Exception:
+                    pass
 
     # Update schematics with swap info if directory specified
     if schematic_dir and single_ended_target_swap_info:
@@ -7892,6 +8346,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     _zpairs_all = []
     if (final_reconcile and (not skip_routing or _fin_only)
             and not _ckpt_stop
+            and not locals().get('_fin_az_fatal9')
             and (output_file or return_results)
             and not _plane_finalize_active()
             and os.environ.get('KICAD_PLANE_FINALIZE', '1') == '1'):
@@ -7901,6 +8356,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # collapse; the end-of-run pass grades their copper with the rest.
             from cleanup_pipeline import defer_strict_collapse as _dsc1063
             _dsc1063(+1)
+            import repair_planes as _rp_mod9
+            _finalize_az_anchor_rt = None
             from repair_planes import (
                 repair_planes as _rdp_engine, auto_detect_zones as _adz)
             _gui9 = bool(return_results)
@@ -7983,6 +8440,28 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                             _broken9.append(_net9.name)
                     except Exception:
                         _broken9.append(_net9.name)  # unknown -> repair it
+                # Wave 86 (GitHub #59, Codex M2): a plane net whose pads are all
+                # connected can still carry an unanchored mode-0 poured zone
+                # (KiCad flags isolated_copper on every fill island). Keep such
+                # nets in `_broken9` so the finalize anchor pass ties them.
+                try:
+                    from plane_region_connector import has_unanchored_mode0_zone as _has_um0
+                    _um0_scope = {}
+                    for _un9, _ul9 in _zpairs:
+                        _um0_scope.setdefault(_un9, set()).add(_ul9)
+                    _um0_nets = _has_um0(
+                        pcb_data,
+                        net_names=list(_um0_scope.keys()),
+                        scoped_net_layers=_um0_scope,
+                        net_clearances=net_clearances,
+                    )
+                    for _un9 in sorted(_um0_nets):
+                        if _un9 not in _broken9:
+                            _broken9.append(_un9)
+                except Exception:
+                    for _un9, _ul9 in _zpairs:
+                        if _un9 not in _broken9:
+                            _broken9.append(_un9)
                 if not _broken9:
                     print("\nPlane finalize (#562): all zone nets complete "
                           "(fill-aware) -- skipping engine/cleanup legs, "
@@ -8060,9 +8539,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # CLI leg below cannot auto-read them; both legs
                         # forward the same map).
                         track_clearances=dict(config.track_clearances or {}),
+                        track_clearances_from_dru=(
+                            __import__('kicad_dru').resolve_track_clearance_state(config)['from_dru']),
+                        track_partner_clearances=(
+                            dict(__import__('kicad_dru').resolve_track_clearance_state(config)['effective_tp'])
+                            or None),
                         # The finalize's reroute sub-runs route by THIS
                         # step's knobs, not batch_route's defaults.
                         route_knobs=_finalize_route_knobs(_reconcile_kwargs),
+                        sizing_config=config,
+                        inherited_maps_from_sizing_config=True,
+                        clamp_netclasses=(clearance_ceiling is not None),
+                        clearance_ceiling=clearance_ceiling,
                         # #338 (review DRC-1): forward THIS run's RESOLVED
                         # copper-to-edge floor. The engine's own re-resolve
                         # cannot work here: its PLANE_EDGE_CLEARANCE default
@@ -8092,6 +8580,8 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # finalize legs (previously uniform 1.0 -- welds
                         # traveled priced-up layers for free).
                         layer_costs=list(config.layer_costs or []) or None,
+                        strict_sizes=bool(strict_sizes),
+                        preserve_board_mins=not bool(fix_drc_settings),
                         pcb_data=pcb_data, return_results=True,
                         progress_callback=_pcb9)
                     # The engine edits pcb_data's copper in place after its
@@ -8137,10 +8627,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         s for s in _rm_s9 if id(s) not in _drop_s9)
                     results_data.setdefault('vias_to_remove', []).extend(
                         v for v in _rm_v9 if id(v) not in _drop_v9)
+                    _rp_anch_g9 = (_rp_mod9.get_last_unanchored_zone_anchor() if hasattr(_rp_mod9, "get_last_unanchored_zone_anchor") else getattr(_rp_mod9, "LAST_UNANCHORED_ZONE_ANCHOR", None))
+                    _finalize_az_anchor_rt = dict(_rp_anch_g9) if isinstance(_rp_anch_g9, dict) else None
                     print(f"  Plane finalize (GUI): +{len(_new_s9)} seg(s) "
                           f"+{len(_new_v9)} via(s), -{len(_rm_s9)} seg(s) "
                           f"-{len(_rm_v9)} via(s) merged into results")
                 else:
+                    try:
+                        _rdp_engine._last_write_meta = None
+                    except Exception:
+                        pass
                     _rdp_engine(
                         output_file, output_file, _zn, _zl,
                         track_width=config.track_width,
@@ -8158,9 +8654,18 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         layer_clearances=dict(config.layer_clearances or {}),
                         # #1135: same reason for the track-to-track rules.
                         track_clearances=dict(config.track_clearances or {}),
+                        track_clearances_from_dru=(
+                            __import__('kicad_dru').resolve_track_clearance_state(config)['from_dru']),
+                        track_partner_clearances=(
+                            dict(__import__('kicad_dru').resolve_track_clearance_state(config)['effective_tp'])
+                            or None),
                         # The finalize's reroute sub-runs route by THIS
                         # step's knobs, not batch_route's defaults.
                         route_knobs=_finalize_route_knobs(_reconcile_kwargs),
+                        sizing_config=config,
+                        inherited_maps_from_sizing_config=True,
+                        clamp_netclasses=(clearance_ceiling is not None),
+                        clearance_ceiling=clearance_ceiling,
                         # #338 (review DRC-1): same reason for the edge floor
                         # -- output_file has no sibling .kicad_pro yet, and
                         # the engine default 0.5 masks the project read.
@@ -8183,22 +8688,125 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                         # still travelled priced-up layers for free, which is
                         # the exact defect that commit set out to close.
                         layer_costs=list(config.layer_costs or []) or None,
+                        strict_sizes=bool(strict_sizes),
+                        preserve_board_mins=not bool(fix_drc_settings),
                         pcb_data=_live9,
                         progress_callback=_pcb9)
+                    _rp_anch_g9 = (_rp_mod9.get_last_unanchored_zone_anchor() if hasattr(_rp_mod9, "get_last_unanchored_zone_anchor") else getattr(_rp_mod9, "LAST_UNANCHORED_ZONE_ANCHOR", None))
+                    _finalize_az_anchor_rt = dict(_rp_anch_g9) if isinstance(_rp_anch_g9, dict) else None
                 print(f"  [finalize timing] engine leg: "
                       f"{_time9.time() - _t9:.1f}s")
-                if not _gui9:
-                    _t9 = _time9.time()
-                    from pcb_modification import clean_plane_copper
-                    _cs, _cr = clean_plane_copper(
-                        output_file, sorted(set(_zn)),
-                        config.clearance, config.grid_step,
-                        track_width=config.track_width)
-                    print(f"  [finalize timing] cleanup leg: "
-                          f"{_time9.time() - _t9:.1f}s")
-                    if _cs or _cr:
-                        print(f"  Plane finalize cleanup: closed {_cs} stub "
-                              f"gap(s), trimmed {_cr} dead-end segment(s)")
+                # Codex P67-H7 & P88-H6: halt downstream cleanup and oracle work whenever
+                # plane repair reported a fatal diagnostic, publication mismatch,
+                # post-commit instability, or resync_required — NEVER clear a prior True!
+                _fin_az_fatal9 = bool(locals().get('_fin_az_fatal9'))
+                if isinstance(_finalize_az_anchor_rt, dict):
+                    _fin_az_fatal9 = _fin_az_fatal9 or bool(
+                        _finalize_az_anchor_rt.get('resync_required')
+                        or _finalize_az_anchor_rt.get('post_commit_mismatch')
+                        or _finalize_az_anchor_rt.get('post_commit_unstable')
+                        or any(
+                            isinstance(_z9, dict) and (
+                                str(_z9.get('reason', '')).startswith((
+                                    'invalid_config', 'anchor_exception', 'clearance_policy_error',
+                                    'routing_keepouts_error', 'keepout_parse_error',
+                                    'via_size_lookup_error', 'sizing_rule_resolution_error',
+                                    'rule_resolution_error', 'sense_graph_error',
+                                ))
+                                or 'error' in _z9
+                            )
+                            for _z9 in (_finalize_az_anchor_rt.get('ungradable_zones') or ())
+                        )
+                    )
+                if _fin_az_fatal9:
+                    _set_route_finalize_fatal(True)
+                    if _gui9 and isinstance(locals().get('results_data'), dict):
+                        results_data['finalize_fatal'] = True
+                        results_data['resync_required'] = bool(
+                            isinstance(_finalize_az_anchor_rt, dict) and _finalize_az_anchor_rt.get('resync_required')
+                        )
+                        results_data.pop('plane_finalize_oracle', None)
+                    print("  ERROR: plane finalize aborted due to fatal anchoring/publication "
+                          "diagnostic or resync_required; skipping cleanup and oracle.")
+                elif not _gui9:
+                    _fin_rf_err9 = None
+                    # Codex P91-H2: verify repair_planes publication identity on EVERY
+                    # file-producing finalize path (BOTH live `_live9` AND file mode)!
+                    import repair_planes as _rp_fm_mod
+                    _rp_fm_meta = getattr(_rp_fm_mod.repair_planes, '_last_write_meta', None)
+                    if _rp_fm_meta is not None:
+                        if not _refresh_published_output666(output_file, _rp_fm_meta, stage='repair_planes'):
+                            _pm_e = getattr(pcb_data, '_wave86_published_meta', None) or {}
+                            _fin_rf_err9 = _pm_e.get('error') or 'repair_planes publication verification failed'
+                    else:
+                        _v_rp_ok, _v_rp_err = _verify_published_output666(output_file)
+                        if not _v_rp_ok:
+                            pcb_data._wave86_written_bytes_digest = None
+                            pcb_data._wave86_written_dev_ino = None
+                            pcb_data._wave86_published_meta = {
+                                'alias_abs': os.path.abspath(output_file),
+                                'capture_failed': True,
+                                'error': _v_rp_err,
+                            }
+                            _fin_rf_err9 = _v_rp_err
+                    if _fin_rf_err9 is None:
+                        _t9 = _time9.time()
+                        from pcb_modification import clean_plane_copper
+                        try:
+                            clean_plane_copper._last_write_meta = None
+                        except Exception:
+                            pass
+                        _cs, _cr = clean_plane_copper(
+                            output_file, sorted(set(_zn)),
+                            config.clearance, config.grid_step,
+                            track_width=config.track_width)
+                        print(f"  [finalize timing] cleanup leg: "
+                              f"{_time9.time() - _t9:.1f}s")
+                        if _cs or _cr:
+                            print(f"  Plane finalize cleanup: closed {_cs} stub "
+                                  f"gap(s), trimmed {_cr} dead-end segment(s)")
+                            if not _refresh_published_output666(
+                                output_file,
+                                getattr(clean_plane_copper, '_last_write_meta', None),
+                                stage='clean_plane_copper',
+                            ):
+                                _pm_e = getattr(pcb_data, '_wave86_published_meta', None) or {}
+                                _fin_rf_err9 = _pm_e.get('error') or 'clean_plane_copper publication verification failed'
+                        else:
+                            # Codex P92-H6: verify preceding publication identity even when cleanup reports no-op!
+                            _v_cl_ok, _v_cl_err = _verify_published_output666(output_file)
+                            if not _v_cl_ok:
+                                pcb_data._wave86_written_bytes_digest = None
+                                pcb_data._wave86_written_dev_ino = None
+                                pcb_data._wave86_published_meta = {
+                                    'alias_abs': os.path.abspath(output_file),
+                                    'capture_failed': True,
+                                    'error': _v_cl_err,
+                                }
+                                _fin_rf_err9 = _v_cl_err
+                    if _fin_rf_err9 is not None:
+                        _fin_az_fatal9 = True
+                        _set_route_finalize_fatal(True)
+                        if not isinstance(locals().get('_finalize_az_anchor_rt'), dict):
+                            _finalize_az_anchor_rt = {
+                                'vias': [], 'segments': [], 'anchored_zones': [],
+                                'unresolved_zones': [], 'ungradable_zones': [],
+                            }
+                        _finalize_az_anchor_rt = dict(_finalize_az_anchor_rt)
+                        _finalize_az_anchor_rt['resync_required'] = True
+                        _finalize_az_anchor_rt['post_commit_unstable'] = _fin_rf_err9
+                        _uz_rf = list(_finalize_az_anchor_rt.get('ungradable_zones') or ())
+                        _uz_rf.append({
+                            'net': '', 'layer': '', 'zone_uuid': '',
+                            'reason': 'invalid_config', 'error': _fin_rf_err9,
+                        })
+                        _finalize_az_anchor_rt['ungradable_zones'] = _uz_rf
+                        try:
+                            import repair_planes as _rp_rf_err
+                            _rp_rf_err._set_last_unanchored_zone_anchor(_finalize_az_anchor_rt)
+                        except Exception:
+                            pass
+                        print(f"  ERROR: finalize publication verification failed: {_fin_rf_err9}")
             # ORACLE leg: kicad-cli computes the exact fill, so this leg
             # needs a REAL file on disk.
             #   CLI -- the written output_file.
@@ -8215,9 +8823,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # (staging from it measured GUI DRC 431 vs CLI 0).
             _orc_file9 = None
             _orc_tmp9 = []
-            if _zpairs_all and not _gui9:
+            _skip_orc_fatal9 = bool(locals().get('_fin_az_fatal9'))
+            if _zpairs_all and not _gui9 and not _skip_orc_fatal9:
                 _orc_file9 = output_file
-            elif _zpairs_all and _gui9 and stage_board_fn is not None:
+            elif _zpairs_all and _gui9 and not _skip_orc_fatal9 and stage_board_fn is not None:
                 # The shared staging: the live board, this run's change-set
                 # and the #666 cap moves applied so far -- the CLI's written
                 # board carries those (its file block runs before this; a
@@ -8227,7 +8836,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _orc_file9, _stg_tmps9 = _stage_change_set666(
                     'Plane finalize (GUI)')
                 _orc_tmp9.extend(_stg_tmps9)
-            if _zpairs_all and _gui9 and _orc_file9 is None:
+            if _zpairs_all and _gui9 and _orc_file9 is None and not _skip_orc_fatal9:
                 # FALLBACK only (no stage_board_fn, or staging failed): post
                 # the net list + engine-resolved params and let the applier
                 # run the staged-save oracle after the copper lands (the
@@ -8382,6 +8991,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # board every round, and on the GUI that board is a pcbnew
                 # save whose net ids are not this run's.
                 _ncbn9 = config.net_clearances_by_name(pcb_data.nets)
+                try:
+                    oracle_reconnect._last_write_meta = None
+                except Exception:
+                    pass
                 _orc = oracle_reconnect(
                     _orc_file9, _zna, _ocfg,
                     track_via_clearance=defaults.PLANE_TRACK_VIA_CLEARANCE,
@@ -8408,6 +9021,52 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                      'links_failed', 'remaining')}
                 if _orc.get('links_routed'):
                     _oracle_nets984.update(_zna)
+                if not _gui9 and _orc_file9 == output_file:
+                    _o_err = None
+                    if (_orc.get('links_routed')
+                            or getattr(oracle_reconnect, '_last_write_meta', None) is not None):
+                        if not _refresh_published_output666(
+                            output_file,
+                            getattr(oracle_reconnect, '_last_write_meta', None),
+                            stage='oracle_reconnect',
+                        ):
+                            _pm_oe = getattr(pcb_data, '_wave86_published_meta', None) or {}
+                            _o_err = _pm_oe.get('error') or 'oracle_reconnect publication verification failed'
+                    else:
+                        # Codex P92-H6: verify preceding publication identity even when oracle reports no-op!
+                        _v_o_ok, _v_o_err = _verify_published_output666(output_file)
+                        if not _v_o_ok:
+                            pcb_data._wave86_written_bytes_digest = None
+                            pcb_data._wave86_written_dev_ino = None
+                            pcb_data._wave86_published_meta = {
+                                'alias_abs': os.path.abspath(output_file),
+                                'capture_failed': True,
+                                'error': _v_o_err,
+                            }
+                            _o_err = _v_o_err
+                    if _o_err is not None:
+                        _fin_az_fatal9 = True
+                        _set_route_finalize_fatal(True)
+                        if not isinstance(locals().get('_finalize_az_anchor_rt'), dict):
+                            _finalize_az_anchor_rt = {
+                                'vias': [], 'segments': [], 'anchored_zones': [],
+                                'unresolved_zones': [], 'ungradable_zones': [],
+                            }
+                        _finalize_az_anchor_rt = dict(_finalize_az_anchor_rt)
+                        _finalize_az_anchor_rt['resync_required'] = True
+                        _finalize_az_anchor_rt['post_commit_unstable'] = _o_err
+                        _uz_o = list(_finalize_az_anchor_rt.get('ungradable_zones') or ())
+                        _uz_o.append({
+                            'net': '', 'layer': '', 'zone_uuid': '',
+                            'reason': 'invalid_config', 'error': _o_err,
+                        })
+                        _finalize_az_anchor_rt['ungradable_zones'] = _uz_o
+                        try:
+                            import repair_planes as _rp_o_err
+                            _rp_o_err._set_last_unanchored_zone_anchor(_finalize_az_anchor_rt)
+                        except Exception:
+                            pass
+                        print(f"  ERROR: oracle_reconnect publication verification failed: {_o_err}")
                 if not _gui9:
                     # #589: keep the oracle's net list + config (and its
                     # by-name class and width maps, #1137/#1133) for the
@@ -8538,7 +9197,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             # The oracle's own link for that island is anchored at a fill
             # sample and lives or dies with the rest of its net's list; this
             # one names the ball. Runs whatever the oracle's availability.
-            if _prom678 and _zpairs_all:
+            if _prom678 and _zpairs_all and not _skip_orc_fatal9:
                 try:
                     from pour_promise import (audit_pour_promises as _apo678,
                                               format_audit as _fa678,
@@ -8595,11 +9254,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 except Exception as _pe678:
                     print(f"  (pour-served ball audit skipped: {_pe678})")
         except Exception as _e:
-            # The failure must name its blast radius: JSON_SUMMARY was
-            # already printed BEFORE the finalize, so a grader reading it
-            # sees the pre-finalize tally -- nets the raster model
-            # over-credits (castor class) ship open with no failure record
-            # unless the operator sees THIS line. (Review finding F3.)
+            # Codex P69-H3: convert ANY plane-finalize exception into a fatal
+            # structured outcome so downstream cleanup, writeback, --write-fill,
+            # --preview exit 0, and GUI live-board application are all halted!
+            _fin_az_fatal9 = True
+            _finalize_az_anchor_rt = {
+                'vias': [],
+                'segments': [],
+                'anchored_zones': [],
+                'unresolved_zones': [],
+                'ungradable_zones': [{
+                    'reason': f'anchor_exception: {type(_e).__name__}: {_e}',
+                    'error': f'{type(_e).__name__}: {_e}',
+                }],
+            }
+            _set_route_finalize_fatal(True)
+            if return_results and isinstance(locals().get('results_data'), dict):
+                results_data['finalize_fatal'] = True
+                results_data['unanchored_zone_anchor'] = dict(_finalize_az_anchor_rt)
+                results_data.pop('plane_finalize_oracle', None)
             _unverified9 = sorted({n for n, _l in (locals().get('_zpairs_all')
                                                    or [])})
             print(f"{RED}  plane finalize pass FAILED: {_e}\n"
@@ -8642,7 +9315,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # board it parsed itself and hands its moves back. Before the
     # reconciliation, so it sees the moved caps (the CLI's lap re-parses the
     # file, the GUI's routes on this model).
-    if final_reconcile and not _ckpt_stop:
+    if final_reconcile and not _ckpt_stop and not locals().get('_fin_az_fatal9'):
         try:
             import repair_planes as _rpm666
             _hb666 = list(getattr(_rpm666.repair_planes,
@@ -8658,8 +9331,40 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                           if not any(m is _m for _m in _q666b))
         if return_results:
             _cap_moves_in_run666('plane finalize')
-        elif output_file and os.path.isfile(output_file):
-            _cap_moves_to_file666(output_file, 'plane finalize')
+        elif output_file:
+            # Codex P89-H5: never gate required late cap moves on `os.path.isfile`
+            # (missing file or stat EIO must fail closed inside `_cap_moves_to_file666`).
+            _cap2_ok = _cap_moves_to_file666(output_file, 'plane finalize')
+            _pm_cap2 = getattr(pcb_data, '_wave86_published_meta', None)
+            if _cap2_ok is False or (isinstance(_pm_cap2, dict) and _pm_cap2.get('capture_failed')):
+                # Codex P86-H7: late cap-move post-write/re-weld failure MUST enter the
+                # fatal finalize gate instead of returning successful routing!
+                _fin_az_fatal9 = True
+                _set_route_finalize_fatal(True)
+                _cap2_err = (_pm_cap2.get('error') if isinstance(_pm_cap2, dict) else None) or 'late cap_move verification failed'
+                if not isinstance(locals().get('_finalize_az_anchor_rt'), dict):
+                    _finalize_az_anchor_rt = {
+                        'vias': [], 'segments': [], 'anchored_zones': [],
+                        'unresolved_zones': [], 'ungradable_zones': [],
+                    }
+                _finalize_az_anchor_rt = dict(_finalize_az_anchor_rt)
+                _finalize_az_anchor_rt['resync_required'] = True
+                _finalize_az_anchor_rt['post_commit_unstable'] = _cap2_err
+                _uz2 = list(_finalize_az_anchor_rt.get('ungradable_zones') or ())
+                _uz2.append({
+                    'net': '', 'layer': '', 'zone_uuid': '',
+                    'reason': 'invalid_config', 'error': _cap2_err,
+                })
+                _finalize_az_anchor_rt['ungradable_zones'] = _uz2
+                try:
+                    import repair_planes as _rp_cap2
+                    _rp_cap2._set_last_unanchored_zone_anchor(_finalize_az_anchor_rt)
+                except Exception:
+                    pass
+                if return_results and isinstance(locals().get('results_data'), dict):
+                    results_data['finalize_fatal'] = True
+                    results_data['resync_required'] = True
+                    results_data['unanchored_zone_anchor'] = dict(_finalize_az_anchor_rt)
 
     # #655: the zero-copper scan must run BEFORE the reconcile gate --
     # when the only casualties are phase-3 victims outside every bucket,
@@ -8672,7 +9377,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # shipping open.
     _zero_pre9 = []
     _pf_disc_pre9 = []
-    if final_reconcile and not skip_routing and not _ckpt_stop:
+    if final_reconcile and not skip_routing and not _ckpt_stop and not locals().get('_fin_az_fatal9'):
         _copper_pre9 = ({s.net_id for s in pcb_data.segments}
                         | {v.net_id for v in pcb_data.vias})
         _zone_pre9 = {z.net_id for z in pour_zones(pcb_data.zones)}
@@ -8731,7 +9436,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _pf_disc_pre9 = sorted(set(_pf_disc_pre9))
             except Exception as _e293_pre:
                 print(f"  (plane-finalize connectivity backstop skipped: {_e293_pre})")
-    if (final_reconcile and not skip_routing and not _ckpt_stop
+    if (final_reconcile and not skip_routing and not _ckpt_stop and not locals().get('_fin_az_fatal9')
             and (output_file or return_results)
             and (failed_single or failed_multipoint or _custody_nets9
                  or _victim_retry_names or open_single or _zero_pre9
@@ -9646,7 +10351,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         _oracle_nets984 |= set(getattr(batch_route, '_cap_reweld_nets666',
                                        None) or ())
     if (_oracle_nets984 and not skip_routing
-            and final_reconcile and not _ckpt_stop
+            and final_reconcile and not _ckpt_stop and not locals().get('_fin_az_fatal9')
             and not env_knobs.NO_SOFT_JOINT_BRIDGE):
         _late_soft_joint_bridge984(
             pcb_data, output_file, return_results,
@@ -9656,7 +10361,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # finalize, the oracle legs, the reconciliation laps, the #678 weld) and
     # before the sweep, the #962 via stamp and the #1069 re-grade, so all of
     # them read the collapsed board. Outermost run only, both fronts.
-    if final_reconcile and not skip_routing and not _ckpt_stop:
+    if final_reconcile and not skip_routing and not _ckpt_stop and not locals().get('_fin_az_fatal9'):
         _late_strict_collapse1063(
             pcb_data, output_file, return_results, locals().get('results_data'),
             _gui_write_model, _input_sig1069,
@@ -9671,15 +10376,16 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
              if _n in pcb_data.nets},
             keep_input_copper)
 
-    _late_orphan_sweep659(
-        pcb_data, output_file, return_results,
-        locals().get('results_data'), _protect_unfinished, keep_input_copper,
-        skip_routing)
+    if not locals().get('_fin_az_fatal9'):
+        _late_orphan_sweep659(
+            pcb_data, output_file, return_results,
+            locals().get('results_data'), _protect_unfinished, keep_input_copper,
+            skip_routing)
 
     # Wave 4 integration: post-collapse Phase 1 stub repair + return-via
     # stitching on the final shipped board (before #962 Type VII stamp and
     # #1069 improvement gate).
-    if final_reconcile and not skip_routing and not _ckpt_stop:
+    if final_reconcile and not skip_routing and not _ckpt_stop and not locals().get('_fin_az_fatal9'):
         _late_post_collapse_polish(
             pcb_data, output_file, return_results, locals().get('results_data'),
             _gui_write_model, _input_sig1069,
@@ -9700,7 +10406,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # reconcile sub-run, the #678 weld, the late sweep above), so the record
     # describes the board that ships. Outermost call only.
     _via_in_pad962 = None
-    if final_reconcile and not skip_routing:
+    if final_reconcile and not skip_routing and not locals().get('_fin_az_fatal9'):
         _via_in_pad962 = _ship_via_protection962(
             pcb_data, output_file, return_results, locals().get('results_data'),
             _input_vias962)
@@ -10044,6 +10750,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # pre-strip baseline, reporting both newly introduced and worsened risks.
     _starved_thermals_rt = None
     _new_starved_thermals_rt = None
+    _unanchored_zone_anchor_rt = locals().get('_finalize_az_anchor_rt')
+    if isinstance(_unanchored_zone_anchor_rt, dict):
+        _rd_az = locals().get('results_data')
+        if return_results and _rd_az is not None:
+            _rd_az['unanchored_zone_anchor'] = dict(_unanchored_zone_anchor_rt)
     if final_reconcile and not _ckpt_stop and _thermal_audit_in_map is not None:
         try:
             from plane_fragility import (
@@ -10324,6 +11035,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # the rips live, are measured.
     _gate_report = None
     _gate_ok = (env_knobs.IMPROVEMENT_GATE and not _ckpt_stop
+                and not locals().get('_fin_az_fatal9')
                 and final_reconcile
                 and any(_orig_seg_by_net.values())
                 and (return_results
@@ -10488,6 +11200,31 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 if isinstance(_sm_wt, dict):
                     _sm_wt['wall_time_s'] = _final_wall_min
         _emit_summary_min(_gate_report, pour_cuts=_pour_cuts)
+
+    # Codex P88-M4: ensure sticky early failure diagnostics (including resync_required=True)
+    # survive through final return even if any downstream diagnostic slot was touched.
+    _sticky_ret9 = locals().get('_fin_sticky_diag9')
+    if isinstance(_sticky_ret9, dict):
+        try:
+            import repair_planes as _rp_ret9
+            _cur_diag9 = (_rp_ret9.get_last_unanchored_zone_anchor()
+                          if hasattr(_rp_ret9, 'get_last_unanchored_zone_anchor') else None)
+            if not (isinstance(_cur_diag9, dict) and _cur_diag9.get('resync_required')):
+                _merged9 = dict(_cur_diag9) if isinstance(_cur_diag9, dict) else {}
+                for _mk, _mv in _sticky_ret9.items():
+                    if _mk == 'ungradable_zones':
+                        _uzm = list(_sticky_ret9.get('ungradable_zones') or ())
+                        _uzm.extend(list(_merged9.get('ungradable_zones') or ()))
+                        _merged9['ungradable_zones'] = _uzm
+                    elif _mk not in _merged9 or _mk in ('resync_required', 'post_commit_unstable'):
+                        _merged9[_mk] = _mv
+                _merged9['resync_required'] = True
+                _rp_ret9._set_last_unanchored_zone_anchor(_merged9)
+        except Exception:
+            pass
+        if return_results and isinstance(locals().get('results_data'), dict):
+            results_data['finalize_fatal'] = True
+            results_data['resync_required'] = True
 
     if return_results:
         return successful, failed, total_time, results_data
@@ -11750,8 +12487,13 @@ For differential pair routing, use route_diff.py:
                 layer_costs=args.layer_costs,
                 add_teardrops=args.add_teardrops,
                 collect_stats=args.stats,
-                fix_drc_settings=not args.no_fix_drc_settings)
+                fix_drc_settings=not args.no_fix_drc_settings,
+                strict_sizes=bool(getattr(args, 'strict_sizes', False)))
 
+    _finalize_fatal = get_last_route_finalize_fatal()
+    if _finalize_fatal and args.preview:
+        print("  ERROR: plane finalize reported fatal diagnostic or resync_required during --preview; aborting.")
+        sys.exit(2)
     if args.preview:
         _ok, _fail, _t, _data = _preview_out
         _res = _data.get('results') or []
@@ -11790,7 +12532,11 @@ For differential pair routing, use route_diff.py:
     # run's requested floors onto copper this run did not produce, which is
     # the stranded-project trap the revert exists to avoid (#441).
     _gate_reverted = getattr(batch_route, '_improvement_gate_reverted', False)
-    if _gate_reverted:
+    _finalize_fatal = get_last_route_finalize_fatal()
+    if _finalize_fatal:
+        print("  ERROR: plane finalize reported fatal diagnostic or resync_required -- "
+              "skipping post-route writeback, castellated retract, and delivery fill.")
+    elif _gate_reverted:
         print("  (improvement gate reverted the output -- skipping the "
               "castellated retract and the DRC-settings writeback; the "
               "output is the input board, project and rules included)")
@@ -11798,7 +12544,7 @@ For differential pair routing, use route_diff.py:
     # Castellated landings (run-6 fix 1.7): pull track ends that landed inside
     # a castellated pad's edge-clearance zone back to the pad's inner reach.
     # No-op on boards without pad_prop_castellated pads or an edge rule.
-    if not args.skip_routing and args.output_file and not _gate_reverted \
+    if not args.skip_routing and args.output_file and not _gate_reverted and not _finalize_fatal \
             and os.path.isfile(args.output_file):
         try:
             from fix_kicad_drc_settings import effective_board_edge_clearance
@@ -11815,7 +12561,7 @@ For differential pair routing, use route_diff.py:
     # problems instead of stock-default noise (issue #160). Only edits the
     # .kicad_pro, never the .kicad_pcb, so the board's KiCad version is preserved.
     if not args.no_fix_drc_settings and not args.skip_routing \
-            and not _gate_reverted \
+            and not _gate_reverted and not _finalize_fatal \
             and args.output_file and os.path.isfile(args.output_file):
         try:
             import clearance_ledger
@@ -11840,7 +12586,7 @@ For differential pair routing, use route_diff.py:
     # recording is independent of DRC-floor fixing -- a step that routes under
     # --no-fix-drc-settings must still protect its matched groups, or a later
     # bulk step rips them (#521 carry gap).
-    if args.output_file and os.path.isfile(args.output_file):
+    if args.output_file and not _finalize_fatal and os.path.isfile(args.output_file):
         try:
             from protected_nets import (consume_protection_candidates,
                                         consume_impedance_specs,
@@ -11862,7 +12608,7 @@ For differential pair routing, use route_diff.py:
     # the project's real netclasses, and the floor writeback above is what
     # puts them there. Guarded like the castellated-retract pass: nothing to
     # fill if the run reverted, skipped routing, or wrote nothing.
-    if getattr(args, 'write_fill', False) and args.output_file             and not args.skip_routing and not _gate_reverted             and os.path.isfile(args.output_file):
+    if getattr(args, 'write_fill', False) and args.output_file and not args.skip_routing and not _gate_reverted and not _finalize_fatal and os.path.isfile(args.output_file):
         try:
             from kicad_exact_fill import write_filled_board
             _fst = write_filled_board(args.output_file, args.output_file,
@@ -11887,7 +12633,8 @@ For differential pair routing, use route_diff.py:
     # The shared helper every routing CLI ends with; batch_route already
     # printed the Design rules line, so only the exit is decided here.
     from fab_tiers import finish_design_rules
-    _rc857 = finish_design_rules(args, 0, print_line=False)
+    _base_rc857 = 2 if _finalize_fatal else 0
+    _rc857 = finish_design_rules(args, _base_rc857, print_line=False)
     if _rc857:
         sys.exit(_rc857)
 

@@ -246,6 +246,15 @@ class SpatialIndex:
         # measure their extent from the pad centre. Treating them as pad-local
         # offsets gave ~board-sized half-extents and indexed every custom pad
         # into every cell (sofle_pico: 266 custom pads -> a 40-minute grade).
+        # Codex P91-M2: include resolved per-layer padstack extents & offsets!
+        for _lgx, _lgy, _lsx, _lsy, _lrot, _lsh, _lrr in (getattr(pad, '_layer_specs', None) or {}).values():
+            _lhx, _lhy = _lsx * 0.5, _lsy * 0.5
+            if _lrot:
+                _lrad = math.radians(_lrot)
+                _lc, _ls = abs(math.cos(_lrad)), abs(math.sin(_lrad))
+                _lhx, _lhy = _lhx * _lc + _lhy * _ls, _lhx * _ls + _lhy * _lc
+            half_x = max(half_x, abs(_lgx - pad.global_x) + _lhx)
+            half_y = max(half_y, abs(_lgy - pad.global_y) + _lhy)
         for poly in (pad_copper_polygons(pad) or []):
             for px, py in poly:
                 half_x = max(half_x, abs(px - pad.global_x))
@@ -1953,7 +1962,9 @@ def graphic_own_pad_nets(pcb_data, pad_net_overrides=None):
                         or pd.polygons
                         or pd.trapezoid_polygons
                         or pd.trapezoid_layer_specs
-                        or pd._trapezoid_unrot_bbox is not None):
+                        or pd._trapezoid_unrot_bbox is not None
+                        or getattr(pd, '_layer_specs', None)
+                        or getattr(pd, '_layer_polygons', None)):
                     _can_cache = False
                     break
                 _raw_ls = pd.layers
@@ -2422,6 +2433,20 @@ def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b,
     return False
 
 
+def _pad_layer_geom(pad: Pad, layer: Optional[str]):
+    """Return `(gx, gy, sx, sy, rect_rot, shape, roundrect_rratio)` for `pad` on
+    `layer` (or aggregate pad geometry when `layer is None`; Codex P90-H2/H3/M2)."""
+    if layer is not None:
+        _lsm = getattr(pad, '_layer_specs', None)
+        if _lsm and layer in _lsm:
+            return _lsm[layer]
+        _lsz = getattr(pad, '_layer_sizes', None)
+        if _lsz and layer in _lsz:
+            _sx, _sy, _rot = _lsz[layer]
+            return (pad.global_x, pad.global_y, _sx, _sy, _rot, pad.shape, getattr(pad, 'roundrect_rratio', 0.0))
+    return (pad.global_x, pad.global_y, pad.size_x, pad.size_y, getattr(pad, 'rect_rotation', 0.0), pad.shape, getattr(pad, 'roundrect_rratio', 0.0))
+
+
 def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] = None,
                           _abs=abs, _sqrt=math.sqrt,
                           _radians=math.radians, _cos=math.cos, _sin=math.sin) -> float:
@@ -2430,7 +2455,7 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
     diagonal (rect_rotation) pads -- the same geometry the pad-segment and
     pad-via checks use, factored out for reuse by the pad-pad check (#234)."""
     if type(pad) is Pad:
-        if pad.polygons or pad.trapezoid_layer_specs or pad.trapezoid_polygons:
+        if pad.polygons or pad.trapezoid_layer_specs or pad.trapezoid_polygons or getattr(pad, '_layer_polygons', None):
             pad_polys = pad_copper_polygons(pad, layer=layer)
             if pad_polys:
                 return _point_to_polys_distance(px, py, pad_polys)
@@ -2439,22 +2464,16 @@ def point_to_pad_distance(px: float, py: float, pad: Pad, layer: Optional[str] =
         if pad_polys:
             return _point_to_polys_distance(px, py, pad_polys)
 
-    sx = pad.size_x
-    sy = pad.size_y
+    cx, cy, sx, sy, rot, sh, _rr = _pad_layer_geom(pad, layer)
     hx = sx * 0.5
     hy = sy * 0.5
-    sh = pad.shape
     if sh == 'circle' or sh == 'oval':
         # Match min(sx, sy) / 2 including NaN operand order (b < a ? b : a)
         cr = (sy if sy < sx else sx) * 0.5
     elif sh == 'roundrect':
-        cr = pad.roundrect_rratio * (sy if sy < sx else sx)
+        cr = _rr * (sy if sy < sx else sx)
     else:
         cr = 0.0
-
-    cx = pad.global_x
-    cy = pad.global_y
-    rot = pad.rect_rotation
     if rot:
         # Preserve exact _into_pad_frame + point_to_rect_distance rounding order
         rad = _radians(rot)
@@ -2552,33 +2571,33 @@ def _pad_copper_core(pad: Pad, layer: Optional[str] = None):
     pad_polys = pad_copper_polygons(pad, layer=layer)
     if pad_polys:
         return [list(p) for p in pad_polys if p], 0.0
-    hx, hy = pad.size_x / 2, pad.size_y / 2
-    if pad.shape in ('circle', 'oval'):
+    cx, cy, _sx, _sy, _rot, _sh, _rr = _pad_layer_geom(pad, layer)
+    hx, hy = _sx / 2, _sy / 2
+    if _sh in ('circle', 'oval'):
         r = min(hx, hy)
-    elif pad.shape == 'roundrect':
-        r = pad.roundrect_rratio * min(pad.size_x, pad.size_y)
+    elif _sh == 'roundrect':
+        r = _rr * min(_sx, _sy)
     else:
         r = 0.0
     r = min(r, hx, hy)
     ix, iy = hx - r, hy - r
     local = ((-ix, -iy), (ix, -iy), (ix, iy), (-ix, iy))
-    cx, cy = pad.global_x, pad.global_y
-    if pad.rect_rotation:
-        rad = math.radians(pad.rect_rotation)
+    if _rot:
+        rad = math.radians(_rot)
         c, s = math.cos(rad), math.sin(rad)
         return [[(cx + lx * c - ly * s, cy + lx * s + ly * c)
                  for lx, ly in local]], r
     return [[(cx + lx, cy + ly) for lx, ly in local]], r
 
 
-def pad_copper_gap(pad_a: Pad, pad_b: Pad) -> float:
+def pad_copper_gap(pad_a: Pad, pad_b: Pad, layer: Optional[str] = None) -> float:
     """EXACT edge-to-edge gap between two pads' copper, 0 where they touch or
     overlap (#1157). Not sampled: the perimeter cross-sampling the DRC
     passes use can miss an overlap shallower than an arc's chord sag, or two
     thin pads crossing between samples, which a join test asked at float
     epsilon cannot afford. Layers are the caller's business."""
-    core_a, ra = _pad_copper_core(pad_a)
-    core_b, rb = _pad_copper_core(pad_b)
+    core_a, ra = _pad_copper_core(pad_a, layer=layer)
+    core_b, rb = _pad_copper_core(pad_b, layer=layer)
     best = float('inf')
     for pa in core_a:
         for pb in core_b:
@@ -2638,7 +2657,8 @@ def _pad_copper_gap_with_point(pad_a: Pad, pad_b: Pad,
     return max(0.0, best - ra - rb), best_pt
 
 
-def segment_pad_gap(x1: float, y1: float, x2: float, y2: float, pad: Pad) -> float:
+def segment_pad_gap(x1: float, y1: float, x2: float, y2: float, pad: Pad,
+                    layer: Optional[str] = None) -> float:
     """EXACT gap between a track's CENTRELINE (x1, y1)-(x2, y2) and a pad's
     copper, 0 where the centreline enters it: the segment twin of
     pad_copper_gap, on the same shape (_pad_copper_core: custom polygons,
@@ -2646,7 +2666,7 @@ def segment_pad_gap(x1: float, y1: float, x2: float, y2: float, pad: Pad) -> flo
     w/2 - gap, wherever along it -- a track passing through a pad with both
     ends outside it included. Not sampled, so a corner graze is measured, not
     stepped over. Layers are the caller's business."""
-    core, radius = _pad_copper_core(pad)
+    core, radius = _pad_copper_core(pad, layer=layer)
     best = float('inf')
     for poly in core:
         if not poly:
@@ -2808,12 +2828,20 @@ def check_pad_pad_overlap(pad1: Pad, pad2: Pad, clearance: float,
     # Exact polygon-core gap when either pad is polygon-backed (custom or
     # trapezoid): prevents thin crossing pads from slipping between the
     # 8-per-side perimeter samples and honors per-layer padstack shapes.
-    if pad_copper_polygons(pad1) or pad_copper_polygons(pad2):
+    # Codex P91-M2 & P91-H6: evaluate exact per-layer pad-to-pad gap whenever either pad
+    # is polygon-backed OR has per-layer padstack overrides!
+    if (pad_copper_polygons(pad1) or pad_copper_polygons(pad2)
+            or getattr(pad1, '_layer_specs', None) or getattr(pad2, '_layer_specs', None)
+            or getattr(pad1, '_layer_sizes', None) or getattr(pad2, '_layer_sizes', None)
+            or getattr(pad1, '_layer_polygons', None) or getattr(pad2, '_layer_polygons', None)):
         best = float('inf')
         best_pt = None
         seen_pairs = set()
         for _sl in shared_layers:
-            _pk = (id(pad_copper_polygons(pad1, layer=_sl)), id(pad_copper_polygons(pad2, layer=_sl)))
+            _pk = (
+                _pad_layer_geom(pad1, _sl), id(pad_copper_polygons(pad1, layer=_sl)),
+                _pad_layer_geom(pad2, _sl), id(pad_copper_polygons(pad2, layer=_sl)),
+            )
             if _pk in seen_pairs:
                 continue
             seen_pairs.add(_pk)
@@ -2970,25 +2998,25 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
         return False, 0.0, None
 
     required_dist = seg.width / 2 + clearance
-    hx = pad.size_x * 0.5
-    hy = pad.size_y * 0.5
-    px_c = pad.global_x
-    py_c = pad.global_y
+    px_c, py_c, _psx, _psy, _prot, _psh, _prr = _pad_layer_geom(pad, seg.layer)
+    hx = _psx * 0.5
+    hy = _psy * 0.5
     sx0, sy0, ex0, ey0 = seg.start_x, seg.start_y, seg.end_x, seg.end_y
 
     # Rotate segment into diagonal pad's local frame (distance is rotation-invariant)
-    if pad.rect_rotation:
-        # Coarse world-space reject using pad circumradius before trig
+    if _prot:
         outer_r = math.hypot(hx, hy) + required_dist + 1e-6
         if ((sx0 if sx0 > ex0 else ex0) < px_c - outer_r
                 or (sx0 if sx0 < ex0 else ex0) > px_c + outer_r
                 or (sy0 if sy0 > ey0 else ey0) < py_c - outer_r
                 or (sy0 if sy0 < ey0 else ey0) > py_c + outer_r):
             return False, 0.0, None
-        rad = math.radians(pad.rect_rotation)
+        rad = math.radians(_prot)
         cos_r, sin_r = math.cos(rad), math.sin(rad)
-        sx0, sy0 = _into_pad_frame(sx0, sy0, pad, cos_r, sin_r)
-        ex0, ey0 = _into_pad_frame(ex0, ey0, pad, cos_r, sin_r)
+        _dx0, _dy0 = sx0 - px_c, sy0 - py_c
+        sx0, sy0 = px_c + _dx0 * cos_r + _dy0 * sin_r, py_c - _dx0 * sin_r + _dy0 * cos_r
+        _dx1, _dy1 = ex0 - px_c, ey0 - py_c
+        ex0, ey0 = px_c + _dx1 * cos_r + _dy1 * sin_r, py_c - _dx1 * sin_r + _dy1 * cos_r
 
     # Local-frame AABB reject before exact rect distance (strictly conservative)
     lim_x = hx + required_dist + 1e-6
@@ -2998,11 +3026,11 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
     if (sy0 if sy0 > ey0 else ey0) < py_c - lim_y or (sy0 if sy0 < ey0 else ey0) > py_c + lim_y:
         return False, 0.0, None
 
-    # Corner radius based on pad shape (circle/oval use min dimension, roundrect uses rratio)
-    if pad.shape in ('circle', 'oval'):
+    # Corner radius based on active-layer pad shape (Codex P90-M2)
+    if _psh in ('circle', 'oval'):
         corner_radius = (hx if hx < hy else hy)
-    elif pad.shape == 'roundrect':
-        corner_radius = pad.roundrect_rratio * (pad.size_x if pad.size_x < pad.size_y else pad.size_y)
+    elif _psh == 'roundrect':
+        corner_radius = _prr * (_psx if _psx < _psy else _psy)
     else:
         corner_radius = 0.0
 
@@ -3011,12 +3039,11 @@ def check_pad_segment_overlap(pad: Pad, seg: Segment, clearance: float,
         px_c, py_c, hx, hy,
         corner_radius
     )
-    if pad.rect_rotation and closest_pt is not None:
-        # Report the closest point back in the global frame (R(+rect_rotation)).
-        cdx = closest_pt[0] - pad.global_x
-        cdy = closest_pt[1] - pad.global_y
-        closest_pt = (pad.global_x + cdx * cos_r - cdy * sin_r,
-                      pad.global_y + cdx * sin_r + cdy * cos_r)
+    if _prot and closest_pt is not None:
+        cdx = closest_pt[0] - px_c
+        cdy = closest_pt[1] - py_c
+        closest_pt = (px_c + cdx * cos_r - cdy * sin_r,
+                      py_c + cdx * sin_r + cdy * cos_r)
 
     # Required clearance: segment half-width + clearance
     # (dist_to_pad is already edge-to-edge from pad)
@@ -3051,13 +3078,19 @@ def check_pad_via_overlap(pad: Pad, via: Via, clearance: float,
     # A through via conflicts with a pad on any copper layer; a via KiCad
     # types blind/buried/micro only with a pad on its span (#1268): an SMD pad
     # on B.Cu over an F.Cu->In1.Cu microvia is no conflict.
-    if not any(layer.endswith('.Cu') and via_on_layer(via, layer)
-               for layer in expanded_layers):
+    shared_layers = [
+        layer for layer in expanded_layers
+        if layer.endswith('.Cu') and via_on_layer(via, layer)
+    ]
+    if not shared_layers:
         return False, 0.0
 
-    # Distance from via center to pad edge. Handles custom comb/finger polygons
-    # (issue #188), rounded corners, and diagonal (rect_rotation) pads.
-    dist_to_pad = point_to_pad_distance(via.x, via.y, pad)
+    # Codex P90-M2: evaluate pad-to-via distance across the shared copper layers
+    # using per-layer padstack geometry when present.
+    if getattr(pad, '_layer_specs', None) or getattr(pad, '_layer_sizes', None) or getattr(pad, '_layer_polygons', None) or getattr(pad, 'trapezoid_layer_specs', None):
+        dist_to_pad = min(point_to_pad_distance(via.x, via.y, pad, layer=ly) for ly in shared_layers)
+    else:
+        dist_to_pad = point_to_pad_distance(via.x, via.y, pad)
 
     # Required clearance: via half-size + clearance
     # (dist_to_pad is already edge-to-edge from pad)

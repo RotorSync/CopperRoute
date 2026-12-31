@@ -203,7 +203,7 @@ class UnsupportedBoardFormat(ValueError):
     user_facing = True
 
 
-_TSTAMP_RE = re.compile(r'\(tstamp\s+"?([0-9A-Fa-f-]+)"?\)')
+_TSTAMP_RE = re.compile(r'\(\s*tstamp\s+"?([0-9A-Fa-f-]+)"?\s*\)')
 
 
 def kiid_from_tstamp(raw: str) -> str:
@@ -230,7 +230,7 @@ def uuid_or_tstamp(text: str) -> str:
     """The first ``(uuid "...")`` in TEXT, else its KiCad 6 ``(tstamp ...)``
     as pcbnew converts it, else ''. Callers bound TEXT to the item's own
     header, exactly as they did for the uuid alone."""
-    m = re.search(r'\(uuid\s+"([^"]+)"', text)
+    m = re.search(r'\(\s*uuid\s+"?([^"\s)]+)"?\s*\)', text)
     if m:
         return m.group(1)
     m = _TSTAMP_RE.search(text)
@@ -329,14 +329,56 @@ def is_kicad_10(content: str) -> bool:
     return detect_kicad_version(content) >= KICAD_10_MIN_VERSION
 
 
+_RAW_NUM_NET_HINT_RE = re.compile(r'\(\s*net\s+\d+\s+"')
+_RAW_NAME_NET_HINT_RE = re.compile(r'\(\s*net\s+"')
+_STRUCT_NUM_NET_ML_RE = re.compile(r'"(?:[^"\\]|\\.)*"|(\(\s*net\s+\d+\s+(?="))')
+_STRUCT_NUM_NET_SL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"|(\(\s*net\s+\d+\s+(?="))')
+_STRUCT_NAME_NET_ML_RE = re.compile(r'"(?:[^"\\]|\\.)*"|(\(\s*net\s+(?="))')
+_STRUCT_NAME_NET_SL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"|(\(\s*net\s+(?="))')
+_ALL_QUOTES_ML_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+_ALL_QUOTES_SL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"')
+_WS_CMT = r'(?:[\s]|#[^\r\n]*(?:\r?\n|$))'
+_FP_SCAN_ML_RE = re.compile(r'"(?:[^"\\]|\\.)*"|#[^\r\n]*|(\(' + _WS_CMT + r'*footprint' + _WS_CMT + r'+(?="))')
+_FP_SCAN_SL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"|#[^\r\n]*|(\(' + _WS_CMT + r'*footprint' + _WS_CMT + r'+(?="))')
+
+
+_PRECEDING_NET_HEAD_RE = re.compile(r'\(\s*net\s+(?:\d+\s+)?$')
+
+
+def _mask_paren_quotes(text: str) -> str:
+    """Strict left-to-right quote-aware mask of quoted strings containing `(net`,
+    preserving real `(net ...)` net names (even if a net name literally contains `(net`)."""
+    if '"' not in text or '(' not in text or 'net' not in text:
+        return text
+    rx = _ALL_QUOTES_SL_RE if _has_unclosed_quote(text) else _ALL_QUOTES_ML_RE
+    def _repl(m):
+        g = m.group(0)
+        if '(' in g and 'net' in g:
+            pre = text[max(0, m.start() - 32):m.start()]
+            if not _PRECEDING_NET_HEAD_RE.search(pre):
+                return '""'
+        return g
+    return rx.sub(_repl, text)
+
+
 def has_numeric_net_table(content: str) -> bool:
     """True if the file declares nets as a numeric table, ``(net <id> "name")``.
 
     KiCad 9 and earlier always write one (``(net 0 "")`` at least); pcbnew 10
     never does. Third-party generators write one under a KiCad-10 version
     stamp, which is why the stamp alone cannot decide the net dialect (#1028).
+    Ignores `#` comments and quoted string literals (Codex P88-H4).
     """
-    return bool(re.search(r'\(net\s+\d+\s+"', content))
+    if not _RAW_NUM_NET_HINT_RE.search(content):
+        return False
+    clean = _strip_sexpr_comments(content)
+    if not _RAW_NUM_NET_HINT_RE.search(clean):
+        return False
+    rx = _STRUCT_NUM_NET_SL_RE if _has_unclosed_quote(clean) else _STRUCT_NUM_NET_ML_RE
+    for m in rx.finditer(clean):
+        if m.group(1) is not None:
+            return True
+    return False
 
 
 def board_uses_name_nets(content: str) -> bool:
@@ -358,8 +400,13 @@ def board_uses_name_nets(content: str) -> bool:
     Writers use this to keep the output's net-token format consistent with the
     input - never emitting KiCad-10 name nets into a KiCad-9 numeric board (which
     KiCad 9 reads as net-less), nor numeric ids into a name-net board."""
-    if re.search(r'\(net\s+"', content):
-        return True
+    if _RAW_NAME_NET_HINT_RE.search(content):
+        clean = _strip_sexpr_comments(content)
+        if _RAW_NAME_NET_HINT_RE.search(clean):
+            rx = _STRUCT_NAME_NET_SL_RE if _has_unclosed_quote(clean) else _STRUCT_NAME_NET_ML_RE
+            for m in rx.finditer(clean):
+                if m.group(1) is not None:
+                    return True
     if has_numeric_net_table(content):
         return False
     return is_kicad_10(content)
@@ -1087,6 +1134,26 @@ class PCBData:
 
         return total
 
+    def __copy__(self):
+        """Shallow copy preserving parent-owner linkage for thread-local
+        invocation pins (Codex P67-H1/P67-H2). Cropped/filtered views like
+        plane_pad_tap.make_local_window inherit the parent's pinned snapshot
+        and frozen live_records_provider capture without cross-matching
+        independent PCBData instances."""
+        cls = self.__class__
+        result = cls.__new__(cls)
+        result.__dict__.update(self.__dict__)
+        result._wave86_pin_owner = getattr(self, '_wave86_pin_owner', None) or self
+        result._wave86_pin_origin_attrs = (
+            getattr(self, '_wave86_pin_origin_attrs', None)
+            or (
+                getattr(self, 'live_records_provider', None),
+                getattr(self, '_wave86_raw_bytes', None),
+                getattr(self, 'source_path', None),
+            )
+        )
+        return result
+
 
 def flip_layer_token(name: str) -> str:
     """The other face's spelling of a layer token (#714).
@@ -1172,9 +1239,10 @@ _PAD_ORTHO_TOL = 1.0
 # 3-point arc entry, two spellings with identical fields: (arc ...) inside a
 # KiCad 7+ polygon point list, and a standalone (gr_arc ...) pad primitive.
 #   (pts (arc (start x y) (mid x y) (end x y)) (xy x y) ...)
-_PTS_ARC_RE = (r'\((?:gr_)?arc\s+\(start\s+(-?[\d.]+)\s+(-?[\d.]+)\)\s+'
-               r'\(mid\s+(-?[\d.]+)\s+(-?[\d.]+)\)\s+'
-               r'\(end\s+(-?[\d.]+)\s+(-?[\d.]+)\)')
+_ARC_NUM = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
+_PTS_ARC_RE = (r'\((?:gr_)?arc\s+\(start\s+(' + _ARC_NUM + r')\s+(' + _ARC_NUM + r')\)\s+'
+               r'\(mid\s+(' + _ARC_NUM + r')\s+(' + _ARC_NUM + r')\)\s+'
+               r'\(end\s+(' + _ARC_NUM + r')\s+(' + _ARC_NUM + r')\)')
 
 
 def _rect_corner_radius(block: str, w: float, h: float) -> float:
@@ -1185,11 +1253,38 @@ def _rect_corner_radius(block: str, w: float, h: float) -> float:
     return max(0.0, min(r, min(abs(w), abs(h)) / 2.0 - 1e-6))
 
 
+_NORM_TRIM_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\(\s+|\s+\)')
+_NORM_SPLIT_RE = re.compile(r'"(?:[^"\\]|\\.)*"|\)\(')
+
+
+def _normalize_sexpr_delims(text: str) -> str:
+    """Comment-strip, collapse whitespace adjacent to parens (`( foo )` -> `(foo)`),
+    and separate adjacent `) (` children outside quoted strings; strictly idempotent
+    in one call (Codex P92-H4/H5, P93-H1, P94-H1)."""
+    if '#' in text:
+        text = _strip_sexpr_comments(text)
+    _need_trim = any(tok in text for tok in ('( ', '(\t', '(\n', '(\r', ' )', '\t)', '\n)', '\r)'))
+    if _need_trim:
+        def _rep_trim(m):
+            g = m.group(0)
+            if g[0] == '"':
+                return g
+            return '(' if g[0] == '(' else ')'
+        text = _NORM_TRIM_RE.sub(_rep_trim, text)
+    if ')(' in text:
+        def _rep_split(m):
+            g = m.group(0)
+            return g if g[0] == '"' else ') ('
+        text = _NORM_SPLIT_RE.sub(_rep_split, text)
+    return text
+
+
 def _custom_pad_primitive_points(pad_text: str):
     """Per-primitive (points, half_stroke) tuples from a custom pad's
     (primitives ...) block, in the pad's local frame. Arcs (gr_poly pts arcs
     AND standalone gr_arc) are linearized; gr_circle yields its axis extremes.
     Used by the board-frame extent below."""
+    pad_text = _normalize_sexpr_delims(pad_text)
     pm = re.search(r'\(primitives\b', pad_text)
     if not pm:
         return []
@@ -1391,6 +1486,7 @@ def _custom_copper_is_anchor(pad_text: str, anchor_x: float, anchor_y: float,
     deg carry `(primitives)` and nothing else. `build_pcb_data_from_board`
     asks the same question of pcbnew's pad-frame merged copper. A primitive
     this parser does not model (`gr_curve`) is never assumed inside."""
+    pad_text = _normalize_sexpr_delims(pad_text)
     pm = re.search(r'\(primitives\b', pad_text)
     if not pm:
         return True
@@ -1566,30 +1662,68 @@ def _padstack_trapezoid_specs(pad_text: str, base_shape: str,
     custom/trapezoid stacks never drop real copper.
     """
     on = [ln for ln in board_copper if '*.Cu' in pad_layers or ln in pad_layers]
-    m = re.search(r'\(padstack\b', pad_text)
-    if not m or not on:
+    pad_text = _normalize_sexpr_delims(pad_text) if pad_text else ''
+    blk = None
+    if pad_text and on:
+        _pt_st = pad_text.lstrip()
+        if re.match(r'\(pad\b', _pt_st):
+            for _tg, _ch in _iter_direct_sexpr_children(_pt_st, target_depth=2):
+                if _tg == 'padstack':
+                    blk = _ch
+                    break
+        elif re.match(r'\(padstack\b', _pt_st):
+            blk = _pt_st
+        else:
+            m = re.search(r'\(padstack\b', pad_text)
+            if m:
+                blk = pad_text[m.start():find_matching_paren(pad_text, m.start())]
+    if not blk or not on:
         if base_shape == 'trapezoid' and (abs(base_delta[0]) > 1e-9 or abs(base_delta[1]) > 1e-9):
             return (('', base_size[0], base_size[1], base_delta[0], base_delta[1], 0.0, 0.0),), []
         return (), []
-    blk = pad_text[m.start():find_matching_paren(pad_text, m.start())]
-    mm = re.search(r'\(mode\s+(\w+)\)', blk)
-    mode = mm.group(1) if mm else 'normal'
+    mode = 'normal'
     per = {}
     per_blocks = {}
-    for lm in re.finditer(r'\(layer\s+"([^"]+)"', blk):
-        lb = blk[lm.start():find_matching_paren(blk, lm.start())]
-        shm = re.search(r'\(shape\s+(\w+)\)', lb)
-        sm = re.search(r'\(size\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), lb)
-        dm = RECT_DELTA_RE.search(lb)
-        om = re.search(r'\(offset\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), lb)
-        lname = lm.group(1)
-        per[lname] = (
-            shm.group(1) if shm else base_shape,
-            (float(sm.group(1)), float(sm.group(2))) if sm else base_size,
-            (float(dm.group(1)), float(dm.group(2))) if dm else (0.0, 0.0),
-            (float(om.group(1)), float(om.group(2))) if om else (0.0, 0.0),
-        )
-        per_blocks[lname] = lb
+    for _tg, _ch in _iter_direct_sexpr_children(blk, target_depth=2):
+        _ch_n = _normalize_sexpr_delims(_ch)
+        if _tg == 'mode':
+            mm = re.match(r'\(mode\s+(\w+)\)', _ch_n.strip())
+            if mm:
+                mode = mm.group(1)
+        elif _tg == 'layer':
+            lm = re.match(r'\(layer\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))', _ch_n.strip())
+            if not lm:
+                continue
+            lname = _unescape_kicad_string(lm.group(1)) if lm.group(1) is not None else lm.group(2)
+            l_sh = None
+            l_sz = None
+            l_dm = None
+            l_off = None
+            for _ltg, _lch in _iter_direct_sexpr_children(_ch_n, target_depth=2):
+                _lc = _lch.strip()
+                if _ltg == 'shape':
+                    shm = re.match(r'\(shape\s+(\w+)\)', _lc)
+                    if shm:
+                        l_sh = shm.group(1)
+                elif _ltg == 'size':
+                    sm = re.match(r'\(size\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), _lc)
+                    if sm:
+                        l_sz = (float(sm.group(1)), float(sm.group(2)))
+                elif _ltg == 'rect_delta':
+                    dm = RECT_DELTA_RE.match(_lc)
+                    if dm:
+                        l_dm = (float(dm.group(1)), float(dm.group(2)))
+                elif _ltg == 'offset':
+                    om = re.match(r'\(offset\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), _lc)
+                    if om:
+                        l_off = (float(om.group(1)), float(om.group(2)))
+            per[lname] = (
+                l_sh if l_sh is not None else base_shape,
+                l_sz if l_sz is not None else base_size,
+                l_dm if l_dm is not None else (0.0, 0.0),
+                l_off if l_off is not None else (0.0, 0.0),
+            )
+            per_blocks[lname] = _ch_n
 
     def entry_on(ln):
         if ln == 'F.Cu' or mode not in ('front_inner_back', 'custom'):
@@ -1636,7 +1770,26 @@ def pad_copper_polygons(pad, layer: Optional[str] = None) -> Optional[Sequence[S
     unexpected attribute lookup on analytic/custom pads.
     """
     if type(pad) is Pad:
-        base_polys = pad.polygons
+        _lpm_pcp = getattr(pad, '_layer_polygons', None)
+        if layer is not None and _lpm_pcp and layer in _lpm_pcp:
+            return _lpm_pcp[layer] or None
+        _trap_overrides_layer = False
+        if layer is not None:
+            _lsm_pcp = getattr(pad, '_layer_specs', None)
+            if _lsm_pcp and layer in _lsm_pcp:
+                _lsh_pcp = _lsm_pcp[layer][5]
+                if _lsh_pcp not in ('custom', 'trapezoid'):
+                    return None
+                if _lsh_pcp == 'trapezoid':
+                    _trap_overrides_layer = True
+            if not _trap_overrides_layer and pad.trapezoid_layer_specs:
+                if any(_ts[0] == layer for _ts in pad.trapezoid_layer_specs):
+                    _trap_overrides_layer = True
+        base_polys = None if _trap_overrides_layer else pad.polygons
+        if _lpm_pcp and layer is None:
+            _extra_lp = [ring for plist in _lpm_pcp.values() for ring in (plist or ())]
+            if _extra_lp:
+                base_polys = list(base_polys or ()) + _extra_lp
         if not pad.trapezoid_layer_specs and not pad.trapezoid_polygons:
             return base_polys or None
         trap_polys = None
@@ -1730,6 +1883,7 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
     Returns a list of vertex lists, or None when the pad has no primitives, only
     sub-3-vertex shapes, or any gr_arc / gr_curve primitive -- those curved shapes
     are still left to the conservative bounding-box model rather than approximated."""
+    pad_text = _normalize_sexpr_delims(pad_text)
     pm = re.search(r'\(primitives\b', pad_text)
     if not pm:
         return None
@@ -1738,8 +1892,6 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
     # (gr_arc strokes ARE handled below: linearized into a width band. sofle_pico's
     # rotated LED lens pads are drawn from gr_arc+gr_line strokes; bailing to the
     # bbox modelled ~10x more copper than exists and made phantom PAD-SEGMENT.)
-    if re.search(r'\(gr_curve\b', prim):
-        return None
     rad = math.radians(-pad_abs_rotation_deg)
     cos_r, sin_r = math.cos(rad), math.sin(rad)
 
@@ -1748,16 +1900,18 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
                  global_y + (vx * sin_r + vy * cos_r)) for vx, vy in local_pts]
 
     def _field(block, name, n):
-        m = re.search(r'\(' + name + r'\s+' + r'\s+'.join([r'(-?[\d.]+)'] * n) + r'\)', block)
+        m = re.search(r'\(' + name + r'\s+' + r'\s+'.join(['(' + AT_NUM + ')'] * n) + r'\)', block)
         return tuple(map(float, m.groups())) if m else None
 
     def _width(block):
-        m = re.search(r'\(width\s+(-?[\d.]+)\)', block)
-        return float(m.group(1)) if m else 0.0
+        m = re.search(r'\(width\s+(' + AT_NUM + r')\)', block)
+        return max(0.0, float(m.group(1))) if m else 0.0
 
     polys = []
     # Iterate primitives in order; one polygon per primitive, transformed to global.
-    for pm2 in re.finditer(r'\(gr_(poly|circle|rect|line|arc)\b', prim):
+    # Codex P93-H5: include gr_curve (cubic Bezier) and AT_NUM scientific notation;
+    # never discard already-resolved primitives if another primitive is curved!
+    for pm2 in re.finditer(r'\(gr_(poly|circle|rect|line|arc|curve|bezier)\b', prim):
         kind = pm2.group(1)
         block = prim[pm2.start():find_matching_paren(prim, pm2.start()) - 1]
         local = None
@@ -1767,7 +1921,7 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
             # (thunderscope U11's rounded B0QFN pads). Linearize each arc in
             # place so the polygon follows the real curved outline.
             pts = []
-            for m in re.finditer(r'\(xy\s+(-?[\d.]+)\s+(-?[\d.]+)\)|' + _PTS_ARC_RE, block):
+            for m in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)|' + _PTS_ARC_RE, block):
                 if m.group(1) is not None:
                     pts.append((float(m.group(1)), float(m.group(2))))
                 else:
@@ -1845,15 +1999,13 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
                     [(x0 + rr, y0 + rr), (x1 - rr, y0 + rr), (x1 - rr, y1 - rr),
                      (x0 + rr, y1 - rr)], hw + rr)
         elif kind == 'arc':
-            # 3-point arc stroke: linearize the centerline, offset into a band.
-            # chord_eps: pad-primitive arcs get the same 1um chord tolerance
-            # as primitive circles (run-4 B6) -- the default 16 segments has
-            # millimetre-scale radius-dependent error on large arcs.
-            am = re.search(_PTS_ARC_RE, block)
-            if am:
-                s = (float(am.group(1)), float(am.group(2)))
-                a_mid = (float(am.group(3)), float(am.group(4)))
-                e = (float(am.group(5)), float(am.group(6)))
+            # 3-point arc stroke: resolve start/mid/end independently regardless
+            # of child ordering (e.g. `(gr_arc (width 0.2) (start ...) (mid ...) (end ...))`,
+            # Codex P95-H2), linearize the centerline, offset into a band.
+            s = _field(block, 'start', 2)
+            a_mid = _field(block, 'mid', 2)
+            e = _field(block, 'end', 2)
+            if s and a_mid and e:
                 cpts = [s]
                 for _p1, p2 in _arc_to_segments(s, a_mid, e, chord_eps=0.001):
                     cpts.append(p2)
@@ -1866,6 +2018,26 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
                 if math.hypot(e[0] - s[0], e[1] - s[1]) > 0:
                     # The capsule itself, round caps and all.
                     local = _stroke_band([s, e], hw)
+        elif kind in ('curve', 'bezier'):
+            c_pts = [
+                (float(cm.group(1)), float(cm.group(2)))
+                for cm in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', block)
+            ]
+            if len(c_pts) == 4:
+                (p0x, p0y), (p1x, p1y), (p2x, p2y), (p3x, p3y) = c_pts
+                _n_bez = 24
+                bez_pts = []
+                for _bi in range(_n_bez + 1):
+                    _t = _bi / _n_bez
+                    _u = 1.0 - _t
+                    _bx = (_u * _u * _u * p0x + 3.0 * _u * _u * _t * p1x
+                           + 3.0 * _u * _t * _t * p2x + _t * _t * _t * p3x)
+                    _by = (_u * _u * _u * p0y + 3.0 * _u * _u * _t * p1y
+                           + 3.0 * _u * _t * _t * p2y + _t * _t * _t * p3y)
+                    bez_pts.append((_bx, _by))
+                local = _stroke_band(bez_pts, max(_width(block) / 2.0, 1e-3))
+            elif len(c_pts) >= 2:
+                local = _stroke_band(c_pts, max(_width(block) / 2.0, 1e-3))
         if local:
             polys.append(to_global(local))
 
@@ -1875,7 +2047,7 @@ def _custom_pad_global_polygons(pad_text: str, global_x: float, global_y: float,
     # primitive was in the polygon set, and check_drc graded the real contact
     # clean for the same reason. KiCad's default anchor is a circle; the file
     # writes (options ... (anchor rect)) when it is a rectangle.
-    sm = re.search(r'\(size\s+(-?[\d.]+)\s+(-?[\d.]+)\)', pad_text)
+    sm = re.search(r'\(size\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', pad_text)
     if sm:
         ax, ay = float(sm.group(1)), float(sm.group(2))
         if ax > 0 and ay > 0:
@@ -2208,41 +2380,179 @@ def pad_drill_circles(pad, step: float = 0.0) -> List[Tuple[float, float, float]
             for i in range(n + 1)]
 
 
+def _padstack_copper_specs_by_layer(
+    pad_text: str,
+    base_size: Tuple[float, float],
+    base_shape: str,
+    base_rratio: float,
+    base_offset: Tuple[float, float],
+    pad_layers: Sequence[str],
+    board_copper: Sequence[str],
+) -> Dict[str, Tuple[Tuple[float, float], str, float, Tuple[float, float]]]:
+    """Per-copper-layer `(size_xy, shape, roundrect_rratio, offset_xy)` from a
+    KiCad 9 `(padstack ...)` block (Codex P90-H1 & P90-H3).
+
+    Returns `{}` ONLY when every resolved copper layer matches the base tuple
+    `(base_size, base_shape, base_rratio, base_offset)` -- preserving single-layer
+    or uniform overrides that differ from base."""
+    blk = None
+    stripped = pad_text.lstrip()
+    if re.match(r'\(\s*pad\b', stripped):
+        for _tg, _ch in _iter_direct_sexpr_children(stripped, target_depth=2):
+            if _tg == 'padstack':
+                blk = _ch
+                break
+    elif re.match(r'\(\s*padstack\b', stripped):
+        blk = stripped
+    else:
+        m = re.search(r'\(\s*padstack\b', pad_text)
+        if m:
+            blk = pad_text[m.start():_find_matching_paren_ca(pad_text, m.start())]
+    if not blk:
+        return {}
+    mode = 'normal'
+    per: Dict[str, Tuple[Optional[Tuple[float, float]], Optional[str], Optional[float], Optional[Tuple[float, float]]]] = {}
+    for _tg, _ch in _iter_direct_sexpr_children(blk, target_depth=2):
+        _ch_c = _strip_sexpr_comments(_ch) if '#' in _ch else _ch
+        if _tg == 'mode':
+            mm = re.search(r'\(\s*mode\s+(\w+)', _ch_c)
+            if mm:
+                mode = mm.group(1)
+        elif _tg == 'layer':
+            lm = re.match(r'\(\s*layer\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))', _ch_c)
+            if not lm:
+                continue
+            lname = _unescape_kicad_string(lm.group(1)) if lm.group(1) is not None else lm.group(2)
+            l_sz = None
+            l_sh = None
+            l_rr = None
+            l_off = None
+            for _ltg, _lch in _iter_direct_sexpr_children(_ch, target_depth=2):
+                _lc = _strip_sexpr_comments(_lch) if '#' in _lch else _lch
+                if _ltg == 'size':
+                    sm = re.match(r'\(\s*size\s+(%s)\s+(%s)\s*\)' % (AT_NUM, AT_NUM), _lc.strip())
+                    if sm:
+                        l_sz = (float(sm.group(1)), float(sm.group(2)))
+                elif _ltg == 'shape':
+                    shm = re.match(r'\(\s*shape\s+(\w+)\s*\)', _lc.strip())
+                    if shm:
+                        l_sh = shm.group(1)
+                elif _ltg == 'roundrect_rratio':
+                    rrm = re.match(r'\(\s*roundrect_rratio\s+(%s)\s*\)' % AT_NUM, _lc.strip())
+                    if rrm:
+                        l_rr = float(rrm.group(1))
+                elif _ltg == 'offset':
+                    om = re.match(r'\(\s*offset\s+(%s)\s+(%s)\s*\)' % (AT_NUM, AT_NUM), _lc.strip())
+                    if om:
+                        l_off = (float(om.group(1)), float(om.group(2)))
+            if l_sz is not None or l_sh is not None or l_rr is not None or l_off is not None:
+                per[lname] = (l_sz, l_sh, l_rr, l_off)
+    if mode not in ('front_inner_back', 'custom') or not per:
+        return {}
+    on = [ln for ln in board_copper if '*.Cu' in pad_layers or ln in pad_layers]
+    if not on:
+        return {}
+    base_spec = (base_size, base_shape, float(base_rratio), base_offset)
+    out: Dict[str, Tuple[Tuple[float, float], str, float, Tuple[float, float]]] = {}
+    for ln in on:
+        if mode == 'front_inner_back':
+            ov = None if ln == 'F.Cu' else per.get('B.Cu' if ln == 'B.Cu' else 'Inner')
+        else:
+            ov = per.get(ln)
+        if ov is None:
+            out[ln] = base_spec
+        else:
+            _osz, _osh, _orr, _ooff = ov
+            out[ln] = (
+                _osz if _osz is not None else base_size,
+                _osh if _osh is not None else base_shape,
+                float(_orr) if _orr is not None else float(base_rratio),
+                _ooff if _ooff is not None else base_offset,
+            )
+    if all(v == base_spec for v in out.values()):
+        return {}
+    return out
+
+
+def _padstack_custom_prims_by_layer(
+    pad_text: str,
+    pad_layers: Sequence[str],
+    board_copper: Sequence[str],
+) -> Dict[str, str]:
+    """Per-copper-layer custom `(primitives ...)` S-expr blocks inside a KiCad 9
+    `(padstack ...)` (Codex P91-H6)."""
+    blk = None
+    stripped = (_strip_sexpr_comments(pad_text) if '#' in pad_text else pad_text).lstrip()
+    if re.match(r'\(\s*pad\b', stripped):
+        for _tg, _ch in _iter_direct_sexpr_children(stripped, target_depth=2):
+            if _tg == 'padstack':
+                blk = _ch
+                break
+    elif re.match(r'\(\s*padstack\b', stripped):
+        blk = stripped
+    if not blk or 'primitives' not in blk:
+        return {}
+    mode = 'normal'
+    per_p: Dict[str, str] = {}
+    for _tg, _ch in _iter_direct_sexpr_children(blk, target_depth=2):
+        _ch_c = _strip_sexpr_comments(_ch) if '#' in _ch else _ch
+        if _tg == 'mode':
+            mm = re.search(r'\(\s*mode\s+(\w+)', _ch_c)
+            if mm:
+                mode = mm.group(1)
+        elif _tg == 'layer':
+            lm = re.match(r'\(\s*layer\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))', _ch_c)
+            if not lm:
+                continue
+            lname = _unescape_kicad_string(lm.group(1)) if lm.group(1) is not None else lm.group(2)
+            _l_parts = []
+            _has_prims = False
+            for _ltg, _lch in _iter_direct_sexpr_children(_ch, target_depth=2):
+                if _ltg in ('size', 'options', 'primitives'):
+                    _l_parts.append(_strip_sexpr_comments(_lch) if '#' in _lch else _lch)
+                    if _ltg == 'primitives':
+                        _has_prims = True
+            if _has_prims:
+                per_p[lname] = '(pad "" smd custom ' + ' '.join(_l_parts) + ')'
+    if mode not in ('front_inner_back', 'custom') or not per_p:
+        return {}
+    on = [ln for ln in board_copper if '*.Cu' in pad_layers or ln in pad_layers]
+    out: Dict[str, str] = {}
+    for ln in on:
+        if mode == 'front_inner_back':
+            src = None if ln == 'F.Cu' else per_p.get('B.Cu' if ln == 'B.Cu' else 'Inner')
+        else:
+            src = per_p.get(ln)
+        if src:
+            out[ln] = src
+    return out
+
+
+def _padstack_copper_sizes_by_layer(pad_text: str, base: Tuple[float, float],
+                                    pad_layers: Sequence[str],
+                                    board_copper: Sequence[str]) -> Dict[str, Tuple[float, float]]:
+    """Per-copper-layer pad-frame `(sx, sy)` from a KiCad 9 `(padstack ...)` block
+    (Codex P89-H2 & P90-H1). Returns `{}` ONLY when every layer's size equals `base`."""
+    specs = _padstack_copper_specs_by_layer(
+        pad_text, base, '', 0.0, (0.0, 0.0), pad_layers, board_copper
+    )
+    if not specs:
+        return {}
+    out = {ln: sp[0] for ln, sp in specs.items()}
+    if all(sz == base for sz in out.values()):
+        return {}
+    return out
+
+
 def _padstack_copper_size(pad_text: str, base: Tuple[float, float],
                           pad_layers: Sequence[str],
                           board_copper: Sequence[str]) -> Tuple[float, float]:
     """A pad's size (pad frame) as the per-axis MAX over the copper layers it
-    is on, each read from its KiCad 9 `(padstack ...)` entry.
-
-    The base `(size ...)` is the F.Cu geometry. `front_inner_back` adds an
-    `"Inner"` and a `"B.Cu"` entry; `custom` one entry per named layer; a
-    layer with no entry keeps the base. Only the pad's own copper layers
-    within the board's copper count -- a padstack entry for a layer the pad is
-    not on describes no copper. `build_pcb_data_from_board` takes the same
-    max over `PAD.GetSize(layer)` for the same layers."""
-    m = re.search(r'\(padstack\b', pad_text)
-    if not m:
+    is on, each read from its KiCad 9 `(padstack ...)` entry."""
+    by_layer = _padstack_copper_sizes_by_layer(pad_text, base, pad_layers, board_copper)
+    if not by_layer:
         return base
-    blk = pad_text[m.start():find_matching_paren(pad_text, m.start())]
-    mm = re.search(r'\(mode\s+(\w+)\)', blk)
-    mode = mm.group(1) if mm else 'normal'
-    per = {}
-    for lm in re.finditer(r'\(layer\s+"([^"]+)"', blk):
-        lb = blk[lm.start():find_matching_paren(blk, lm.start())]
-        sm = re.search(r'\(size\s+(%s)\s+(%s)\)' % (AT_NUM, AT_NUM), lb)
-        if sm:
-            per[lm.group(1)] = (float(sm.group(1)), float(sm.group(2)))
-    on = [ln for ln in board_copper if '*.Cu' in pad_layers or ln in pad_layers]
-    if not on:
-        return base
-
-    def size_on(ln):
-        if ln == 'F.Cu' or mode not in ('front_inner_back', 'custom'):
-            return base
-        if mode == 'front_inner_back':
-            return per.get('B.Cu' if ln == 'B.Cu' else 'Inner', base)
-        return per.get(ln, base)
-    got = [size_on(ln) for ln in on]
+    got = list(by_layer.values())
     return max(s[0] for s in got), max(s[1] for s in got)
 
 
@@ -2342,32 +2652,48 @@ AT_NODE_RE = re.compile(r'\(\s*at\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')'
 RECT_DELTA_RE = re.compile(r'\(\s*rect_delta\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\s*\)')
 
 
+_PAREN_QUOTE_HASH = re.compile(r'[()"#]')
+
+
 def _footprint_at_start(fp_text: str) -> int:
     """Index of the footprint's OWN `(at` -- its direct child -- or -1.
 
-    String-aware (a `(descr "(at 9 9)")` is not markup) and depth-scoped (a
-    property's or pad's `(at ...)` is not the footprint's, whatever order the
-    file lists them in).
+    Comment-aware, string-aware, and depth-scoped (Codex P89-H4): `# (at 99 99)`,
+    `# (`, `# )`, `(descr "(at 9 9)")`, and nested pad/property `(at ...)` are
+    never mistaken for the footprint's own `(at ...)`.
     """
     depth = 0
     i = 0
-    search = _PAREN_OR_QUOTE.search
+    n = len(fp_text)
+    search = _PAREN_QUOTE_HASH.search
     find_quote = fp_text.find
-    while True:
+    while i < n:
         m = search(fp_text, i)
         if m is None:
             return -1
         j = m.start()
         c = fp_text[j]
-        if c == '(':
+        if c == '#':
+            _jj = j + 1
+            while _jj < n and fp_text[_jj] not in '\r\n':
+                _jj += 1
+            if _jj >= n:
+                return -1
+            i = _jj + 1
+        elif c == '(':
             depth += 1
             if depth == 2:
                 # `( at ...)` is the same node to KiCad's reader.
                 k = j + 1
                 while fp_text[k:k + 1] in (' ', '\t', '\n', '\r'):
                     k += 1
+                while k < n and fp_text[k] == '#':
+                    while k < n and fp_text[k] not in '\r\n':
+                        k += 1
+                    while k < n and fp_text[k] in (' ', '\t', '\n', '\r'):
+                        k += 1
                 if (fp_text.startswith('at', k)
-                        and fp_text[k + 2:k + 3] in (' ', '\t', '\n', '\r')):
+                        and fp_text[k + 2:k + 3] in (' ', '\t', '\n', '\r', '#')):
                     return j
             i = j + 1
         elif c == ')':
@@ -2387,10 +2713,40 @@ def _footprint_at_start(fp_text: str) -> int:
                 i = k + 1
                 if (k - 1 - b) % 2 == 0:
                     break
+    return -1
+
+
+class _CommentAwareAtMatch:
+    """Match-compatible span for a commented `(at # ...\n x y [rot])` node
+    (Codex P90-H9) so `footprint_pose` and `footprint_at_match` share one parser."""
+    __slots__ = ('_start', '_end', '_m', '_raw')
+
+    def __init__(self, start: int, end: int, m, raw: str):
+        self._start = start
+        self._end = end
+        self._m = m
+        self._raw = raw
+
+    def start(self, group: int = 0) -> int:
+        return self._start
+
+    def end(self, group: int = 0) -> int:
+        return self._end
+
+    def span(self, group: int = 0) -> Tuple[int, int]:
+        return (self._start, self._end)
+
+    def group(self, idx: int = 0):
+        if idx == 0:
+            return self._raw
+        return self._m.group(idx)
+
+    def groups(self, default=None):
+        return self._m.groups(default)
 
 
 def footprint_at_match(fp_text: str):
-    """The footprint's OWN `(at ...)` as a re.Match, or None.
+    """The footprint's OWN `(at ...)` as a re.Match-compatible object, or None.
 
     Groups 1..3 are x, y and the optional angle; `.start()`/`.end()` are the
     node's span inside `fp_text`, which is what a writer needs to rewrite it.
@@ -2404,7 +2760,22 @@ def footprint_at_match(fp_text: str):
     -- or the footprint was dropped with its pads.
     """
     j = _footprint_at_start(fp_text)
-    return None if j < 0 else AT_NODE_RE.match(fp_text, j)
+    if j < 0:
+        return None
+    m = AT_NODE_RE.match(fp_text, j)
+    if m is not None:
+        return m
+    _at_end = _find_matching_paren_ca(fp_text, j)
+    if _at_end <= j:
+        return None
+    _raw = fp_text[j:_at_end]
+    if '#' not in _raw:
+        return None
+    _clean = _strip_sexpr_comments(_raw).strip()
+    _cm = AT_NODE_RE.match(_clean)
+    if _cm is None or _cm.end() != len(_clean):
+        return None
+    return _CommentAwareAtMatch(j, _at_end, _cm, _raw)
 
 
 try:
@@ -2535,28 +2906,36 @@ def extract_layers(content: str) -> BoardInfo:
 
 def _layer_table(content: str) -> Tuple[Dict[int, str], List[str]]:
     """The board's (layers ...) table: {id: name}, and its copper layer names
-    in table order."""
+    in table order (structural comment/whitespace-aware scan; Codex P94-H2)."""
     layers = {}
     copper_layers = []
 
-    # Find the layers section. Capture lazily up to the block's closing paren on
-    # its own line, rather than requiring a run of paren-free (...) entries: layer
-    # user-names can contain parentheses (e.g. "In1(GND).Cu", "plate (unused)"),
-    # which truncated the old regex and made such boards parse as 0 copper layers.
-    layers_match = re.search(r'\(layers\b(.*?)\n[ \t]*\)', content, re.DOTALL)
-    if layers_match:
-        layers_text = layers_match.group(1)
-        # Parse individual layer entries: (0 "F.Cu" signal)
-        layer_pattern = r'\((\d+)\s+"([^"]+)"\s+(\w+)'
-        for m in re.finditer(layer_pattern, layers_text):
-            layer_id = int(m.group(1))
-            layer_name = m.group(2)
-            layer_type = m.group(3)
+    layers_blk = None
+    _c_norm = _normalize_sexpr_delims(content)
+    for _tg, _ch in _iter_direct_sexpr_children(_c_norm, target_depth=2):
+        if _tg == 'layers':
+            layers_blk = _ch
+            break
+    if layers_blk is None:
+        # Fallback for standalone `(layers ...)` snippets without `(kicad_pcb ...)` wrapper
+        for _tg, _ch in _iter_direct_sexpr_children(_c_norm, target_depth=1):
+            if _tg == 'layers':
+                layers_blk = _ch
+                break
+    if layers_blk is not None:
+        for _etag, _ech in _iter_direct_sexpr_children(layers_blk, target_depth=2):
+            _toks = [_t for _t in _SEXPR_TOKEN_RE.findall(_ech) if not _t.startswith('#')]
+            # Token stream: ['(', '<id>', '"<name>"', '<type>', ..., ')']
+            if len(_toks) < 5 or _toks[0] != '(' or not _toks[1].isdigit():
+                continue
+            layer_id = int(_toks[1])
+            _raw_nm = _toks[2]
+            if len(_raw_nm) >= 2 and _raw_nm[0] == '"' and _raw_nm[-1] == '"':
+                layer_name = _unescape_kicad_string(_raw_nm[1:-1])
+            else:
+                layer_name = _raw_nm
+            layer_type = _toks[3].strip('"')
             layers[layer_id] = layer_name
-            # Any copper layer counts, whatever its declared use. KiCad types
-            # plane layers 'power' (and sometimes 'mixed'/'jumper'); restricting
-            # to 'signal' dropped real layers, making a 4-layer board look
-            # 2-layer (issue #76).
             if '.Cu' in layer_name and layer_type in ('signal', 'power', 'mixed', 'jumper'):
                 copper_layers.append(layer_name)
     return layers, copper_layers
@@ -2876,15 +3255,15 @@ def _curve_pattern(token: str) -> str:
     (footprint-embedded). One template so the board- and footprint-level scans
     cannot describe the same primitive differently."""
     return (r'\(' + token + r'\s+\(pts\s+'
-            r'\(xy\s+([\d.-]+)\s+([\d.-]+)\)\s*\(xy\s+([\d.-]+)\s+([\d.-]+)\)\s*'
-            r'\(xy\s+([\d.-]+)\s+([\d.-]+)\)\s*\(xy\s+([\d.-]+)\s+([\d.-]+)\)\s*\)'
+            r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)\s*\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)\s*'
+            r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)\s*\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)\s*\)'
             + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)')
 
 
 _GR_CURVE_PATTERN = _curve_pattern('gr_curve')
 _FP_CURVE_PATTERN = _curve_pattern('fp_curve')
-_GR_CIRCLE_PATTERN = (r'\(gr_circle\s+\(center\s+([\d.-]+)\s+([\d.-]+)\)\s+'
-                      r'\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP
+_GR_CIRCLE_PATTERN = (r'\(gr_circle\s+\(center\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)\s+'
+                      r'\(end\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)' + _GR_ELEMENT_GAP
                       + r'\(layer\s+"Edge\.Cuts"\)')
 
 
@@ -2912,15 +3291,16 @@ def _memo_for(content: str) -> Optional[dict]:
 
 
 def _block_end(content: str, start: int) -> int:
-    """`find_matching_paren(content, start)`, answered once per parse for the
-    parse's own texts: every footprint-block scan opens the same blocks."""
+    """`_find_matching_paren_ca(content, start)`, answered once per parse for the
+    parse's own texts: every footprint-block scan opens the same blocks
+    (comment- and string-aware; Codex P88-H5)."""
     memo = _memo_for(content)
     if memo is None:
-        return find_matching_paren(content, start)
+        return _find_matching_paren_ca(content, start)
     key = (id(content), start)
     end = memo['ends'].get(key)
     if end is None:
-        end = memo['ends'][key] = find_matching_paren(content, start)
+        end = memo['ends'][key] = _find_matching_paren_ca(content, start)
     return end
 
 
@@ -3020,10 +3400,9 @@ def _footprint_blocks_by_key_uncached(content: str):
     draws the outline. Sharing the disambiguator is what keeps the two in step.
     """
     spans, raws = [], []
-    for m in re.finditer(r'\(footprint\s+"', content):
-        end = _block_end(content, m.start())
-        spans.append((m.start(), end))
-        raws.append(footprint_raw_reference(content[m.start():end]))
+    for start, end, _text, raw, _key in iter_footprint_blocks(content):
+        spans.append((start, end))
+        raws.append(raw)
     return [(a, b, k) for (a, b), k in
             zip(spans, disambiguate_references(raws))]
 
@@ -3126,27 +3505,87 @@ def footprint_pose(fp_text: str):
         # KiCad's own reader leaves a footprint with no `(at ...)` at its
         # default pose, the origin; taking a child's instead was the bug.
         return (0.0, 0.0, 0.0)
-    m = AT_NODE_RE.match(fp_text, j)
+    _at_end = _find_matching_paren_ca(fp_text, j)
+    _at_clean = _strip_sexpr_comments(fp_text[j:_at_end]).strip()
+    m = AT_NODE_RE.match(_at_clean)
     if m is None:
         return None
     return (float(m.group(1)), float(m.group(2)),
             float(m.group(3)) if m.group(3) else 0.0)
 
 
-_FP_PAD_RE = re.compile(r'\(pad\s+("(?:[^"\\]|\\.)*"|\S+)\s+(\w+)')
+_FP_PAD_RE = re.compile(r'\(\s*pad\s+("(?:[^"\\]|\\.)*"|\S+)\s+(\w+)')
 
 #: A pad's number, type and shape, in both spellings KiCad reads (#1290): the
 #: quoted `(pad "1" smd rect` and the older unquoted `(pad 1 smd rect`, which
 #: pcbnew still loads. Group 1 is a quoted number, group 2 a bare one; a bare
 #: token reads as the same token quoted.
-PAD_HEAD_RE = re.compile(r'\(pad\s+(?:"([^"]*)"|([^\s()"]+))\s+(\w+)\s+(\w+)')
+PAD_HEAD_RE = re.compile(r'\(\s*pad\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))\s+(\w+)\s+(\w+)')
 #: A string node's value, quoted or bare (`(pinfunction "GND")`, `(pinfunction
 #: GND)`): group 1 quoted, group 2 bare.
 _STR_OR_BARE = r'(?:"([^"]*)"|([^\s()"]+))'
 #: A net reference whose NAME is bare -- `(net GND)` or `(net 3 GND)` -- as a
 #: footprint written in the older unquoted spelling has it (#1290). Group 1 is
 #: the name; a lone number, `(net 5)`, is an id and never matches.
-_BARE_NET_REF_RE = re.compile(r'\(net\s+(?:\d+\s+)?(?!\d+\))([^\s()"]+)\)')
+_BARE_NET_REF_RE = re.compile(r'\(\s*net\s+(?:\d+\s+)?(?!\d+\s*\))([^\s()"]+)\s*\)')
+
+
+def _iter_direct_sexpr_children(block: str, target_depth: int = 2):
+    """Yield (tag, full_child_slice) for direct child lists at ``target_depth``
+    inside an S-expression block (depth=2 for a full ``(tag ...)`` block, depth=1
+    for an inner body stripped of its outer parens), completely ignoring quoted
+    strings (Codex P83-H2)."""
+    n = len(block)
+    i = 0
+    depth = 0
+    in_str = False
+    child_start = -1
+    child_tag = ''
+    while i < n:
+        c = block[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '#':
+            while i < n and block[i] not in '\r\n':
+                i += 1
+            continue
+        if c == '(':
+            depth += 1
+            if depth == target_depth:
+                child_start = i
+                p = i + 1
+                # Codex P90-H7: skip BOTH whitespace AND `# ...` comments before child_tag!
+                while p < n:
+                    ch_p = block[p]
+                    if ch_p in ' \t\r\n':
+                        p += 1
+                    elif ch_p == '#':
+                        while p < n and block[p] not in '\r\n':
+                            p += 1
+                    else:
+                        break
+                q = p
+                while q < n and block[q] not in ' \t\r\n()"#':
+                    q += 1
+                child_tag = block[p:q]
+        elif c == ')':
+            if depth == target_depth and child_start >= 0:
+                yield child_tag, block[child_start:i + 1]
+                child_start = -1
+                child_tag = ''
+            if depth > 0:
+                depth -= 1
+        i += 1
 
 
 def pad_net_from_text(pad_text: str, name_to_id) -> Tuple[int, str]:
@@ -3157,22 +3596,32 @@ def pad_net_from_text(pad_text: str, name_to_id) -> Tuple[int, str]:
     pcbnew resolves it on a board with no numeric table; the id is the
     fallback when the table does not know the name. (0, "") when the pad has
     no net."""
-    m = re.search(r'\(net\s+(\d+)\s+"%s"\)' % _ESC_STR, pad_text)
-    if m:
-        return int(m.group(1)), _unescape_kicad_string(m.group(2))
-    m = re.search(r'\(net\s+"%s"\)' % _ESC_STR, pad_text)
-    if m:
-        if name_to_id:
-            return (name_to_id.get(m.group(1), 0),
-                    _unescape_kicad_string(m.group(1)))
-        return 0, ""
-    m = _BARE_NET_REF_RE.search(pad_text)
-    if m:
-        name = m.group(1)
-        if name in (name_to_id or {}):
-            return name_to_id[name], name
-        num = re.match(r'\(net\s+(\d+)\s', m.group(0))
-        return (int(num.group(1)), name) if num else (0, "")
+    # Codex P83-M4: structurally inspect direct depth-2 `(net ...)` children first
+    # so quoted pad properties cannot spoof net membership, while still handling
+    # direct `(net ...)` snippets passed in unit tests.
+    stripped = pad_text.lstrip()
+    if re.match(r'\(\s*pad\b', stripped):
+        candidates = [blk for tag, blk in _iter_direct_sexpr_children(stripped) if tag == 'net']
+    else:
+        candidates = [pad_text]
+    for cand in candidates:
+        m = re.search(r'\(\s*net\s+(\d+)\s+"%s"\s*\)' % _ESC_STR, cand)
+        if m:
+            return int(m.group(1)), _unescape_kicad_string(m.group(2))
+        m = re.search(r'\(\s*net\s+"%s"\s*\)' % _ESC_STR, cand)
+        if m:
+            if name_to_id:
+                _r_pn = m.group(1)
+                _c_pn = _unescape_kicad_string(_r_pn)
+                return (name_to_id[_r_pn] if _r_pn in name_to_id else name_to_id.get(_c_pn, 0), _c_pn)
+            return 0, ""
+        m = _BARE_NET_REF_RE.search(cand)
+        if m:
+            name = m.group(1)
+            if name in (name_to_id or {}):
+                return name_to_id[name], name
+            num = re.match(r'\(\s*net\s+(\d+)\s', m.group(0))
+            return (int(num.group(1)), name) if num else (0, "")
     return 0, ""
 
 
@@ -3279,11 +3728,11 @@ def _footprint_edge_points_by_ref_uncached(
     A footprint appears here only if it contributed at least one point.
     """
     owners: Dict[str, List[Tuple[float, float]]] = {}
-    if '"Edge.Cuts"' not in content:
+    if 'Edge.Cuts' not in content:
         return owners
     for _start, _end, _key in _footprint_blocks_by_key(content):
         fp_text = content[_start:_end]
-        if '"Edge.Cuts"' not in fp_text:
+        if 'Edge.Cuts' not in fp_text:
             continue
         pts: List[Tuple[float, float]] = []
         _pose = footprint_pose(fp_text)
@@ -3291,52 +3740,58 @@ def _footprint_edge_points_by_ref_uncached(
             continue
         fx, fy, frot = _pose
         local: List[Tuple[float, float]] = []
-        for sm in re.finditer(
-                r'\(fp_(line|rect)\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+'
-                r'\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP +
-                r'\(layer\s+"Edge\.Cuts"\)', fp_text, re.DOTALL):
-            x1, y1, x2, y2 = (float(sm.group(i)) for i in range(2, 6))
-            if sm.group(1) == 'rect':
-                # all four corners: under rotation the rect tilts, and the
-                # two derived corners bound it where start/end alone don't
-                local += [(x1, y1), (x2, y2), (x1, y2), (x2, y1)]
-            else:
-                local += [(x1, y1), (x2, y2)]
-        for sm in re.finditer(
-                r'\(fp_arc\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+'
-                r'\(mid\s+([\d.-]+)\s+([\d.-]+)\)\s+'
-                r'\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP +
-                r'\(layer\s+"Edge\.Cuts"\)', fp_text, re.DOTALL):
-            sx, sy, mx, my, ex, ey = (float(sm.group(i)) for i in range(1, 7))
-            for seg in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
-                local += list(seg)
-        # fp_curve: a footprint-embedded bezier edge. Linearize in LOCAL coords
-        # (the control points do not bound the curve) and let the shared
-        # transform below place it -- mirrors the board-level gr_curve scan.
-        for sm in re.finditer(_FP_CURVE_PATTERN, fp_text, re.DOTALL):
-            g = [float(v) for v in sm.groups()]
-            for seg in _bezier_to_segments((g[0], g[1]), (g[2], g[3]),
-                                           (g[4], g[5]), (g[6], g[7])):
-                local += list(seg)
+        for _fk, _fch, _fblk in _iter_fp_edge_cuts_items(fp_text):
+            if _fk in ('fp_line', 'fp_rect'):
+                _s = (_fch.get('start') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        x1, y1, x2, y2 = float(_s[0]), float(_s[1]), float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    if _fk == 'fp_rect':
+                        local += [(x1, y1), (x2, y2), (x1, y2), (x2, y1)]
+                    else:
+                        local += [(x1, y1), (x2, y2)]
+            elif _fk == 'fp_arc':
+                _s = (_fch.get('start') or [None])[0]
+                _m = (_fch.get('mid') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _s and len(_s) >= 2 and _m and len(_m) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        sx, sy = float(_s[0]), float(_s[1])
+                        mx, my = float(_m[0]), float(_m[1])
+                        ex, ey = float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    for seg in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
+                        local += list(seg)
+            elif _fk == 'fp_curve':
+                _cpts = [
+                    (float(cm.group(1)), float(cm.group(2)))
+                    for cm in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', _fblk)
+                ]
+                if len(_cpts) == 4:
+                    for seg in _bezier_to_segments(_cpts[0], _cpts[1], _cpts[2], _cpts[3]):
+                        local += list(seg)
+            elif _fk == 'fp_circle':
+                _c = (_fch.get('center') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _c and len(_c) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        cx, cy, ex, ey = float(_c[0]), float(_c[1]), float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    r = math.hypot(ex - cx, ey - cy)
+                    gcx, gcy = local_to_global(fx, fy, frot, cx, cy)
+                    pts += [(gcx - r, gcy - r), (gcx + r, gcy + r)]
+            elif _fk == 'fp_poly':
+                _pp_idx = _fblk.find('(pts')
+                if _pp_idx >= 0:
+                    for lx, ly in kicad_poly_shape_points(_fblk[_pp_idx:find_matching_paren(_fblk, _pp_idx)]):
+                        local.append((lx, ly))
         for lx, ly in local:
             pts.append(local_to_global(fx, fy, frot, lx, ly))
-        for sm in re.finditer(
-                r'\(fp_circle\s+\(center\s+([\d.-]+)\s+([\d.-]+)\)\s+'
-                r'\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP +
-                r'\(layer\s+"Edge\.Cuts"\)', fp_text, re.DOTALL):
-            cx, cy, ex, ey = (float(sm.group(i)) for i in range(1, 5))
-            r = math.hypot(ex - cx, ey - cy)
-            gcx, gcy = local_to_global(fx, fy, frot, cx, cy)
-            # circle bounds are rotation-invariant about the moved center
-            pts += [(gcx - r, gcy - r), (gcx + r, gcy + r)]
-        for pm in re.finditer(r'\(fp_poly\s*\(pts', fp_text):
-            p_end = find_matching_paren(fp_text, pm.start())
-            poly_text = fp_text[pm.start():p_end]
-            if not re.search(r'\(layer\s+"Edge\.Cuts"\)', poly_text):
-                continue
-            for xm in re.finditer(r'\(xy\s+([\d.-]+)\s+([\d.-]+)\)', poly_text):
-                pts.append(local_to_global(fx, fy, frot,
-                                           float(xm.group(1)), float(xm.group(2))))
         if pts:
             owners.setdefault(_key, []).extend(pts)
     return owners
@@ -3548,47 +4003,109 @@ def classify_outline_owners(owners, board_only_bounds, board_only_outers):
     return out
 
 
+_EC_GR_TAGS = frozenset(('gr_rect', 'gr_line', 'gr_arc', 'gr_circle', 'gr_curve', 'gr_poly'))
+_EC_FP_TAGS = frozenset(('fp_rect', 'fp_line', 'fp_arc', 'fp_circle', 'fp_curve', 'fp_poly'))
+
+
+def _iter_edge_cuts_gr_items(content: str):
+    """Yield structural `(kind, children_dict, raw_block)` for every real board-level
+    `gr_*` graphic on `Edge.Cuts` using quote- and depth-aware child enumeration
+    so quoted strings such as `(gr_text "(gr_rect ...)")` NEVER manufacture phantom
+    cutouts, while accepting any child order, bare/quoted layer tokens, and
+    scientific-notation coordinates (Codex P94-H1, P95-M1, P95-M2)."""
+    _td = 2 if re.match(r'(?:\s|#[^\r\n]*)*\(\s*kicad_pcb\b', content) else 1
+    for _tg, _blk in _iter_direct_sexpr_children(content, target_depth=_td):
+        if _tg not in _EC_GR_TAGS or 'Edge.Cuts' not in _blk:
+            continue
+        _ch, _ = _sexpr_children(_blk)
+        _ly = (_ch.get('layer') or [None])[0]
+        if not (_ly and _ly[0].strip('"') == 'Edge.Cuts'):
+            continue
+        yield _tg, _ch, _blk
+
+
+def _iter_fp_edge_cuts_items(fp_block: str):
+    """Yield structural `(kind, children_dict, raw_block)` for every direct
+    `fp_*` graphic child of a footprint on `Edge.Cuts` (Codex P95-H1)."""
+    _fb = _normalize_sexpr_delims(fp_block)
+    for _tg, _blk in _iter_direct_sexpr_children(_fb, target_depth=2):
+        if _tg not in _EC_FP_TAGS or 'Edge.Cuts' not in _blk:
+            continue
+        _ch, _ = _sexpr_children(_blk)
+        _ly = (_ch.get('layer') or [None])[0]
+        if not (_ly and _ly[0].strip('"') == 'Edge.Cuts'):
+            continue
+        yield _tg, _ch, _blk
+
+
 def extract_board_bounds(content: str) -> Optional[Tuple[float, float, float, float]]:
     """Extract board outline bounds from Edge.Cuts layer."""
+    content = _normalize_sexpr_delims(content)
     content = _mask_pad_primitives(content)  # pad primitives are not board graphics
     min_x = min_y = float('inf')
     max_x = max_y = float('-inf')
     found = False
 
-    # Look for gr_rect on Edge.Cuts (multi-line format)
-    rect_pattern = r'\(gr_rect\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(rect_pattern, content, re.DOTALL):
-        x1, y1, x2, y2 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
-        min_x = min(min_x, x1, x2)
-        min_y = min(min_y, y1, y2)
-        max_x = max(max_x, x1, x2)
-        max_y = max(max_y, y1, y2)
-        found = True
-
-    # Look for gr_line on Edge.Cuts (multi-line format)
-    line_pattern = r'\(gr_line\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(line_pattern, content, re.DOTALL):
-        x1, y1, x2, y2 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
-        min_x = min(min_x, x1, x2)
-        min_y = min(min_y, y1, y2)
-        max_x = max(max_x, x1, x2)
-        max_y = max(max_y, y1, y2)
-        found = True
-
-    # Look for gr_arc on Edge.Cuts (multi-line format)
-    arc_pattern = r'\(gr_arc\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(mid\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(arc_pattern, content, re.DOTALL):
-        sx, sy = float(m.group(1)), float(m.group(2))
-        mx, my = float(m.group(3)), float(m.group(4))
-        ex, ey = float(m.group(5)), float(m.group(6))
-        # Use linearized arc points for accurate bounds
-        for seg in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
-            for px, py in seg:
-                min_x = min(min_x, px)
-                max_x = max(max_x, px)
-                min_y = min(min_y, py)
-                max_y = max(max_y, py)
-        found = True
+    for _kind, _ch, _blk in _iter_edge_cuts_gr_items(content):
+        if _kind in ('gr_rect', 'gr_line'):
+            _s = (_ch.get('start') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                try:
+                    x1, y1, x2, y2 = float(_s[0]), float(_s[1]), float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                min_x = min(min_x, x1, x2)
+                min_y = min(min_y, y1, y2)
+                max_x = max(max_x, x1, x2)
+                max_y = max(max_y, y1, y2)
+                found = True
+        elif _kind == 'gr_arc':
+            _s = (_ch.get('start') or [None])[0]
+            _m = (_ch.get('mid') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _s and len(_s) >= 2 and _m and len(_m) >= 2 and _e and len(_e) >= 2:
+                try:
+                    sx, sy = float(_s[0]), float(_s[1])
+                    mx, my = float(_m[0]), float(_m[1])
+                    ex, ey = float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                for seg in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
+                    for px, py in seg:
+                        min_x = min(min_x, px)
+                        max_x = max(max_x, px)
+                        min_y = min(min_y, py)
+                        max_y = max(max_y, py)
+                found = True
+        elif _kind == 'gr_circle':
+            _c = (_ch.get('center') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _c and len(_c) >= 2 and _e and len(_e) >= 2:
+                try:
+                    cx, cy, ex, ey = float(_c[0]), float(_c[1]), float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                r = math.hypot(ex - cx, ey - cy)
+                if r > 1e-6:
+                    min_x = min(min_x, cx - r)
+                    max_x = max(max_x, cx + r)
+                    min_y = min(min_y, cy - r)
+                    max_y = max(max_y, cy + r)
+                    found = True
+        elif _kind == 'gr_curve':
+            _cpts = [
+                (float(cm.group(1)), float(cm.group(2)))
+                for cm in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', _blk)
+            ]
+            if len(_cpts) == 4:
+                for seg in _bezier_to_segments(_cpts[0], _cpts[1], _cpts[2], _cpts[3]):
+                    for px, py in seg:
+                        min_x = min(min_x, px)
+                        max_x = max(max_x, px)
+                        min_y = min(min_y, py)
+                        max_y = max(max_y, py)
+                found = True
 
     # Look for gr_poly on Edge.Cuts (free-form board outlines), with the
     # points the outline scan reads (arc vertices included)
@@ -3601,33 +4118,7 @@ def extract_board_bounds(content: str) -> Optional[Tuple[float, float, float, fl
         if poly:
             found = True
 
-    # gr_curve on Edge.Cuts (#550): a bezier's own control points do NOT bound
-    # it, so linearize exactly as the contour scan does -- a curved edge
-    # bulging outward otherwise leaves the bbox short by the whole bulge.
-    for m in re.finditer(_GR_CURVE_PATTERN, content, re.DOTALL):
-        g = [float(v) for v in m.groups()]
-        for seg in _bezier_to_segments((g[0], g[1]), (g[2], g[3]),
-                                       (g[4], g[5]), (g[6], g[7])):
-            for px, py in seg:
-                min_x = min(min_x, px)
-                max_x = max(max_x, px)
-                min_y = min(min_y, py)
-                max_y = max(max_y, py)
-        found = True
-
-    # gr_circle on Edge.Cuts (#550): how KiCad writes a ROUND BOARD, and also
-    # round cutouts. Missing it made board_bounds None on a circular board, so
-    # add_board_edge_obstacles returned before stamping any keep-out at all.
-    for m in re.finditer(_GR_CIRCLE_PATTERN, content, re.DOTALL):
-        cx, cy, ex, ey = (float(v) for v in m.groups())
-        r = math.hypot(ex - cx, ey - cy)
-        if r <= 1e-6:  # degenerate: the contour scan drops these too
-            continue
-        min_x = min(min_x, cx - r)
-        max_x = max(max_x, cx + r)
-        min_y = min(min_y, cy - r)
-        max_y = max(max_y, cy + r)
-        found = True
+    # gr_curve & gr_circle already handled structurally in _iter_edge_cuts_gr_items above (Codex P95-M1).
 
     # Footprint-embedded Edge.Cuts (fp_* shapes, transformed to global):
     # boards whose outline lives in a footprint otherwise report no bounds
@@ -3665,63 +4156,69 @@ def _circle_to_segments(cx, cy, r, num_segments: int = 64):
 
 
 def _collect_edge_cuts_segments(content: str) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
-    """Parse all gr_line, gr_arc, and gr_rect segments on Edge.Cuts from file content."""
+    """Parse all gr_line, gr_arc, gr_rect, gr_poly, gr_curve, and gr_circle
+    segments on Edge.Cuts from file content structurally (Codex P94-H1)."""
+    content = _normalize_sexpr_delims(content)
     content = _mask_pad_primitives(content)  # pad primitives are not board graphics
     segments = []
 
-    # gr_line
-    line_pattern = r'\(gr_line\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(line_pattern, content, re.DOTALL):
-        x1, y1, x2, y2 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
-        # Skip degenerate zero-length lines (matches the pcbnew extraction):
-        # zynq_ad9364 has dot-lines on Edge.Cuts that only duplicate vertices.
-        if abs(x2 - x1) < 0.001 and abs(y2 - y1) < 0.001:
-            continue
-        segments.append(((x1, y1), (x2, y2)))
+    for _kind, _ch, _blk in _iter_edge_cuts_gr_items(content):
+        if _kind == 'gr_line':
+            _s = (_ch.get('start') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                try:
+                    x1, y1, x2, y2 = float(_s[0]), float(_s[1]), float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                if abs(x2 - x1) < 0.001 and abs(y2 - y1) < 0.001:
+                    continue
+                segments.append(((x1, y1), (x2, y2)))
+        elif _kind == 'gr_arc':
+            _s = (_ch.get('start') or [None])[0]
+            _m = (_ch.get('mid') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _s and len(_s) >= 2 and _m and len(_m) >= 2 and _e and len(_e) >= 2:
+                try:
+                    sx, sy = float(_s[0]), float(_s[1])
+                    mx, my = float(_m[0]), float(_m[1])
+                    ex, ey = float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                segments.extend(_arc_to_segments((sx, sy), (mx, my), (ex, ey)))
+        elif _kind == 'gr_rect':
+            _s = (_ch.get('start') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                try:
+                    x1, y1, x2, y2 = float(_s[0]), float(_s[1]), float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                segments.append(((x1, y1), (x2, y1)))
+                segments.append(((x2, y1), (x2, y2)))
+                segments.append(((x2, y2), (x1, y2)))
+                segments.append(((x1, y2), (x1, y1)))
+        elif _kind == 'gr_curve':
+            _cpts = [
+                (float(cm.group(1)), float(cm.group(2)))
+                for cm in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', _blk)
+            ]
+            if len(_cpts) == 4:
+                segments.extend(_bezier_to_segments(_cpts[0], _cpts[1], _cpts[2], _cpts[3]))
+        elif _kind == 'gr_circle':
+            _c = (_ch.get('center') or [None])[0]
+            _e = (_ch.get('end') or [None])[0]
+            if _c and len(_c) >= 2 and _e and len(_e) >= 2:
+                try:
+                    cx, cy, ex, ey = float(_c[0]), float(_c[1]), float(_e[0]), float(_e[1])
+                except ValueError:
+                    continue
+                r = math.hypot(ex - cx, ey - cy)
+                if r > 1e-6:
+                    segments.extend(_circle_to_segments(cx, cy, r))
 
-    # gr_arc - approximate as polyline
-    arc_pattern = r'\(gr_arc\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(mid\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(arc_pattern, content, re.DOTALL):
-        sx, sy = float(m.group(1)), float(m.group(2))
-        mx, my = float(m.group(3)), float(m.group(4))
-        ex, ey = float(m.group(5)), float(m.group(6))
-        segments.extend(_arc_to_segments((sx, sy), (mx, my), (ex, ey)))
-
-    # gr_rect - expand to 4 line segments
-    rect_pattern = r'\(gr_rect\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)' + _GR_ELEMENT_GAP + r'\(layer\s+"Edge\.Cuts"\)'
-    for m in re.finditer(rect_pattern, content, re.DOTALL):
-        x1, y1, x2, y2 = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
-        segments.append(((x1, y1), (x2, y1)))
-        segments.append(((x2, y1), (x2, y2)))
-        segments.append(((x2, y2), (x1, y2)))
-        segments.append(((x1, y2), (x1, y1)))
-
-    # gr_poly - closed polygon outline, expand to line segments. The points
-    # are pcbnew's (`kicad_poly_shape_points`: `(arc ..)` vertices too, which
-    # the old xy-only pattern did not match at all), and a ZERO-LENGTH edge is
-    # skipped as the gr_line reader above and the pcbnew builder skip it: a
-    # polygon written with its first point repeated at the end
-    # (Castor_and_Pollux's faceplate) otherwise chained into a 5-vertex ring
-    # here while the GUI saw the plain 4-edge rectangle KiCad's own board
-    # outline is.
     for poly in _edge_cuts_gr_poly_points(content):
         segments.extend(_closed_ring_segments(poly))
-
-    # gr_curve - cubic bezier corner/edge (#304: crkbd's outline corners are
-    # 100 gr_curves; without them the outline never chains closed, the halves'
-    # small slots masquerade as the whole outline, and every track "leaves the
-    # board"). Control points are (pts (xy)x4) in GLOBAL coords.
-    for m in re.finditer(_GR_CURVE_PATTERN, content, re.DOTALL):
-        g = [float(v) for v in m.groups()]
-        segments.extend(_bezier_to_segments((g[0], g[1]), (g[2], g[3]),
-                                            (g[4], g[5]), (g[6], g[7])))
-
-    # gr_circle - a standalone ring (mounting hole / round cutout)
-    for m in re.finditer(_GR_CIRCLE_PATTERN, content, re.DOTALL):
-        cx, cy, ex, ey = (float(v) for v in m.groups())
-        r = math.hypot(ex - cx, ey - cy)
-        if r > 1e-6:
-            segments.extend(_circle_to_segments(cx, cy, r))
 
     # Footprint-embedded Edge.Cuts (#304): reversible split keyboards draw
     # per-LED cutout windows as fp_lines on Edge.Cuts inside the LED
@@ -3755,7 +4252,7 @@ def _collect_footprint_edge_segments_by_ref(content: str):
     out_by_ref = {}
     for _bstart, _bend, _key in _footprint_blocks_by_key(content):
         block = content[_bstart:_bend]
-        if '"Edge.Cuts"' not in block:
+        if 'Edge.Cuts' not in block:
             continue
         out = out_by_ref.setdefault(_key, [])
         _pose = footprint_pose(block)
@@ -3768,52 +4265,67 @@ def _collect_footprint_edge_segments_by_ref(content: str):
         def to_g(x, y):
             return (fx + x * cos_r - y * sin_r, fy + x * sin_r + y * cos_r)
 
-        gap = _GR_ELEMENT_GAP
-        for m in re.finditer(r'\(fp_line\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)'
-                             + gap + r'\(layer\s+"Edge\.Cuts"\)', block, re.DOTALL):
-            a = to_g(float(m.group(1)), float(m.group(2)))
-            b = to_g(float(m.group(3)), float(m.group(4)))
-            if abs(b[0] - a[0]) >= 0.001 or abs(b[1] - a[1]) >= 0.001:
-                out.append((a, b))
-        for m in re.finditer(r'\(fp_rect\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)'
-                             + gap + r'\(layer\s+"Edge\.Cuts"\)', block, re.DOTALL):
-            x1, y1, x2, y2 = (float(v) for v in m.groups())
-            c = [to_g(x1, y1), to_g(x2, y1), to_g(x2, y2), to_g(x1, y2)]
-            out.extend([(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])])
-        for m in re.finditer(r'\(fp_arc\s+\(start\s+([\d.-]+)\s+([\d.-]+)\)\s+\(mid\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)'
-                             + gap + r'\(layer\s+"Edge\.Cuts"\)', block, re.DOTALL):
-            g = [float(v) for v in m.groups()]
-            for p1, p2 in _arc_to_segments((g[0], g[1]), (g[2], g[3]), (g[4], g[5])):
-                out.append((to_g(*p1), to_g(*p2)))
-        for m in re.finditer(r'\(fp_circle\s+\(center\s+([\d.-]+)\s+([\d.-]+)\)\s+\(end\s+([\d.-]+)\s+([\d.-]+)\)'
-                             + gap + r'\(layer\s+"Edge\.Cuts"\)', block, re.DOTALL):
-            cx, cy, ex, ey = (float(v) for v in m.groups())
-            r = math.hypot(ex - cx, ey - cy)
-            if r > 1e-6:
-                for p1, p2 in _circle_to_segments(cx, cy, r):
-                    out.append((to_g(*p1), to_g(*p2)))
-        # fp_curve: without it a footprint-embedded curved edge never reaches
-        # the chainer, so the outline cannot close and the true extent is
-        # invisible to BOTH scans (the board-level twin of #550).
-        for m in re.finditer(_FP_CURVE_PATTERN, block, re.DOTALL):
-            g = [float(v) for v in m.groups()]
-            for p1, p2 in _bezier_to_segments((g[0], g[1]), (g[2], g[3]),
-                                              (g[4], g[5]), (g[6], g[7])):
-                out.append((to_g(*p1), to_g(*p2)))
-        # fp_poly: a closed polygon outline drawn inside a footprint. The bbox
-        # scan already read it, so bounds looked right while board_outlines came
-        # back EMPTY -- the keep-out then degrades to the bounding box and any
-        # concave region outside the polygon goes unblocked.
-        for pm in re.finditer(r'\(fp_poly\s*\(pts', block):
-            p_end = find_matching_paren(block, pm.start())
-            poly_text = block[pm.start():p_end]
-            if not re.search(r'\(layer\s+"Edge\.Cuts"\)', poly_text):
-                continue
-            # pcbnew's points (arcs included), then the footprint transform,
-            # and no zero-length edge -- the gr_poly rule above.
-            pts = [to_g(x, y) for x, y in kicad_poly_shape_points(
-                poly_text[:find_matching_paren(poly_text, poly_text.find('(pts'))])]
-            out.extend(_closed_ring_segments(pts))
+        for _fk, _fch, _fblk in _iter_fp_edge_cuts_items(block):
+            if _fk == 'fp_line':
+                _s = (_fch.get('start') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        a = to_g(float(_s[0]), float(_s[1]))
+                        b = to_g(float(_e[0]), float(_e[1]))
+                    except ValueError:
+                        continue
+                    if abs(b[0] - a[0]) >= 0.001 or abs(b[1] - a[1]) >= 0.001:
+                        out.append((a, b))
+            elif _fk == 'fp_rect':
+                _s = (_fch.get('start') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _s and len(_s) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        x1, y1, x2, y2 = float(_s[0]), float(_s[1]), float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    c = [to_g(x1, y1), to_g(x2, y1), to_g(x2, y2), to_g(x1, y2)]
+                    out.extend([(c[0], c[1]), (c[1], c[2]), (c[2], c[3]), (c[3], c[0])])
+            elif _fk == 'fp_arc':
+                _s = (_fch.get('start') or [None])[0]
+                _m = (_fch.get('mid') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _s and len(_s) >= 2 and _m and len(_m) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        sx, sy = float(_s[0]), float(_s[1])
+                        mx, my = float(_m[0]), float(_m[1])
+                        ex, ey = float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    for p1, p2 in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
+                        out.append((to_g(*p1), to_g(*p2)))
+            elif _fk == 'fp_circle':
+                _c = (_fch.get('center') or [None])[0]
+                _e = (_fch.get('end') or [None])[0]
+                if _c and len(_c) >= 2 and _e and len(_e) >= 2:
+                    try:
+                        cx, cy, ex, ey = float(_c[0]), float(_c[1]), float(_e[0]), float(_e[1])
+                    except ValueError:
+                        continue
+                    r = math.hypot(ex - cx, ey - cy)
+                    if r > 1e-6:
+                        for p1, p2 in _circle_to_segments(cx, cy, r):
+                            out.append((to_g(*p1), to_g(*p2)))
+            elif _fk == 'fp_curve':
+                _cpts = [
+                    (float(cm.group(1)), float(cm.group(2)))
+                    for cm in re.finditer(r'\(xy\s+(' + AT_NUM + r')\s+(' + AT_NUM + r')\)', _fblk)
+                ]
+                if len(_cpts) == 4:
+                    for p1, p2 in _bezier_to_segments(_cpts[0], _cpts[1], _cpts[2], _cpts[3]):
+                        out.append((to_g(*p1), to_g(*p2)))
+            elif _fk == 'fp_poly':
+                _pp_idx = _fblk.find('(pts')
+                if _pp_idx >= 0:
+                    pts = [to_g(x, y) for x, y in kicad_poly_shape_points(
+                        _fblk[_pp_idx:find_matching_paren(_fblk, _pp_idx)])]
+                    out.extend(_closed_ring_segments(pts))
     return {r: segs for r, segs in out_by_ref.items() if segs}
 
 
@@ -3829,18 +4341,16 @@ def _closed_ring_segments(pts):
 
 
 def _edge_cuts_gr_poly_points(content: str) -> List[List[Tuple[float, float]]]:
-    """The points of every board-level gr_poly on Edge.Cuts, as pcbnew holds
-    them (`kicad_poly_shape_points`). `content` is already pad-masked."""
+    """The points of every real board-level gr_poly on Edge.Cuts, using the
+    shared structural scanner (Codex P95-M1, P95-M2). `content` is already pad-masked."""
     polys = []
-    for m in re.finditer(r'\(gr_poly(?=[\s(])', content):
-        end = find_matching_paren(content, m.start())
-        blk = content[m.start():end]
-        if not re.search(r'\(layer\s+"Edge\.Cuts"\)', blk):
+    for _kind, _ch, _blk in _iter_edge_cuts_gr_items(content):
+        if _kind != 'gr_poly':
             continue
-        p = blk.find('(pts')
+        p = _blk.find('(pts')
         if p < 0:
             continue
-        pts = kicad_poly_shape_points(blk[p:find_matching_paren(blk, p)])
+        pts = kicad_poly_shape_points(_blk[p:find_matching_paren(_blk, p)])
         if pts:
             polys.append(pts)
     return polys
@@ -4430,58 +4940,60 @@ def extract_nets(content: str, kicad_version: int = 0) -> Tuple[Dict[int, Net], 
     nets = {}
     name_to_id: Dict[str, int] = {}
 
-    if not has_numeric_net_table(content):
-        # No numeric table: KiCad 10 name nets.
-        # Discover all net names from their usage in pads, segments, vias, and zones.
-        # Match (net "name") anywhere in the file — deduplicate to build the net list.
-        # `(?:[^"\\]|\\.)*` -- not `[^"]*`, which ENDS at the first escaped
-        # quote, so the whole `(net ...)` failed to match and the net never
-        # entered the table. A net name may legally carry a backslash
-        # (neo6502's `/GPIO22\\I2C1_SDA`) or a quote; both spellings must
-        # round-trip through the same raw key every lookup site uses.
-        net_pattern = r'\(net\s+"%s"\)' % _ESC_STR
-        # (net "") is the canonical NO-NET (net 0), not a real net: pcbnew maps
-        # it to net code 0, so synthesizing an id for it split no-net copper
-        # onto a phantom net (comexpress7's two dangling F.Cu segments).
+    # Codex P88-H4 & P89-M1: strip `#` comments and scan structural `(net ...)`
+    # nodes ONCE with a strict left-to-right quote-consuming scanner so quoted
+    # payloads (even a real net named `"N(net 77 PHANTOM)"`) are NEVER re-scanned!
+    clean = _strip_sexpr_comments(content)
+    _unclosed_q = _has_unclosed_quote(clean)
+    _qtok = r'"(?:[^"\\\r\n]|\\.)*"' if _unclosed_q else r'"(?:[^"\\]|\\.)*"'
+
+    if not has_numeric_net_table(clean):
         name_to_id[""] = 0
         synthetic_id = 1
-        for m in re.finditer(net_pattern, content):
-            net_name = m.group(1)
-            if net_name in name_to_id:
-                continue  # Already seen
-            nets[synthetic_id] = Net(net_id=synthetic_id,
-                                     name=_unescape_kicad_string(net_name))
-            name_to_id[net_name] = synthetic_id
-            synthetic_id += 1
-        # #1290: a footprint written in the older unquoted spelling names its
-        # pad's net bare -- `(net GND)` or `(net 3 GND)` -- and pcbnew reads
-        # it as that name. A second pass, so a file with no bare names keeps
-        # exactly the ids above.
-        for m in re.finditer(_BARE_NET_REF_RE, content):
-            net_name = m.group(1)
+        _name_scan = re.compile(
+            r'%s|\(\s*net\s+(?:"%s"|(?:\d+\s+)?(?!\d+\s*\))([^\s()"]+))\s*\)'
+            % (_qtok, _ESC_STR)
+        )
+        _bare_seen: List[str] = []
+        for m in _name_scan.finditer(clean):
+            qn, bn = m.group(1), m.group(2)
+            if qn is not None:
+                if qn in name_to_id:
+                    continue
+                nets[synthetic_id] = Net(net_id=synthetic_id,
+                                         name=_unescape_kicad_string(qn))
+                name_to_id[qn] = synthetic_id
+                synthetic_id += 1
+            elif bn is not None:
+                _bare_seen.append(bn)
+        for net_name in _bare_seen:
             if net_name in name_to_id:
                 continue
             nets[synthetic_id] = Net(net_id=synthetic_id, name=net_name)
             name_to_id[net_name] = synthetic_id
             synthetic_id += 1
     else:
-        # Numeric table (KiCad 9, whatever the stamp says): (net <id> "name")
-        net_pattern = r'\(net\s+(\d+)\s+"%s"\)' % _ESC_STR
-        for m in re.finditer(net_pattern, content):
-            net_id = int(m.group(1))
-            net_name = m.group(2)
-            # Display name unescaped (pcbnew parity); raw name keeps resolving
-            # in-file references.
-            nets[net_id] = Net(net_id=net_id, name=_unescape_kicad_string(net_name))
-            name_to_id[net_name] = net_id
-        # #1290: `(net N NAME)` with the name bare, as the older spelling
-        # writes it. Never overrides an id the quoted pass above declared.
-        for m in re.finditer(r'\(net\s+(\d+)\s+([^\s()"]+)\)', content):
-            net_id = int(m.group(1))
-            if net_id in nets or m.group(2) in name_to_id:
+        _num_scan = re.compile(
+            r'%s|\(\s*net\s+(\d+)\s+(?:"%s"|([^\s()"]+))\s*\)'
+            % (_qtok, _ESC_STR)
+        )
+        _bare_num_seen: List[Tuple[int, str]] = []
+        for m in _num_scan.finditer(clean):
+            id_s = m.group(1)
+            if id_s is None:
                 continue
-            nets[net_id] = Net(net_id=net_id, name=m.group(2))
-            name_to_id[m.group(2)] = net_id
+            net_id = int(id_s)
+            qn, bn = m.group(2), m.group(3)
+            if qn is not None:
+                nets[net_id] = Net(net_id=net_id, name=_unescape_kicad_string(qn))
+                name_to_id[qn] = net_id
+            elif bn is not None:
+                _bare_num_seen.append((net_id, bn))
+        for net_id, bn in _bare_num_seen:
+            if net_id in nets or bn in name_to_id:
+                continue
+            nets[net_id] = Net(net_id=net_id, name=bn)
+            name_to_id[bn] = net_id
 
     return nets, name_to_id
 
@@ -4550,7 +5062,7 @@ def _parse_ref_label(fp_text: str, ref_start: int,
 #: note in `footprint_raw_reference`).
 _FP_REF_RE = re.compile(r'\(property\s+"Reference"\s+"([^"]+)"')
 _FP_REF_LEGACY_RE = re.compile(r'\(fp_text\s+reference\s+"([^"]+)"')
-_FP_START_RE = re.compile(r'\(footprint\s+"')
+_FP_START_RE = re.compile(r'\(\s*footprint\s+"')
 
 #: Separator between a duplicated reference and its file-order ordinal (#726).
 #: `~` is NOT an fnmatch metacharacter (those are `*?[]`), so `--lock 'TP4*'`
@@ -4597,7 +5109,48 @@ def footprint_head_flags(fp_text: str) -> set:
     """The bare keywords right after a footprint's name. KiCad 6 writes its
     flags there -- ``(footprint "X" locked placed (layer ...`` -- where KiCad
     7+ writes ``(locked yes)`` children; pcbnew reads both."""
-    m = _FP_HEAD_RE.match(fp_text)
+    # Codex P90-M5: scan the COMPLETE structural header up to the first child `(`
+    # (comment- and string-aware, no fixed 512-char truncation).
+    n = len(fp_text)
+    i = 0
+    depth = 0
+    in_str = False
+    end = n
+    while i < n:
+        c = fp_text[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '#':
+            while i < n and fp_text[i] not in '\r\n':
+                i += 1
+            if i >= n:
+                break
+            i += 1
+            continue
+        if c == '(':
+            depth += 1
+            if depth == 2:
+                end = i
+                break
+        elif c == ')':
+            if depth <= 1:
+                end = i
+                break
+            depth -= 1
+        i += 1
+    _head_raw = fp_text[:end]
+    _head_src = _strip_sexpr_comments(_head_raw) if '#' in _head_raw else _head_raw
+    m = _FP_HEAD_RE.match(_head_src)
     return set(m.group(1).split()) if m else set()
 
 
@@ -4617,25 +5170,35 @@ def strip_bare_shape_locks(content: str) -> str:
 
 def footprint_uuid(fp_text: str) -> str:
     """The footprint's OWN uuid -- or its KiCad 6 (tstamp ...) as pcbnew
-    converts it -- or '' when it has none."""
-    return uuid_or_tstamp(fp_text[:_footprint_header_end(fp_text)])
+    converts it -- or '' when it has none (structural direct-child scan; P89-H4)."""
+    _ts_fallback = ''
+    for _tag, _child in _iter_direct_sexpr_children(fp_text, target_depth=2):
+        if _tag == 'uuid':
+            _u = uuid_or_tstamp(_strip_sexpr_comments(_child))
+            if _u:
+                return _u
+        elif _tag == 'tstamp' and not _ts_fallback:
+            _ts_fallback = uuid_or_tstamp(_strip_sexpr_comments(_child))
+    return _ts_fallback
 
 
 def footprint_raw_reference(fp_text: str) -> str:
-    """The reference this block claims, BEFORE duplicate disambiguation.
-
-    KiCad 8+ uses ``(property "Reference" "R1")``; KiCad 6/7 use
-    ``(fp_text reference "R1" ...)``. Without the fallback every 6/7 footprint
-    got reference "?" and collapsed onto one dict key, so a whole board parsed
-    as a single footprint (issue #78).
-
-    A reference-LESS footprint (a locked NPTH drill dot; thunderscope has 86)
-    is keyed by its uuid instead, because a shared '' / '?' key would collapse
-    them all onto one entry and lose the rest's pads.
-    """
-    m = _FP_REF_RE.search(fp_text) or _FP_REF_LEGACY_RE.search(fp_text)
-    if m:
-        return m.group(1)
+    """The reference this block claims, BEFORE duplicate disambiguation
+    (structural direct-child scan ignoring comments and quoted text; P89-H4)."""
+    _legacy = ''
+    for _tag, _child in _iter_direct_sexpr_children(fp_text, target_depth=2):
+        if _tag == 'property':
+            _cl = _strip_sexpr_comments(_child)
+            m = _FP_REF_RE.match(_cl)
+            if m:
+                return m.group(1)
+        elif _tag == 'fp_text' and not _legacy:
+            _cl = _strip_sexpr_comments(_child)
+            m = _FP_REF_LEGACY_RE.match(_cl)
+            if m:
+                _legacy = m.group(1)
+    if _legacy:
+        return _legacy
     uid = footprint_uuid(fp_text)
     return "#" + uid if uid else "?"
 
@@ -4709,7 +5272,12 @@ def iter_footprint_blocks(content: str):
     spans = []
     raw = []
     reach = -1
-    for m in _FP_START_RE.finditer(content):
+    # Codex P88-H5: strict left-to-right comment- and string-aware footprint discovery
+    # supporting `( footprint "` while ignoring `# (footprint ...)` and quoted strings.
+    _fp_rx = _FP_SCAN_SL_RE if _has_unclosed_quote(content) else _FP_SCAN_ML_RE
+    for m in _fp_rx.finditer(content):
+        if m.group(1) is None:
+            continue
         start = m.start()
         if start < reach:
             continue
@@ -4770,10 +5338,11 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
         # for reference-less drill/graphic footprints (thunderscope's 86 locked
         # NPTH dots) -- requiring a non-empty name silently dropped them and
         # their hole obstacles.
-        fp_name_match = re.search(r'\(footprint\s+"([^"]*)"', fp_text)
+        _fp_hdr_src = _strip_sexpr_comments(fp_text[:2048]) if '#' in fp_text[:2048] else fp_text
+        fp_name_match = re.match(r'\(\s*footprint\s+"((?:[^"\\]|\\.)*)"', _fp_hdr_src)
         if not fp_name_match:
             continue
-        fp_name = fp_name_match.group(1)
+        fp_name = _unescape_kicad_string(fp_name_match.group(1))
 
         # Extract position and rotation: the footprint's OWN `(at ...)`, not
         # the first one in the block, in any number spelling KiCad writes.
@@ -4792,109 +5361,121 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
             print("WARNING: footprint %s has no (at x y) of its own; placed at "
                   "the origin, as KiCad places it" % _block_key, file=sys.stderr)
 
-        # Extract layer
-        layer_match = re.search(r'\(layer\s+"([^"]+)"\)', fp_text)
+        # Codex P89-H4: extract ALL footprint-level metadata in ONE structural
+        # pass over direct depth-2 children of `(footprint ...)`, ignoring `#`
+        # comments and quoted strings such as `(descr "...(locked yes)...")`.
+        _fp_layer_child = None
+        _fp_attr_child = None
+        _fp_locked_child = False
+        _fp_clr_child = None
+        _fp_paste_chunks = []
+        _fp_ntpg_child = None
+        _fp_tags_child = None
+        _fp_uuid_child = None
+        _fp_tstamp_child = None
+        _fp_path_child = None
+        _fp_val_child = None
+        _fp_ref_prop_child = None
+        _fp_ref_leg_child = None
+        fp_has_model = False
+        _fp_pad_raw_children = []
+        for _ftag, _fchild in _iter_direct_sexpr_children(fp_text, target_depth=2):
+            if _ftag == 'pad':
+                _fp_pad_raw_children.append(_fchild)
+            elif _ftag == 'layer' and _fp_layer_child is None:
+                _fp_layer_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'attr' and _fp_attr_child is None:
+                _fp_attr_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'model':
+                fp_has_model = True
+            elif _ftag == 'locked':
+                _lcl = _strip_sexpr_comments(_fchild).strip()
+                if re.fullmatch(r'\(\s*locked(?:\s+yes)?\s*\)', _lcl):
+                    _fp_locked_child = True
+            elif _ftag == 'clearance' and _fp_clr_child is None:
+                _fp_clr_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag in ('solder_paste_margin', 'solder_paste_margin_ratio', 'solder_paste_ratio'):
+                _fp_paste_chunks.append(_strip_sexpr_comments(_fchild).strip())
+            elif _ftag == 'net_tie_pad_groups' and _fp_ntpg_child is None:
+                _fp_ntpg_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'tags' and _fp_tags_child is None:
+                _fp_tags_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'uuid' and _fp_uuid_child is None:
+                _fp_uuid_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'tstamp' and _fp_tstamp_child is None:
+                _fp_tstamp_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'path' and _fp_path_child is None:
+                _fp_path_child = _strip_sexpr_comments(_fchild).strip()
+            elif _ftag == 'property':
+                _pcl = _strip_sexpr_comments(_fchild).strip()
+                if _fp_ref_prop_child is None and _FP_REF_RE.match(_pcl):
+                    _fp_ref_prop_child = _fchild
+                elif _fp_val_child is None and re.match(r'\(\s*property\s+"Value"\s+"([^"]+)"', _pcl):
+                    _fp_val_child = _pcl
+            elif _ftag == 'fp_text' and _fp_ref_leg_child is None:
+                _pcl = _strip_sexpr_comments(_fchild).strip()
+                if _FP_REF_LEGACY_RE.match(_pcl):
+                    _fp_ref_leg_child = _fchild
+
+        layer_match = (re.fullmatch(r'\(\s*layer\s+"?([^")\s]+)"?\s*\)', _fp_layer_child)
+                       if _fp_layer_child else None)
         fp_layer = layer_match.group(1) if layer_match else "F.Cu"
 
-        # The name this block answers to. `footprint_raw_reference` handles the
-        # KiCad 8+ property form, the 6/7 `fp_text` fallback (#78) and the
-        # reference-LESS `#uuid` key (thunderscope's 86 NPTH dots);
-        # `disambiguate_references` then makes it unique when two blocks claim
-        # one reference (#726). `build_pcb_data_from_board` runs the same two
-        # functions over its own ordered list, so the GUI and file models stay
-        # comparable.
-        #
-        # `ref_match` is still resolved locally, but only for its OFFSET: the
-        # #481 label parser needs the position of the Reference sub-node, and
-        # `None` there means "reference-less, so no label".
         reference = _block_key
-        ref_match = _FP_REF_RE.search(fp_text)
-        ref_is_property = ref_match is not None
-        if not ref_match:
-            ref_match = _FP_REF_LEGACY_RE.search(fp_text)
+        _ref_node_text = _fp_ref_prop_child if _fp_ref_prop_child is not None else _fp_ref_leg_child
+        ref_is_property = _fp_ref_prop_child is not None
+        if _ref_node_text is not None:
+            _ref_off = fp_text.find(_ref_node_text)
+            ref_match = (_FP_REF_RE.search(fp_text, _ref_off) if ref_is_property
+                         else _FP_REF_LEGACY_RE.search(fp_text, _ref_off))
+        else:
+            ref_match = None
 
-        # Extract value (component part number or value)
-        value_match = re.search(r'\(property\s+"Value"\s+"([^"]+)"', fp_text)
+        value_match = (re.match(r'\(\s*property\s+"Value"\s+"([^"]+)"', _fp_val_child)
+                       if _fp_val_child else None)
         value = value_match.group(1) if value_match else ""
 
-        # Extract the do-not-populate flag from the footprint (attr ...) token.
-        # KiCad 7+ writes a standalone `dnp` keyword among the attr flags
-        # (e.g. "(attr smd dnp exclude_from_pos_files)"). A no-pop part is an
-        # open circuit, so callers must not treat its pads as bridging two nets.
-        attr_match = re.search(r'\(attr\b([^)]*)\)', fp_text)
+        attr_match = (re.fullmatch(r'\(\s*attr\b([^)]*)\)', _fp_attr_child)
+                      if _fp_attr_child else None)
         is_dnp = bool(attr_match and re.search(r'\bdnp\b', attr_match.group(1)))
         fp_attrs = tuple(sorted(
             t for t in (attr_match.group(1).split() if attr_match else ())
             if t in FOOTPRINT_ATTR_TOKENS))
-        fp_has_model = bool(re.search(r'\(model\s', fp_text))
 
-        # Footprint-level (locked yes): appears in the block header, before the
-        # first nested element. Limit the search there so a locked PAD or
-        # graphic inside the footprint doesn't read as a locked footprint.
-        _hdr_end = len(fp_text)
-        for _tok in ('(property', '(pad', '(fp_'):
-            _i = fp_text.find(_tok)
-            if _i != -1:
-                _hdr_end = min(_hdr_end, _i)
-        # (locked yes) from KiCad 7; (locked) in files 20210108-20210423.
-        is_locked = (bool(re.search(r'\(locked(?:\s+yes)?\)', fp_text[:_hdr_end]))
-                     or 'locked' in footprint_head_flags(fp_text))  # KiCad 6: bare
+        is_locked = _fp_locked_child or ('locked' in footprint_head_flags(fp_text))
 
-        # Footprint-level (clearance ...) override (issue #326). KiCad writes it
-        # in the footprint header, after the properties but before any graphic/
-        # pad/zone child, so bound the search there (a PAD's own (clearance ...)
-        # or a custom pad's (clearance outline) must not match). Negative
-        # overrides (KiCad allows them to SHRINK the netclass clearance) are
-        # clamped to 0: this codebase models overrides only as keep-out floors,
-        # so a shrinking override safely degrades to "no override".
-        _clr_end = len(fp_text)
-        for _tok in ('(pad', '(fp_', '(zone', '(model'):
-            _i = fp_text.find(_tok)
-            if _i != -1:
-                _clr_end = min(_clr_end, _i)
-        fp_clr_match = re.search(r'\(clearance\s+(-?[\d.]+)\)', fp_text[:_clr_end])
+        fp_clr_match = (re.fullmatch(r'\(\s*clearance\s+(-?[\d.]+)\s*\)', _fp_clr_child)
+                        if _fp_clr_child else None)
         fp_clearance = max(0.0, float(fp_clr_match.group(1))) if fp_clr_match else 0.0
-        # #962: footprint-level paste overrides. Same header bound as the
-        # clearance above, so a PAD's own token cannot be mistaken for one.
-        fp_paste_margin, fp_paste_ratio = _paste_overrides(fp_text[:_clr_end],
+        fp_paste_margin, fp_paste_ratio = _paste_overrides(' '.join(_fp_paste_chunks),
                                                            _file_version)
 
-        # Net-tie pad groups: (net_tie_pad_groups "1, 2" "3, 4") -- each quoted
-        # string is one comma-separated group of pad numbers this footprint
-        # deliberately shorts (Kelvin shunt / net-tie). Whitespace around the
-        # numbers varies by KiCad version; strip it.
         net_tie_groups: List[List[str]] = []
-        ntpg_match = re.search(r'\(net_tie_pad_groups\b([^)]*)\)', fp_text)
+        ntpg_match = (re.fullmatch(r'\(\s*net_tie_pad_groups\b([^)]*)\)', _fp_ntpg_child)
+                      if _fp_ntpg_child else None)
         group_strings = (re.findall(r'"([^"]*)"', ntpg_match.group(1))
                          if ntpg_match else [])
         if (not ntpg_match and _file_version
-                and _file_version <= LEGACY_NET_TIES):
-            # A legacy net tie is declared by keyword: pcbnew turns a footprint
-            # whose (tags ...) START with "net tie" into one group of every pad
-            # (NetTie parts, and the library's BRIDGED solder jumpers).
-            _tag_end = min([i for i in (fp_text.find(t) for t in
-                                        ('(pad', '(fp_', '(zone', '(model'))
-                            if i != -1] or [len(fp_text)])
-            _tags = re.search(r'\(tags\s+"((?:[^"\\]|\\.)*)"\)', fp_text[:_tag_end])
+                and _file_version <= LEGACY_NET_TIES and _fp_tags_child):
+            _tags = re.fullmatch(r'\(\s*tags\s+"((?:[^"\\]|\\.)*)"\s*\)', _fp_tags_child)
             if _tags and _unescape_kicad_string(_tags.group(1)).startswith('net tie'):
-                group_strings = [', '.join(
-                    q or b for q, b in re.findall(
-                        r'\(pad\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))', fp_text))]
+                _leg_pnums = []
+                for _rp_ch in _fp_pad_raw_children:
+                    _pm_nt = PAD_HEAD_RE.match(_strip_sexpr_comments(_rp_ch))
+                    if _pm_nt:
+                        _leg_pnums.append(
+                            _unescape_kicad_string(_pm_nt.group(1))
+                            if _pm_nt.group(1) is not None else _pm_nt.group(2)
+                        )
+                group_strings = [', '.join(_leg_pnums)]
         for grp in group_strings:
             pads_in_group = [p.strip() for p in grp.split(',') if p.strip()]
             if len(pads_in_group) >= 2:
                 net_tie_groups.append(pads_in_group)
 
-        # Own uuid + schematic sheet path, for placement grouping (#459). Both
-        # sit in the footprint header; bound the uuid search to before the first
-        # child so a PAD's or graphic's own (uuid ...) cannot win.
-        _uid_end = len(fp_text)
-        for _tok in ('(pad', '(fp_', '(zone', '(model', '(property'):
-            _i = fp_text.find(_tok)
-            if _i != -1:
-                _uid_end = min(_uid_end, _i)
-        fp_uuid = uuid_or_tstamp(fp_text[:_uid_end])  # KiCad 6: (tstamp ...)
-        _path_m = re.search(r'\(path\s+"([^"]*)"', fp_text)
+        fp_uuid = uuid_or_tstamp(_fp_uuid_child or _fp_tstamp_child or '')
+        _path_m = (re.fullmatch(r'\(\s*path\s+"([^"]*)"\s*\)', _fp_path_child)
+                   if _fp_path_child else None)
         fp_path = _path_m.group(1) if _path_m else ""
         # #1211: the sheet's NAME and FILE, either spelling (see
         # Footprint.sheet_name), read from the header only -- before the
@@ -4937,20 +5518,31 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
 
         # Simpler approach: find pad starts and extract info
         # Note: pad number can be empty string (pad "") so use [^"]* not [^"]+
-        for pad_match in PAD_HEAD_RE.finditer(fp_text):
-            pad_start = pad_match.start()
-            # Find end of this pad block (string-aware paren matching).
-            pad_end = find_matching_paren(fp_text, pad_start)
+        for _raw_pad_text in _fp_pad_raw_children:
+            pad_text = _strip_sexpr_comments(_raw_pad_text)
+            pad_match = PAD_HEAD_RE.match(pad_text)
+            if not pad_match:
+                continue
 
-            pad_text = fp_text[pad_start:pad_end]
-
-            pad_num = (pad_match.group(1) if pad_match.group(1) is not None
+            pad_num = (_unescape_kicad_string(pad_match.group(1))
+                       if pad_match.group(1) is not None
                        else pad_match.group(2))
             pad_type = pad_match.group(3)  # smd, thru_hole, etc.
             pad_shape = pad_match.group(4)  # circle, rect, roundrect, etc.
 
+            # Codex P90-H8: parse ALL pad attributes strictly from direct structural
+            # depth-2 children so quoted pad numbers (`"1(at 99 99)"`) or quoted
+            # pinfunction text (`"(offset 5 5)(drill 1)"`) can NEVER spoof geometry!
+            _pc: Dict[str, List[str]] = {}
+            for _ptg, _pch in _iter_direct_sexpr_children(pad_text, target_depth=2):
+                _pc.setdefault(_ptg, []).append(_pch)
+
             # Extract pad local position and rotation
-            pad_at_match = AT_NODE_RE.search(pad_text)
+            pad_at_match = None
+            for _at_ch in _pc.get('at', ()):
+                pad_at_match = AT_NODE_RE.match(_at_ch.strip())
+                if pad_at_match:
+                    break
             if not pad_at_match:
                 continue
 
@@ -4958,196 +5550,193 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
             local_y = float(pad_at_match.group(2))
             pad_rotation = float(pad_at_match.group(3)) if pad_at_match.group(3) else 0.0
 
-            # #369 A4: the file's (at ... angle) is the pad's ABSOLUTE board
-            # angle (3d197c0, verified physically) -- adding fp_rotation
-            # double-counted it, so Pad.rotation was wrong on every rotated
-            # footprint and pad_drill_capsule oriented slot drills 90° off
-            # (size resolution below was already fixed to the absolute angle).
+            # #369 A4: the file's (at ... angle) is the pad's ABSOLUTE board angle
             total_rotation = pad_rotation % 360
 
-            # Extract layers, quoted (KiCad 7+) or bare (KiCad 6), as the SET
-            # pcbnew loads (canonical_pad_layers): `F&B.Cu` is F.Cu + B.Cu,
-            # and a plated pad is on every copper layer of the board.
-            layers_section = re.search(r'\(layers\s+([^)]+)\)', pad_text)
+            # Extract layers from direct `(layers ...)` child
             pad_layers = []
-            if layers_section:
-                pad_layers = canonical_pad_layers(
-                    layer_list_tokens(layers_section.group(1)), board_copper,
-                    plated_through=(pad_type == 'thru_hole'))
-            # pcbnew's reader blanks the number of a pad that cannot carry
-            # one -- an NPTH hole, or an SMD/connector pad with no copper (an
-            # aperture) -- whatever the file wrote (PAD::CanHaveNumber;
-            # ovc5_camera_carrier's KiCad 6 mounting holes are pad "1").
+            for _ly_ch in _pc.get('layers', ()):
+                layers_section = re.match(r'\(\s*layers\s+([^)]+)\)', _ly_ch.strip())
+                if layers_section:
+                    pad_layers = canonical_pad_layers(
+                        layer_list_tokens(layers_section.group(1)), board_copper,
+                        plated_through=(pad_type == 'thru_hole'))
+                    break
             if pad_type == 'np_thru_hole' or (
                     pad_type in ('smd', 'connect')
                     and not any(ln.endswith('.Cu') for ln in pad_layers)):
                 pad_num = ''
 
-            # Extract size. A KiCad 9 PADSTACK gives per-copper-layer geometry
-            # inside the pad: e.g. an oval 2.54x1.27 on top but a larger custom
-            # 2.6416x1.778 on B.Cu (apple1_mainboard DIP pads). The base
-            # (size ...) alone UNDER-models the pad on the bigger layer -- the
-            # router then drops vias against that layer's copper (apple1: a via
-            # 0.027mm from a B.Cu pad KiCad flags but check_drc missed, because
-            # both read only the 2.54x1.27 base). Take the MAX extent over the
-            # layers the pad has COPPER on (`_padstack_copper_size`): DRC-safe,
-            # slightly conservative where a layer's copper is smaller. A layer
-            # the pad is not on has no copper, so its entry does not count --
-            # mokya_lora_phone's SW1 pads are 0.65 mm on F.Cu, their only layer,
-            # and were read as their 1.905 x 1.27 inner/back entries.
-            sizes = re.findall(r'\(size\s+([\d.-]+)\s+([\d.-]+)\)', pad_text)
-            _base_pad_size = ((float(sizes[0][0]), float(sizes[0][1])) if sizes
-                              else (0.5, 0.5))
-            size_x, size_y = _padstack_copper_size(
-                pad_text, _base_pad_size, pad_layers, board_copper)
-            raw_size_x, raw_size_y = size_x, size_y
-            # #962: a custom pad's ANCHOR size (the base `(size ...)`), in the
-            # pad frame. KiCad sizes the paste-ratio term from it.
-            _anchor_size = ((float(sizes[0][0]), float(sizes[0][1]))
-                            if pad_shape == 'custom' and sizes else None)
+            # Extract base size from direct `(size ...)` child
+            sizes = []
+            for _sz_ch in _pc.get('size', ()):
+                _sz_m = re.match(r'\(\s*size\s+(%s)\s+(%s)\s*\)' % (AT_NUM, AT_NUM), _sz_ch.strip())
+                if _sz_m:
+                    sizes.append((_sz_m.group(1), _sz_m.group(2)))
+                    break
+            _base_pad_size = (float(sizes[0][0]), float(sizes[0][1])) if sizes else (0.0, 0.0)
+            _anchor_size = (_base_pad_size if pad_shape == 'custom' and sizes else None)
 
-            # Custom pads: enclose the real primitive copper, not just the anchor
-            # (size ...). Use a centred rect around the connection point that
-            # covers the full local extent -- conservative (may over-block the
-            # empty side of an asymmetric pad) but DRC-safe; modelling only the
-            # anchor lets tracks graze copper that reaches past it.
-            # A custom pad whose copper IS its anchor (`_custom_copper_is_anchor`)
-            # is sized as the anchor rect, with its residual tilt, below.
+            # Extract net from structural pad_net_from_text
+            net_id, net_name = pad_net_from_text(pad_text, name_to_id)
+
+            # Extract pinfunction & pintype from direct children
+            pinfunction = ""
+            for _pf_ch in _pc.get('pinfunction', ()):
+                pinfunc_match = re.match(r'\(\s*pinfunction\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))\s*\)', _pf_ch.strip())
+                if pinfunc_match:
+                    pinfunction = (_unescape_kicad_string(pinfunc_match.group(1))
+                                   if pinfunc_match.group(1) is not None
+                                   else pinfunc_match.group(2))
+                    break
+
+            pintype = ""
+            for _pt_ch in _pc.get('pintype', ()):
+                pintype_match = re.match(r'\(\s*pintype\s+(?:"((?:[^"\\]|\\.)*)"|([^\s()"]+))\s*\)', _pt_ch.strip())
+                if pintype_match:
+                    pintype = (_unescape_kicad_string(pintype_match.group(1))
+                               if pintype_match.group(1) is not None
+                               else pintype_match.group(2))
+                    break
+
+            # Extract drill size and nested `(offset ...)` strictly from direct `(drill ...)` child
+            drill_w = drill_h = 0.0
+            drill_size = 0.0
+            pad_offset_x = pad_offset_y = 0.0
+            _found_offset = False
+            for _dr_ch in _pc.get('drill', ()):
+                _dr_s = _dr_ch.strip()
+                oval_match = re.match(r'\(\s*drill\s+oval\s+(%s)(?:\s+(%s))?' % (AT_NUM, AT_NUM), _dr_s)
+                if oval_match:
+                    drill_w = float(oval_match.group(1))
+                    drill_h = float(oval_match.group(2)) if oval_match.group(2) else drill_w
+                    drill_size = max(drill_w, drill_h)
+                else:
+                    drill_match = re.match(r'\(\s*drill\s+(%s)' % AT_NUM, _dr_s)
+                    if drill_match:
+                        drill_size = float(drill_match.group(1))
+                for _dtg, _dch in _iter_direct_sexpr_children(_dr_s, target_depth=2):
+                    if _dtg == 'offset':
+                        _om = re.match(r'\(\s*offset\s+(%s)\s+(%s)\s*\)' % (AT_NUM, AT_NUM), _dch.strip())
+                        if _om:
+                            pad_offset_x = float(_om.group(1))
+                            pad_offset_y = float(_om.group(2))
+                            _found_offset = True
+                            break
+                break
+            if not _found_offset:
+                for _of_ch in _pc.get('offset', ()):
+                    _om = re.match(r'\(\s*offset\s+(%s)\s+(%s)\s*\)' % (AT_NUM, AT_NUM), _of_ch.strip())
+                    if _om:
+                        pad_offset_x = float(_om.group(1))
+                        pad_offset_y = float(_om.group(2))
+                        break
+
+            # Extract roundrect_rratio from direct child
+            roundrect_rratio = 0.0
+            for _rr_ch in _pc.get('roundrect_rratio', ()):
+                rratio_match = re.match(r'\(\s*roundrect_rratio\s+(%s)\s*\)' % AT_NUM, _rr_ch.strip())
+                if rratio_match:
+                    roundrect_rratio = float(rratio_match.group(1))
+                    break
+
+            # Extract per-pad local clearance override from direct `(clearance ...)` child
+            local_clearance = 0.0
+            for _cl_ch in _pc.get('clearance', ()):
+                clr_match = re.match(r'\(\s*clearance\s+(%s)\s*\)' % AT_NUM, _cl_ch.strip())
+                if clr_match:
+                    local_clearance = max(0.0, float(clr_match.group(1)))
+                    break
+            if local_clearance == 0.0:
+                local_clearance = fp_clearance
+
+            # #962 & #1248: parse paste & die overrides ONLY from direct children
+            _pad_paste_src = ' '.join(
+                _pc.get('solder_paste_margin', [])
+                + _pc.get('solder_paste_margin_ratio', [])
+                + _pc.get('solder_paste_ratio', [])
+            )
+            _pad_paste = _paste_overrides(_pad_paste_src, _file_version) if _pad_paste_src else (None, None)
+            _pad_die_src = ' '.join(_pc.get('die_length', []) + _pc.get('die_delay', []))
+            _pad_die = pad_to_die_from_text(_pad_die_src) if _pad_die_src else (0.0, 0.0)
+
+            # Per-layer padstack specs (Codex P90-H1 & P90-H3): preserve single-layer
+            # uniform overrides AND per-layer shape, roundrect_rratio, and offset!
+            _ps_blk = _pc['padstack'][0] if 'padstack' in _pc else ''
+            _ps_layer_specs_raw = (
+                _padstack_copper_specs_by_layer(
+                    _ps_blk, _base_pad_size, pad_shape, roundrect_rratio,
+                    (pad_offset_x, pad_offset_y), pad_layers, board_copper
+                )
+                if _ps_blk and sizes else {}
+            )
+            if _ps_layer_specs_raw:
+                size_x = max(_sp[0][0] for _sp in _ps_layer_specs_raw.values())
+                size_y = max(_sp[0][1] for _sp in _ps_layer_specs_raw.values())
+            else:
+                size_x, size_y = _base_pad_size
+
+            # Build safe structural slice for custom-pad primitive helpers (immune to quoted strings)
+            _custom_pad_src = (
+                '(pad "" smd custom '
+                + ' '.join(_pc.get('size', []) + _pc.get('options', []) + _pc.get('primitives', []))
+                + ')'
+            ) if pad_shape == 'custom' else ''
+
             custom_resolved = False
             if pad_shape == 'custom' and not _custom_copper_is_anchor(
-                    pad_text, size_x, size_y):
-                # pad_rotation: the file's (at ...) angle is the pad's ABSOLUTE
-                # board angle (same convention as _custom_pad_global_polygons /
-                # _resolve_pad_rect).
+                    _custom_pad_src, size_x, size_y):
                 ext_bx, ext_by = _custom_pad_board_extent(
-                    pad_text, pad_rotation, size_x, size_y)
+                    _custom_pad_src, pad_rotation, size_x, size_y)
                 if ext_bx > 0 or ext_by > 0:
-                    # Board-frame symmetric box about the anchor, matching the
-                    # pcbnew builder's convention exactly (rect_rotation 0) --
-                    # a rotated custom pad otherwise modelled a different
-                    # rectangle on the two paths.
                     size_x, size_y = 2.0 * ext_bx, 2.0 * ext_by
                     rect_rotation = 0.0
                     custom_resolved = True
 
-            # Resolve the pad rectangle into board space. size_x/size_y are in
-            # the pad's own frame; its absolute board orientation is the file's
-            # pad_rotation (the (at ...) angle already includes the footprint's
-            # rotation -- 3d197c0). For the common orthogonal cases bake the
-            # rotation into the dimensions so all downstream axis-aligned
-            # geometry stays exact; genuine diagonal pads keep a residual
-            # rect_rotation the obstacle/DRC geometry applies.
             if not custom_resolved:
                 size_x, size_y, rect_rotation = _resolve_pad_rect(size_x, size_y, pad_rotation)
 
-            # Extract net: KiCad 9 `(net N "name")`, KiCad 10 `(net "name")`,
-            # or either one unquoted (#1290).
-            net_id, net_name = pad_net_from_text(pad_text, name_to_id)
+            # Calculate global coordinates (anchor before offset)
+            _anchor_gx, _anchor_gy = local_to_global(fp_x, fp_y, fp_rotation, local_x, local_y)
+            global_x, global_y = _anchor_gx, _anchor_gy
 
-            # Extract pinfunction
-            pinfunc_match = re.search(r'\(pinfunction\s+%s\)' % _STR_OR_BARE, pad_text)
-            pinfunction = ((pinfunc_match.group(1) if pinfunc_match.group(1) is not None
-                            else pinfunc_match.group(2)) if pinfunc_match else "")
-
-            # Extract pintype
-            pintype_match = re.search(r'\(pintype\s+%s\)' % _STR_OR_BARE, pad_text)
-            pintype = ((pintype_match.group(1) if pintype_match.group(1) is not None
-                        else pintype_match.group(2)) if pintype_match else "")
-
-            # Extract drill size for through-hole pads. Oval/slot drills are
-            # (drill oval w h); take max(w, h) so the pad keeps drill>0 (TH)
-            # semantics instead of being misread as SMD (issue #106).
-            # Numbers in AT_NUM form: KiCad writes a value under 1e-4 with an
-            # exponent, and arty_mpw_tester's Flexypin pads carry
-            # `(drill 1e-06)`, which `[\d.]+` read as a 1 mm hole.
-            oval_match = re.search(r'\(drill\s+oval\s+(%s)(?:\s+(%s))?' % (AT_NUM, AT_NUM),
-                                   pad_text)
-            drill_w = drill_h = 0.0
-            if oval_match:
-                # (drill oval w) with a single value is legal and means w x w
-                # (dilemma J102) -- requiring two numbers parsed it as drill 0.
-                drill_w = float(oval_match.group(1))
-                drill_h = float(oval_match.group(2)) if oval_match.group(2) else drill_w
-                drill_size = max(drill_w, drill_h)
-            else:
-                drill_match = re.search(r'\(drill\s+(%s)' % AT_NUM, pad_text)
-                drill_size = float(drill_match.group(1)) if drill_match else 0.0
-
-            # Pad copper offset (#324): (drill (offset x y)) displaces the
-            # pad COPPER relative to the pad anchor/hole (castellated module
-            # paddles: RPi_Pico's 3.5x1.7 SMD pads carry (offset 0.9 0)).
-            # Ignoring it modelled the copper up to its full offset away from
-            # reality -- the router laid tracks THROUGH real pad copper and
-            # check_drc graded the shorts clean (piantor).
-            _ps_off_m = re.search(r'\(padstack\b', pad_text)
-            _off_text = (pad_text[:_ps_off_m.start()] + pad_text[find_matching_paren(pad_text, _ps_off_m.start()):]
-                         if _ps_off_m else pad_text)
-            offset_match = re.search(r'\(offset\s+([-\d.]+)\s+([-\d.]+)\)', _off_text)
-            pad_offset_x = float(offset_match.group(1)) if offset_match else 0.0
-            pad_offset_y = float(offset_match.group(2)) if offset_match else 0.0
-
-            # Extract roundrect_rratio for roundrect pads
-            rratio_match = re.search(r'\(roundrect_rratio\s+([\d.]+)\)', pad_text)
-            roundrect_rratio = float(rratio_match.group(1)) if rratio_match else 0.0
-
-            # Extract per-pad local clearance override, e.g. fiducial keep-clear
-            # rings carry (clearance 0.375). The leading "(" avoids matching the
-            # footprint's (pad_to_mask_clearance ...) token. 0 = no override
-            # (KiCad's explicit "(clearance 0)" also means inherit). A pad with
-            # no override of its own inherits the FOOTPRINT-level override
-            # (issue #326) -- resolved here so every consumer of
-            # pad.local_clearance honors both. Negative (shrinking) overrides
-            # clamp to 0 = no override (see the footprint-level comment).
-            clr_match = re.search(r'\(clearance\s+(-?[\d.]+)\)', pad_text)
-            local_clearance = max(0.0, float(clr_match.group(1))) if clr_match else 0.0
-            if local_clearance == 0.0:
-                local_clearance = fp_clearance
-            # #962: the pad's own paste overrides (raw; inheritance is resolved
-            # by paste_apertures, not here, so both parse paths share it).
-            _pad_paste = _paste_overrides(pad_text, _file_version)
-            # #1248: pad-to-die length/delay, parity with the pcbnew path.
-            _pad_die = pad_to_die_from_text(pad_text)
-
-            # Calculate global coordinates
-            global_x, global_y = local_to_global(fp_x, fp_y, fp_rotation, local_x, local_y)
-
-            # Fold the copper offset into the pad position (#324/#325): the
-            # shifted rect IS the pad copper, so every clearance/DRC/obstacle
-            # consumer gets it for free. The offset rotates with the pad's
-            # ABSOLUTE angle (the file's (at) angle; same negate convention as
-            # local_to_global). For drilled pads the HOLE stays at the anchor:
-            # recorded in hole_x/hole_y for the drill-geometry consumers
-            # (pad_drill_capsule / through-hole cells). caravel U8 proved the
-            # drilled case is not rare: its THT pins carry a 0.3mm copper
-            # offset, and modelling the copper at the hole shipped 89 real
-            # cross-net shorts that check_drc graded clean.
             pad_hole_x = pad_hole_y = None
+            _orad = math.radians(-pad_rotation)
+            _ocos = math.cos(_orad)
+            _osin = math.sin(_orad)
             if pad_offset_x or pad_offset_y:
                 if drill_size > 0:
-                    pad_hole_x, pad_hole_y = global_x, global_y
-                _orad = math.radians(-pad_rotation)
-                global_x += pad_offset_x * math.cos(_orad) - pad_offset_y * math.sin(_orad)
-                global_y += pad_offset_x * math.sin(_orad) + pad_offset_y * math.cos(_orad)
+                    pad_hole_x, pad_hole_y = _anchor_gx, _anchor_gy
+                global_x = _anchor_gx + pad_offset_x * _ocos - pad_offset_y * _osin
+                global_y = _anchor_gy + pad_offset_x * _osin + pad_offset_y * _ocos
 
-            # Custom comb/finger pads: carry the real copper polygon(s) so the
-            # obstacle map / DRC model the notches instead of the bounding box
-            # (issue #188). pad_rotation here is the file's pad (at) angle, which
-            # is the pad's absolute board orientation (folds in fp rotation).
+            pad_layer_sizes = None
+            pad_layer_specs = None
+            if _ps_layer_specs_raw:
+                pad_layer_sizes = {}
+                pad_layer_specs = {}
+                for _ln, ((_lsx, _lsy), _lsh, _lrr, (_lox, _loy)) in _ps_layer_specs_raw.items():
+                    _rsx, _rsy, _rrot = _resolve_pad_rect(_lsx, _lsy, pad_rotation)
+                    _lgx = _anchor_gx + _lox * _ocos - _loy * _osin
+                    _lgy = _anchor_gy + _lox * _osin + _loy * _ocos
+                    pad_layer_sizes[_ln] = (_rsx, _rsy, _rrot)
+                    pad_layer_specs[_ln] = (_lgx, _lgy, _rsx, _rsy, _rrot, _lsh, _lrr)
+
             pad_polygons = None
             if pad_shape == 'custom':
                 pad_polygons = _custom_pad_global_polygons(
-                    pad_text, global_x, global_y, pad_rotation)
+                    _custom_pad_src, global_x, global_y, pad_rotation)
 
             pad_rect_delta = (0.0, 0.0)
-            _ps_m = re.search(r'\(padstack\b', pad_text)
-            _base_pad_text = (pad_text[:_ps_m.start()] + pad_text[find_matching_paren(pad_text, _ps_m.start()):]
-                              if _ps_m else pad_text)
             if pad_shape == 'trapezoid':
-                _rd_m = RECT_DELTA_RE.search(_base_pad_text)
-                if _rd_m:
-                    pad_rect_delta = (float(_rd_m.group(1)), float(_rd_m.group(2)))
+                for _rd_ch in _pc.get('rect_delta', ()):
+                    _rd_m = RECT_DELTA_RE.match(_normalize_sexpr_delims(_rd_ch).strip())
+                    if _rd_m:
+                        pad_rect_delta = (float(_rd_m.group(1)), float(_rd_m.group(2)))
+                        break
             pad_trap_specs, _extra_trap_custom = _padstack_trapezoid_specs(
-                pad_text, pad_shape, _base_pad_size, pad_rect_delta,
+                ('(pad "" smd ' + pad_shape + ' ' + _ps_blk + ')') if _ps_blk else '',
+                pad_shape, _base_pad_size, pad_rect_delta,
                 (pad_offset_x, pad_offset_y), pad_layers, board_copper,
                 global_x=global_x, global_y=global_y, pad_rotation=pad_rotation)
             if _extra_trap_custom:
@@ -5169,12 +5758,34 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                     else:
                         _trap_unrot_bbox = (size_x, size_y)
 
-            _ptg_m = re.search(r'\(thermal_gap\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
-            _ptg = float(_ptg_m.group(1)) if _ptg_m else None
-            _ptbw_m = re.search(r'\(thermal_bridge_width\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
-            _ptbw = float(_ptbw_m.group(1)) if _ptbw_m else None
-            _ptba_m = re.search(r'\(thermal_bridge_angle\s+([-+]?(?:\d+\.?\d*|\.\d+))\)', pad_text)
-            _ptba = float(_ptba_m.group(1)) if _ptba_m else None
+            _ptg = None
+            for _tg_ch in _pc.get('thermal_gap', ()):
+                _ptg_m = re.match(r'\(\s*thermal_gap\s+(%s)\s*\)' % AT_NUM, _tg_ch.strip())
+                if _ptg_m:
+                    _ptg = float(_ptg_m.group(1))
+                    break
+            _ptbw = None
+            for _tbw_ch in _pc.get('thermal_bridge_width', ()):
+                _ptbw_m = re.match(r'\(\s*thermal_bridge_width\s+(%s)\s*\)' % AT_NUM, _tbw_ch.strip())
+                if _ptbw_m:
+                    _ptbw = float(_ptbw_m.group(1))
+                    break
+            _ptba = None
+            for _tba_ch in _pc.get('thermal_bridge_angle', ()):
+                _ptba_m = re.match(r'\(\s*thermal_bridge_angle\s+(%s)\s*\)' % AT_NUM, _tba_ch.strip())
+                if _ptba_m:
+                    _ptba = float(_ptba_m.group(1))
+                    break
+
+            _is_castellated = any('pad_prop_castellated' in _pr for _pr in _pc.get('property', ()))
+            _geo_approx = tuple(
+                reason for token, reason in (
+                    ('chamfer', 'chamfered pad'),
+                    ('padstack', 'per-layer padstack'),
+                )
+                if token in _pc
+            )
+            _unconn_src = ' '.join(_pc.get('remove_unused_layers', []) + _pc.get('keep_end_layers', []))
 
             pad = Pad(
                 component_ref=reference,
@@ -5202,15 +5813,12 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 polygons=pad_polygons,
                 hole_x=pad_hole_x,
                 hole_y=pad_hole_y,
-                castellated='pad_prop_castellated' in pad_text,
-                geometry_approximations=tuple(reason for token, reason in (
-                    ('chamfer', 'chamfered pad'),
-                    ('padstack', 'per-layer padstack'))
-                    if re.search(r'\(' + token + r'\s', pad_text)),
+                castellated=_is_castellated,
+                geometry_approximations=_geo_approx,
                 paste_margin=_pad_paste[0],
                 paste_margin_ratio=_pad_paste[1],
                 anchor_size=_anchor_size,
-                unconnected_layer_mode=unconnected_layer_mode_from_text(pad_text),
+                unconnected_layer_mode=unconnected_layer_mode_from_text(_unconn_src),
                 die_length=_pad_die[0],
                 die_delay=_pad_die[1],
                 rect_delta=pad_rect_delta,
@@ -5220,6 +5828,26 @@ def extract_footprints_and_pads(content: str, nets: Dict[int, Net],
                 thermal_bridge_width=_ptbw,
                 thermal_bridge_angle=_ptba,
             )
+            pad_layer_polygons = None
+            if _ps_blk:
+                _ps_prims = _padstack_custom_prims_by_layer(_ps_blk, pad_layers, board_copper)
+                if _ps_prims:
+                    pad_layer_polygons = {}
+                    for _pln, _psrc in _ps_prims.items():
+                        _plgx, _plgy = (
+                            (pad_layer_specs[_pln][0], pad_layer_specs[_pln][1])
+                            if (pad_layer_specs and _pln in pad_layer_specs)
+                            else (global_x, global_y)
+                        )
+                        _ppolys = _custom_pad_global_polygons(_psrc, _plgx, _plgy, pad_rotation)
+                        if _ppolys:
+                            pad_layer_polygons[_pln] = _ppolys
+            if pad_layer_sizes:
+                pad._layer_sizes = pad_layer_sizes
+            if pad_layer_specs:
+                pad._layer_specs = pad_layer_specs
+            if pad_layer_polygons:
+                pad._layer_polygons = pad_layer_polygons
 
             footprint.pads.append(pad)
 
@@ -5461,31 +6089,94 @@ def _via_blocks(content: str) -> List[Tuple[int, str]]:
     (truncated file) is skipped: there is no field ordering to trust in a block
     whose end cannot be found.
     """
+    # Codex P80-H4: structural quote-and-escape-aware top-level `(via ...)` enumerator
+    # so quoted strings like `(gr_text "(via (uuid real) (tenting (front no)))")` or
+    # `(net "SIG(via ...)")` NEVER spoof or override real board vias!
     out: List[Tuple[int, str]] = []
     n = len(content)
-    for m in re.finditer(r'\(via(?=[\s(])', content):
-        start = m.start()
-        depth = 0
-        in_str = False
-        i = start
-        while i < n:
-            c = content[i]
-            if in_str:
-                if c == '\\':
-                    i += 2
+    # Track root `(kicad_pcb ...)` scope: a real `(via ...)` is a depth-1 child of
+    # `(kicad_pcb ...)` (depth==2) or a top-level `(via ...)` outside any parent block
+    # (depth==1, e.g. bare snippets / trailing restore blocks), NEVER inside quotes
+    # and NEVER nested inside non-root blocks (e.g. `(footprint ...)`, `(gr_text ...)`)!
+    depth = 0
+    in_str = False
+    _in_kicad_pcb = False
+    i = 0
+    while i < n:
+        c = content[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '#':
+            while i < n and content[i] not in '\r\n':
+                i += 1
+            continue
+        if c == '(':
+            depth += 1
+            if depth == 1 or (depth == 2 and _in_kicad_pcb):
+                p_tok = i + 1
+                while p_tok < n:
+                    _chv = content[p_tok]
+                    if _chv in ' \t\r\n':
+                        p_tok += 1
+                    elif _chv == '#':
+                        while p_tok < n and content[p_tok] not in '\r\n':
+                            p_tok += 1
+                    else:
+                        break
+                q_tok = p_tok
+                while q_tok < n and content[q_tok] not in ' \t\r\n()"#':
+                    q_tok += 1
+                tok = content[p_tok:q_tok]
+                if depth == 1 and tok == 'kicad_pcb':
+                    _in_kicad_pcb = True
+                elif tok == 'via' and (q_tok < n and content[q_tok] in ' \t\r\n()#'):
+                    _vd = depth
+                    start = i
+                    j = q_tok
+                    while j < n and depth >= _vd:
+                        c2 = content[j]
+                        if in_str:
+                            if c2 == '\\':
+                                j += 2
+                                continue
+                            if c2 == '"':
+                                in_str = False
+                        elif c2 == '"':
+                            in_str = True
+                        elif c2 == '#':
+                            while j < n and content[j] not in '\r\n':
+                                j += 1
+                            continue
+                        elif c2 == '(':
+                            depth += 1
+                        elif c2 == ')':
+                            depth -= 1
+                            if depth == _vd - 1:
+                                out.append((start, content[start:j + 1]))
+                                break
+                        j += 1
+                    i = j + 1
                     continue
-                if c == '"':
-                    in_str = False
-            elif c == '"':
-                in_str = True
-            elif c == '(':
-                depth += 1
-            elif c == ')':
+            i += 1
+            continue
+        if c == ')':
+            if depth > 0:
                 depth -= 1
                 if depth == 0:
-                    out.append((start, content[start:i + 1]))
-                    break
+                    _in_kicad_pcb = False
             i += 1
+            continue
+        i += 1
     return out
 
 
@@ -5502,9 +6193,9 @@ _VIA_PREFIX_RE = re.compile(
 # (pads and zones already are): with a plain [^"]* a net name containing an
 # escaped quote ends the capture early, the pattern fails, and the via is lost
 # -- the same disappearance #748 is about, by a different route.
-_VIA_NET_RE = re.compile(r'\(net\s+(?:"((?:[^"\\]|\\.)*)"|(\d+))\)')
-_VIA_UUID_RE = re.compile(r'\(uuid\s+"([^"]+)"\)')
-_VIA_FREE_RE = re.compile(r'\(free\s+yes\)')
+_VIA_NET_RE = re.compile(r'\(\s*net\s+(?:"((?:[^"\\]|\\.)*)"|(\d+)|([^\s()"]+))\s*\)')
+_VIA_UUID_RE = re.compile(r'\(uuid\s+"?([^"\s)]+)"?\s*\)')
+_VIA_FREE_RE = re.compile(r'\(free(?:\s+(?:yes|true))?\s*\)')
 # KiCad's via type is a bare word of the via block (`(via micro (at ...`,
 # `(via buried ...`); a block with none is a THROUGH via. KiCad 9 writes
 # `blind` for its BLIND_BURIED type; KiCad 10 also writes `buried`.
@@ -5547,7 +6238,7 @@ def extract_vias(content: str, name_to_id: Dict[str, int] = None) -> List[Via]:
     unparsed = []
     # One linear scan: most boards mention no protection token and skip the
     # per-block spec work entirely.
-    want_spec = any(('(' + t) in content for t in VIA_PROTECTION_TOKENS)
+    want_spec = any(t in content for t in VIA_PROTECTION_TOKENS)
 
     for _start, block in _via_blocks(content):
         m = _VIA_PREFIX_RE.match(block)
@@ -5564,32 +6255,57 @@ def extract_vias(content: str, name_to_id: Dict[str, int] = None) -> List[Via]:
             if geom is None:
                 unparsed.append((_start, why))
                 continue
-        nm = _VIA_NET_RE.search(block)
-        net_name, numeric = (nm.group(1), nm.group(2)) if nm else (None, None)
-        if nm is None:
-            # No (net ...) at all: KiCad loads the via on net 0, and so does
-            # the track path. Skipping it made a real barrel invisible -- 152
-            # of RoyalBlue54L-Feather's 183 vias, whose (net) a malformed
-            # teardrop block had cut off (#1149), went that way, silently.
-            net_id = 0
-        elif numeric is not None:
-            net_id = int(numeric)
+        _v_q_paren = ('#' in block) or ('(' in block and '"' in block and re.search(r'"(?:[^"\\]|\\.)*[()]', block) is not None)
+        _v_ch_struct = _sexpr_children(block)[0] if _v_q_paren else None
+        if _v_ch_struct is not None:
+            _vn_args = (_v_ch_struct.get('net') or [None])[0]
+            if not _vn_args:
+                net_id = 0
+            else:
+                _vnt0 = _vn_args[0]
+                if len(_vnt0) >= 2 and _vnt0[0] == '"' and _vnt0[-1] == '"':
+                    if not name_to_id:
+                        continue
+                    _vrn = _vnt0[1:-1]
+                    net_id = name_to_id[_vrn] if _vrn in name_to_id else name_to_id.get(_unescape_kicad_string(_vrn) if '\\' in _vrn else _vrn, 0)
+                elif _vnt0.isdigit():
+                    net_id = int(_vnt0)
+                else:
+                    if not name_to_id:
+                        continue
+                    net_id = name_to_id.get(_vnt0, 0)
+            u = None
         else:
-            # KiCad 10 dialect. Without the name map the id is unknowable, so
-            # skip the via rather than model it on a guessed one -- unchanged
-            # behavior, and parse_kicad_pcb always passes a map.
-            if not name_to_id:
-                continue
-            # Key on the RAW file text, exactly like every other name_to_id
-            # lookup (pads 3373, segments 4376, the zone/graphic sites).
-            # name_to_id is BUILT from the raw text -- _unescape_kicad_string's
-            # own docstring says so -- so unescaping first missed every net
-            # whose name carries a backslash. neo6502's `/GPIO22\\I2C1_SDA`
-            # resolved for its 11 segments and for none of its 4 vias, which
-            # then modelled as net 0 and graded as 8 phantom DRC violations
-            # against the net's own copper.
-            net_id = name_to_id.get(net_name, 0)
-        u = _VIA_UUID_RE.search(block)
+            nm = _VIA_NET_RE.search(block)
+            net_name, numeric, bare_name = (nm.group(1), nm.group(2), nm.group(3)) if nm else (None, None, None)
+            if nm is None:
+                # No (net ...) at all: KiCad loads the via on net 0, and so does
+                # the track path. Skipping it made a real barrel invisible -- 152
+                # of RoyalBlue54L-Feather's 183 vias, whose (net) a malformed
+                # teardrop block had cut off (#1149), went that way, silently.
+                net_id = 0
+            elif numeric is not None:
+                net_id = int(numeric)
+            elif bare_name is not None:
+                if not name_to_id:
+                    continue
+                net_id = name_to_id.get(bare_name, 0)
+            else:
+                # KiCad 10 dialect. Without the name map the id is unknowable, so
+                # skip the via rather than model it on a guessed one -- unchanged
+                # behavior, and parse_kicad_pcb always passes a map.
+                if not name_to_id:
+                    continue
+                # Key on the RAW file text, exactly like every other name_to_id
+                # lookup (pads 3373, segments 4376, the zone/graphic sites).
+                # name_to_id is BUILT from the raw text -- _unescape_kicad_string's
+                # own docstring says so -- so unescaping first missed every net
+                # whose name carries a backslash. neo6502's `/GPIO22\\I2C1_SDA`
+                # resolved for its 11 segments and for none of its 4 vias, which
+                # then modelled as net 0 and graded as 8 phantom DRC violations
+                # against the net's own copper.
+                net_id = name_to_id[net_name] if net_name in name_to_id else name_to_id.get(_unescape_kicad_string(net_name) if '\\' in net_name else net_name, 0)
+            u = _VIA_UUID_RE.search(block)
         via_type = _via_type_from_block(block)
         layers = [geom[4], geom[5]]
         if via_type == 'through':
@@ -5617,12 +6333,15 @@ def extract_vias(content: str, name_to_id: Dict[str, int] = None) -> List[Via]:
             drill=float(geom[3]),
             layers=layers,
             net_id=net_id,
-            uuid=(u.group(1) if u else uuid_or_tstamp(block)),  # KiCad 6: (tstamp ...)
+            uuid=(_child_uuid(_v_ch_struct) if _v_ch_struct is not None else (u.group(1) if u else uuid_or_tstamp(block))),  # KiCad 6: (tstamp ...)
             # Read from the block, not from a capture group and not from a
             # second uuid-keyed pass over the file. The old v10 path needed
             # that pass (#225's O(vias x filesize) backtracking, guarded by a
             # linear pre-scan) and it could only reach vias that HAD a uuid.
-            free=bool(_VIA_FREE_RE.search(block)),
+            free=(
+                any((not _fa) or (_fa[0].strip('"') not in ('no', 'false', '0')) for _fa in _v_ch_struct.get('free', ()))
+                if _v_ch_struct is not None else bool(_VIA_FREE_RE.search(block))
+            ),
             locked=_track_locked(block),
             via_type=via_type,
         )
@@ -5858,15 +6577,73 @@ def _balanced_token_text(text: str, token: str) -> Optional[str]:
 def _via_spec_from_block(block: str) -> Dict[str, str]:
     """The tenting-family spec carried by ONE via block, as {token: inner text}.
 
-    Read from the block by token rather than by extending the via regexes: the
-    tokens are optional, differ by KiCad version, and one of them appearing
-    where a positional pattern did not expect it is exactly how #748 lost a via.
+    Codex P79-H4: extract protection tokens EXCLUSIVELY from structural depth-1
+    children of `(via ...)` using a quote-and-escape-aware S-expression walker
+    so quoted net names like `(net "SIG2(tenting (front no))")` or `(net "SIG2(capping yes)")`
+    NEVER spoof or override real via protection attributes!
     """
+    want = set(VIA_PROTECTION_TOKENS)
     spec: Dict[str, str] = {}
-    for token in VIA_PROTECTION_TOKENS:
-        inner = _balanced_token_text(block, token)
-        if inner is not None:
-            spec[token] = inner
+    n = len(block)
+    depth = 0
+    in_str = False
+    i = 0
+    while i < n:
+        ch = block[i]
+        if in_str:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            if depth == 2:
+                p = i + 1
+                while p < n and block[p] in ' \t\r\n':
+                    p += 1
+                q = p
+                while q < n and block[q] not in ' \t\r\n()"':
+                    q += 1
+                tok = block[p:q]
+                if tok in want:
+                    # Scan to matching ')' of this depth-2 child (preserving nested exprs!)
+                    j = q
+                    while j < n and depth >= 2:
+                        c2 = block[j]
+                        if in_str:
+                            if c2 == '\\':
+                                j += 2
+                                continue
+                            if c2 == '"':
+                                in_str = False
+                        elif c2 == '"':
+                            in_str = True
+                        elif c2 == '(':
+                            depth += 1
+                        elif c2 == ')':
+                            depth -= 1
+                            if depth == 1:
+                                break
+                        j += 1
+                    if depth == 1 and tok not in spec:
+                        spec[tok] = " ".join(block[q:j].split())
+                    i = j + 1
+                    continue
+            i += 1
+            continue
+        if ch == ')':
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        i += 1
     return spec
 
 
@@ -6237,12 +7014,13 @@ def _extract_via_protection_attrs(content: str) -> Dict[str, Dict[str, str]]:
     (``prevailing_via_protection_in_text``, the GUI's #751 fallback), and those
     genuinely need the uuid key.
     """
-    if not any(('(' + t) in content for t in VIA_PROTECTION_TOKENS):
+    if not any(t in content for t in VIA_PROTECTION_TOKENS):
         return {}
 
     out: Dict[str, Dict[str, str]] = {}
     for _start, block in _via_blocks(content):
-        via_uuid = uuid_or_tstamp(block)  # KiCad 6 vias carry (tstamp ...)
+        # Codex P79-H4: structural UUID resolution so quoted net names like `(net "SIG2(uuid FAKE)")` never hijack keys!
+        via_uuid = _block_uuid(block)  # KiCad 6 vias carry (tstamp ...)
         if not via_uuid:
             continue
         spec = _via_spec_from_block(block)
@@ -6321,7 +7099,7 @@ _STR_RE_SRC = r'"(?:[^"\\]|\\.)*"'
 _SHALLOW_TAIL_RE = re.compile(
     r'[^()"]*(?:(?:' + _STR_RE_SRC + r'|\([^()"]*(?:' + _STR_RE_SRC
     + r'[^()"]*)*\))[^()"]*)*\)')
-_SEXPR_TOKEN_RE = re.compile(_STR_RE_SRC + r'|[()]|[^\s()"]+')
+_SEXPR_TOKEN_RE = re.compile(_STR_RE_SRC + r'|#[^\r\n]*|[()]|[^\s()"#]+')
 _LOCKED_CHILD_RE = re.compile(r'\(locked(?:\s+(yes|no|true|false))?\s*\)')
 _NUM_TOKEN_RE = re.compile(r'^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$')
 
@@ -6335,6 +7113,8 @@ def _sexpr_children(block: str):
     depth = 0
     cur: Optional[List[str]] = None
     for t in _SEXPR_TOKEN_RE.findall(block):
+        if t[0] == '#':
+            continue
         if t == '(':
             depth += 1
             if depth == 2:
@@ -6362,10 +7142,15 @@ def _track_locked(block: str) -> bool:
     """
     if 'locked' not in block:
         return False
-    m = _LOCKED_CHILD_RE.search(block)
-    if m:
-        return m.group(1) in (None, 'yes', 'true')
-    return 'locked' in _sexpr_children(block)[1]
+    # Codex P78-M1: resolve lock strictly from structural depth-1 child tokens
+    # or bare words so quoted net names like `(net "SIG2(locked no)")` NEVER
+    # spoof or override an actual `(locked yes)` attribute!
+    _lch, _lbare = _sexpr_children(block)
+    for _largs in _lch.get('locked', ()):
+        if not _largs:
+            return True
+        return _largs[0].strip('"') in ('yes', 'true')
+    return 'locked' in _lbare
 
 
 def _child_floats(children, tok, n):
@@ -6387,16 +7172,26 @@ def _child_net(children, name_to_id):
         if a.startswith('"'):
             if not name_to_id:
                 return None
-            return name_to_id.get(a[1:-1], 0), True
+            _raw_nm = a[1:-1]
+            if _raw_nm in name_to_id:
+                return name_to_id[_raw_nm], True
+            _un_nm = _unescape_kicad_string(_raw_nm) if '\\' in _raw_nm else _raw_nm
+            return name_to_id.get(_un_nm, 0), True
         if _NUM_TOKEN_RE.match(a):
             return int(float(a)), False
+        # Codex P84-M3: resolve bare unquoted net names `( net DATA_P )` consistently
+        # across segments, arcs, vias, pads, and zones!
+        if not name_to_id:
+            return None
+        return name_to_id.get(a, 0), True
     return 0, bool(name_to_id)
 
 
 def _child_uuid(children) -> str:
     for args in children.get('uuid', ()):
-        if args and args[0].startswith('"'):
-            return args[0][1:-1]
+        if args:
+            _a0 = args[0]
+            return _a0[1:-1] if (len(_a0) >= 2 and _a0[0] == '"' and _a0[-1] == '"') else _a0
     for args in children.get('tstamp', ()):  # KiCad 6's spelling
         if args:
             return kiid_from_tstamp(args[0])
@@ -6406,26 +7201,81 @@ def _child_uuid(children) -> str:
 def _block_uuid(block: str) -> str:
     """A block's (uuid ...) wherever it sits; the fast path captures it only
     directly after (net ...)."""
-    if '(uuid' not in block and '(tstamp' not in block:
+    if 'uuid' not in block and 'tstamp' not in block:
         return ""
     return _child_uuid(_sexpr_children(block)[0])
 
 
 def _track_blocks(content: str):
-    """``(kind, start offset, block text)`` for every (segment ...) and (arc ...)
-    in file order, plus the offsets of blocks that never close."""
+    """``(kind, start offset, block text)`` for every root-level (segment ...)
+    and (arc ...) in file order, plus the offsets of blocks that never close.
+
+    Codex P86-H4 & P86-M4: structural comment- and string-aware root scanner
+    supporting whitespace after '(' (e.g. `( segment ... )`) while ignoring
+    quoted strings, comments, and footprint-nested blocks."""
     out = []
     unbalanced = []
-    for m in _TRACK_OPEN_RE.finditer(content):
-        t = _SHALLOW_TAIL_RE.match(content, m.end())
-        if t is not None:
-            out.append((m.group(1), m.start(), content[m.start():t.end()]))
+    n = len(content)
+    depth = 0
+    in_kicad_pcb = False
+    skip_until = 0
+    _tb_tok_re = _zone_scan_tok_re(content)
+    for m in _tb_tok_re.finditer(content):
+        pos = m.start()
+        if pos < skip_until:
             continue
-        j = find_matching_paren(content, m.start())
-        if j >= len(content) and not content.endswith(')'):
-            unbalanced.append(m.start())
-            continue
-        out.append((m.group(1), m.start(), content[m.start():j]))
+        tok = m.group(0)
+        if tok == '(':
+            depth += 1
+            if depth == 1 or (depth == 2 and in_kicad_pcb):
+                p = pos + 1
+                while p < n:
+                    _cht = content[p]
+                    if _cht in ' \t\r\n':
+                        p += 1
+                    elif _cht == '#':
+                        while p < n and content[p] not in '\r\n':
+                            p += 1
+                    else:
+                        break
+                q = p
+                while q < n and content[q] not in ' \t\r\n()"#':
+                    q += 1
+                tag = content[p:q]
+                if depth == 1 and tag == 'kicad_pcb':
+                    in_kicad_pcb = True
+                elif tag in ('segment', 'arc') and (q < n and content[q] in ' \t\r\n()#'):
+                    j = _find_matching_paren_ca(content, pos)
+                    if j >= n and not (j == n and content.endswith(')')):
+                        unbalanced.append(pos)
+                        skip_until = j
+                        depth -= 1
+                        continue
+                    if j == n:
+                        _dchk = 0
+                        _closed = False
+                        for _mc in _tb_tok_re.finditer(content, pos):
+                            _tc = _mc.group(0)
+                            if _tc == '(':
+                                _dchk += 1
+                            elif _tc == ')':
+                                _dchk -= 1
+                                if _dchk == 0:
+                                    _closed = True
+                                    break
+                        if not _closed:
+                            unbalanced.append(pos)
+                            skip_until = j
+                            depth -= 1
+                            continue
+                    out.append((tag, pos, content[pos:j]))
+                    skip_until = j
+                    depth -= 1
+        elif tok == ')':
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    in_kicad_pcb = False
     return out, unbalanced
 
 
@@ -6520,21 +7370,23 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
         # -- dropped, they fragmented arc-routed (human) boards into false gaps.
         # (The router never emits arcs; this only matters for ingested boards.)
         for (p0, p1) in _arc_to_segments((sx, sy), (mx, my), (ex, ey)):
-            out.append(_seg(p0[0], p0[1], p1[0], p1[1], width, layer, net_id,
-                            uuid, locked))
+            _aseg = _seg(p0[0], p0[1], p1[0], p1[1], width, layer, net_id,
+                         uuid, locked)
+            _aseg._from_arc = True
+            out.append(_aseg)
 
     blocks, unbalanced = _track_blocks(content)
     for off in unbalanced:
         unparsed.append((off, 'block never closes'))
     for kind, off, block in blocks:
         if kind == 'segment':
-            m = _SEG_CANON_NUM_RE.match(block)
+            m = None if '#' in block else _SEG_CANON_NUM_RE.match(block)
             named = False
-            if m is None and name_to_id:
+            if m is None and name_to_id and '#' not in block:
                 m = _SEG_CANON_NAMED_RE.match(block)
                 named = True
             if m is not None:
-                net_id = (name_to_id.get(m.group(7), 0) if named
+                net_id = ((name_to_id[m.group(7)] if m.group(7) in name_to_id else name_to_id.get(_unescape_kicad_string(m.group(7)) if '\\' in m.group(7) else m.group(7), 0)) if named
                           else int(m.group(7)))
                 (seg_named if named else seg_num).append(_seg(
                     float(m.group(1)), float(m.group(2)), float(m.group(3)),
@@ -6550,7 +7402,7 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
                 m = _ARC_CANON_NAMED_RE.match(block)
                 named = True
             if m is not None:
-                net_id = (name_to_id.get(m.group(9), 0) if named
+                net_id = ((name_to_id[m.group(9)] if m.group(9) in name_to_id else name_to_id.get(_unescape_kicad_string(m.group(9)) if '\\' in m.group(9) else m.group(9), 0)) if named
                           else int(m.group(9)))
                 _arc(arc_named if named else arc_num,
                      float(m.group(1)), float(m.group(2)), float(m.group(3)),
@@ -6588,7 +7440,10 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
             return 0
         tok = tok.strip()
         if tok.startswith('"'):
-            return name_to_id.get(tok[1:-1], 0) if name_to_id else 0
+            if not name_to_id:
+                return 0
+            _trn = tok[1:-1]
+            return name_to_id[_trn] if _trn in name_to_id else name_to_id.get(_unescape_kicad_string(_trn) if '\\' in _trn else _trn, 0)
         try:
             return int(tok)
         except ValueError:
@@ -6840,6 +7695,61 @@ def extract_segments(content: str, name_to_id: Dict[str, int] = None) -> List[Se
     return segments
 
 
+# Codex P88-H3: multiline-string-aware S-expression scanners (preserving `#` and
+# newlines inside valid quoted strings) with automatic single-line fallback ONLY
+# for malformed files that contain an unclosed quote (e.g. legacy typo fixtures).
+_ZONE_SCAN_TOK_ML_RE = re.compile(r'"(?:[^"\\]|\\.)*"|#[^\r\n]*|[()]')
+_ZONE_SCAN_TOK_SL_RE = re.compile(r'"(?:[^"\\\r\n]|\\.)*"|#[^\r\n]*|[()]')
+_ZONE_SCAN_TOK_RE = _ZONE_SCAN_TOK_ML_RE
+
+_STRIP_COMMENT_ML_RE = re.compile(r'("(?:[^"\\]|\\.)*")|#[^\r\n]*')
+_STRIP_COMMENT_SL_RE = re.compile(r'("(?:[^"\\\r\n]|\\.)*")|#[^\r\n]*')
+_STRIP_COMMENT_RE = _STRIP_COMMENT_ML_RE
+
+_UNCLOSED_QUOTE_CHK_RE = re.compile(r'"(?:[^"\\]|\\.)*"|#[^\r\n]*|(")')
+
+
+@functools.lru_cache(maxsize=8)
+def _has_unclosed_quote(text: str) -> bool:
+    if '"' not in text:
+        return False
+    if '#' not in text and '\\"' not in text:
+        return (text.count('"') & 1) != 0
+    for _m in _UNCLOSED_QUOTE_CHK_RE.finditer(text):
+        if _m.group(1) is not None:
+            return True
+    return False
+
+
+def _zone_scan_tok_re(text: str):
+    return _ZONE_SCAN_TOK_SL_RE if _has_unclosed_quote(text) else _ZONE_SCAN_TOK_ML_RE
+
+
+def _strip_sexpr_comments(text: str) -> str:
+    """Remove `#` line comments outside quoted strings (Codex P87-H4/H6, P88-H3)."""
+    if '#' not in text:
+        return text
+    rx = _STRIP_COMMENT_SL_RE if _has_unclosed_quote(text) else _STRIP_COMMENT_ML_RE
+    return rx.sub(lambda m: m.group(1) if m.group(1) is not None else '', text)
+
+
+def _find_matching_paren_ca(text: str, open_idx: int) -> int:
+    """Comment- and string-aware matching closing paren index (one past ')').
+    Falls back to fast find_matching_paren when no '#' exists in text."""
+    if '#' not in text:
+        return find_matching_paren(text, open_idx)
+    depth = 0
+    for m in _zone_scan_tok_re(text).finditer(text, open_idx):
+        tok = m.group(0)
+        if tok == '(':
+            depth += 1
+        elif tok == ')':
+            depth -= 1
+            if depth == 0:
+                return m.end()
+    return len(text)
+
+
 def _iter_zone_blocks(content: str):
     """Yield the inner body of each top-level ``(zone ...)`` block.
 
@@ -6859,6 +7769,47 @@ def _iter_zone_blocks(content: str):
     # (body, in_footprint): >= 2 tabs (or a deep space indent in legacy
     # space-indented files) marks a footprint-nested zone. Footprint-zone
     # polygon points are stored in BOARD coordinates, so no transform applies.
+    # Codex P85-H3: structural string-aware outer zone discovery (no newline or
+    # literal `(zone` dependency!) — handles inline `...)(zone ...)`, spaced
+    # `( zone ...)`, and footprint-nested `(footprint ... (zone ...))` while
+    # ignoring quoted strings and deep arbitrary sub-expressions.
+    def _scan_zone_spans(_txt: str):
+        _out = []
+        _n = len(_txt)
+        _in_zone_end = 0
+        _fp_end = 0
+        for _m in _zone_scan_tok_re(_txt).finditer(_txt):
+            _tok = _m.group(0)
+            if _tok != '(':
+                continue
+            _pos = _m.start()
+            if _pos < _in_zone_end:
+                continue
+            _p = _pos + 1
+            while _p < _n:
+                _chp = _txt[_p]
+                if _chp in ' \t\r\n':
+                    _p += 1
+                elif _chp == '#':
+                    while _p < _n and _txt[_p] not in '\r\n':
+                        _p += 1
+                else:
+                    break
+            _q = _p
+            while _q < _n and _txt[_q] not in ' \t\r\n()"#':
+                _q += 1
+            _tag = _txt[_p:_q]
+            if _tag in ('footprint', 'module'):
+                if _pos >= _fp_end:
+                    _fp_end = _find_matching_paren_ca(_txt, _pos)
+            elif _tag == 'zone':
+                _ze_end = _find_matching_paren_ca(_txt, _pos)
+                _ze = _ze_end - 1
+                if _ze > _q:
+                    _out.append((_q, _ze, _pos < _fp_end))
+                _in_zone_end = _ze_end
+        return _out
+
     memo = _PARSE_MEMO
     if memo is not None:
         zmap = memo.get('zone_blocks')
@@ -6868,35 +7819,12 @@ def _iter_zone_blocks(content: str):
         spans = zmap.get(cid)
         if spans is None:
             memo['live'][cid] = content
-            zone_start_pattern = r'\r?\n([\t ]*)\(zone(?=[\s(])'
-            spans = []
-            for start_match in re.finditer(zone_start_pattern, content):
-                indent = start_match.group(1)
-                in_footprint = indent.count('\t') >= 2 or \
-                    ('\t' not in indent and len(indent) >= 4)
-                open_idx = content.index('(', start_match.start())
-                zone_end = find_matching_paren(content, open_idx) - 1
-                body_start = open_idx + len('(zone')
-                if zone_end <= body_start:
-                    continue
-                spans.append((body_start, zone_end, in_footprint))
+            spans = _scan_zone_spans(content)
             zmap[cid] = spans
         for body_start, zone_end, in_footprint in spans:
             yield content[body_start:zone_end], in_footprint
         return
-    zone_start_pattern = r'\r?\n([\t ]*)\(zone(?=[\s(])'
-    for start_match in re.finditer(zone_start_pattern, content):
-        indent = start_match.group(1)
-        in_footprint = indent.count('\t') >= 2 or \
-            ('\t' not in indent and len(indent) >= 4)
-        # Find the matching closing paren (string-aware, so a lone paren inside
-        # a quoted token cannot run the scan past the zone end — see issue #113).
-        # start_match begins at the newline before "(zone"; locate that "(".
-        open_idx = content.index('(', start_match.start())
-        zone_end = find_matching_paren(content, open_idx) - 1
-        body_start = open_idx + len('(zone')
-        if zone_end <= body_start:
-            continue
+    for body_start, zone_end, in_footprint in _scan_zone_spans(content):
         yield content[body_start:zone_end], in_footprint
 
 
@@ -7187,9 +8115,9 @@ def kicad_arc_polyline(start: Tuple[int, int], mid: Tuple[int, int],
     return pts
 
 
-_OUTLINE_VERTEX_RE = re.compile(r'\((xy|arc)(?=[\s(])')
-_OUTLINE_XY_RE = re.compile(r'\(xy\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s*\)')
-_OUTLINE_ARC_PT_RE = re.compile(r'\((start|mid|end)\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s*\)')
+_OUTLINE_VERTEX_RE = re.compile(r'\(\s*(xy|arc)(?=[\s(])')
+_OUTLINE_XY_RE = re.compile(r'\(\s*xy\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s*\)')
+_OUTLINE_ARC_PT_RE = re.compile(r'\(\s*(start|mid|end)\s+([-+\d.eE]+)\s+([-+\d.eE]+)\s*\)')
 
 
 class _KicadOutlineChain:
@@ -7296,31 +8224,61 @@ class _KicadOutlineChain:
 
 
 def _read_outline_chain(pts_text: str, closed: bool) -> '_KicadOutlineChain':
-    """Every `(xy ..)` / `(arc ..)` vertex of a `(pts ...)` through a
-    `_KicadOutlineChain`, as KiCad's parseOutlinePoints feeds them."""
+    """Every structural `(xy ..)` / `(arc ..)` child of a `(pts ...)` through a
+    `_KicadOutlineChain`, as KiCad's parseOutlinePoints feeds them.
+
+    Codex P87-H4: comment- and string-aware structural traversal so commented
+    vertices like `# (xy 11 13)` can NEVER notch or weaken keepouts/fills."""
     chain = _KicadOutlineChain(closed=closed)
-    pos = 0
-    while True:
-        m = _OUTLINE_VERTEX_RE.search(pts_text, pos)
-        if not m:
-            break
-        if m.group(1) == 'xy':
-            xm = _OUTLINE_XY_RE.match(pts_text, m.start())
-            pos = m.end()
+    clean_text = _strip_sexpr_comments(pts_text)
+    # Locate the structural (pts ...) container if wrapped in (polygon ...)/(filled_polygon ...)
+    pts_node = None
+    _s_clean = clean_text.lstrip()
+    if _s_clean.startswith('('):
+        # Inspect outer tag
+        _p = 1
+        while _p < len(_s_clean) and _s_clean[_p] in ' \t\r\n':
+            _p += 1
+        _q = _p
+        while _q < len(_s_clean) and _s_clean[_q] not in ' \t\r\n()"':
+            _q += 1
+        _outer_tag = _s_clean[_p:_q]
+        if _outer_tag == 'pts':
+            pts_node = _s_clean
+            _child_depth = 2
+        elif _outer_tag in ('xy', 'arc'):
+            pts_node = clean_text
+            _child_depth = 1
+        else:
+            for _ctag, _cbody in _iter_direct_sexpr_children(_s_clean, target_depth=2):
+                if _ctag == 'pts':
+                    pts_node = _cbody
+                    _child_depth = 2
+                    break
+            if pts_node is None:
+                pts_node = clean_text
+                _child_depth = 1
+    else:
+        pts_node = clean_text
+        _child_depth = 1
+
+    for _vtag, _vbody in _iter_direct_sexpr_children(pts_node, target_depth=_child_depth):
+        if _vtag == 'xy':
+            xm = _OUTLINE_XY_RE.fullmatch(_vbody.strip())
             if not xm:
                 continue
             chain.append_xy((_board_iu(xm.group(1)), _board_iu(xm.group(2))),
                             (float(xm.group(1)), float(xm.group(2))))
-            pos = xm.end()
-            continue
-        end = find_matching_paren(pts_text, m.start())
-        body = pts_text[m.start():end]
-        pos = end
-        got = {k: (_board_iu(x), _board_iu(y))
-               for k, x, y in _OUTLINE_ARC_PT_RE.findall(body)}
-        if len(got) != 3:
-            continue          # pcbnew refuses the file; nothing to mirror
-        chain.append_arc(got['start'], got['mid'], got['end'])
+        elif _vtag == 'arc':
+            got = {}
+            for _atag, _abody in _iter_direct_sexpr_children(_vbody, target_depth=2):
+                if _atag in ('start', 'mid', 'end'):
+                    am = _OUTLINE_ARC_PT_RE.fullmatch(_abody.strip())
+                    if am:
+                        got[am.group(1)] = (_board_iu(am.group(2)), _board_iu(am.group(3)))
+            if len(got) != 3:
+                continue
+            chain.append_arc(got['start'], got['mid'], got['end'])
     return chain
 
 
@@ -7360,88 +8318,119 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
     copper_layers = None  # the board's copper stack, read once if a zone says *.Cu
 
     for zone_content, in_footprint in _iter_zone_blocks(content):
-        # Rule areas are routing restrictions, not copper -- skip regardless
-        # of net clause. v5/v6 keepouts DO carry (net 0), so the old skip
-        # (inside the no-numeric-net branch only) would have modeled them as
-        # phantom net-0 pours once single-line zones parse (#369 A5).
-        if '(keepout' in zone_content:
+        # Codex P83-H2: resolve keepout, `(net ...)`, and `(net_name ...)` ONLY
+        # from structural direct depth-1 children of `(zone ...)` so quoted zone
+        # names such as `(name "note ( net 1 )")` can NEVER override net membership!
+        # Codex P83-H2 & P84-H2: resolve EVERY zone field strictly from direct
+        # depth-1 structural children of `(zone ...)` so quoted zone names like
+        # `(name "note (layer B.Cu) (priority 5) (keepout ...)")` can NEVER override
+        # net, layer, priority, clearance, island_removal_mode, or outline polygons!
+        _z_is_keepout = False
+        _z_net_child = None
+        _z_net_name_child = None
+        _z_layer_child = None
+        _z_layers_child = None
+        _z_uuid_child = None
+        _z_tstamp_child = None
+        _z_prio_child = None
+        _z_fill_child = None
+        _z_cp_child = None
+        _z_mth_child = None
+        _z_attr_children = []
+        _z_poly_children = []
+        for _ztag, _zchild in _iter_direct_sexpr_children(zone_content, target_depth=1):
+            if _ztag == 'keepout':
+                _z_is_keepout = True
+                break
+            elif _ztag == 'net' and _z_net_child is None:
+                _z_net_child = _zchild
+            elif _ztag == 'net_name' and _z_net_name_child is None:
+                _z_net_name_child = _zchild
+            elif _ztag == 'layer' and _z_layer_child is None:
+                _z_layer_child = _zchild
+            elif _ztag == 'layers' and _z_layers_child is None:
+                _z_layers_child = _zchild
+            elif _ztag == 'uuid' and _z_uuid_child is None:
+                _z_uuid_child = _zchild
+            elif _ztag == 'tstamp' and _z_tstamp_child is None:
+                _z_tstamp_child = _zchild
+            elif _ztag == 'priority' and _z_prio_child is None:
+                _z_prio_child = _zchild
+            elif _ztag == 'fill' and _z_fill_child is None:
+                _z_fill_child = _zchild
+            elif _ztag == 'connect_pads' and _z_cp_child is None:
+                _z_cp_child = _zchild
+            elif _ztag == 'min_thickness' and _z_mth_child is None:
+                _z_mth_child = _zchild
+            elif _ztag == 'attr':
+                _z_attr_children.append(_zchild)
+            elif _ztag == 'polygon':
+                _z_poly_children.append(_zchild)
+        if _z_is_keepout:
             continue
-        # Extract net id - try KiCad 9 format first, then KiCad 10
-        net_match = re.search(r'\(net\s+(\d+)\)', zone_content)
-        net_match_v10 = None
-        if net_match:
-            net_id = int(net_match.group(1))
-        else:
-            # KiCad 10: (net "name") - first net reference in zone. Look up
-            # the RAW token: name_to_id is keyed by the raw FILE TEXT, not by
-            # the unescaped Net.name -- extract_nets says so and every other
-            # site (pads, segments, vias) reads it that way. This comment used
-            # to claim the opposite and unescape first, which is the same
-            # defect #369 A12 meant to fix: measured, a zone on
-            # `/GPIO22\\I2C1_SDA` resolved to net 0 while the identical
-            # segment token resolved to 4.
-            if name_to_id:
-                net_match_v10 = re.search(r'\(net\s+"%s"\)' % _ESC_STR, zone_content)
-            if net_match_v10:
-                net_id = name_to_id.get(net_match_v10.group(1), 0)
-                # The DISPLAY name is unescaped, which is all #369 A12 was
-                # ever about (a raw net_name evaded --nets filters and zone
-                # dedup keys). The LOOKUP above is the half that must stay raw.
-                net_name_v10 = _unescape_kicad_string(net_match_v10.group(1))
+
+        # Extract net id from structural `(net ...)` child
+        net_id = 0
+        net_name_v10 = None
+        if _z_net_child is not None:
+            _z_net_child = _strip_sexpr_comments(_z_net_child).strip()
+            _nm_num = re.fullmatch(r'\(\s*net\s+(\d+)\s*\)', _z_net_child)
+            if _nm_num:
+                net_id = int(_nm_num.group(1))
             else:
-                # No net clause at all: a NO-NET copper pour (net 0). It still
-                # pours real copper (nitrokey decorative fills), and pcbnew
-                # keeps it -- dropping it under-modelled the board. (vfo_ctrl's
-                # net-less zones are F.Mask / B.Mask openings, not copper; the
-                # non-copper skip below drops those on both fronts.)
-                net_id = 0
+                _nm_q = re.fullmatch(r'\(\s*net\s+"%s"\s*\)' % _ESC_STR, _z_net_child)
+                if _nm_q:
+                    if name_to_id:
+                        _zrn = _nm_q.group(1)
+                        net_id = name_to_id[_zrn] if _zrn in name_to_id else name_to_id.get(_unescape_kicad_string(_zrn) if '\\' in _zrn else _zrn, 0)
+                        net_name_v10 = _unescape_kicad_string(_nm_q.group(1))
+                else:
+                    _nm_num_q = re.fullmatch(r'\(\s*net\s+(\d+)\s+"%s"\s*\)' % _ESC_STR, _z_net_child)
+                    if _nm_num_q:
+                        net_id = int(_nm_num_q.group(1))
+                        net_name_v10 = _unescape_kicad_string(_nm_num_q.group(2))
+                    else:
+                        _nm_bare = _BARE_NET_REF_RE.fullmatch(_z_net_child)
+                        if _nm_bare:
+                            _bn = _nm_bare.group(1)
+                            if _bn in (name_to_id or {}):
+                                net_id = name_to_id[_bn]
+                                net_name_v10 = _bn
+                            else:
+                                _nm_bn = re.match(r'\(\s*net\s+(\d+)\s', _z_net_child)
+                                if _nm_bn:
+                                    net_id = int(_nm_bn.group(1))
+                                    net_name_v10 = _bn
 
-        # Extract net name. Unescaped like every other net_name in the model
-        # (#369 A12: zones kept the RAW file text, so backslash/quote-named
-        # plane nets evaded --nets filters and zone dedup keys).
-        net_name_match = re.search(r'\(net_name\s+"%s"\)' % _ESC_STR, zone_content)
-        if net_name_match:
-            net_name = _unescape_kicad_string(net_name_match.group(1))
-        elif net_match_v10 is not None:
-            # KiCad 10: net name was already captured (and unescaped) above
+        # Codex P89-H3: normalize ALL structurally extracted zone children
+        # (including nested fill/connect_pads fields) by stripping `#` comments
+        # before matching, and NEVER silently default malformed island_removal_mode to 0!
+        net_name = ""
+        if _z_net_name_child is not None:
+            _z_net_name_child = _strip_sexpr_comments(_z_net_name_child).strip()
+            _nnm_q = re.fullmatch(r'\(\s*net_name\s+"%s"\s*\)' % _ESC_STR, _z_net_name_child)
+            if _nnm_q:
+                net_name = _unescape_kicad_string(_nnm_q.group(1))
+            else:
+                _nnm_b = re.fullmatch(r'\(\s*net_name\s+([^\s()"]+)\s*\)', _z_net_name_child)
+                if _nnm_b:
+                    net_name = _nnm_b.group(1)
+        elif net_name_v10 is not None:
             net_name = net_name_v10
-        else:
-            net_name = ""
 
-        # Extract layer(s). A zone can span several copper layers via
-        # (layers "F.Cu" "In2.Cu" ...) -- emit one Zone per copper layer so the
-        # obstacle/connectivity model sees its copper everywhere it exists
-        # (single-layer (layer "...") zones are the common case). Search the
-        # zone HEADER only: each (filled_polygon ...) inside the zone carries
-        # its own (layer "...") tag, which would mask the (layers ...) clause
-        # and pin a 5-layer zone to just its first filled layer.
-        _hdr_end = len(zone_content)
-        for _tok in ('(polygon', '(filled_polygon', '(keepout'):
-            _i = zone_content.find(_tok)
-            if _i != -1:
-                _hdr_end = min(_hdr_end, _i)
-        zone_header = zone_content[:_hdr_end]
-        # Layer tokens are UNQUOTED in v5/v6 files ((layer F.Cu)) -- accept
-        # both spellings (#369 A5).
-        layer_match = re.search(r'\(layer\s+"?([^")\s]+)"?\)', zone_header)
-        if layer_match:
-            # A zone on one NON-copper layer (a mask opening, a silkscreen
-            # fill) is not copper -- pcbnew strips its net on load -- and
-            # pcb.zones is copper: skip it, as a (layers ...) zone naming no
-            # copper layer always was, and as build_pcb_data_from_board does.
-            if not layer_match.group(1).endswith('.Cu'):
+        zone_layers = []
+        if _z_layer_child is not None:
+            _z_layer_child = _strip_sexpr_comments(_z_layer_child).strip()
+            _lm1 = re.fullmatch(r'\(\s*layer\s+"?([^")\s]+)"?\s*\)', _z_layer_child)
+            if not _lm1 or not _lm1.group(1).endswith('.Cu'):
                 continue
-            zone_layers = [layer_match.group(1)]
-        else:
-            layers_match = re.search(r'\(layers\s+([^)]+)\)', zone_header)
-            if not layers_match:
+            zone_layers = [_lm1.group(1)]
+        elif _z_layers_child is not None:
+            _z_layers_child = _strip_sexpr_comments(_z_layers_child).strip()
+            _lms = re.fullmatch(r'\(\s*layers\s+([^)]+)\)', _z_layers_child)
+            if not _lms:
                 continue
-            # KiCad 6 spells a two-face pour (layers F&B.Cu) and an all-copper
-            # one (layers *.Cu); pcbnew loads them as F.Cu + B.Cu and as every
-            # copper layer. Kept literally, each became ONE zone on a layer
-            # nothing else recognizes, so the pour vanished from the model.
-            zone_layers = []
-            for l in layer_list_tokens(layers_match.group(1)):
+            for l in layer_list_tokens(_lms.group(1)):
                 if l == 'F&B.Cu':
                     names = ['F.Cu', 'B.Cu']
                 elif l == '*.Cu':
@@ -7455,97 +8444,102 @@ def extract_zones(content: str, name_to_id: Dict[str, int] = None) -> List[Zone]
                         zone_layers.append(nm)
             if not zone_layers:
                 continue
+        else:
+            continue
         layer = zone_layers[0]
 
-        uuid = uuid_or_tstamp(zone_header)  # KiCad 6 zones carry (tstamp ...)
+        uuid = ''
+        if _z_uuid_child is not None:
+            _z_uuid_child = _strip_sexpr_comments(_z_uuid_child).strip()
+            _um = re.fullmatch(r'\(\s*uuid\s+"?([^"\s)]+)"?\s*\)', _z_uuid_child)
+            if _um:
+                uuid = _um.group(1)
+        elif _z_tstamp_child is not None:
+            _z_tstamp_child = _strip_sexpr_comments(_z_tstamp_child).strip()
+            _tm = re.fullmatch(r'\(\s*tstamp\s+"?([0-9A-Fa-f-]+)"?\s*\)', _z_tstamp_child)
+            if _tm:
+                uuid = kiid_from_tstamp(_tm.group(1))
 
-        # Fill semantics (#350). All three live before the polygon blocks, so
-        # the header slice covers them: (priority N) is a direct zone child;
-        # island_removal_mode / island_area_min sit inside the (fill ...) block.
-        # Absent tokens mean KiCad defaults: priority 0, mode 0 (always remove
-        # isolated islands).
-        prio_match = re.search(r'\(priority\s+(\d+)\)', zone_header)
-        priority = int(prio_match.group(1)) if prio_match else 0
-        irm_match = re.search(r'\(island_removal_mode\s+(\d+)\)', zone_header)
-        island_removal_mode = int(irm_match.group(1)) if irm_match else 0
-        iam_match = re.search(r'\(island_area_min\s+([\d.]+)\)', zone_header)
-        island_area_min = float(iam_match.group(1)) if iam_match else 0.0
-        # Fill-model inputs (#validator-parity): the pour's own clearance
-        # lives under (connect_pads ... (clearance X)); min_thickness is a
-        # direct child. Absent (older files) -> None; the fill model then
-        # falls back to routing_defaults.
-        zcl_match = re.search(r'\(clearance\s+([\d.]+)\)', zone_header)
-        zone_clearance_val = float(zcl_match.group(1)) if zcl_match else None
-        mth_match = re.search(r'\(min_thickness\s+([\d.]+)\)', zone_header)
-        zone_min_th = float(mth_match.group(1)) if mth_match else None
-        # Issue #30: parse thermal-relief pad connection mode and thermal gap/bridge width
-        _cp_match = re.search(
-            r'\(connect_pads(?:\s+([A-Za-z_]+))?[\s()]',
-            zone_header,
-        )
-        _cp_tok = (_cp_match.group(1) or '').lower() if _cp_match else ''
-        if _cp_tok in ('yes', 'solid'):
-            zone_connect_pads = 'solid'
-        elif _cp_tok in ('no', 'none'):
-            zone_connect_pads = 'none'
-        elif _cp_tok in ('thru_hole_only', 'thru_hole_thermals'):
-            zone_connect_pads = 'thru_hole_only'
-        else:
-            zone_connect_pads = 'thermal'
+        priority = 0
+        if _z_prio_child is not None:
+            _z_prio_child = _strip_sexpr_comments(_z_prio_child).strip()
+            _pm = re.fullmatch(r'\(\s*priority\s+(\d+)\s*\)', _z_prio_child)
+            if _pm:
+                priority = int(_pm.group(1))
+
         _NUM_RE = r'[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?'
-        _tg_match = re.search(r'\(thermal_gap\s+(' + _NUM_RE + r')\)', zone_header)
-        zone_thermal_gap = float(_tg_match.group(1)) if _tg_match else None
-        _tb_match = re.search(r'\(thermal_bridge_width\s+(' + _NUM_RE + r')\)', zone_header)
-        zone_thermal_bridge = float(_tb_match.group(1)) if _tb_match else None
-        _tba_match = re.search(r'\(thermal_bridge_angle\s+(' + _NUM_RE + r')\)', zone_header)
-        zone_thermal_angle = float(_tba_match.group(1)) if _tba_match else None
-        # #1164: a teardrop area is (attr (teardrop (type padvia|track_end)))
-        # in the header. A pad's own `(teardrops ...)` settings never reach a
-        # zone block.
-        is_teardrop = re.search(r'\(attr\s*\(teardrop[\s)]', zone_header) is not None
+        island_removal_mode = 0
+        island_area_min = 0.0
+        zone_thermal_gap = None
+        zone_thermal_bridge = None
+        zone_thermal_angle = None
+        if _z_fill_child is not None:
+            for _ftag, _fchild_raw in _iter_direct_sexpr_children(_z_fill_child, target_depth=2):
+                _fchild = _strip_sexpr_comments(_fchild_raw).strip()
+                if _ftag == 'island_removal_mode':
+                    _m = re.fullmatch(r'\(\s*island_removal_mode\s+(\d+)\s*\)', _fchild)
+                    if _m:
+                        island_removal_mode = int(_m.group(1))
+                    else:
+                        island_removal_mode = -1
+                elif _ftag == 'island_area_min':
+                    _m = re.fullmatch(r'\(\s*island_area_min\s+(' + _NUM_RE + r')\s*\)', _fchild)
+                    if _m:
+                        island_area_min = float(_m.group(1))
+                elif _ftag == 'thermal_gap':
+                    _m = re.fullmatch(r'\(\s*thermal_gap\s+(' + _NUM_RE + r')\s*\)', _fchild)
+                    if _m:
+                        zone_thermal_gap = float(_m.group(1))
+                elif _ftag == 'thermal_bridge_width':
+                    _m = re.fullmatch(r'\(\s*thermal_bridge_width\s+(' + _NUM_RE + r')\s*\)', _fchild)
+                    if _m:
+                        zone_thermal_bridge = float(_m.group(1))
+                elif _ftag == 'thermal_bridge_angle':
+                    _m = re.fullmatch(r'\(\s*thermal_bridge_angle\s+(' + _NUM_RE + r')\s*\)', _fchild)
+                    if _m:
+                        zone_thermal_angle = float(_m.group(1))
 
-        # Extract polygon points - find (pts ...) and extract xy coordinates
-        pts_start = zone_content.find('(pts')
-        if pts_start < 0:
+        zone_clearance_val = None
+        zone_connect_pads = 'thermal'
+        if _z_cp_child is not None:
+            _z_cp_clean = _strip_sexpr_comments(_z_cp_child).strip()
+            _cp_match = re.match(r'\(\s*connect_pads(?:\s+([A-Za-z_]+))?[\s()]', _z_cp_clean)
+            _cp_tok = (_cp_match.group(1) or '').lower() if _cp_match else ''
+            if _cp_tok in ('yes', 'solid'):
+                zone_connect_pads = 'solid'
+            elif _cp_tok in ('no', 'none'):
+                zone_connect_pads = 'none'
+            elif _cp_tok in ('thru_hole_only', 'thru_hole_thermals'):
+                zone_connect_pads = 'thru_hole_only'
+            for _ctag, _cchild_raw in _iter_direct_sexpr_children(_z_cp_child, target_depth=2):
+                if _ctag == 'clearance' and zone_clearance_val is None:
+                    _cchild = _strip_sexpr_comments(_cchild_raw).strip()
+                    _m = re.fullmatch(r'\(\s*clearance\s+(' + _NUM_RE + r')\s*\)', _cchild)
+                    if _m:
+                        zone_clearance_val = float(_m.group(1))
+
+        zone_min_th = None
+        if _z_mth_child is not None:
+            _z_mth_child = _strip_sexpr_comments(_z_mth_child).strip()
+            _m = re.fullmatch(r'\(\s*min_thickness\s+(' + _NUM_RE + r')\s*\)', _z_mth_child)
+            if _m:
+                zone_min_th = float(_m.group(1))
+
+        is_teardrop = any(
+            _atag == 'teardrop'
+            for _ac in _z_attr_children
+            for _atag, _ in _iter_direct_sexpr_children(_ac, target_depth=2)
+        )
+
+        # Extract outer polygon and hole polygons strictly from direct `(polygon ...)` children
+        if not _z_poly_children:
             continue
-
-        # Find matching closing paren for (pts
-        paren_count = 0
-        pts_end = pts_start
-        for i in range(pts_start, len(zone_content)):
-            if zone_content[i] == '(':
-                paren_count += 1
-            elif zone_content[i] == ')':
-                paren_count -= 1
-                if paren_count == 0:
-                    pts_end = i
-                    break
-
-        pts_content = zone_content[pts_start:pts_end + 1]
-        # The outline as pcbnew loads it (`zone_outline_points`): an
-        # `(arc ...)` vertex becomes KiCad's own polyline -- reading only
-        # `(xy ...)` dropped an all-arc outline's zone outright (key_ripper's
-        # F&B.Cu GND pour) and cut the arcs out of a mixed one -- and a
-        # CONSECUTIVE coincident vertex is dropped, as
-        # SHAPE_LINE_CHAIN::Append (integer-nm compare) skips it on load
-        # (route_planes rewrites can emit these; parser parity used to flag a
-        # phantom vertex-count mismatch), and so is a last vertex repeating
-        # the first (pcbnew closes the outline as it parses it; a KiCad
-        # 5-converted board writes one on every zone). Collinear runs are KEPT.
-        polygon = zone_outline_points(pts_content)
-
+        polygon = zone_outline_points(_z_poly_children[0])
         if not polygon:
             continue
-
-        # #1279: every later (polygon ...) block of the zone is a hole in its
-        # outline; the (filled_polygon ...) blocks after them are the fill.
         holes = []
-        _fill_at = zone_content.find('(filled_polygon')
-        for _hm in re.finditer(r'\(polygon\b', zone_content):
-            if _hm.start() <= pts_start or (_fill_at != -1 and _hm.start() > _fill_at):
-                continue
-            _he = find_matching_paren(zone_content, _hm.start())
-            _hole = zone_outline_points(zone_content[_hm.start():_he])
+        for _hp in _z_poly_children[1:]:
+            _hole = zone_outline_points(_hp)
             if len(_hole) >= 3:
                 holes.append(_hole)
 
@@ -7587,74 +8581,79 @@ def extract_keepouts(content: str) -> List[dict]:
     """
     keepouts = []
     for zc, in_footprint in _iter_zone_blocks(content):
-        # The keepout clause holds nested sub-clauses, e.g.
-        #   (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) ...)
-        # so capture its full balanced-paren body rather than just the first ).
-        ko_start = zc.find('(keepout')
-        if ko_start < 0:
+        # Codex P84-H3: use the SAME structural direct-child extraction as
+        # extract_zones() so `( keepout ... )` with leading/internal whitespace
+        # is parsed accurately AND fake `(keepout ...)` inside `(name "...")`
+        # NEVER produces a spurious keepout!
+        ko_body = None
+        _ko_layers_child = None
+        _ko_layer_child = None
+        _ko_name_child = None
+        _ko_poly_children = []
+        for _ktag, _kchild in _iter_direct_sexpr_children(zc, target_depth=1):
+            if _ktag == 'keepout' and ko_body is None:
+                ko_body = _kchild
+            elif _ktag == 'layers' and _ko_layers_child is None:
+                _ko_layers_child = _kchild
+            elif _ktag == 'layer' and _ko_layer_child is None:
+                _ko_layer_child = _kchild
+            elif _ktag == 'name' and _ko_name_child is None:
+                _ko_name_child = _kchild
+            elif _ktag == 'polygon':
+                _ko_poly_children.append(_kchild)
+        if ko_body is None:
             continue
-        pc = 0
-        ko_end = ko_start
-        for i in range(ko_start, len(zc)):
-            if zc[i] == '(':
-                pc += 1
-            elif zc[i] == ')':
-                pc -= 1
-                if pc == 0:
-                    ko_end = i
-                    break
-        ko_body = zc[ko_start:ko_end + 1]
-        tracks_allowed = 'tracks not_allowed' not in ko_body
-        vias_allowed = 'vias not_allowed' not in ko_body
-        # #477: KiCad's filler subtracts (copperpour not_allowed) areas from
-        # zone fill, splitting planes into islands -- the fill model must see
-        # them or it grades keep-out-split planes as one piece.
-        copper_pour_allowed = 'copperpour not_allowed' not in ko_body
 
-        # Layers: (layers "F.Cu" "In1.Cu" ...) or single (layer "F.Cu").
-        # v5/v6 write tokens UNQUOTED ((layers F&B.Cu)) -- accept both (#369 A5).
-        lm = re.search(r'\(layers\s+([^)]+)\)', zc) or re.search(r'\(layer\s+("?[^")\s]+"?)\)', zc)
-        layers = (set(sorted(t.strip('"') for t in re.findall(r'"[^"]+"|\S+', lm.group(1))))
-                  if lm else set())
+        tracks_allowed = True
+        vias_allowed = True
+        copper_pour_allowed = True
+        for _ptag, _pchild in _iter_direct_sexpr_children(ko_body, target_depth=2):
+            _pclean = _strip_sexpr_comments(_pchild).strip()
+            _pm = re.fullmatch(r'\(\s*([^\s()"]+)\s+([^\s()"]+)\s*\)', _pclean)
+            if not _pm:
+                continue
+            _pkey, _pval = _pm.group(1), _pm.group(2)
+            if _pkey == 'tracks' and _pval == 'not_allowed':
+                tracks_allowed = False
+            elif _pkey == 'vias' and _pval == 'not_allowed':
+                vias_allowed = False
+            elif _pkey == 'copperpour' and _pval == 'not_allowed':
+                copper_pour_allowed = False
 
-        # Outline polygons. A rule area can have several (polygon (pts ...))
-        # blocks: the first is the outer outline, any further ones are HOLES
-        # (even-odd fill). An edge-keepout ring is the board rectangle with an
-        # inset hole; parsing only the first polygon collapses the ring to its
-        # bounding box and bans the whole board (issue #95). Capture them all.
+        layers = set()
+        if _ko_layers_child is not None:
+            _klc = _strip_sexpr_comments(_ko_layers_child).strip()
+            _lm = re.fullmatch(r'\(\s*layers\s+([^)]+)\)', _klc)
+            if _lm:
+                layers = set(sorted(t.strip('"') for t in re.findall(r'"[^"]+"|\S+', _lm.group(1))))
+        elif _ko_layer_child is not None:
+            _kl1 = _strip_sexpr_comments(_ko_layer_child).strip()
+            _lm = re.fullmatch(r'\(\s*layer\s+("?[^")\s]+"?)\s*\)', _kl1)
+            if _lm:
+                layers = {_lm.group(1).strip('"')}
+
         polys = []
-        search = 0
-        while True:
-            p_start = zc.find('(polygon', search)
-            if p_start < 0:
-                break
-            pc = 0
-            p_end = p_start
-            for i in range(p_start, len(zc)):
-                if zc[i] == '(':
-                    pc += 1
-                elif zc[i] == ')':
-                    pc -= 1
-                    if pc == 0:
-                        p_end = i
-                        break
-            # As pcbnew loads it, `(arc ...)` vertices included: a rule area
-            # drawn with rounded corners kept only its straight runs, and an
-            # all-arc one (a round keep-out) was dropped.
-            pts = zone_outline_points(zc[p_start:p_end + 1])
+        for _pc in _ko_poly_children:
+            pts = zone_outline_points(_pc)
             if len(pts) >= 3:
                 polys.append(pts)
-            search = p_end + 1
         if not polys:
             continue
-        # The zone's own (name "..."): the first one in the block -- no
-        # sub-clause of a zone carries a (name ...) of its own.
-        nm = re.search(r'\(name\s+"((?:[^"\\]|\\.)*)"\s*\)', zc)
+        _kname = ''
+        if _ko_name_child is not None:
+            _knc = _strip_sexpr_comments(_ko_name_child).strip()
+            _nm = re.fullmatch(r'\(\s*name\s+"((?:[^"\\]|\\.)*)"\s*\)', _knc)
+            if _nm:
+                _kname = _nm.group(1).replace('\\"', '"')
+            else:
+                _nmb = re.fullmatch(r'\(\s*name\s+([^\s()"]+)\s*\)', _knc)
+                if _nmb:
+                    _kname = _nmb.group(1)
         keepouts.append({'polygon': polys[0], 'holes': polys[1:], 'layers': layers,
                          'tracks_allowed': tracks_allowed, 'vias_allowed': vias_allowed,
                          'copper_pour_allowed': copper_pour_allowed,
                          'in_footprint': in_footprint,
-                         'name': nm.group(1).replace('\\"', '"') if nm else ''})
+                         'name': _kname})
     return keepouts
 
 
@@ -7669,6 +8668,7 @@ def release_text_caches() -> None:
     with `maxsize=2` twice that. `parse_kicad_pcb` calls this as it returns;
     a writer that scans a board's text calls it when done."""
     _mask_pad_primitives.cache_clear()
+    _has_unclosed_quote.cache_clear()
     _footprint_blocks_by_key_cached.cache_clear()
     _footprint_edge_points_by_ref_cached.cache_clear()
 
@@ -7831,7 +8831,7 @@ def _clone_pcb_data(p: PCBData, filepath: str) -> PCBData:
             a2.shape_pad = _clone_pad_obj(a.shape_pad, pad_map, _c)
         apertures.append(a2)
 
-    return PCBData(
+    _cloned = PCBData(
         board_info=bi,
         nets=nets,
         footprints=fps,
@@ -7854,6 +8854,13 @@ def _clone_pcb_data(p: PCBData, filepath: str) -> PCBData:
         graphic_copper_unmeasured=[dict(d) for d in p.graphic_copper_unmeasured],
         sense_branches=[],
     )
+    if hasattr(p, '_wave86_raw_bytes'):
+        _cloned._wave86_raw_bytes = p._wave86_raw_bytes
+    if hasattr(p, '_wave86_raw_digest'):
+        _cloned._wave86_raw_digest = p._wave86_raw_digest
+    if hasattr(p, '_wave86_parse_opts'):
+        _cloned._wave86_parse_opts = p._wave86_parse_opts
+    return _cloned
 
 
 def _read_bytes_and_digest(filepath: str):
@@ -7913,6 +8920,18 @@ def _parse_and_cache_template(filepath: str, guide_layer: str, keepout_layer: st
         if outer:
             _PARSE_MEMO = {'live': {}, 'masked_from': {}, 'ends': {}, 'shapes': {}, 'zone_blocks': {}}
         try:
+            _rd_dir = _read_bytes_and_digest(filepath) if filepath else None
+            if _rd_dir is not None:
+                import io as _io_d
+                _c_dir = _io_d.TextIOWrapper(_io_d.BytesIO(_rd_dir[1]), encoding='utf-8', newline=None).read()
+                _c_dir, _ = repair_bare_teardrop_tokens(_c_dir)
+                _c_dir, _ = reflow_one_line_board(_c_dir)
+                _pcb_dir = _parse_kicad_pcb(filepath, guide_layer, keepout_layer, _preloaded_content=_c_dir)
+                _pcb_dir._wave86_raw_bytes = _rd_dir[1]
+                import hashlib as _hl_w86d
+                _pcb_dir._wave86_raw_digest = _hl_w86d.sha256(_rd_dir[1]).hexdigest()
+                _pcb_dir._wave86_parse_opts = (guide_layer, keepout_layer)
+                return None, _pcb_dir
             return None, _parse_kicad_pcb(filepath, guide_layer, keepout_layer)
         finally:
             if outer:
@@ -7973,6 +8992,10 @@ def _parse_and_cache_template(filepath: str, guide_layer: str, keepout_layer: st
                 filepath, guide_layer, keepout_layer,
                 _preloaded_content=content,
             )
+            pcb._wave86_raw_bytes = raw_bytes
+            import hashlib as _hl_w86
+            pcb._wave86_raw_digest = _hl_w86.sha256(raw_bytes).hexdigest()
+            pcb._wave86_parse_opts = (guide_layer, keepout_layer)
         finally:
             if outer:
                 _PARSE_MEMO = None
@@ -8254,22 +9277,29 @@ def propagate_via_cluster_nets(content: str, vias, segments, footprints, zones,
     want = {z.uuid for _v, _l, over in todo for z in over if z.uuid}
     fills = {}          # (zone uuid, layer) -> [rings]
     for body, _in_fp in _iter_zone_blocks(content):
-        if '(filled_polygon' not in body:
+        # Codex P86-H6: extract zone uuid/tstamp and (filled_polygon ...) structurally
+        # via direct children + whitespace-tolerant zone_outline_points(), immune to
+        # quoted `(polygon ...)` in zone names, comments, and spaced `( xy ... )`!
+        _z_uid = ''
+        _fp_blocks = []
+        for _ztag, _zch in _iter_direct_sexpr_children(body, target_depth=1):
+            if _ztag in ('uuid', 'tstamp') and not _z_uid:
+                _z_uid = uuid_or_tstamp(_zch)
+            elif _ztag == 'filled_polygon':
+                _fp_blocks.append(_zch)
+        if not _fp_blocks or _z_uid not in want:
             continue
-        # The zone's own id, from its header, as extract_zones reads it.
-        _hdr = min([i for i in (body.find(t) for t in ('(polygon', '(filled_polygon',
-                                                       '(keepout')) if i != -1]
-                   or [len(body)])
-        um = uuid_or_tstamp(body[:_hdr])
-        if um not in want:
-            continue
-        for fm in re.finditer(r'\(filled_polygon\b', body):
-            fb = body[fm.start():find_matching_paren(body, fm.start())]
-            lm = re.search(r'\(layer\s+"([^"]+)"\)', fb)
-            ring = [(float(x), float(y)) for x, y in
-                    re.findall(r'\(xy\s+([-\d.]+)\s+([-\d.]+)\)', fb)]
-            if lm and len(ring) >= 3:
-                fills.setdefault((um, lm.group(1)), []).append(ring)
+        for fb in _fp_blocks:
+            _flayer = ''
+            for _ftag, _fch in _iter_direct_sexpr_children(fb, target_depth=2):
+                if _ftag == 'layer' and not _flayer:
+                    _lm = re.fullmatch(r'\(\s*layer\s+("?[^")\s]+"?)\s*\)', _fch)
+                    if _lm:
+                        _flayer = _lm.group(1).strip('"')
+                    break
+            ring = zone_outline_points(fb)
+            if _flayer and len(ring) >= 3:
+                fills.setdefault((_z_uid, _flayer), []).append(ring)
     changed = 0
     for v, layers, over in todo:
         origin = {z.net_id for z in over
@@ -8286,6 +9316,11 @@ def propagate_via_cluster_nets(content: str, vias, segments, footprints, zones,
                    and abs(p.global_y - v.y) <= max(p.size_x, p.size_y) / 2
                    and ('*.Cu' in p.layers or layers & set(p.layers))}
         if len(origin) == 1 and v.net_id not in origin:
+            # Codex P76-H2: remember the raw on-disk net_id before propagation so
+            # exact file-strip (`remove_vias_from_content(..., match_exact=True)`)
+            # matches the original `(net ...)` token in the raw PCB file!
+            if getattr(v, '_raw_net_id', None) is None:
+                v._raw_net_id = v.net_id
             v.net_id = origin.pop()
             changed += 1
     return changed
@@ -8821,6 +9856,7 @@ def pcbnew_track_copper(board, to_mm=None, get_layer_name=None, owners=None):
                     track, _via_text_specs(track)),
                 uuid=_item_uuid(track),
                 locked=bool(track.IsLocked()),
+                free=(bool(track.GetIsFree()) if hasattr(track, 'GetIsFree') else False),
                 via_type=pcbnew_via_type(track),
             )
             vias.append(v)
@@ -9737,7 +10773,13 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 except Exception:
                     pad_rect_delta = (0.0, 0.0)
             _layer_rows = []
+            _layer_rr_by_name = {}
+            _layer_custom_polys_by_name = {}
             _extra_custom_polys = []
+            try:
+                _base_rr_gui = float(pad.GetRoundRectRadiusRatio())
+            except Exception:
+                _base_rr_gui = 0.0
             try:
                 _cu_lyrs = [_lyr for _lyr in pad.GetLayerSet().CuStack()
                             if copper_id_to_name.get(_lyr) in _board_cu_names]
@@ -9768,18 +10810,30 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                         _lro = (to_mm(_loff_v.x) - _base_off_x, to_mm(_loff_v.y) - _base_off_y)
                     except Exception:
                         _lro = (0.0, 0.0)
+                    try:
+                        _lrr = float(pad.GetRoundRectRadiusRatio(_lyr))
+                    except Exception:
+                        _lrr = _base_rr_gui
+                    _layer_rr_by_name[_lname] = _lrr
                     _layer_rows.append((_lname, _lsh, _lsz, _ldl, _lro))
-                    if _lsh == 'custom' and shape != 'custom':
+                    if _lsh == 'custom':
                         try:
                             _ps_l = pad.GetEffectivePolygon(_lyr)
+                            _l_cpolys = []
                             for _oi in range(_ps_l.OutlineCount()):
                                 _ol = _ps_l.Outline(_oi)
                                 _pts = [(to_mm(_ol.CPoint(_i).x), to_mm(_ol.CPoint(_i).y))
                                         for _i in range(_ol.PointCount())]
                                 if len(_pts) >= 3:
-                                    _extra_custom_polys.append(_pts)
-                        except Exception:
-                            pass
+                                    if shape != 'custom':
+                                        _extra_custom_polys.append(_pts)
+                                    _l_cpolys.append(_pts)
+                            if _l_cpolys and _lname:
+                                _layer_custom_polys_by_name[_lname] = _l_cpolys
+                        except Exception as _gui_cp_err:
+                            raise RuntimeError(
+                                f"Failed to extract custom padstack geometry for {footprint.reference}:{pad.GetNumber()} on {_lname or _lyr}: {_gui_cp_err}"
+                            ) from _gui_cp_err
             else:
                 _layer_rows.append(('', shape, (raw_size_x, raw_size_y), pad_rect_delta, (0.0, 0.0)))
             pad_trap_specs = _collapse_layer_specs(_layer_rows)
@@ -9952,6 +11006,32 @@ def build_pcb_data_from_board(board, guide_layer: str = "User.1",
                 thermal_bridge_width=_pn_tbw,
                 thermal_bridge_angle=_pn_tba,
             )
+            # Codex P90-M2 & P92-H3: populate per-layer padstack geometry on GUI pcbnew path too (even for custom base)!
+            if _layer_rows:
+                _gui_lsz = {}
+                _gui_lsp = {}
+                _gui_any_diff = False
+                _gui_orad = math.radians(-pad_rotation)
+                _gui_ocos = math.cos(_gui_orad)
+                _gui_osin = math.sin(_gui_orad)
+                for _lname, _lsh, _lsz, _ldl, _lro in _layer_rows:
+                    if not _lname:
+                        continue
+                    _rsx, _rsy, _rrot = _resolve_pad_rect(_lsz[0], _lsz[1], pad_rotation)
+                    _lgx = global_x + _lro[0] * _gui_ocos - _lro[1] * _gui_osin
+                    _lgy = global_y + _lro[0] * _gui_osin + _lro[1] * _gui_ocos
+                    _lrr_g = _layer_rr_by_name.get(_lname, roundrect_rratio)
+                    _gui_lsz[_lname] = (_rsx, _rsy, _rrot)
+                    _gui_lsp[_lname] = (_lgx, _lgy, _rsx, _rsy, _rrot, _lsh, _lrr_g)
+                    if (_lsz != _anchor_size_b or _lsh != shape
+                            or abs(_lrr_g - roundrect_rratio) > 1e-9
+                            or abs(_lro[0]) > 1e-9 or abs(_lro[1]) > 1e-9):
+                        _gui_any_diff = True
+                if _gui_any_diff and _gui_lsp:
+                    pad_obj._layer_sizes = _gui_lsz
+                    pad_obj._layer_specs = _gui_lsp
+            if _layer_custom_polys_by_name:
+                pad_obj._layer_polygons = _layer_custom_polys_by_name
 
             footprint.pads.append(pad_obj)
 

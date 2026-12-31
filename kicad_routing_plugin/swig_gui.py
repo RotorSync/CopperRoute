@@ -3949,6 +3949,17 @@ class RoutingDialog(wx.Dialog):
 
             if self._cancel_requested:
                 wx.CallAfter(self._routing_finished, self._routing_cancelled)
+            elif isinstance(results_data, dict) and (
+                results_data.get('finalize_fatal') or results_data.get('resync_required')
+            ):
+                # Codex P69-H4: NEVER schedule live-board copper application on
+                # fatal plane-finalize diagnostics or resync_required!
+                wx.CallAfter(
+                    self._routing_finished,
+                    self._routing_error,
+                    "Plane finalize aborted with a fatal diagnostic or resync_required; "
+                    "live board left untouched.",
+                )
             else:
                 # Calculate wall time from button press
                 wall_time = time.time() - self._routing_start_time
@@ -4052,6 +4063,14 @@ class RoutingDialog(wx.Dialog):
 
     def _apply_results_to_board_body(self, results_data, successful, failed,
                                      total_time, config):
+        # Codex P69-H4: defensive second guard — refuse live-board swaps,
+        # copper mutations, refills, and DRC/protection writeback on fatal
+        # finalize or resync_required!
+        if isinstance(results_data, dict) and (
+            results_data.get('finalize_fatal') or results_data.get('resync_required')
+        ):
+            print("ERROR: refusing to apply routing results after fatal finalize or resync_required.")
+            return
         import pcbnew
         from .board_swaps import apply_swaps_to_board
 
@@ -4311,7 +4330,7 @@ class RoutingDialog(wx.Dialog):
         # reconcile has already run, so this path earns completion but cannot
         # feed custody. Refill afterwards: routed links change the fill.
         _pfo = results_data.get('plane_finalize_oracle') or None
-        if _pfo and _pfo.get('nets'):
+        if _pfo and _pfo.get('nets') and not results_data.get('finalize_fatal') and not results_data.get('resync_required'):
             try:
                 from .gui_utils import run_kicad_oracle_on_live_board
                 # Runs on the UI thread like the rest of apply, so it reports

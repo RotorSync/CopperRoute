@@ -255,111 +255,232 @@ class StdoutRedirector:
             self.original.flush()
 
 
-def apply_via_protection(pcb_via, tenting_attrs):
-    """Put a Via's parsed protection spec back onto a pcbnew PCB_VIA (#489 §8).
+def apply_via_protection(pcb_via, tenting_attrs, strict: bool = False) -> bool:
+    """Apply a parsed Via.tenting_attrs spec to a newly created pcbnew PCB_VIA.
 
-    GUI counterpart of the writer's tenting round-trip: without it, a via the GUI
-    RE-PLACES (rip-up/reroute, sub-grid nudge, tap relocation) comes back with the
-    board default and silently loses its own tenting/plugging/filling -- the loss
-    the CLI side now avoids. A via with NO spec is deliberately left alone:
-    pcbnew's *_MODE_FROM_BOARD already means "inherit the board setting".
-
-    Best-effort; does nothing on a KiCad without these accessors. Returns True
-    when something was applied.
+    Symmetric twin of kicad_parser._pcbnew_via_protection_attrs and
+    kicad_writer.via_protection_sexpr (#489 §8). When ``strict=True`` (Codex P82-H4),
+    rejects explicit setter ``False`` returns, setter exceptions, and getter
+    readback mismatches when a requested protection mode is actively set.
     """
     if not tenting_attrs:
         return False
     try:
         import pcbnew
     except ImportError:
+        if strict:
+            raise RuntimeError("pcbnew unavailable while applying strict via protection")
         return False
     import re
 
-    def _sides(inner):
-        """'(front no) (back yes)' -> {'front': False, 'back': True}"""
-        return {m.group(1): (m.group(2) == 'yes')
-                for m in re.finditer(r'\((front|back)\s+(yes|no)\)', inner or '')}
+    def _sides(inner, _strict=False):
+        """'(front no) (back yes)' -> {'front': False, 'back': True}.
+        In strict mode (Codex P84-M4), validates the ENTIRE expression so malformed
+        clauses like '(front yes) (back bad)' or duplicate/contradictory sides fail
+        closed instead of silently applying a subset!"""
+        txt = inner or ''
+        if not _strict:
+            return {m.group(1): (m.group(2) == 'yes')
+                    for m in re.finditer(r'\(\s*(front|back)\s+(yes|no)\s*\)', txt)}
+        if not re.fullmatch(r'(?:\s*\(\s*(?:front|back)\s+(?:yes|no)\s*\)\s*)+', txt):
+            raise RuntimeError(f"Malformed via protection side expression: {inner!r}")
+        out = {}
+        for m in re.finditer(r'\(\s*(front|back)\s+(yes|no)\s*\)', txt):
+            sd = m.group(1)
+            val = (m.group(2) == 'yes')
+            if sd in out:
+                raise RuntimeError(f"Duplicate/contradictory {sd!r} clause in via protection expression: {inner!r}")
+            out[sd] = val
+        return out
 
     applied = False
-    for token, front_set, back_set, yes_name, no_name in (
+    if strict:
+        _known_prot = {'tenting', 'covering', 'plugging', 'capping', 'filling'}
+        for _uk, _uv in tenting_attrs.items():
+            if _uk not in _known_prot and _uv is not None and str(_uv).strip():
+                raise RuntimeError(f"Unsupported via protection attribute {_uk!r}={_uv!r}")
+
+    for token, front_set, back_set, front_get, back_get, yes_name, no_name in (
             ('tenting', 'SetFrontTentingMode', 'SetBackTentingMode',
+             'GetFrontTentingMode', 'GetBackTentingMode',
              'TENTING_MODE_TENTED', 'TENTING_MODE_NOT_TENTED'),
             ('covering', 'SetFrontCoveringMode', 'SetBackCoveringMode',
+             'GetFrontCoveringMode', 'GetBackCoveringMode',
              'COVERING_MODE_COVERED', 'COVERING_MODE_NOT_COVERED'),
             ('plugging', 'SetFrontPluggingMode', 'SetBackPluggingMode',
+             'GetFrontPluggingMode', 'GetBackPluggingMode',
              'PLUGGING_MODE_PLUGGED', 'PLUGGING_MODE_NOT_PLUGGED')):
         if token not in tenting_attrs:
+            continue
+        raw_val = tenting_attrs[token]
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        sides = _sides(raw_val, _strict=strict)
+        if not sides:
+            if strict:
+                raise RuntimeError(f"Unrecognized via protection value {token}={raw_val!r}")
             continue
         yes_const = getattr(pcbnew, yes_name, None)
         no_const = getattr(pcbnew, no_name, None)
         if yes_const is None or no_const is None:
+            if strict:
+                raise RuntimeError(f"pcbnew lacks {yes_name}/{no_name} constants required for {token}")
             continue
-        sides = _sides(tenting_attrs[token])
-        for side, setter_name in (('front', front_set), ('back', back_set)):
+        for side, setter_name, getter_name in (
+            ('front', front_set, front_get),
+            ('back', back_set, back_get),
+        ):
             if side not in sides:
                 continue
             setter = getattr(pcb_via, setter_name, None)
             if setter is None:
+                if strict:
+                    raise RuntimeError(f"PCB_VIA lacks {setter_name} required for {token} {side}")
                 continue
+            want_val = yes_const if sides[side] else no_const
             try:
-                setter(yes_const if sides[side] else no_const)
-                applied = True
-            except Exception:
-                pass
+                _sr = setter(want_val)
+            except Exception as _se:
+                if strict:
+                    raise RuntimeError(f"PCB_VIA.{setter_name} failed: {_se}") from _se
+                continue
+            if strict:
+                if _sr is False:
+                    raise RuntimeError(f"PCB_VIA.{setter_name} returned False for {token} {side}")
+                getter = getattr(pcb_via, getter_name, None)
+                if getter is None:
+                    raise RuntimeError(f"PCB_VIA lacks {getter_name} required to verify {token} {side}")
+                try:
+                    _got = getter()
+                except Exception as _ge:
+                    raise RuntimeError(f"PCB_VIA.{getter_name} failed for {token} {side}: {_ge}") from _ge
+                if isinstance(_got, bool) or _got != want_val:
+                    raise RuntimeError(
+                        f"PCB_VIA.{getter_name} readback mismatch for {token} {side}: "
+                        f"got {_got!r}, want {want_val!r}"
+                    )
+            applied = True
 
-    for token, setter_name, yes_name, no_name, flag_setter in (
-            ('capping', 'SetCappingMode', 'CAPPING_MODE_CAPPED', 'CAPPING_MODE_NOT_CAPPED',
-             'SetPrimaryDrillCappedFlag'),
-            ('filling', 'SetFillingMode', 'FILLING_MODE_FILLED', 'FILLING_MODE_NOT_FILLED',
-             'SetPrimaryDrillFilledFlag')):
+    for token, setter_name, getter_name, yes_name, no_name, flag_setter, flag_getter in (
+            ('capping', 'SetCappingMode', 'GetCappingMode',
+             'CAPPING_MODE_CAPPED', 'CAPPING_MODE_NOT_CAPPED',
+             'SetPrimaryDrillCappedFlag', 'GetPrimaryDrillCappedFlag'),
+            ('filling', 'SetFillingMode', 'GetFillingMode',
+             'FILLING_MODE_FILLED', 'FILLING_MODE_NOT_FILLED',
+             'SetPrimaryDrillFilledFlag', 'GetPrimaryDrillFilledFlag')):
         if token not in tenting_attrs:
             continue
-        value = (tenting_attrs[token] or '').strip().lower()
+        raw_val = tenting_attrs[token]
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        value = str(raw_val).strip().lower()
         if value not in ('yes', 'no'):
+            if strict:
+                raise RuntimeError(f"Unrecognized via protection value {token}={raw_val!r}")
             continue
         yes_const = getattr(pcbnew, yes_name, None)
         no_const = getattr(pcbnew, no_name, None)
         setter = getattr(pcb_via, setter_name, None)
         if yes_const is not None and no_const is not None and setter is not None:
+            want_val = yes_const if value == 'yes' else no_const
             try:
-                setter(yes_const if value == 'yes' else no_const)
+                _sr = setter(want_val)
+            except Exception as _se:
+                if strict:
+                    raise RuntimeError(f"PCB_VIA.{setter_name} failed: {_se}") from _se
+                _sr = None
+            else:
+                if strict:
+                    if _sr is False:
+                        raise RuntimeError(f"PCB_VIA.{setter_name} returned False for {token}")
+                    getter = getattr(pcb_via, getter_name, None)
+                    if getter is None:
+                        raise RuntimeError(f"PCB_VIA lacks {getter_name} required to verify {token}")
+                    try:
+                        _got = getter()
+                    except Exception as _ge:
+                        raise RuntimeError(f"PCB_VIA.{getter_name} failed for {token}: {_ge}") from _ge
+                    if isinstance(_got, bool) or _got != want_val:
+                        raise RuntimeError(
+                            f"PCB_VIA.{getter_name} readback mismatch for {token}: "
+                            f"got {_got!r}, want {want_val!r}"
+                        )
                 applied = True
                 continue
-            except Exception:
-                pass
-        # #962: the shipping KiCad 10.0.0 SWIG exports no *_MODE_* constants
-        # (#751), so the enum setter above cannot be called. The plain-bool
-        # flag setter can: probed, SetPrimaryDrillCappedFlag(True) /
-        # SetPrimaryDrillFilledFlag(True) save as `(capping yes)` /
-        # `(filling yes)` and nothing else. Without this, a Type VII stamp was
-        # a silent no-op in the GUI.
         fsetter = getattr(pcb_via, flag_setter, None)
         if fsetter is None:
+            if strict:
+                raise RuntimeError(f"PCB_VIA lacks {setter_name}/{flag_setter} required for {token}")
             continue
+        want_bool = (value == 'yes')
         try:
-            fsetter(value == 'yes')
-            applied = True
-        except Exception:
-            pass
+            _fr = fsetter(want_bool)
+        except Exception as _fe:
+            if strict:
+                raise RuntimeError(f"PCB_VIA.{flag_setter} failed: {_fe}") from _fe
+            continue
+        if strict:
+            if _fr is False:
+                raise RuntimeError(f"PCB_VIA.{flag_setter} returned False for {token}")
+            fgetter = getattr(pcb_via, flag_getter, None)
+            if fgetter is None:
+                raise RuntimeError(f"PCB_VIA lacks {flag_getter} required to verify {token}")
+            try:
+                _fgot = fgetter()
+            except Exception as _fge:
+                raise RuntimeError(f"PCB_VIA.{flag_getter} failed for {token}: {_fge}") from _fge
+            if not isinstance(_fgot, bool) or _fgot != want_bool:
+                raise RuntimeError(
+                    f"PCB_VIA.{flag_getter} readback mismatch for {token}: "
+                    f"got {_fgot!r}, want {want_bool!r}"
+                )
+        applied = True
 
     return applied
 
 
-def set_via_layers(pcb_via, top_id, bottom_id, via_type=None):
+def set_via_layers(pcb_via, top_id, bottom_id, via_type=None, strict: bool = False):
     """Give a PCB_VIA its type, THEN its layer pair -- in that order.
 
-    A PCB_VIA is born THROUGH, and pcbnew snaps a through via's pair to
-    F.Cu/B.Cu as it is set: setting the pair first and the type after leaves
-    a microvia spanning the whole stack (probed on pcbnew 10.0.3 and 9.0.6).
-    `via_type` is the Via's own Via.via_type; None or 'through' (every via the
-    tool adds) keeps pcbnew's default type, as before. Found reviewing #1268:
-    every site re-created an existing blind/micro via as a through via."""
+    When ``strict=True`` (Codex P82-H4, P83-H4), verifies SetViaType/SetLayerPair
+    returns AND verifies GetViaType + ordered (TopLayer, BottomLayer) AFTER all
+    setters finish so SetLayerPair cannot silently revert via type or flip layers."""
     from kicad_parser import pcbnew_viatype_value
     vt = pcbnew_viatype_value(via_type)
     if vt is not None:
-        pcb_via.SetViaType(vt)
-    pcb_via.SetLayerPair(top_id, bottom_id)
-
+        _r_vt = pcb_via.SetViaType(vt)
+        if strict and _r_vt is False:
+            raise RuntimeError(f"PCB_VIA.SetViaType({vt!r}) returned False for via_type={via_type!r}")
+    elif strict and via_type in ('blind', 'buried', 'micro'):
+        raise RuntimeError(f"pcbnew lacks via_type enum constant for {via_type!r}")
+    _r_lp = pcb_via.SetLayerPair(top_id, bottom_id)
+    if strict and _r_lp is False:
+        raise RuntimeError(f"PCB_VIA.SetLayerPair({top_id}, {bottom_id}) returned False")
+    if strict:
+        import pcbnew as _p_svl
+        _want_vt = vt if vt is not None else getattr(_p_svl, 'VIATYPE_THROUGH', None)
+        if _want_vt is not None:
+            if not hasattr(pcb_via, 'GetViaType'):
+                if via_type in ('blind', 'buried', 'micro'):
+                    raise RuntimeError(f"PCB_VIA lacks GetViaType required to verify via_type={via_type!r}")
+            else:
+                _got_vt = pcb_via.GetViaType()
+                if _got_vt != _want_vt:
+                    raise RuntimeError(
+                        f"PCB_VIA.GetViaType post-SetLayerPair mismatch: got {_got_vt!r}, want {_want_vt!r} "
+                        f"(via_type={via_type!r})"
+                    )
+        if hasattr(pcb_via, 'TopLayer') and hasattr(pcb_via, 'BottomLayer'):
+            _got_pair = (int(pcb_via.TopLayer()), int(pcb_via.BottomLayer()))
+            _want_pair = (int(top_id), int(bottom_id))
+            if _got_pair != _want_pair:
+                raise RuntimeError(
+                    f"PCB_VIA ordered layer pair mismatch: got {_got_pair}, want {_want_pair}"
+                )
+        elif via_type in ('blind', 'buried', 'micro'):
+            raise RuntimeError(
+                f"PCB_VIA lacks TopLayer/BottomLayer getters required to verify {via_type!r} via span"
+            )
 
 def apply_castellated_landing_retract(board, board_edge_clearance):
     """CLI/GUI parity twin of pcb_modification.retract_castellated_landings

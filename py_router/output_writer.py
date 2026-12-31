@@ -15,7 +15,7 @@ from terminal_colors import RED, RESET
 from kicad_parser import is_kicad_10, board_uses_name_nets, KICAD_10_MIN_VERSION
 from kicad_writer import (
     generate_segment_sexpr, generate_via_sexpr, generate_gr_line_sexpr, via_net_name,
-    generate_gr_text_sexpr, swap_segment_nets_at_positions,
+    generate_gr_text_sexpr, apply_planned_stub_net_swaps_in_content, swap_segment_nets_at_positions,
     swap_via_nets_at_positions, swap_pad_nets_in_content, modify_segment_layers,
     move_copper_text_to_silkscreen, move_copper_graphics_to_silkscreen,
     add_teardrops_to_pads, remove_segments_from_content,
@@ -65,8 +65,11 @@ def write_routed_output(
         True if output was written successfully
     """
     # Check if we have anything to write
-    if not (results or all_segment_modifications or all_swap_vias or
-            target_swap_info or single_ended_target_swap_info or skip_routing):
+    if not (results or all_segment_modifications or all_swap_vias or all_swap_segments or
+            target_swap_info or single_ended_target_swap_info or pad_swaps or
+            segments_to_remove or vias_to_remove or
+            (debug_lines and (results or exclusion_zone_lines or boundary_debug_labels)) or
+            add_teardrops or skip_routing):
         return False
 
     print(f"\nWriting output to {output_file}...")
@@ -209,8 +212,26 @@ def write_routed_output(
         else:
             print("  No vias needed teardrops (none present, or all already set)")
 
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(new_content)
+    import hashlib as _hl_ow
+    import os as _os_ow
+    _written_b = new_content.encode('utf-8')
+    _written_dev_ino = None
+    _written_fstat_failed = False
+    with open(output_file, 'wb') as f:
+        f.write(_written_b)
+        try:
+            _fst_ow = _os_ow.fstat(f.fileno())
+            _written_dev_ino = (_fst_ow.st_dev, _fst_ow.st_ino)
+        except OSError:
+            _written_dev_ino = None
+            _written_fstat_failed = True
+    if pcb_data is not None:
+        try:
+            pcb_data._wave86_written_bytes_digest = _hl_ow.sha256(_written_b).hexdigest()
+            pcb_data._wave86_written_dev_ino = _written_dev_ino
+            pcb_data._wave86_written_fstat_failed = _written_fstat_failed
+        except Exception:
+            pass
 
     print(f"Successfully wrote {output_file}")
     return True
@@ -236,47 +257,73 @@ def _apply_diff_pair_target_swaps(content: str, target_swap_info: List[Dict],
         p1_layer = swap.get('p1_layer')
         p2_layer = swap.get('p2_layer')
 
-        # Swap segments at p1's target: p1 net -> p2 net
-        content, p1_p_seg = swap_segment_nets_at_positions(
-            content, swap['p1_p_positions'], swap['p1_p_net_id'], swap['p2_p_net_id'], layer=p1_layer,
-            old_net_name=_net_name(swap['p1_p_net_id']), new_net_name=_net_name(swap['p2_p_net_id']))
-        content, p1_n_seg = swap_segment_nets_at_positions(
-            content, swap['p1_n_positions'], swap['p1_n_net_id'], swap['p2_n_net_id'], layer=p1_layer,
-            old_net_name=_net_name(swap['p1_n_net_id']), new_net_name=_net_name(swap['p2_n_net_id']))
-        # Swap segments at p2's target: p2 net -> p1 net
-        content, p2_p_seg = swap_segment_nets_at_positions(
-            content, swap['p2_p_positions'], swap['p2_p_net_id'], swap['p1_p_net_id'], layer=p2_layer,
-            old_net_name=_net_name(swap['p2_p_net_id']), new_net_name=_net_name(swap['p1_p_net_id']))
-        content, p2_n_seg = swap_segment_nets_at_positions(
-            content, swap['p2_n_positions'], swap['p2_n_net_id'], swap['p1_n_net_id'], layer=p2_layer,
-            old_net_name=_net_name(swap['p2_n_net_id']), new_net_name=_net_name(swap['p1_n_net_id']))
-
-        # Swap vias at p1's target
-        content, p1_p_via = swap_via_nets_at_positions(
-            content, swap['p1_p_positions'], swap['p1_p_net_id'], swap['p2_p_net_id'],
-            old_net_name=_net_name(swap['p1_p_net_id']), new_net_name=_net_name(swap['p2_p_net_id']))
-        content, p1_n_via = swap_via_nets_at_positions(
-            content, swap['p1_n_positions'], swap['p1_n_net_id'], swap['p2_n_net_id'],
-            old_net_name=_net_name(swap['p1_n_net_id']), new_net_name=_net_name(swap['p2_n_net_id']))
-        # Swap vias at p2's target
-        content, p2_p_via = swap_via_nets_at_positions(
-            content, swap['p2_p_positions'], swap['p2_p_net_id'], swap['p1_p_net_id'],
-            old_net_name=_net_name(swap['p2_p_net_id']), new_net_name=_net_name(swap['p1_p_net_id']))
-        content, p2_n_via = swap_via_nets_at_positions(
-            content, swap['p2_n_positions'], swap['p2_n_net_id'], swap['p1_n_net_id'],
-            old_net_name=_net_name(swap['p2_n_net_id']), new_net_name=_net_name(swap['p1_n_net_id']))
-
-        # Swap pads if they exist
-        if swap['p1_p_pad'] and swap['p2_p_pad']:
+        _dp_rich_keys = ('p1_p_stub_items', 'p1_n_stub_items', 'p2_p_stub_items', 'p2_n_stub_items')
+        if any(k in swap for k in _dp_rich_keys):
+            for _rk in _dp_rich_keys:
+                if _rk not in swap or not isinstance(swap[_rk], (list, tuple)):
+                    raise RuntimeError(f"Incomplete diff-pair rich swap record: {_rk!r} missing or not list/tuple")
+            if not (swap.get('p1_p_pad') and swap.get('p2_p_pad') and swap.get('p1_n_pad') and swap.get('p2_n_pad')):
+                raise RuntimeError(
+                    f"Missing required pad(s) in rich diff-pair swap: "
+                    f"p1_p={swap.get('p1_p_pad')}, p2_p={swap.get('p2_p_pad')}, "
+                    f"p1_n={swap.get('p1_n_pad')}, p2_n={swap.get('p2_n_pad')}"
+                )
             print(f"    Swapping P pads in output: {swap['p1_p_pad'].component_ref}:{swap['p1_p_pad'].pad_number} <-> {swap['p2_p_pad'].component_ref}:{swap['p2_p_pad'].pad_number}")
-            content = swap_pad_nets_in_content(content, swap['p1_p_pad'], swap['p2_p_pad'])
-        else:
-            print(f"    WARNING: Missing P pads for swap: p1={swap['p1_p_pad']}, p2={swap['p2_p_pad']}")
-        if swap['p1_n_pad'] and swap['p2_n_pad']:
             print(f"    Swapping N pads in output: {swap['p1_n_pad'].component_ref}:{swap['p1_n_pad'].pad_number} <-> {swap['p2_n_pad'].component_ref}:{swap['p2_n_pad'].pad_number}")
-            content = swap_pad_nets_in_content(content, swap['p1_n_pad'], swap['p2_n_pad'])
+            _dp_pad_pairs = [
+                (swap['p1_p_pad'], swap['p2_p_pad'], swap['p1_p_net_id'], swap['p2_p_net_id']),
+                (swap['p1_n_pad'], swap['p2_n_pad'], swap['p1_n_net_id'], swap['p2_n_net_id']),
+            ]
+            content, total_seg_exact, total_via_exact = apply_planned_stub_net_swaps_in_content(
+                content,
+                [
+                    (swap['p1_p_stub_items'], swap['p1_p_net_id'], swap['p2_p_net_id'], _net_name(swap['p1_p_net_id']), _net_name(swap['p2_p_net_id'])),
+                    (swap['p1_n_stub_items'], swap['p1_n_net_id'], swap['p2_n_net_id'], _net_name(swap['p1_n_net_id']), _net_name(swap['p2_n_net_id'])),
+                    (swap['p2_p_stub_items'], swap['p2_p_net_id'], swap['p1_p_net_id'], _net_name(swap['p2_p_net_id']), _net_name(swap['p1_p_net_id'])),
+                    (swap['p2_n_stub_items'], swap['p2_n_net_id'], swap['p1_n_net_id'], _net_name(swap['p2_n_net_id']), _net_name(swap['p1_n_net_id'])),
+                ],
+                net_id_to_name=net_id_to_name,
+                pad_pairs=_dp_pad_pairs or None,
+            )
+            p1_p_seg, p1_n_seg, p2_p_seg, p2_n_seg = total_seg_exact, 0, 0, 0
+            p1_p_via, p1_n_via, p2_p_via, p2_n_via = total_via_exact, 0, 0, 0
         else:
-            print(f"    WARNING: Missing N pads for swap: p1={swap['p1_n_pad']}, p2={swap['p2_n_pad']}")
+            content, p1_p_seg = swap_segment_nets_at_positions(
+                content, swap['p1_p_positions'], swap['p1_p_net_id'], swap['p2_p_net_id'], layer=p1_layer,
+                old_net_name=_net_name(swap['p1_p_net_id']), new_net_name=_net_name(swap['p2_p_net_id']))
+            content, p1_n_seg = swap_segment_nets_at_positions(
+                content, swap['p1_n_positions'], swap['p1_n_net_id'], swap['p2_n_net_id'], layer=p1_layer,
+                old_net_name=_net_name(swap['p1_n_net_id']), new_net_name=_net_name(swap['p2_n_net_id']))
+            content, p2_p_seg = swap_segment_nets_at_positions(
+                content, swap['p2_p_positions'], swap['p2_p_net_id'], swap['p1_p_net_id'], layer=p2_layer,
+                old_net_name=_net_name(swap['p2_p_net_id']), new_net_name=_net_name(swap['p1_p_net_id']))
+            content, p2_n_seg = swap_segment_nets_at_positions(
+                content, swap['p2_n_positions'], swap['p2_n_net_id'], swap['p1_n_net_id'], layer=p2_layer,
+                old_net_name=_net_name(swap['p2_n_net_id']), new_net_name=_net_name(swap['p1_n_net_id']))
+
+            content, p1_p_via = swap_via_nets_at_positions(
+                content, swap['p1_p_positions'], swap['p1_p_net_id'], swap['p2_p_net_id'],
+                old_net_name=_net_name(swap['p1_p_net_id']), new_net_name=_net_name(swap['p2_p_net_id']))
+            content, p1_n_via = swap_via_nets_at_positions(
+                content, swap['p1_n_positions'], swap['p1_n_net_id'], swap['p2_n_net_id'],
+                old_net_name=_net_name(swap['p1_n_net_id']), new_net_name=_net_name(swap['p2_n_net_id']))
+            content, p2_p_via = swap_via_nets_at_positions(
+                content, swap['p2_p_positions'], swap['p2_p_net_id'], swap['p1_p_net_id'],
+                old_net_name=_net_name(swap['p2_p_net_id']), new_net_name=_net_name(swap['p1_p_net_id']))
+            content, p2_n_via = swap_via_nets_at_positions(
+                content, swap['p2_n_positions'], swap['p2_n_net_id'], swap['p1_n_net_id'],
+                old_net_name=_net_name(swap['p2_n_net_id']), new_net_name=_net_name(swap['p1_n_net_id']))
+
+            if swap['p1_p_pad'] and swap['p2_p_pad']:
+                print(f"    Swapping P pads in output: {swap['p1_p_pad'].component_ref}:{swap['p1_p_pad'].pad_number} <-> {swap['p2_p_pad'].component_ref}:{swap['p2_p_pad'].pad_number}")
+                content = swap_pad_nets_in_content(content, swap['p1_p_pad'], swap['p2_p_pad'], strict=True)
+            else:
+                print(f"    WARNING: Missing P pads for swap: p1={swap['p1_p_pad']}, p2={swap['p2_p_pad']}")
+            if swap['p1_n_pad'] and swap['p2_n_pad']:
+                print(f"    Swapping N pads in output: {swap['p1_n_pad'].component_ref}:{swap['p1_n_pad'].pad_number} <-> {swap['p2_n_pad'].component_ref}:{swap['p2_n_pad'].pad_number}")
+                content = swap_pad_nets_in_content(content, swap['p1_n_pad'], swap['p2_n_pad'], strict=True)
+            else:
+                print(f"    WARNING: Missing N pads for swap: p1={swap['p1_n_pad']}, p2={swap['p2_n_pad']}")
 
         total_seg = p1_p_seg + p1_n_seg + p2_p_seg + p2_n_seg
         total_via = p1_p_via + p1_n_via + p2_p_via + p2_n_via
@@ -301,28 +348,43 @@ def _apply_single_ended_target_swaps(content: str, single_ended_target_swap_info
 
     print(f"Applying {len(single_ended_target_swap_info)} single-ended target swap(s) to output file...")
     for swap in single_ended_target_swap_info:
-        # Swap segments at n1's target: n1 net -> n2 net
-        content, n1_seg = swap_segment_nets_at_positions(
-            content, swap['n1_positions'], swap['n1_net_id'], swap['n2_net_id'],
-            old_net_name=_net_name(swap['n1_net_id']), new_net_name=_net_name(swap['n2_net_id']))
-        # Swap segments at n2's target: n2 net -> n1 net
-        content, n2_seg = swap_segment_nets_at_positions(
-            content, swap['n2_positions'], swap['n2_net_id'], swap['n1_net_id'],
-            old_net_name=_net_name(swap['n2_net_id']), new_net_name=_net_name(swap['n1_net_id']))
-
-        # Swap vias at n1's target
-        content, n1_via = swap_via_nets_at_positions(
-            content, swap['n1_positions'], swap['n1_net_id'], swap['n2_net_id'],
-            old_net_name=_net_name(swap['n1_net_id']), new_net_name=_net_name(swap['n2_net_id']))
-        # Swap vias at n2's target
-        content, n2_via = swap_via_nets_at_positions(
-            content, swap['n2_positions'], swap['n2_net_id'], swap['n1_net_id'],
-            old_net_name=_net_name(swap['n2_net_id']), new_net_name=_net_name(swap['n1_net_id']))
-
-        # Swap pads if they exist
-        if swap['n1_pad'] and swap['n2_pad']:
+        _se_rich_keys = ('n1_stub_items', 'n2_stub_items')
+        if any(k in swap for k in _se_rich_keys):
+            for _rk in _se_rich_keys:
+                if _rk not in swap or not isinstance(swap[_rk], (list, tuple)):
+                    raise RuntimeError(f"Incomplete single-ended rich swap record: {_rk!r} missing or not list/tuple")
+            if not (swap.get('n1_pad') and swap.get('n2_pad')):
+                raise RuntimeError(f"Missing required pad(s) in rich single-ended swap: n1={swap.get('n1_pad')}, n2={swap.get('n2_pad')}")
             print(f"    Swapping pads in output: {swap['n1_pad'].component_ref}:{swap['n1_pad'].pad_number} <-> {swap['n2_pad'].component_ref}:{swap['n2_pad'].pad_number}")
-            content = swap_pad_nets_in_content(content, swap['n1_pad'], swap['n2_pad'])
+            _se_pad_pairs = [(swap['n1_pad'], swap['n2_pad'], swap['n1_net_id'], swap['n2_net_id'])]
+            content, n1_seg, n1_via = apply_planned_stub_net_swaps_in_content(
+                content,
+                [
+                    (swap['n1_stub_items'], swap['n1_net_id'], swap['n2_net_id'], _net_name(swap['n1_net_id']), _net_name(swap['n2_net_id'])),
+                    (swap['n2_stub_items'], swap['n2_net_id'], swap['n1_net_id'], _net_name(swap['n2_net_id']), _net_name(swap['n1_net_id'])),
+                ],
+                net_id_to_name=net_id_to_name,
+                pad_pairs=_se_pad_pairs or None,
+            )
+            n2_seg, n2_via = 0, 0
+        else:
+            content, n1_seg = swap_segment_nets_at_positions(
+                content, swap['n1_positions'], swap['n1_net_id'], swap['n2_net_id'],
+                old_net_name=_net_name(swap['n1_net_id']), new_net_name=_net_name(swap['n2_net_id']))
+            content, n2_seg = swap_segment_nets_at_positions(
+                content, swap['n2_positions'], swap['n2_net_id'], swap['n1_net_id'],
+                old_net_name=_net_name(swap['n2_net_id']), new_net_name=_net_name(swap['n1_net_id']))
+
+            content, n1_via = swap_via_nets_at_positions(
+                content, swap['n1_positions'], swap['n1_net_id'], swap['n2_net_id'],
+                old_net_name=_net_name(swap['n1_net_id']), new_net_name=_net_name(swap['n2_net_id']))
+            content, n2_via = swap_via_nets_at_positions(
+                content, swap['n2_positions'], swap['n2_net_id'], swap['n1_net_id'],
+                old_net_name=_net_name(swap['n2_net_id']), new_net_name=_net_name(swap['n1_net_id']))
+
+            if swap['n1_pad'] and swap['n2_pad']:
+                print(f"    Swapping pads in output: {swap['n1_pad'].component_ref}:{swap['n1_pad'].pad_number} <-> {swap['n2_pad'].component_ref}:{swap['n2_pad'].pad_number}")
+                content = swap_pad_nets_in_content(content, swap['n1_pad'], swap['n2_pad'], strict=True)
 
         total_seg = n1_seg + n2_seg
         total_via = n1_via + n2_via
@@ -352,35 +414,45 @@ def _apply_polarity_swaps(content: str, pad_swaps: List[Dict], pcb_data,
         p_net_id = swap['p_net_id']
         n_net_id = swap['n_net_id']
 
-        # Swap pad nets
-        content = swap_pad_nets_in_content(content, pad_p, pad_n)
         print(f"  Pads: {pad_p.component_ref}:{pad_p.pad_number} <-> {pad_n.component_ref}:{pad_n.pad_number}")
 
-        # Use pre-computed stub positions (saved before pcb_data was modified)
-        p_positions = swap.get('p_stub_positions')
-        n_positions = swap.get('n_stub_positions')
+        _pol_rich_keys = ('p_stub_items', 'n_stub_items')
+        if any(k in swap for k in _pol_rich_keys):
+            for _rk in _pol_rich_keys:
+                if _rk not in swap or not isinstance(swap[_rk], (list, tuple)):
+                    raise RuntimeError(f"Incomplete polarity rich swap record: {_rk!r} missing or not list/tuple")
+            content, p_seg_count, p_via_count = apply_planned_stub_net_swaps_in_content(
+                content,
+                [
+                    (swap['p_stub_items'], p_net_id, n_net_id, _net_name(p_net_id), _net_name(n_net_id)),
+                    (swap['n_stub_items'], n_net_id, p_net_id, _net_name(n_net_id), _net_name(p_net_id)),
+                ],
+                net_id_to_name=net_id_to_name,
+                pad_pairs=[(pad_p, pad_n, p_net_id, n_net_id)],
+            )
+            n_seg_count, n_via_count = 0, 0
+        else:
+            content = swap_pad_nets_in_content(content, pad_p, pad_n, strict=True)
+            p_positions = swap.get('p_stub_positions')
+            n_positions = swap.get('n_stub_positions')
+            if p_positions is None:
+                p_positions = find_connected_segment_positions(pcb_data, pad_p.global_x, pad_p.global_y, p_net_id)
+            if n_positions is None:
+                n_positions = find_connected_segment_positions(pcb_data, pad_n.global_x, pad_n.global_y, n_net_id)
 
-        # Fallback to computing if not stored (for backward compatibility)
-        if p_positions is None:
-            p_positions = find_connected_segment_positions(pcb_data, pad_p.global_x, pad_p.global_y, p_net_id)
-        if n_positions is None:
-            n_positions = find_connected_segment_positions(pcb_data, pad_n.global_x, pad_n.global_y, n_net_id)
+            content, p_seg_count = swap_segment_nets_at_positions(
+                content, p_positions, p_net_id, n_net_id,
+                old_net_name=_net_name(p_net_id), new_net_name=_net_name(n_net_id))
+            content, n_seg_count = swap_segment_nets_at_positions(
+                content, n_positions, n_net_id, p_net_id,
+                old_net_name=_net_name(n_net_id), new_net_name=_net_name(p_net_id))
 
-        # Swap entire stub chains - all segments connected to each pad
-        content, p_seg_count = swap_segment_nets_at_positions(
-            content, p_positions, p_net_id, n_net_id,
-            old_net_name=_net_name(p_net_id), new_net_name=_net_name(n_net_id))
-        content, n_seg_count = swap_segment_nets_at_positions(
-            content, n_positions, n_net_id, p_net_id,
-            old_net_name=_net_name(n_net_id), new_net_name=_net_name(p_net_id))
-
-        # Also swap vias at the same positions
-        content, p_via_count = swap_via_nets_at_positions(
-            content, p_positions, p_net_id, n_net_id,
-            old_net_name=_net_name(p_net_id), new_net_name=_net_name(n_net_id))
-        content, n_via_count = swap_via_nets_at_positions(
-            content, n_positions, n_net_id, p_net_id,
-            old_net_name=_net_name(n_net_id), new_net_name=_net_name(p_net_id))
+            content, p_via_count = swap_via_nets_at_positions(
+                content, p_positions, p_net_id, n_net_id,
+                old_net_name=_net_name(p_net_id), new_net_name=_net_name(n_net_id))
+            content, n_via_count = swap_via_nets_at_positions(
+                content, n_positions, n_net_id, p_net_id,
+                old_net_name=_net_name(n_net_id), new_net_name=_net_name(p_net_id))
         print(f"  Stubs: swapped {p_seg_count}+{n_seg_count} segments, {p_via_count}+{n_via_count} vias")
 
     return content

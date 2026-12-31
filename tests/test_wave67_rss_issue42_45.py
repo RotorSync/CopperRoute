@@ -561,6 +561,7 @@ class TestWave67RssFixes(unittest.TestCase):
         import fab_tiers
         import plane_fragility
         import pcb_modification
+        import plane_region_connector
 
         with tempfile.TemporaryDirectory() as td:
             board_path = os.path.join(td, "board.kicad_pcb")
@@ -602,6 +603,8 @@ class TestWave67RssFixes(unittest.TestCase):
                 return out_pcb if stage["repaired"] else in_pcb
 
             def fake_repair(**kwargs):
+                repair_planes._set_last_unanchored_zone_anchor(None)
+                repair_planes._set_last_net_clearances_by_name({})
                 stage["repaired"] = True
                 return (0, 0)
 
@@ -626,6 +629,10 @@ class TestWave67RssFixes(unittest.TestCase):
                  mock.patch.object(kicad_parser, "parse_kicad_pcb", side_effect=fake_parse), \
                  mock.patch.object(repair_planes, "repair_planes", side_effect=fake_repair), \
                  mock.patch.object(pcb_modification, "clean_plane_copper", return_value=(0, 0)), \
+                 mock.patch.object(
+                     plane_region_connector, "anchor_unanchored_plane_zones_file",
+                     return_value={"vias": [], "segments": [], "anchored_zones": [], "unresolved_zones": [], "ungradable_zones": []},
+                 ), \
                  mock.patch.object(fab_notes, "via_snapshot", side_effect=RuntimeError("snap fail")), \
                  mock.patch.object(fab_notes, "ship_via_protection_file",
                                    side_effect=lambda *a, **k: ship_via_called.append(a)), \

@@ -601,11 +601,20 @@ class GridRouteConfig:
         unchanged, so a site that swaps its flat term for this call is
         byte-identical on such a board."""
         if self.coupled_pair_clearances and net_a != net_b:
-            cp = self.coupled_pair_clearances.get(frozenset((net_a, net_b)))
+            _pk_rc = frozenset((net_a, net_b))
+            cp = self.coupled_pair_clearances.get(_pk_rc)
             if cp is not None:
                 v = (cp.get('stack') if kind == 'stack'
                      else (cp.get(kind) or {}).get(layer))
                 if v is not None:
+                    if kind == 'track' and (self.track_partner_clearances or getattr(self, '_tp_explicit', None)):
+                        try:
+                            from kicad_dru import resolve_track_clearance_state as _res_tcs_rc
+                            _epv = (_res_tcs_rc(self).get('explicit_tp') or {}).get(_pk_rc)
+                            if _epv is not None and float(_epv) > v:
+                                return float(_epv)
+                        except Exception:
+                            pass
                     return v
         clr = self.clearance if base is None else base
         nc = self.net_clearances
@@ -623,11 +632,13 @@ class GridRouteConfig:
                              f"'layer', 'track' or 'stack'")
         if layer is not None:
             clr = self.layer_clearance(layer, clr)
-        if kind == 'track' and self.track_clearances:
+        if kind == 'track' and (self.track_clearances or self.track_partner_clearances):
             tp = (self.track_partner_clearances.get(frozenset((net_a, net_b)))
                   if self.track_partner_clearances else None)
             if tp is not None:
                 return tp if tp > clr else clr
+            if not self.track_clearances:
+                return clr
             if not net_a or not net_b:
                 widest = max(self.track_clearances.values())
                 if widest > clr:
@@ -653,7 +664,7 @@ class GridRouteConfig:
         site resolves its pads one by one."""
         v = self.clearance if base is None else base
         for m in (self.net_clearances, self.layer_clearances,
-                  self.track_clearances):
+                  self.track_clearances, self.track_partner_clearances):
             if m:
                 mv = max(m.values())
                 if mv > v:
@@ -671,7 +682,8 @@ class GridRouteConfig:
         rule. A hot loop may then keep its flat term instead of pricing every
         item."""
         return not (self.net_clearances or self.layer_clearances
-                    or self.track_clearances or self.coupled_pair_clearances)
+                    or self.track_clearances or self.track_partner_clearances
+                    or self.coupled_pair_clearances)
 
     def pad_pair_clearance_before_override(self, pad, other_net: int,
                                            layer: Optional[str] = None, *,

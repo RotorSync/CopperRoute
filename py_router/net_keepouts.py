@@ -43,6 +43,8 @@ the rule stays the authority.
 """
 from __future__ import annotations
 
+import math
+
 import contextlib
 from itertools import combinations
 from types import SimpleNamespace
@@ -314,6 +316,7 @@ def attach(pcb_data, keepouts: Optional[List[dict]]) -> None:
     any a previous run attached: the GUI hands every run the same long-lived
     PCBData, so a run on a board whose rule was removed (or a tab whose run
     reads no rule) must not keep stamping the previous run's regions."""
+    pcb_data._net_keepouts_gen = int(getattr(pcb_data, '_net_keepouts_gen', 0) or 0) + 1
     if not keepouts:
         pcb_data.__dict__.pop('_net_keepouts', None)
         pcb_data.__dict__.pop('_net_keepout_cells', None)
@@ -1123,13 +1126,85 @@ def format_audit(found: List[dict], where: str) -> str:
             f"region on {where} (KiCad reports them as items_not_allowed): {parts}")
 
 
-def segment_violates_keep_in(x1: float, y1: float, x2: float, y2: float,
-                             width: float, ko: dict) -> bool:
-    """Return True iff segment (x1,y1)-(x2,y2) of width leaves keep-in region ko."""
-    from geometry_utils import segment_to_segment_distance
+def _line_in_poly_intervals(ax: float, ay: float, bx: float, by: float,
+                            rgs: list) -> List[Tuple[float, float]]:
+    """Exact 1D parameter intervals `[t0, t1] subset [0, 1]` where the line
+    segment `A + t*(B - A)` lies inside the even-odd polygon `rgs` (outer +
+    holes). Zero sampling; detects arbitrarily narrow gaps."""
     from obstacle_map import point_in_polygon
-    r = width / 2.0
-    eps = 1e-4
+    dx = bx - ax
+    dy = by - ay
+    ts = [0.0, 1.0]
+    for rg in rgs:
+        n = len(rg)
+        for i in range(n):
+            cx, cy = rg[i - 1]
+            ex, ey = rg[i]
+            rx = ex - cx
+            ry = ey - cy
+            denom = dx * ry - dy * rx
+            if abs(denom) > 1e-12:
+                qpx = cx - ax
+                qpy = cy - ay
+                t = (qpx * ry - qpy * rx) / denom
+                u = (qpx * dy - qpy * dx) / denom
+                if -1e-9 <= t <= 1.0 + 1e-9 and -1e-9 <= u <= 1.0 + 1e-9:
+                    ts.append(max(0.0, min(1.0, t)))
+            else:
+                # Collinear: project edge endpoints onto segment
+                l2 = dx * dx + dy * dy
+                if l2 > 1e-18:
+                    for px, py in ((cx, cy), (ex, ey)):
+                        if abs((px - ax) * dy - (py - ay) * dx) <= 1e-9 * math.sqrt(l2):
+                            tp = ((px - ax) * dx + (py - ay) * dy) / l2
+                            if 0.0 <= tp <= 1.0:
+                                ts.append(tp)
+    ts.sort()
+    # Deduplicate close breakpoints
+    uniq = [ts[0]]
+    for tv in ts[1:]:
+        if tv - uniq[-1] > 1e-10:
+            uniq.append(tv)
+    out = []
+    for k in range(len(uniq) - 1):
+        t0, t1 = uniq[k], uniq[k + 1]
+        tm = 0.5 * (t0 + t1)
+        mx = ax + dx * tm
+        my = ay + dy * tm
+        if sum(point_in_polygon(mx, my, rg) for rg in rgs) % 2 == 1:
+            if out and t0 <= out[-1][1] + 1e-9:
+                out[-1] = (out[-1][0], t1)
+            else:
+                out.append((t0, t1))
+    return out
+
+
+def _union_covers_unit(intervals: List[Tuple[float, float]], eps_t: float = 1e-7) -> bool:
+    if not intervals:
+        return False
+    ivs = sorted(intervals)
+    if ivs[0][0] > eps_t:
+        return False
+    reach = ivs[0][1]
+    for a, b in ivs[1:]:
+        if a > reach + eps_t:
+            return False
+        if b > reach:
+            reach = b
+    return reach >= 1.0 - eps_t
+
+
+def segment_violates_keep_in(x1: float, y1: float, x2: float, y2: float,
+                             width: float, ko: dict,
+                             eps: float = 1e-4) -> bool:
+    """Return True iff segment (x1,y1)-(x2,y2) of width leaves keep-in region ko.
+
+    Supports both single-polygon and multi-polygon keep-in unions using exact
+    1D clipped-interval union + exact exterior-boundary intrusion checking
+    (no finite sampling gaps; Codex P4-H2, P72-M1)."""
+    from geometry_utils import segment_to_segment_distance, point_to_segment_distance
+    from obstacle_map import point_in_polygon
+    r = (width / 2.0) + max(0.0, float(ko.get('clearance', 0.0) or 0.0))
     poly_list = ko.get('polygons') or [(ko['polygon'], list(ko.get('holes') or []))]
     for poly, holes in poly_list:
         if len(poly) < 3:
@@ -1151,14 +1226,127 @@ def segment_violates_keep_in(x1: float, y1: float, x2: float, y2: float,
                < r - eps for a, b in edges):
             continue
         return False
-    return True
 
+    if len(poly_list) <= 1:
+        return True
+
+    valid_rgs = [
+        ([poly] + [h for h in holes if len(h) >= 3])
+        for poly, holes in poly_list if len(poly) >= 3
+    ]
+    if not valid_rgs:
+        return True
+
+    def _in_union(px: float, py: float) -> bool:
+        for rgs_u in valid_rgs:
+            if sum(point_in_polygon(px, py, rg) for rg in rgs_u) % 2 == 1:
+                return True
+        return False
+
+    r_chk = max(0.0, r - eps)
+    slen = math.hypot(x2 - x1, y2 - y1)
+    if slen < 1e-9:
+        if not _in_union(x1, y1):
+            return True
+        if r_chk > 1e-5:
+            for k in range(16):
+                ang = (2.0 * math.pi * k) / 16.0
+                if not _in_union(x1 + r_chk * math.cos(ang), y1 + r_chk * math.sin(ang)):
+                    return True
+    else:
+        ux, uy = (x2 - x1) / slen, (y2 - y1) / slen
+        nx_v, ny_v = -uy, ux
+        # 1. Exact 1D interval cover of centerline AND +-r_chk offset rails
+        lines = [(x1, y1, x2, y2)]
+        if r_chk > 1e-5:
+            lines.append((x1 + nx_v * r_chk, y1 + ny_v * r_chk, x2 + nx_v * r_chk, y2 + ny_v * r_chk))
+            lines.append((x1 - nx_v * r_chk, y1 - ny_v * r_chk, x2 - nx_v * r_chk, y2 - ny_v * r_chk))
+        for lx1, ly1, lx2, ly2 in lines:
+            all_ivs: List[Tuple[float, float]] = []
+            for rgs_u in valid_rgs:
+                all_ivs.extend(_line_in_poly_intervals(lx1, ly1, lx2, ly2, rgs_u))
+            if not _union_covers_unit(all_ivs, eps_t=min(1e-7, 1e-6 / max(slen, 1.0))):
+                return True
+        # 2. End-cap semicircular perimeter points (8 points per cap)
+        if r_chk > 1e-5:
+            for ex, ey, sgn in ((x1, y1, -1.0), (x2, y2, 1.0)):
+                base_ang = math.atan2(sgn * uy, sgn * ux)
+                for k in range(-4, 5):
+                    ang = base_ang + (math.pi * 0.5) * (k / 4.0)
+                    if not _in_union(ex + r_chk * math.cos(ang), ey + r_chk * math.sin(ang)):
+                        return True
+
+    # 3. Exact exterior-boundary intrusion check: if ANY edge of any polygon/hole
+    # comes within < r_chk of the segment AND any part of that edge inside the
+    # r_chk tube is NOT strictly covered in the interior of another allowed polygon,
+    # then an exterior boundary or hole intrudes into the track capsule -> VIOLATION!
+    if r_chk > 1e-5:
+        for p_idx, rgs_u in enumerate(valid_rgs):
+            other_rgs = [valid_rgs[j] for j in range(len(valid_rgs)) if j != p_idx]
+            for rg in rgs_u:
+                n_rg = len(rg)
+                for i in range(n_rg):
+                    ax, ay = rg[i - 1]
+                    bx, by = rg[i]
+                    if segment_to_segment_distance(x1, y1, x2, y2, ax, ay, bx, by) >= r_chk:
+                        continue
+                    # Compute exact sub-interval(s) of edge (A, B) whose distance to
+                    # segment S is < r_chk; any uncovered portion means an exterior
+                    # edge intrudes into the capsule!
+                    edx, edy = bx - ax, by - ay
+                    elen = math.hypot(edx, edy)
+                    if elen < 1e-12:
+                        if not any(sum(point_in_polygon(ax, ay, r_o) for r_o in or_u) % 2 == 1 for or_u in other_rgs):
+                            return True
+                        continue
+                    # Shift edge slightly into its exterior/both sides by 1e-5: an internal
+                    # seam of the union is covered by OTHER polygons on BOTH sides!
+                    enx, eny = -edy / elen, edx / elen
+                    # Find exact sub-intervals of edge (A, B) NOT covered by other_rgs on both sides
+                    ivs_pos: List[Tuple[float, float]] = []
+                    ivs_neg: List[Tuple[float, float]] = []
+                    for or_u in other_rgs:
+                        ivs_pos.extend(_line_in_poly_intervals(
+                            ax + enx * 1e-5, ay + eny * 1e-5, bx + enx * 1e-5, by + eny * 1e-5, or_u))
+                        ivs_neg.extend(_line_in_poly_intervals(
+                            ax - enx * 1e-5, ay - eny * 1e-5, bx - enx * 1e-5, by - eny * 1e-5, or_u))
+                    if _union_covers_unit(ivs_pos) and _union_covers_unit(ivs_neg):
+                        continue  # entire edge is strictly interior to the union!
+                    # Otherwise find the closest point on edge (A, B) to S and check its exact coverage
+                    # plus endpoints & edge/tube crossings
+                    pts_chk = [0.0, 1.0]
+                    if slen > 1e-12:
+                        # Project S endpoints onto edge (A, B)
+                        el2 = edx * edx + edy * edy
+                        for sx_e, sy_e in ((x1, y1), (x2, y2)):
+                            t_p = max(0.0, min(1.0, ((sx_e - ax) * edx + (sy_e - ay) * edy) / el2))
+                            pts_chk.append(t_p)
+                        # Exact segment-edge intersection
+                        den = (x2 - x1) * edy - (y2 - y1) * edx
+                        if abs(den) > 1e-12:
+                            u_i = ((ax - x1) * (y2 - y1) - (ay - y1) * (x2 - x1)) / den
+                            if 0.0 <= u_i <= 1.0:
+                                pts_chk.append(u_i)
+                    # Add breakpoints of ivs_pos / ivs_neg
+                    for iv_a, iv_b in ivs_pos + ivs_neg:
+                        pts_chk.extend((iv_a, iv_b))
+                    pts_chk = sorted(set(pts_chk))
+                    for k in range(len(pts_chk)):
+                        for t_c in (pts_chk[k], 0.5 * (pts_chk[k] + pts_chk[min(k + 1, len(pts_chk) - 1)])):
+                            qx, qy = ax + edx * t_c, ay + edy * t_c
+                            if point_to_segment_distance(qx, qy, x1, y1, x2, y2) < r_chk:
+                                p_ok = _in_union(qx + enx * 1e-5, qy + eny * 1e-5)
+                                n_ok = _in_union(qx - enx * 1e-5, qy - eny * 1e-5)
+                                if not (p_ok and n_ok):
+                                    return True
+    return False
 
 def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
                               via_size: float,
-                              layers: Optional[Iterable[str]] = None) -> bool:
+                              layers: Optional[Iterable[str]] = None,
+                              eps: float = 1e-4) -> bool:
     """Return True iff placing a via of net_id at (vx, vy) violates any
-    net-filtered keep-out or keep-in region on pcb_data."""
+    net-filtered keep-out or keep-in region on pcb_data (Codex P72-M1)."""
     kos = getattr(pcb_data, '_net_keepouts', None) or ()
     if not kos:
         return False
@@ -1168,7 +1356,6 @@ def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
         return False
     from obstacle_map import point_in_polygon, point_to_polygon_edge_distance
     r = (via_size or 0.0) / 2.0
-    eps = 1e-4
     cu_layers = list(layers) if layers is not None else list(
         getattr(pcb_data.board_info, 'copper_layers', None) or ())
     for ko in kos:
@@ -1176,6 +1363,7 @@ def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
             continue
         if cu_layers and not any(_on_layer(ko['layers'], l) for l in cu_layers):
             continue
+        ko_margin = r + max(0.0, float(ko.get('clearance', 0.0) or 0.0))
         poly_list = ko.get('polygons') or [(ko['polygon'], list(ko.get('holes') or []))]
         if ko.get('keep_in', False):
             enclosed = False
@@ -1185,10 +1373,35 @@ def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
                 rgs = [poly] + [h for h in holes if len(h) >= 3]
                 if sum(point_in_polygon(vx, vy, rg) for rg in rgs) % 2 != 1:
                     continue
-                if any(point_to_polygon_edge_distance(vx, vy, rg) < r - eps for rg in rgs):
+                if any(point_to_polygon_edge_distance(vx, vy, rg) < ko_margin - eps for rg in rgs):
                     continue
                 enclosed = True
                 break
+            if not enclosed and len(poly_list) > 1:
+                # Codex P73-M6: multi-polygon keep_in union containment for vias
+                # (e.g. via centered on shared boundary between adjacent keep_in rectangles).
+                _u_ok = False
+                try:
+                    from shapely.geometry import Point as _ShPt, Polygon as _ShPoly
+                    from shapely.ops import unary_union as _sh_union
+                    _sh_polys = []
+                    for _up, _uh in poly_list:
+                        if len(_up) >= 3:
+                            _sp = _ShPoly(_up, [h for h in _uh if len(h) >= 3])
+                            if not _sp.is_valid:
+                                _sp = _sp.buffer(0)
+                            if not _sp.is_empty:
+                                _sh_polys.append(_sp)
+                    if _sh_polys:
+                        _u = _sh_union(_sh_polys)
+                        _pt = _ShPt(vx, vy)
+                        if _u.covers(_pt) and float(_u.boundary.distance(_pt)) >= ko_margin - eps:
+                            _u_ok = True
+                except Exception:
+                    # Pure-Python fallback via zero-length segment_violates_keep_in
+                    if not segment_violates_keep_in(vx, vy, vx, vy, via_size or 0.0, ko, eps=eps):
+                        _u_ok = True
+                enclosed = _u_ok
             if not enclosed:
                 return True
         else:
@@ -1198,7 +1411,7 @@ def via_violates_net_keepouts(pcb_data, net_id: int, vx: float, vy: float,
                 rgs = [poly] + [h for h in holes if len(h) >= 3]
                 if sum(point_in_polygon(vx, vy, rg) for rg in rgs) % 2 == 1:
                     return True
-                if any(point_to_polygon_edge_distance(vx, vy, rg) < r - eps for rg in rgs):
+                if any(point_to_polygon_edge_distance(vx, vy, rg) < ko_margin - eps for rg in rgs):
                     return True
     return False
 

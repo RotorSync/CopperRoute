@@ -267,18 +267,167 @@ _PAD_AT = re.compile(
 
 
 def _rotate_pad_angles(fp_text: str, delta_rot: float) -> str:
-    """Add delta_rot to the (at x y [angle]) of every pad in a footprint block."""
-
-    def fix_pad(m):
-        head, x, y, angle = m.group(1), m.group(2), m.group(3), m.group(4)
-        new_angle = ((float(angle) if angle else 0.0) + delta_rot) % 360
-        if new_angle != 0:
-            # :.6g, not :.4g -- 4 significant digits rounds a 137.25deg pad to
-            # 137.2. x/y pass through as text here, so only the angle is at risk.
-            return f'{head}(at {x} {y} {new_angle:.6g})'
-        return f'{head}(at {x} {y})'
-
-    return _PAD_AT.sub(fix_pad, fp_text)
+    """Add delta_rot to the structural direct `(at x y [angle])` of every pad
+    in a footprint block, handling comments (`(at #note\n 10 20)`) and leading
+    whitespace (`( at 10 20 )`) cleanly (Codex P91-M3)."""
+    from kicad_parser import _strip_sexpr_comments, AT_NODE_RE
+    n = len(fp_text)
+    edits = []
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        c = fp_text[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '#':
+            nl = fp_text.find('\n', i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if c == '(':
+            depth += 1
+            if depth == 2:
+                p = i + 1
+                while p < n:
+                    ch_p = fp_text[p]
+                    if ch_p in ' \t\r\n':
+                        p += 1
+                    elif ch_p == '#':
+                        nl_p = fp_text.find('\n', p + 1)
+                        p = n if nl_p == -1 else nl_p + 1
+                    else:
+                        break
+                q = p
+                while q < n and fp_text[q] not in ' \t\r\n()"#':
+                    q += 1
+                if fp_text[p:q] == 'pad':
+                    pad_start = i
+                    j = i + 1
+                    d_pad = 1
+                    s_pad = False
+                    while j < n and d_pad > 0:
+                        ch2 = fp_text[j]
+                        if s_pad:
+                            if ch2 == '\\':
+                                j += 2
+                                continue
+                            if ch2 == '"':
+                                s_pad = False
+                            j += 1
+                            continue
+                        if ch2 == '"':
+                            s_pad = True
+                            j += 1
+                            continue
+                        if ch2 == '#':
+                            nl2 = fp_text.find('\n', j + 1)
+                            j = n if nl2 == -1 else nl2 + 1
+                            continue
+                        if ch2 == '(':
+                            d_pad += 1
+                        elif ch2 == ')':
+                            d_pad -= 1
+                        j += 1
+                    pad_end = j
+                    k = pad_start + 1
+                    dk = 1
+                    sk = False
+                    while k < pad_end:
+                        ck = fp_text[k]
+                        if sk:
+                            if ck == '\\':
+                                k += 2
+                                continue
+                            if ck == '"':
+                                sk = False
+                            k += 1
+                            continue
+                        if ck == '"':
+                            sk = True
+                            k += 1
+                            continue
+                        if ck == '#':
+                            nlk = fp_text.find('\n', k + 1)
+                            k = pad_end if nlk == -1 else nlk + 1
+                            continue
+                        if ck == '(':
+                            dk += 1
+                            if dk == 2:
+                                kp = k + 1
+                                while kp < pad_end:
+                                    ch_kp = fp_text[kp]
+                                    if ch_kp in ' \t\r\n':
+                                        kp += 1
+                                    elif ch_kp == '#':
+                                        nlkp = fp_text.find('\n', kp + 1)
+                                        kp = pad_end if nlkp == -1 else nlkp + 1
+                                    else:
+                                        break
+                                kq = kp
+                                while kq < pad_end and fp_text[kq] not in ' \t\r\n()"#':
+                                    kq += 1
+                                if fp_text[kp:kq] == 'at':
+                                    at_start = k
+                                    km = k + 1
+                                    da = 1
+                                    sa = False
+                                    while km < pad_end and da > 0:
+                                        cm = fp_text[km]
+                                        if sa:
+                                            if cm == '\\':
+                                                km += 2
+                                                continue
+                                            if cm == '"':
+                                                sa = False
+                                            km += 1
+                                            continue
+                                        if cm == '"':
+                                            sa = True
+                                            km += 1
+                                            continue
+                                        if cm == '#':
+                                            nlm = fp_text.find('\n', km + 1)
+                                            km = pad_end if nlm == -1 else nlm + 1
+                                            continue
+                                        if cm == '(':
+                                            da += 1
+                                        elif cm == ')':
+                                            da -= 1
+                                        km += 1
+                                    at_end = km
+                                    at_clean = _strip_sexpr_comments(fp_text[at_start:at_end]).strip()
+                                    am = AT_NODE_RE.match(at_clean)
+                                    if am and am.end() == len(at_clean):
+                                        x_s, y_s, ang_s = am.group(1), am.group(2), am.group(3)
+                                        new_angle = ((float(ang_s) if ang_s else 0.0) + delta_rot) % 360
+                                        repl = f'(at {x_s} {y_s} {new_angle:.6g})' if new_angle != 0 else f'(at {x_s} {y_s})'
+                                        edits.append((at_start, at_end, repl))
+                                    break
+                        elif ck == ')':
+                            dk -= 1
+                        k += 1
+                    depth -= 1
+                    i = pad_end
+                    continue
+        elif c == ')':
+            if depth > 0:
+                depth -= 1
+        i += 1
+    if not edits:
+        return fp_text
+    for a, b, repl in reversed(edits):
+        fp_text = fp_text[:a] + repl + fp_text[b:]
+    return fp_text
 
 
 #: A text node's own `(at x y [angle])`.
@@ -1022,6 +1171,7 @@ def write_placed_output(input_file: str, output_file: str,
     Returns:
         True if output was written successfully
     """
+    write_placed_output._last_write_meta = None
     # Read the way KiCad reads it (#1149): a footprint block cut short by an
     # unbracketed teardrop token would rotate or flip only its first pad.
     from kicad_parser import read_board_text
@@ -1399,8 +1549,21 @@ def write_placed_output(input_file: str, output_file: str,
     provenance.record_write(input_file, output_file, placements,
                             pending=True)
 
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(content)
+    import hashlib as _hl_wpo
+    _wpo_bytes = content.encode('utf-8')
+    with open(output_file, 'wb') as f:
+        f.write(_wpo_bytes)
+        f.flush()
+        _wpo_st = os.fstat(f.fileno())
+    write_placed_output._last_write_meta = {
+        'alias_abs': os.path.abspath(output_file),
+        'dev_ino': (_wpo_st.st_dev, _wpo_st.st_ino),
+        'stat_sig': (_wpo_st.st_dev, _wpo_st.st_ino, _wpo_st.st_size, _wpo_st.st_mtime_ns, _wpo_st.st_ctime_ns),
+        'digest': _hl_wpo.sha256(_wpo_bytes).hexdigest(),
+        'modified_count': modified_count,
+        'matched': sorted(matched),
+        'unapplied_blocks': list(unapplied_blocks),
+    }
 
     provenance.commit_write(output_file)
 

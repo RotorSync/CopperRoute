@@ -329,6 +329,8 @@ REFUSAL_SITES = {
         'if _rc857': ('after the run', '--strict-sizes: exit 3 after routing'),
         'call:load_net_clearances': ('file', '_net_clearances_unreadable'),
         'except ValueError from _resolve_par': ('argv', '_route_parallel_workers'),
+        'if _finalize_fatal and args.preview':
+            ('after the run', 'plane finalize reported fatal diagnostic or resync_required during --preview'),
     },
     'route_diff.py': {
         '--keep-away: ': ('argv', '_keep_away'),
@@ -361,6 +363,12 @@ REFUSAL_SITES = {
         'if len(args.nets) != len(args.plane_layers)':
             ('argv', '_repair_count_mismatch'),
         'if not zone_pairs': ('board', "zones auto-detected from the board"),
+        'if _rp_invalid_cfg':
+            ('after the run', 'invalid or conflicting project/DRU config: exit 2 without touching output'),
+        'if _post_anch_fatal':
+            ('after the run', 'final anchoring invalid/conflicting config or missing output: exit 2 before writeback'),
+        'if _out_missing_final':
+            ('after the run', 'output PCB missing at CLI completion: exit 2'),
         'if LAST_RIPPED_STILL_OPEN':
             ('after the run', 'rip casualties ship open: exit 4'),
         'call:finish_design_rules': ('after the run', '--strict-sizes: exit 3 after routing'),

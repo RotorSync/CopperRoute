@@ -65,7 +65,265 @@ def _make_and(nodes: List[object]):
     return cur
 
 
-def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
+_COPPER_ITEM_TYPES = ('track', 'via', 'pad', 'zone')
+
+
+def _get_selector_sets():
+    from design_rules import (
+        LAYER_SELECTOR_PROPS,
+        LAYER_SELECTOR_FUNCS,
+        ITEM_INSTANCE_PROPS,
+        ITEM_INSTANCE_FUNCS,
+    )
+    return LAYER_SELECTOR_PROPS, LAYER_SELECTOR_FUNCS, ITEM_INSTANCE_PROPS, ITEM_INSTANCE_FUNCS
+
+
+def _ast_has_net_selector(node) -> bool:
+    """True if condition AST depends on anything beyond pure item Type/Layer."""
+    l_props, l_funcs, _, _ = _get_selector_sets()
+    if not isinstance(node, tuple) or not node:
+        return False
+    tag = node[0]
+    if tag == 'prop' and len(node) >= 3:
+        lname = str(node[2]).lower()
+        return lname != 'type' and lname not in l_props
+    if tag == 'call' and len(node) >= 3:
+        return str(node[2]).lower() not in l_funcs
+    if tag == 'area':
+        return True
+    return any(_ast_has_net_selector(c) for c in node[1:])
+
+
+def _push_not_inward(node):
+    """Push boolean 'not' inward via De Morgan for DNF normalization (P23-H3)."""
+    if not isinstance(node, tuple) or not node:
+        return node
+    tag = node[0]
+    if tag == 'not' and len(node) == 2:
+        inner = node[1]
+        if isinstance(inner, tuple) and inner:
+            it = inner[0]
+            if it == 'not' and len(inner) == 2:
+                return _push_not_inward(inner[1])
+            if it == 'and' and len(inner) == 3:
+                return ('or', _push_not_inward(('not', inner[1])), _push_not_inward(('not', inner[2])))
+            if it == 'or' and len(inner) == 3:
+                return ('and', _push_not_inward(('not', inner[1])), _push_not_inward(('not', inner[2])))
+        return node
+    if tag in ('and', 'or') and len(node) == 3:
+        return (tag, _push_not_inward(node[1]), _push_not_inward(node[2]))
+    return node
+
+
+def _to_dnf_branches(node, max_branches: int = 64) -> Optional[List[object]]:
+    """Expand nested mixed-side ('and', ..., ('or', ...)) into a flat list of
+    factorable conjunctions (bounded DNF, Codex P23-H3). Single-sided subtrees
+    (pure-A or pure-B, e.g. multi-net isolation moat disjunctions) are kept
+    intact as atomic leaves so they never blow up or split merged moat groups."""
+    norm = _push_not_inward(node)
+
+    def _rec(nd, top: bool = False) -> Optional[List[object]]:
+        if not isinstance(nd, tuple) or not nd:
+            return [nd]
+        if not top:
+            ua, ub = _ast_sides(nd)
+            if not (ua and ub):
+                return [nd]
+        tag = nd[0]
+        if tag == 'or' and len(nd) == 3:
+            left = _rec(nd[1], top=top)
+            if left is None:
+                return None
+            right = _rec(nd[2], top=top)
+            if right is None or len(left) + len(right) > max_branches:
+                return None
+            return left + right
+        if tag == 'and' and len(nd) == 3:
+            left = _rec(nd[1], top=False)
+            if left is None:
+                return None
+            right = _rec(nd[2], top=False)
+            if right is None or len(left) * len(right) > max_branches:
+                return None
+            return [('and', l_b, r_b) for l_b in left for r_b in right]
+        return [nd]
+
+    return _rec(norm, top=True)
+
+
+def _ast_has_type_selector(node) -> bool:
+    """True if condition AST inspects item `.Type`."""
+    if not isinstance(node, tuple) or not node:
+        return False
+    if node[0] == 'prop' and len(node) >= 3 and str(node[2]).lower() == 'type':
+        return True
+    return any(_ast_has_type_selector(c) for c in node[1:])
+
+
+def _ast_has_layer_selector(node) -> bool:
+    """True if condition AST inspects `.Layer`, `onLayer`, or `existsOnLayer` (P24-H1)."""
+    l_props, l_funcs, _, _ = _get_selector_sets()
+    if not isinstance(node, tuple) or not node:
+        return False
+    if node[0] == 'prop' and len(node) >= 3 and str(node[2]).lower() in l_props:
+        return True
+    if node[0] == 'call' and len(node) >= 3 and str(node[2]).lower() in l_funcs:
+        return True
+    return any(_ast_has_layer_selector(c) for c in node[1:])
+
+
+def _ast_has_item_instance_selector(node) -> bool:
+    """True if condition AST depends on concrete item properties like Pad_Type,
+    Via_Type, Hole_Size, Drill, isMicrovia, isPlated, memberOfFootprint, memberOfGroup (P24-H3)."""
+    _, _, i_props, i_funcs = _get_selector_sets()
+    if not isinstance(node, tuple) or not node:
+        return False
+    if node[0] == 'prop' and len(node) >= 3 and str(node[2]).lower() in i_props:
+        return True
+    if node[0] == 'call' and len(node) >= 3 and str(node[2]).lower() in i_funcs:
+        return True
+    return any(_ast_has_item_instance_selector(c) for c in node[1:])
+
+
+def _ast_has_layer_func_selector(node) -> bool:
+    """True if condition AST calls onLayer() or existsOnLayer(), which inspect
+    full multilayer object membership on vias and multilayer pads (Codex P26-H2)."""
+    _, l_funcs, _, _ = _get_selector_sets()
+    if not isinstance(node, tuple) or not node:
+        return False
+    if node[0] == 'call' and len(node) >= 3 and str(node[2]).lower() in l_funcs:
+        return True
+    return any(_ast_has_layer_func_selector(c) for c in node[1:])
+
+
+def has_any_concrete_clearance_rule(rules_obj, copper_layers) -> bool:
+    """Canonical single-source-of-truth predicate (Codex P29-H1..P33-H1, P33-M1):
+    True iff `rules_obj` requires exact per-item/per-layer `DesignRules.resolve()`
+    evaluation instead of max-aggregated proxy maps — i.e., any active, supported,
+    applicable non-negative CLEARANCE rule inspects item-instance properties or
+    onLayer()/existsOnLayer(), OR multiple applicable clearance rules have
+    non-monotonic (relaxing) minima or competing layer-scoped selectors
+    (`(layer ...)` / `A.Layer`). Shared by `_populate_coupled_maps`,
+    `derive_pairwise_clearances`, and `_resolve_anchor_config` so proxy
+    suppression and exact concrete evaluation can NEVER disagree."""
+    if rules_obj is None:
+        return False
+    cu = list(copper_layers or getattr(rules_obj, 'copper_layers', None) or ())
+    if not cu:
+        return False
+    _active_cnt = 0
+    _has_layer_scoped = False
+    _max_seen = -1.0
+    for r in (getattr(rules_obj, 'rules', None) or ()):
+        if getattr(r, 'severity', None) == 'ignore' or getattr(r, 'unsupported', None):
+            continue
+        clr_c = (getattr(r, 'constraints', None) or {}).get('clearance') or {}
+        req_clr = clr_c.get('min')
+        if req_clr is None or req_clr < 0.0:
+            continue
+        r_lyrs = r.layers_for(cu)
+        r_lyrs = list(cu) if r_lyrs is None else list(r_lyrs)
+        if not r_lyrs:
+            continue
+        ast = getattr(r, 'condition', None)
+        if ast is not None and (_ast_has_item_instance_selector(ast) or _ast_has_layer_func_selector(ast)):
+            return True
+        if getattr(r, 'layer_clause', None) is not None or (ast is not None and _ast_has_layer_selector(ast)):
+            _has_layer_scoped = True
+        if _max_seen >= 0.0 and float(req_clr) < _max_seen - 1e-9:
+            return True
+        if float(req_clr) > _max_seen:
+            _max_seen = float(req_clr)
+        _active_cnt += 1
+    if _active_cnt >= 2 and _has_layer_scoped:
+        return True
+    return False
+
+
+def has_concrete_coupled_clearance_rule(rules_obj, copper_layers) -> bool:
+    """Backwards-compatible alias delegating to `has_any_concrete_clearance_rule`
+    so uncoupled concrete rules competing with earlier coupled rules also trigger
+    concrete evaluation and suppress stale single-layer proxies (Codex P31-H1, P31-M1)."""
+    return has_any_concrete_clearance_rule(rules_obj, copper_layers)
+
+
+def _is_handled_by_track_clearances(rule) -> bool:
+    """True iff `kicad_dru.parse_dru_track_clearances` demonstrably covers the
+    entire semantic scope of a `keep_apart` rule (Codex P26-H3, P28-H1).
+    Layer-scoped `keep_apart` rules cannot be represented faithfully by the
+    layer-blind track_clearances channel and must route through concrete resolve."""
+    if getattr(rule, 'layer_clause', None) is not None:
+        return False
+    cs = getattr(rule, 'condition_src', None)
+    if not cs:
+        return False
+    ast = getattr(rule, 'condition', None)
+    if ast is not None and (_ast_has_item_instance_selector(ast) or _ast_has_layer_selector(ast)):
+        return False
+    from kicad_dru import _parse_track_condition
+    return _parse_track_condition(cs) is not None
+
+
+def _is_handled_by_layer_clearances(rule, copper_layers, *, strict_all_copper: bool = False) -> bool:
+    """True iff `kicad_dru.parse_dru_layer_clearances(..., strict_all_copper=strict_all_copper)`
+    demonstrably covers the entire semantic scope of `rule` across `copper_layers`
+    (Codex P24-H2, P25-H4, P26-M1, P27-M1)."""
+    from kicad_dru import _rule_layers
+    from design_rules import RuleItem, _eval
+    node = ['rule', getattr(rule, 'name', '')]
+    lc = getattr(rule, 'layer_clause', None)
+    if lc is not None:
+        node.append(['layer', lc])
+    cs = getattr(rule, 'condition_src', None)
+    if cs is not None:
+        node.append(['condition', cs])
+    covered = _rule_layers(node, list(copper_layers), [], strict_all_copper=strict_all_copper)
+    if covered is None:
+        return False
+    ast = getattr(rule, 'condition', None)
+    if ast is None:
+        return True
+    covered_set = set(covered)
+    rule_layers = rule.layers_for(copper_layers)
+    rule_layers = list(copper_layers) if rule_layers is None else list(rule_layers)
+    _ctx = ('clearance', frozenset())
+    if strict_all_copper:
+        _routed_pairs = tuple(
+            (ta, tb)
+            for ta in ('track', 'via', 'pad', 'zone')
+            for tb in ('track', 'via', 'pad', 'zone')
+        )
+    else:
+        _routed_pairs = (
+            ('track', 'track'), ('track', 'via'), ('track', 'pad'), ('track', 'zone'),
+        )
+    for lyr in rule_layers:
+        lyr_set = frozenset({lyr})
+        if lyr in covered_set:
+            for ta, tb in _routed_pairs:
+                ia = RuleItem(type=ta, net_id=1, net_name='__A__', layers=lyr_set)
+                ib = RuleItem(type=tb, net_id=2, net_name='__B__', layers=lyr_set)
+                try:
+                    if not (bool(_eval(ast, ia, ib, lyr, _ctx)) or bool(_eval(ast, ib, ia, lyr, _ctx))):
+                        return False
+                except Exception:
+                    return False
+        else:
+            items_a = [RuleItem(type=t, net_id=1, net_name='__A__', layers=lyr_set)
+                       for t in ('track', 'via', 'pad', 'zone')]
+            items_b = [RuleItem(type=t, net_id=2, net_name='__B__', layers=lyr_set)
+                       for t in ('track', 'via', 'pad', 'zone')]
+            for ia in items_a:
+                for ib in items_b:
+                    try:
+                        if bool(_eval(ast, ia, ib, lyr, _ctx)) or bool(_eval(ast, ib, ia, lyr, _ctx)):
+                            return False
+                    except Exception:
+                        return False
+    return True
+
+
+def derive_pairwise_clearances(rules, pcb_data, *, status_out: Optional[dict] = None) -> List[dict]:
     """Derive symmetric pairwise net-group clearance rules from `rules`.
 
     Returns a list of dicts:
@@ -79,107 +337,346 @@ def derive_pairwise_clearances(rules, pcb_data) -> List[dict]:
     """
     if rules is None or pcb_data is None:
         return []
-    from design_rules import Unsupported, _eval
+    from design_rules import RuleItem, Unsupported, _eval
     copper = list(getattr(pcb_data.board_info, 'copper_layers', None)
                   or getattr(rules, 'copper_layers', None) or [])
     if not copper:
         return []
     nids = sorted(nid for nid, n in pcb_data.nets.items() if nid and getattr(n, 'name', ''))
-    if len(nids) < 2:
+    _has_net0_copper = bool(
+        (getattr(pcb_data, 'pads_by_net', None) or {}).get(0)
+        or any((getattr(v, 'net_id', 0) or 0) == 0 for v in (getattr(pcb_data, 'vias', None) or ()))
+        or any((getattr(s, 'net_id', 0) or 0) == 0 for s in (getattr(pcb_data, 'segments', None) or ()))
+    )
+
+    # Codex P24-H4: build canonical clearance evaluation context once so
+    # inDiffPair() sees the real board net-name set in every _eval() call!
+    _eval_ctx = ('clearance', rules._net_name_set() if hasattr(rules, '_net_name_set') else frozenset())
+    # Codex P31-H1, P31-M1: for concrete-aware callers (`status_out is not None`),
+    # if ANY supported, applicable clearance rule (coupled or uncoupled, any
+    # non-negative min including `<= board_min` and `0mm`) uses concrete item-instance
+    # or layer-func selectors, suppress single-layer DRU pairwise proxy emission and
+    # hand exact KiCad last-matching-rule precedence directly to `DesignRules.resolve()`,
+    # while still computing `max_concrete_clearance` across ALL applicable positive
+    # clearance rules (including blanket / condition-less / coupled rules) so spatial
+    # search windows never shrink!
+    if status_out is not None and has_any_concrete_clearance_rule(rules, copper):
+        _max_any_dru_clr = 0.0
+        for _rc in (getattr(rules, 'rules', None) or ()):
+            if getattr(_rc, 'severity', None) == 'ignore' or getattr(_rc, 'unsupported', None):
+                continue
+            _cc = (getattr(_rc, 'constraints', None) or {}).get('clearance') or {}
+            _rv = _cc.get('min')
+            if _rv is None or _rv <= 0.0:
+                continue
+            _rly = _rc.layers_for(copper)
+            _rly = list(copper) if _rly is None else list(_rly)
+            if not _rly:
+                continue
+            if float(_rv) > _max_any_dru_clr:
+                _max_any_dru_clr = float(_rv)
+        status_out['concrete_item_rules'] = True
+        status_out['concrete_coupled_rules'] = True
+        if _max_any_dru_clr > 0.0:
+            status_out['max_concrete_clearance'] = max(
+                float(status_out.get('max_concrete_clearance', 0.0)), _max_any_dru_clr
+            )
         return []
 
+    _max_coupled_clr = 0.0
     out: List[dict] = []
     for rule in getattr(rules, 'rules', None) or ():
         if getattr(rule, 'severity', None) == 'ignore':
             continue
-        if getattr(rule, 'unsupported', None) or getattr(rule, 'coupled', False):
-            continue
-        if getattr(rule, 'keep_apart', False):
+        if getattr(rule, 'unsupported', None):
             continue
         clr_c = (rule.constraints or {}).get('clearance')
         if not clr_c:
             continue
         req_clr = clr_c.get('min')
-        if req_clr is None or req_clr <= 0.0:
+        if req_clr is None or req_clr < 0.0:
             continue
         ast = getattr(rule, 'condition', None)
         if ast is None:
-            continue
-        ua, ub = _ast_sides(ast)
-        if not (ua or ub):
             continue
         rule_layers = rule.layers_for(copper)
         rule_layers = list(copper) if rule_layers is None else list(rule_layers)
         if not rule_layers:
             continue
+        if getattr(rule, 'coupled', False):
+            if float(req_clr) > _max_coupled_clr:
+                _max_coupled_clr = float(req_clr)
+            if (_ast_has_item_instance_selector(ast) or _ast_has_layer_func_selector(ast)):
+                if status_out is not None:
+                    status_out['concrete_item_rules'] = True
+                    if float(req_clr) > 0.0:
+                        status_out['max_concrete_clearance'] = max(
+                            float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+                        )
+                continue
+            if req_clr <= 0.0:
+                continue
+        elif req_clr <= 0.0:
+            # Codex P30-H1: zero-min concrete non-coupled exception can also alter
+            # rule precedence without enlarging the spatial search radius.
+            if status_out is not None and (
+                _ast_has_item_instance_selector(ast) or _ast_has_layer_func_selector(ast)
+            ):
+                status_out['concrete_item_rules'] = True
+            continue
         bmin = (getattr(rules, 'board_min', None) or {}).get('min_clearance') or 0.0
         if req_clr <= bmin + 1e-6:
             continue
-        sample_layer = rule_layers[0]
-        branches = _split_or_branches(ast)
-        # Every branch must be cleanly factorable into A-only / B-only conjuncts
-        # so we never partially honour a rule with an unmodelled branch.
-        branch_pairs: List[Tuple[FrozenSet[int], FrozenSet[int]]] = []
-        all_branches_ok = True
-        for br in branches:
-            conjuncts = _split_and_conjuncts(br)
-            a_parts, b_parts, g_parts, mixed = [], [], [], False
-            for c in conjuncts:
-                ca, cb = _ast_sides(c)
-                if ca and cb:
-                    mixed = True
-                    break
-                elif ca:
-                    a_parts.append(c)
-                elif cb:
-                    b_parts.append(c)
-                else:
-                    g_parts.append(c)
-            if mixed or (not a_parts and not b_parts):
-                all_branches_ok = False
-                break
-            pred_a = _make_and(g_parts + a_parts) if a_parts else None
-            pred_b = _make_and(g_parts + b_parts) if b_parts else None
-            try:
-                group_a: Set[int] = set()
-                group_b: Set[int] = set()
-                for nid in nids:
-                    item_a = rules.item_for_net(nid, 'track', sample_layer)
-                    item_b = rules.item_for_net(nid, 'track', sample_layer)
-                    if pred_a is None or bool(_eval(pred_a, item_a, None, sample_layer)):
-                        group_a.add(nid)
-                    if pred_b is None or bool(_eval(pred_b, None, item_b, sample_layer)):
-                        group_b.add(nid)
-            except (Unsupported, Exception):
-                all_branches_ok = False
-                break
-            if not group_a or not group_b:
-                continue
-            if len(group_a) == len(nids) and len(group_b) == len(nids):
-                all_branches_ok = False
-                break
-            ga_f, gb_f = frozenset(group_a), frozenset(group_b)
-            # Deduplicate symmetric mirrors ((A, B) == (B, A))
-            canon = (ga_f, gb_f) if (len(ga_f), sorted(ga_f)) <= (len(gb_f), sorted(gb_f)) else (gb_f, ga_f)
-            if canon not in branch_pairs:
-                branch_pairs.append(canon)
-        if not all_branches_ok or not branch_pairs:
+        # Codex P24-H3, P25-H3, P26-H3, P26-H4: detect concrete item-instance
+        # selectors BEFORE skipping `rule.coupled`, `rule.keep_apart`, or
+        # `len(nids) < 2`, so unassigned net-0 copper and coupled/negated-coupled
+        # concrete rules all enable direct DesignRules.resolve() evaluation!
+        if _ast_has_item_instance_selector(ast):
+            if status_out is not None:
+                status_out['concrete_item_rules'] = True
+                status_out['max_concrete_clearance'] = max(
+                    float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+                )
             continue
-        rl_f = frozenset(rule_layers)
-        for ga_f, gb_f in branch_pairs:
-            out.append({
+        # Codex P26-H3: only skip `keep_apart` (`!AB.isCoupledDiffPair()`) when
+        # `kicad_dru.parse_dru_track_clearances` demonstrably covers its full scope;
+        # otherwise enable direct concrete DesignRules.resolve() evaluation!
+        if getattr(rule, 'keep_apart', False):
+            if not _is_handled_by_track_clearances(rule):
+                if status_out is not None:
+                    status_out['concrete_item_rules'] = True
+                    status_out['max_concrete_clearance'] = max(
+                        float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+                    )
+            continue
+        # Codex P27-H1: coupled rules using onLayer()/existsOnLayer() depend on
+        # real multilayer object spans (e.g. through-via spanning B.Cu/In1.Cu)
+        # that single-layer coupled proxies cannot evaluate accurately. Enable
+        # direct concrete DesignRules.resolve() before skipping pairwise!
+        if getattr(rule, 'coupled', False):
+            if float(req_clr) > _max_coupled_clr:
+                _max_coupled_clr = float(req_clr)
+            if _ast_has_layer_func_selector(ast) and status_out is not None:
+                status_out['concrete_item_rules'] = True
+                status_out['max_concrete_clearance'] = max(
+                    float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+                )
+            continue
+        ua, ub = _ast_sides(ast)
+        if not (ua or ub):
+            continue
+        # Codex P26-H2: onLayer() / existsOnLayer() inspect full multilayer object
+        # membership on vias and multilayer pads, which single-layer proxies cannot
+        # represent accurately. Always enable direct concrete DesignRules.resolve()
+        # when a caller consumes `status_out`, and skip single-layer proxy emission
+        # for such callers so negated layer-funcs never over-block either!
+        _handled_by_layer = (
+            not _ast_has_net_selector(ast)
+            and _is_handled_by_layer_clearances(
+                rule, copper, strict_all_copper=(status_out is not None)
+            )
+        )
+        if _ast_has_layer_func_selector(ast):
+            if status_out is not None:
+                status_out['concrete_item_rules'] = True
+                status_out['max_concrete_clearance'] = max(
+                    float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+                )
+                continue
+        # Codex P24-H2, P25-H4, P26-M1: skip a rule ONLY when it has no net/item
+        # selector AND kicad_dru.parse_dru_layer_clearances demonstrably covers
+        # its complete layer AND routed-type semantics!
+        if _handled_by_layer:
+            continue
+        if (_has_net0_copper or len(nids) < 2) and status_out is not None:
+            status_out['concrete_item_rules'] = True
+            status_out['max_concrete_clearance'] = max(
+                float(status_out.get('max_concrete_clearance', 0.0)), float(req_clr)
+            )
+        if len(nids) < 2:
+            continue
+
+        # Codex P23-H1, P23-H3, P24-H1..H6, P24-M1:
+        _has_cond_layer = _ast_has_layer_selector(ast)
+        _eval_layers = list(rule_layers) if _has_cond_layer else [rule_layers[0]]
+        dnf_branches = _to_dnf_branches(ast)
+        grouped_by_sig: Dict[Tuple[FrozenSet[int], FrozenSet[int], Optional[FrozenSet[Tuple[str, str]]]], Set[str]] = {}
+        _need_direct_fallback = (dnf_branches is None)
+
+        if not _need_direct_fallback:
+            for _eval_lyr in _eval_layers:
+                _lyr_set = {_eval_lyr} if _has_cond_layer else set(rule_layers)
+                branch_map: Dict[Tuple[FrozenSet[int], FrozenSet[int]], Optional[Set[Tuple[str, str]]]] = {}
+                all_branches_ok = True
+                for br in dnf_branches:
+                    conjuncts = _split_and_conjuncts(br)
+                    a_parts, b_parts, g_parts, mixed = [], [], [], False
+                    for c in conjuncts:
+                        ca, cb = _ast_sides(c)
+                        if ca and cb:
+                            mixed = True
+                            break
+                        elif ca:
+                            a_parts.append(c)
+                        elif cb:
+                            b_parts.append(c)
+                        else:
+                            g_parts.append(c)
+                    if mixed:
+                        all_branches_ok = False
+                        _need_direct_fallback = True
+                        break
+                    if not a_parts and not b_parts:
+                        all_branches_ok = False
+                        break
+                    pred_a = _make_and(g_parts + a_parts) if a_parts else None
+                    pred_b = _make_and(g_parts + b_parts) if b_parts else None
+                    _has_type_sel = _ast_has_type_selector(br)
+                    try:
+                        if not _has_type_sel:
+                            group_a: Set[int] = set()
+                            group_b: Set[int] = set()
+                            for nid in nids:
+                                item_a = rules.item_for_net(nid, 'track', _eval_lyr)
+                                item_b = rules.item_for_net(nid, 'track', _eval_lyr)
+                                if pred_a is None or bool(_eval(pred_a, item_a, None, _eval_lyr, _eval_ctx)):
+                                    group_a.add(nid)
+                                if pred_b is None or bool(_eval(pred_b, None, item_b, _eval_lyr, _eval_ctx)):
+                                    group_b.add(nid)
+                            if not group_a or not group_b:
+                                continue
+                            ga_f, gb_f = frozenset(group_a), frozenset(group_b)
+                            canon = (ga_f, gb_f) if (len(ga_f), sorted(ga_f)) <= (len(gb_f), sorted(gb_f)) else (gb_f, ga_f)
+                            branch_map[canon] = None
+                        else:
+                            ga_by_t: Dict[str, Set[int]] = {}
+                            gb_by_t: Dict[str, Set[int]] = {}
+                            for _t in _COPPER_ITEM_TYPES:
+                                sa: Set[int] = set()
+                                sb: Set[int] = set()
+                                for nid in nids:
+                                    ia = rules.item_for_net(nid, _t, _eval_lyr)
+                                    ib = rules.item_for_net(nid, _t, _eval_lyr)
+                                    if pred_a is None or bool(_eval(pred_a, ia, None, _eval_lyr, _eval_ctx)):
+                                        sa.add(nid)
+                                    if pred_b is None or bool(_eval(pred_b, None, ib, _eval_lyr, _eval_ctx)):
+                                        sb.add(nid)
+                                ga_by_t[_t] = sa
+                                gb_by_t[_t] = sb
+                            for _ta in _COPPER_ITEM_TYPES:
+                                sa = ga_by_t[_ta]
+                                if not sa:
+                                    continue
+                                ga_f = frozenset(sa)
+                                for _tb in _COPPER_ITEM_TYPES:
+                                    sb = gb_by_t[_tb]
+                                    if not sb:
+                                        continue
+                                    gb_f = frozenset(sb)
+                                    if (len(ga_f), sorted(ga_f)) <= (len(gb_f), sorted(gb_f)):
+                                        canon = (ga_f, gb_f)
+                                        tpair = (_ta, _tb)
+                                    else:
+                                        canon = (gb_f, ga_f)
+                                        tpair = (_tb, _ta)
+                                    if canon not in branch_map:
+                                        branch_map[canon] = {tpair}
+                                    elif branch_map[canon] is not None:
+                                        branch_map[canon].add(tpair)
+                    except Unsupported:
+                        all_branches_ok = False
+                        break
+                    except Exception:
+                        # Codex P24-H6 & P24-M1: NEVER fail open on evaluation errors,
+                        # and record completeness ONLY per-invocation in status_out!
+                        all_branches_ok = False
+                        if status_out is not None:
+                            status_out['incomplete'] = True
+                        break
+                if _need_direct_fallback:
+                    break
+                if not all_branches_ok:
+                    continue
+                for (ga_f, gb_f), _tp_set in branch_map.items():
+                    _tp_f = (
+                        frozenset(_tp_set)
+                        if (_tp_set is not None and len(_tp_set) < len(_COPPER_ITEM_TYPES) * len(_COPPER_ITEM_TYPES))
+                        else None
+                    )
+                    grouped_by_sig.setdefault((ga_f, gb_f, _tp_f), set()).update(_lyr_set)
+
+        if _need_direct_fallback:
+            grouped_by_sig.clear()
+            if len(nids) <= 128:
+                _has_type_fb = _ast_has_type_selector(ast)
+                _types_fb = _COPPER_ITEM_TYPES if _has_type_fb else ('track',)
+                _fb_ok = True
+                try:
+                    for _eval_lyr in _eval_layers:
+                        _lyr_set = {_eval_lyr} if _has_cond_layer else set(rule_layers)
+                        items_by_tn = {
+                            (_t, nid): rules.item_for_net(nid, _t, _eval_lyr)
+                            for _t in _types_fb for nid in nids
+                        }
+                        pair_tps: Dict[Tuple[int, int], Set[Tuple[str, str]]] = {}
+                        for _i_a, _na in enumerate(nids):
+                            for _nb in nids[_i_a + 1:]:
+                                _matched_tp: Set[Tuple[str, str]] = set()
+                                for _ta in _types_fb:
+                                    _ia = items_by_tn[(_ta, _na)]
+                                    for _tb in _types_fb:
+                                        _ib = items_by_tn[(_tb, _nb)]
+                                        if bool(_eval(ast, _ia, _ib, _eval_lyr, _eval_ctx)) or bool(_eval(ast, _ib, _ia, _eval_lyr, _eval_ctx)):
+                                            _matched_tp.add((_ta, _tb))
+                                if _matched_tp:
+                                    pair_tps[(_na, _nb)] = _matched_tp
+                        for (_na, _nb), _tps in pair_tps.items():
+                            _tp_f = (
+                                frozenset(_tps)
+                                if (_has_type_fb and len(_tps) < len(_COPPER_ITEM_TYPES) * len(_COPPER_ITEM_TYPES))
+                                else None
+                            )
+                            grouped_by_sig.setdefault(
+                                (frozenset({_na}), frozenset({_nb}), _tp_f), set()
+                            ).update(_lyr_set)
+                except Unsupported:
+                    _fb_ok = True
+                except Exception:
+                    _fb_ok = False
+                if not _fb_ok and status_out is not None:
+                    status_out['incomplete'] = True
+            else:
+                if status_out is not None:
+                    status_out['incomplete'] = True
+
+        if not grouped_by_sig:
+            continue
+        branch_pairs = [(ga_f, gb_f) for (ga_f, gb_f, _tp_f) in grouped_by_sig.keys()]
+        for (ga_f, gb_f, _tp_f), _lyr_s in grouped_by_sig.items():
+            entry = {
                 'rule': rule.name,
                 'clearance': float(req_clr),
-                'layers': rl_f,
+                'layers': frozenset(_lyr_s),
                 'group_a': ga_f,
                 'group_b': gb_f,
-            })
+            }
+            if _tp_f is not None:
+                entry['type_pairs'] = _tp_f
+            out.append(entry)
         if not getattr(rule, 'honoured', None):
             tot_a = len(set().union(*(p[0] for p in branch_pairs)))
             tot_b = len(set().union(*(p[1] for p in branch_pairs)))
             rule.honoured = (
                 f"honoured as pairwise moat clearance ({req_clr:g}mm between "
                 f"{tot_a} and {tot_b} net(s))"
+            )
+    if status_out is not None:
+        if has_concrete_coupled_clearance_rule(rules, copper):
+            status_out['concrete_item_rules'] = True
+            status_out['concrete_coupled_rules'] = True
+        if status_out.get('concrete_item_rules') and _max_coupled_clr > 0.0:
+            status_out['max_concrete_clearance'] = max(
+                float(status_out.get('max_concrete_clearance', 0.0)), _max_coupled_clr
             )
     return out
 
@@ -188,6 +685,7 @@ def attach(pcb_data, moats: Optional[List[dict]]) -> None:
     """Attach derived pairwise clearance rules to pcb_data (and clear cache)."""
     if pcb_data is None:
         return
+    pcb_data._pairwise_clearances_gen = int(getattr(pcb_data, '_pairwise_clearances_gen', 0) or 0) + 1
     pcb_data._pairwise_clearances = list(moats) if moats else []
     pcb_data._pairwise_clearance_cells = {}
     pcb_data._pairwise_clearance_spans = {}
@@ -198,21 +696,52 @@ def attach(pcb_data, moats: Optional[List[dict]]) -> None:
     pcb_data._pairwise_baked_masks = {}
 
 
-def pair_min_clearance(pcb_data, nid_a: int, nid_b: int,
-                       layer: Optional[str] = None) -> float:
-    """Return the strictest pairwise moat clearance (mm) between nid_a and nid_b
-    on `layer` (or across all layers if layer is None), or 0.0 if none applies."""
-    if not nid_a or not nid_b or nid_a == nid_b:
-        return 0.0
+def max_clearance(pcb_data, layer: Optional[str] = None) -> float:
+    """Return the maximum pairwise moat clearance (mm) attached to pcb_data
+    (optionally filtered to `layer`), or 0.0 if none."""
     moats = getattr(pcb_data, '_pairwise_clearances', None)
     if not moats:
         return 0.0
     best = 0.0
     for m in moats:
+        if not isinstance(m, dict):
+            continue
+        if layer is not None and layer not in (m.get('layers') or ()):
+            continue
+        c = float(m.get('clearance', 0.0) or 0.0)
+        if c > best:
+            best = c
+    return best
+
+
+def pair_min_clearance(pcb_data, nid_a: int, nid_b: int,
+                       layer: Optional[str] = None, *,
+                       type_a: Optional[str] = None,
+                       type_b: Optional[str] = None) -> float:
+    """Return the strictest pairwise moat clearance (mm) between nid_a and nid_b
+    on `layer` (or across all layers if layer is None), or 0.0 if none applies.
+    When `type_a` and `type_b` are supplied ('track'/'via'/'pad'/'zone'),
+    typed rules match ONLY their exact oriented item-type pairs (Codex P22-H2/M1)."""
+    if not nid_a or not nid_b or nid_a == nid_b:
+        return 0.0
+    moats = getattr(pcb_data, '_pairwise_clearances', None)
+    if not moats:
+        return 0.0
+    _typed = (type_a is not None and type_b is not None)
+    best = 0.0
+    for m in moats:
         if layer is not None and layer not in m['layers']:
             continue
         ga, gb = m['group_a'], m['group_b']
-        if (nid_a in ga and nid_b in gb) or (nid_a in gb and nid_b in ga):
+        tp = m.get('type_pairs')
+        matched = False
+        if nid_a in ga and nid_b in gb:
+            if tp is None or not _typed or (type_a, type_b) in tp:
+                matched = True
+        if not matched and nid_a in gb and nid_b in ga:
+            if tp is None or not _typed or (type_b, type_a) in tp:
+                matched = True
+        if matched:
             c = m['clearance']
             if c > best:
                 best = c

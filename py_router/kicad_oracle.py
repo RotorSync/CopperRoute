@@ -2820,6 +2820,7 @@ def oracle_reconnect(board_file: str, net_names, config,
     Returns {'available': bool, 'rounds': n, 'links_routed': n,
              'links_failed': n, 'remaining': n}.
     """
+    oracle_reconnect._last_write_meta = None
     from dataclasses import replace
     from kicad_parser import parse_kicad_pcb, board_uses_name_nets
     from kicad_writer import generate_segment_sexpr, generate_via_sexpr
@@ -4520,8 +4521,18 @@ def oracle_reconnect(board_file: str, net_names, config,
                 # '\n'-join + trailing '\n' (#523), same as the flush above.
                 content = (content[:idx] + '\n'.join(new_sexprs) + '\n'
                            + content[idx:])
-            with open(board_file, 'w', encoding='utf-8') as f:
-                f.write(content)
+            import hashlib as _hl_ko1
+            _ko1_bytes = content.encode('utf-8')
+            with open(board_file, 'wb') as f:
+                f.write(_ko1_bytes)
+                f.flush()
+                _ko1_st = os.fstat(f.fileno())
+            oracle_reconnect._last_write_meta = {
+                'alias_abs': os.path.abspath(board_file),
+                'dev_ino': (_ko1_st.st_dev, _ko1_st.st_ino),
+                'stat_sig': (_ko1_st.st_dev, _ko1_st.st_ino, _ko1_st.st_size, _ko1_st.st_mtime_ns, _ko1_st.st_ctime_ns),
+                'digest': _hl_ko1.sha256(_ko1_bytes).hexdigest(),
+            }
             _last_cli_links = None  # board mutated: invalidate prior CLI snapshot (#34)
         _obs_memo.clear()
         _rung_obs_memo.clear()
@@ -4651,8 +4662,18 @@ def oracle_reconnect(board_file: str, net_names, config,
                 remaining = max(0, remaining - 1)
                 _debris_resolved.add(id(lk))
         if _content2 is not None:
-            with open(board_file, 'w', encoding='utf-8') as f:
-                f.write(_content2)
+            import hashlib as _hl_ko2
+            _ko2_bytes = _content2.encode('utf-8')
+            with open(board_file, 'wb') as f:
+                f.write(_ko2_bytes)
+                f.flush()
+                _ko2_st = os.fstat(f.fileno())
+            oracle_reconnect._last_write_meta = {
+                'alias_abs': os.path.abspath(board_file),
+                'dev_ino': (_ko2_st.st_dev, _ko2_st.st_ino),
+                'stat_sig': (_ko2_st.st_dev, _ko2_st.st_ino, _ko2_st.st_size, _ko2_st.st_mtime_ns, _ko2_st.st_ctime_ns),
+                'digest': _hl_ko2.sha256(_ko2_bytes).hexdigest(),
+            }
             _last_cli_links = None  # board mutated: invalidate prior CLI snapshot (#34)
             if env_knobs.ORACLE_UNION and kicad_cli and not _timed_out:
                 _post_debris_cli = kicad_unconnected(

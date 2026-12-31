@@ -228,11 +228,53 @@ def point_on_segment(px: float, py: float, x1: float, y1: float, x2: float, y2: 
     return dist_sq <= tolerance * tolerance
 
 
+def _has_layer_padstack_geom(pad) -> bool:
+    """True when `pad` carries per-layer padstack overrides (offset, size,
+    shape, custom polygons, or per-layer trapezoid specs) that cannot be
+    represented by aggregate center/size geometry (Codex P94-H6/H7)."""
+    return bool(
+        getattr(pad, '_layer_specs', None)
+        or getattr(pad, '_layer_polygons', None)
+        or getattr(pad, 'trapezoid_layer_specs', None)
+    )
+
+
 def _pad_bounding_radius(pad) -> float:
-    """Radius of a circle guaranteed to contain the pad's copper (half the
-    rect diagonal). Over-approximates on purpose: used only as a cheap
-    spatial prefilter before the exact shape test below."""
-    return math.hypot(pad.size_x, pad.size_y) / 2
+    """Radius of a circle guaranteed to contain the pad's copper across all
+    layers (half the rect diagonal, expanded for per-layer padstack overrides,
+    trapezoids, and custom polygons; Codex P93-H3, P94-H7)."""
+    r = math.hypot(pad.size_x, pad.size_y) / 2
+    gx = pad.global_x
+    gy = pad.global_y
+    _lsm = getattr(pad, '_layer_specs', None)
+    if _lsm:
+        for _sp in _lsm.values():
+            _d = math.hypot(_sp[0] - gx, _sp[1] - gy) + math.hypot(_sp[2], _sp[3]) / 2.0
+            if _d > r:
+                r = _d
+    _lpm = getattr(pad, '_layer_polygons', None)
+    if _lpm:
+        for _lps in _lpm.values():
+            for _poly in (_lps or ()):
+                for _px, _py in _poly:
+                    _d = math.hypot(_px - gx, _py - gy)
+                    if _d > r:
+                        r = _d
+    _bps = getattr(pad, 'polygons', None)
+    if _bps:
+        for _poly in _bps:
+            for _px, _py in _poly:
+                _d = math.hypot(_px - gx, _py - gy)
+                if _d > r:
+                    r = _d
+    if getattr(pad, 'trapezoid_layer_specs', None) or getattr(pad, 'trapezoid_polygons', None):
+        from kicad_parser import pad_copper_polygons as _cc_pcp_r
+        for _poly in (_cc_pcp_r(pad) or ()):
+            for _px, _py in _poly:
+                _d = math.hypot(_px - gx, _py - gy)
+                if _d > r:
+                    r = _d
+    return r
 
 
 def track_reaches_pad(seg, pad, tolerance: float = 0.02) -> bool:
@@ -250,12 +292,19 @@ def track_reaches_pad(seg, pad, tolerance: float = 0.02) -> bool:
     1 nm, KiCad's grid -- the endpoint-in-pad rule's own margin, floored at
     `tolerance` the same way."""
     reach = max(seg.width / 2 - 1e-6, tolerance)
+    seg_layer = getattr(seg, 'layer', None)
     from geometry_utils import point_to_segment_distance
-    if point_to_segment_distance(pad.global_x, pad.global_y, seg.start_x, seg.start_y,
-                                 seg.end_x, seg.end_y) > _pad_bounding_radius(pad) + reach:
-        return False                        # cheap reject: nowhere near the pad
-    from check_drc import segment_pad_gap
-    return segment_pad_gap(seg.start_x, seg.start_y, seg.end_x, seg.end_y, pad) <= reach
+    from check_drc import segment_pad_gap, _pad_layer_geom
+    _lpm = getattr(pad, '_layer_polygons', None)
+    if not (_lpm and seg_layer in _lpm):
+        _pgx, _pgy, _psx, _psy, _prot, _psh, _prr = _pad_layer_geom(pad, seg_layer)
+        _prad = math.hypot(_psx, _psy) / 2.0
+        if getattr(pad, 'polygons', None) or getattr(pad, 'trapezoid_layer_specs', None):
+            _prad = max(_prad, _pad_bounding_radius(pad))
+        if point_to_segment_distance(_pgx, _pgy, seg.start_x, seg.start_y,
+                                     seg.end_x, seg.end_y) > _prad + reach:
+            return False                        # cheap reject: nowhere near the pad on seg.layer
+    return segment_pad_gap(seg.start_x, seg.start_y, seg.end_x, seg.end_y, pad, layer=seg_layer) <= reach
 
 
 #: #1157: two real pads are ONE terminal only where their copper meets, as
@@ -274,14 +323,14 @@ def _pad_is_point(p) -> bool:
     return not getattr(p, 'shape', None) or (p.size_x <= 0 and p.size_y <= 0)
 
 
-def _pads_join(pi: Pad, pj: Pad, tolerance: float) -> bool:
+def _pads_join(pi: Pad, pj: Pad, tolerance: float, layer: Optional[str] = None) -> bool:
     """Whether two same-net pads sharing a copper layer are one terminal: their
     copper touches (exact gap <= PAD_JOIN_EPS, #1157). A point-like terminal
     joins within `tolerance`, as before."""
     if _pad_is_point(pi) or _pad_is_point(pj):
         return _pads_copper_touch(pi, pj, tolerance)
     from check_drc import pad_copper_gap
-    return pad_copper_gap(pi, pj) <= PAD_JOIN_EPS
+    return pad_copper_gap(pi, pj, layer=layer) <= PAD_JOIN_EPS
 
 
 def _pads_copper_touch(pi: Pad, pj: Pad, tolerance: float = 0.05) -> bool:
@@ -351,26 +400,33 @@ def _net_pads_connected_by_overlap(pads: List[Pad], copper_layers, tolerance: fl
             a = parent[a]
         return a
 
-    def shares_copper(pi, pj):
-        if pi.drill > 0 or pj.drill > 0:
-            return True  # through-hole spans all copper layers
-        li = set(expand_pad_layers(pi.layers, copper_layers))
-        lj = set(expand_pad_layers(pj.layers, copper_layers))
-        return bool(li & lj)
+    _cu_set = set(copper_layers or ())
 
+    def _pad_cu_set(p):
+        if getattr(p, 'drill', 0.0) and p.drill > 0 and (not p.layers or '*.Cu' in p.layers):
+            return _cu_set
+        ls = set(expand_pad_layers(p.layers, copper_layers))
+        if getattr(p, 'drill', 0.0) and p.drill > 0 and not ls:
+            return _cu_set
+        return ls
+
+    _p_layers = [_pad_cu_set(p) for p in pads]
     for i in range(len(pads)):
         for j in range(i + 1, len(pads)):
             pi, pj = pads[i], pads[j]
-            if not shares_copper(pi, pj):
+            shared = _p_layers[i] & _p_layers[j]
+            if not shared:
                 continue
-            # Cheap bounding-circle prefilter, then exact shape overlap —
-            # the circle alone falsely joined adjacent edge pads (#346).
+            # Cheap bounding-circle prefilter, then exact shape overlap on shared copper layers (Codex P94-H7).
             reach = _pad_bounding_radius(pi) + _pad_bounding_radius(pj) + tolerance
             dx = pi.global_x - pj.global_x
             dy = pi.global_y - pj.global_y
-            if dx * dx + dy * dy <= reach * reach and \
-                    _pads_join(pi, pj, tolerance):
-                parent[find(i)] = find(j)
+            if dx * dx + dy * dy <= reach * reach:
+                if _has_layer_padstack_geom(pi) or _has_layer_padstack_geom(pj):
+                    if any(_pads_join(pi, pj, tolerance, layer=_ly) for _ly in shared):
+                        parent[find(i)] = find(j)
+                elif _pads_join(pi, pj, tolerance):
+                    parent[find(i)] = find(j)
     return len({find(i) for i in range(len(pads))}) == 1
 
 
@@ -787,23 +843,23 @@ def classify_unconnected_link(pcb_data, net_id, pt_a, pt_b,
     return _one(pt_a, kind_a), _one(pt_b, kind_b)
 
 
-def _point_in_pad(px: float, py: float, pad: Pad, margin: float = 0.0) -> bool:
-    """True if (px, py) lies within `pad`'s copper outline (+margin).
+def _point_in_pad(px: float, py: float, pad: Pad, margin: float = 0.0, layer: Optional[str] = None) -> bool:
+    """True if (px, py) lies within `pad`'s copper outline (+margin) on `layer`.
 
     EXACT shape test via check_drc.point_to_pad_distance (custom-pad
-    polygons, roundrect corners, rotation). The old rectangle fallback
-    treated a CUSTOM pad as its full bounding box: bitaxe Q2.5 (a 9.1x10mm
-    FET tab) then phantom-connected a track endpoint 4mm from its real
-    copper, and collapse_strict_redundant trusted the graph and removed the
-    genuinely load-bearing bridge segment (0708d regression). A cheap bbox
-    prefilter keeps the hot path fast."""
+    polygons, per-layer padstack overrides, roundrect corners, rotation)."""
     dx = px - pad.global_x
     dy = py - pad.global_y
-    reach = max(pad.size_x, pad.size_y) / 2 + margin
-    if dx * dx + dy * dy > reach * reach * 2:  # bbox-diagonal prefilter
-        return False
+    if _has_layer_padstack_geom(pad):
+        reach = _pad_bounding_radius(pad) + margin
+        if dx * dx + dy * dy > reach * reach + 1e-9:
+            return False
+    else:
+        reach = max(pad.size_x, pad.size_y) / 2 + margin
+        if dx * dx + dy * dy > reach * reach * 2:  # bbox-diagonal prefilter
+            return False
     from check_drc import point_to_pad_distance
-    return point_to_pad_distance(px, py, pad) <= margin
+    return point_to_pad_distance(px, py, pad, layer=layer) <= margin
 
 
 def make_real_fill_validator(pcb_data, net_id, margin: float = 0.25,
@@ -1074,6 +1130,11 @@ def _check_net_connectivity_rust(
     tolerance, return_graph, zone_credit_validator, pcb_data,
     strict_fragments, via_in_pad_margin, unflashed_hole_only,
     max_seg_width=None,
+    strict_fill_models=False,
+    hole_clearance=None,
+    zone_layer_nc=None,
+    zone_layer_via_nc=None,
+    zone_layer_track_nc=None,
 ):
     """Rust-accelerated exact implementation of check_net_connectivity
     (non-verbose, <= 64 copper layers)."""
@@ -1164,6 +1225,8 @@ def _check_net_connectivity_rust(
                 bool(p.polygons),
                 bool(p.trapezoid_layer_specs),
                 bool(p.trapezoid_polygons),
+                tuple(sorted(getattr(p, '_layer_specs', None).items())) if getattr(p, '_layer_specs', None) else (),
+                tuple(sorted((k, tuple(tuple(tuple(pt) for pt in ring) for ring in (v or ()))) for k, v in getattr(p, '_layer_polygons', None).items())) if getattr(p, '_layer_polygons', None) else (),
             ))
         else:
             _pad_sigs_append((
@@ -1583,15 +1646,78 @@ def _check_net_connectivity_rust(
         for zone_idx, zone in enumerate(zones):
             zone_layer = zone.layer
             _zm = None
-            try:
-                if pcb_data is not None:
-                    from plane_fill_model import get_zone_model
-                    _zm = get_zone_model(pcb_data, zone)
+            _z_nid_k = getattr(zone, 'net_id', None)
+            _z_nc_ov = None
+            _z_pnc_ov = None
+            if zone_layer_nc and pcb_data is not None:
+                if any(isinstance(_k, tuple) for _k in zone_layer_nc):
+                    _z_pnc_ov = zone_layer_nc
                 else:
-                    from plane_fill_model import lookup_zone_model
-                    _zm = lookup_zone_model(zone)
-            except Exception:
-                _zm = None
+                    _sub_p = zone_layer_nc.get(zone_layer)
+                    if _sub_p is not None:
+                        _z_pnc_ov = {(_z_nid_k, zone_layer): _sub_p}
+            _z_vnc_ov = None
+            if zone_layer_via_nc and pcb_data is not None:
+                if any(isinstance(_k, tuple) for _k in zone_layer_via_nc):
+                    _z_vnc_ov = zone_layer_via_nc
+                else:
+                    _sub_v = zone_layer_via_nc.get(zone_layer)
+                    if _sub_v is not None:
+                        _z_vnc_ov = {(_z_nid_k, zone_layer): _sub_v}
+            _z_tnc_ov = None
+            if zone_layer_track_nc and pcb_data is not None:
+                if any(isinstance(_k, tuple) for _k in zone_layer_track_nc):
+                    _z_tnc_ov = zone_layer_track_nc
+                else:
+                    _sub_t = zone_layer_track_nc.get(zone_layer)
+                    if _sub_t is not None:
+                        _z_tnc_ov = {(_z_nid_k, zone_layer): _sub_t}
+            _saved_zattrs = []
+            _cc_set_nc = None
+            _CC_NC_ATTR = None
+            if _z_nc_ov is not None or _z_pnc_ov is not None or _z_vnc_ov is not None or _z_tnc_ov is not None:
+                from plane_fill_model import (
+                    _NC_ATTR as _CC_NC_ATTR,
+                    _PAIR_NC_ATTR as _CC_PNC_ATTR,
+                    _VIA_NC_ATTR as _CC_VNC_ATTR,
+                    _TRK_NC_ATTR as _CC_TNC_ATTR,
+                    set_board_net_clearances as _cc_set_nc,
+                )
+                if _z_nc_ov is not None:
+                    _h = hasattr(pcb_data, _CC_NC_ATTR)
+                    _saved_zattrs.append((_CC_NC_ATTR, _h, dict(getattr(pcb_data, _CC_NC_ATTR, None) or {}) if _h else None))
+                    _cc_set_nc(pcb_data, _z_nc_ov)
+                for _an, _av in ((_CC_PNC_ATTR, _z_pnc_ov), (_CC_VNC_ATTR, _z_vnc_ov), (_CC_TNC_ATTR, _z_tnc_ov)):
+                    if _av is not None:
+                        _h = hasattr(pcb_data, _an)
+                        _saved_zattrs.append((_an, _h, getattr(pcb_data, _an, None) if _h else None))
+                        setattr(pcb_data, _an, _av)
+            try:
+                try:
+                    if pcb_data is not None:
+                        from plane_fill_model import get_zone_model
+                        _zm = (get_zone_model(pcb_data, zone, hole_clearance=hole_clearance)
+                               if hole_clearance is not None else get_zone_model(pcb_data, zone))
+                    else:
+                        from plane_fill_model import lookup_zone_model
+                        _zm = lookup_zone_model(zone)
+                except Exception:
+                    if strict_fill_models:
+                        raise
+                    _zm = None
+                if strict_fill_models and _zm is None:
+                    raise RuntimeError("ZoneFillModel unavailable under strict_fill_models")
+            finally:
+                for _an, _h, _pv in _saved_zattrs:
+                    if _an == _CC_NC_ATTR and _h and _cc_set_nc is not None:
+                        _cc_set_nc(pcb_data, _pv)
+                    elif _h:
+                        setattr(pcb_data, _an, _pv)
+                    else:
+                        try:
+                            delattr(pcb_data, _an)
+                        except Exception:
+                            pass
             points_on_layer = pts_by_layer.get(zone_layer, ())
             points_in_zone = []
             points_by_comp = {}
@@ -1812,7 +1938,12 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                            strict_fragments: bool = False,
                            via_in_pad_margin: Optional[float] = None,
                            unflashed_hole_only: bool = False,
-                           max_seg_width: Optional[float] = None) -> Dict:
+                           max_seg_width: Optional[float] = None,
+                           strict_fill_models: bool = False,
+                           hole_clearance: Optional[float] = None,
+                           zone_layer_nc: Optional[Dict] = None,
+                           zone_layer_via_nc: Optional[Dict] = None,
+                           zone_layer_track_nc: Optional[Dict] = None) -> Dict:
     """Check connectivity for a single net.
 
     Args:
@@ -1944,16 +2075,23 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     if not all_copper_layers:
         all_copper_layers = ['F.Cu', 'In1.Cu', 'In2.Cu', 'B.Cu']  # Fallback
 
+    _has_layer_padstack = any(_has_layer_padstack_geom(p) for p in pads)
     if (_rust_fast_net_connectivity is not None
             and not verbose
             and len(all_copper_layers) <= 64
             and not _has_non_cu_seg
+            and not _has_layer_padstack
             and os.environ.get('KICAD_RUST_CONNECTIVITY', '1') != '0'):
         return _check_net_connectivity_rust(
             net_id, segments, vias, pads, zones, all_copper_layers,
             tolerance, return_graph, zone_credit_validator, pcb_data,
             strict_fragments, via_in_pad_margin, unflashed_hole_only,
             max_seg_width=max_seg_width,
+            strict_fill_models=strict_fill_models,
+            hole_clearance=hole_clearance,
+            zone_layer_nc=zone_layer_nc,
+            zone_layer_via_nc=zone_layer_via_nc,
+            zone_layer_track_nc=zone_layer_track_nc,
         )
     if max_seg_width is not None:
         import copy as _copy_mw
@@ -2083,35 +2221,135 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
         # model cannot answer (no scipy, oversize zone, out of bbox) keep the
         # legacy blob credit.
         _zm = None
-        try:
-            if pcb_data is not None:
-                from plane_fill_model import get_zone_model
-                _zm = get_zone_model(pcb_data, zone)
+        _z_nid_k = getattr(zone, 'net_id', None)
+        _z_nc_ov = None
+        _z_pnc_ov = None
+        if zone_layer_nc and pcb_data is not None:
+            if any(isinstance(_k, tuple) for _k in zone_layer_nc):
+                _z_pnc_ov = zone_layer_nc
             else:
-                # No pcb_data (removal-pass call sites): a model built
-                # earlier for this same zone OBJECT still applies.
-                from plane_fill_model import lookup_zone_model
-                _zm = lookup_zone_model(zone)
-        except Exception:
-            _zm = None
+                _sub_p = zone_layer_nc.get(zone_layer)
+                if _sub_p is not None:
+                    _z_pnc_ov = {(_z_nid_k, zone_layer): _sub_p}
+        _z_vnc_ov = None
+        if zone_layer_via_nc and pcb_data is not None:
+            if any(isinstance(_k, tuple) for _k in zone_layer_via_nc):
+                _z_vnc_ov = zone_layer_via_nc
+            else:
+                _sub_v = zone_layer_via_nc.get(zone_layer)
+                if _sub_v is not None:
+                    _z_vnc_ov = {(_z_nid_k, zone_layer): _sub_v}
+        _z_tnc_ov = None
+        if zone_layer_track_nc and pcb_data is not None:
+            if any(isinstance(_k, tuple) for _k in zone_layer_track_nc):
+                _z_tnc_ov = zone_layer_track_nc
+            else:
+                _sub_t = zone_layer_track_nc.get(zone_layer)
+                if _sub_t is not None:
+                    _z_tnc_ov = {(_z_nid_k, zone_layer): _sub_t}
+        _saved_zattrs = []
+        _cc_set_nc = None
+        _CC_NC_ATTR = None
+        if _z_nc_ov is not None or _z_pnc_ov is not None or _z_vnc_ov is not None or _z_tnc_ov is not None:
+            from plane_fill_model import (
+                _NC_ATTR as _CC_NC_ATTR,
+                _PAIR_NC_ATTR as _CC_PNC_ATTR,
+                _VIA_NC_ATTR as _CC_VNC_ATTR,
+                _TRK_NC_ATTR as _CC_TNC_ATTR,
+                set_board_net_clearances as _cc_set_nc,
+            )
+            if _z_nc_ov is not None:
+                _h = hasattr(pcb_data, _CC_NC_ATTR)
+                _saved_zattrs.append((_CC_NC_ATTR, _h, dict(getattr(pcb_data, _CC_NC_ATTR, None) or {}) if _h else None))
+                _cc_set_nc(pcb_data, _z_nc_ov)
+            for _an, _av in ((_CC_PNC_ATTR, _z_pnc_ov), (_CC_VNC_ATTR, _z_vnc_ov), (_CC_TNC_ATTR, _z_tnc_ov)):
+                if _av is not None:
+                    _h = hasattr(pcb_data, _an)
+                    _saved_zattrs.append((_an, _h, getattr(pcb_data, _an, None) if _h else None))
+                    setattr(pcb_data, _an, _av)
+        try:
+            try:
+                if pcb_data is not None:
+                    from plane_fill_model import get_zone_model
+                    _zm = (get_zone_model(pcb_data, zone, hole_clearance=hole_clearance)
+                           if hole_clearance is not None else get_zone_model(pcb_data, zone))
+                else:
+                    from plane_fill_model import lookup_zone_model
+                    _zm = lookup_zone_model(zone)
+            except Exception:
+                if strict_fill_models:
+                    raise
+                _zm = None
+            if strict_fill_models and _zm is None:
+                raise RuntimeError("ZoneFillModel unavailable under strict_fill_models")
+        finally:
+            for _an, _h, _pv in _saved_zattrs:
+                if _an == _CC_NC_ATTR and _h and _cc_set_nc is not None:
+                    _cc_set_nc(pcb_data, _pv)
+                elif _h:
+                    setattr(pcb_data, _an, _pv)
+                else:
+                    try:
+                        delattr(pcb_data, _an)
+                    except Exception:
+                        pass
         # Find all points on this zone's layer
         points_on_layer = [(x, y, layer, pid, size) for x, y, layer, pid, size in all_points
                            if layer == zone_layer]
+
+        # Codex P95-H3: for pads carrying per-layer padstack overrides (offset,
+        # size, custom polygons, or per-layer trapezoids), test resolved
+        # `zone_layer` copper samples instead of nominal `(pad.global_x, pad.global_y)`!
+        _z_eval_pts = []  # (sx, sy, pid, size)
+        for x, y, layer, pid, size in points_on_layer:
+            _pinfo_z = point_info[pid]
+            if _pinfo_z[0] == 'pad' and _has_layer_padstack_geom(pads[_pinfo_z[1]]):
+                _zpad = pads[_pinfo_z[1]]
+                from kicad_parser import pad_copper_polygons as _z_pcp
+                from check_drc import _pad_layer_geom as _z_plg
+                _zpolys = _z_pcp(_zpad, layer=zone_layer)
+                if _zpolys:
+                    for _ring in _zpolys:
+                        if not _ring:
+                            continue
+                        _rn = len(_ring)
+                        _rcx = sum(_pt[0] for _pt in _ring) / _rn
+                        _rcy = sum(_pt[1] for _pt in _ring) / _rn
+                        _z_eval_pts.append((_rcx, _rcy, pid, size))
+                        for _ri in range(_rn):
+                            _ax, _ay = _ring[_ri]
+                            _bx, _by = _ring[(_ri + 1) % _rn]
+                            _z_eval_pts.append((_ax, _ay, pid, size))
+                            _z_eval_pts.append((0.5 * (_ax + _bx), 0.5 * (_ay + _by), pid, size))
+                else:
+                    _zgx, _zgy, _zsx, _zsy, _zrot, _zsh, _zrr = _z_plg(_zpad, zone_layer)
+                    _z_eval_pts.append((_zgx, _zgy, pid, size))
+                    _zhx = max(0.0, _zsx * 0.5 - 1e-4)
+                    _zhy = max(0.0, _zsy * 0.5 - 1e-4)
+                    if _zhx > 0.0 or _zhy > 0.0:
+                        _zrad = math.radians(_zrot) if _zrot else 0.0
+                        _zc, _zs = math.cos(_zrad), math.sin(_zrad)
+                        for _lx, _ly in ((_zhx, 0.0), (-_zhx, 0.0), (0.0, _zhy), (0.0, -_zhy)):
+                            _z_eval_pts.append((_zgx + _lx * _zc - _ly * _zs, _zgy + _lx * _zs + _ly * _zc, pid, size))
+            else:
+                _z_eval_pts.append((x, y, pid, size))
 
         # Find which points are inside the zone polygon (item 7: one
         # vectorized ray cast for the whole layer's points, then the model /
         # validator logic only on the inside ones -- mask byte-identical).
         points_in_zone = []   # legacy blob (no model verdict)
         points_by_comp = {}   # fill component id -> [pid]
-        _pxs = [p[0] for p in points_on_layer]
-        _pys = [p[1] for p in points_on_layer]
+        _pxs = [p[0] for p in _z_eval_pts]
+        _pys = [p[1] for p in _z_eval_pts]
         _mask = points_in_polygon_mask(_pxs, _pys, zone.polygon)
         # A zone's cut-outs (Zone.holes) are not pour: copper in one is not
         # on the zone, whatever its outline says (KiCad never fills a hole).
         for _hole in (getattr(zone, 'holes', None) or ()):
             if _mask.any():
                 _mask &= ~points_in_polygon_mask(_pxs, _pys, _hole)
-        for _in_poly, (x, y, layer, pid, size) in zip(_mask, points_on_layer):
+        _seen_z_blob = set()
+        _seen_z_comp = set()
+        for _in_poly, (x, y, pid, size) in zip(_mask, _z_eval_pts):
             if _in_poly:
                 # Removal gates pass a fill validator (#outline-over-credit,
                 # bitaxe Q2): outline membership only counts where real fill
@@ -2132,9 +2370,13 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                         # keep the legacy blob but DISCLOSE it -- callers
                         # print a degraded-credit note off the graph flag.
                         _zone_blob_fallback = True
-                    points_in_zone.append(pid)
+                    if pid not in _seen_z_blob:
+                        _seen_z_blob.add(pid)
+                        points_in_zone.append(pid)
                 elif _c > 0:
-                    points_by_comp.setdefault(_c, []).append(pid)
+                    if (_c, pid) not in _seen_z_comp:
+                        _seen_z_comp.add((_c, pid))
+                        points_by_comp.setdefault(_c, []).append(pid)
                 # _c == 0: fill provably does not touch this point -> no credit
 
         # Connect points that share a fill component
@@ -2174,9 +2416,15 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     for x, y, layer, pid, size in all_points:
         point_index.add(x, y, layer, pid, size)
     for x1, y1, l1, id1, size1 in all_points:
+        _pi1 = point_info[id1]
+        if _pi1[0] == 'pad' and _has_layer_padstack_geom(pads[_pi1[1]]):
+            continue
         # Query nearby points on same layer
         for x2, y2, id2, size2 in point_index.query_nearby(x1, y1, l1, max_tolerance):
             if id2 <= id1:  # Avoid duplicate checks
+                continue
+            _pi2 = point_info[id2]
+            if _pi2[0] == 'pad' and _has_layer_padstack_geom(pads[_pi2[1]]):
                 continue
             # Use max(size1, size2) / 4, but at least the minimum tolerance
             point_tolerance = max(max(size1, size2) / 4, tolerance)
@@ -2217,9 +2465,13 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                 dy = pad.global_y - other.global_y
                 # Physical, not `tolerance` (#1157): a positive gap between
                 # two pads is a link to route, whatever the point tolerance.
-                if dx * dx + dy * dy <= reach * reach and \
-                        _pads_join(pad, other, tolerance):
-                    _union(pad_repr_id[idx], pad_repr_id[jdx])
+                if dx * dx + dy * dy <= reach * reach:
+                    if _has_layer_padstack_geom(pad) or _has_layer_padstack_geom(other):
+                        _sh_pp = pad_copper_layers[idx] & pad_copper_layers[jdx]
+                        if any(_pads_join(pad, other, tolerance, layer=_ly_pp) for _ly_pp in _sh_pp):
+                            _union(pad_repr_id[idx], pad_repr_id[jdx])
+                    elif _pads_join(pad, other, tolerance):
+                        _union(pad_repr_id[idx], pad_repr_id[jdx])
 
     # A via dropped *inside* an SMD pad's copper connects that pad even when the
     # via centre is offset from the pad centre — e.g. a via-in-pad at the end of
@@ -2246,7 +2498,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
             via_pos_index.add(v.x, v.y, '_via', via_idx, vsize)
         for pad_idx in pad_repr_id:
             pad = pads[pad_idx]
-            reach = max(pad.size_x, pad.size_y) / 2 + tolerance + max_via_r
+            reach = _pad_bounding_radius(pad) + tolerance + max_via_r
+            _pho_vp = pad_hole_only.get(pad_idx, set())
             for vx, vy, via_idx, vsize in via_pos_index.query_nearby(
                     pad.global_x, pad.global_y, '_via', reach):
                 _shared = via_copper_layers[via_idx] & pad_copper_layers[pad_idx]
@@ -2255,11 +2508,13 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                 _m = (max(vsize / 2 - 1e-6, tolerance)
                       if via_in_pad_margin is None
                       else max(via_in_pad_margin, tolerance))
-                if _shared <= pad_hole_only.get(pad_idx, set()):
+                if _shared <= _pho_vp:
                     if copper_reaches_pad_hole(vx, vy, _m, pad):
                         _union(pad_repr_id[pad_idx], via_repr_id[via_idx])
-                elif _point_in_pad(vx, vy, pad, margin=_m):
-                    _union(pad_repr_id[pad_idx], via_repr_id[via_idx])
+                else:
+                    _flashed_sh = _shared - _pho_vp
+                    if any(_point_in_pad(vx, vy, pad, margin=_m, layer=_ly_v) for _ly_v in _flashed_sh):
+                        _union(pad_repr_id[pad_idx], via_repr_id[via_idx])
 
     # A track that *ends inside* a pad's copper outline connects that pad even
     # when the endpoint is offset from the pad centre by more than the tight
@@ -2277,9 +2532,10 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
             if seg.layer.endswith('.Cu'):
                 endpoint_index.add(seg.start_x, seg.start_y, seg.layer, seg_idx * 2, seg.width)
                 endpoint_index.add(seg.end_x, seg.end_y, seg.layer, seg_idx * 2 + 1, seg.width)
+        _max_ep_hw = max((seg.width * 0.5 for seg in segments if not getattr(seg, 'graphic', False)), default=0.0)
         for pad_idx in pad_repr_id:
             pad = pads[pad_idx]
-            reach = max(pad.size_x, pad.size_y) / 2 + tolerance
+            reach = _pad_bounding_radius(pad) + tolerance + _max_ep_hw
             for layer in pad_copper_layers[pad_idx]:
                 for ex, ey, eid, ewidth in endpoint_index.query_nearby(
                         pad.global_x, pad.global_y, layer, reach):
@@ -2292,7 +2548,7 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
                     if layer in pad_hole_only.get(pad_idx, ()):
                         if copper_reaches_pad_hole(ex, ey, _m, pad):
                             _union(pad_repr_id[pad_idx], eid)
-                    elif _point_in_pad(ex, ey, pad, margin=_m):
+                    elif _point_in_pad(ex, ey, pad, margin=_m, layer=layer):
                         _union(pad_repr_id[pad_idx], eid)
 
     # Build spatial index for segments. Cell size = the widest credit reach
@@ -2349,6 +2605,8 @@ def check_net_connectivity(net_id: int, segments: List[Segment], vias: List[Via]
     # Use spatial index for O(n) average instead of O(n × m)
     for px, py, player, pid, psize in all_points:
         ptype = point_info[pid][0]
+        if ptype == 'pad' and _has_layer_padstack_geom(pads[point_info[pid][1]]):
+            continue
         # Query segments that might contain this point. Endpoint/via points
         # credit out to (psize + seg_width)/2; the query ring must cover
         # that for LARGE vias (size + width can exceed the 1mm cell). Use the

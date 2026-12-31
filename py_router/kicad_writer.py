@@ -323,22 +323,39 @@ def move_copper_graphics_to_silkscreen(content: str) -> str:
     return content
 
 
+def _validate_item_uuid(item_uuid: str = None) -> str:
+    """Return a validated S-expression-safe UUID/identifier or allocate a fresh UUID4 (Codex P82-H5, P83-M6)."""
+    if item_uuid is None or item_uuid == '':
+        return str(uuid.uuid4())
+    if not isinstance(item_uuid, str):
+        raise ValueError(f"Unsafe or malformed S-expression item_uuid: {item_uuid!r}")
+    # Codex P83-M6: validate BEFORE any stripping so leading/trailing whitespace
+    # cannot silently diverge between live copper objects and serialized S-exprs!
+    if any((c.isspace() or c in '"\\()' or ord(c) < 0x20 or ord(c) == 0x7f) for c in item_uuid):
+        raise ValueError(f"Unsafe or malformed S-expression item_uuid: {item_uuid!r}")
+    return item_uuid
+
+
 def generate_segment_sexpr(start: Tuple[float, float], end: Tuple[float, float],
                            width: float, layer: str, net_id: int,
-                           net_name: str = None) -> str:
+                           net_name: str = None, locked: bool = False,
+                           item_uuid: str = None) -> str:
     """Generate KiCad S-expression for a track segment.
 
     Args:
         net_name: If provided, output KiCad 10 format (net "name") instead of (net id).
+        locked: If True, emit ``(locked yes)`` so locked segments round-trip faithfully (Codex P74-M1).
     """
     net_str = f'(net "{_escape_net_name(net_name)}")' if net_name is not None else f'(net {net_id})'
+    locked_str = "\n\t\t(locked yes)" if locked else ""
+    _u_emit = _validate_item_uuid(item_uuid)
     return f'''	(segment
 		(start {start[0]:.6f} {start[1]:.6f})
 		(end {end[0]:.6f} {end[1]:.6f})
 		(width {width})
-		(layer "{layer}")
+		(layer "{layer}"){locked_str}
 		{net_str}
-		(uuid "{uuid.uuid4()}")
+		(uuid "{_u_emit}")
 	)'''
 
 
@@ -446,25 +463,75 @@ def stamp_via_protection_in_content(content: str, stamps_by_uuid: dict):
     """
     if not stamps_by_uuid:
         return content, 0
-    from kicad_parser import _via_blocks
-    uuid_re = re.compile(r'\(uuid\s+"([^"]+)"\)')
+    from kicad_parser import _via_blocks, _block_uuid, _via_spec_from_block
+    # Codex P82-M5: use structural `_block_uuid` (handles `( uuid ...)` and `(  tstamp ...)`)
+    # and structural `_via_spec_from_block` (ignores quoted net names containing fake tokens),
+    # and locate the depth-1 `(net ...)` / `(uuid ...)` / `(tstamp ...)` insertion offset structurally!
+    def _find_depth1_child_offset(blk: str, want_tags):
+        n_b = len(blk)
+        depth = 0
+        in_str = False
+        i = 0
+        found = {}
+        while i < n_b:
+            c = blk[i]
+            if in_str:
+                if c == '\\':
+                    i += 2
+                    continue
+                if c == '"':
+                    in_str = False
+                i += 1
+                continue
+            if c == '"':
+                in_str = True
+                i += 1
+                continue
+            if c == '#':
+                while i < n_b and blk[i] not in '\r\n':
+                    i += 1
+                continue
+            if c == '(':
+                depth += 1
+                if depth == 2:
+                    p_t = i + 1
+                    while p_t < n_b:
+                        _cd1 = blk[p_t]
+                        if _cd1 in ' \t\r\n':
+                            p_t += 1
+                        elif _cd1 == '#':
+                            while p_t < n_b and blk[p_t] not in '\r\n':
+                                p_t += 1
+                        else:
+                            break
+                    q_t = p_t
+                    while q_t < n_b and blk[q_t] not in ' \t\r\n()"#':
+                        q_t += 1
+                    tok = blk[p_t:q_t]
+                    if tok in want_tags and tok not in found:
+                        found[tok] = i
+            elif c == ')':
+                if depth > 0:
+                    depth -= 1
+            i += 1
+        for wt in want_tags:
+            if wt in found:
+                return found[wt]
+        return -1
+
     edits = []
     for start, blk in _via_blocks(content):
-        um = uuid_re.search(blk)
-        if not um or um.group(1) not in stamps_by_uuid:
+        bu = _block_uuid(blk)
+        if not bu or bu not in stamps_by_uuid:
             continue
-        # only the tokens the block does not carry yet; one in the file is the
-        # designer's or an earlier stamp and is never rewritten
-        missing = {t: v for t, v in stamps_by_uuid[um.group(1)].items()
-                   if not re.search(r'\(' + re.escape(t) + r'[\s)]', blk)}
+        existing_spec = _via_spec_from_block(blk)
+        missing = {t: v for t, v in stamps_by_uuid[bu].items()
+                   if t not in existing_spec}
         if not missing:
             continue
-        k = blk.find('(net')
-        if k < 0:
-            k = blk.find('(uuid')
+        k = _find_depth1_child_offset(blk, ('net', 'uuid', 'tstamp'))
         if k < 0:
             continue
-        # insert the tokens, then re-open the line for `(net ...)`
         edits.append((start + k, via_protection_sexpr(missing).lstrip() + '\n\t\t'))
     if not edits:
         return content, 0
@@ -554,7 +621,8 @@ def generate_via_sexpr(x: float, y: float, size: float, drill: float,
                        layers: List[str], net_id: int, free: bool = False,
                        net_name: str = None, tenting_attrs: dict = None,
                        inherit_when_unspecified: bool = False,
-                       via_type: str = None) -> str:
+                       via_type: str = None, locked: bool = False,
+                       item_uuid: str = None) -> str:
     """Generate KiCad S-expression for a via.
 
     Args:
@@ -581,17 +649,19 @@ def generate_via_sexpr(x: float, y: float, size: float, drill: float,
     layers_str = '" "'.join(layers)
     type_word = f' {via_type}' if via_type in PARTIAL_VIA_TYPES else ''
     free_str = "\n\t\t(free yes)" if free else ""
+    locked_str = "\n\t\t(locked yes)" if locked else ""
     net_str = f'(net "{_escape_net_name(net_name)}")' if net_name is not None else f'(net {net_id})'
     # KiCad 10 adds structured tenting/covering/plugging fields after layers
     tenting_str = via_protection_sexpr(tenting_attrs, net_name,
                                       inherit_when_unspecified)
+    _u_emit = _validate_item_uuid(item_uuid)
     return f'''	(via{type_word}
 		(at {x:.6f} {y:.6f})
 		(size {size})
 		(drill {drill})
-		(layers "{layers_str}"){tenting_str}{free_str}
+		(layers "{layers_str}"){tenting_str}{free_str}{locked_str}
 		{net_str}
-		(uuid "{uuid.uuid4()}")
+		(uuid "{_u_emit}")
 	)'''
 
 
@@ -1459,6 +1529,600 @@ def modify_segment_layers(content: str, segment_mods: List[Dict],
     return result, count
 
 
+def _find_all_depth1_net_child_spans(blk: str):
+    """Return list of (start, end) offsets of ALL depth-2 ``(net ...)`` children
+    inside a top-level S-expr block ``blk`` (comment- and string-aware)."""
+    n = len(blk)
+    depth = 0
+    in_str = False
+    spans = []
+    i = 0
+    while i < n:
+        c = blk[i]
+        if in_str:
+            if c == '\\':
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            i += 1
+            continue
+        if c == '#':
+            while i < n and blk[i] not in '\r\n':
+                i += 1
+            continue
+        if c == '(':
+            depth += 1
+            if depth == 2:
+                p_t = i + 1
+                # Codex P93-M4: skip whitespace AND `# ...` comments before child keyword,
+                # and treat `#` as a bare-token delimiter matching kicad_parser!
+                while p_t < n:
+                    _c_nt = blk[p_t]
+                    if _c_nt in ' \t\r\n':
+                        p_t += 1
+                    elif _c_nt == '#':
+                        while p_t < n and blk[p_t] not in '\r\n':
+                            p_t += 1
+                    else:
+                        break
+                q_t = p_t
+                while q_t < n and blk[q_t] not in ' \t\r\n()"#':
+                    q_t += 1
+                if blk[p_t:q_t] == 'net':
+                    d2 = 1
+                    j = i + 1
+                    ins2 = False
+                    while j < n and d2 > 0:
+                        ch = blk[j]
+                        if ins2:
+                            if ch == '\\':
+                                j += 2
+                                continue
+                            if ch == '"':
+                                ins2 = False
+                            j += 1
+                            continue
+                        if ch == '"':
+                            ins2 = True
+                        elif ch == '#':
+                            while j < n and blk[j] not in '\r\n':
+                                j += 1
+                            continue
+                        elif ch == '(':
+                            d2 += 1
+                        elif ch == ')':
+                            d2 -= 1
+                        j += 1
+                    if d2 == 0:
+                        spans.append((i, j))
+                        depth -= 1
+                        i = j
+                        continue
+        elif c == ')':
+            if depth > 0:
+                depth -= 1
+        i += 1
+    return spans
+
+
+def _find_pad_net_spans_structural(content: str, component_ref: str, pad_number: str,
+                                   strict: bool = False, name_to_id: Optional[Dict[str, int]] = None):
+    """Structurally find every ``(net ...)`` child span for ``component_ref:pad_number``
+    (comment-, string-, and whitespace-aware; supports spaced ``( pad ... )`` and
+    ``( net "N1" )``, escaped quotes, bare names, and numeric net forms; Codex P86-H1, P87-H3).
+    Returns list of ``(abs_start, abs_end, net_sexpr, parsed_net_id)``."""
+    from kicad_parser import iter_footprint_blocks, _sexpr_children, _child_net
+    spans = []
+    for fp_start, _fp_end, fp_text, _raw_ref, key in iter_footprint_blocks(content):
+        if key != component_ref:
+            continue
+        n = len(fp_text)
+        depth = 0
+        in_str = False
+        i = 0
+        while i < n:
+            c = fp_text[i]
+            if in_str:
+                if c == '\\':
+                    i += 2
+                    continue
+                if c == '"':
+                    in_str = False
+                i += 1
+                continue
+            if c == '"':
+                in_str = True
+                i += 1
+                continue
+            if c == '#':
+                while i < n and fp_text[i] not in '\r\n':
+                    i += 1
+                continue
+            if c == '(':
+                depth += 1
+                if depth == 2:
+                    p = i + 1
+                    while p < n:
+                        _cp = fp_text[p]
+                        if _cp in ' \t\r\n':
+                            p += 1
+                        elif _cp == '#':
+                            while p < n and fp_text[p] not in '\r\n':
+                                p += 1
+                        else:
+                            break
+                    q = p
+                    while q < n and fp_text[q] not in ' \t\r\n()"#':
+                        q += 1
+                    if fp_text[p:q] == 'pad' and q < n and fp_text[q] in ' \t\r\n#"':
+                        d2 = 1
+                        j = i + 1
+                        ins2 = False
+                        while j < n and d2 > 0:
+                            ch = fp_text[j]
+                            if ins2:
+                                if ch == '\\':
+                                    j += 2
+                                    continue
+                                if ch == '"':
+                                    ins2 = False
+                                j += 1
+                                continue
+                            if ch == '"':
+                                ins2 = True
+                            elif ch == '#':
+                                while j < n and fp_text[j] not in '\r\n':
+                                    j += 1
+                                continue
+                            elif ch == '(':
+                                d2 += 1
+                            elif ch == ')':
+                                d2 -= 1
+                            j += 1
+                        if d2 != 0:
+                            if strict:
+                                raise RuntimeError(f"Unclosed (pad ...) block in footprint {component_ref!r}")
+                            break
+                        pad_text = fp_text[i:j]
+                        k = q
+                        while k < j:
+                            _ck = fp_text[k]
+                            if _ck in ' \t\r\n':
+                                k += 1
+                            elif _ck == '#':
+                                while k < j and fp_text[k] not in '\r\n':
+                                    k += 1
+                            else:
+                                break
+                        parsed_num = None
+                        if k < j and fp_text[k] == '"':
+                            k += 1
+                            buf = []
+                            while k < j and fp_text[k] != '"':
+                                if fp_text[k] == '\\' and k + 1 < j:
+                                    buf.append(fp_text[k + 1])
+                                    k += 2
+                                else:
+                                    buf.append(fp_text[k])
+                                    k += 1
+                            if k < j and fp_text[k] == '"':
+                                parsed_num = ''.join(buf)
+                        else:
+                            k2 = k
+                            while k2 < j and fp_text[k2] not in ' \t\r\n()"#':
+                                k2 += 1
+                            if k2 > k:
+                                parsed_num = fp_text[k:k2]
+                        if parsed_num == pad_number:
+                            nspans = _find_all_depth1_net_child_spans(pad_text)
+                            if len(nspans) == 1:
+                                ns, ne = nspans[0]
+                                _nsexpr = pad_text[ns:ne]
+                                _pch, _ = _sexpr_children(pad_text)
+                                _cn_p = _child_net(_pch, name_to_id or {})
+                                _pnid = int(_cn_p[0]) if _cn_p is not None else None
+                                spans.append((fp_start + i + ns, fp_start + i + ne, _nsexpr, _pnid))
+                            elif strict:
+                                raise RuntimeError(
+                                    f"Pad {component_ref}:{pad_number} has {len(nspans)} (net ...) children (expected 1)"
+                                )
+                        depth -= 1
+                        i = j
+                        continue
+            elif c == ')':
+                if depth > 0:
+                    depth -= 1
+            i += 1
+        if spans:
+            return spans
+    return spans
+
+
+def apply_planned_stub_net_swaps_in_content(
+    content: str,
+    transitions,
+    net_id_to_name: Optional[Dict[int, str]] = None,
+    pad_pairs=None,
+) -> Tuple[str, int, int]:
+    """Transactionally relabel exact planned stub segments/vias (and optional pad pairs)
+    in serialized ``.kicad_pcb`` content (Codex P85-H1, P86-H1, P86-H2, P86-M3, P86-M4)."""
+    from collections import Counter as _SwWCounter
+    from kicad_parser import (
+        _track_blocks, _track_from_tokens, _track_locked,
+        _via_blocks, _via_geometry_from_tokens, _via_type_from_block,
+        _sexpr_children, _block_uuid, _VIA_PREFIX_RE,
+        _child_net, extract_nets as _en_sw, board_uses_name_nets as _is_named_sw,
+    )
+
+    if not isinstance(transitions, (list, tuple)):
+        raise RuntimeError(f"Malformed transitions container: {type(transitions).__name__}")
+    if pad_pairs is not None and not isinstance(pad_pairs, (list, tuple)):
+        raise RuntimeError(f"Malformed pad_pairs container: {type(pad_pairs).__name__}")
+
+    board_nets, board_name_to_id = _en_sw(content)
+    board_is_named = _is_named_sw(content)
+
+    # Codex P87-M2 & P88-M2: board_nets is strictly authoritative.
+    # - On numeric-net boards, integer net IDs come strictly from board_nets;
+    #   caller net_id_to_name cannot disagree with board_nets or invent unknown IDs.
+    # - On KiCad 10 name-only boards, synthetic integer IDs depend on first-appearance
+    #   order, which can shift after an earlier swap transaction in the same run.
+    #   Validate caller net_id_to_name against the authoritative set of board net NAMES,
+    #   reject unknown/forged names or duplicate non-empty name bindings, and use the
+    #   caller's validated synthetic ID mapping consistently across sequential swaps.
+    if not board_is_named or net_id_to_name is None:
+        auth_id_to_name = {nid: net.name for nid, net in board_nets.items()}
+        auth_id_to_name.setdefault(0, "")
+        # Codex P90-M4: bind exact canonical net names first; escaped aliases only
+        # when they do not collide with any exact canonical name or another alias.
+        _exact_names_num = {net.name for net in board_nets.values()} | {""}
+        name_to_id = dict(board_name_to_id)
+        for _bnid, _bnet in board_nets.items():
+            name_to_id[_bnet.name] = _bnid
+        _esc_counts_num: Dict[str, int] = {}
+        for _bnet in board_nets.values():
+            _en = _escape_net_name(_bnet.name)
+            _esc_counts_num[_en] = _esc_counts_num.get(_en, 0) + 1
+        for _bnid, _bnet in board_nets.items():
+            _en = _escape_net_name(_bnet.name)
+            if _en not in _exact_names_num and _esc_counts_num.get(_en) == 1:
+                name_to_id[_en] = _bnid
+        if net_id_to_name is not None:
+            if not isinstance(net_id_to_name, dict):
+                raise RuntimeError(f"Malformed net_id_to_name mapping: {type(net_id_to_name).__name__}")
+            for _nid, _nname in net_id_to_name.items():
+                if not (isinstance(_nid, int) and not isinstance(_nid, bool) and _nid >= 0 and isinstance(_nname, str)):
+                    raise RuntimeError(f"Invalid net_id_to_name entry: {_nid!r}: {_nname!r}")
+                if _nid in auth_id_to_name:
+                    _auth_nm = auth_id_to_name[_nid]
+                    _auth_esc = _escape_net_name(_auth_nm)
+                    _valid_alias = (_auth_esc not in _exact_names_num and _esc_counts_num.get(_auth_esc) == 1)
+                    if _nname != _auth_nm and not (_valid_alias and _nname == _auth_esc):
+                        raise RuntimeError(
+                            f"Caller net_id_to_name disagrees with board net {_nid}: "
+                            f"got {_nname!r}, board has {_auth_nm!r}"
+                        )
+    else:
+        if not isinstance(net_id_to_name, dict):
+            raise RuntimeError(f"Malformed net_id_to_name mapping: {type(net_id_to_name).__name__}")
+        # Codex P90-M4: resolve exact canonical net names FIRST; accept an escaped
+        # alias ONLY when it is not itself a canonical board net name and maps to
+        # exactly one canonical net unambiguously (prevents `A"B` vs `A"B` collision!).
+        exact_canon_names = {bnet.name for bnet in board_nets.values()} | {""}
+        escaped_to_canons: Dict[str, List[str]] = {}
+        for _bnet in board_nets.values():
+            _en = _escape_net_name(_bnet.name)
+            if _en not in exact_canon_names:
+                escaped_to_canons.setdefault(_en, []).append(_bnet.name)
+        unambig_escaped_alias = {
+            _en: _cs[0] for _en, _cs in escaped_to_canons.items() if len(_cs) == 1
+        }
+        auth_id_to_name = {0: ""}
+        name_to_id = {"": 0}
+        seen_canon: Dict[str, int] = {"": 0}
+        for _nid, _nname in net_id_to_name.items():
+            if not (isinstance(_nid, int) and not isinstance(_nid, bool) and _nid >= 0 and isinstance(_nname, str)):
+                raise RuntimeError(f"Invalid net_id_to_name entry: {_nid!r}: {_nname!r}")
+            if _nid == 0:
+                if _nname != "":
+                    raise RuntimeError(f"Invalid net_id_to_name entry for net 0: {_nname!r}")
+                auth_id_to_name[0] = ""
+                continue
+            if _nname == "":
+                raise RuntimeError(
+                    f"Caller net_id_to_name references unknown board net {_nid}: {_nname!r}"
+                )
+            if _nname in exact_canon_names:
+                _canon = _nname
+            elif _nname in unambig_escaped_alias:
+                _canon = unambig_escaped_alias[_nname]
+            else:
+                raise RuntimeError(
+                    f"Caller net_id_to_name references unknown board net {_nid}: {_nname!r}"
+                )
+            if _canon in seen_canon and seen_canon[_canon] != _nid:
+                raise RuntimeError(
+                    f"Duplicate synthetic net IDs for board net {_canon!r}: "
+                    f"{seen_canon[_canon]} vs {_nid}"
+                )
+            seen_canon[_canon] = _nid
+            auth_id_to_name[_nid] = _canon
+            name_to_id[_canon] = _nid
+        _next_id = (max(auth_id_to_name.keys()) + 1) if auth_id_to_name else 1
+        for _bnet in board_nets.values():
+            if _bnet.name not in seen_canon:
+                while _next_id in auth_id_to_name:
+                    _next_id += 1
+                seen_canon[_bnet.name] = _next_id
+                auth_id_to_name[_next_id] = _bnet.name
+                name_to_id[_bnet.name] = _next_id
+                _next_id += 1
+        for _en, _canon in unambig_escaped_alias.items():
+            if _canon in seen_canon:
+                name_to_id[_en] = seen_canon[_canon]
+
+    # Codex P90-M4 & P91-H7: build a bijective RAW-escaped lookup table for parsing
+    # serialized `(net "...")` tokens out of `content` so distinct nets `A"B` and `A\"B`
+    # NEVER collide during structural pad/segment/via verification!
+    raw_name_to_id: Dict[str, int] = {"": 0}
+    for _anid, _anm in auth_id_to_name.items():
+        raw_name_to_id[_escape_net_name(_anm)] = _anid
+        if _anm not in raw_name_to_id:
+            raw_name_to_id[_anm] = _anid
+
+    def _is_strict_nonneg_int(v):
+        return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+    def _validate_transition(tr):
+        if not isinstance(tr, (list, tuple)) or len(tr) != 5:
+            raise RuntimeError(f"Malformed stub swap transition (expected 5-tuple): {tr!r}")
+        stub_items, old_nid, new_nid, old_nname, new_nname = tr
+        if not isinstance(stub_items, (list, tuple)):
+            raise RuntimeError(f"Malformed stub_items in transition (must be list/tuple, not None): {stub_items!r}")
+        if not _is_strict_nonneg_int(old_nid) or not _is_strict_nonneg_int(new_nid):
+            raise RuntimeError(f"Invalid transition net IDs: old={old_nid!r}, new={new_nid!r}")
+        if old_nid != 0 and old_nid not in auth_id_to_name:
+            raise RuntimeError(f"Transition source net ID {old_nid} does not exist in board nets")
+        if new_nid != 0 and new_nid not in auth_id_to_name:
+            raise RuntimeError(f"Transition destination net ID {new_nid} does not exist in board nets")
+        if old_nname is not None or new_nname is not None:
+            if not isinstance(old_nname, str) or not isinstance(new_nname, str):
+                raise RuntimeError(f"Invalid transition net names: old={old_nname!r}, new={new_nname!r}")
+            if old_nid in auth_id_to_name and old_nname not in (auth_id_to_name[old_nid], _escape_net_name(auth_id_to_name[old_nid])):
+                raise RuntimeError(f"Inconsistent old net name {old_nname!r} for net {old_nid} (board has {auth_id_to_name[old_nid]!r})")
+            if new_nid in auth_id_to_name and new_nname not in (auth_id_to_name[new_nid], _escape_net_name(auth_id_to_name[new_nid])):
+                raise RuntimeError(f"Inconsistent new net name {new_nname!r} for net {new_nid} (board has {auth_id_to_name[new_nid]!r})")
+        if board_is_named:
+            # Codex P89-M2 & P89-M3: always serialize the canonical board net name
+            # from auth_id_to_name[new_nid] (never re-escaping a caller's pre-escaped
+            # alias, and enforcing net 0 == "").
+            eff_new_name = auth_id_to_name.get(new_nid)
+            if not isinstance(eff_new_name, str):
+                raise RuntimeError(f"Name-based board requires valid net name for destination net {new_nid}")
+            if new_nid == 0 and eff_new_name != "":
+                raise RuntimeError(f"Name-based board net 0 must have empty name, got {eff_new_name!r}")
+            if new_nid > 0 and not eff_new_name:
+                raise RuntimeError(f"Name-based board requires non-empty net name for destination net {new_nid}")
+            new_net_sexpr = f'(net "{_escape_net_name(eff_new_name)}")'
+        else:
+            new_net_sexpr = f'(net {new_nid})'
+        return stub_items, old_nid, new_nid, new_net_sexpr
+
+    validated = [_validate_transition(tr) for tr in transitions]
+
+    has_copper_work = any(bool(v[0]) for v in validated)
+    has_pad_work = bool(pad_pairs)
+    if not has_copper_work and not has_pad_work:
+        return content, 0, 0
+
+    seg_records = []
+    via_records = []
+    if has_copper_work:
+        t_blocks, _ = _track_blocks(content)
+        for kind, off, blk in t_blocks:
+            if kind != 'segment':
+                continue
+            f, _why = _track_from_tokens('segment', blk, raw_name_to_id)
+            if f is None:
+                continue
+            p0 = (round(float(f['start'][0]), 6), round(float(f['start'][1]), 6))
+            p1 = (round(float(f['end'][0]), 6), round(float(f['end'][1]), 6))
+            seg_records.append({
+                'off': off, 'blk': blk,
+                'p0': min(p0, p1), 'p1': max(p0, p1),
+                'layer': str(f['layer']),
+                'width': round(float(f['width']), 6),
+                'net_id': int(f['net_id']),
+                'locked': bool(f['locked']),
+                'uuid': str(f['uuid'] or '').strip().lower(),
+            })
+
+        for off, blk in _via_blocks(content):
+            m = _VIA_PREFIX_RE.match(blk)
+            if m:
+                geom = (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5), m.group(6))
+            else:
+                geom, _why = _via_geometry_from_tokens(blk)
+                if geom is None:
+                    continue
+            ch, _bw = _sexpr_children(blk)
+            cn = _child_net(ch, raw_name_to_id)
+            vn_id = int(cn[0]) if cn is not None else 0
+            vt = _via_type_from_block(blk)
+            via_records.append({
+                'off': off, 'blk': blk,
+                'pos': (round(float(geom[0]), 6), round(float(geom[1]), 6)),
+                'size': round(float(geom[2]), 6),
+                'drill': round(float(geom[3]), 6),
+                'layers': tuple(sorted((str(geom[4]), str(geom[5])))),
+                'via_type': str(vt or 'through').lower(),
+                'net_id': vn_id,
+                'locked': bool(_track_locked(blk)),
+                'uuid': str(_block_uuid(blk) or '').strip().lower(),
+            })
+
+    edits = []
+    used_seg_offs = set()
+    used_via_offs = set()
+    seg_swapped = 0
+    via_swapped = 0
+
+    for stub_items, old_nid, new_nid, new_net_sexpr in validated:
+        if not stub_items:
+            continue
+        specs = []
+        for rec in stub_items:
+            if not isinstance(rec, (list, tuple)) or not rec:
+                raise RuntimeError(f"Unsupported planned stub record: {rec!r}")
+            kind = rec[0]
+            if kind == 'seg' and len(rec) >= 4:
+                p0 = (round(float(rec[1][0]), 6), round(float(rec[1][1]), 6))
+                p1 = (round(float(rec[2][0]), 6), round(float(rec[2][1]), 6))
+                lyr = str(rec[3])
+                w = round(float(rec[4]), 6) if len(rec) >= 5 and rec[4] is not None else None
+                lk = bool(rec[5]) if len(rec) >= 6 and rec[5] is not None else None
+                u = str(rec[6]).strip().lower() if len(rec) >= 7 and rec[6] else ''
+                specs.append(('seg', min(p0, p1), max(p0, p1), lyr, w, lk, u))
+            elif kind == 'via' and len(rec) >= 2:
+                vp = (round(float(rec[1][0]), 6), round(float(rec[1][1]), 6))
+                sz = round(float(rec[2]), 6) if len(rec) >= 3 and rec[2] is not None else None
+                dr = round(float(rec[3]), 6) if len(rec) >= 4 and rec[3] is not None else None
+                vl = tuple(sorted((str(rec[4][0]), str(rec[4][-1])))) if len(rec) >= 5 and rec[4] else None
+                vt = str(rec[5]).lower() if len(rec) >= 6 and rec[5] else None
+                lk = bool(rec[6]) if len(rec) >= 7 and rec[6] is not None else None
+                u = str(rec[7]).strip().lower() if len(rec) >= 8 and rec[7] else ''
+                raw_nid = None
+                if len(rec) >= 9 and rec[8] is not None:
+                    if not _is_strict_nonneg_int(rec[8]):
+                        raise RuntimeError(f"Invalid via raw_net_id in planned stub record: {rec!r}")
+                    raw_nid = rec[8]
+                specs.append(('via', vp, sz, dr, vl, vt, lk, u, raw_nid))
+            else:
+                raise RuntimeError(f"Unsupported planned stub record: {rec!r}")
+
+        for sp, need in _SwWCounter(specs).items():
+            if sp[0] == 'seg':
+                _, sp0, sp1, slyr, sw, slk, su = sp
+                cands = []
+                for sr in seg_records:
+                    if sr['off'] in used_seg_offs or sr['net_id'] != old_nid:
+                        continue
+                    if sr['p0'] != sp0 or sr['p1'] != sp1 or sr['layer'] != slyr:
+                        continue
+                    if sw is not None and sr['width'] != sw:
+                        continue
+                    if slk is not None and sr['locked'] != slk:
+                        continue
+                    if su and sr['uuid'] != su:
+                        continue
+                    cands.append(sr)
+                if len(cands) != need:
+                    raise RuntimeError(
+                        f"Serialized swap segment mismatch for net {old_nid}: "
+                        f"found {len(cands)}, expected {need} for {sp!r}"
+                    )
+                for sr in cands:
+                    nspans = _find_all_depth1_net_child_spans(sr['blk'])
+                    if len(nspans) != 1:
+                        raise RuntimeError(
+                            f"Serialized swap segment has {len(nspans)} (net ...) children (expected 1) at offset {sr['off']}"
+                        )
+                    used_seg_offs.add(sr['off'])
+                    edits.append((sr['off'] + nspans[0][0], sr['off'] + nspans[0][1], new_net_sexpr))
+                    seg_swapped += 1
+            else:
+                _, svp, ssz, sdr, svl, svt, slk, su, sraw_nid = sp
+                match_nid = sraw_nid if sraw_nid is not None else old_nid
+                cands = []
+                for vr in via_records:
+                    if vr['off'] in used_via_offs or vr['net_id'] != match_nid:
+                        continue
+                    if vr['pos'] != svp:
+                        continue
+                    if ssz is not None and vr['size'] != ssz:
+                        continue
+                    if sdr is not None and vr['drill'] != sdr:
+                        continue
+                    if svl is not None and vr['layers'] != svl:
+                        continue
+                    if svt is not None and vr['via_type'] != svt:
+                        continue
+                    if slk is not None and vr['locked'] != slk:
+                        continue
+                    if su and vr['uuid'] != su:
+                        continue
+                    cands.append(vr)
+                if len(cands) != need:
+                    raise RuntimeError(
+                        f"Serialized swap via mismatch for net {match_nid} (planned {old_nid}): "
+                        f"found {len(cands)}, expected {need} for {sp!r}"
+                    )
+                for vr in cands:
+                    nspans = _find_all_depth1_net_child_spans(vr['blk'])
+                    if len(nspans) != 1:
+                        raise RuntimeError(
+                            f"Serialized swap via has {len(nspans)} (net ...) children (expected 1) at offset {vr['off']}"
+                        )
+                    used_via_offs.add(vr['off'])
+                    edits.append((vr['off'] + nspans[0][0], vr['off'] + nspans[0][1], new_net_sexpr))
+                    via_swapped += 1
+
+    # Codex P86-H1 & P87-H3: include pad-net swaps in the SAME atomic transaction against
+    # immutable content, rejecting duplicate same-number pads AND stale/mismatched source nets!
+    if pad_pairs:
+        for pair in pad_pairs:
+            # Codex P88-M3: EVERY transactional pad swap MUST specify strict non-negative
+            # integer expected source net IDs (no 2-tuples, no None bypasses).
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 4
+                    or pair[0] is None or pair[1] is None
+                    or not _is_strict_nonneg_int(pair[2])
+                    or not _is_strict_nonneg_int(pair[3])):
+                raise RuntimeError(
+                    f"Malformed pad swap pair (expected 4-tuple with int expected net IDs): {pair!r}"
+                )
+            p1, p2, exp_nid1, exp_nid2 = pair[0], pair[1], pair[2], pair[3]
+            if exp_nid1 != 0 and exp_nid1 not in auth_id_to_name:
+                raise RuntimeError(f"Expected pad source net ID {exp_nid1} does not exist in board nets")
+            if exp_nid2 != 0 and exp_nid2 not in auth_id_to_name:
+                raise RuntimeError(f"Expected pad source net ID {exp_nid2} does not exist in board nets")
+            sp1 = _find_pad_net_spans_structural(content, p1.component_ref, p1.pad_number, strict=True, name_to_id=raw_name_to_id)
+            sp2 = _find_pad_net_spans_structural(content, p2.component_ref, p2.pad_number, strict=True, name_to_id=raw_name_to_id)
+            if len(sp1) != 1 or len(sp2) != 1:
+                raise RuntimeError(
+                    f"Ambiguous or missing pad net span(s) for swap: "
+                    f"{p1.component_ref}:{p1.pad_number} (found {len(sp1)}), "
+                    f"{p2.component_ref}:{p2.pad_number} (found {len(sp2)})"
+                )
+            if sp1[0][3] != exp_nid1:
+                raise RuntimeError(
+                    f"Stale serialized source net on pad {p1.component_ref}:{p1.pad_number}: "
+                    f"found net {sp1[0][3]!r}, expected {exp_nid1!r}"
+                )
+            if sp2[0][3] != exp_nid2:
+                raise RuntimeError(
+                    f"Stale serialized source net on pad {p2.component_ref}:{p2.pad_number}: "
+                    f"found net {sp2[0][3]!r}, expected {exp_nid2!r}"
+                )
+            net1_text = sp1[0][2]
+            net2_text = sp2[0][2]
+            edits.append((sp1[0][0], sp1[0][1], net2_text))
+            edits.append((sp2[0][0], sp2[0][1], net1_text))
+
+    edits_asc = sorted(edits, key=lambda e: (e[0], e[1]))
+    for idx_e in range(1, len(edits_asc)):
+        if edits_asc[idx_e][0] < edits_asc[idx_e - 1][1]:
+            raise RuntimeError(
+                f"Overlapping transactional swap edits: {edits_asc[idx_e - 1][:2]} vs {edits_asc[idx_e][:2]}"
+            )
+    for a, b, repl in reversed(edits_asc):
+        content = content[:a] + repl + content[b:]
+    return content, seg_swapped, via_swapped
+
 def swap_segment_nets_at_positions(content: str, positions: set,
                                    old_net_id: int, new_net_id: int,
                                    layer: str = None,
@@ -1591,10 +2255,90 @@ def assert_balanced_sexpr(text: str, label: str = 'board'):
             f"corrupted the board (#523)")
 
 
+def _iter_top_level_blocks(content: str, keyword: str):
+    """Yield (start, end) spans of structural board-level `(<keyword> ...)` blocks
+    using a whole-document quote-and-escape-aware S-expression walker (Codex P77-H1).
+    NEVER matches `(<keyword> ...)` appearing inside quoted strings such as
+    `(gr_text "(segment ...)")` or nested inside `(footprint ...)`!"""
+    n = len(content)
+    kw_len = len(keyword)
+    target_depth = 2 if re.match(r'(?:\s|#[^\r\n]*)*\(\s*kicad_pcb\b', content) else 1
+    depth = 0
+    in_str = False
+    i = 0
+    while i < n:
+        ch = content[i]
+        if in_str:
+            if ch == '\\':
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == '#':
+            while i < n and content[i] not in '\r\n':
+                i += 1
+            continue
+        if ch == '(':
+            depth += 1
+            if depth == target_depth:
+                p = i + 1
+                # Codex P92-M3: skip BOTH whitespace AND `# ...` comments before keyword!
+                while p < n:
+                    _ch_k = content[p]
+                    if _ch_k in ' \t\r\n':
+                        p += 1
+                    elif _ch_k == '#':
+                        while p < n and content[p] not in '\r\n':
+                            p += 1
+                    else:
+                        break
+                if (content.startswith(keyword, p)
+                        and p + kw_len < n
+                        and content[p + kw_len] in ' \t\r\n()#'):
+                    start = i
+                    i += 1
+                    while i < n and depth >= target_depth:
+                        c2 = content[i]
+                        if in_str:
+                            if c2 == '\\':
+                                i += 2
+                                continue
+                            if c2 == '"':
+                                in_str = False
+                        elif c2 == '"':
+                            in_str = True
+                        elif c2 == '#':
+                            while i < n and content[i] not in '\r\n':
+                                i += 1
+                            continue
+                        elif c2 == '(':
+                            depth += 1
+                        elif c2 == ')':
+                            depth -= 1
+                        i += 1
+                    yield start, i
+                    continue
+            i += 1
+            continue
+        if ch == ')':
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        i += 1
+
+
 def remove_segments_from_content(content: str, segments: List,
                                  net_id_to_name: Dict = None,
                                  unmatched_out: List = None,
-                                 match_width: bool = False) -> Tuple[str, int]:
+                                 match_width: bool = False,
+                                 match_exact: bool = False) -> Tuple[str, int]:
     """Delete whole ``(segment ...)`` blocks matching the given segments.
 
     Used by the dead-end sweep (issue #84) to strip original input-file copper
@@ -1611,8 +2355,9 @@ def remove_segments_from_content(content: str, segments: List,
 
     _has_locked_text = 'locked' in content
     _has_target_uuid = any(bool(getattr(_s, 'uuid', '')) for _s in segments)
+    _has_noncanon_s = ('#' in content or '( ' in content or '(\t' in content or '(\n' in content or '(\r' in content)
     if (_rust_strip_segments_fast is not None
-            and not _has_locked_text and not _has_target_uuid and not match_width):
+            and not _has_locked_text and not _has_target_uuid and not match_width and not match_exact and not _has_noncanon_s):
         _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
                  if net_id_to_name else None)
         _targets = []
@@ -1647,6 +2392,11 @@ def remove_segments_from_content(content: str, segments: List,
     def seg_key(p1, p2, layer, net_token):
         return (frozenset((p1, p2)), layer, net_token)
 
+    def _seg_exact_key(x1, y1, x2, y2, layer, net_token, width, locked):
+        a0 = (round(float(x1), 6), round(float(y1), 6))
+        a1 = (round(float(x2), 6), round(float(y2), 6))
+        return (min(a0, a1), max(a0, a1), str(layer or ''), net_token, round(float(width or 0.0), 6), bool(locked))
+
     # COUNTED multiset, not a set (#318 follow-up): a board can legitimately
     # carry N identical-span segments with only K < N of them strip-listed
     # (sechzig /PWR1V35: two byte-identical slivers, cleanup removed one). A
@@ -1656,103 +2406,162 @@ def remove_segments_from_content(content: str, segments: List,
     by_key = {}
     target_by_uuid = {}
     for s in segments:
-        k = seg_key(pos_key(s.start_x, s.start_y),
-                    pos_key(s.end_x, s.end_y), s.layer, _canon(s.net_id))
+        if match_exact:
+            k = _seg_exact_key(
+                s.start_x, s.start_y, s.end_x, s.end_y,
+                s.layer, _canon(s.net_id), getattr(s, 'width', 0.0),
+                getattr(s, 'locked', False),
+            )
+        else:
+            k = seg_key(pos_key(s.start_x, s.start_y),
+                        pos_key(s.end_x, s.end_y), s.layer, _canon(s.net_id))
         targets[k] += 1
         by_key.setdefault(k, []).append(s)
-        _su = getattr(s, 'uuid', '') or ''
+        _su = (getattr(s, 'uuid', '') or '').strip()
         if _su:
             target_by_uuid[_su] = (k, s)
 
-    start_re = re.compile(r'\(start\s+([\d.-]+)\s+([\d.-]+)\)')
-    end_re = re.compile(r'\(end\s+([\d.-]+)\s+([\d.-]+)\)')
-    width_re = re.compile(r'\(width\s+([\d.-]+)\)')
-    uuid_re = re.compile(r'\((?:uuid|tstamp)\s+"?([^"\s)]+)"?\)')
+    start_re = re.compile(r'\(start\s+([\d.-]+)\s+([\d.-]+)\s*\)')
+    end_re = re.compile(r'\(end\s+([\d.-]+)\s+([\d.-]+)\s*\)')
+    width_re = re.compile(r'\(width\s+([\d.-]+)\s*\)')
+    uuid_re = re.compile(r'\((?:uuid|tstamp)\s+"?([^"\s)]+)"?\s*\)')
     locked_re = re.compile(r'\(locked(?:\s+(?:yes|true))?\s*\)|(?<=\s)locked(?=[\s)])')
     # Singular, or KiCad 9's mask-exposed (layers "F.Cu" "F.Mask"), which the
     # parser models on its copper layer (#1158) -- so the strip must find it.
-    layer_re = re.compile(r'\(layer\s+"?([^")]+)"?\)|\(layers\s+"([^"]+\.Cu)"')
-    net_name_re = re.compile(r'\(net\s+"((?:[^"\\]|\\.)*)"\)')
-    net_id_re = re.compile(r'\(net\s+(\d+)\)')
+    layer_re = re.compile(r'\(layer\s+"?([^"\s)]+)"?\s*\)|\(layers\s+(?:"[^"]*"\s+)*"([^"]+\.Cu)"')
+    net_name_re = re.compile(r'\(net\s+"((?:[^"\\]|\\.)*)"\s*\)')
+    net_id_re = re.compile(r'\(net\s+(\d+)\s*\)')
+    if match_exact:
+        from kicad_parser import (
+            _track_locked as _kp_seg_locked,
+            _sexpr_children as _kp_seg_children,
+            kiid_from_tstamp as _kp_kiid_from_tstamp,
+        )
+    else:
+        _kp_seg_locked = None
+        _kp_seg_children = None
+        _kp_kiid_from_tstamp = None
 
-    # Scan top-level (segment ...) blocks with a quote-aware paren matcher. A
-    # plain nested-paren regex breaks on KiCad v10 auto-net names that contain
-    # parentheses, e.g. (net "Net-(R2-Pad1)") -- the inner parens are inside a
-    # string and must not count toward block nesting.
+    # Scan structural top-level (segment ...) blocks via whole-document walker (Codex P77-H1).
     out = []
     pos = 0
-    n = len(content)
     count = 0
-    while True:
-        j = content.find('(segment', pos)
-        if j < 0:
-            out.append(content[pos:])
-            break
+    for j, k in _iter_top_level_blocks(content, 'segment'):
         out.append(content[pos:j])
-        depth = 0
-        in_str = False
-        k = j
-        while k < n:
-            ch = content[k]
-            if in_str:
-                if ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-            elif ch == '(':
-                depth += 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0:
-                    k += 1
-                    break
-            k += 1
         block = content[j:k]
-        ms, me, ml = start_re.search(block), end_re.search(block), layer_re.search(block)
         keep = True
-        if ms and me and ml:
-            mn = net_name_re.search(block)
-            if mn:
-                # The file stores the ESCAPED name (backslash doubled, quote
-                # backslashed); targets use the parser's unescaped name. Undo
-                # the escapes or every backslash-named net silently evades the
-                # strip and its stale copper ships (neo6502 /GPIO*\* nets,
-                # found by the FILE_LEDGER audit -- #312/#264 family).
-                net_token = _unescape_kicad_string(mn.group(1))
-            else:
-                mi = net_id_re.search(block)
-                net_token = _canon(int(mi.group(1))) if mi else None
-            key = seg_key(pos_key(float(ms.group(1)), float(ms.group(2))),
-                          pos_key(float(me.group(1)), float(me.group(2))),
-                          ml.group(1) or ml.group(2), net_token)
-            mu = uuid_re.search(block)
-            blk_uuid = mu.group(1) if mu else ''
-            blk_locked = bool(locked_re.search(block))
-            mw = width_re.search(block)
-            blk_w = round(float(mw.group(1)), 4) if mw else None
-            if blk_uuid and blk_uuid in target_by_uuid:
-                uk, us = target_by_uuid.pop(blk_uuid)
-                if targets.get(uk, 0) > 0:
-                    targets[uk] -= 1
-                    lst = by_key.get(uk)
-                    if lst and us in lst:
-                        lst.remove(us)
-                    keep = False
-                    count += 1
-            elif targets.get(key, 0) > 0:
-                cand_list = by_key.get(key) or []
-                chosen = None
-                for idx_c, cs in enumerate(cand_list):
-                    if blk_locked and not getattr(cs, 'locked', False):
-                        continue
-                    _csu0 = getattr(cs, 'uuid', '') or ''
-                    if blk_uuid and _csu0 and blk_uuid != _csu0:
-                        continue
-                    _csw = getattr(cs, 'width', None)
-                    if blk_w is not None and _csw is not None and abs(round(float(_csw), 4) - blk_w) <= 1e-4:
-                        chosen = idx_c
+        if match_exact:
+            # Codex P76-H1: parse exact segment tokens via kicad_parser._sexpr_children
+            # so any valid KiCad whitespace/ordering/layer syntax matches the parser 100%!
+            def _unq_seg_tok(_t):
+                if len(_t) >= 2 and _t[0] == '"' and _t[-1] == '"':
+                    return _unescape_kicad_string(_t[1:-1])
+                return _t
+            _sch, _ = _kp_seg_children(block)
+            _s_arg = (_sch.get('start') or [None])[0]
+            _e_arg = (_sch.get('end') or [None])[0]
+            _l_arg = (_sch.get('layer') or [None])[0]
+            _ls_arg = (_sch.get('layers') or [None])[0]
+            _lyr_val = None
+            if _l_arg and len(_l_arg) >= 1:
+                _lyr_val = _unq_seg_tok(_l_arg[0])
+            elif _ls_arg:
+                for _lt in _ls_arg:
+                    _u = _unq_seg_tok(_lt)
+                    if _u.endswith('.Cu'):
+                        _lyr_val = _u
                         break
-                if chosen is None:
+            if _s_arg and len(_s_arg) >= 2 and _e_arg and len(_e_arg) >= 2 and _lyr_val:
+                try:
+                    _sx_v, _sy_v = float(_s_arg[0]), float(_s_arg[1])
+                    _ex_v, _ey_v = float(_e_arg[0]), float(_e_arg[1])
+                    _w_arg = (_sch.get('width') or [None])[0]
+                    blk_w_raw = float(_w_arg[0]) if (_w_arg and len(_w_arg) >= 1) else 0.0
+                    _n_arg = (_sch.get('net') or [None])[0]
+                    if _n_arg and len(_n_arg) >= 1:
+                        _nt0 = _n_arg[0]
+                        if len(_nt0) >= 2 and _nt0[0] == '"' and _nt0[-1] == '"':
+                            _unq_n = _unescape_kicad_string(_nt0[1:-1])
+                            net_token = _canon(0) if _unq_n == '' else _unq_n
+                        elif _nt0.isdigit():
+                            net_token = _canon(int(_nt0))
+                        else:
+                            net_token = _nt0
+                    else:
+                        net_token = None
+                    _u_arg = (_sch.get('uuid') or [None])[0]
+                    if _u_arg and len(_u_arg) >= 1:
+                        blk_uuid = _unq_seg_tok(_u_arg[0]).strip()
+                    else:
+                        _t_arg = (_sch.get('tstamp') or [None])[0]
+                        blk_uuid = (_kp_kiid_from_tstamp(_unq_seg_tok(_t_arg[0]).strip()) if (_t_arg and len(_t_arg) >= 1) else '').strip()
+                    blk_locked = bool(_kp_seg_locked(block))
+                    key = _seg_exact_key(
+                        _sx_v, _sy_v, _ex_v, _ey_v, _lyr_val, net_token, blk_w_raw, blk_locked,
+                    )
+                    # Codex P75-H3 & P75-M1: require UUID + exact 6-decimal geometry + symmetric lock agreement!
+                    if blk_uuid and blk_uuid in target_by_uuid:
+                        uk, us = target_by_uuid[blk_uuid]
+                        if uk == key and targets.get(uk, 0) > 0:
+                            target_by_uuid.pop(blk_uuid, None)
+                            targets[uk] -= 1
+                            lst = by_key.get(uk)
+                            if lst and us in lst:
+                                lst.remove(us)
+                            keep = False
+                            count += 1
+                    elif targets.get(key, 0) > 0:
+                        cand_list = by_key.get(key) or []
+                        chosen = None
+                        for idx_c, cs in enumerate(cand_list):
+                            _csu0 = (getattr(cs, 'uuid', '') or '').strip()
+                            if _csu0 and _csu0 != blk_uuid:
+                                continue
+                            chosen = idx_c
+                            break
+                        if chosen is not None:
+                            cs = cand_list.pop(chosen)
+                            _csu = (getattr(cs, 'uuid', '') or '').strip()
+                            if _csu:
+                                target_by_uuid.pop(_csu, None)
+                            targets[key] -= 1
+                            keep = False
+                            count += 1
+                except (ValueError, TypeError):
+                    pass
+        else:
+            from kicad_parser import _normalize_sexpr_delims as _kw_norm_s
+            _blk_s = _kw_norm_s(block) if ('#' in block or '( ' in block or ' )' in block or '(\t' in block or '(\n' in block) else block
+            ms, me, ml = start_re.search(_blk_s), end_re.search(_blk_s), layer_re.search(_blk_s)
+            if ms and me and ml:
+                mn = net_name_re.search(_blk_s)
+                if mn:
+                    _unq_sn = _unescape_kicad_string(mn.group(1))
+                    net_token = _canon(0) if _unq_sn == '' else _unq_sn
+                else:
+                    mi = net_id_re.search(_blk_s)
+                    net_token = _canon(int(mi.group(1))) if mi else None
+                mu = uuid_re.search(_blk_s)
+                blk_uuid = (mu.group(1) if mu else '').strip()
+                blk_locked = bool(locked_re.search(_blk_s))
+                mw = width_re.search(_blk_s)
+                blk_w_raw = float(mw.group(1)) if mw else 0.0
+                blk_w = round(blk_w_raw, 4) if mw else None
+                key = seg_key(pos_key(float(ms.group(1)), float(ms.group(2))),
+                              pos_key(float(me.group(1)), float(me.group(2))),
+                              ml.group(1) or ml.group(2), net_token)
+                if blk_uuid and blk_uuid in target_by_uuid:
+                    uk, us = target_by_uuid.pop(blk_uuid)
+                    if targets.get(uk, 0) > 0:
+                        targets[uk] -= 1
+                        lst = by_key.get(uk)
+                        if lst and us in lst:
+                            lst.remove(us)
+                        keep = False
+                        count += 1
+                elif targets.get(key, 0) > 0:
+                    cand_list = by_key.get(key) or []
+                    chosen = None
                     for idx_c, cs in enumerate(cand_list):
                         if blk_locked and not getattr(cs, 'locked', False):
                             continue
@@ -1760,21 +2569,33 @@ def remove_segments_from_content(content: str, segments: List,
                         if blk_uuid and _csu0 and blk_uuid != _csu0:
                             continue
                         _csw = getattr(cs, 'width', None)
-                        if blk_w is not None and _csw is not None:
-                            continue
-                        chosen = idx_c
-                        break
-                if chosen is not None:
-                    cs = cand_list.pop(chosen)
-                    _csu = getattr(cs, 'uuid', '') or ''
-                    if _csu:
-                        target_by_uuid.pop(_csu, None)
-                    targets[key] -= 1
-                    keep = False
-                    count += 1
+                        if blk_w is not None and _csw is not None and abs(round(float(_csw), 4) - blk_w) <= 1e-4:
+                            chosen = idx_c
+                            break
+                    if chosen is None:
+                        for idx_c, cs in enumerate(cand_list):
+                            if blk_locked and not getattr(cs, 'locked', False):
+                                continue
+                            _csu0 = getattr(cs, 'uuid', '') or ''
+                            if blk_uuid and _csu0 and blk_uuid != _csu0:
+                                continue
+                            _csw = getattr(cs, 'width', None)
+                            if blk_w is not None and _csw is not None:
+                                continue
+                            chosen = idx_c
+                            break
+                    if chosen is not None:
+                        cs = cand_list.pop(chosen)
+                        _csu = getattr(cs, 'uuid', '') or ''
+                        if _csu:
+                            target_by_uuid.pop(_csu, None)
+                        targets[key] -= 1
+                        keep = False
+                        count += 1
         if keep:
             out.append(block)
         pos = k
+    out.append(content[pos:])
     if unmatched_out is not None:
         # Strip targets whose block was NOT found (e.g. its layer/net token in
         # the text only matches after the writer's later transforms). The
@@ -1789,19 +2610,24 @@ def remove_segments_from_content(content: str, segments: List,
 
 def remove_vias_from_content(content: str, vias: List,
                              net_id_to_name: Dict = None,
-                             unmatched_out: List = None) -> Tuple[str, int]:
+                             unmatched_out: List = None,
+                             match_exact: bool = False) -> Tuple[str, int]:
     """Delete whole ``(via ...)`` blocks matching the given vias.
 
     Via twin of remove_segments_from_content: strips original input-file vias
     of a ripped/re-routed net that are no longer on the final board (#103 rip-
     existing; without this the old via AND its reroute's replacement both ship,
-    stacking same-net drill pairs). Matched by position + net token; duplicates
-    are interchangeable. Returns ``(modified_content, count_removed)``.
+    stacking same-net drill pairs). Matched by position + net token by default;
+    when ``match_exact=True`` (Codex P74-H4), matches by UUID first and then by
+    exact counted identity ``(pos, net, size, drill, via_type, layers, locked, free)``
+    so removing one stacked micro/blind/buried via NEVER strips the surviving via!
+    Returns ``(modified_content, count_removed)``.
     """
     if not vias:
         return content, 0
 
-    if _rust_strip_vias_fast is not None:
+    _has_noncanon_v = ('#' in content or '( ' in content or '(\t' in content or '(\n' in content or '(\r' in content)
+    if _rust_strip_vias_fast is not None and not match_exact and not _has_noncanon_v:
         _nmap = ({int(k): str(v) for k, v in net_id_to_name.items()}
                  if net_id_to_name else None)
         _targets = []
@@ -1828,73 +2654,195 @@ def remove_vias_from_content(content: str, vias: List,
     from collections import Counter
     targets = Counter()
     _v_by_key = {}
-    for v in vias:
-        _vk = (pos_key(v.x, v.y), _canon(v.net_id))
-        targets[_vk] += 1
-        _v_by_key.setdefault(_vk, []).append(v)
+    target_by_uuid = {}
 
-    at_re = re.compile(r'\(at\s+([\d.-]+)\s+([\d.-]+)\)')
-    net_name_re = re.compile(r'\(net\s+"((?:[^"\\]|\\.)*)"\)')
-    net_id_re = re.compile(r'\(net\s+(\d+)\)')
+    if match_exact:
+        from geometry_utils import _copper_order as _kw_cu_ord
+        from kicad_parser import (
+            _via_geometry_from_tokens as _kp_via_geom,
+            _via_type_from_block as _kp_via_type,
+            _track_locked as _kp_via_locked,
+            _via_spec_from_block as _kp_via_spec,
+            _VIA_FREE_RE as _kp_via_free_re,
+            _sexpr_children as _kp_via_children,
+            uuid_or_tstamp as _kp_via_uuid,
+            kiid_from_tstamp as _kp_via_kiid,
+        )
+    else:
+        _kw_cu_ord = None
+
+    def _norm_tent(ta):
+        if not ta:
+            return ()
+        if isinstance(ta, dict):
+            return tuple(sorted((str(k), ' '.join(str(v).split())) for k, v in ta.items() if v is not None and str(v).strip()))
+        if isinstance(ta, (list, tuple)):
+            return tuple(str(x) for x in ta)
+        return (str(ta),)
+
+    def _exact_vkey(vx, vy, net_tok, vsz, vdr, vtype, vlyrs, vlocked, vfree, vtent):
+        # Codex P75-H2 & P75-M1: match kicad_parser's exact canonicalization
+        # (through -> ('F.Cu','B.Cu'), partial -> _copper_order-sorted 2-tuple,
+        # 6-decimal coords/dims, symmetric locked/free, normalized tenting_attrs)!
+        _vt = str(vtype or 'through').strip() or 'through'
+        if _vt not in PARTIAL_VIA_TYPES:
+            _vt = 'through'
+        if _vt == 'through':
+            _vl = ('F.Cu', 'B.Cu')
+        else:
+            _raw_l = [str(l) for l in (vlyrs or ('F.Cu', 'B.Cu'))]
+            _pair = [_raw_l[0], _raw_l[-1]] if len(_raw_l) >= 2 else _raw_l
+            if _kw_cu_ord is not None and len(_pair) == 2:
+                _pair.sort(key=_kw_cu_ord)
+            _vl = tuple(_pair)
+        return (
+            round(float(vx), 6),
+            round(float(vy), 6),
+            net_tok,
+            round(float(vsz), 6),
+            round(float(vdr), 6),
+            _vt,
+            _vl,
+            bool(vlocked),
+            bool(vfree),
+            _norm_tent(vtent),
+        )
+
+    for v in vias:
+        if match_exact:
+            # Codex P76-H2: use raw on-disk net_id when propagate_via_cluster_nets
+            # reassigned v.net_id in memory so exact file stripping matches the raw token!
+            _raw_nid = getattr(v, '_raw_net_id', None)
+            _nid_match = v.net_id if _raw_nid is None else _raw_nid
+            _vk = _exact_vkey(
+                v.x, v.y, _canon(_nid_match),
+                getattr(v, 'size', 0.0), getattr(v, 'drill', 0.0),
+                getattr(v, 'via_type', 'through'),
+                getattr(v, 'layers', None),
+                getattr(v, 'locked', False),
+                getattr(v, 'free', False),
+                getattr(v, 'tenting_attrs', None),
+            )
+            targets[_vk] += 1
+            _v_by_key.setdefault(_vk, []).append(v)
+            _vu = str(getattr(v, 'uuid', None) or '').strip()
+            if _vu:
+                target_by_uuid[_vu] = (_vk, v)
+        else:
+            _vk = (pos_key(v.x, v.y), _canon(v.net_id))
+            targets[_vk] += 1
+            _v_by_key.setdefault(_vk, []).append(v)
+
+    at_re = re.compile(r'\(at\s+([\d.-]+)\s+([\d.-]+)\s*\)')
+    net_name_re = re.compile(r'\(net\s+"((?:[^"\\]|\\.)*)"\s*\)')
+    net_id_re = re.compile(r'\(net\s+(\d+)\s*\)')
+    uuid_re = re.compile(r'\((?:uuid|tstamp)\s+"?([^"\s)]+)"?\s*\)')
 
     out = []
     pos = 0
-    n = len(content)
     count = 0
-    while True:
-        j = content.find('(via', pos)
-        # skip non-via tokens sharing the prefix: (vias allowed) in rule areas
-        while j >= 0 and j + 4 < n and content[j + 4] not in ' \t\r\n(':
-            j = content.find('(via', j + 4)
-        if j < 0:
-            out.append(content[pos:])
-            break
+    for j, k in _iter_top_level_blocks(content, 'via'):
         out.append(content[pos:j])
-        depth = 0
-        in_str = False
-        k = j
-        while k < n:
-            ch = content[k]
-            if in_str:
-                if ch == '"':
-                    in_str = False
-            elif ch == '"':
-                in_str = True
-            elif ch == '(':
-                depth += 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0:
-                    k += 1
-                    break
-            k += 1
         block = content[j:k]
-        ma = at_re.search(block)
         keep = True
-        if ma:
-            mn = net_name_re.search(block)
-            if mn:
-                # The file stores the ESCAPED name (backslash doubled, quote
-                # backslashed); targets use the parser's unescaped name. Undo
-                # the escapes or every backslash-named net silently evades the
-                # strip and its stale copper ships (neo6502 /GPIO*\* nets,
-                # found by the FILE_LEDGER audit -- #312/#264 family).
-                net_token = _unescape_kicad_string(mn.group(1))
-            else:
-                mi = net_id_re.search(block)
-                net_token = _canon(int(mi.group(1))) if mi else None
-            _vk = (pos_key(float(ma.group(1)), float(ma.group(2))), net_token)
-            if targets.get(_vk, 0) > 0:
-                targets[_vk] -= 1
-                keep = False
-                count += 1
+        if match_exact:
+            _geom, _why = _kp_via_geom(block)
+            if _geom is not None:
+                _vch, _ = _kp_via_children(block)
+                _vn_arg = (_vch.get('net') or [None])[0]
+                if _vn_arg and len(_vn_arg) >= 1:
+                    _vnt0 = _vn_arg[0]
+                    if len(_vnt0) >= 2 and _vnt0[0] == '"' and _vnt0[-1] == '"':
+                        _unq_vn = _unescape_kicad_string(_vnt0[1:-1])
+                        net_token = _canon(0) if _unq_vn == '' else _unq_vn
+                    elif _vnt0.isdigit():
+                        net_token = _canon(int(_vnt0))
+                    else:
+                        net_token = _vnt0
+                else:
+                    net_token = _canon(0)
+                _vu_arg = (_vch.get('uuid') or [None])[0]
+                if _vu_arg and len(_vu_arg) >= 1:
+                    _ut0 = _vu_arg[0]
+                    _bu = (_unescape_kicad_string(_ut0[1:-1]) if (len(_ut0) >= 2 and _ut0[0] == '"' and _ut0[-1] == '"') else _ut0).strip()
+                else:
+                    _vt_arg = (_vch.get('tstamp') or [None])[0]
+                    if _vt_arg and len(_vt_arg) >= 1:
+                        _ut0 = _vt_arg[0]
+                        _raw_ts = (_unescape_kicad_string(_ut0[1:-1]) if (len(_ut0) >= 2 and _ut0[0] == '"' and _ut0[-1] == '"') else _ut0).strip()
+                        _bu = _kp_via_kiid(_raw_ts).strip()
+                    else:
+                        _bu = (_kp_via_uuid(block) or '').strip()
+                _bvt = _kp_via_type(block)
+                _blk_lyrs = [_geom[4], _geom[5]]
+                _blk_spec = _kp_via_spec(block)
+                # Codex P78-M1: read `(free ...)` strictly from structural `_vch`
+                # so quoted net names like `(net "SIG2(free)")` NEVER spoof free=True!
+                _b_free = any(
+                    (not _fa) or (_fa[0].strip('"') not in ('no', 'false', '0'))
+                    for _fa in _vch.get('free', ())
+                )
+                _vk = _exact_vkey(
+                    float(_geom[0]), float(_geom[1]), net_token,
+                    float(_geom[2]), float(_geom[3]),
+                    _bvt, _blk_lyrs,
+                    bool(_kp_via_locked(block)),
+                    _b_free,
+                    _blk_spec,
+                )
+                # Codex P75-H3: UUID must agree with canonical geometry!
+                if _bu and _bu in target_by_uuid:
+                    _uk, _uv = target_by_uuid[_bu]
+                    if _uk == _vk and targets.get(_uk, 0) > 0:
+                        target_by_uuid.pop(_bu, None)
+                        targets[_uk] -= 1
+                        _lst = _v_by_key.get(_uk)
+                        if _lst and _uv in _lst:
+                            _lst.remove(_uv)
+                        keep = False
+                        count += 1
+                elif targets.get(_vk, 0) > 0:
+                    _clst = _v_by_key.get(_vk) or []
+                    _chosen = None
+                    for _ci, _cv in enumerate(_clst):
+                        _cvu = str(getattr(_cv, 'uuid', None) or '').strip()
+                        if _cvu and _cvu != _bu:
+                            continue
+                        _chosen = _ci
+                        break
+                    if _chosen is not None:
+                        _cv = _clst.pop(_chosen)
+                        _cvu = str(getattr(_cv, 'uuid', None) or '').strip()
+                        if _cvu:
+                            target_by_uuid.pop(_cvu, None)
+                        targets[_vk] -= 1
+                        keep = False
+                        count += 1
+        else:
+            from kicad_parser import _normalize_sexpr_delims as _kw_norm_v
+            _blk_v = _kw_norm_v(block) if ('#' in block or '( ' in block or ' )' in block or '(\t' in block or '(\n' in block) else block
+            ma = at_re.search(_blk_v)
+            if ma:
+                mn = net_name_re.search(_blk_v)
+                if mn:
+                    _unq_vn2 = _unescape_kicad_string(mn.group(1))
+                    net_token = _canon(0) if _unq_vn2 == '' else _unq_vn2
+                else:
+                    mi = net_id_re.search(_blk_v)
+                    net_token = _canon(int(mi.group(1))) if mi else None
+                _vk = (pos_key(float(ma.group(1)), float(ma.group(2))), net_token)
+                if targets.get(_vk, 0) > 0:
+                    targets[_vk] -= 1
+                    keep = False
+                    count += 1
         if keep:
             out.append(block)
         pos = k
+    out.append(content[pos:])
     if unmatched_out is not None:
-        for _vk, n in targets.items():
-            if n > 0:
-                unmatched_out.extend(_v_by_key[_vk][:n])
+        for _vk, cnt in targets.items():
+            if cnt > 0:
+                unmatched_out.extend(_v_by_key[_vk][:cnt])
     return ''.join(out), count
 
 
@@ -2137,7 +3085,7 @@ def add_teardrops_to_vias(content: str,
     return ''.join(result_parts), count
 
 
-def swap_pad_nets_in_content(content: str, pad1: Pad, pad2: Pad) -> str:
+def swap_pad_nets_in_content(content: str, pad1: Pad, pad2: Pad, strict: bool = False) -> str:
     """
     Swap the net assignments of two pads in the KiCad PCB file content.
 
@@ -2213,24 +3161,29 @@ def swap_pad_nets_in_content(content: str, pad1: Pad, pad2: Pad) -> str:
 
         return spans
 
-    # Find both pads' net declarations (all same-number twins included)
-    spans1 = find_pad_net_spans(content, pad1.component_ref, pad1.pad_number)
-    spans2 = find_pad_net_spans(content, pad2.component_ref, pad2.pad_number)
+    # Codex P86-H1: structural comment-/whitespace-aware pad net span lookup!
+    spans1 = _find_pad_net_spans_structural(content, pad1.component_ref, pad1.pad_number, strict=strict)
+    spans2 = _find_pad_net_spans_structural(content, pad2.component_ref, pad2.pad_number, strict=strict)
 
     if not spans1 or not spans2:
-        print(f"  WARNING: Could not find pad(s) to swap nets")
+        msg = []
         if not spans1:
-            print(f"    Missing: {pad1.component_ref} pad {pad1.pad_number}")
+            msg.append(f"{pad1.component_ref} pad {pad1.pad_number}")
         if not spans2:
-            print(f"    Missing: {pad2.component_ref} pad {pad2.pad_number}")
+            msg.append(f"{pad2.component_ref} pad {pad2.pad_number}")
+        if strict:
+            raise RuntimeError(f"Could not find pad(s) to swap nets: {', '.join(msg)}")
+        print(f"  WARNING: Could not find pad(s) to swap nets")
+        for _m in msg:
+            print(f"    Missing: {_m}")
         return content
 
     net1_text = spans1[0][2]
     net2_text = spans2[0][2]
 
     # Swap every span, highest file position first so indices stay valid
-    repls = ([(s, e, net2_text) for s, e, _ in spans1]
-             + [(s, e, net1_text) for s, e, _ in spans2])
+    repls = ([(sp[0], sp[1], net2_text) for sp in spans1]
+             + [(sp[0], sp[1], net1_text) for sp in spans2])
     for s, e, txt in sorted(repls, key=lambda r: r[0], reverse=True):
         content = content[:s] + txt + content[e:]
 

@@ -4752,6 +4752,9 @@ def find_starved_foreign_thermals_by_route(
     check_isolated_islands: bool = True,
     extra_base_segs=None,
     extra_base_vias=None,
+    *,
+    net_clearances: Optional[Dict[int, float]] = None,
+    hole_clearance: Optional[float] = None,
 ) -> List[Dict]:
     """Return descriptors of any foreign inner-layer thermal-relieved PTH pads
     whose surviving spoke count would drop below `min(before_spokes, req_spokes)`
@@ -4769,7 +4772,7 @@ def find_starved_foreign_thermals_by_route(
     from geometry_utils import via_on_layer
     from kicad_parser import pad_is_plated_through, pad_drill_capsule
 
-    _nc_map, _hole_clr = _resolve_audit_clearances(pcb_data)
+    _nc_map, _hole_clr = _resolve_audit_clearances(pcb_data, net_clearances=net_clearances, hole_clearance=hole_clearance)
     excl = set(exclude_net_ids or ())
     touched = {}
     inv_cell = 1.0 / cell
@@ -5786,12 +5789,23 @@ def reinforce_starved_thermals(
             pass
     if _dru_src and not getattr(pcb_data, '_net_keepouts', None):
         try:
-            from kicad_dru import read_board_layer_clearances as _rblc_nk, _parse_dru
+            from kicad_dru import (
+                get_pinned_project_snapshot as _pf_get_pin,
+                read_board_layer_clearances as _rblc_nk,
+                _parse_dru,
+            )
             from net_keepouts import derive_area_keepouts as _dak, attach as _nk_attach
-            _dru_path = os.path.splitext(_dru_src)[0] + '.kicad_dru'
-            if os.path.isfile(_dru_path):
-                with open(_dru_path, 'r', encoding='utf-8') as _df:
-                    _dru_txt = _df.read()
+            _pf_pin = _pf_get_pin(pcb_data, _dru_src)
+            _dru_txt = None
+            if isinstance(_pf_pin, dict):
+                if _pf_pin.get('has_dru') and _pf_pin.get('dru_text') is not None:
+                    _dru_txt = str(_pf_pin.get('dru_text'))
+            else:
+                _dru_path = os.path.splitext(_dru_src)[0] + '.kicad_dru'
+                if os.path.isfile(_dru_path):
+                    with open(_dru_path, 'r', encoding='utf-8') as _df:
+                        _dru_txt = _df.read()
+            if _dru_txt is not None:
                 _bi_nk = getattr(pcb_data, 'board_info', None)
                 _cu_nk = list(getattr(_bi_nk, 'copper_layers', None) or ())
                 _, _, _raw_rules = _parse_dru(_dru_txt, _cu_nk, return_rules=True)

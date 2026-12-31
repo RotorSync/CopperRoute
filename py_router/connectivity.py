@@ -2290,55 +2290,427 @@ def find_connected_segment_positions(pcb_data: PCBData, start_x: float, start_y:
     return out
 
 
+def _copper_stack_for_stub(pcb_data: PCBData, net_segments: List) -> List[str]:
+    bi = getattr(pcb_data, 'board_info', None)
+    cl = list(getattr(bi, 'copper_layers', None) or ())
+    if cl:
+        return cl
+    seen = []
+    for _l in ('F.Cu', 'In1.Cu', 'In2.Cu', 'In3.Cu', 'In4.Cu', 'B.Cu'):
+        if _l not in seen:
+            seen.append(_l)
+    for _s in net_segments:
+        if getattr(_s, 'layer', None) and _s.layer not in seen:
+            seen.append(_s.layer)
+    return seen
+
+
+def _via_spanned_layers_for_stub(via, copper_stack: List[str]) -> set:
+    vt = (getattr(via, 'via_type', None) or 'through').lower()
+    if vt == 'through':
+        return set(copper_stack)
+    v_layers = list(getattr(via, 'layers', None) or ())
+    if len(v_layers) >= 2 and v_layers[0] in copper_stack and v_layers[-1] in copper_stack:
+        i0 = copper_stack.index(v_layers[0])
+        i1 = copper_stack.index(v_layers[-1])
+        lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+        return set(copper_stack[lo:hi + 1])
+    return set(v_layers) if v_layers else set(copper_stack)
+
+
+def _pad_copper_layers_for_stub(pad, copper_stack: List[str]) -> set:
+    if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+        return set()
+    pl = list(getattr(pad, 'layers', None) or ())
+    out = set()
+    for l in pl:
+        if l == '*.Cu':
+            out.update(copper_stack)
+        elif l == 'F&B.Cu':
+            out.update({'F.Cu', 'B.Cu'})
+        elif isinstance(l, str) and l.endswith('.Cu'):
+            out.add(l)
+    return out
+
+
+def _pad_is_plated_bridging_for_stub(pad) -> bool:
+    """True ONLY if pad has a plated through-hole barrel capable of electrically
+    bridging distinct copper layers (Codex P85-H2)."""
+    pt = (getattr(pad, 'pad_type', '') or '').lower()
+    if pt in ('smd', 'np_thru_hole'):
+        return False
+    if pt == 'thru_hole':
+        return True
+    drill = float(getattr(pad, 'drill', 0.0) or 0.0)
+    dw = float(getattr(pad, 'drill_w', 0.0) or 0.0)
+    dh = float(getattr(pad, 'drill_h', 0.0) or 0.0)
+    return (drill > 0.0) or (dw > 0.0) or (dh > 0.0)
+
+
+def find_connected_stub_copper(
+    pcb_data: PCBData,
+    start_x: float,
+    start_y: float,
+    net_id: int,
+    layer: Optional[str] = None,
+    tolerance: Optional[float] = None,
+    strict_seed: bool = False,
+    pad=None,
+    return_pads: bool = False,
+):
+    """Layer-aware physical-contact connected-component traversal for a target/polarity
+    swap stub (Codex P84-H4, P84-H5, P85-H2, P86-H3, P87-H1, P88-H1).
+
+    Returns ``(segments, vias, positions)`` (or ``(..., pads)`` when ``return_pads=True``)
+    belonging ONLY to the physically connected copper component rooted at ``pad`` or
+    ``(start_x, start_y)`` on ``net_id``:
+    - Same-layer transitions follow EXACT physical copper contact: segment-interior
+      T-junctions/crossings, off-center tracks landing inside pad copper, intervening
+      pads touched mid-segment, via-to-segment/pad/via overlap, and pad-to-pad touch.
+    - Cross-layer transitions require a same-net Via spanning BOTH layers OR a
+      multi-layer plated same-net Pad physically touching the component.
+    - Unrelated other-layer copper merely sharing XY with no spanning via/pad
+      is NEVER included.
+    - A blind/buried/micro via is included ONLY if at least one layer in its
+      physical span is reached by the traversal."""
+    from check_drc import (
+        point_to_pad_distance as _pt_pad_dist,
+        segment_pad_gap as _seg_pad_gap,
+        pad_copper_gap as _pad_pad_gap,
+    )
+    from geometry_utils import (
+        point_to_segment_distance as _pt_seg_dist,
+        segment_to_segment_distance as _seg_seg_dist,
+    )
+
+    # Codex P89-H1 & P90-M1: physical copper-to-copper contact uses a sub-nanometre
+    # numerical epsilon (1e-9 mm, strictly below KiCad's 1 nm = 1e-6 mm grid) by
+    # default so even a 1 nm air gap is NEVER bridged into a net swap. Callers
+    # explicitly passing tolerance=... retain full control.
+    if tolerance is None:
+        tolerance = 1e-9
+    if layer:
+        net_segments = [s for s in pcb_data.segments if s.net_id == net_id and s.layer == layer]
+    else:
+        net_segments = [s for s in pcb_data.segments if s.net_id == net_id]
+    net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+    net_pads = list((getattr(pcb_data, 'pads_by_net', None) or {}).get(net_id, ()))
+    if pad is not None and not any(pd is pad for pd in net_pads):
+        net_pads.append(pad)
+    copper_stack = _copper_stack_for_stub(pcb_data, net_segments)
+    start_key = pos_key(start_x, start_y)
+
+    # Precompute physical spans, radii, and expanded AABBs for exact same-layer contact.
+    seg_meta = []
+    segs_by_layer: dict = {}
+    for idx, seg in enumerate(net_segments):
+        hw = max(0.0, float(getattr(seg, 'width', 0.0) or 0.0) * 0.5)
+        sx0, sy0, sx1, sy1 = float(seg.start_x), float(seg.start_y), float(seg.end_x), float(seg.end_y)
+        bbox = (min(sx0, sx1) - hw, min(sy0, sy1) - hw, max(sx0, sx1) + hw, max(sy0, sy1) + hw)
+        seg_meta.append((seg, sx0, sy0, sx1, sy1, hw, seg.layer, bbox, pos_key(sx0, sy0), pos_key(sx1, sy1)))
+        segs_by_layer.setdefault(seg.layer, []).append(idx)
+
+    via_meta = []
+    vias_by_layer: dict = {}
+    for idx, v in enumerate(net_vias):
+        vx, vy = float(v.x), float(v.y)
+        vr = max(
+            0.0,
+            float(getattr(v, 'size', 0.0) or 0.0) * 0.5,
+            float(getattr(v, 'drill', 0.0) or 0.0) * 0.5,
+        )
+        vspan = _via_spanned_layers_for_stub(v, copper_stack)
+        if layer:
+            vspan = {ly for ly in vspan if ly == layer}
+        bbox = (vx - vr, vy - vr, vx + vr, vy + vr)
+        via_meta.append((v, vx, vy, vr, vspan, bbox, pos_key(vx, vy)))
+        for ly in vspan:
+            vias_by_layer.setdefault(ly, []).append(idx)
+
+    pad_meta = []
+    pads_by_layer: dict = {}
+    seed_pad_idx = None
+    for idx, pd in enumerate(net_pads):
+        if pad is not None and pd is pad:
+            seed_pad_idx = idx
+        pspan = _pad_copper_layers_for_stub(pd, copper_stack)
+        pbridge = _pad_is_plated_bridging_for_stub(pd)
+        px, py = float(pd.global_x), float(pd.global_y)
+        _max_off = 0.0
+        _max_off = 0.0
+        _max_poly_r = 0.0
+        _lsm0 = getattr(pd, '_layer_specs', None)
+        if _lsm0:
+            for _sp0 in _lsm0.values():
+                _d0 = math.hypot(_sp0[0] - px, _sp0[1] - py) + max(_sp0[2], _sp0[3]) * 0.75
+                if _d0 > _max_off:
+                    _max_off = _d0
+        _lpm0 = getattr(pd, '_layer_polygons', None)
+        if _lpm0:
+            for _lpolys in _lpm0.values():
+                for _lpoly in (_lpolys or ()):
+                    for _lpx, _lpy in _lpoly:
+                        _rp0 = math.hypot(_lpx - px, _lpy - py)
+                        if _rp0 > _max_poly_r:
+                            _max_poly_r = _rp0
+        pr_bound = max(
+            max(
+                float(getattr(pd, 'size_x', 0.0) or 0.0),
+                float(getattr(pd, 'size_y', 0.0) or 0.0),
+                float(getattr(pd, 'drill', 0.0) or 0.0),
+            ) * 0.75,
+            _max_off,
+            _max_poly_r,
+        ) + 0.5
+        if getattr(pd, 'primitives', None):
+            pr_bound = max(pr_bound, 25.0)
+        bbox = (px - pr_bound, py - pr_bound, px + pr_bound, py + pr_bound)
+        pad_meta.append((pd, px, py, pspan, pbridge, bbox))
+        for ly in pspan:
+            if (not layer) or ly == layer:
+                pads_by_layer.setdefault(ly, []).append(idx)
+
+    def _bbox_close(b1, b2, tol):
+        return not (b1[2] + tol < b2[0] or b2[2] + tol < b1[0] or b1[3] + tol < b2[1] or b2[3] + tol < b1[1])
+
+    def _pt_pad_d(px, py, pd_entry, active_layer=None):
+        pd, gx, gy, _ps, _pb, _bb = pd_entry
+        if px + tolerance < _bb[0] or px - tolerance > _bb[2] or py + tolerance < _bb[1] or py - tolerance > _bb[3]:
+            return float('inf')
+        # Codex P91-H5: never create phantom contact at aggregate pad center!
+        return _pt_pad_dist(px, py, pd, layer=active_layer)
+
+    def _seg_pad_d(s_entry, pd_entry, active_layer=None):
+        _sg, sx0, sy0, sx1, sy1, hw, _ly, sbb, _k0, _k1 = s_entry
+        pd, gx, gy, _ps, _pb, pbb = pd_entry
+        if not _bbox_close(sbb, pbb, tolerance):
+            return float('inf')
+        return _seg_pad_gap(sx0, sy0, sx1, sy1, pd, layer=active_layer)
+
+    def _seg_touches_seg(s1, s2):
+        if not _bbox_close(s1[7], s2[7], tolerance):
+            return False
+        return _seg_seg_dist(s1[1], s1[2], s1[3], s1[4], s2[1], s2[2], s2[3], s2[4]) <= (s1[5] + s2[5] + tolerance)
+
+    def _seg_touches_via(s1, v1):
+        if not _bbox_close(s1[7], v1[5], tolerance):
+            return False
+        return _pt_seg_dist(v1[1], v1[2], s1[1], s1[2], s1[3], s1[4]) <= (s1[5] + v1[3] + tolerance)
+
+    def _seg_touches_pad(s1, p1, active_layer=None):
+        return _seg_pad_d(s1, p1, active_layer=active_layer) <= (s1[5] + tolerance)
+
+    def _via_touches_via(v1, v2):
+        if not _bbox_close(v1[5], v2[5], tolerance):
+            return False
+        return math.hypot(v1[1] - v2[1], v1[2] - v2[2]) <= (v1[3] + v2[3] + tolerance)
+
+    def _via_touches_pad(v1, p1, active_layer=None):
+        if not _bbox_close(v1[5], p1[5], tolerance):
+            return False
+        pd, gx, gy, _ps, _pb, _bb = p1
+        return _pt_pad_dist(v1[1], v1[2], pd, layer=active_layer) <= (v1[3] + tolerance)
+
+    def _pad_touches_pad(p1, p2, active_layer=None):
+        if not _bbox_close(p1[5], p2[5], tolerance):
+            return False
+        return _pad_pad_gap(p1[0], p2[0], layer=active_layer) <= tolerance
+
+    start_pad_layers: dict = {}
+    for _pi0, pm in enumerate(pad_meta):
+        if not pm[3]:
+            continue
+        _hit_ls = [ly for ly in pm[3] if _pt_pad_d(start_x, start_y, pm, active_layer=ly) <= tolerance]
+        if _hit_ls:
+            start_pad_layers[_pi0] = set(_hit_ls)
+    start_pads = list(start_pad_layers.keys())
+    start_vias = [
+        i for i, vm in enumerate(via_meta)
+        if vm[4] and math.hypot(vm[1] - start_x, vm[2] - start_y) <= (vm[3] + tolerance)
+    ]
+    start_segs = [
+        i for i, sm in enumerate(seg_meta)
+        if _pt_seg_dist(start_x, start_y, sm[1], sm[2], sm[3], sm[4]) <= (sm[5] + tolerance)
+    ]
+
+    # Codex P85-H2 & P86-H3: unambiguous physical seeding — NEVER guess a layer for
+    # unplated multi-layer/wildcard pads (`*.Cu`), NEVER union opposite-face SMD pads
+    # at the same XY, and NEVER union disconnected no-pad components (tracks or blind vias)!
+    def _components_at_start(_cand_layers, _include_bridging_pads=True):
+        _adj = {ly: set() for ly in _cand_layers}
+        for _vi in start_vias:
+            _vspan = via_meta[_vi][4]
+            _hit = [ly for ly in _vspan if ly in _adj]
+            for _a in _hit:
+                for _b in _hit:
+                    if _a != _b:
+                        _adj[_a].add(_b)
+        if _include_bridging_pads:
+            for _pi in start_pads:
+                _ps2, _pb2 = pad_meta[_pi][3], pad_meta[_pi][4]
+                if _pb2 and len(_ps2) > 1:
+                    _hit = [ly for ly in _ps2 if ly in _adj]
+                    for _a in _hit:
+                        for _b in _hit:
+                            if _a != _b:
+                                _adj[_a].add(_b)
+        _seen = set()
+        _comps = []
+        for _ly0 in sorted(_adj):
+            if _ly0 in _seen:
+                continue
+            _comp = set()
+            _q = [_ly0]
+            _seen.add(_ly0)
+            while _q:
+                _u = _q.pop()
+                _comp.add(_u)
+                for _w in _adj[_u]:
+                    if _w not in _seen:
+                        _seen.add(_w)
+                        _q.append(_w)
+            _comps.append(_comp)
+        return _comps
+
+    def _ambiguous_seed(_msg):
+        if strict_seed:
+            raise ValueError(_msg)
+        return ([], [], {start_key}, []) if return_pads else ([], [], {start_key})
+
+    visited_nodes = set()
+    visited_seg_idxs = set()
+    visited_via_idxs = set()
+    visited_pad_idxs = set()
+    positions = {start_key}
+    queue = []
+
+    def _enqueue(node):
+        if node not in visited_nodes:
+            visited_nodes.add(node)
+            queue.append(node)
+            kind, idx, _ly = node
+            if kind == 'seg':
+                if idx not in visited_seg_idxs:
+                    visited_seg_idxs.add(idx)
+                    positions.add(seg_meta[idx][8])
+                    positions.add(seg_meta[idx][9])
+            elif kind == 'via':
+                if idx not in visited_via_idxs:
+                    visited_via_idxs.add(idx)
+                    positions.add(via_meta[idx][6])
+            elif kind == 'pad':
+                visited_pad_idxs.add(idx)
+
+    if layer:
+        if pad is not None and seed_pad_idx is not None:
+            _pspan = pad_meta[seed_pad_idx][3]
+            if layer in _pspan:
+                _enqueue(('pad', seed_pad_idx, layer))
+        for _pi in start_pads:
+            if layer in start_pad_layers.get(_pi, ()):
+                _enqueue(('pad', _pi, layer))
+        for _vi in start_vias:
+            if layer in via_meta[_vi][4]:
+                _enqueue(('via', _vi, layer))
+        for _si in start_segs:
+            if seg_meta[_si][6] == layer:
+                _enqueue(('seg', _si, layer))
+    elif pad is not None:
+        _pspan = pad_meta[seed_pad_idx][3]
+        _pbridge = pad_meta[seed_pad_idx][4]
+        if not _pspan:
+            return _ambiguous_seed(f"Target pad {getattr(pad, 'component_ref', '?')}:{getattr(pad, 'pad_number', '?')} has no copper layers")
+        if not _pbridge and len(_pspan) > 1:
+            return _ambiguous_seed(f"Ambiguous unplated multi-layer pad seed: {sorted(_pspan)}")
+        for ly in _pspan:
+            _enqueue(('pad', seed_pad_idx, ly))
+    elif start_pads:
+        _cand_pad_layers = set()
+        for _pi in start_pads:
+            _pspan, _pbridge = pad_meta[_pi][3], pad_meta[_pi][4]
+            if not _pbridge and len(_pspan) > 1:
+                return _ambiguous_seed(f"Ambiguous unplated multi-layer pad at ({start_x}, {start_y}): {sorted(_pspan)}")
+            _cand_pad_layers.update(start_pad_layers[_pi])
+        _pcomps = _components_at_start(_cand_pad_layers, _include_bridging_pads=True)
+        if len(_pcomps) > 1:
+            return _ambiguous_seed(f"Ambiguous disconnected pads on multiple layers at ({start_x}, {start_y}): {_pcomps}")
+        for _pi in start_pads:
+            for ly in start_pad_layers[_pi]:
+                _enqueue(('pad', _pi, ly))
+    else:
+        _cand_nopad = set()
+        for _vi in start_vias:
+            _cand_nopad.update(via_meta[_vi][4])
+        for _si in start_segs:
+            _cand_nopad.add(seg_meta[_si][6])
+        if _cand_nopad:
+            _ncomps = _components_at_start(_cand_nopad, _include_bridging_pads=False)
+            if len(_ncomps) > 1:
+                return _ambiguous_seed(f"Ambiguous disconnected copper components at ({start_x}, {start_y}): {_ncomps}")
+            for _vi in start_vias:
+                for ly in via_meta[_vi][4]:
+                    _enqueue(('via', _vi, ly))
+            for _si in start_segs:
+                _enqueue(('seg', _si, seg_meta[_si][6]))
+
+    q_head = 0
+    while q_head < len(queue):
+        kind, idx, ly = queue[q_head]
+        q_head += 1
+        if kind == 'seg':
+            s1 = seg_meta[idx]
+            for s2_i in segs_by_layer.get(ly, ()):
+                if ('seg', s2_i, ly) not in visited_nodes and _seg_touches_seg(s1, seg_meta[s2_i]):
+                    _enqueue(('seg', s2_i, ly))
+            for v2_i in vias_by_layer.get(ly, ()):
+                if ('via', v2_i, ly) not in visited_nodes and _seg_touches_via(s1, via_meta[v2_i]):
+                    _enqueue(('via', v2_i, ly))
+            for p2_i in pads_by_layer.get(ly, ()):
+                if ('pad', p2_i, ly) not in visited_nodes and _seg_touches_pad(s1, pad_meta[p2_i], active_layer=ly):
+                    _enqueue(('pad', p2_i, ly))
+        elif kind == 'via':
+            v1 = via_meta[idx]
+            for oly in v1[4]:
+                if oly != ly and ('via', idx, oly) not in visited_nodes:
+                    _enqueue(('via', idx, oly))
+            for s2_i in segs_by_layer.get(ly, ()):
+                if ('seg', s2_i, ly) not in visited_nodes and _seg_touches_via(seg_meta[s2_i], v1):
+                    _enqueue(('seg', s2_i, ly))
+            for v2_i in vias_by_layer.get(ly, ()):
+                if ('via', v2_i, ly) not in visited_nodes and _via_touches_via(v1, via_meta[v2_i]):
+                    _enqueue(('via', v2_i, ly))
+            for p2_i in pads_by_layer.get(ly, ()):
+                if ('pad', p2_i, ly) not in visited_nodes and _via_touches_pad(v1, pad_meta[p2_i], active_layer=ly):
+                    _enqueue(('pad', p2_i, ly))
+        elif kind == 'pad':
+            p1 = pad_meta[idx]
+            if p1[4] and len(p1[3]) > 1:
+                for oly in p1[3]:
+                    if oly != ly and ((not layer) or oly == layer) and ('pad', idx, oly) not in visited_nodes:
+                        _enqueue(('pad', idx, oly))
+            for s2_i in segs_by_layer.get(ly, ()):
+                if ('seg', s2_i, ly) not in visited_nodes and _seg_touches_pad(seg_meta[s2_i], p1, active_layer=ly):
+                    _enqueue(('seg', s2_i, ly))
+            for v2_i in vias_by_layer.get(ly, ()):
+                if ('via', v2_i, ly) not in visited_nodes and _via_touches_pad(via_meta[v2_i], p1, active_layer=ly):
+                    _enqueue(('via', v2_i, ly))
+            for p2_i in pads_by_layer.get(ly, ()):
+                if ('pad', p2_i, ly) not in visited_nodes and _pad_touches_pad(p1, pad_meta[p2_i], active_layer=ly):
+                    _enqueue(('pad', p2_i, ly))
+
+    segs_out = [net_segments[i] for i in range(len(net_segments)) if i in visited_seg_idxs]
+    vias_out = [net_vias[i] for i in range(len(net_vias)) if i in visited_via_idxs]
+    if return_pads:
+        pads_out = [net_pads[i] for i in range(len(net_pads)) if i in visited_pad_idxs]
+        return segs_out, vias_out, positions, pads_out
+    return segs_out, vias_out, positions
+
+
 def find_connected_segments(pcb_data: PCBData, start_x: float, start_y: float,
                             net_id: int) -> List:
     """
-    Find all segments connected to a starting position for a given net.
-
-    Uses BFS to traverse the segment chain from the starting position.
-    Returns a list of Segment objects in the connected stub chain.
-
-    This differs from find_connected_segment_positions in that it returns
-    the actual segment objects, not just their positions. This allows
-    unambiguous identification of which segments belong to which stub chain,
-    even when two chains share a common endpoint position.
+    Find all segments physically connected to a starting position for a given net
+    (layer-aware via- and plated-pad-bridged traversal; Codex P84-H4).
     """
-    # Get all segments for this net
-    net_segments = [s for s in pcb_data.segments if s.net_id == net_id]
-
-    # Build adjacency: position -> list of segments touching that position
-    pos_to_segments = {}
-    for seg in net_segments:
-        start = pos_key(seg.start_x, seg.start_y)
-        end = pos_key(seg.end_x, seg.end_y)
-        if start not in pos_to_segments:
-            pos_to_segments[start] = []
-        if end not in pos_to_segments:
-            pos_to_segments[end] = []
-        pos_to_segments[start].append(seg)
-        pos_to_segments[end].append(seg)
-
-    # BFS from start position, collecting segments
-    start_key = pos_key(start_x, start_y)
-    visited_positions = set()
-    visited_segments = set()
-    queue = [start_key]
-
-    while queue:
-        pos = queue.pop(0)
-        if pos in visited_positions:
-            continue
-        visited_positions.add(pos)
-
-        for seg in pos_to_segments.get(pos, []):
-            if id(seg) in visited_segments:
-                continue
-            visited_segments.add(id(seg))
-
-            # Add the other endpoint of this segment to the queue
-            other_end = pos_key(seg.end_x, seg.end_y) if pos_key(seg.start_x, seg.start_y) == pos else pos_key(seg.start_x, seg.start_y)
-            if other_end not in visited_positions:
-                queue.append(other_end)
-
-    # Return the actual segment objects
-    return [s for s in net_segments if id(s) in visited_segments]
+    segs, _vias, _pos = find_connected_stub_copper(pcb_data, start_x, start_y, net_id)
+    return segs

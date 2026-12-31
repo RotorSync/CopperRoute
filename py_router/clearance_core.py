@@ -11,6 +11,54 @@ import math
 from typing import Optional
 
 
+def coupled_track_pair_clearance(
+    config,
+    net_a: Optional[int],
+    net_b: Optional[int],
+    layer: Optional[str],
+) -> Optional[float]:
+    """Canonical coupled Track-Track rule clearance (mm) between ``net_a`` and
+    ``net_b`` on ``layer``, or ``None`` when no coupled Track-Track rule applies.
+
+    Shared by ``effective_pair_clearance`` and ``pcb_modification``'s exact
+    segment checker so coupled Track-Track precedence is symmetric and identical
+    across every call site (Codex P14-M2)."""
+    if config is None or net_a is None or net_b is None or net_a == net_b or layer is None:
+        return None
+    _base_cp = None
+    _rules = getattr(config, 'rules', None)
+    if _rules is not None and hasattr(_rules, 'coupled_pair_clearance'):
+        _c = _rules.coupled_pair_clearance(net_a, net_b, layer, ('track', 'track'))
+        if _c is not None:
+            _v = getattr(_c, 'kicad_min', None)
+            if _v is None:
+                _v = getattr(_c, 'min', None)
+            if _v is not None:
+                _base_cp = float(_v)
+    if _base_cp is None:
+        _cp_map = getattr(config, 'coupled_pair_clearances', None)
+        if _cp_map:
+            _cp = _cp_map.get(frozenset((net_a, net_b)))
+            if isinstance(_cp, dict):
+                _v = (_cp.get('track') or {}).get(layer)
+                if _v is not None:
+                    _base_cp = float(_v)
+    if _base_cp is None:
+        return None
+    # Codex P20-M2: honor independently supplied explicit caller partner safety
+    # floors above a positive coupled Track-Track rule (while still allowing the
+    # coupled rule to relax generic obstacle track_clearances / DRU exemptions).
+    try:
+        from kicad_dru import resolve_track_clearance_state as _res_tcs_cp
+        _exp_tp = _res_tcs_cp(config).get('explicit_tp') or {}
+        _epv = _exp_tp.get(frozenset((net_a, net_b)))
+        if _epv is not None and float(_epv) > _base_cp:
+            return float(_epv)
+    except Exception:
+        pass
+    return _base_cp
+
+
 def effective_pair_clearance(
     config,
     pcb_data,
@@ -22,6 +70,8 @@ def effective_pair_clearance(
     base: Optional[float] = None,
     pad=None,
     other_pad=None,
+    type_a: Optional[str] = None,
+    type_b: Optional[str] = None,
 ) -> float:
     """Single verdict clearance (mm) between net_a and net_b:
     netclasses + .kicad_dru layer/track/coupled rules + pairwise moats + pad override."""
@@ -33,11 +83,24 @@ def effective_pair_clearance(
         if net_a is not None and hasattr(config, 'pair_clearance'):
             c = max(c, config.pair_clearance(net_a, net_b, kind='stack'))
     elif kind == 'track':
-        obs = config.obstacle_clearance(net_b) if base is None else max(float(base), config.obstacle_clearance(net_b))
-        c_l = config.layer_clearance(layer, obs) if layer is not None else obs
-        c = config.track_obstacle_clearance(net_b, c_l)
-        if net_a is not None and hasattr(config, 'pair_clearance'):
-            c = max(c, config.pair_clearance(net_a, net_b, layer, kind='track'))
+        _cp_tt = coupled_track_pair_clearance(config, net_a, net_b, layer)
+        if _cp_tt is not None:
+            c = _cp_tt
+        else:
+            obs = config.obstacle_clearance(net_b) if base is None else max(float(base), config.obstacle_clearance(net_b))
+            c_l = config.layer_clearance(layer, obs) if layer is not None else obs
+            _tp_map = getattr(config, 'track_partner_clearances', None)
+            _has_tp = bool(net_a is not None and _tp_map and frozenset((net_a, net_b)) in _tp_map)
+            if _has_tp and hasattr(config, 'pair_clearance'):
+                _eff_base = (
+                    config.clearance if base is None
+                    else max(float(base), float(getattr(config, 'clearance', 0.0) or 0.0))
+                )
+                c = max(c_l, config.pair_clearance(net_a, net_b, layer, kind='track', base=_eff_base))
+            else:
+                c = config.track_obstacle_clearance(net_b, c_l)
+                if net_a is not None and hasattr(config, 'pair_clearance'):
+                    c = max(c, config.pair_clearance(net_a, net_b, layer, kind='track'))
     else:
         obs = config.obstacle_clearance(net_b) if base is None else max(float(base), config.obstacle_clearance(net_b))
         c = config.layer_clearance(layer, obs) if layer is not None else obs
@@ -46,7 +109,12 @@ def effective_pair_clearance(
 
     if pcb_data is not None and net_a is not None and getattr(pcb_data, '_pairwise_clearances', None):
         from pairwise_clearances import pair_min_clearance
-        c = max(c, pair_min_clearance(pcb_data, net_a, net_b, None if kind == 'stack' else layer))
+        _pw_ta = type_a if type_a is not None else ('track' if kind == 'track' else None)
+        _pw_tb = type_b if type_b is not None else ('track' if kind == 'track' else None)
+        c = max(c, pair_min_clearance(
+            pcb_data, net_a, net_b, None if kind == 'stack' else layer,
+            type_a=_pw_ta, type_b=_pw_tb,
+        ))
 
     if pad is not None:
         if config is not None and hasattr(config, 'pad_override_clearance'):
@@ -88,7 +156,13 @@ def _get_moat_rules_index(pcb_data, moats):
     sig = (
         id(moats),
         len(moats),
-        tuple((float(m['clearance']), frozenset(m['group_a']), frozenset(m['group_b']), frozenset(m['layers'])) for m in moats),
+        tuple((
+            float(m['clearance']),
+            frozenset(m['group_a']),
+            frozenset(m['group_b']),
+            frozenset(m['layers']),
+            m.get('type_pairs'),
+        ) for m in moats),
     )
     cached = getattr(pcb_data, '_moat_rules_cache', None)
     if cached is not None and cached[0] == sig:
@@ -101,27 +175,62 @@ def _get_moat_rules_index(pcb_data, moats):
         ga = m['group_a']
         gb = m['group_b']
         layers = m['layers']
+        tp = m.get('type_pairs')
+        fwd_tt = (tp is None) or (('track', 'track') in tp)
+        fwd_tv = (tp is None) or (('track', 'via') in tp)
+        fwd_tp = (tp is None) or (('track', 'pad') in tp)
+        rev_tt = (tp is None) or (('track', 'track') in tp)
+        rev_tv = (tp is None) or (('via', 'track') in tp)
+        rev_tp = (tp is None) or (('pad', 'track') in tp)
+        if not (fwd_tt or fwd_tv or fwd_tp or rev_tt or rev_tv or rev_tp):
+            continue
         all_nids.update(ga)
         all_nids.update(gb)
         all_layers.update(layers)
         for lyr in layers:
-            for nid in ga:
-                d = by_net_layer.get((nid, lyr))
-                if d is None:
-                    d = {}
-                    by_net_layer[(nid, lyr)] = d
-                for onid in gb:
-                    if onid != nid and clr > d.get(onid, 0.0):
-                        d[onid] = clr
-            for nid in gb:
-                d = by_net_layer.get((nid, lyr))
-                if d is None:
-                    d = {}
-                    by_net_layer[(nid, lyr)] = d
-                for onid in ga:
-                    if onid != nid and clr > d.get(onid, 0.0):
-                        d[onid] = clr
-    packed = {k: (d, max(d.values()), frozenset(d.keys())) for k, d in by_net_layer.items() if d}
+            if fwd_tt or fwd_tv or fwd_tp:
+                for nid in ga:
+                    slot = by_net_layer.get((nid, lyr))
+                    if slot is None:
+                        slot = ({}, {}, {})
+                        by_net_layer[(nid, lyr)] = slot
+                    d_tt, d_tv, d_tp = slot
+                    for onid in gb:
+                        if onid == nid:
+                            continue
+                        if fwd_tt and clr > d_tt.get(onid, 0.0):
+                            d_tt[onid] = clr
+                        if fwd_tv and clr > d_tv.get(onid, 0.0):
+                            d_tv[onid] = clr
+                        if fwd_tp and clr > d_tp.get(onid, 0.0):
+                            d_tp[onid] = clr
+            if rev_tt or rev_tv or rev_tp:
+                for nid in gb:
+                    slot = by_net_layer.get((nid, lyr))
+                    if slot is None:
+                        slot = ({}, {}, {})
+                        by_net_layer[(nid, lyr)] = slot
+                    d_tt, d_tv, d_tp = slot
+                    for onid in ga:
+                        if onid == nid:
+                            continue
+                        if rev_tt and clr > d_tt.get(onid, 0.0):
+                            d_tt[onid] = clr
+                        if rev_tv and clr > d_tv.get(onid, 0.0):
+                            d_tv[onid] = clr
+                        if rev_tp and clr > d_tp.get(onid, 0.0):
+                            d_tp[onid] = clr
+    packed = {}
+    for k, (d_tt, d_tv, d_tp) in by_net_layer.items():
+        if not (d_tt or d_tv or d_tp):
+            continue
+        max_c = max(
+            max(d_tt.values(), default=0.0),
+            max(d_tv.values(), default=0.0),
+            max(d_tp.values(), default=0.0),
+        )
+        other_cu = frozenset(d_tt.keys()) | frozenset(d_tv.keys())
+        packed[k] = (d_tt, d_tv, d_tp, max_c, other_cu)
     res = (packed, frozenset(all_nids), frozenset(all_layers))
     try:
         pcb_data._moat_rules_cache = (sig, res)
@@ -403,7 +512,7 @@ def segment_violates_pairwise_moats(
     entry = by_net_layer.get((net_id, layer))
     if entry is None:
         return False
-    req_by_other, max_clr, other_nids_f = entry
+    req_tt, req_tv, req_tp, max_clr, other_nids_f = entry
 
     from geometry_utils import point_to_segment_distance, segment_to_segment_distance
     from check_drc import segment_pad_gap
@@ -420,8 +529,9 @@ def segment_violates_pairwise_moats(
     qcy1 = _m.floor((by1 + reach) * inv)
     multi_cell = (qcx1 > qcx0) or (qcy1 > qcy0)
 
-    seg_grid, via_grid = _get_domain_moat_copper_grid(pcb_data, other_nids_f, all_layers)
-    if seg_grid:
+    seg_grid, via_grid = (_get_domain_moat_copper_grid(pcb_data, other_nids_f, all_layers)
+                          if other_nids_f else (None, None))
+    if seg_grid and req_tt:
         seen_s = set() if multi_cell else None
         for cx in range(qcx0, qcx1 + 1):
             for cy in range(qcy0, qcy1 + 1):
@@ -429,7 +539,7 @@ def segment_violates_pairwise_moats(
                 if not bucket:
                     continue
                 for snid, sx1_, sy1_, sx2_, sy2_, shw, sbx0, sbx1, sby0, sby1, sid in bucket:
-                    mclr = req_by_other.get(snid)
+                    mclr = req_tt.get(snid)
                     if mclr is None:
                         continue
                     if seen_s is not None:
@@ -443,7 +553,7 @@ def segment_violates_pairwise_moats(
                     if segment_to_segment_distance(x1, y1, x2, y2, sx1_, sy1_, sx2_, sy2_) < need_core + shw - eps:
                         return True
 
-    if via_grid:
+    if via_grid and req_tv:
         seen_v = set() if multi_cell else None
         for cx in range(qcx0, qcx1 + 1):
             for cy in range(qcy0, qcy1 + 1):
@@ -451,7 +561,7 @@ def segment_violates_pairwise_moats(
                 if not bucket:
                     continue
                 for vnid, vx, vy, vr, vid in bucket:
-                    mclr = req_by_other.get(vnid)
+                    mclr = req_tv.get(vnid)
                     if mclr is None:
                         continue
                     if seen_v is not None:
@@ -464,7 +574,7 @@ def segment_violates_pairwise_moats(
                     if point_to_segment_distance(vx, vy, x1, y1, x2, y2) < need - eps:
                         return True
 
-    pad_grid = _get_moat_pad_grid(pcb_data, all_nids, all_layers)
+    pad_grid = _get_moat_pad_grid(pcb_data, all_nids, all_layers) if req_tp else None
     if pad_grid:
         seen_p = set() if multi_cell else None
         for cx in range(qcx0, qcx1 + 1):
@@ -473,7 +583,7 @@ def segment_violates_pairwise_moats(
                 if not bucket:
                     continue
                 for pnid, px, py, pr, pad, pid in bucket:
-                    mclr = req_by_other.get(pnid)
+                    mclr = req_tp.get(pnid)
                     if mclr is None:
                         continue
                     if seen_p is not None:
@@ -497,6 +607,58 @@ def _ko_layer_matches(klayers, layer: str) -> bool:
     if layer in ("F.Cu", "B.Cu") and ("F&B.Cu" in klayers or "F&B" in klayers):
         return True
     return False
+
+
+def collect_user_keepout_polygons(pcb_data, config, layers=None) -> list:
+    """Return normalized, layer-filtered user keepout polygons shared by BOTH
+    track and via validation (Codex P72-H2, P72-M1).
+
+    Honors ``config.keepout_enabled`` and ``config.keepout_layer``, collecting
+    from ``pcb_data.keepout_zones``, ``pcb_data.board_info.keepout_zones``, and
+    ``config.keepout_zones`` (supporting graphical polygon objects with
+    ``.points``/``.layer``, dicts with ``polygon``/``layer``, and raw point lists).
+    Copper-scoped keepouts (e.g. ``layer="F.Cu"``) are matched against ``layers``
+    when provided; non-copper graphical layers (e.g. ``User.2``) are filtered
+    against ``config.keepout_layer``."""
+    if config is not None and not getattr(config, "keepout_enabled", False):
+        return []
+    want_layer = getattr(config, "keepout_layer", None) if config is not None else None
+    sources = []
+    if pcb_data is not None:
+        sources.append(getattr(pcb_data, "keepout_zones", None) or ())
+        bi = getattr(pcb_data, "board_info", None)
+        if bi is not None:
+            sources.append(getattr(bi, "keepout_zones", None) or ())
+    if config is not None:
+        sources.append(getattr(config, "keepout_zones", None) or ())
+    out = []
+    seen = set()
+    for src_seq in sources:
+        for u_zone in src_seq:
+            if isinstance(u_zone, dict):
+                z_lyr = u_zone.get("layer")
+                u_poly = u_zone.get("polygon") or u_zone.get("points")
+            else:
+                z_lyr = getattr(u_zone, "layer", None)
+                u_poly = getattr(u_zone, "points", None)
+                if u_poly is None:
+                    u_poly = getattr(u_zone, "polygon", None)
+                if u_poly is None and isinstance(u_zone, (list, tuple)):
+                    u_poly = u_zone
+            if z_lyr:
+                _zs = str(z_lyr)
+                if _zs.endswith(".Cu") or _zs in ("*.Cu", "F&B.Cu", "F&B"):
+                    if layers is not None and not any(_ko_layer_matches((_zs,), str(l)) for l in layers):
+                        continue
+                elif want_layer and _zs != str(want_layer):
+                    continue
+            if not u_poly or len(u_poly) < 3:
+                continue
+            key = tuple((round(float(p[0]), 6), round(float(p[1]), 6)) for p in u_poly)
+            if key not in seen:
+                seen.add(key)
+                out.append(u_poly)
+    return out
 
 
 def segment_violates_rule_area_keepouts(
@@ -552,14 +714,25 @@ def segment_violates_rule_area_keepouts(
                 continue
             if not _ko_layer_matches(ko.get("layers"), layer):
                 continue
-            poly = ko.get("polygon")
-            if not poly or len(poly) < 3:
+            _ko_plist = ko.get("polygons")
+            if _ko_plist:
+                _pairs = [(p, [h for h in (hs or ()) if len(h) >= 3]) for p, hs in _ko_plist if p and len(p) >= 3]
+            else:
+                _p0 = ko.get("polygon")
+                _pairs = [(_p0, [h for h in (ko.get("holes") or ()) if len(h) >= 3])] if (_p0 and len(_p0) >= 3) else []
+            if not _pairs:
                 continue
-            holes = [h for h in (ko.get("holes") or ()) if len(h) >= 3]
             _ko_clr = ko.get("clearance")
+            if ko.get("keep_in", False):
+                # Codex P72-M1 & P73-M6: native keep_in supports single polygon AND polygons union!
+                _ki_ko = {"polygons": _pairs, "clearance": (float(_ko_clr) if _ko_clr is not None else 0.0)}
+                if _nk_keep_in(x1, y1, x2, y2, width, _ki_ko, eps=eps):
+                    return True
+                continue
             margin = (hw + float(_ko_clr)) if _ko_clr is not None else base_margin
-            if _seg_hits_poly(poly, holes, margin):
-                return True
+            for poly, holes in _pairs:
+                if _seg_hits_poly(poly, holes, margin):
+                    return True
         else:
             if not getattr(ko, "no_tracks", True):
                 continue
@@ -569,13 +742,9 @@ def segment_violates_rule_area_keepouts(
             if poly and len(poly) >= 3 and _seg_hits_poly(poly, [], base_margin):
                 return True
 
-    if getattr(config, "keepout_enabled", False):
-        for u_zone in getattr(pcb_data, "keepout_zones", None) or ():
-            u_poly = getattr(u_zone, "points", None)
-            if u_poly is None and isinstance(u_zone, (list, tuple)):
-                u_poly = u_zone
-            if u_poly and len(u_poly) >= 3 and _seg_hits_poly(u_poly, [], base_margin):
-                return True
+    for u_poly in collect_user_keepout_polygons(pcb_data, config, layers=(layer,)):
+        if _seg_hits_poly(u_poly, [], base_margin):
+            return True
 
     _nks = getattr(pcb_data, "_net_keepouts", None) or ()
     if _nks and net_id:
@@ -587,7 +756,7 @@ def segment_violates_rule_area_keepouts(
             if not _nk_on_layer(nko.get("layers"), layer):
                 continue
             if nko.get("keep_in"):
-                if _nk_keep_in(x1, y1, x2, y2, width, nko):
+                if _nk_keep_in(x1, y1, x2, y2, width, nko, eps=eps):
                     return True
                 continue
             if nko.get("tracks_allowed", False):

@@ -7,6 +7,7 @@ self-intersecting or redundant segments.
 from __future__ import annotations
 
 import math
+import sys
 import os
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
@@ -2147,6 +2148,7 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float = 0.1
     a file -- see kicad_routing_plugin/planes_gui.py -- so CLI and GUI plane
     copper come out identical.
     """
+    clean_plane_copper._last_write_meta = None
     from kicad_parser import parse_kicad_pcb, board_uses_name_nets
     from kicad_writer import remove_segments_from_content, generate_segment_sexpr
 
@@ -2176,8 +2178,18 @@ def clean_plane_copper(output_file: str, plane_net_names, clearance: float = 0.1
                   for s in delta.connectors]
         lp = content.rfind(')')
         content = content[:lp] + '\n'.join(sexprs) + '\n' + content[lp:]
-    with open(output_file, 'w', encoding='utf-8') as f:
-        f.write(content)
+    import hashlib as _hl_cpc
+    _cpc_bytes = content.encode('utf-8')
+    with open(output_file, 'wb') as f:
+        f.write(_cpc_bytes)
+        f.flush()
+        _cpc_st = os.fstat(f.fileno())
+    clean_plane_copper._last_write_meta = {
+        'alias_abs': os.path.abspath(output_file),
+        'dev_ino': (_cpc_st.st_dev, _cpc_st.st_ino),
+        'stat_sig': (_cpc_st.st_dev, _cpc_st.st_ino, _cpc_st.st_size, _cpc_st.st_mtime_ns, _cpc_st.st_ctime_ns),
+        'digest': _hl_cpc.sha256(_cpc_bytes).hexdigest(),
+    }
     return delta.snapped, len(delta.segments_to_remove)
 
 
@@ -7916,7 +7928,8 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                                           config=None,
                                           kicad_epsilon: bool = False,
                                           npth_clearance_override: float = None,
-                                          own_npth_caps_by_net=None):
+                                          own_npth_caps_by_net=None,
+                                          tol_mm: float = None):
     """Build an exact segment-clearance predicate matching smooth_octolinear_chains
     and check_drc: pairwise netclass, .kicad_dru layer & track rules (#498/#735),
     NPTH / per-hole floor (#1038/#760), board outline + NPTH slots (#448), and
@@ -7951,6 +7964,8 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         net_clearances = getattr(config, 'net_clearances', None)
 
     def _dist_ok(measured: float, required: float) -> bool:
+        if tol_mm is not None:
+            return measured >= required - tol_mm
         if kicad_epsilon:
             return not kicad_grades_shortfall(required - measured)
         return measured >= required - 1e-4
@@ -8065,6 +8080,19 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                 if _raw_lc > _max_any_pad_ovc:
                     _max_any_pad_ovc = _raw_lc
 
+    def _kind_classes(cls):
+        if cls is None:
+            return None
+        _out = [cls]
+        _cname = getattr(cls, '__name__', '')
+        if _cname:
+            for _mname in ('kicad_parser', 'py_router.kicad_parser'):
+                _mod = sys.modules.get(_mname)
+                _alt = getattr(_mod, _cname, None) if _mod is not None else None
+                if isinstance(_alt, type) and _alt not in _out:
+                    _out.append(_alt)
+        return tuple(_out)
+
     def _idx_nearby_objs(idx, x1, y1, x2, y2, layer, kind_cls=None,
                          all_layers=False, reach_mm=None):
         """O(1) spatial query across every cell the segment crosses +-k cells."""
@@ -8073,6 +8101,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         store = idx.all_layer_cells if all_layers else idx.cells_by_layer[layer]
         k = (int(math.floor(reach_mm * idx.inv_cell_size)) + 1
              if reach_mm is not None and reach_mm > 0.0 else 1)
+        _cls_tuple = _kind_classes(kind_cls)
         seen_ids = set()
         visited = set()
         out = []
@@ -8084,7 +8113,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
                         continue
                     visited.add(cell)
                     for obj, onid in store.get(cell, ()):
-                        if kind_cls is not None and not isinstance(obj, kind_cls):
+                        if _cls_tuple is not None and not isinstance(obj, _cls_tuple):
                             continue
                         oid = id(obj)
                         if oid not in seen_ids:
@@ -8108,6 +8137,18 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             _m_dp = match_dp_suffix(_nm)
             if _m_dp[0] and _m_dp[1] in _by_name:
                 _coupled_partner[_nid] = _by_name[_m_dp[1]]
+    _cp_clrs_cfg = getattr(config, 'coupled_pair_clearances', None) if config is not None else None
+    if _cp_clrs_cfg:
+        for _cpk in _cp_clrs_cfg:
+            _cp_pair = tuple(_cpk)
+            if len(_cp_pair) == 2:
+                _ca, _cb = _cp_pair
+                _coupled_partner.setdefault(_ca, _cb)
+                _coupled_partner.setdefault(_cb, _ca)
+    # Codex P15-H1: build _coupled_pads_idx whenever ANY coupled partner was
+    # discovered (from config.rules OR config.coupled_pair_clearances), so
+    # Track-Pad coupled rules enforce even when coupled_pair_clearances is empty.
+    if _coupled_partner:
         _cp_pad_items = []
         for _pnid in set(_coupled_partner.values()):
             for _p in (getattr(pcb_data, 'pads_by_net', None) or {}).get(_pnid, ()):
@@ -8149,6 +8190,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
             max((getattr(config, 'layer_clearances', None) or {}).values(), default=0.0)
             if config is not None else 0.0,
             max((_trk_clr or {}).values(), default=0.0),
+            max((_trk_partner_clr or {}).values(), default=0.0),
         )
         idx = SpatialIndex(cell_size=max(2.0, _max_c + 2.0 * max(_cur_seg_hw, _cur_via_r) + 0.25))
         for _pnid, _plist in (getattr(pcb_data, 'pads_by_net', None) or {}).items():
@@ -8175,6 +8217,16 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
 
     _trk_clr = (getattr(config, 'track_clearances', None) or None
                 if config is not None else None)
+    _trk_partner_clr = (getattr(config, 'track_partner_clearances', None) or None
+                        if config is not None else None)
+    _tp_by_net = {}
+    if _trk_partner_clr:
+        for _tpk, _tpv in _trk_partner_clr.items():
+            _tp_pair = tuple(_tpk)
+            if len(_tp_pair) == 2:
+                _tpa, _tpb = _tp_pair
+                _tp_by_net.setdefault(_tpa, {})[_tpb] = float(_tpv)
+                _tp_by_net.setdefault(_tpb, {})[_tpa] = float(_tpv)
 
     board_info = getattr(pcb_data, 'board_info', None)
     edge_rings, edge_outer, edge_cutouts = (
@@ -8183,9 +8235,21 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
     board_bounds = getattr(board_info, 'board_bounds', None) if board_info is not None else None
     _edge_clr = max(clearance, board_edge_clearance or 0.0)
     _slot_caps = npth_slot_capsules(pcb_data)
+    _ec_rules = getattr(config, 'rules', None) if config is not None else None
+    _has_ec_rules = bool(
+        _ec_rules is not None
+        and any('edge_clearance' in getattr(_r, 'constraints', {}) for _r in (getattr(_ec_rules, 'rules', None) or ()))
+    )
 
-    def edge_clears(x1, y1, x2, y2, w):
-        required = _edge_clr + w / 2.0
+    def edge_clears(x1, y1, x2, y2, w, net_id=None, layer=None):
+        _eff_ec = _edge_clr
+        if _has_ec_rules and net_id is not None and layer is not None:
+            for _ex_p, _ey_p in ((x1, y1), (x2, y2), ((x1 + x2) * 0.5, (y1 + y2) * 0.5)):
+                _it_e = _ec_rules.item_for_net(net_id, 'track', layer, xy=(_ex_p, _ey_p))
+                _res_e = _ec_rules.resolve('edge_clearance', _it_e, None, layer)
+                if _res_e.min is not None and float(_res_e.min) > _eff_ec:
+                    _eff_ec = float(_res_e.min)
+        required = _eff_ec + w / 2.0
         if _slot_caps and not _dist_ok(
             segment_to_npth_slots_distance(_slot_caps, x1, y1, x2, y2), required
         ):
@@ -8360,21 +8424,28 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         _partner = _coupled_partner.get(net_id)
         _cp_pt_v = _cp_tt_v = _cp_vt_v = None
         if _partner is not None:
-            _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('pad', 'track'))
-            if _c is None:
-                _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'pad'))
-            _cp_pt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
-            _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'track'))
-            _cp_tt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
-            _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('via', 'track'))
-            if _c is None:
-                _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'via'))
-            _cp_vt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+            # Codex P29-M2, P30-M2: skip single-layer Pad-Track and Via-Track
+            # coupled proxies when concrete coupled rules are active (evaluated
+            # directly on concrete pads/vias), while ALWAYS preserving exact
+            # single-layer Track-Track coupled pricing!
+            if (not getattr(config, '_wave86_concrete_coupled_rules', False)
+                    and _rules is not None and hasattr(_rules, 'coupled_pair_clearance')):
+                _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('pad', 'track'))
+                if _c is None:
+                    _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'pad'))
+                _cp_pt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+                _c = _rules.coupled_pair_clearance(_partner, net_id, layer, ('via', 'track'))
+                if _c is None:
+                    _c = _rules.coupled_pair_clearance(net_id, _partner, layer, ('track', 'via'))
+                _cp_vt_v = _c.kicad_min if (_c is not None and _c.kicad_min is not None) else None
+            from clearance_core import coupled_track_pair_clearance as _coupled_tt_fn
+            _cp_tt_v = _coupled_tt_fn(config, net_id, _partner, layer)
 
         _cur_seg_hw, _cur_via_r = _live_cu_radii()
+        _own_trk_c = float(_trk_clr.get(net_id, 0.0)) if _trk_clr else 0.0
         _pair_eff = (max(eff, eff_nc.get(_partner, eff))
                      if (_partner is not None and eff_nc) else eff)
-        _pair_tt_eff = (max(_pair_eff, _trk_clr.get(_partner, 0.0))
+        _pair_tt_eff = (max(_pair_eff, float(_trk_clr.get(_partner, 0.0)), _own_trk_c)
                         if (_partner is not None and _trk_clr) else _pair_eff)
 
         # Pad clearance: if a coupled pad-track rule RELAXES _pair_eff for _partner,
@@ -8421,23 +8492,51 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         # Track clearance: _seg_foreign_seg_dist also includes vias in its array,
         # so take the indexed segment-only path whenever EITHER track-track OR
         # via-track relaxes the pair's ordinary clearance for _partner!
-        _tt_relaxed = (_partner is not None and _cp_tt_v is not None and _cp_tt_v < _pair_tt_eff - 1e-9)
+        # Codex P9-M3, P13-H1, P14-M2: resolve partner exemptions symmetrically
+        # against both obstacle-side and candidate-side track clearances, and honor
+        # coupled Track-Track overrides consistently with effective_pair_clearance.
+        _tp_spec = {}
+        _tp_needs_idx = False
+        if _trk_partner_clr and _tp_by_net:
+            _tp_m = _tp_by_net.get(net_id)
+            if _tp_m:
+                for _pn, _tpv in _tp_m.items():
+                    if _pn == net_id:
+                        continue
+                    _pn_base = max(eff, eff_nc.get(_pn, eff)) if eff_nc else eff
+                    _pn_obs = max(_pn_base, float(_trk_clr.get(_pn, 0.0)) if _trk_clr else 0.0, _own_trk_c)
+                    _pn_val = max(_pn_base, float(_tpv))
+                    _tp_spec[_pn] = _pn_val
+                    if abs(_pn_val - _pn_obs) > 1e-9:
+                        _tp_needs_idx = True
+        if _own_trk_c > eff + 1e-9:
+            _tp_needs_idx = True
+        _partner_non_cp_tt = (
+            _tp_spec[_partner] if (_partner is not None and _partner in _tp_spec)
+            else _pair_tt_eff
+        )
+        _tt_relaxed = (_partner is not None and _cp_tt_v is not None
+                       and _cp_tt_v < max(_pair_tt_eff, _partner_non_cp_tt) - 1e-9)
         _vt_relaxed = (_partner is not None and _cp_vt_v is not None and _cp_vt_v < _pair_tt_eff - 1e-9)
-        if _tt_relaxed or _vt_relaxed:
+        if _tt_relaxed or _vt_relaxed or _tp_needs_idx:
             _ridx = _get_relax_idx()
             _own_gn = _get_own_pad_nets()
             _trk_reach = (max(eff, max((eff_nc or {}).values(), default=0.0),
-                              max((_trk_clr or {}).values(), default=0.0))
+                              max((_trk_clr or {}).values(), default=0.0),
+                              max(_tp_spec.values(), default=0.0))
                           + w / 2.0 + _cur_seg_hw)
             for _os, _onid in _idx_nearby_objs(_ridx, x1, y1, x2, y2, layer, Segment,
                                                reach_mm=_trk_reach):
-                if _onid == net_id or (_tt_relaxed and _onid == _partner):
+                if _onid == net_id or (_cp_tt_v is not None and _onid == _partner):
                     continue
                 if getattr(_os, 'graphic', False) and net_id in _own_gn.get(id(_os), ()):
                     continue
-                _tclr = max(eff, eff_nc.get(_onid, eff)) if eff_nc else eff
-                if _trk_clr:
-                    _tclr = max(_tclr, _trk_clr.get(_onid, 0.0))
+                if _onid in _tp_spec:
+                    _tclr = _tp_spec[_onid]
+                else:
+                    _tclr = max(eff, eff_nc.get(_onid, eff)) if eff_nc else eff
+                    if _trk_clr:
+                        _tclr = max(_tclr, float(_trk_clr.get(_onid, 0.0)), _own_trk_c)
                 _req_s = _tclr + w / 2.0 + (_os.width or 0.0) / 2.0
                 _ds = _seg_seg_dist_c(x1, y1, x2, y2, _os.start_x, _os.start_y,
                                       _os.end_x, _os.end_y)
@@ -8516,7 +8615,7 @@ def _make_exact_segment_clearance_checker(pcb_data: PCBData,
         )
         if not _dist_ok(hd, hole_req):
             return False
-        if not edge_clears(x1, y1, x2, y2, w):
+        if not edge_clears(x1, y1, x2, y2, w, net_id=net_id, layer=layer):
             return False
         if not keepout_clears(x1, y1, x2, y2, layer, w, net_id):
             return False
@@ -14263,16 +14362,44 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
                     nv_to_board[_idx_nv] = pv
                     claimed_board_ids.add(id(pv))
                     break
-    # Pass 2: exact UUID (never claim a locked/immutable board via -- Codex D)
+    # Pass 2: exact UUID AND geometric identity agreement (Codex D & P78-H5:
+    # never claim an unrelated existing board via just because a candidate reused its UUID!)
     for _idx_nv, nv in enumerate(all_new_vias):
         if nv_to_board[_idx_nv] is not None:
             continue
         nuuid = _via_get(nv, 'uuid', None)
         if nuuid:
+            _nuuid_c = str(nuuid).strip()
+            if len(_nuuid_c) == 36 and all(
+                (_ch == '-' if _idx in (8, 13, 18, 23) else _ch in '0123456789abcdefABCDEF')
+                for _idx, _ch in enumerate(_nuuid_c)
+            ):
+                _nuuid_c = _nuuid_c.lower()
+            _nid_p2 = _via_get(nv, 'net_id')
+            _nx_p2 = round(float(_via_get(nv, 'x')), 6)
+            _ny_p2 = round(float(_via_get(nv, 'y')), 6)
+            _ns_p2 = round(float(_via_get(nv, 'size', 0.0) or 0.0), 6)
+            _nd_p2 = round(float(_via_get(nv, 'drill', 0.0) or 0.0), 6)
+            _nt_p2 = str(_via_get(nv, 'via_type', 'through') or 'through').strip() or 'through'
+            _nspan_p2 = _span(via_copper_layers(nv, _cu_layers))
             for pv in board_vias_list:
+                _pt_p2 = str(getattr(pv, 'via_type', 'through') or 'through').strip() or 'through'
+                _pvu_p2 = str(getattr(pv, 'uuid', None) or '').strip()
+                if len(_pvu_p2) == 36 and all(
+                    (_ch == '-' if _idx in (8, 13, 18, 23) else _ch in '0123456789abcdefABCDEF')
+                    for _idx, _ch in enumerate(_pvu_p2)
+                ):
+                    _pvu_p2 = _pvu_p2.lower()
                 if (id(pv) not in claimed_board_ids
                         and not _merge_imm_early(pv) and not getattr(pv, 'locked', False)
-                        and getattr(pv, 'uuid', None) == nuuid):
+                        and _pvu_p2 == _nuuid_c
+                        and pv.net_id == _nid_p2
+                        and round(float(pv.x), 6) == _nx_p2
+                        and round(float(pv.y), 6) == _ny_p2
+                        and round(float(getattr(pv, 'size', 0.0) or 0.0), 6) == _ns_p2
+                        and round(float(getattr(pv, 'drill', 0.0) or 0.0), 6) == _nd_p2
+                        and _pt_p2 == _nt_p2
+                        and _span(via_copper_layers(pv, _cu_layers)) == _nspan_p2):
                     nv_to_board[_idx_nv] = pv
                     claimed_board_ids.add(id(pv))
                     break
@@ -14297,7 +14424,10 @@ def merge_close_same_net_vias(all_new_vias, all_new_segments, pcb_data,
             if _merge_imm_early(pv) or getattr(pv, 'locked', False):
                 continue
             pv_u = getattr(pv, 'uuid', None)
-            if nuuid_nv and pv_u and pv_u != nuuid_nv:
+            # Codex P80-M4: Pass 2 already handled ALL exact-UUID + exact-6-decimal matches;
+            # NEVER let Pass 3's EPS/1e-3 tolerances bypass Pass 2 for ANY UUID-bearing pair
+            # (whether mismatched UUID or same UUID rejected by Pass 2 for geometry/size/drill drift)!
+            if nuuid_nv and pv_u:
                 continue
             if pv.net_id != nid_nv:
                 continue

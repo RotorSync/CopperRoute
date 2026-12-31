@@ -175,6 +175,9 @@ class Constraint:
     # minimum), and whether that rule is a coupled-pair rule (#1293)
     min_rule: Optional[str] = None
     min_rule_coupled: bool = False
+    # Codex P64-M2: per-field provenance of `kicad_min` so max/opt-only custom
+    # rules never overwrite 'board minimum' provenance for `min`!
+    min_source: str = ''
 
 
 @dataclass(frozen=True)
@@ -255,15 +258,19 @@ _UNIT_MM = {"mm": 1.0, "mil": 0.0254, "in": 25.4, "um": 0.001, "nm": 1e-6,
 
 
 def _to_num(tok) -> Optional[float]:
+    import math as _m_tn
     if isinstance(tok, list):
         return None
     m = _VAL.match(str(tok).strip())
     if not m:
         return None
     try:
-        return float(m.group(1)) * _UNIT_MM[m.group(2)]
-    except (ValueError, KeyError):
+        v = float(m.group(1)) * _UNIT_MM[m.group(2)]
+    except (ValueError, KeyError, OverflowError):
         return None
+    if not _m_tn.isfinite(v):
+        return None
+    return v
 
 
 def validate_dru_structure(text: str) -> None:
@@ -310,12 +317,270 @@ def validate_dru_structure(text: str) -> None:
             if len(node) != 2:
                 raise ValueError('malformed version in custom rules')
             continue
+        _seen_by_kind = {}
         for clause in node[2:]:
             if (not isinstance(clause, list) or len(clause) < 2
                     or not isinstance(clause[0], str)
                     or clause[0] not in ('severity', 'layer', 'condition', 'constraint')
                     or isinstance(clause[1], list)):
                 raise ValueError('unsupported rule clause in custom rules')
+            # Codex P42-M1, P43-M1, P44-M1, P45-M1: strictly validate recognized
+            # constraint grammar across ALL clauses of the same rule & kind!
+            if clause[0] == 'constraint':
+                _ck = canonical_kind(str(clause[1]))
+                if _ck in DRU_KINDS:
+                    if len(clause) < 3:
+                        raise ValueError(f'empty constraint {_ck} in custom rules')
+                    if _ck in ('disallow', 'zone_connection', 'assertion', 'return_path', 'bridged_mask'):
+                        for _sub in clause[2:]:
+                            if isinstance(_sub, list):
+                                if not _sub or not isinstance(_sub[0], str):
+                                    raise ValueError(f'malformed constraint {_ck} in custom rules')
+                    else:
+                        _seen_b = _seen_by_kind.setdefault(_ck, {})
+                        for _sub in clause[2:]:
+                            if (not isinstance(_sub, list) or len(_sub) != 2
+                                    or not isinstance(_sub[0], str)
+                                    or _sub[0] not in ('min', 'opt', 'max')
+                                    or isinstance(_sub[1], list)):
+                                raise ValueError(f'malformed constraint {_ck} bound {_sub!r} in custom rules')
+                            _bval = _to_num(_sub[1])
+                            if _bval is None:
+                                raise ValueError(f'malformed constraint {_ck} bound {_sub!r} in custom rules')
+                            if _sub[0] in _seen_b:
+                                raise ValueError(f'duplicate constraint {_ck} bound {_sub[0]!r} in custom rules')
+                            _seen_b[_sub[0]] = float(_bval)
+                        if ('min' in _seen_b and 'opt' in _seen_b
+                                and _seen_b['min'] > _seen_b['opt'] + 1e-9):
+                            raise ValueError(f'inconsistent constraint {_ck} bounds (min > opt) in custom rules')
+                        if ('opt' in _seen_b and 'max' in _seen_b
+                                and _seen_b['opt'] > _seen_b['max'] + 1e-9):
+                            raise ValueError(f'inconsistent constraint {_ck} bounds (opt > max) in custom rules')
+                        if ('min' in _seen_b and 'max' in _seen_b
+                                and _seen_b['min'] > _seen_b['max'] + 1e-9):
+                            raise ValueError(f'inconsistent constraint {_ck} bounds (min > max) in custom rules')
+            elif clause[0] == 'condition':
+                _cond_s = str(clause[1]).strip()
+                if not _cond_s:
+                    raise ValueError('empty condition expression in custom rules')
+                _ctoks = []
+                _ci = 0
+                _cn = len(_cond_s)
+                while _ci < _cn:
+                    _cc = _cond_s[_ci]
+                    if _cc.isspace():
+                        _ci += 1
+                        continue
+                    if _cc in ("'", '"'):
+                        _q = _cc
+                        _q_start = _ci + 1
+                        _ci += 1
+                        _closed_q = False
+                        while _ci < _cn:
+                            if _cond_s[_ci] == '\\':
+                                _ci += 2
+                                continue
+                            if _cond_s[_ci] == _q:
+                                _closed_q = True
+                                _q_end = _ci
+                                _ci += 1
+                                break
+                            _ci += 1
+                        if not _closed_q:
+                            raise ValueError('unterminated string in custom rule condition')
+                        _ctoks.append(('STR', _cond_s[_q_start:_q_end]))
+                        continue
+                    if _cond_s[_ci:_ci + 2] in ('&&', '||', '==', '!=', '<=', '>='):
+                        _ctoks.append(('BINOP', _cond_s[_ci:_ci + 2]))
+                        _ci += 2
+                        continue
+                    if _cc in ('<', '>', '+', '-', '*', '/'):
+                        _ctoks.append(('BINOP', _cc))
+                        _ci += 1
+                        continue
+                    if _cc == '!':
+                        _ctoks.append(('UNOP', '!'))
+                        _ci += 1
+                        continue
+                    if _cc in ('(', ')', ','):
+                        _ctoks.append((_cc, _cc))
+                        _ci += 1
+                        continue
+                    _cj = _ci
+                    while _cj < _cn and not _cond_s[_cj].isspace() and _cond_s[_cj] not in ('(', ')', ',', '!', '&', '|', '=', '<', '>', '+', '-', '*', '/', "'", '"'):
+                        _cj += 1
+                    if _cj == _ci:
+                        raise ValueError('unexpected operator in custom rule condition')
+                    _ctoks.append(('IDENT', _cond_s[_ci:_cj]))
+                    _ci = _cj
+                if not _ctoks:
+                    raise ValueError('empty condition expression in custom rules')
+                if _ctoks[0][0] in ('BINOP', ',', ')') or _ctoks[-1][0] in ('BINOP', 'UNOP', ',', '('):
+                    raise ValueError('incomplete operator expression in custom rule condition')
+                _ZERO_ARG_PRED = {'ismicrovia', 'isblindburiedvia', 'isplated', 'iscoupleddiffpair'}
+                _ONE_STR_PRED = {
+                    'hasnetclass', 'hasexactnetclass', 'onlayer', 'existsonlayer',
+                    'memberoffootprint', 'memberofgroup', 'indiffpair',
+                    'insidearea', 'intersectsarea', 'enclosedbyarea',
+                }
+                # Codex P47-M5: recognized predicate identifiers MUST be followed by '('
+                for _ci_p, (_ptk, _ptv) in enumerate(_ctoks):
+                    if _ptk == 'IDENT':
+                        _p_fn = _ptv.rsplit('.', 1)[-1].lower()
+                        if _p_fn in _ZERO_ARG_PRED or _p_fn in _ONE_STR_PRED:
+                            if _ci_p + 1 >= len(_ctoks) or _ctoks[_ci_p + 1][0] != '(':
+                                raise ValueError(f'predicate {_ptv} requires call parentheses ()')
+                _paren_stack = []
+                _prev_t = None
+                _prev_v = None
+                for _tk, _tv in _ctoks:
+                    if _tk == '(':
+                        if _prev_t in ('STR', ')'):
+                            raise ValueError('missing operator before "(" in custom rule condition')
+                        # Record nested '(' inside an enclosing call's argument list (Codex P45-M2)
+                        if _paren_stack and _paren_stack[-1][0]:
+                            if not _paren_stack[-1][2]:
+                                _paren_stack[-1][2].append([])
+                            _paren_stack[-1][2][-1].append(('(', '('))
+                        if _prev_t == 'IDENT':
+                            _paren_stack.append([True, str(_prev_v or ''), []])
+                        else:
+                            _paren_stack.append([False, '', None])
+                    elif _tk == ')':
+                        if not _paren_stack or _prev_t in ('BINOP', 'UNOP', ','):
+                            raise ValueError('malformed parentheses in custom rule condition')
+                        _is_call, _call_id, _call_args = _paren_stack.pop()
+                        if _prev_t == '(' and not _is_call:
+                            raise ValueError('empty parentheses in custom rule condition')
+                        if _paren_stack and _paren_stack[-1][0]:
+                            if not _paren_stack[-1][2]:
+                                _paren_stack[-1][2].append([])
+                            _paren_stack[-1][2][-1].append((')', ')'))
+                        if _is_call:
+                            _dot_parts = _call_id.split('.')
+                            _single_dot = (len(_dot_parts) == 2 and bool(_dot_parts[0]) and bool(_dot_parts[1]))
+                            _fn_base = _dot_parts[-1].lower() if _dot_parts else ''
+                            _item_pfx = _dot_parts[0].upper() if _single_dot else ''
+                            if _fn_base in _ZERO_ARG_PRED:
+                                if not _single_dot:
+                                    raise ValueError(f'predicate {_call_id}() requires single A/B/AB target prefix')
+                                if _call_args:
+                                    raise ValueError(f'predicate {_call_id}() takes no arguments')
+                                if _fn_base == 'iscoupleddiffpair':
+                                    if _item_pfx != 'AB':
+                                        raise ValueError(f'predicate {_call_id}() requires AB')
+                                elif _item_pfx not in ('A', 'B'):
+                                    raise ValueError(f'predicate {_call_id}() requires A or B')
+                            elif _fn_base in _ONE_STR_PRED:
+                                if not _single_dot or _item_pfx not in ('A', 'B'):
+                                    raise ValueError(f'predicate {_call_id}() requires single A or B target prefix')
+                                if len(_call_args) != 1 or len(_call_args[0]) != 1 or _call_args[0][0][0] != 'STR' or not _call_args[0][0][1]:
+                                    raise ValueError(f'predicate {_call_id}() requires one non-empty string argument')
+                    elif _tk == ',':
+                        if not _paren_stack or not _paren_stack[-1][0] or _prev_t in ('(', ',', 'BINOP', 'UNOP'):
+                            raise ValueError('misplaced comma in custom rule condition')
+                        _paren_stack[-1][2].append([])
+                    else:
+                        if _tk == 'BINOP':
+                            if _prev_t in (None, 'BINOP', 'UNOP', '(', ','):
+                                if _tv not in ('+', '-'):
+                                    raise ValueError('consecutive operators in custom rule condition')
+                        elif _tk == 'UNOP':
+                            if _prev_t in ('IDENT', 'STR', ')'):
+                                raise ValueError('missing operator before "!" in custom rule condition')
+                        elif _tk in ('IDENT', 'STR'):
+                            if _prev_t in ('IDENT', 'STR', ')'):
+                                raise ValueError('adjacent operands without operator in custom rule condition')
+                        if _paren_stack and _paren_stack[-1][0]:
+                            if not _paren_stack[-1][2]:
+                                _paren_stack[-1][2].append([])
+                            _paren_stack[-1][2][-1].append((_tk, _tv))
+                    _prev_t = _tk
+                    _prev_v = _tv
+                if _paren_stack:
+                    raise ValueError('unclosed parenthesis in custom rule condition')
+
+
+def _extract_dru_referenced_netclasses(rules) -> Set[str]:
+    """Extract all netclass names referenced by supported KiCad DRU class
+    predicates (`NetClass == '...'`, `NetClass != '...'`, `hasNetclass('...')`,
+    `hasExactNetclass('...')`, case-insensitive on property/function names while
+    preserving exact case of the class-name literal) from active rules
+    (Codex P43-H3, P44-H2)."""
+    out: Set[str] = set()
+
+    def _walk_ast(node):
+        if not isinstance(node, tuple) or not node:
+            return
+        op = node[0]
+        if op == 'call' and len(node) >= 4:
+            if node[2] in ('hasnetclass', 'hasexactnetclass'):
+                _cargs = node[3]
+                if _cargs and isinstance(_cargs[0], str) and _cargs[0]:
+                    out.add(_cargs[0])
+            return
+        if op == 'cmp' and len(node) >= 4:
+            _l, _r = node[2], node[3]
+            if node[1] in ('==', '!='):
+                if (isinstance(_l, tuple) and len(_l) >= 3 and _l[0] == 'prop' and _l[2] == 'netclass'
+                        and isinstance(_r, tuple) and len(_r) >= 2 and _r[0] == 'lit' and isinstance(_r[1], str) and _r[1]):
+                    out.add(_r[1])
+                if (isinstance(_r, tuple) and len(_r) >= 3 and _r[0] == 'prop' and _r[2] == 'netclass'
+                        and isinstance(_l, tuple) and len(_l) >= 2 and _l[0] == 'lit' and isinstance(_l[1], str) and _l[1]):
+                    out.add(_l[1])
+            # Codex P45-H1: always recurse into comparison operands so nested
+            # calls like `A.hasNetclass('Ghost') != B.hasNetclass('Heavy')` are visited!
+            if isinstance(_l, tuple):
+                _walk_ast(_l)
+            if isinstance(_r, tuple):
+                _walk_ast(_r)
+            return
+        for _ch in node[1:]:
+            if isinstance(_ch, tuple):
+                _walk_ast(_ch)
+            elif isinstance(_ch, (list, set, frozenset)):
+                for _sub in _ch:
+                    if isinstance(_sub, tuple):
+                        _walk_ast(_sub)
+
+    for _rr in (rules or ()):
+        if getattr(_rr, 'severity', '') in ('ignore', 'exclusion'):
+            continue
+        _ast = getattr(_rr, 'condition', None)
+        if _ast is not None:
+            _walk_ast(_ast)
+        _area_ast = getattr(_rr, 'area_condition', None)
+        if _area_ast is not None:
+            _walk_ast(_area_ast)
+        if _ast is None and _area_ast is None:
+            _cs = getattr(_rr, 'condition_src', None) or ''
+            if not _cs:
+                continue
+            for _m in re.finditer(r"netclass\s*(?:==|!=)\s*['\"]([^'\"]+)['\"]", _cs, re.IGNORECASE):
+                out.add(_m.group(1))
+            for _m in re.finditer(r"['\"]([^'\"]+)['\"]\s*(?:==|!=)\s*[AB]\.netclass\b", _cs, re.IGNORECASE):
+                out.add(_m.group(1))
+            for _m in re.finditer(r"\b(?:hasnetclass|hasexactnetclass)\s*\(\s*['\"]([^'\"]+)['\"]\s*\)", _cs, re.IGNORECASE):
+                out.add(_m.group(1))
+    return out
+
+
+def _referenced_assigned_classes(net_names: Dict[int, str], assigns: Dict[str, List[str]], pats: List[Tuple[str, str]]) -> Set[str]:
+    """Return all non-Default netclass names assigned to any net in `net_names`."""
+    ref: Set[str] = set()
+    for _nm_r in (net_names or {}).values():
+        for _cn_r in (assigns or {}).get(_nm_r, ()):
+            if _cn_r and _cn_r != 'Default':
+                ref.add(_cn_r)
+        for _pat_r, _cn_r in (pats or ()):
+            if not _pat_r or not _cn_r or _cn_r == 'Default':
+                continue
+            try:
+                if fnmatch.fnmatchcase(_nm_r, _pat_r):
+                    ref.add(_cn_r)
+            except Exception:
+                pass
+    return ref
 
 
 def parse_dru(text: str) -> Tuple[List[Rule], List[str]]:
@@ -359,11 +624,19 @@ def parse_dru(text: str) -> Tuple[List[Rule], List[str]]:
                         if v is None:
                             rule.unsupported = (f"constraint {kind} {sub[0]} value "
                                                 f"{sub[1]!r} is not a number")
+                        elif sub[0] in spec:
+                            rule.unsupported = f"duplicate constraint {kind} bound {sub[0]!r}"
                         else:
                             spec[sub[0]] = v
                     elif not isinstance(sub, list):
                         # bare token value (zone_connection solid, etc.)
                         spec.setdefault('tokens', []).append(str(sub))
+                if rule.unsupported is None:
+                    _mn, _op, _mx = spec.get('min'), spec.get('opt'), spec.get('max')
+                    if ((_mn is not None and _op is not None and _mn > _op + 1e-9)
+                            or (_op is not None and _mx is not None and _op > _mx + 1e-9)
+                            or (_mn is not None and _mx is not None and _mn > _mx + 1e-9)):
+                        rule.unsupported = f"inconsistent constraint {kind} bounds"
         if rule.severity in ('ignore', 'exclusion'):
             rule.unsupported = f"severity {rule.severity}"
         if rule.condition_src is not None and rule.unsupported is None:
@@ -434,6 +707,11 @@ _SUPPORTED_PROPS = {'netclass', 'netname', 'net', 'type', 'layer', 'pad_type',
 _SUPPORTED_FUNCS = {'hasnetclass', 'hasexactnetclass', 'onlayer', 'existsonlayer',
                     'ismicrovia', 'isblindburiedvia', 'isplated',
                     'memberoffootprint', 'memberofgroup', 'indiffpair'}
+# Canonical selector classification shared with pairwise_clearances.py (Codex P24-H1/H3).
+LAYER_SELECTOR_PROPS = frozenset({'layer'})
+LAYER_SELECTOR_FUNCS = frozenset({'onlayer', 'existsonlayer'})
+ITEM_INSTANCE_PROPS = frozenset({'pad_type', 'via_type', 'hole_size_x', 'hole_size_y', 'hole_size', 'drill'})
+ITEM_INSTANCE_FUNCS = frozenset({'ismicrovia', 'isblindburiedvia', 'isplated', 'memberoffootprint', 'memberofgroup'})
 #: Rule-area predicates. KiCad's insideArea() is the older spelling of
 #: intersectsArea() and KiCad 10 still grades it.
 _AREA_FUNCS = {'insidearea', 'intersectsarea', 'enclosedbyarea'}
@@ -584,20 +862,24 @@ class _Parser:
                     else:
                         raise Unsupported(f"argument {av!r} to {name}()")
                 self.take('op', ')')
-                if item_u == 'AB' and lname == 'iscoupleddiffpair' and not args:
+                if lname == 'iscoupleddiffpair':
+                    if item_u != 'AB' or args:
+                        raise Unsupported(f"{item}.{name}() takes no arguments on AB")
                     return ('coupled',)
                 if self.areas and lname in _AREA_FUNCS:
-                    if len(args) != 1:
-                        raise Unsupported(f"{name}() with {len(args)} arguments")
+                    if item_u == 'AB' or len(args) != 1 or not args[0]:
+                        raise Unsupported(f"{name}() requires one non-empty area name")
                     return ('area', item_u, lname, args[0])
                 if lname in _KNOWN_UNSUPPORTED_FUNCS or lname not in _SUPPORTED_FUNCS:
                     raise Unsupported(f"predicate {name}() not modelled")
-                if lname == 'indiffpair' and (item_u == 'AB' or len(args) != 1
-                                              or not args[0]):
-                    # KiCad reports "Missing diff-pair name argument" and the
-                    # term is false; AB has no single net to test.
-                    raise Unsupported(f"{item}.{name}() needs one diff-pair "
-                                      f"name pattern on A or B")
+                if item_u == 'AB':
+                    raise Unsupported(f"{item}.{name}() invalid on AB")
+                if lname in ('ismicrovia', 'isblindburiedvia', 'isplated'):
+                    if args:
+                        raise Unsupported(f"{item}.{name}() takes no arguments")
+                else:
+                    if len(args) != 1 or not args[0]:
+                        raise Unsupported(f"{item}.{name}() requires one non-empty string argument")
                 return ('call', item_u, lname, tuple(args))
             if lname not in _SUPPORTED_PROPS:
                 raise Unsupported(f"property {name} not modelled")
@@ -1113,7 +1395,8 @@ class DesignRules:
     @classmethod
     def from_project(cls, pcb_data, board_path: Optional[str] = None, *,
                      fab_floor: Optional[dict] = None, cli: Optional[dict] = None,
-                     copper_layers: Optional[Sequence[str]] = None) -> "DesignRules":
+                     copper_layers: Optional[Sequence[str]] = None,
+                     dru_text: Optional[str] = None) -> "DesignRules":
         """Build from the sibling .kicad_pro / .kicad_dru of ``board_path`` (or
         ``pcb_data.source_path``). A board with neither still gets a table
         (empty minimums, a Default class from routing_defaults is NOT invented
@@ -1130,18 +1413,68 @@ class DesignRules:
         dr.net_names = {nid: n.name for nid, n in (getattr(pcb_data, 'nets', None) or {}).items()
                         if getattr(n, 'name', None)}
         dr.groups = _groups_by_ref(pcb_data)
-        if path:
-            dr._load_project_file(os.path.splitext(path)[0] + '.kicad_pro', path)
-            dru = os.path.splitext(path)[0] + '.kicad_dru'
-            if os.path.isfile(dru):
+        dr._dru_text = None
+        _pin_fp = None
+        if pcb_data is not None or path:
+            try:
+                from kicad_dru import (
+                    get_pinned_project_snapshot as _get_pin_dr,
+                    resolve_sibling_project_file as _res_sib_dr,
+                )
+                _pin_fp = _get_pin_dr(pcb_data, path)
+            except Exception:
+                _pin_fp = None
+        if not path and isinstance(_pin_fp, dict):
+            path = str(_pin_fp.get('dst_path_abs') or _pin_fp.get('pcb_source_abs') or _pin_fp.get('pro_path') or '')
+            if path:
+                dr.source = path
+        if path or isinstance(_pin_fp, dict):
+            from kicad_dru import resolve_sibling_project_file as _res_sib_dr
+            if isinstance(_pin_fp, dict):
+                pro_f = str(_pin_fp.get('pro_path') or '')
+                dru = str(_pin_fp.get('dru_path') or '')
+                has_dru_f = bool(_pin_fp.get('has_dru'))
+                _snap_dru_txt = _pin_fp.get('dru_text') if has_dru_f else None
+            else:
+                pro_f, _ = _res_sib_dr(path, '.kicad_pro')
+                dru, has_dru_f = _res_sib_dr(path, '.kicad_dru')
+                _snap_dru_txt = None
+            dr._load_project_file(pro_f, path, snapshot=_pin_fp)
+            if dru_text is not None:
+                dr.dru_path = dru
+                dr._dru_text = dru_text
+                dr.rules, notes = parse_dru(dru_text)
+                dr.notes.extend(notes)
+            elif _snap_dru_txt is not None:
+                dr.dru_path = dru
+                dr._dru_text = str(_snap_dru_txt)
+                dr.rules, notes = parse_dru(str(_snap_dru_txt))
+                dr.notes.extend(notes)
+            elif has_dru_f and not isinstance(_pin_fp, dict):
                 dr.dru_path = dru
                 try:
-                    text = open(dru, encoding='utf-8').read()
+                    with open(dru, encoding='utf-8') as _df_dr:
+                        text = _df_dr.read()
                 except OSError as e:
                     dr.notes.append(f"could not read {dru}: {e}")
                 else:
+                    dr._dru_text = text
                     dr.rules, notes = parse_dru(text)
                     dr.notes.extend(notes)
+        # Codex P43-H3: if local DRU rules filter on a netclass assigned to a
+        # board net whose class definition is missing, mark invalid (fail closed)!
+        if dr.rules:
+            _loc_dru_cls = _extract_dru_referenced_netclasses(dr.rules)
+            if _loc_dru_cls:
+                _loc_ref_cls = _referenced_assigned_classes(
+                    dr.net_names,
+                    getattr(dr, '_nc_assignments', None) or {},
+                    getattr(dr, '_nc_patterns', None) or (),
+                )
+                for _lrcn in _loc_ref_cls:
+                    if _lrcn not in dr.classes and _lrcn in _loc_dru_cls:
+                        dr._pro_invalid = True
+                        break
         dr._finish()
         return dr
 
@@ -1205,46 +1538,171 @@ class DesignRules:
         dr._finish()
         return dr
 
-    def _load_project_file(self, pro_path: str, pcb_path: str) -> None:
+    def _load_project_file(self, pro_path: str, pcb_path: str, *, snapshot: Optional[dict] = None) -> None:
+        import hashlib as _hl_dr
+        # Codex P40-H1: if an immutable destination project snapshot is pinned
+        # on pcb_data for this invocation, consume it directly (zero re-read!).
+        _pro_abs_want = os.path.abspath(pro_path) if pro_path else ''
+        _pcb_abs_want = os.path.abspath(pcb_path) if pcb_path else ''
+        if isinstance(snapshot, dict) and (
+            (_pcb_abs_want and snapshot.get('dst_path_abs') == _pcb_abs_want)
+            or (_pro_abs_want and snapshot.get('pro_path') == _pro_abs_want)
+        ):
+            self._pro_path = str(snapshot.get('pro_path') or '')
+            self._pro_digest = snapshot.get('pro_digest') or b''
+            self._board_pro_path = self._pro_path
+            self._board_pro_digest = self._pro_digest
+            self._pro_source_path = _pcb_abs_want
+            self._pro_invalid = bool(snapshot.get('invalid', False))
+            self.classes = {k: dict(v) for k, v in (snapshot.get('classes') or {}).items()}
+            if snapshot.get('pro_loaded'):
+                self.board_min = dict(snapshot.get('board_min') or {})
+            else:
+                self.board_min.update(snapshot.get('board_min') or {})
+            self._nc_assignments = {k: list(v) for k, v in (snapshot.get('assignments') or {}).items()}
+            self._nc_patterns = list(snapshot.get('patterns') or ())
+            self._pro_loaded = bool(snapshot.get('pro_loaded', False) or self._nc_assignments or self._nc_patterns)
+            for nid, mset in (snapshot.get('memberships') or {}).items():
+                if mset:
+                    self.memberships[int(nid)] = frozenset(mset)
+            return
         proj = None
+        _pro_abs = ''
+        _pro_digest = b''
         if os.path.isfile(pro_path):
             try:
-                with open(pro_path, encoding='utf-8') as f:
-                    proj = json.load(f)
-            except (OSError, json.JSONDecodeError) as e:
+                with open(pro_path, 'rb') as f:
+                    _raw_pro = f.read()
+                _pro_digest = _hl_dr.sha256(_raw_pro).digest()
+                proj = json.loads(_raw_pro.decode('utf-8'))
+                _pro_abs = os.path.abspath(pro_path)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
                 self.notes.append(f"could not read {pro_path}: {e}")
+        import math as _m_lpf
+        self._pro_path = _pro_abs
+        self._pro_digest = _pro_digest
+        self._board_pro_path = _pro_abs
+        self._board_pro_digest = _pro_digest
+        self._pro_source_path = os.path.abspath(pcb_path) if pcb_path else ''
+        self._pro_invalid = False
         assignments: Dict[str, List[str]] = {}
         patterns: List[Tuple[str, str]] = []
         if proj is not None:
-            ns = proj.get('net_settings', {}) or {}
-            for c in ns.get('classes', []) or []:
-                name = c.get('name', 'Default')
-                d = {}
-                for k in ('clearance', 'track_width', 'via_diameter', 'via_drill',
-                          'diff_pair_gap', 'diff_pair_width', 'diff_pair_via_gap',
-                          'microvia_diameter', 'microvia_drill'):
-                    if isinstance(c.get(k), (int, float)):
-                        d[k] = float(c[k])
-                d['priority'] = int(c.get('priority', _DEFAULT_PRIORITY
-                                          if name == 'Default' else 0))
-                self.classes[name] = d
-            na = ns.get('netclass_assignments') or {}
-            if isinstance(na, dict):
-                for net, cl in na.items():
-                    if isinstance(cl, list):
-                        assignments[net] = [c for c in cl if c]
-                    elif cl:
-                        assignments[net] = [cl]
-            for pe in ns.get('netclass_patterns') or []:
-                try:
-                    if pe.get('netclass'):
-                        patterns.append((pe.get('pattern', ''), pe['netclass']))
-                except (AttributeError, TypeError):
-                    continue
-            rules = ((proj.get('board', {}) or {}).get('design_settings', {}) or {}).get('rules', {}) or {}
-            for k, v in rules.items():
-                if k.startswith('min_') and isinstance(v, (int, float)) and v > 0:
-                    self.board_min[k] = float(v)
+            if not isinstance(proj, dict):
+                self._pro_invalid = True
+            else:
+                ns_raw = proj.get('net_settings')
+                if ns_raw is not None and not isinstance(ns_raw, dict):
+                    self._pro_invalid = True
+                ns = ns_raw if isinstance(ns_raw, dict) else {}
+                raw_cls = ns.get('classes')
+                if raw_cls is not None and not isinstance(raw_cls, list):
+                    self._pro_invalid = True
+                for c in (raw_cls if isinstance(raw_cls, list) else ()):
+                    if not isinstance(c, dict):
+                        self._pro_invalid = True
+                        continue
+                    name = c.get('name', 'Default')
+                    if not isinstance(name, str) or not name:
+                        self._pro_invalid = True
+                        continue
+                    d = {}
+                    for k in ('clearance', 'track_width', 'via_diameter', 'via_drill',
+                              'diff_pair_gap', 'diff_pair_width', 'diff_pair_via_gap',
+                              'microvia_diameter', 'microvia_drill'):
+                        if k not in c or c.get(k) is None:
+                            continue
+                        _v_k = c.get(k)
+                        if isinstance(_v_k, bool) or not isinstance(_v_k, (int, float)):
+                            self._pro_invalid = True
+                            continue
+                        try:
+                            _fv_k = float(_v_k)
+                        except (TypeError, ValueError, OverflowError):
+                            self._pro_invalid = True
+                            continue
+                        if not _m_lpf.isfinite(_fv_k) or _fv_k < 0.0:
+                            self._pro_invalid = True
+                            continue
+                        d[k] = _fv_k
+                    from kicad_dru import parse_class_priority as _dr_parse_prio
+                    _pr_v, _pr_bad = _dr_parse_prio(
+                        c.get('priority', _DEFAULT_PRIORITY if name == 'Default' else 0),
+                        _DEFAULT_PRIORITY if name == 'Default' else 0,
+                    )
+                    if _pr_bad or _pr_v is None:
+                        self._pro_invalid = True
+                        d['priority'] = _DEFAULT_PRIORITY if name == 'Default' else 0
+                    else:
+                        d['priority'] = _pr_v
+                    self.classes[name] = d
+                na = ns.get('netclass_assignments')
+                if na is not None and not isinstance(na, dict):
+                    self._pro_invalid = True
+                elif isinstance(na, dict):
+                    for net, cl in na.items():
+                        if not isinstance(net, str):
+                            self._pro_invalid = True
+                            continue
+                        if isinstance(cl, list):
+                            if any(x is not None and not isinstance(x, str) for x in cl):
+                                self._pro_invalid = True
+                            assignments[net] = [x for x in cl if isinstance(x, str) and x]
+                        elif isinstance(cl, str) and cl:
+                            assignments[net] = [cl]
+                        elif cl is not None and cl != '':
+                            self._pro_invalid = True
+                raw_pats = ns.get('netclass_patterns')
+                if raw_pats is not None and not isinstance(raw_pats, list):
+                    self._pro_invalid = True
+                for pe in (raw_pats if isinstance(raw_pats, list) else ()):
+                    if not isinstance(pe, dict):
+                        self._pro_invalid = True
+                        continue
+                    try:
+                        _pnc = pe.get('netclass')
+                        if _pnc:
+                            if not isinstance(_pnc, str):
+                                self._pro_invalid = True
+                                continue
+                            _ppat = pe.get('pattern', '')
+                            if not isinstance(_ppat, str):
+                                self._pro_invalid = True
+                                continue
+                            patterns.append((_ppat, _pnc))
+                    except (AttributeError, TypeError):
+                        self._pro_invalid = True
+                        continue
+                _b_raw = proj.get('board')
+                if _b_raw is not None and not isinstance(_b_raw, dict):
+                    self._pro_invalid = True
+                _ds_raw = _b_raw.get('design_settings') if isinstance(_b_raw, dict) else None
+                if _ds_raw is not None and not isinstance(_ds_raw, dict):
+                    self._pro_invalid = True
+                _r_raw = _ds_raw.get('rules') if isinstance(_ds_raw, dict) else None
+                if _r_raw is not None and not isinstance(_r_raw, dict):
+                    self._pro_invalid = True
+                rules = _r_raw if isinstance(_r_raw, dict) else {}
+                for k, v in rules.items():
+                    if not isinstance(k, str):
+                        self._pro_invalid = True
+                        continue
+                    if k.startswith('min_'):
+                        if v is None:
+                            continue
+                        if isinstance(v, bool) or not isinstance(v, (int, float)):
+                            self._pro_invalid = True
+                            continue
+                        try:
+                            _fvk = float(v)
+                        except (TypeError, ValueError, OverflowError):
+                            self._pro_invalid = True
+                            continue
+                        if not _m_lpf.isfinite(_fvk) or _fvk < 0:
+                            self._pro_invalid = True
+                            continue
+                        if _fvk > 0:
+                            self.board_min[k] = _fvk
         if not self.classes:
             # KiCad 6/7: (net_class ...) blocks in the board file.
             try:
@@ -1258,6 +1716,11 @@ class DesignRules:
                     assignments[net] = [cl]
             except Exception:                                  # noqa: BLE001
                 pass
+        # Codex P35-H2: preserve raw project assignments & patterns so
+        # `rebind_for_board()` can accurately classify destination-only nets!
+        self._nc_assignments = {k: list(v) for k, v in assignments.items()}
+        self._nc_patterns = list(patterns)
+        self._pro_loaded = bool(proj is not None or bool(assignments) or bool(patterns))
         # memberships: explicit assignment UNION every matching pattern (KiCad
         # merges), the same rule list_nets.net_class_memberships applies.
         _lit_pat_map: Dict[str, List[str]] = {}
@@ -1291,6 +1754,473 @@ class DesignRules:
         self._cache.clear()
         self._rules_by_kind_cache = None
         self._effective.clear()
+
+    def rebind_for_board(self, pcb_data, *, dst_path: Optional[str] = None) -> Tuple[Optional["DesignRules"], Dict[int, int]]:
+        """Return `(rebound_rules, src_to_dst_net_id_map)` for `pcb_data` using
+        stable net names, WITHOUT mutating `self` (Codex P34-H1, P35-H2).
+        - Validates duplicate named nets independently on BOTH source and destination.
+        - Resolves destination-only net memberships from destination `.kicad_pro`
+          (when present) and preserved source `_nc_assignments` / `_nc_patterns`.
+        - Fails closed (`(None, {})`) when duplicate net names exist or when
+          authoritative membership for a destination-only net cannot be determined."""
+        if pcb_data is None:
+            return self, {sid: sid for sid in (self.net_names or {})}
+        dst_names: Dict[int, str] = {}
+        dst_by_name: Dict[str, List[int]] = {}
+        for nid, net in (getattr(pcb_data, 'nets', None) or {}).items():
+            nm = getattr(net, 'name', None)
+            if nm:
+                dst_names[int(nid)] = str(nm)
+                dst_by_name.setdefault(str(nm), []).append(int(nid))
+        src_names: Dict[int, str] = {int(k): str(v) for k, v in (self.net_names or {}).items() if v}
+        src_by_name: Dict[str, List[int]] = {}
+        for sid, nm in src_names.items():
+            src_by_name.setdefault(nm, []).append(sid)
+
+        # Codex P35-H2: reject duplicate named nets independently on BOTH boards!
+        if any(len(sids) > 1 for sids in src_by_name.values()):
+            return None, {}
+        if any(len(dids) > 1 for dids in dst_by_name.values()):
+            return None, {}
+
+        src_to_dst: Dict[int, int] = {}
+        for nm, sids in src_by_name.items():
+            dids = dst_by_name.get(nm)
+            if dids:
+                src_to_dst[sids[0]] = dids[0]
+
+        import hashlib as _hl_rb
+        dst_groups = _groups_by_ref(pcb_data)
+        dst_cu = list(
+            getattr(getattr(pcb_data, 'board_info', None), 'copper_layers', None)
+            or self.copper_layers or ()
+        )
+        # Codex P36-H3: resolve destination sibling .kicad_pro identity BEFORE
+        # any early return so unchanged net IDs/names never bypass updated
+        # destination netclasses or project membership tables!
+        _dp = dst_path or getattr(pcb_data, 'source_path', '') or ''
+        _dp_abs = os.path.abspath(_dp) if _dp else ''
+        _dpro_abs = ''
+        _dpro_digest = b''
+        _dproj = None
+        from kicad_dru import get_pinned_project_snapshot as _dr_get_pin
+        _rb_pin = _dr_get_pin(pcb_data, _dp)
+        _use_rb_pin = isinstance(_rb_pin, dict) and (
+            (_dp_abs and _rb_pin.get('dst_path_abs') == _dp_abs)
+            or (_rb_pin.get('pro_path') and _dp and os.path.abspath(os.path.splitext(_dp)[0] + '.kicad_pro') == _rb_pin.get('pro_path'))
+        )
+        if _use_rb_pin:
+            if _rb_pin.get('invalid'):
+                return None, {}
+            _dpro_abs = str(_rb_pin.get('pro_path') or '')
+            _dpro_digest = _rb_pin.get('pro_digest') or b''
+        elif _dp:
+            try:
+                from kicad_dru import resolve_sibling_project_file as _rsf_rb
+                _dpro, _has_dpro = _rsf_rb(_dp, '.kicad_pro')
+                if _has_dpro and os.path.isfile(_dpro):
+                    _dpro_abs = os.path.abspath(_dpro)
+                    with open(_dpro, 'rb') as _f_dp:
+                        _raw_dp = _f_dp.read()
+                    _dpro_digest = _hl_rb.sha256(_raw_dp).digest()
+                    _dproj = json.loads(_raw_dp.decode('utf-8'))
+            except Exception:
+                return None, {}
+
+        _self_bpro_path = str(getattr(self, '_board_pro_path', getattr(self, '_pro_path', '')) or '')
+        _self_bpro_dig = getattr(self, '_board_pro_digest', getattr(self, '_pro_digest', b''))
+        _same_board_pro = (
+            (not _dpro_abs)
+            or (
+                _dpro_abs == _self_bpro_path
+                and bool(_dpro_digest)
+                and _dpro_digest == _self_bpro_dig
+            )
+        )
+        # Codex P43-H2, P44-H3 & P45-H2: whenever destination `.kicad_pro` lacks
+        # its own class definitions (absent, `{}`, board-only, assignment-only,
+        # OR pattern-only!), destination resolution depends on legacy KiCad 6/7
+        # `(net_class ...)` blocks inside the destination `.kicad_pcb`, so include
+        # legacy state in the `_same_pro` fast-path decision and merge legacy
+        # definitions with project assignments/patterns on standalone rebind!
+        _dst_leg_cls = None
+        _dst_leg_assign = None
+        _dst_leg_mems = None
+        _dst_pro_has_classes = False
+        if _use_rb_pin:
+            _dst_pro_has_classes = (
+                bool(_rb_pin.get('has_pro_net_settings'))
+                and bool(_rb_pin.get('classes'))
+                and not bool(_rb_pin.get('used_legacy_nc'))
+            )
+            if not _dst_pro_has_classes:
+                if _rb_pin.get('used_legacy_nc') or _rb_pin.get('classes') or _rb_pin.get('assignments') or _rb_pin.get('memberships'):
+                    _dst_leg_cls = _rb_pin.get('classes') or {}
+                    _dst_leg_assign = _rb_pin.get('assignments') or {}
+                    _dst_leg_mems = _rb_pin.get('memberships') or {}
+        else:
+            if isinstance(_dproj, dict):
+                _dns_chk = _dproj.get('net_settings')
+                if isinstance(_dns_chk, dict):
+                    _dst_pro_has_classes = bool(_dns_chk.get('classes'))
+            if not _dst_pro_has_classes and _dp:
+                try:
+                    from kicad_dru import _read_legacy_board_netclasses_strict as _rlb_rb
+                    _lc_u, _la_u, _linv_u = _rlb_rb(_dp)
+                    if _linv_u:
+                        return None, {}
+                    if _lc_u or _la_u:
+                        _dst_leg_cls = _lc_u
+                        _dst_leg_assign = _la_u
+                except Exception:
+                    return None, {}
+        _same_legacy = True
+        if not _dst_pro_has_classes:
+            if _use_rb_pin:
+                if _dst_leg_cls is not None or _dst_leg_assign is not None:
+                    _same_legacy = (
+                        dict(self.classes or {}) == dict(_dst_leg_cls or {})
+                        and dict(getattr(self, '_nc_assignments', None) or {}) == dict(_dst_leg_assign or {})
+                        and (_dst_leg_mems is None or dict(self.memberships or {}) == dict(_dst_leg_mems or {}))
+                    )
+                elif getattr(self, '_used_legacy_nc', False):
+                    _same_legacy = False
+            else:
+                if _dst_leg_cls is not None or _dst_leg_assign is not None:
+                    _prev_leg_sig = getattr(self, '_legacy_nc_sig', None)
+                    _cur_leg_sig = (dict(_dst_leg_cls or {}), {k: list(v) for k, v in (_dst_leg_assign or {}).items()})
+                    _same_legacy = (
+                        _prev_leg_sig is not None
+                        and _prev_leg_sig == _cur_leg_sig
+                        and dict(self.classes or {}) == dict(_dst_leg_cls or {})
+                    )
+                elif getattr(self, '_used_legacy_nc', False):
+                    _same_legacy = False
+        _same_pro = _same_board_pro and _same_legacy and (
+            (not _dpro_abs)
+            or (
+                bool(getattr(self, '_pro_loaded', False))
+                and _dpro_abs == str(getattr(self, '_pro_path', '') or '')
+                and bool(_dpro_digest)
+                and _dpro_digest == getattr(self, '_pro_digest', b'')
+            )
+        )
+        if (src_names == dst_names and self.groups == dst_groups
+                and list(self.copper_layers or ()) == dst_cu
+                and _same_pro):
+            if getattr(self, '_pro_invalid', False):
+                return None, {}
+            return self, {sid: sid for sid in src_names}
+
+        # Codex P46-H1: preserve original authoritative forwarded netclass state
+        # separately from any destination-derived legacy `(net_class ...)` state so
+        # removing legacy netclasses from a destination reconstructs memberships
+        # from the original authoritative source instead of retaining stale legacy!
+        _self_used_leg = bool(getattr(self, '_used_legacy_nc', False))
+        _orig_fwd = getattr(self, '_orig_fwd_nc', None)
+        if _self_used_leg:
+            if _orig_fwd is not None:
+                _base_cls, _base_assign, _base_pats, _base_pro_loaded, _base_pro_path, _base_pro_dig, _base_name_to_cls = _orig_fwd
+            else:
+                _base_cls = {'Default': dict(_DEFAULT_CLASS)}
+                _base_assign = {}
+                _base_pats = []
+                _base_pro_loaded = False
+                _base_pro_path = ''
+                _base_pro_dig = b''
+                _base_name_to_cls = {}
+        else:
+            _base_cls = {k: dict(v) for k, v in (self.classes or {}).items()}
+            _base_assign = {k: list(v) for k, v in (getattr(self, '_nc_assignments', None) or {}).items()}
+            _base_pats = list(getattr(self, '_nc_patterns', None) or ())
+            _base_pro_loaded = bool(getattr(self, '_pro_loaded', False))
+            _base_pro_path = str(getattr(self, '_pro_path', '') or '')
+            _base_pro_dig = getattr(self, '_pro_digest', b'')
+            _base_name_to_cls = {}
+            for _bsid, _bcs in (self.memberships or {}).items():
+                _bnm = src_names.get(int(_bsid))
+                if _bnm and _bnm not in _base_name_to_cls:
+                    _base_name_to_cls[_bnm] = frozenset(_bcs)
+            _orig_fwd = (_base_cls, _base_assign, _base_pats, _base_pro_loaded, _base_pro_path, _base_pro_dig, _base_name_to_cls)
+
+        dr = DesignRules(
+            board_min=dict(self.board_min or {}),
+            classes={k: dict(v) for k, v in _base_cls.items()},
+            memberships={},
+            net_names=dict(dst_names),
+            rules=list(self.rules or ()),
+            copper_layers=dst_cu,
+            fab_floor=dict(self.fab_floor or {}),
+            cli=dict(self.cli or {}),
+            groups=dict(dst_groups),
+            source=self.source,
+            dru_path=self.dru_path,
+            notes=list(self.notes or ()),
+        )
+        dr._orig_fwd_nc = _orig_fwd
+        dr._dru_text = getattr(self, '_dru_text', None)
+        dr._pro_source_path = (
+            os.path.abspath(_dp) if _dp else str(getattr(self, '_pro_source_path', '') or '')
+        )
+        _src_assign = {k: list(v) for k, v in _base_assign.items()}
+        _src_pats = list(_base_pats)
+        _src_pro_loaded = bool(_base_pro_loaded)
+
+        _dst_assign: Dict[str, List[str]] = {}
+        _dst_pats: List[Tuple[str, str]] = []
+        _dst_has_net_settings = False
+        if _use_rb_pin:
+            _dst_has_net_settings = bool(_rb_pin.get('has_pro_net_settings') or _rb_pin.get('has_authoritative_nc'))
+            if _rb_pin.get('pro_loaded'):
+                # Codex P41-H2: destination project's board_min is authoritative!
+                dr.board_min = dict(_rb_pin.get('board_min') or {})
+                dr._pro_path = str(_rb_pin.get('pro_path') or _dpro_abs)
+                dr._pro_digest = _rb_pin.get('pro_digest') or _dpro_digest
+            if _rb_pin.get('classes'):
+                dr.classes = {k: dict(v) for k, v in (_rb_pin.get('classes') or {}).items()}
+            _dst_assign = {k: list(v) for k, v in (_rb_pin.get('assignments') or {}).items()}
+            _dst_pats = list(_rb_pin.get('patterns') or ())
+        elif _dproj is not None:
+            if not isinstance(_dproj, dict):
+                return None, {}
+            # Codex P41-H2 & P41-M4: strictly validate & rebind destination board_min
+            _db_raw = _dproj.get('board')
+            if _db_raw is not None and not isinstance(_db_raw, dict):
+                return None, {}
+            _dds_raw = _db_raw.get('design_settings') if isinstance(_db_raw, dict) else None
+            if _dds_raw is not None and not isinstance(_dds_raw, dict):
+                return None, {}
+            _drules_raw = _dds_raw.get('rules') if isinstance(_dds_raw, dict) else None
+            if _drules_raw is not None and not isinstance(_drules_raw, dict):
+                return None, {}
+            import math as _m_drb
+            _new_bmin: Dict[str, float] = {}
+            for _brk, _brv in (_drules_raw.items() if isinstance(_drules_raw, dict) else ()):
+                if not isinstance(_brk, str):
+                    return None, {}
+                if _brk.startswith('min_'):
+                    if _brv is None:
+                        continue
+                    if isinstance(_brv, bool) or not isinstance(_brv, (int, float)):
+                        return None, {}
+                    try:
+                        _fbrv = float(_brv)
+                    except (TypeError, ValueError, OverflowError):
+                        return None, {}
+                    if not _m_drb.isfinite(_fbrv) or _fbrv < 0.0:
+                        return None, {}
+                    if _fbrv > 0.0:
+                        _new_bmin[_brk] = _fbrv
+            dr.board_min = _new_bmin
+            dr._pro_path = _dpro_abs
+            dr._pro_digest = _dpro_digest
+            _dns_raw = _dproj.get('net_settings')
+            if _dns_raw is not None and not isinstance(_dns_raw, dict):
+                return None, {}
+            _dns = _dns_raw if isinstance(_dns_raw, dict) else {}
+            _raw_classes = _dns.get('classes')
+            _raw_assign = _dns.get('netclass_assignments')
+            _raw_pats = _dns.get('netclass_patterns')
+            # Codex P37-M3: validate net_settings records strictly; fail closed
+            # with structured (None, {}) instead of raising AttributeError/TypeError.
+            if _raw_classes is not None and not isinstance(_raw_classes, list):
+                return None, {}
+            if _raw_assign is not None and not isinstance(_raw_assign, dict):
+                return None, {}
+            if _raw_pats is not None and not isinstance(_raw_pats, list):
+                return None, {}
+            _dst_has_net_settings = bool(_raw_classes or _raw_assign or _raw_pats)
+            if _raw_classes is not None:
+                # Codex P37-M2: rebuild authoritative destination classes from
+                # scratch (matching _load_project_file) so properties removed on
+                # destination never stay stale from the source board!
+                _fresh_classes: Dict[str, Dict[str, float]] = {}
+                for _dc in _raw_classes:
+                    if not isinstance(_dc, dict):
+                        return None, {}
+                    _dcn = _dc.get('name', 'Default')
+                    if not isinstance(_dcn, str) or not _dcn:
+                        return None, {}
+                    _dd = {}
+                    import math as _m_drn
+                    for _dk in ('clearance', 'track_width', 'via_diameter', 'via_drill',
+                                'diff_pair_gap', 'diff_pair_width', 'diff_pair_via_gap',
+                                'microvia_diameter', 'microvia_drill'):
+                        if _dk not in _dc or _dc.get(_dk) is None:
+                            continue
+                        _dv = _dc.get(_dk)
+                        if isinstance(_dv, bool) or not isinstance(_dv, (int, float)):
+                            return None, {}
+                        try:
+                            _fdv = float(_dv)
+                        except (TypeError, ValueError, OverflowError):
+                            return None, {}
+                        if not _m_drn.isfinite(_fdv) or _fdv < 0.0:
+                            return None, {}
+                        _dd[_dk] = _fdv
+                    from kicad_dru import parse_class_priority as _rb_parse_prio
+                    _prio_v, _prio_bad = _rb_parse_prio(
+                        _dc.get('priority', _DEFAULT_PRIORITY if _dcn == 'Default' else 0),
+                        _DEFAULT_PRIORITY if _dcn == 'Default' else 0,
+                    )
+                    if _prio_bad or _prio_v is None:
+                        return None, {}
+                    _dd['priority'] = _prio_v
+                    _fresh_classes[_dcn] = _dd
+                if _fresh_classes:
+                    dr.classes = _fresh_classes
+            if isinstance(_raw_assign, dict):
+                for _nn, _cl in _raw_assign.items():
+                    if not isinstance(_nn, str):
+                        return None, {}
+                    if isinstance(_cl, list):
+                        if any(c is not None and not isinstance(c, str) for c in _cl):
+                            return None, {}
+                        _dst_assign[_nn] = [c for c in _cl if c]
+                    elif isinstance(_cl, str) and _cl:
+                        _dst_assign[_nn] = [_cl]
+                    elif _cl is not None and _cl != '':
+                        return None, {}
+            if isinstance(_raw_pats, list):
+                for _dpe in _raw_pats:
+                    if not isinstance(_dpe, dict):
+                        return None, {}
+                    _dnc = _dpe.get('netclass')
+                    if _dnc:
+                        if not isinstance(_dnc, str):
+                            return None, {}
+                        _dpat = _dpe.get('pattern', '')
+                        if not isinstance(_dpat, str):
+                            return None, {}
+                        _dst_pats.append((_dpat, _dnc))
+
+        _dr_used_legacy = bool(_use_rb_pin and _rb_pin.get('used_legacy_nc'))
+        if (not _use_rb_pin and not _dst_pro_has_classes
+                and (_dst_leg_cls or _dst_leg_assign)):
+            _dst_has_net_settings = True
+            _dr_used_legacy = True
+            if _dst_leg_cls:
+                dr.classes = {k: dict(v) for k, v in _dst_leg_cls.items()}
+            for _lnm_u, _lcls_u in (_dst_leg_assign or {}).items():
+                _cur_u = _dst_assign.setdefault(_lnm_u, [])
+                for _lc_u2 in _lcls_u:
+                    if _lc_u2 not in _cur_u:
+                        _cur_u.append(_lc_u2)
+            dr._legacy_nc_sig = (
+                dict(_dst_leg_cls or {}),
+                {k: list(v) for k, v in (_dst_leg_assign or {}).items()},
+            )
+        elif _dr_used_legacy:
+            dr._legacy_nc_sig = (
+                dict(_dst_leg_cls or {}),
+                {k: list(v) for k, v in (_dst_leg_assign or {}).items()},
+            )
+        dr._used_legacy_nc = _dr_used_legacy
+
+        if _dst_has_net_settings:
+            _use_assign = {k: list(v) for k, v in _dst_assign.items()}
+            _use_pats = list(_dst_pats)
+            dr._nc_assignments = {k: list(v) for k, v in _use_assign.items()}
+            dr._nc_patterns = list(_use_pats)
+            dr._pro_loaded = True
+            dr._pro_path = _dpro_abs
+            dr._pro_digest = _dpro_digest
+            # Codex P42-H2: if destination defined partial classes (e.g. Default only)
+            # while assigning destination nets to a class defined in the authoritative
+            # forwarded rules (`self.classes`), preserve those referenced class
+            # definitions so class-filtered DRU rules stay active! If a referenced
+            # class is undefined in BOTH destination and source AND filtered by an
+            # active DRU rule, fail closed.
+            _dst_ref_cls = _referenced_assigned_classes(dst_names, _use_assign, _use_pats)
+            _dru_ref_cls = _extract_dru_referenced_netclasses(dr.rules)
+            for _rcn in _dst_ref_cls:
+                if _rcn not in dr.classes:
+                    if _rcn in _base_cls:
+                        dr.classes[_rcn] = dict(_base_cls[_rcn])
+                    elif _rcn in _dru_ref_cls:
+                        return None, {}
+        else:
+            _use_assign = {k: list(v) for k, v in _src_assign.items()}
+            _use_pats = list(_src_pats)
+            dr._nc_assignments = {k: list(v) for k, v in _use_assign.items()}
+            dr._nc_patterns = list(_use_pats)
+            if getattr(self, '_pro_invalid', False):
+                return None, {}
+            dr._pro_loaded = _src_pro_loaded
+            dr._pro_path = _base_pro_path
+            dr._pro_digest = _base_pro_dig
+
+        # Codex P42-H1: preserve board-settings project provenance independently
+        # of net_settings provenance so board-only project round trips (A->B->A)
+        # never mis-hit the same-project fast path!
+        _dst_pro_loaded_any = bool(
+            (_use_rb_pin and _rb_pin.get('pro_loaded')) or (_dproj is not None)
+        )
+        if _dst_pro_loaded_any:
+            dr._board_pro_path = _dpro_abs
+            dr._board_pro_digest = _dpro_digest
+        else:
+            dr._board_pro_path = str(getattr(self, '_board_pro_path', getattr(self, '_pro_path', '')) or '')
+            dr._board_pro_digest = getattr(self, '_board_pro_digest', getattr(self, '_pro_digest', b''))
+
+        _lit_map: Dict[str, List[str]] = {}
+        _glob_list = []
+        for _pat, _cn in _use_pats:
+            if not _pat:
+                continue
+            if '*' in _pat or '?' in _pat or '[' in _pat:
+                try:
+                    _glob_list.append((re.compile(fnmatch.translate(_pat)).match, _cn))
+                except Exception:
+                    pass
+            else:
+                _lit_map.setdefault(_pat, []).append(_cn)
+
+        # Codex P47-H1: populate fallback name->classes from `_base_name_to_cls`
+        # (authoritative forwarded memberships) rather than destination-legacy `self.memberships`!
+        src_name_to_cls: Dict[str, FrozenSet[str]] = dict(_base_name_to_cls)
+
+        _has_non_default_cls = any(c != 'Default' for c in (dr.classes or ()))
+        for did, nm in dst_names.items():
+            if _dst_has_net_settings:
+                _ms = set()
+                for _c in _use_assign.get(nm, ()):
+                    if _c in dr.classes or _c == 'Default':
+                        _ms.add(_c)
+                for _c in _lit_map.get(nm, ()):
+                    if _c in dr.classes or _c == 'Default':
+                        _ms.add(_c)
+                for _gm, _c in _glob_list:
+                    if _gm(nm) and (_c in dr.classes or _c == 'Default'):
+                        _ms.add(_c)
+                if not _ms:
+                    _ms.add('Default')
+                dr.memberships[did] = frozenset(_ms)
+            elif nm in src_name_to_cls:
+                _ms = {c for c in src_name_to_cls[nm] if c in dr.classes or c == 'Default'}
+                if not _ms:
+                    _ms.add('Default')
+                dr.memberships[did] = frozenset(_ms)
+            else:
+                # Destination-only net!
+                if _has_non_default_cls and not dr._pro_loaded:
+                    # Authoritative class membership for unseen destination net cannot be established
+                    return None, {}
+                _ms = set()
+                for _c in _use_assign.get(nm, ()):
+                    if _c in dr.classes or _c == 'Default':
+                        _ms.add(_c)
+                for _c in _lit_map.get(nm, ()):
+                    if _c in dr.classes or _c == 'Default':
+                        _ms.add(_c)
+                for _gm, _c in _glob_list:
+                    if _gm(nm) and (_c in dr.classes or _c == 'Default'):
+                        _ms.add(_c)
+                if not _ms:
+                    _ms.add('Default')
+                dr.memberships[did] = frozenset(_ms)
+        dr._finish()
+        return dr, src_to_dst
 
     # ---------------- net-class aggregate ----------------
 
@@ -1335,12 +2265,25 @@ class DesignRules:
         _dh = float(getattr(pad, 'drill_h', 0.0) or 0.0)
         _hsx = _dw if _dw > 0.0 else _d
         _hsy = _dh if _dh > 0.0 else _d
+        _raw_plyrs = getattr(pad, 'layers', None) or ()
+        _p_lyrs_set = set()
+        for _pl in _raw_plyrs:
+            _pls = str(_pl)
+            if _pls == '*.Cu' and self.copper_layers:
+                _p_lyrs_set.update(self.copper_layers)
+            elif _pls == 'F&B.Cu' and self.copper_layers:
+                for _cl in ('F.Cu', 'B.Cu'):
+                    if _cl in self.copper_layers:
+                        _p_lyrs_set.add(_cl)
+            elif _pls.endswith('.Cu') and '*' not in _pls:
+                _p_lyrs_set.add(_pls)
+        _p_lyrs = frozenset(_p_lyrs_set)
         return RuleItem(
             type='pad', net_id=int(getattr(pad, 'net_id', 0) or 0),
             net_name=getattr(pad, 'net_name', '') or self.net_names.get(getattr(pad, 'net_id', 0), ''),
             netclasses=self.memberships.get(getattr(pad, 'net_id', 0), frozenset()),
             effective_class=self.effective_class(getattr(pad, 'net_id', 0)),
-            layers=frozenset(l for l in (getattr(pad, 'layers', None) or []) if str(l).endswith('.Cu')),
+            layers=_p_lyrs,
             footprint_ref=ref, pad_type=getattr(pad, 'pad_type', None),
             groups=self.groups.get(ref, frozenset()),
             xy=(getattr(pad, 'global_x', None), getattr(pad, 'global_y', None))
@@ -1349,6 +2292,47 @@ class DesignRules:
             plated=(getattr(pad, 'pad_type', '') != 'np_thru_hole'),
             hole_size_x=_hsx,
             hole_size_y=_hsy)
+
+    def item_for_via(self, via, copper_layers=None) -> RuleItem:
+        nid = int(getattr(via, 'net_id', 0) or 0)
+        v_lyrs = getattr(via, 'layers', None) or ()
+        cu = list(copper_layers or self.copper_layers or ())
+        if not v_lyrs or any(str(l) == '*.Cu' for l in v_lyrs):
+            lyrs = frozenset(cu)
+        elif len(v_lyrs) == 2 and cu and v_lyrs[0] in cu and v_lyrs[1] in cu:
+            i0, i1 = cu.index(v_lyrs[0]), cu.index(v_lyrs[1])
+            lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+            lyrs = frozenset(cu[lo:hi + 1])
+        else:
+            lyrs = frozenset(l for l in v_lyrs if str(l).endswith('.Cu'))
+        vtype = str(getattr(via, 'via_type', 'through') or 'through').lower()
+        if vtype in ('blind', 'buried'):
+            vtype = 'blind_buried'
+        d = float(getattr(via, 'drill', 0.0) or 0.0)
+        return RuleItem(
+            type='via', net_id=nid,
+            net_name=self.net_names.get(nid, ''),
+            netclasses=self.memberships.get(nid, frozenset()),
+            effective_class=self.effective_class(nid),
+            layers=lyrs,
+            via_type=vtype,
+            xy=(getattr(via, 'x', None), getattr(via, 'y', None))
+            if getattr(via, 'x', None) is not None else None,
+            plated=True,
+            hole_size_x=d,
+            hole_size_y=d,
+        )
+
+    def item_for_segment(self, seg) -> RuleItem:
+        nid = int(getattr(seg, 'net_id', 0) or 0)
+        lyr = getattr(seg, 'layer', None)
+        return RuleItem(
+            type='track', net_id=nid,
+            net_name=self.net_names.get(nid, ''),
+            netclasses=self.memberships.get(nid, frozenset()),
+            effective_class=self.effective_class(nid),
+            layers=frozenset({lyr}) if lyr else frozenset(),
+        )
 
     def has_custom_hole_clearance_rules(self) -> bool:
         cached = getattr(self, '_has_custom_hc_rules', None)
@@ -1414,10 +2398,12 @@ class DesignRules:
                 return self._fab(kind, Constraint(kind, min=v, source=src, kicad_min=v))
 
         # 2a. board minimum -- the first rule in KiCad's vector.
+        min_source = 'none'
         bkey = BOARD_MIN_KEYS.get(kind)
         if bkey and self.board_min.get(bkey):
             cur['min'] = self.board_min[bkey]
             source = 'board minimum'
+            min_source = 'board minimum'
 
         # 2b. net-class implicit rules.
         if kind == 'clearance':
@@ -1428,6 +2414,7 @@ class DesignRules:
                 cur['min'] = v
                 names = sorted({self.effective_class(x.net_id) for x in (a, b) if x is not None})
                 source = 'netclass ' + '/'.join(names)
+                min_source = source
         elif kind in NETCLASS_OPT_KEYS:
             v = self.class_value(a.net_id, NETCLASS_OPT_KEYS[kind])
             # KiCad's "netclass (diff pair)" implicit rule, conditioned on
@@ -1494,6 +2481,7 @@ class DesignRules:
                     if f == 'min':
                         min_from_rule = True
                         min_rule = rule
+                        min_source = f'rule "{rule.name}"'
             source = f'rule "{rule.name}"'
 
         if kind == 'disallow':
@@ -1506,6 +2494,7 @@ class DesignRules:
                     if cur['min'] is None or x.local_clearance > cur['min']:
                         cur['min'] = x.local_clearance
                         source = 'zone clearance'
+                        min_source = 'zone clearance'
                         min_from_rule = False
                         min_rule = None
 
@@ -1519,11 +2508,13 @@ class DesignRules:
             if cur['min'] is None or cur['min'] < board_min_clr:
                 cur['min'] = board_min_clr
                 source = 'board minimum'
+                min_source = 'board minimum'
 
         c = Constraint(kind, min=cur['min'], opt=cur['opt'], max=cur['max'],
                        source=source, kicad_min=cur['min'],
                        min_rule=min_rule.name if min_rule is not None else None,
-                       min_rule_coupled=bool(min_rule is not None and min_rule.coupled))
+                       min_rule_coupled=bool(min_rule is not None and min_rule.coupled),
+                       min_source=min_source)
         return self._fab(kind, c)
 
     def _fab(self, kind: str, c: Constraint) -> Constraint:
